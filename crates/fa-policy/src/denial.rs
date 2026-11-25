@@ -246,10 +246,11 @@ impl Denial {
                 format!("{what} requires capability op `{op}`, which the principal does not hold")
             }
             Self::AgentOnTrunk => "an Agent-profile capability cannot write to trunk".to_string(),
-            Self::Expired { expires_at, at } => format!(
-                "the capability expired at commit sequence {}; the book head is {}",
-                expires_at.0, at.0
-            ),
+            // The bound is part of the caller's token. The current book head
+            // is private once that token can no longer admit a read.
+            Self::Expired { expires_at, .. } => {
+                format!("the capability expired at commit sequence {}", expires_at.0)
+            }
             Self::CeilingExceeded {
                 leg,
                 unit,

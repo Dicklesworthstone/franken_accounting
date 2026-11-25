@@ -1133,6 +1133,23 @@ pub(crate) struct BookSource<'a> {
 }
 
 impl BookSource<'_> {
+    /// Publication advances the frontier. A token valid during admission can
+    /// reach its expiry at that publication, before the handler reads or
+    /// stamps any protected data.
+    fn record_bound_access(
+        book: &mut Book,
+        access: Option<fa::access_log::AccessRecord>,
+        bound: Option<&Capability>,
+    ) -> Result<(), Fail> {
+        if let Some(record) = access {
+            book.record_access(&record)??;
+            if let Some(capability) = bound {
+                book.admit_current(capability)??;
+            }
+        }
+        Ok(())
+    }
+
     /// The book directory and key file `args` name, resolved as `open`
     /// resolves them, without opening anything.
     pub(crate) fn locate(&self, args: &Args) -> Result<(PathBuf, PathBuf), Fail> {
@@ -1162,9 +1179,7 @@ impl BookSource<'_> {
         if let Some(capability) = &self.bound {
             book.admit_current(capability)??;
         }
-        if let Some(record) = self.access.take() {
-            book.record_access(&record)??;
-        }
+        Self::record_bound_access(&mut book, self.access.take(), self.bound.as_ref())?;
         let book = select_branch(args, book, &self.said, self.bound.as_ref())?;
         stamp(&self.said, &book)?;
         Ok(book)
@@ -1219,9 +1234,7 @@ impl BookSource<'_> {
         // Authority is admitted on trunk, never on a scenario's replay: a
         // fork never resurrects revoked authority.
         admit(&mut book)?;
-        if let Some(record) = self.access.take() {
-            book.record_access(&record)??;
-        }
+        Self::record_bound_access(&mut book, self.access.take(), self.bound.as_ref())?;
         let book = select_branch(args, book, &self.said, self.bound.as_ref())?;
         stamp(&self.said, &book)?;
         Ok(book)
