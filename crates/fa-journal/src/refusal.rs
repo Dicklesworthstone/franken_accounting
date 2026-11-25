@@ -505,6 +505,9 @@ pub mod code {
     /// A new proposal claims a `schema_minor` above `fa_model::entry::SCHEMA_MINOR`,
     /// which would journal extension tags this writer never validated (fa-hoi5).
     pub const FUTURE_SCHEMA_MINOR: &str = "FA-REF-208";
+    /// The legs named by an intercompany declaration fail the reciprocal
+    /// pairing law (plan §12.3).
+    pub const INTERCOMPANY_PAIR: &str = "FA-REF-209";
     /// A Canon rule source the checker refuses (a parse, unit, law, name or
     /// balance-proof failure), or an evaluation that cannot be computed
     /// exactly over the event it was given (plan §10.3).

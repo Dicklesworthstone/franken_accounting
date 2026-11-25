@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::fs::Vfs;
 use fa_model::symbols::{label, property, relation};
-use fa_model::{ControlPayload, Entry, EntryClass, EntryRef, Id128, Oid, entry_mirrors, leg_mirrors};
+use fa_model::{
+    ControlPayload, Entry, EntryClass, EntryRef, Id128, Oid, entry_mirrors, leg_mirrors,
+};
 use fa_money::{Amount, Side, UnitKind};
 use fa_policy::{BenefitInterval, DecisionCandidate, DecisionFeature};
 use fa_registry::evidence_policy::EvidencePolicy;

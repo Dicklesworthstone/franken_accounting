@@ -19,9 +19,19 @@ use fgdb_types::{CanonicalScalar, EId, VId};
 use crate::refusal::{KernelError, Refusal, code, exit};
 use crate::rows::{leg_vid, scalar_text};
 
-fn refusal(message: impl Into<String>) -> Refusal {
+fn malformed_declaration(error: fa_model::EntryError) -> Refusal {
     Refusal::new(
         code::STRUCTURE,
+        exit::USAGE,
+        error.to_string(),
+        "Appendix A (the object's structural rules)",
+        "fix the pair declarations and resubmit the entry",
+    )
+}
+
+fn pair_refusal(message: impl Into<String>) -> Refusal {
+    Refusal::new(
+        code::INTERCOMPANY_PAIR,
         exit::REFUSAL,
         message,
         "plan §12.3 (declared intercompany pairs are complete and reciprocal at commit)",
@@ -36,13 +46,13 @@ pub(crate) fn admit(
 ) -> Result<(), Refusal> {
     let Some(pairs) = proposal
         .intercompany_pairs()
-        .map_err(|error| refusal(error.to_string()))?
+        .map_err(malformed_declaration)?
     else {
         return Ok(());
     };
     pairs
         .validate_shape(proposal.legs.len())
-        .map_err(|error| refusal(error.to_string()))?;
+        .map_err(malformed_declaration)?;
     if proposal.base_totals.is_some()
         || proposal
             .legs
@@ -67,22 +77,26 @@ pub(crate) fn admit(
             || lhs.side == rhs.side
             || lhs.account_ref == rhs.account_ref
         {
-            return Err(refusal(
+            return Err(pair_refusal(
                 "an intercompany pair requires distinct accounts, equal positive amounts and opposite debit/credit sides",
             )
-            .at("pair_key", &pair.pair_key)
+            .at("pair_key", pair.pair_key.as_str())
             .at("left_leg", left)
             .at("right_leg", right));
         }
         let (Some(Some(left_entity)), Some(Some(right_entity))) =
             (entities.get(left), entities.get(right))
         else {
-            return Err(refusal("both intercompany legs must belong to declared legal entities")
-                .at("pair_key", &pair.pair_key));
+            return Err(pair_refusal(
+                "both intercompany legs must belong to declared legal entities",
+            )
+            .at("pair_key", pair.pair_key.as_str()));
         };
         if left_entity == right_entity {
-            return Err(refusal("intercompany counterpart legs must belong to different legal entities")
-                .at("pair_key", &pair.pair_key));
+            return Err(pair_refusal(
+                "intercompany counterpart legs must belong to different legal entities",
+            )
+            .at("pair_key", pair.pair_key.as_str()));
         }
     }
     Ok(())
@@ -172,7 +186,10 @@ pub(crate) fn projection_edges(
                 eid: pair_edge_id(proposal.book_id, &pair.pair_key, reversal),
                 src: leg_vid(entry_vid, pair.left_leg),
                 dst: leg_vid(entry_vid, pair.right_leg),
-                props: vec![(property::CODE, scalar_text("intercompany pair_key", &pair.pair_key)?)],
+                props: vec![(
+                    property::CODE,
+                    scalar_text("intercompany pair_key", &pair.pair_key)?,
+                )],
                 ordinal: pair.left_leg,
             })
         })

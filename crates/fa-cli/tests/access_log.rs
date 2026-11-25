@@ -766,6 +766,76 @@ fn unauthorized_and_revoked_readers_disclose_nothing_and_publish_no_access_event
     }
 }
 
+#[test]
+fn access_publication_at_token_expiry_keeps_receipt_but_returns_no_book_data() {
+    let f = Fixture::new();
+    // Exercise both standard book-open paths. Book info uses open; document
+    // list uses open_admitted with its own whole-book read check.
+    for (command, event) in [
+        (["book", "info"], "book"),
+        (["document", "list"], "documents"),
+    ] {
+        let holder = format!("expiring-{}", command[0]);
+        let token = format!("{holder}.token");
+        let before_issue = f.head();
+        let expires_at = before_issue + 3;
+        f.ok(&[
+            "capability",
+            "issue",
+            "--holder",
+            &holder,
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+            "--expires-at",
+            &expires_at.to_string(),
+            "--out",
+            &token,
+        ]);
+        assert_eq!(f.head(), before_issue + 1);
+        let args = ["--token", &token, command[0], command[1]];
+
+        let delivered = f.ok(&args);
+        assert_eq!(text(&delivered, "event"), event);
+        assert_eq!(
+            number(delivered.get("coordinate").unwrap(), "known_at"),
+            expires_at - 1
+        );
+
+        let check_refusal = |expected_head| {
+            let (exit, refused) = f.run(&args);
+            assert_eq!(exit, 7, "{args:?}: {refused:?}");
+            assert_eq!(text(&refused, "event"), "error");
+            assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-014");
+            assert_eq!(
+                text(data(&refused), "message"),
+                format!("the capability expired at commit sequence {expires_at}")
+            );
+            assert_eq!(refused.get("book"), Some(&Json::Null));
+            assert_eq!(refused.get("coordinate"), Some(&Json::Null));
+            assert_eq!(f.head(), expected_head);
+        };
+        // The first refusal retains an attempt because it entered below the
+        // exclusive bound. A later retry reveals no new head and adds no row.
+        check_refusal(expires_at);
+        let _ = f.issue(&format!("independent-{}", command[0]), &["read"]);
+        check_refusal(expires_at + 1);
+        let log = f.log(&["--reader", &holder]);
+        let events = log.get("events").and_then(Json::as_arr).unwrap();
+        assert_eq!(events.len(), 2);
+        for (row, recorded_at) in events.iter().zip([expires_at - 1, expires_at]) {
+            assert_eq!(number(row, "recorded_at"), recorded_at);
+            assert_eq!(number(row, "observed_at"), recorded_at - 1);
+            assert_eq!(text(row, "command"), command.join(" "));
+        }
+    }
+}
+
 /// fa-5c1, the runtime graph queried: `fa query "CALL fa.access_log"` is the
 /// access log itself, so a read-only token session's query lists that
 /// session's own read, which was recorded (command `query`) before the query

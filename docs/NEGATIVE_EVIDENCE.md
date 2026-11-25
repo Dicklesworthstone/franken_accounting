@@ -4,6 +4,19 @@ This record is required by the engineering doctrine. It names observed
 counterexamples and the code that prevents their recurrence; it is not a
 release certificate.
 
+## 2026-11-25 — access publication crossed a token's expiry
+
+Actual CLI requests for book information and document metadata returned data
+at the exclusive expiry sequence when their own AccessEvent advanced the
+book to that sequence. A later refusal exposed the current head in its
+message despite emitting a null coordinate.
+
+Both shared book openers now recheck current authority after the AccessEvent
+commits and before handing the book to a handler. The expired-token refusal
+reports the bound in the token. The binary regression checks the last
+authorized read, the refusal that retains its audit attempt, and a later
+retry that adds no row and exposes no new head.
+
 ## 2026-11-11 — unrelated Workpapers blocked valid migration preparation
 
 Discovery fully decoded every Human-uploaded migration Workpaper before

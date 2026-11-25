@@ -1133,6 +1133,23 @@ pub(crate) struct BookSource<'a> {
 }
 
 impl BookSource<'_> {
+    /// Publication advances the frontier. A token valid during admission can
+    /// reach its expiry at that publication, before the handler reads or
+    /// stamps any protected data.
+    fn record_bound_access(
+        book: &mut Book,
+        access: Option<fa::access_log::AccessRecord>,
+        bound: Option<&Capability>,
+    ) -> Result<(), Fail> {
+        if let Some(record) = access {
+            book.record_access(&record)??;
+            if let Some(capability) = bound {
+                book.admit_current(capability)??;
+            }
+        }
+        Ok(())
+    }
+
     /// The book directory and key file `args` name, resolved as `open`
     /// resolves them, without opening anything.
     pub(crate) fn locate(&self, args: &Args) -> Result<(PathBuf, PathBuf), Fail> {
@@ -1162,9 +1179,7 @@ impl BookSource<'_> {
         if let Some(capability) = &self.bound {
             book.admit_current(capability)??;
         }
-        if let Some(record) = self.access.take() {
-            book.record_access(&record)??;
-        }
+        Self::record_bound_access(&mut book, self.access.take(), self.bound.as_ref())?;
         let book = select_branch(args, book, &self.said, self.bound.as_ref())?;
         stamp(&self.said, &book)?;
         Ok(book)
@@ -1219,9 +1234,7 @@ impl BookSource<'_> {
         // Authority is admitted on trunk, never on a scenario's replay: a
         // fork never resurrects revoked authority.
         admit(&mut book)?;
-        if let Some(record) = self.access.take() {
-            book.record_access(&record)??;
-        }
+        Self::record_bound_access(&mut book, self.access.take(), self.bound.as_ref())?;
         let book = select_branch(args, book, &self.said, self.bound.as_ref())?;
         stamp(&self.said, &book)?;
         Ok(book)
@@ -8623,7 +8636,10 @@ fn attach_intercompany_pairs(doc: &Json, proposal: &mut EntryPayload) -> Result<
         return Err(usage("intercompany_pairs must be an array", FIX));
     };
     if items.is_empty() || items.len() > fa_model::limits::MAX_LEGS_PER_ENTRY / 2 {
-        return Err(usage("intercompany_pairs has an invalid number of pairs", FIX));
+        return Err(usage(
+            "intercompany_pairs has an invalid number of pairs",
+            FIX,
+        ));
     }
     let mut pairs = Vec::with_capacity(items.len());
     for item in items {
@@ -8632,8 +8648,7 @@ fn attach_intercompany_pairs(doc: &Json, proposal: &mut EntryPayload) -> Result<
         };
         let mut seen = std::collections::BTreeSet::new();
         for (name, _) in fields {
-            if !matches!(name.as_str(), "pair_key" | "left_leg" | "right_leg")
-                || !seen.insert(name)
+            if !matches!(name.as_str(), "pair_key" | "left_leg" | "right_leg") || !seen.insert(name)
             {
                 return Err(usage(
                     format!("unknown or repeated intercompany pair field {name}"),
@@ -8649,7 +8664,10 @@ fn attach_intercompany_pairs(doc: &Json, proposal: &mut EntryPayload) -> Result<
             match item.get(name) {
                 Some(Json::Int(value)) => u16::try_from(*value)
                     .map_err(|_| usage(format!("intercompany {name} is out of range"), FIX)),
-                _ => Err(usage(format!("intercompany {name} must be an integer"), FIX)),
+                _ => Err(usage(
+                    format!("intercompany {name} must be an integer"),
+                    FIX,
+                )),
             }
         };
         pairs.push(fa_model::IntercompanyPair {
