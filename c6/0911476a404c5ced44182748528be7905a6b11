@@ -1,0 +1,14 @@
+tier0 v1
+verdict=pass
+commit=c60911476a404c5ced44182748528be7905a6b11
+tree=424659aaa3c8144b2f335a363b25ccd344d777a7
+lane=remote
+host=mac-studio:Darwin-arm64
+worker=trj
+toolchain=rustc 1.100.0-nightly (908501772 2026-08-30)
+fmt_status=PASS
+fmt_seconds=7
+check_status=PASS
+check_seconds=2083
+log_dir=/Volumes/SANDISK_SSD/scratch/fa-build-20261122.BBDlDDVP/tier0-c6091147
+recorded_utc=2026-11-25T15:22:27Z
