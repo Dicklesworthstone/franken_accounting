@@ -20,11 +20,12 @@ use fa_model::{EncodeError, EntryClass, EvidenceRef, Supersession, Writer};
 use fa_money::Side;
 use fa_time::DateDay;
 use fgdb::Database;
-use fgdb_types::{CommitSeq, VId};
+use fgdb_types::{CommitSeq, QueryCx, VId};
 
 use crate::{
-    Cell, RegisterError, contribution_seq, entries_at, entry_period, fold_period_at,
-    migration_activations, resolutions, resolve_known_at,
+    Cell, RegisterError, contribution_seq, entries_at_counted_with_context, entry_period,
+    fold_period_counted_with_context, migration_activations, report_checkpoint, resolutions,
+    resolve_known_at,
 };
 
 /// Which column of the register a contributing leg lands in.
@@ -200,9 +201,35 @@ pub fn explain_balance<V: asupersync::fs::Vfs + Clone>(
     period_code: &str,
     known_at: Option<CommitSeq>,
 ) -> Result<BalanceExplanation, RegisterError> {
+    explain_balance_inner(db, None, book, account, period_code, known_at)
+}
+
+/// Explain `account`'s cells in `period_code` as known at `known_at`, observing
+/// cancellation checkpoints on `cx` (`fa-zc5w`).
+pub fn explain_balance_with_context<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    cx: &QueryCx,
+    book: &BookContext,
+    account: VId,
+    period_code: &str,
+    known_at: Option<CommitSeq>,
+) -> Result<BalanceExplanation, RegisterError> {
+    explain_balance_inner(db, Some(cx), book, account, period_code, known_at)
+}
+
+fn explain_balance_inner<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    cx: Option<&QueryCx>,
+    book: &BookContext,
+    account: VId,
+    period_code: &str,
+    known_at: Option<CommitSeq>,
+) -> Result<BalanceExplanation, RegisterError> {
+    report_checkpoint(cx)?;
     let seq = resolve_known_at(db, known_at)?;
     // The projection first; it also refuses a period unknown at `seq`.
-    let fold = fold_period_at(db, book, period_code, Some(seq))?;
+    let (fold, _) = fold_period_counted_with_context(db, cx, book, period_code, Some(seq))?;
+    report_checkpoint(cx)?;
     // The account is resolved at the same coordinate: one created later is
     // refused like a period created later, never described with its
     // present-day metadata.
@@ -223,11 +250,13 @@ pub fn explain_balance<V: asupersync::fs::Vfs + Clone>(
             account_row.code
         )));
     }
-    let entries = entries_at(db, book, seq)?;
+    let entries =
+        entries_at_counted_with_context(db, cx, book, seq, &mut crate::EntryReadCount::default())?;
     let resolved = resolutions(&entries)?;
     let activated = migration_activations(&entries)?;
     let mut contributions = Vec::new();
     for (vid, entry, recorded_at) in &entries {
+        report_checkpoint(cx)?;
         if entry.proposal.legs.is_empty() || entry_period(book, entry)? != period_code {
             continue;
         }

@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+mod api_lint;
 mod mutants;
 mod reachability;
 
@@ -151,6 +152,7 @@ fn run() -> Result<(), String> {
             "scoreboard" => mode = "scoreboard",
             "mutants" => mode = "mutants",
             "reachability" => mode = "reachability",
+            "api-lint" => mode = "api-lint",
             "--today" => {
                 let d = args
                     .next()
@@ -181,7 +183,7 @@ fn run() -> Result<(), String> {
             "--json" => json = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: xtask [summary|scoreboard|mutants|reachability] [--manifest <path>] [--results <path>] [--artifact <path>] [--today YYYY-MM-DD] [--json]"
+                    "Usage: xtask [summary|scoreboard|mutants|reachability|api-lint] [--manifest <path>] [--results <path>] [--artifact <path>] [--today YYYY-MM-DD] [--json]"
                 );
                 return Ok(());
             }
@@ -195,6 +197,14 @@ fn run() -> Result<(), String> {
     }
     if mode == "reachability" {
         return run_reachability(today.unwrap_or_else(reachability::utc_today));
+    }
+    if mode == "api-lint" {
+        let root = default_workspace_root();
+        let (scoped, legacy) = api_lint::check_workspace(&root)?;
+        println!(
+            "xtask api-lint: ok ({scoped} capability-gated Book reads, {legacy} frozen legacy ratchet entries, client socket budget bounded)"
+        );
+        return Ok(());
     }
     if mode == "mutants" {
         let root = default_workspace_root();

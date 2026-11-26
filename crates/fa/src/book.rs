@@ -8993,7 +8993,21 @@ impl Book {
         principal: VId,
         capability: &fa_policy::Capability,
     ) -> Outcome<ReadScope<'_>> {
-        let purposes = self.purposes();
+        self.read_scope_in(&self.root, principal, capability)
+    }
+
+    /// Admit `capability` for reads under the caller's [`Cx`] (`fa-zc5w`,
+    /// plan §15.2, doctrine 3 & 8). Cancellation on `cx` is observed before
+    /// admission and throughout every query executed through the returned
+    /// [`ReadScope`].
+    pub fn read_scope_in<'b>(
+        &'b self,
+        cx: &Cx,
+        principal: VId,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<ReadScope<'b>> {
+        let purposes = PurposeContexts::narrow_runtime_root(cx);
+        purposes.query().checkpoint().map_err(BookError::Context)?;
         let admitted = with_store!(&self.store, core => core.query(&purposes, |db, book| {
             Ok(fa_journal::policy::admit_reads(db, book, principal, capability)?)
         }))?;
@@ -9001,7 +9015,61 @@ impl Book {
             book: self,
             authority_source: self,
             authority,
+            purposes,
         }))
+    }
+
+    /// Read a trial balance or effective-range activity at a bitemporal
+    /// [`crate::Coordinate`] under the caller's [`Cx`] and [`fa_policy::Capability`]
+    /// (`fa-zc5w`, plan §4.8 & §15.2, doctrine 3 & 8).
+    ///
+    /// Authorization precedes storage observation, non-trunk coordinates are
+    /// refused before touching trunk, `SystemSelector::AsOfTime` resolves only
+    /// against retained `TimeEvidence` ticks, and cancellation on `cx` is
+    /// observed before and during the fold.
+    pub fn trial_balance_at_coordinate(
+        &self,
+        cx: &Cx,
+        capability: &fa_policy::Capability,
+        coordinate: &crate::Coordinate,
+    ) -> Outcome<TrialBalance> {
+        let scope = match self.read_scope_in(cx, capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.trial_balance_at_coordinate(coordinate)
+    }
+
+    /// Explain one leaf account's balance at a bitemporal [`crate::Coordinate`]
+    /// under the caller's [`Cx`] and [`fa_policy::Capability`] (`fa-zc5w`).
+    pub fn explain_balance_at_coordinate(
+        &self,
+        cx: &Cx,
+        capability: &fa_policy::Capability,
+        account: VId,
+        coordinate: &crate::Coordinate,
+    ) -> Outcome<BalanceExplanation> {
+        let scope = match self.read_scope_in(cx, capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.explain_balance_at_coordinate(account, coordinate)
+    }
+
+    /// Read one journal entry at a bitemporal [`crate::Coordinate`] under the
+    /// caller's [`Cx`] and [`fa_policy::Capability`] (`fa-zc5w`).
+    pub fn read_entry_at_coordinate(
+        &self,
+        cx: &Cx,
+        capability: &fa_policy::Capability,
+        vid: VId,
+        coordinate: &crate::Coordinate,
+    ) -> Outcome<Option<(Entry, CommitSeq)>> {
+        let scope = match self.read_scope_in(cx, capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.read_entry_at_coordinate(vid, coordinate)
     }
 
     /// Read a replay of this logical book under CURRENT whole-book authority
@@ -9049,6 +9117,7 @@ impl Book {
             book: replay,
             authority_source: self,
             authority: admitted.authority,
+            purposes: admitted.purposes,
         }))
     }
 
@@ -9529,6 +9598,7 @@ pub struct ReadScope<'b> {
     /// source handle, including when the query target is a historical replay.
     authority_source: &'b Book,
     authority: fa_journal::policy::ReadAuthority,
+    purposes: PurposeContexts,
 }
 
 impl ReadScope<'_> {
@@ -9538,9 +9608,17 @@ impl ReadScope<'_> {
         self.authority.capability()
     }
 
+    fn checkpoint(&self) -> Result<(), BookError> {
+        self.purposes
+            .query()
+            .checkpoint()
+            .map_err(BookError::Context)
+    }
+
     /// Re-admit the original capability on its current source. A historical
     /// replay's issuance and revocation rows never substitute for this check.
     fn admit_current_source(&self) -> Outcome<()> {
+        self.checkpoint()?;
         let capability = self.authority.capability();
         Ok(self
             .authority_source
@@ -9550,10 +9628,260 @@ impl ReadScope<'_> {
 
     /// The recorded frontier a read selects: `known_at`, or the head.
     fn frontier(&self, known_at: Option<CommitSeq>) -> Result<CommitSeq, BookError> {
+        self.checkpoint()?;
         match known_at {
             Some(seq) => Ok(seq),
-            None => self.book.head(),
+            None => with_store!(&self.book.store, core => core.head(&self.purposes)),
         }
+    }
+
+    /// Validate `coordinate.branch` and resolve `coordinate.known_at` without
+    /// bypassing authorization or observing storage before admission.
+    fn resolve_coordinate_known_at(&self, coordinate: &crate::Coordinate) -> Outcome<CommitSeq> {
+        self.checkpoint()?;
+        if !coordinate.is_trunk() {
+            return Ok(Err(fa_journal::Refusal::new(
+                fa_journal::refusal::code::CLASS_NOT_IMPLEMENTED,
+                fa_journal::exit::REFUSAL,
+                format!(
+                    "branch `{}` cannot be read directly from a trunk Book handle in the interim branch posture",
+                    coordinate.branch.to_hex()
+                ),
+                "plan §4.8, Appendix H R-BR (non-trunk coordinates use materialized drafts or scenario replays)",
+                "use Id128::TRUNK for trunk reads, or materialize the draft/scenario into a scratch replay book first",
+            )));
+        }
+        match coordinate.known_at {
+            crate::SystemSelector::Head => Ok(Ok(self.frontier(None)?)),
+            crate::SystemSelector::AsOfSeq(seq) => Ok(Ok(seq)),
+            crate::SystemSelector::AsOfTime(utc_ns) => {
+                // Resolving an instant inspects book-wide TimeEvidence ticks;
+                // require whole-book admission at current head BEFORE scanning.
+                let head = match self.admit_whole_book(None)? {
+                    Ok(head) => head,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                let selection = with_store!(&self.book.store, core => core.query(&self.purposes, |db, book| {
+                    Ok(fa_journal::resolve_instant_at(
+                        db,
+                        &self.purposes.query(),
+                        book,
+                        utc_ns,
+                        Some(head),
+                    )?)
+                }))?;
+                Ok(selection.map(|sel| CommitSeq(sel.resolution.resolved_seq)))
+            }
+        }
+    }
+
+    /// Read a trial balance or effective-range activity at a bitemporal
+    /// [`crate::Coordinate`] (`fa-zc5w`, plan §4.8).
+    pub fn trial_balance_at_coordinate(
+        &self,
+        coordinate: &crate::Coordinate,
+    ) -> Outcome<TrialBalance> {
+        let seq = match self.resolve_coordinate_known_at(coordinate)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        match &coordinate.effective {
+            crate::EffectiveSelector::All => {
+                if let Err(refusal) = self.admit_whole_book(Some(seq))? {
+                    return Ok(Err(refusal));
+                }
+                let periods = with_store!(&self.book.store, core => core.query(&self.purposes, |db, book| {
+                    let mut codes = Vec::new();
+                    for row in fa_journal::op_witness::vertices_at(db, seq).map_err(KernelError::from)? {
+                        self.purposes.query().checkpoint().map_err(BookError::Context)?;
+                        if row.labels.contains(&fa_model::symbols::label::PERIOD) {
+                            let period = PeriodRow::decode(&row)?;
+                            if period.calendar_id == book.calendar.id {
+                                codes.push(period.code);
+                            }
+                        }
+                    }
+                    codes.sort();
+                    Ok(codes)
+                }))?;
+                if periods.is_empty() {
+                    return Ok(Err(fa_journal::Refusal::new(
+                        fa_journal::refusal::code::STRUCTURE,
+                        fa_journal::exit::USAGE,
+                        "the book has no declared periods at the selected coordinate",
+                        "plan §4.8 (EffectiveSelector::All spans declared calendar periods)",
+                        "create periods first (fa period create) or select an explicit as-of date",
+                    )));
+                }
+                self.trial_balance_at(&periods, Some(seq))
+            }
+            crate::EffectiveSelector::Period(code) => {
+                self.trial_balance_at(std::slice::from_ref(code), Some(seq))
+            }
+            crate::EffectiveSelector::Periods(codes) => self.trial_balance_at(codes, Some(seq)),
+            crate::EffectiveSelector::Activity(codes) => self.period_activity(codes, Some(seq)),
+            crate::EffectiveSelector::AsOf(day)
+            | crate::EffectiveSelector::InceptionToDate(day) => self.balance_as_of(*day, Some(seq)),
+            crate::EffectiveSelector::Range { start, end } => {
+                self.activity_range(*start, *end, Some(seq))
+            }
+            crate::EffectiveSelector::YearToDate(day) => {
+                let calendar = &self.book.context().calendar;
+                let fy = match calendar.fiscal_year_of(*day) {
+                    Ok(fy) => fy,
+                    Err(error) => {
+                        return Ok(Err(fa_journal::Refusal::new(
+                            fa_journal::refusal::code::STRUCTURE,
+                            fa_journal::exit::USAGE,
+                            format!(
+                                "date {} has no fiscal year in this book's calendar: {error}",
+                                day.render()
+                            ),
+                            "plan §4.8 (EffectiveSelector::YearToDate)",
+                            "choose a civil date inside the book's fiscal calendar",
+                        )));
+                    }
+                };
+                let fy_periods = match calendar.periods_for_year(fy) {
+                    Ok(periods) => periods,
+                    Err(error) => {
+                        return Ok(Err(fa_journal::Refusal::new(
+                            fa_journal::refusal::code::STRUCTURE,
+                            fa_journal::exit::USAGE,
+                            format!("cannot resolve fiscal year {fy} start date: {error}"),
+                            "plan §4.8 (EffectiveSelector::YearToDate)",
+                            "choose a civil date inside a valid fiscal year",
+                        )));
+                    }
+                };
+                let Some(start) = fy_periods.iter().map(|p| p.start).min() else {
+                    return Ok(Err(fa_journal::Refusal::new(
+                        fa_journal::refusal::code::STRUCTURE,
+                        fa_journal::exit::USAGE,
+                        format!("fiscal year {fy} defines no periods"),
+                        "plan §4.8 (EffectiveSelector::YearToDate)",
+                        "choose a fiscal year with defined periods",
+                    )));
+                };
+                let end_exclusive = match day.succ() {
+                    Ok(next) => next,
+                    Err(error) => {
+                        return Ok(Err(fa_journal::Refusal::new(
+                            fa_journal::refusal::code::STRUCTURE,
+                            fa_journal::exit::USAGE,
+                            format!(
+                                "date {} has no exclusive end successor: {error}",
+                                day.render()
+                            ),
+                            "plan §4.8 (EffectiveSelector::YearToDate)",
+                            "choose a date strictly before DateDay::MAX",
+                        )));
+                    }
+                };
+                self.activity_range(start, end_exclusive, Some(seq))
+            }
+        }
+    }
+
+    /// Activity strictly within half-open `[start, end_exclusive)` under the
+    /// scope's authority and caller context (`fa-zc5w`).
+    pub fn activity_range(
+        &self,
+        start: DateDay,
+        end_exclusive: DateDay,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<TrialBalance> {
+        self.checkpoint()?;
+        if start >= end_exclusive {
+            return Ok(Err(fa_journal::Refusal::new(
+                fa_journal::refusal::code::STRUCTURE,
+                fa_journal::exit::USAGE,
+                format!(
+                    "effective range [{}..{}) must have start < end",
+                    start.render(),
+                    end_exclusive.render(),
+                ),
+                "plan §4.8 (EffectiveSelector::Range uses half-open [start, end))",
+                "supply a strictly earlier start date than end date",
+            )));
+        }
+        let last_included = match end_exclusive.pred() {
+            Ok(day) => day,
+            Err(error) => {
+                return Ok(Err(fa_journal::Refusal::new(
+                    fa_journal::refusal::code::STRUCTURE,
+                    fa_journal::exit::USAGE,
+                    format!("invalid range end {}: {error}", end_exclusive.render()),
+                    "plan §4.8 (EffectiveSelector::Range)",
+                    "supply a valid civil end date",
+                )));
+            }
+        };
+        let seq = match self.admit_as_of(last_included, known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Err(refusal) = self.authority.as_of(seq, start) {
+            return Ok(Err(refusal));
+        }
+        let report = with_store!(&self.book.store, core => core.query(&self.purposes, |db, book| {
+            Ok(fa_registers::activity_range_with_context(
+                db,
+                &self.purposes.query(),
+                book,
+                start,
+                end_exclusive,
+                Some(seq),
+            )?)
+        }))?;
+        Ok(Ok(report))
+    }
+
+    /// Explain one leaf account's balance at a bitemporal [`crate::Coordinate`]
+    /// (`fa-zc5w`). Requires `EffectiveSelector::Period(code)`.
+    pub fn explain_balance_at_coordinate(
+        &self,
+        account: VId,
+        coordinate: &crate::Coordinate,
+    ) -> Outcome<BalanceExplanation> {
+        let seq = match self.resolve_coordinate_known_at(coordinate)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let crate::EffectiveSelector::Period(code) = &coordinate.effective else {
+            return Ok(Err(fa_journal::Refusal::new(
+                fa_journal::refusal::code::STRUCTURE,
+                fa_journal::exit::USAGE,
+                "explain_balance_at_coordinate requires EffectiveSelector::Period(code)",
+                "plan §4.8, §15.3 (balance explanations address one named period)",
+                "pass Coordinate::period(\"<code>\") (with optional SystemSelector)",
+            )));
+        };
+        self.explain_balance(account, code, Some(seq))
+    }
+
+    /// Read one entry at a bitemporal [`crate::Coordinate`] (`fa-zc5w`).
+    /// Requires `EffectiveSelector::All` because an entry's effective date is
+    /// only known once read.
+    pub fn read_entry_at_coordinate(
+        &self,
+        vid: VId,
+        coordinate: &crate::Coordinate,
+    ) -> Outcome<Option<(Entry, CommitSeq)>> {
+        let seq = match self.resolve_coordinate_known_at(coordinate)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if coordinate.effective != crate::EffectiveSelector::All {
+            return Ok(Err(fa_journal::Refusal::new(
+                fa_journal::refusal::code::STRUCTURE,
+                fa_journal::exit::USAGE,
+                "read_entry_at_coordinate requires EffectiveSelector::All",
+                "plan §4.8, doctrine 8 (an entry's effective date is only known after observation)",
+                "use EffectiveSelector::All with a whole-book read capability",
+            )));
+        }
+        self.read_entry(vid, Some(seq))
     }
 
     /// [`Book::read_entry`] at a recorded frontier: a `periods` or
@@ -9567,10 +9895,10 @@ impl ReadScope<'_> {
         vid: VId,
         known_at: Option<CommitSeq>,
     ) -> Outcome<Option<(Entry, CommitSeq)>> {
+        self.checkpoint()?;
         if std::ptr::eq(self.book, self.authority_source) {
             let seq = self.frontier(known_at)?;
-            let purposes = self.book.purposes();
-            return with_store!(&self.book.store, core => core.query(&purposes, |db, _| {
+            return with_store!(&self.book.store, core => core.query(&self.purposes, |db, _| {
                 Ok(self.authority.read_entry(db, vid, seq)?)
             }));
         }
@@ -9581,8 +9909,7 @@ impl ReadScope<'_> {
         if let Err(refusal) = self.authority.whole_book(seq) {
             return Ok(Err(refusal));
         }
-        let purposes = self.book.purposes();
-        with_store!(&self.book.store, core => core.query(&purposes, |db, _| {
+        with_store!(&self.book.store, core => core.query(&self.purposes, |db, _| {
             Ok(Ok(fa_journal::post::read_entry_at(db, vid, seq)?))
         }))
     }
@@ -9594,12 +9921,14 @@ impl ReadScope<'_> {
         &self,
         request: &crate::SummaryRequest,
     ) -> Outcome<crate::SummaryTrialBalance> {
+        self.checkpoint()?;
         if std::ptr::eq(self.book, self.authority_source) {
-            return self.book.summary_trial_balance(
+            return with_store!(&self.book.store, core => core.summary_trial_balance(
+                &self.purposes,
                 self.capability().holder(),
                 self.capability(),
                 request,
-            );
+            ));
         }
         if let Err(refusal) = self.admit_current_source()? {
             return Ok(Err(refusal));
@@ -9610,19 +9939,22 @@ impl ReadScope<'_> {
         };
         let mut selected = request.clone();
         selected.known_at = Some(at);
-        let purposes = self.book.purposes();
         with_store!(&self.book.store, core => core.summary_trial_balance_admitted(
-            &purposes, &selected,
+            &self.purposes, &selected,
         ))
     }
 
     /// A native roll-forward at the admitted target sequence, using the
     /// unchanged capability's current authority on its source book.
     pub fn roll_forward(&self, request: &crate::RollForwardRequest) -> Outcome<crate::RollForward> {
+        self.checkpoint()?;
         if std::ptr::eq(self.book, self.authority_source) {
-            return self
-                .book
-                .roll_forward(self.capability().holder(), self.capability(), request);
+            return with_store!(&self.book.store, core => core.roll_forward(
+                &self.purposes,
+                self.capability().holder(),
+                self.capability(),
+                request,
+            ));
         }
         if let Err(refusal) = self.admit_current_source()? {
             return Ok(Err(refusal));
@@ -9633,8 +9965,7 @@ impl ReadScope<'_> {
         };
         let mut selected = request.clone();
         selected.known_at = Some(at);
-        let purposes = self.book.purposes();
-        with_store!(&self.book.store, core => core.roll_forward_admitted(&purposes, &selected))
+        with_store!(&self.book.store, core => core.roll_forward_admitted(&self.purposes, &selected))
     }
 
     /// Detailed native movements from the target replay under this scope's
@@ -9643,12 +9974,14 @@ impl ReadScope<'_> {
         &self,
         request: &crate::RollForwardRequest,
     ) -> Outcome<crate::GeneralLedger> {
+        self.checkpoint()?;
         if std::ptr::eq(self.book, self.authority_source) {
-            return self.book.general_ledger(
+            return with_store!(&self.book.store, core => core.general_ledger(
+                &self.purposes,
                 self.capability().holder(),
                 self.capability(),
                 request,
-            );
+            ));
         }
         if let Err(refusal) = self.admit_current_source()? {
             return Ok(Err(refusal));
@@ -9659,8 +9992,7 @@ impl ReadScope<'_> {
         };
         let mut selected = request.clone();
         selected.known_at = Some(at);
-        let purposes = self.book.purposes();
-        with_store!(&self.book.store, core => core.general_ledger_admitted(&purposes, &selected))
+        with_store!(&self.book.store, core => core.general_ledger_admitted(&self.purposes, &selected))
     }
 
     /// Admit a native report at its recorded frontier under the scope
@@ -9748,12 +10080,12 @@ impl ReadScope<'_> {
     /// is judged before its point read; no current or unrelated period rows
     /// are loaded while resolving a historical report's effective boundary.
     pub fn period_at(&self, code: &str, known_at: Option<CommitSeq>) -> Outcome<Option<PeriodRow>> {
+        self.checkpoint()?;
         let seq = match self.admit_periods(&[code], known_at)? {
             Ok(seq) => seq,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let purposes = self.book.purposes();
-        with_store!(&self.book.store, core => core.query(&purposes, |db, book| {
+        with_store!(&self.book.store, core => core.query(&self.purposes, |db, book| {
             let row = db
                 .vertex_at(fa_model::period_vid(&book.calendar.id, code), seq)
                 .map_err(KernelError::from)?;
@@ -9774,12 +10106,12 @@ impl ReadScope<'_> {
         day: DateDay,
         known_at: Option<CommitSeq>,
     ) -> Outcome<Vec<AccountRow>> {
+        self.checkpoint()?;
         let seq = match self.admit_as_of(day, known_at)? {
             Ok(seq) => seq,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let purposes = self.book.purposes();
-        with_store!(&self.book.store, core => core.query(&purposes, |db, book| {
+        with_store!(&self.book.store, core => core.query(&self.purposes, |db, book| {
             if seq > db.frontier().map_err(KernelError::from)? {
                 return Ok(Err(fa_journal::Refusal::new(
                     fa_journal::refusal::code::STRUCTURE,
@@ -9807,12 +10139,12 @@ impl ReadScope<'_> {
     /// Historical readers use this for defaults such as the base unit instead
     /// of loading the current Book row after admitting an earlier prefix.
     pub fn spec_at(&self, known_at: Option<CommitSeq>) -> Outcome<Option<BookSpec>> {
+        self.checkpoint()?;
         let seq = match self.admit_whole_book(known_at)? {
             Ok(seq) => seq,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let purposes = self.book.purposes();
-        with_store!(&self.book.store, core => core.query(&purposes, |db, book| {
+        with_store!(&self.book.store, core => core.query(&self.purposes, |db, book| {
             let Some(row) = db
                 .vertex_at(fa_journal::rows::book_root(), seq)
                 .map_err(KernelError::from)?
@@ -9843,6 +10175,7 @@ impl ReadScope<'_> {
         period_code: &str,
         known_at: Option<CommitSeq>,
     ) -> Outcome<BalanceExplanation> {
+        self.checkpoint()?;
         let selection = crate::ReportSelection::ExplainBalance {
             account,
             period: period_code.to_string(),
@@ -9851,11 +10184,18 @@ impl ReadScope<'_> {
             Ok(seq) => seq,
             Err(r) => return Ok(Err(r)),
         };
-        Ok(Ok(self.book.explain_balance(
-            account,
-            period_code,
-            Some(seq),
-        )?))
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.query(&self.purposes, |db, book| {
+                Ok(fa_registers::explain_balance_with_context(
+                    db,
+                    &self.purposes.query(),
+                    book,
+                    account,
+                    period_code,
+                    Some(seq),
+                )?)
+            }))?,
+        ))
     }
 
     /// The authorized head trial balance and its actual serving basis.
@@ -9882,15 +10222,21 @@ impl ReadScope<'_> {
         periods: &[String],
         known_at: Option<CommitSeq>,
     ) -> Outcome<(TrialBalance, fa_registers::Served)> {
+        self.checkpoint()?;
         let selection = crate::TrialBalanceSelection::Periods(periods.to_vec());
         let seq = match self.admit_report(&selection.into(), known_at)? {
             Ok(seq) => seq,
             Err(refusal) => return Ok(Err(refusal)),
         };
         if let Err(refusal) = self.authority.whole_book(seq) {
-            let purposes = self.book.purposes();
-            let report = with_store!(&self.book.store, core => core.query(&purposes, |db, book| {
-                Ok(fa_registers::trial_balance_at(db, book, periods, Some(seq))?)
+            let report = with_store!(&self.book.store, core => core.query(&self.purposes, |db, book| {
+                Ok(fa_registers::trial_balance_at_with_context(
+                    db,
+                    &self.purposes.query(),
+                    book,
+                    periods,
+                    Some(seq),
+                )?)
             }))?;
             return Ok(Ok((
                 report,
@@ -9900,10 +10246,9 @@ impl ReadScope<'_> {
                 )),
             )));
         }
-        let purposes = self.book.purposes();
         Ok(Ok(
             with_store!(&self.book.store, core => core.trial_balance_served_at(
-                &purposes, periods, Some(seq),
+                &self.purposes, periods, Some(seq),
             ))?,
         ))
     }
@@ -9942,14 +10287,20 @@ impl ReadScope<'_> {
         day: DateDay,
         known_at: Option<CommitSeq>,
     ) -> Outcome<(TrialBalance, fa_registers::Served)> {
+        self.checkpoint()?;
         let seq = match self.admit_as_of(day, known_at)? {
             Ok(seq) => seq,
             Err(refusal) => return Ok(Err(refusal)),
         };
         if let Err(refusal) = self.authority.whole_book(seq) {
-            let purposes = self.book.purposes();
-            let report = with_store!(&self.book.store, core => core.query(&purposes, |db, book| {
-                Ok(fa_registers::balance_as_of(db, book, day, Some(seq))?)
+            let report = with_store!(&self.book.store, core => core.query(&self.purposes, |db, book| {
+                Ok(fa_registers::balance_as_of_with_context(
+                    db,
+                    &self.purposes.query(),
+                    book,
+                    day,
+                    Some(seq),
+                )?)
             }))?;
             return Ok(Ok((
                 report,
@@ -9959,9 +10310,8 @@ impl ReadScope<'_> {
                 )),
             )));
         }
-        let purposes = self.book.purposes();
         Ok(Ok(
-            with_store!(&self.book.store, core => core.balance_as_of_served(&purposes, day, Some(seq)))?,
+            with_store!(&self.book.store, core => core.balance_as_of_served(&self.purposes, day, Some(seq)))?,
         ))
     }
 
@@ -9986,15 +10336,21 @@ impl ReadScope<'_> {
         periods: &[String],
         known_at: Option<CommitSeq>,
     ) -> Outcome<(TrialBalance, fa_registers::Served)> {
+        self.checkpoint()?;
         let selection = crate::TrialBalanceSelection::Activity(periods.to_vec());
         let seq = match self.admit_report(&selection.into(), known_at)? {
             Ok(seq) => seq,
             Err(refusal) => return Ok(Err(refusal)),
         };
         if let Err(refusal) = self.authority.whole_book(seq) {
-            let purposes = self.book.purposes();
-            let report = with_store!(&self.book.store, core => core.query(&purposes, |db, book| {
-                Ok(fa_registers::period_activity(db, book, periods, Some(seq))?)
+            let report = with_store!(&self.book.store, core => core.query(&self.purposes, |db, book| {
+                Ok(fa_registers::period_activity_with_context(
+                    db,
+                    &self.purposes.query(),
+                    book,
+                    periods,
+                    Some(seq),
+                )?)
             }))?;
             return Ok(Ok((
                 report,
@@ -10004,10 +10360,9 @@ impl ReadScope<'_> {
                 )),
             )));
         }
-        let purposes = self.book.purposes();
         Ok(Ok(
             with_store!(&self.book.store, core => core.period_activity_served_at(
-                &purposes, periods, Some(seq),
+                &self.purposes, periods, Some(seq),
             ))?,
         ))
     }

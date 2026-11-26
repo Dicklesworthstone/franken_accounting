@@ -11258,3 +11258,415 @@ fn a_dotdot_book_spelling_stops_at_the_durable_directory_preflight() {
         );
     });
 }
+
+/// `fa-zc5w` acceptance test: sync `Book` reads take `&Cx`, `&Capability`, and
+/// a plan §4.8 `Coordinate`, enforce capability caveats before storage
+/// observation, resolve `SystemSelector::AsOfTime` strictly from journaled
+/// `TimeEvidence`, refuse non-trunk coordinates, and observe cancellation on
+/// long trial balances.
+#[test]
+fn sync_reads_require_capability_and_context() {
+    use crate::{Coordinate, EffectiveSelector};
+
+    let rt = RuntimeBuilder::new().build().unwrap();
+    let live_cx = rt.request_cx_with_budget(Budget::INFINITE);
+
+    let mut book = Book::create_memory(
+        BookKeys::for_development(0x5c),
+        BookSpec {
+            book_id: Id128([0x5c; 16]),
+            name: "API conformance book".into(),
+            base_unit: fa_money::UnitRegistry::with_defaults()
+                .lookup("USD")
+                .unwrap(),
+            calendar: FiscalCalendar::monthly("api-conformance", 1, 1).unwrap(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        },
+        Entropy::deterministic(0x5c),
+    )
+    .unwrap();
+    let usd = book.context().units.lookup("USD").unwrap();
+    let principal = VId(71);
+    let schema = Capability::embedded(
+        principal,
+        &["schema_change", "close", "read", "post", "witness"],
+    )
+    .unwrap();
+    let read_cap = Capability::embedded(principal, &["read"]).unwrap();
+    let no_read_cap = Capability::embedded(principal, &["post"]).unwrap();
+    let jan_10 = DateDay::from_ymd(2026, 1, 10).unwrap();
+    let feb_15 = DateDay::from_ymd(2026, 2, 15).unwrap();
+    let mar_20 = DateDay::from_ymd(2026, 3, 20).unwrap();
+
+    book.install_chart(
+        &[
+            AccountSpec {
+                code: "1000".into(),
+                name: "Cash".into(),
+                account_type: fa_model::AccountType::ASSET.0,
+                normal_balance: 0,
+                is_leaf: true,
+                unit_policy: UnitPolicy::Single(usd),
+                parent_code: None,
+                limit: None,
+            },
+            AccountSpec {
+                code: "4000".into(),
+                name: "Revenue".into(),
+                account_type: fa_model::AccountType::REVENUE.0,
+                normal_balance: 1,
+                is_leaf: true,
+                unit_policy: UnitPolicy::Single(usd),
+                parent_code: None,
+                limit: None,
+            },
+        ],
+        principal,
+        DateDay::from_ymd(2026, 1, 1).unwrap(),
+        b"zc5w-chart",
+        &schema,
+    )
+    .unwrap()
+    .unwrap();
+    book.create_periods(2026, principal, &schema)
+        .unwrap()
+        .unwrap();
+    for p in ["FY2026-P01", "FY2026-P02", "FY2026-P03"] {
+        book.transition_period(
+            p,
+            fa_time::PeriodTransition::Open,
+            principal,
+            1,
+            format!("open-{p}").as_bytes(),
+            &schema,
+        )
+        .unwrap()
+        .unwrap();
+    }
+    let doc = fa_journal::Document {
+        book_id: book.context().book_id,
+        kind: 1,
+        mime: "text/plain".into(),
+        grade: 3,
+        retrieved_by: principal,
+        bytes: b"invoice evidence".to_vec(),
+    };
+    book.add_document(&doc).unwrap().unwrap();
+    let ev = doc.evidence_ref(1);
+
+    let cash = account_vid(book.context().book_id, "1000");
+    let rev = account_vid(book.context().book_id, "4000");
+    let post_entry = |book: &mut Book, day: DateDay, amount: i128, key: &[u8]| -> VId {
+        let legs = vec![
+            LegPayload::simple(Side::Debit, cash, Amount::new(usd, amount)),
+            LegPayload::simple(Side::Credit, rev, Amount::new(usd, amount)),
+        ];
+        let proposal = EntryPayload {
+            schema_minor: fa_model::entry::SCHEMA_MINOR,
+            book_id: book.context().book_id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::ORIGINAL,
+            effective_date: day,
+            document_date: Some(day),
+            description: book.seal_text("zc5w entry").unwrap(),
+            effective_period: None,
+            unit_totals: EntryPayload::fold_unit_totals(&legs).unwrap(),
+            legs,
+            control: None,
+            base_totals: None,
+            idempotency_key: key.to_vec(),
+            origin: EntryOrigin::Intent {
+                intent_oid: Oid([0x5c; 32]),
+                intent_kind: 1,
+            },
+            principal_ref: principal,
+            session_ref: None,
+            evidence: vec![ev],
+            supersession: Vec::new(),
+            pending: None,
+            external_ids: Vec::new(),
+            tags: Vec::new(),
+            extensions: Vec::new(),
+        };
+        book.post(fa_journal::PostRequest {
+            proposal,
+            approvals: Vec::new(),
+            plan_certificate: None,
+            capability: schema.clone(),
+        })
+        .unwrap()
+        .unwrap()
+        .entry_ref()
+        .vid
+    };
+
+    // Post across Jan, Feb, and Mar with retained TimeEvidence ticks bracketing Jan
+    // from Feb+Mar so AsOfTime resolves the [tick0, tick1) bucket strictly before Feb.
+    let tick0_ns: u64 = 1_768_003_200_000_000_000; // 2026-01-10T00:00:00Z
+    rt.block_on(book.record_tick(&live_cx, tick0_ns, true, &schema))
+        .unwrap()
+        .unwrap();
+    let e_jan = post_entry(&mut book, jan_10, 10_000, b"zc5w-jan");
+    let seq_after_jan = book.head().unwrap();
+    let tick1_ns: u64 = 1_768_521_600_000_000_000; // 2026-01-16T00:00:00Z
+    rt.block_on(book.record_tick(&live_cx, tick1_ns, true, &schema))
+        .unwrap()
+        .unwrap();
+    let _e_feb = post_entry(&mut book, feb_15, 25_000, b"zc5w-feb");
+    let _e_mar = post_entry(&mut book, mar_20, 40_000, b"zc5w-mar");
+    // Extra postings to ensure a genuinely multi-entry trial balance fold.
+    for i in 0..20i128 {
+        let key = format!("zc5w-extra-{i}");
+        post_entry(&mut book, mar_20, 100 + i, key.as_bytes());
+    }
+    let tick2_ns = tick1_ns + 86_400_000_000_000 * 60;
+    rt.block_on(book.record_tick(&live_cx, tick2_ns, true, &schema))
+        .unwrap()
+        .unwrap();
+
+    // 1. Positive reads across EffectiveSelector & SystemSelector variants.
+    let tb_period = book
+        .trial_balance_at_coordinate(&live_cx, &read_cap, &Coordinate::period("FY2026-P02"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tb_period
+            .rows
+            .iter()
+            .find(|r| r.code == "1000")
+            .unwrap()
+            .debits,
+        35_000
+    );
+
+    let tb_activity = book
+        .trial_balance_at_coordinate(
+            &live_cx,
+            &read_cap,
+            &Coordinate::trunk_head(EffectiveSelector::Activity(vec!["FY2026-P02".into()])),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(tb_activity.activity);
+    assert_eq!(
+        tb_activity
+            .rows
+            .iter()
+            .find(|r| r.code == "1000")
+            .unwrap()
+            .debits,
+        25_000
+    );
+
+    let tb_range = book
+        .trial_balance_at_coordinate(
+            &live_cx,
+            &read_cap,
+            &Coordinate::trunk_head(EffectiveSelector::Range {
+                start: DateDay::from_ymd(2026, 2, 1).unwrap(),
+                end: DateDay::from_ymd(2026, 3, 1).unwrap(),
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(tb_range.activity);
+    assert_eq!(
+        tb_range
+            .rows
+            .iter()
+            .find(|r| r.code == "1000")
+            .unwrap()
+            .debits,
+        25_000
+    );
+
+    let tb_ytd = book
+        .trial_balance_at_coordinate(
+            &live_cx,
+            &read_cap,
+            &Coordinate::trunk_head(EffectiveSelector::YearToDate(
+                DateDay::from_ymd(2026, 2, 28).unwrap(),
+            )),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tb_ytd
+            .rows
+            .iter()
+            .find(|r| r.code == "1000")
+            .unwrap()
+            .debits,
+        35_000
+    );
+
+    let tb_as_of_seq = book
+        .trial_balance_at_coordinate(
+            &live_cx,
+            &read_cap,
+            &Coordinate::at_seq(
+                seq_after_jan,
+                EffectiveSelector::Period("FY2026-P03".into()),
+            ),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tb_as_of_seq
+            .rows
+            .iter()
+            .find(|r| r.code == "1000")
+            .unwrap()
+            .debits,
+        10_000
+    );
+
+    // AsOfTime resolves strictly from retained TimeEvidence ticks: an instant in
+    // [tick0, tick1) resolves to tick1.recorded_at - 1 (seq_after_jan), and an
+    // instant before the first retained tick refuses with FA-REF-151.
+    let tb_as_of_time = book
+        .trial_balance_at_coordinate(
+            &live_cx,
+            &read_cap,
+            &Coordinate::as_of_time(tick0_ns, EffectiveSelector::Period("FY2026-P03".into())),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(tb_as_of_time.known_at, seq_after_jan);
+    assert_eq!(
+        tb_as_of_time
+            .rows
+            .iter()
+            .find(|r| r.code == "1000")
+            .unwrap()
+            .debits,
+        10_000
+    );
+    let pre_tick_err = book
+        .trial_balance_at_coordinate(
+            &live_cx,
+            &read_cap,
+            &Coordinate::as_of_time(tick0_ns - 1, EffectiveSelector::Period("FY2026-P03".into())),
+        )
+        .unwrap()
+        .expect_err("instant before first retained TimeEvidence tick must refuse");
+    assert_eq!(pre_tick_err.code, fa_journal::temporal::INSTANT_UNAVAILABLE);
+
+    // Default coordinate (trunk@head, All) covers all posted periods.
+    let tb_all = book
+        .trial_balance_at_coordinate(&live_cx, &read_cap, &Coordinate::default())
+        .unwrap()
+        .unwrap();
+    let expected_all: i128 = 10_000 + 25_000 + 40_000 + (0..20i128).map(|i| 100 + i).sum::<i128>();
+    assert_eq!(
+        tb_all
+            .rows
+            .iter()
+            .find(|r| r.code == "1000")
+            .unwrap()
+            .debits,
+        expected_all
+    );
+
+    // Explain balance and entry reads at Coordinate.
+    let explained = book
+        .explain_balance_at_coordinate(&live_cx, &read_cap, cash, &Coordinate::period("FY2026-P01"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(explained.cells[0].debits, 10_000);
+    let (entry, _) = book
+        .read_entry_at_coordinate(&live_cx, &read_cap, e_jan, &Coordinate::default())
+        .unwrap()
+        .unwrap()
+        .expect("entry present");
+    assert_eq!(entry.proposal.effective_date, jan_10);
+
+    // 2. Doctrine 8 refusals BEFORE observation: missing read op, non-trunk branch,
+    //    and out-of-scope effective caveat.
+    let no_read_err = book
+        .trial_balance_at_coordinate(&live_cx, &no_read_cap, &Coordinate::period("FY2026-P01"))
+        .unwrap()
+        .expect_err("capability without read op must be refused");
+    assert_eq!(no_read_err.exit, fa_journal::exit::SAFETY);
+
+    let non_trunk_err = book
+        .trial_balance_at_coordinate(
+            &live_cx,
+            &read_cap,
+            &Coordinate::period("FY2026-P01").on_branch(Id128([9; 16])),
+        )
+        .unwrap()
+        .expect_err("non-trunk coordinate must refuse explicitly");
+    assert_eq!(
+        non_trunk_err.code,
+        fa_journal::refusal::code::CLASS_NOT_IMPLEMENTED
+    );
+
+    let jan_only = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .effective_through(DateDay::from_ymd(2026, 1, 31).unwrap());
+    let oos_err = book
+        .trial_balance_at_coordinate(&live_cx, &jan_only, &Coordinate::period("FY2026-P02"))
+        .unwrap()
+        .expect_err("period beyond effective caveat must refuse before observation");
+    assert_eq!(oos_err.exit, fa_journal::exit::SAFETY);
+
+    // 3. Cancellation on caller `&Cx` is genuinely observed on sync reads!
+    let cancelled_cx = rt.request_cx_with_budget(Budget::INFINITE);
+    cancelled_cx.set_cancel_requested(true);
+    assert!(
+        matches!(
+            book.trial_balance_at_coordinate(
+                &cancelled_cx,
+                &read_cap,
+                &Coordinate::period("FY2026-P03")
+            ),
+            Err(BookError::Context(_))
+        ),
+        "pre-cancelled Cx must abort trial_balance_at_coordinate with BookError::Context"
+    );
+    assert!(
+        matches!(
+            book.explain_balance_at_coordinate(
+                &cancelled_cx,
+                &read_cap,
+                cash,
+                &Coordinate::period("FY2026-P01")
+            ),
+            Err(BookError::Context(_))
+        ),
+        "pre-cancelled Cx must abort explain_balance_at_coordinate with BookError::Context"
+    );
+    assert!(
+        matches!(
+            book.read_entry_at_coordinate(&cancelled_cx, &read_cap, e_jan, &Coordinate::default()),
+            Err(BookError::Context(_))
+        ),
+        "pre-cancelled Cx must abort read_entry_at_coordinate with BookError::Context"
+    );
+
+    // Mid-scope cancellation: open ReadScope while live, then cancel Cx before
+    // running a literal TB fold; the fold must abort with BookError::Context.
+    let mid_cx = rt.request_cx_with_budget(Budget::INFINITE);
+    let scope = book
+        .read_scope_in(&mid_cx, principal, &jan_only)
+        .unwrap()
+        .unwrap();
+    mid_cx.set_cancel_requested(true);
+    assert!(
+        matches!(
+            scope.trial_balance_at_coordinate(&Coordinate::period("FY2026-P01")),
+            Err(BookError::Context(_))
+        ),
+        "cancelling Cx after ReadScope admission must abort the literal trial balance fold"
+    );
+    assert!(
+        matches!(
+            scope.explain_balance_at_coordinate(cash, &Coordinate::period("FY2026-P01")),
+            Err(BookError::Context(_))
+        ),
+        "cancelling Cx after ReadScope admission must abort explain_balance_at_coordinate"
+    );
+}

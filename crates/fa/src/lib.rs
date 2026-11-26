@@ -76,6 +76,7 @@ mod certificate_store;
 pub mod close_rehearsal;
 pub mod close_run;
 pub mod consolidation;
+pub mod coordinate;
 pub mod custom_statement;
 pub mod dimension;
 pub mod disposal;
@@ -198,6 +199,7 @@ pub use consolidation::{
     BookToBookReconciliation, BridgeExplanation, FunctionalConsolidation, decode_book_to_book_tag,
     encode_book_to_book_tag, reconcile_book_to_book,
 };
+pub use coordinate::{BookCoordinate, Coordinate, EffectiveSelector, SystemSelector};
 pub use custom_statement::{CustomStatementReport, CustomStatementSelection};
 pub use dimension::FunctionalDimensionTrialBalance;
 pub use disposal::{

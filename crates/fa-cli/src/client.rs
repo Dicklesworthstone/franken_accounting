@@ -167,8 +167,11 @@ pub fn call(socket: &Path, request: &Request, daemon: &Daemon) -> Result<Respons
     let runtime = RuntimeBuilder::current_thread()
         .build()
         .map_err(|e| ClientError::Runtime(format!("{e:?}")))?;
-    let cx = runtime.request_cx_with_budget(Budget::INFINITE);
-    let mut deadline = Deadline::new(&cx, daemon.request_timeout_ms)?;
+    let mut deadline = {
+        let probe = runtime.request_cx_with_budget(Budget::MINIMAL);
+        Deadline::new(&probe, daemon.request_timeout_ms)?
+    };
+    let cx = runtime.request_cx_with_budget(Budget::new().with_deadline(deadline.at));
     let phase = Cell::new(Phase::Connecting);
     let mut operation = pin!(async {
         let mut stream = UnixStream::connect(socket)

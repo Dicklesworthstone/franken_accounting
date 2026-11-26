@@ -58,7 +58,7 @@ pub use entity::{
     EntityVerification, RegisterEquals, check_register_equals, fold_period_by_entity,
     period_activity_by_entity, register_equals, stock_by_entity, verify_entities,
 };
-pub use explain::{BalanceExplanation, explain_balance};
+pub use explain::{BalanceExplanation, explain_balance, explain_balance_with_context};
 pub use fx::functional_maintainer;
 pub use fx::{
     CtaRollForwardSchedule, FUNCTIONAL_ACTIVITY_DIGEST_DOMAIN, FUNCTIONAL_FOLD_DIGEST_DOMAIN,
@@ -498,8 +498,19 @@ pub(crate) fn entries_at_counted<V: asupersync::fs::Vfs + Clone>(
     seq: CommitSeq,
     work: &mut EntryReadCount,
 ) -> Result<Vec<(VId, Entry, CommitSeq)>, RegisterError> {
+    entries_at_counted_with_context(db, None, book, seq, work)
+}
+
+pub(crate) fn entries_at_counted_with_context<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    cx: Option<&QueryCx>,
+    book: &BookContext,
+    seq: CommitSeq,
+    work: &mut EntryReadCount,
+) -> Result<Vec<(VId, Entry, CommitSeq)>, RegisterError> {
+    report_checkpoint(cx)?;
     let rows = fa_journal::op_witness::vertices_at(db, seq)?;
-    entries_from_rows_at_counted(db, book, seq, &rows, work)
+    entries_from_rows_at_counted_with_context(db, cx, book, seq, &rows, work)
 }
 
 fn entries_from_rows_at_counted<V: asupersync::fs::Vfs + Clone>(
@@ -509,9 +520,22 @@ fn entries_from_rows_at_counted<V: asupersync::fs::Vfs + Clone>(
     rows: &[VertexRow],
     work: &mut EntryReadCount,
 ) -> Result<Vec<(VId, Entry, CommitSeq)>, RegisterError> {
+    entries_from_rows_at_counted_with_context(db, None, book, seq, rows, work)
+}
+
+fn entries_from_rows_at_counted_with_context<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    cx: Option<&QueryCx>,
+    book: &BookContext,
+    seq: CommitSeq,
+    rows: &[VertexRow],
+    work: &mut EntryReadCount,
+) -> Result<Vec<(VId, Entry, CommitSeq)>, RegisterError> {
+    report_checkpoint(cx)?;
     let mut entries = Vec::new();
     let mut runs = BTreeMap::new();
     for row in rows {
+        report_checkpoint(cx)?;
         work.vertices_read = work.vertices_read.saturating_add(1);
         if row.labels.contains(&label::ENTRY) {
             work.entries_decoded = work.entries_decoded.saturating_add(1);
@@ -829,10 +853,22 @@ pub(crate) fn fold_period_counted<V: asupersync::fs::Vfs + Clone>(
     period_code: &str,
     known_at: Option<CommitSeq>,
 ) -> Result<(Fold, u64), RegisterError> {
+    fold_period_counted_with_context(db, None, book, period_code, known_at)
+}
+
+pub(crate) fn fold_period_counted_with_context<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    cx: Option<&QueryCx>,
+    book: &BookContext,
+    period_code: &str,
+    known_at: Option<CommitSeq>,
+) -> Result<(Fold, u64), RegisterError> {
+    report_checkpoint(cx)?;
     let seq = resolve_known_at(db, known_at)?;
     period_at(db, book, period_code, seq)?;
-    let entries = entries_at(db, book, seq)?;
-    fold_entries(book, &entries, &BTreeSet::from([period_code]), seq)?
+    let entries =
+        entries_at_counted_with_context(db, cx, book, seq, &mut EntryReadCount::default())?;
+    fold_entries_with_context(cx, book, &entries, &BTreeSet::from([period_code]), seq)?
         .into_values()
         .next()
         .ok_or_else(|| KernelError::Corrupt("a requested period has no fold".into()).into())
@@ -863,6 +899,17 @@ pub(crate) fn fold_entries(
     periods: &BTreeSet<&str>,
     seq: CommitSeq,
 ) -> Result<BTreeMap<String, (Fold, u64)>, RegisterError> {
+    fold_entries_with_context(None, book, entries, periods, seq)
+}
+
+fn fold_entries_with_context(
+    cx: Option<&QueryCx>,
+    book: &BookContext,
+    entries: &[(VId, Entry, CommitSeq)],
+    periods: &BTreeSet<&str>,
+    seq: CommitSeq,
+) -> Result<BTreeMap<String, (Fold, u64)>, RegisterError> {
+    report_checkpoint(cx)?;
     let resolved = resolutions(entries)?;
     let activated = migration_activations(entries)?;
     let mut folds: BTreeMap<&str, PeriodFold> = periods
@@ -871,6 +918,7 @@ pub(crate) fn fold_entries(
         .collect();
     let mut period_of = PeriodOf::new(book);
     for (vid, entry, created_at) in entries {
+        report_checkpoint(cx)?;
         if entry.proposal.legs.is_empty() {
             continue;
         }
@@ -2050,6 +2098,18 @@ pub fn trial_balance_at<V: asupersync::fs::Vfs + Clone>(
     trial_balance_filtered(db, book, periods, known_at, None)
 }
 
+/// Literal trial balance with caller query-context cancellation checkpoints
+/// (`fa-zc5w`). Produces the exact same [`TrialBalance`] as [`trial_balance_at`].
+pub fn trial_balance_at_with_context<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    cx: &QueryCx,
+    book: &BookContext,
+    periods: &[String],
+    known_at: Option<CommitSeq>,
+) -> Result<TrialBalance, RegisterError> {
+    trial_balance_filtered_with_context(db, Some(cx), book, periods, known_at, None)
+}
+
 fn trial_balance_filtered<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
@@ -2057,10 +2117,23 @@ fn trial_balance_filtered<V: asupersync::fs::Vfs + Clone>(
     known_at: Option<CommitSeq>,
     filter: Option<&DimensionFilter>,
 ) -> Result<TrialBalance, RegisterError> {
+    trial_balance_filtered_with_context(db, None, book, periods, known_at, filter)
+}
+
+fn trial_balance_filtered_with_context<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    cx: Option<&QueryCx>,
+    book: &BookContext,
+    periods: &[String],
+    known_at: Option<CommitSeq>,
+    filter: Option<&DimensionFilter>,
+) -> Result<TrialBalance, RegisterError> {
+    report_checkpoint(cx)?;
     let seq = resolve_known_at(db, known_at)?;
     let selected = select_periods(db, book, periods, seq)?;
     let mut through = None;
     for p in &selected {
+        report_checkpoint(cx)?;
         let end = period_at(db, book, p, seq)?
             .end
             .0
@@ -2068,7 +2141,7 @@ fn trial_balance_filtered<V: asupersync::fs::Vfs + Clone>(
             .ok_or_else(|| KernelError::Corrupt("period end underflow".into()))?;
         through = Some(through.map_or(DateDay(end), |d: DateDay| d.max(DateDay(end))));
     }
-    report_at(db, book, selected, seq, through, &[], filter)
+    report_at(db, cx, book, selected, seq, None, through, &[], filter)
 }
 
 /// How a trial balance at its selected snapshot was served (plan §17: a balance
@@ -2180,11 +2253,11 @@ fn trial_balance_served_at_inner<V: asupersync::fs::Vfs + Clone>(
     };
     match maintained {
         Ok(stock) => Ok((
-            trial_balance_from_sums(db, stock.sums, selected, seq, through)?,
+            trial_balance_from_sums(db, cx, stock.sums, selected, seq, through)?,
             Served::Maintained(stock.served),
         )),
         Err(reason) => Ok((
-            report_at(db, book, selected, seq, through, &[], None)?,
+            report_at(db, cx, book, selected, seq, None, through, &[], None)?,
             Served::Literal(reason),
         )),
     }
@@ -2435,7 +2508,7 @@ fn period_activity_served_at_inner<V: asupersync::fs::Vfs + Clone>(
             Ok(head) => head,
             Err(RegisterError::Overflow | RegisterError::Capacity(_)) => {
                 return Ok((
-                    report_at(db, book, selected.clone(), seq, None, &[], None)?,
+                    report_at(db, cx, book, selected.clone(), seq, None, None, &[], None)?,
                     Served::Literal("maintained tail requires a literal capacity diagnosis".into()),
                 ));
             }
@@ -2450,7 +2523,7 @@ fn period_activity_served_at_inner<V: asupersync::fs::Vfs + Clone>(
                         // name the source entry of an overflowing
                         // cross-period cell.
                         return Ok((
-                            report_at(db, book, selected.clone(), seq, None, &[], None)?,
+                            report_at(db, cx, book, selected.clone(), seq, None, None, &[], None)?,
                             Served::Literal(
                                 "combined maintained cells require a literal capacity diagnosis"
                                     .into(),
@@ -2471,7 +2544,7 @@ fn period_activity_served_at_inner<V: asupersync::fs::Vfs + Clone>(
                 if populated {
                     let reason = unservable(code);
                     return Ok((
-                        report_at(db, book, selected.clone(), seq, None, &[], None)?,
+                        report_at(db, cx, book, selected.clone(), seq, None, None, &[], None)?,
                         Served::Literal(reason),
                     ));
                 }
@@ -2479,7 +2552,7 @@ fn period_activity_served_at_inner<V: asupersync::fs::Vfs + Clone>(
         }
     }
     Ok((
-        trial_balance_from_sums(db, sums, selected, seq, None)?,
+        trial_balance_from_sums(db, cx, sums, selected, seq, None)?,
         Served::Maintained(served),
     ))
 }
@@ -2581,7 +2654,19 @@ pub fn balance_as_of<V: asupersync::fs::Vfs + Clone>(
     day: DateDay,
     known_at: Option<CommitSeq>,
 ) -> Result<TrialBalance, RegisterError> {
-    balance_as_of_filtered(db, book, day, known_at, None)
+    balance_as_of_filtered(db, None, book, day, known_at, None)
+}
+
+/// Literal civil-date stock fold with caller query-context cancellation
+/// checkpoints (`fa-zc5w`).
+pub fn balance_as_of_with_context<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    cx: &QueryCx,
+    book: &BookContext,
+    day: DateDay,
+    known_at: Option<CommitSeq>,
+) -> Result<TrialBalance, RegisterError> {
+    balance_as_of_filtered(db, Some(cx), book, day, known_at, None)
 }
 
 /// Read a civil-date stock position from complete maintained periods at one
@@ -2602,6 +2687,7 @@ pub fn balance_as_of_served<V: asupersync::fs::Vfs + Clone>(
         Ok(stock) => Ok((
             trial_balance_from_sums(
                 db,
+                Some(cx),
                 stock.sums,
                 stock.periods.into_iter().collect(),
                 seq,
@@ -2610,7 +2696,7 @@ pub fn balance_as_of_served<V: asupersync::fs::Vfs + Clone>(
             Served::Maintained(stock.served),
         )),
         Err(reason) => Ok((
-            balance_as_of(db, book, day, Some(seq))?,
+            balance_as_of_with_context(db, cx, book, day, Some(seq))?,
             Served::Literal(reason),
         )),
     }
@@ -2618,14 +2704,17 @@ pub fn balance_as_of_served<V: asupersync::fs::Vfs + Clone>(
 
 fn balance_as_of_filtered<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
+    cx: Option<&QueryCx>,
     book: &BookContext,
     day: DateDay,
     known_at: Option<CommitSeq>,
     filter: Option<&DimensionFilter>,
 ) -> Result<TrialBalance, RegisterError> {
+    report_checkpoint(cx)?;
     let seq = resolve_known_at(db, known_at)?;
     let mut periods = BTreeSet::new();
     for row in fa_journal::op_witness::vertices_at(db, seq)? {
+        report_checkpoint(cx)?;
         if row.labels.contains(&label::PERIOD) {
             let p = PeriodRow::decode(&row)?;
             if p.calendar_id == book.calendar.id && p.start <= day {
@@ -2635,9 +2724,11 @@ fn balance_as_of_filtered<V: asupersync::fs::Vfs + Clone>(
     }
     report_at(
         db,
+        cx,
         book,
         periods.into_iter().collect(),
         seq,
+        None,
         Some(day),
         &[],
         filter,
@@ -2653,6 +2744,82 @@ pub fn period_activity<V: asupersync::fs::Vfs + Clone>(
     known_at: Option<CommitSeq>,
 ) -> Result<TrialBalance, RegisterError> {
     period_activity_excluding_classes(db, book, periods, known_at, &[])
+}
+
+/// Literal period activity fold with caller query-context cancellation
+/// checkpoints (`fa-zc5w`).
+pub fn period_activity_with_context<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    cx: &QueryCx,
+    book: &BookContext,
+    periods: &[String],
+    known_at: Option<CommitSeq>,
+) -> Result<TrialBalance, RegisterError> {
+    report_checkpoint(Some(cx))?;
+    let seq = resolve_known_at(db, known_at)?;
+    let mut activity = report_at(
+        db,
+        Some(cx),
+        book,
+        select_periods(db, book, periods, seq)?,
+        seq,
+        None,
+        None,
+        &[],
+        None,
+    )?;
+    activity.activity = true;
+    Ok(activity)
+}
+
+/// Activity strictly within the half-open civil-date range `[start, end_exclusive)`
+/// with caller query-context cancellation checkpoints (`fa-zc5w`, plan §4.8).
+pub fn activity_range_with_context<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    cx: &QueryCx,
+    book: &BookContext,
+    start: DateDay,
+    end_exclusive: DateDay,
+    known_at: Option<CommitSeq>,
+) -> Result<TrialBalance, RegisterError> {
+    report_checkpoint(Some(cx))?;
+    if start >= end_exclusive {
+        return Err(RegisterError::InvalidSelection(format!(
+            "effective date range [{}..{}) must have start < end",
+            start.render(),
+            end_exclusive.render(),
+        )));
+    }
+    let last_included = end_exclusive
+        .pred()
+        .map_err(|e| KernelError::Corrupt(e.to_string()))?;
+    let seq = resolve_known_at(db, known_at)?;
+    let mut periods = BTreeSet::new();
+    for row in fa_journal::op_witness::vertices_at(db, seq)? {
+        report_checkpoint(Some(cx))?;
+        if row.labels.contains(&label::PERIOD) {
+            let period = PeriodRow::decode(&row)?;
+            if period.calendar_id == book.calendar.id
+                && period.start < end_exclusive
+                && period.end > start
+            {
+                periods.insert(period.code);
+            }
+        }
+    }
+    let mut activity = report_at(
+        db,
+        Some(cx),
+        book,
+        periods.into_iter().collect(),
+        seq,
+        Some(start),
+        Some(last_included),
+        &[],
+        None,
+    )?;
+    activity.activity = true;
+    Ok(activity)
 }
 
 /// Movement within the selected periods, excluding the named accounting
@@ -2676,9 +2843,11 @@ pub fn period_activity_excluding_classes<V: asupersync::fs::Vfs + Clone>(
     let seq = resolve_known_at(db, known_at)?;
     report_at(
         db,
+        None,
         book,
         select_periods(db, book, periods, seq)?,
         seq,
+        None,
         None,
         excluded_classes,
         None,
@@ -2708,9 +2877,11 @@ pub fn activity_as_of_excluding_classes<V: asupersync::fs::Vfs + Clone>(
     }
     let mut activity = report_at(
         db,
+        None,
         book,
         periods.into_iter().collect(),
         seq,
+        None,
         Some(day),
         excluded_classes,
         None,
@@ -2760,9 +2931,11 @@ pub fn period_activity_tagged<V: asupersync::fs::Vfs + Clone>(
     let seq = resolve_known_at(db, known_at)?;
     report_at(
         db,
+        None,
         book,
         select_periods(db, book, periods, seq)?,
         seq,
+        None,
         None,
         &[],
         Some(filter),
@@ -2777,7 +2950,7 @@ pub fn balance_as_of_tagged<V: asupersync::fs::Vfs + Clone>(
     known_at: Option<CommitSeq>,
     filter: &DimensionFilter,
 ) -> Result<TrialBalance, RegisterError> {
-    balance_as_of_filtered(db, book, day, known_at, Some(filter))
+    balance_as_of_filtered(db, None, book, day, known_at, Some(filter))
 }
 
 pub(crate) fn select_periods<V: asupersync::fs::Vfs + Clone>(
@@ -2801,15 +2974,19 @@ pub(crate) fn select_periods<V: asupersync::fs::Vfs + Clone>(
 #[allow(clippy::too_many_arguments)]
 fn report_at<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
+    cx: Option<&QueryCx>,
     book: &BookContext,
     periods: Vec<String>,
     seq: CommitSeq,
+    effective_start: Option<DateDay>,
     through: Option<DateDay>,
     excluded_classes: &[EntryClass],
     filter: Option<&DimensionFilter>,
 ) -> Result<TrialBalance, RegisterError> {
+    report_checkpoint(cx)?;
     let mut sums: BTreeMap<(VId, u32), [i128; 4]> = BTreeMap::new();
-    let entries = entries_at(db, book, seq)?;
+    let entries =
+        entries_at_counted_with_context(db, cx, book, seq, &mut EntryReadCount::default())?;
     let resolved = resolutions(&entries)?;
     let by_id: BTreeMap<_, _> = if excluded_classes.is_empty() {
         BTreeMap::new()
@@ -2820,6 +2997,7 @@ fn report_at<V: asupersync::fs::Vfs + Clone>(
             .collect()
     };
     for (vid, entry, recorded_at) in &entries {
+        report_checkpoint(cx)?;
         if entry.proposal.legs.is_empty() {
             continue;
         }
@@ -2829,9 +3007,12 @@ fn report_at<V: asupersync::fs::Vfs + Clone>(
         if pending && resolved.contains_key(vid) {
             continue;
         }
-        let selected = match through {
-            Some(day) => entry.proposal.effective_date <= day,
-            None => periods.binary_search(&entry_period(book, entry)?).is_ok(),
+        let selected = match (effective_start, through) {
+            (Some(start), Some(day)) => {
+                entry.proposal.effective_date >= start && entry.proposal.effective_date <= day
+            }
+            (None, Some(day)) => entry.proposal.effective_date <= day,
+            _ => periods.binary_search(&entry_period(book, entry)?).is_ok(),
         };
         if !selected {
             continue;
@@ -2877,7 +3058,7 @@ fn report_at<V: asupersync::fs::Vfs + Clone>(
             })?;
         }
     }
-    trial_balance_from_sums(db, sums, periods, seq, through)
+    trial_balance_from_sums(db, cx, sums, periods, seq, through)
 }
 
 /// A trial balance over per-(account, unit) column sums `[debits, credits,
@@ -2885,15 +3066,18 @@ fn report_at<V: asupersync::fs::Vfs + Clone>(
 /// the maintained read share it, so both reports follow one law.
 fn trial_balance_from_sums<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
+    cx: Option<&QueryCx>,
     sums: ColumnSums,
     periods: Vec<String>,
     seq: CommitSeq,
     through: Option<DateDay>,
 ) -> Result<TrialBalance, RegisterError> {
+    report_checkpoint(cx)?;
     let mut rows = Vec::with_capacity(sums.len());
     let mut unit_totals: BTreeMap<u32, (i128, i128)> = BTreeMap::new();
     let mut pending_unit_totals: BTreeMap<u32, (i128, i128)> = BTreeMap::new();
     for ((account, unit_id), [debits, credits, debits_pending, credits_pending]) in sums {
+        report_checkpoint(cx)?;
         let row = db.vertex_at(account, seq)?.ok_or_else(|| {
             KernelError::Corrupt(format!("missing account {account:?} at sequence {}", seq.0))
         })?;
