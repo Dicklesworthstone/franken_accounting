@@ -6,6 +6,7 @@ license-file.workspace = true
 repository.workspace = true
 description = "The dependency-free verifier (plan §13.3): its own BLAKE3, decoders for the leaf envelope and the pinned proof formats, and verification of journal-accumulator inclusion, consistency, and complete-prefix proofs against a trusted checkpoint. Depends on std alone so it can be audited in isolation and run air-gapped. Bead fa-l3c."
 publish = false
+autotests = false
 
 [[bin]]
 name = "fa-verify"
@@ -19,3 +20,91 @@ workspace = true
 # goldens. The differential against the producer and against fgdb-crypto's
 # BLAKE3 lives in fa-notary's tests, which depend on this crate — never the
 # other way round.
+
+[[test]]
+name = "access_log"
+path = "tests/access_log.rs"
+
+[[test]]
+name = "balance_expectations"
+path = "tests/balance_expectations.rs"
+
+[[test]]
+name = "cli"
+path = "tests/cli.rs"
+
+[[test]]
+name = "consolidated_suite"
+path = "tests/consolidated_suite.rs"
+
+[[test]]
+name = "document_prefix"
+path = "tests/document_prefix.rs"
+
+[[test]]
+name = "evidence_documents"
+path = "tests/evidence_documents.rs"
+
+[[test]]
+name = "evidence_inventory"
+path = "tests/evidence_inventory.rs"
+
+[[test]]
+name = "evidence_prefix"
+path = "tests/evidence_prefix.rs"
+
+[[test]]
+name = "evidence_prefix_cli"
+path = "tests/evidence_prefix_cli.rs"
+
+[[test]]
+name = "evidence_production"
+path = "tests/evidence_production.rs"
+
+[[test]]
+name = "evidence_supplements"
+path = "tests/evidence_supplements.rs"
+
+[[test]]
+name = "golden"
+path = "tests/golden.rs"
+
+[[test]]
+name = "prefix_payloads_cli"
+path = "tests/prefix_payloads_cli.rs"
+
+[[test]]
+name = "production"
+path = "tests/production.rs"
+
+[[test]]
+name = "production_balance_cli"
+path = "tests/production_balance_cli.rs"
+
+[[test]]
+name = "production_derivation"
+path = "tests/production_derivation.rs"
+
+[[test]]
+name = "regulatory"
+path = "tests/regulatory.rs"
+
+[[test]]
+name = "scope_payload_index"
+path = "tests/scope_payload_index.rs"
+
+[[test]]
+name = "witness_cli"
+path = "tests/witness_cli.rs"
+
+[[test]]
+name = "witness_incremental_index_cli"
+path = "tests/witness_incremental_index_cli.rs"
+
+[[test]]
+name = "witness_index_cli"
+path = "tests/witness_index_cli.rs"
+
+[[test]]
+name = "witness_recorded_cli"
+path = "tests/witness_recorded_cli.rs"

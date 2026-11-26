@@ -6,6 +6,7 @@ license-file.workspace = true
 repository.workspace = true
 description = "Notary (plan §13.2): the journal accumulator — a Merkle Mountain Range over domain-separated leaf envelopes of every committed entry in commit order, maintained off the posting path — journaled AccumulatorState objects chained by prev_state_oid under a CAS guard, recomputation of every state from the journal prefix (FA-INV-14), and inclusion, consistency, complete-prefix, and balance-recomputation proofs in the formats fa-verify checks. Bead fa-l3c."
 publish = false
+autotests = false
 
 [lints]
 workspace = true
@@ -31,3 +32,31 @@ fa-registers = { path = "../fa-registers", version = "=0.0.1" }
 # The golden 1.1 bundle's key registration and signed approval are built
 # with the policy codec that defines them.
 fa-policy = { path = "../fa-policy", version = "=0.0.1" }
+
+[[test]]
+name = "complete_balance"
+path = "tests/complete_balance.rs"
+
+[[test]]
+name = "consolidated_suite"
+path = "tests/consolidated_suite.rs"
+
+[[test]]
+name = "differential"
+path = "tests/differential.rs"
+
+[[test]]
+name = "golden"
+path = "tests/golden.rs"
+
+[[test]]
+name = "migration_balance"
+path = "tests/migration_balance.rs"
+
+[[test]]
+name = "notary"
+path = "tests/notary.rs"
+
+[[test]]
+name = "production_prefix"
+path = "tests/production_prefix.rs"

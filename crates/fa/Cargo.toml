@@ -6,6 +6,7 @@ license-file.workspace = true
 repository.workspace = true
 description = "FrankenAccounting — the embedded library facade: a Book over FrankenGraphDB that creates, installs a chart, opens periods, posts under the accounting laws, and refuses lawfully (plan §18.1 `fa`)."
 publish = false
+autotests = false
 
 [lints]
 workspace = true
@@ -45,3 +46,87 @@ fa-verify = { path = "../fa-verify", version = "=0.0.1" }
 
 [[example]]
 name = "open_book"
+
+[[test]]
+name = "access_accumulator"
+path = "tests/access_accumulator.rs"
+
+[[test]]
+name = "allocation_review"
+path = "tests/allocation_review.rs"
+
+[[test]]
+name = "balance_allocation"
+path = "tests/balance_allocation.rs"
+
+[[test]]
+name = "balance_allocation_review"
+path = "tests/balance_allocation_review.rs"
+
+[[test]]
+name = "cash_flow_policy"
+path = "tests/cash_flow_policy.rs"
+
+[[test]]
+name = "cash_flow_split"
+path = "tests/cash_flow_split.rs"
+
+[[test]]
+name = "close_execution"
+path = "tests/close_execution.rs"
+
+[[test]]
+name = "consolidated_suite"
+path = "tests/consolidated_suite.rs"
+
+[[test]]
+name = "cross_target_determinism"
+path = "tests/cross_target_determinism.rs"
+
+[[test]]
+name = "draft_review"
+path = "tests/draft_review.rs"
+
+[[test]]
+name = "fx"
+path = "tests/fx.rs"
+
+[[test]]
+name = "fx_revaluation"
+path = "tests/fx_revaluation.rs"
+
+[[test]]
+name = "fx_stock"
+path = "tests/fx_stock.rs"
+
+[[test]]
+name = "indirect_cash_flow"
+path = "tests/indirect_cash_flow.rs"
+
+[[test]]
+name = "metamorphic"
+path = "tests/metamorphic.rs"
+
+[[test]]
+name = "query_pipeline"
+path = "tests/query_pipeline.rs"
+
+[[test]]
+name = "read_scope_oracle"
+path = "tests/read_scope_oracle.rs"
+
+[[test]]
+name = "report_oracle"
+path = "tests/report_oracle.rs"
+
+[[test]]
+name = "restatement_case"
+path = "tests/restatement_case.rs"
+
+[[test]]
+name = "settlement_group_snapshot"
+path = "tests/settlement_group_snapshot.rs"
+
+[[test]]
+name = "statements"
+path = "tests/statements.rs"

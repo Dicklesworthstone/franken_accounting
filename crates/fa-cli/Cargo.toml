@@ -6,6 +6,7 @@ license-file.workspace = true
 repository.workspace = true
 description = "The `fa` command line (plan §15.3, Appendix D): robot mode with the event-discriminated envelope, the exit-code dictionary 0/2/3/4/5/6/7/8 (never 1), refusal objects that name the law and the fix, Levenshtein-1 verb and flag correction, no TUI. Bead fa-9xt."
 publish = false
+autotests = false
 
 [lints]
 workspace = true
@@ -44,3 +45,183 @@ fa-notary = { path = "../fa-notary", version = "=0.0.1" }
 fa-oracles = { path = "../fa-oracles", version = "=0.0.1" }
 # Integration tests exercise the standalone recipient built from this checkout.
 fa-verify = { path = "../fa-verify", version = "=0.0.1", artifact = "bin:fa-verify", lib = true }
+
+[[test]]
+name = "access_log"
+path = "tests/access_log.rs"
+
+[[test]]
+name = "allocation_dimensions"
+path = "tests/allocation_dimensions.rs"
+
+[[test]]
+name = "asset_cost"
+path = "tests/asset_cost.rs"
+
+[[test]]
+name = "authority_cli"
+path = "tests/authority_cli.rs"
+
+[[test]]
+name = "bank"
+path = "tests/bank.rs"
+
+[[test]]
+name = "cases"
+path = "tests/cases.rs"
+
+[[test]]
+name = "cases_invariance"
+path = "tests/cases_invariance.rs"
+
+[[test]]
+name = "cli"
+path = "tests/cli.rs"
+
+[[test]]
+name = "closing"
+path = "tests/closing.rs"
+
+[[test]]
+name = "consolidated_suite"
+path = "tests/consolidated_suite.rs"
+
+[[test]]
+name = "daemon_request_routing"
+path = "tests/daemon_request_routing.rs"
+
+[[test]]
+name = "daily_usage"
+path = "tests/daily_usage.rs"
+
+[[test]]
+name = "document"
+path = "tests/document.rs"
+
+[[test]]
+name = "engagement"
+path = "tests/engagement.rs"
+
+[[test]]
+name = "findings"
+path = "tests/findings.rs"
+
+[[test]]
+name = "forensic_semantics"
+path = "tests/forensic_semantics.rs"
+
+[[test]]
+name = "fx"
+path = "tests/fx.rs"
+
+[[test]]
+name = "fx_revaluation"
+path = "tests/fx_revaluation.rs"
+
+[[test]]
+name = "fx_stock"
+path = "tests/fx_stock.rs"
+
+[[test]]
+name = "intake"
+path = "tests/intake.rs"
+
+[[test]]
+name = "lease_identity"
+path = "tests/lease_identity.rs"
+
+[[test]]
+name = "legacy_migration"
+path = "tests/legacy_migration.rs"
+
+[[test]]
+name = "matching"
+path = "tests/matching.rs"
+
+[[test]]
+name = "migration_proofs"
+path = "tests/migration_proofs.rs"
+
+[[test]]
+name = "notary"
+path = "tests/notary.rs"
+
+[[test]]
+name = "operator_tokens"
+path = "tests/operator_tokens.rs"
+
+[[test]]
+name = "plans"
+path = "tests/plans.rs"
+
+[[test]]
+name = "polish_bar"
+path = "tests/polish_bar.rs"
+
+[[test]]
+name = "procedure_replay"
+path = "tests/procedure_replay.rs"
+
+[[test]]
+name = "production"
+path = "tests/production.rs"
+
+[[test]]
+name = "proofs"
+path = "tests/proofs.rs"
+
+[[test]]
+name = "read_scope"
+path = "tests/read_scope.rs"
+
+[[test]]
+name = "readme"
+path = "tests/readme.rs"
+
+[[test]]
+name = "recurring"
+path = "tests/recurring.rs"
+
+[[test]]
+name = "refusal_fixes"
+path = "tests/refusal_fixes.rs"
+
+[[test]]
+name = "rendered_reports"
+path = "tests/rendered_reports.rs"
+
+[[test]]
+name = "retained_report_storage"
+path = "tests/retained_report_storage.rs"
+
+[[test]]
+name = "robot_schema"
+path = "tests/robot_schema.rs"
+
+[[test]]
+name = "scoreboard"
+path = "tests/scoreboard.rs"
+
+[[test]]
+name = "statements"
+path = "tests/statements.rs"
+
+[[test]]
+name = "subledger"
+path = "tests/subledger.rs"
+
+[[test]]
+name = "tamper"
+path = "tests/tamper.rs"
+
+[[test]]
+name = "templates"
+path = "tests/templates.rs"
+
+[[test]]
+name = "triage"
+path = "tests/triage.rs"
+
+[[test]]
+name = "write_authority"
+path = "tests/write_authority.rs"
