@@ -21,6 +21,7 @@ fa-cli = { path = "../fa-cli", version = "=0.0.1" }
 fa-formats = { path = "../fa-formats", version = "=0.0.1" }
 fa-intents = { path = "../fa-intents", version = "=0.0.1" }
 fa-journal = { path = "../fa-journal", version = "=0.0.1" }
+fa-mcp = { path = "../fa-mcp", version = "=0.0.1" }
 fa-model = { path = "../fa-model", version = "=0.0.1" }
 fa-money = { path = "../fa-money", version = "=0.0.1" }
 fa-notary = { path = "../fa-notary", version = "=0.0.1" }

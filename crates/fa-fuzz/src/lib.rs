@@ -122,6 +122,11 @@ pub const LIVE_TARGETS: &[FuzzTarget] = &[
         description: "The Canon rule compiler (lexer, parser, unit and rounding-law checker, balance proof, IR encoder) on arbitrary UTF-8 and the IR decoder on arbitrary bytes, without panic; a compiled rule compiles identically again and its IR decodes to itself",
         run: fuzz_canon_source,
     },
+    FuzzTarget {
+        name: "mcp_args",
+        description: "MCP tool JSON argument envelopes, forbidden-argument and host-path gates, CLI argv translation, mistake detectors, and wire round-trip without panic",
+        run: fuzz_mcp_args,
+    },
 ];
 
 /// Dormant fuzz targets registered per `fa-tre` with their activating beads.
@@ -135,11 +140,6 @@ pub const DORMANT_TARGETS: &[DormantTarget] = &[
         name: "certificate",
         activating_bead: "fa-yrhb",
         description: "Dedicated report certificate fuzzer (currently covered inside payload_decoders)",
-    },
-    DormantTarget {
-        name: "mcp_args",
-        activating_bead: "fa-23r",
-        description: "MCP tool JSON argument envelope fuzzer",
     },
 ];
 
@@ -1493,6 +1493,72 @@ pub fn run_all_smoke(mutations_per_seed: usize) -> SmokeSummary {
     }
 }
 
+fn mcp_registries() -> &'static (
+    fa_mcp::registry::McpRegistry,
+    &'static fa_cli::verbs::Registry,
+) {
+    static CACHE: OnceLock<(
+        fa_mcp::registry::McpRegistry,
+        &'static fa_cli::verbs::Registry,
+    )> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let reg = fa_cli::verbs::registry().expect("embedded verbs.toml");
+        let mcp = fa_mcp::registry::McpRegistry::embedded().expect("embedded verbs.toml [mcp]");
+        (mcp, reg)
+    })
+}
+
+/// Fuzz target 14: MCP tool JSON argument envelope parser, forbidden-argument /
+/// host-path safety gates, CLI argv translation, mistake detectors, and wire
+/// JSON round-trip on arbitrary bytes/UTF-8 without panic.
+pub fn fuzz_mcp_args(bytes: &[u8]) {
+    let (mcp, reg) = mcp_registries();
+    let text = String::from_utf8_lossy(bytes);
+    if text.len() <= 4096 {
+        let _ = fa_mcp::registry::shell_split(&text);
+        let _ = mcp.calls_in_text(reg, &text);
+    }
+    let Ok(parsed) = fa_cli::json::parse(&text) else {
+        return;
+    };
+    let wire = fa_mcp::dispatch::to_wire(&parsed);
+    let _ = fa_mcp::dispatch::from_wire(&wire);
+    let _ = fa_mcp::registry::forbidden_argument(&wire);
+    let _ = fa_mcp::detect::floats(&wire);
+
+    if !mcp.tools.is_empty() {
+        let selector = usize::from(bytes.first().copied().unwrap_or(0)) % mcp.tools.len();
+        let tool = &mcp.tools[selector];
+        let _ = tool.forbidden_path_argument(&wire);
+        let _ = tool.invocation(mcp, reg, &wire);
+        let _ = fa_mcp::detect::instants(tool, &wire);
+        let _ = fa_mcp::detect::placeholders(tool, &wire);
+        // Also exercise the canonical fx_translate / tb / post tools when selected by wire_name
+        if let Some(post_tool) = mcp.tool_by_wire("fa_post_post") {
+            let _ = post_tool.forbidden_path_argument(&wire);
+            let _ = post_tool.invocation(mcp, reg, &wire);
+        }
+    }
+    if !fa_mcp::registry::MACROS.is_empty() {
+        let idx = usize::from(bytes.get(1).copied().unwrap_or(0)) % fa_mcp::registry::MACROS.len();
+        let _ = fa_mcp::registry::MACROS[idx].forbidden_path_argument(&wire);
+    }
+}
+
+/// Planted defect harness for `mcp_args`: panics if a forbidden authority
+/// argument (`grant` / `yes` / `book`) slips through JSON parsing.
+pub fn buggy_mcp_args_with_planted_forbidden_panic(bytes: &[u8]) {
+    let text = String::from_utf8_lossy(bytes);
+    if let Ok(parsed) = fa_cli::json::parse(&text) {
+        let wire = fa_mcp::dispatch::to_wire(&parsed);
+        assert!(
+            fa_mcp::registry::forbidden_argument(&wire).is_none(),
+            "planted panic on forbidden MCP authority argument"
+        );
+    }
+    fuzz_mcp_args(bytes);
+}
+
 // ---------------------------------------------------------------------------
 // Planted defect harnesses (falsifiability proof required by bead fa-tre)
 // ---------------------------------------------------------------------------
@@ -1658,12 +1724,42 @@ mod tests {
 
     #[test]
     fn dormant_targets_name_their_activating_beads() {
-        assert_eq!(DORMANT_TARGETS.len(), 3);
+        assert_eq!(DORMANT_TARGETS.len(), 2);
         for d in DORMANT_TARGETS {
             assert!(!d.name.is_empty());
             assert!(d.activating_bead.starts_with("fa-"));
             assert!(!d.description.is_empty());
         }
+    }
+
+    #[test]
+    fn planted_panic_on_forbidden_mcp_grant_is_caught_within_smoke_budget() {
+        let seeds = seeds_for_target("mcp_args");
+        let mut rng = DetRng::new(0x000f_a77e_0003);
+        let mut caught = false;
+        'outer: for seed in &seeds {
+            if std::panic::catch_unwind(|| buggy_mcp_args_with_planted_forbidden_panic(seed))
+                .is_err()
+            {
+                caught = true;
+                break;
+            }
+            for _ in 0..64 {
+                let mutated = rng.mutate_bytes(seed);
+                if std::panic::catch_unwind(|| {
+                    buggy_mcp_args_with_planted_forbidden_panic(&mutated)
+                })
+                .is_err()
+                {
+                    caught = true;
+                    break 'outer;
+                }
+            }
+        }
+        assert!(
+            caught,
+            "mcp_args smoke campaign must catch a planted panic on forbidden authority arguments"
+        );
     }
 
     #[test]

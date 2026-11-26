@@ -52,6 +52,13 @@ pub const SAMPLED: &[Sampled] = &[
         scale_flag: None,
     },
     Sampled {
+        bench_name: "balance_read_watermark",
+        workload: "balance_read_watermark",
+        counter: "entries_covered",
+        scale: Scale::Fixed(1_000),
+        scale_flag: Some("--entries"),
+    },
+    Sampled {
         bench_name: "register_rebuild_10m",
         workload: "register_rebuild",
         counter: "legs_folded",
@@ -59,11 +66,25 @@ pub const SAMPLED: &[Sampled] = &[
         scale_flag: Some("--legs"),
     },
     Sampled {
+        bench_name: "known_at_trial_balance",
+        workload: "known_at_trial_balance",
+        counter: "entries_in_prefix",
+        scale: Scale::Fixed(1_000),
+        scale_flag: Some("--entries"),
+    },
+    Sampled {
         bench_name: "bundle_production_and_verify",
         workload: "bundle_production_and_verify",
         counter: "entries_verified",
         scale: Scale::Fixed(10_000),
         scale_flag: Some("--entries"),
+    },
+    Sampled {
+        bench_name: "lantern_jet_benford",
+        workload: "lantern_jet_benford",
+        counter: "legs_scanned",
+        scale: Scale::Fixed(10_000_000),
+        scale_flag: Some("--legs"),
     },
 ];
 
@@ -134,6 +155,62 @@ pub fn run_sample(
                 samples_us.push(run.elapsed_us);
             }
             entries
+        }
+        Scale::Fixed(_) if workload == "balance_read_watermark" => {
+            let entries = args
+                .scale
+                .ok_or("balance_read_watermark needs --entries <count>")?;
+            let book =
+                crate::reads::build_watermark(entries, args.seed).map_err(|e| e.to_string())?;
+            for _ in 0..args.rounds {
+                let run = book.read_at_watermark().map_err(|e| e.to_string())?;
+                if run.entries_covered < entries {
+                    return Err(format!(
+                        "watermark read covered {} entries of {entries}; no sample is drawn from it",
+                        run.entries_covered
+                    ));
+                }
+                counted = run.entries_covered;
+                samples_us.push(run.elapsed_us);
+            }
+            entries
+        }
+        Scale::Fixed(_) if workload == "known_at_trial_balance" => {
+            let entries = args
+                .scale
+                .ok_or("known_at_trial_balance needs --entries <count>")?;
+            let book =
+                crate::reads::build_known_at(entries, args.seed).map_err(|e| e.to_string())?;
+            for _ in 0..args.rounds {
+                let run = book.read_historical().map_err(|e| e.to_string())?;
+                if run.entries_in_prefix < entries {
+                    return Err(format!(
+                        "known_at read covered {} prefix entries of {entries}; no sample is drawn from it",
+                        run.entries_in_prefix,
+                    ));
+                }
+                counted = run.entries_in_prefix;
+                samples_us.push(run.elapsed_us);
+            }
+            entries
+        }
+        Scale::Fixed(_) if workload == "lantern_jet_benford" => {
+            let legs = args
+                .scale
+                .ok_or("lantern_jet_benford needs --legs <even count>")?;
+            let book = crate::reads::build_lantern(legs, args.seed).map_err(|e| e.to_string())?;
+            for _ in 0..args.rounds {
+                let run = book.run_suite().map_err(|e| e.to_string())?;
+                if run.legs_scanned < legs {
+                    return Err(format!(
+                        "lantern_jet_benford scanned {} legs of {legs}; no sample is drawn from it",
+                        run.legs_scanned
+                    ));
+                }
+                counted = run.legs_scanned;
+                samples_us.push(run.elapsed_us);
+            }
+            legs
         }
         Scale::Fixed(_) => {
             let legs = args

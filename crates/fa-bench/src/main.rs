@@ -19,7 +19,7 @@ use fa_bench::{
 
 fn usage() {
     eprintln!(
-        "usage: fa-bench [--smoke] [--bench <name>] [--verify-manifests] [--verify-op-costs] [--json]\n       fa-bench --bench <name> --incumbent <previous fa-bench> [--worker-class <class>] [--legs|--entries <n>] [--dir <new dir>] [--rounds <n>] [--json]\n       fa-bench sample register_rebuild --legs <even count> [--rounds <n>] [--seed <n>]\n       fa-bench sample bundle_production_and_verify --entries <n> [--rounds <n>] [--seed <n>]\n       fa-bench sample single_entry_post|batched_post --dir <new dir> [--rounds <n>] [--seed <n>]"
+        "usage: fa-bench [--smoke] [--bench <name>] [--verify-manifests] [--verify-op-costs] [--json]\n       fa-bench --bench <name> --incumbent <previous fa-bench> [--worker-class <class>] [--legs|--entries <n>] [--dir <new dir>] [--rounds <n>] [--json]\n       fa-bench sample register_rebuild|lantern_jet_benford --legs <even count> [--rounds <n>] [--seed <n>]\n       fa-bench sample bundle_production_and_verify|balance_read_watermark|known_at_trial_balance --entries <n> [--rounds <n>] [--seed <n>]\n       fa-bench sample single_entry_post|batched_post --dir <new dir> [--rounds <n>] [--seed <n>]"
     );
 }
 

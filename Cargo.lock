@@ -967,6 +967,7 @@ dependencies = [
  "fa-formats",
  "fa-intents",
  "fa-journal",
+ "fa-mcp",
  "fa-model",
  "fa-money",
  "fa-notary",

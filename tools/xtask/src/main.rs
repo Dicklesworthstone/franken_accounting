@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+mod mutants;
 mod reachability;
 
 use std::collections::BTreeMap;
@@ -126,35 +127,14 @@ pub fn evaluate_workspace_mutants(
     )
 }
 
-/// Parse an execution record: one `<MUT-id> KILLED|SURVIVED|UNRUN` per line.
+/// Parse an execution record: one `<MUT-id> KILLED|SURVIVED|UNRUN` per line
+/// (with optional `log_digest=<hex>` / `row_digest=<hex>` bindings).
 fn parse_mutant_results(text: &str) -> Result<BTreeMap<String, String>, String> {
-    let mut results = BTreeMap::new();
-    for (n, line) in text
-        .lines()
-        .enumerate()
-        .filter(|(_, l)| !l.trim().is_empty())
-    {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let [id, verdict] = fields[..] else {
-            return Err(format!("xtask: results line {}: `{line}`", n + 1));
-        };
-        if !matches!(verdict, "KILLED" | "SURVIVED" | "UNRUN") {
-            return Err(format!(
-                "xtask: results line {}: verdict `{verdict}`",
-                n + 1
-            ));
-        }
-        if results
-            .insert(id.to_string(), verdict.to_string())
-            .is_some()
-        {
-            return Err(format!(
-                "xtask: results line {}: `{id}` recorded twice",
-                n + 1
-            ));
-        }
-    }
-    Ok(results)
+    let rows = mutants::parse_results_rows(text)?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, row)| (id, row.verdict))
+        .collect())
 }
 
 fn run() -> Result<(), String> {
@@ -162,6 +142,7 @@ fn run() -> Result<(), String> {
     let mut mode = "summary";
     let mut manifest_path: Option<PathBuf> = None;
     let mut results_path: Option<PathBuf> = None;
+    let mut artifact_path: Option<PathBuf> = None;
     let mut today: Option<String> = None;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -191,10 +172,16 @@ fn run() -> Result<(), String> {
                     .ok_or_else(|| "xtask: --results requires a file path".to_string())?;
                 results_path = Some(PathBuf::from(p));
             }
+            "--artifact" => {
+                let p = args
+                    .next()
+                    .ok_or_else(|| "xtask: --artifact requires a file path".to_string())?;
+                artifact_path = Some(PathBuf::from(p));
+            }
             "--json" => json = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: xtask [summary|scoreboard|mutants|reachability] [--manifest <path>] [--results <path>] [--today YYYY-MM-DD] [--json]"
+                    "Usage: xtask [summary|scoreboard|mutants|reachability] [--manifest <path>] [--results <path>] [--artifact <path>] [--today YYYY-MM-DD] [--json]"
                 );
                 return Ok(());
             }
@@ -220,6 +207,24 @@ fn run() -> Result<(), String> {
         };
         let record = fs::read_to_string(&results_path)
             .map_err(|e| format!("{}: {e}", results_path.display()))?;
+        let companion = artifact_path.or_else(|| {
+            let candidate = results_path.with_extension("toml");
+            candidate.is_file().then_some(candidate)
+        });
+        if let Some(ref art_path) = companion {
+            let artifact_text =
+                fs::read_to_string(art_path).map_err(|e| format!("{}: {e}", art_path.display()))?;
+            let ledger = MutantLedger::embedded().map_err(|e| e.to_string())?;
+            let report =
+                mutants::verify_campaign_record(Some(&root), &ledger, &record, &artifact_text)?;
+            if !report.stale_rows.is_empty() {
+                return Err(format!(
+                    "xtask mutants: stale execution record at {} for changed rows: {}",
+                    report.commit,
+                    report.stale_rows.join(", ")
+                ));
+            }
+        }
         let manifest = evaluate_workspace_mutants(&root, &parse_mutant_results(&record)?)?;
         let payload = manifest.to_json();
         if let Some(path) = manifest_path {

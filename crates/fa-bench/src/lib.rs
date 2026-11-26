@@ -23,10 +23,11 @@
 //!    checked against `registries/operation_costs.toml`.
 //!
 //! **Current §17 workload coverage (`fa-ykbp`, `fa-0hs4.27`):** `driver::SAMPLED`
-//! currently executes 4 of the 19 registered §17 workloads against a live
+//! currently executes 7 of the 19 registered §17 workloads against a live
 //! incumbent in the same invocation (`single_entry_post`, `batched_post`,
-//! `register_rebuild_10m`, and `bundle_production_and_verify`). The remaining
-//! 15 §17 benchmarks report [`BenchOutcome::Unmeasured`] with their reason
+//! `balance_read_watermark`, `register_rebuild_10m`, `known_at_trial_balance`,
+//! `bundle_production_and_verify`, and `lantern_jet_benford`). The remaining
+//! 12 §17 benchmarks report [`BenchOutcome::Unmeasured`] with their reason
 //! until their workload harnesses land at the stated scale.
 
 #![forbid(unsafe_code)]
@@ -34,6 +35,7 @@
 pub mod bundle;
 pub mod driver;
 pub mod post;
+pub mod reads;
 pub mod rebuild;
 pub mod stats;
 
