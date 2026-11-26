@@ -1657,16 +1657,19 @@ pub fn fuzz_certificate(bytes: &[u8]) {
 }
 
 /// Planted defect harness for `bundle`: panics on an unchecked prefix slice
-/// when the input starts with the `.fab` bundle prefix.
+/// when a mutated `.fab` bundle header (`u32(12) || "fa:bundle:v1"`) is
+/// truncated below 48 bytes.
 pub fn buggy_bundle_verifier_with_planted_header_unwrap(bytes: &[u8]) {
-    if bytes.starts_with(b"fa:bundle:") && bytes.len() < 48 {
+    const BUNDLE_WIRE_PREFIX: &[u8] = b"\x0c\x00\x00\x00fa:bundle:v1";
+    if bytes.starts_with(BUNDLE_WIRE_PREFIX) && bytes.len() < 48 {
         let _ = bytes.get(0..48).unwrap();
     }
     fuzz_bundle(bytes);
 }
 
-/// Planted defect harness for `certificate`: panics on an unchecked trailer
-/// slice when a certificate seed carries a mutated truncated tail.
+/// Planted defect harness for `certificate`: panics on an unchecked prefix
+/// slice when a mutated `fa:report-certificate:` payload is truncated below
+/// 64 bytes.
 pub fn buggy_certificate_decoder_with_planted_header_unwrap(bytes: &[u8]) {
     if bytes.starts_with(b"fa:report-certificate:") && bytes.len() < 64 {
         let _ = bytes.get(0..64).unwrap();
@@ -1901,14 +1904,18 @@ mod tests {
             ),
         ] {
             let seeds = seeds_for_target(target);
+            // Prove the unmutated corpus + golden seeds do not trivially trip the
+            // planted truncation panic: the mutator itself must discover it.
+            for seed in &seeds {
+                assert!(
+                    std::panic::catch_unwind(|| harness(seed)).is_ok(),
+                    "unmutated {target} seed must not trivially trigger planted truncation panic"
+                );
+            }
             let mut rng = DetRng::new(0x000f_a77e_0004);
             let mut caught = false;
             'outer: for seed in &seeds {
-                if std::panic::catch_unwind(|| harness(seed)).is_err() {
-                    caught = true;
-                    break;
-                }
-                for _ in 0..64 {
+                for _ in 0..256 {
                     let mutated = rng.mutate_bytes(seed);
                     if std::panic::catch_unwind(|| harness(&mutated)).is_err() {
                         caught = true;
@@ -1916,7 +1923,10 @@ mod tests {
                     }
                 }
             }
-            assert!(caught, "{target} smoke campaign must catch planted panic");
+            assert!(
+                caught,
+                "{target} mutator campaign must catch planted truncation panic"
+            );
         }
     }
 
