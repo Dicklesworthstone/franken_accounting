@@ -405,28 +405,64 @@ pub(crate) fn translate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         historical_oids.push(oid);
     }
 
+    if let Some(entity) = args.flag("--entity")
+        && entity.trim().is_empty()
+    {
+        return Err(usage("--entity must not be blank", TRANSLATE_USAGE));
+    }
+
     let mut equity_specs = Vec::new();
+    let mut seen_equity = BTreeSet::new();
     for value in args.flag_all("--equity-date") {
-        equity_specs.push(parse_equity_date(value, TRANSLATE_USAGE)?);
+        let (code, spec) = parse_equity_date(value, TRANSLATE_USAGE)?;
+        if !seen_equity.insert(code.clone()) {
+            return Err(usage(
+                format!("duplicate --equity-date for account `{code}`"),
+                TRANSLATE_USAGE,
+            ));
+        }
+        equity_specs.push((code, spec));
     }
     let mut dividend_specs = Vec::new();
+    let mut seen_dividends = BTreeSet::new();
     for value in args.flag_all("--dividend-account") {
-        dividend_specs.push(parse_code_date(
-            value,
-            "--dividend-account",
-            TRANSLATE_USAGE,
-        )?);
+        let (code, day) = parse_code_date(value, "--dividend-account", TRANSLATE_USAGE)?;
+        if !seen_dividends.insert(code.clone()) {
+            return Err(usage(
+                format!("duplicate --dividend-account `{code}`"),
+                TRANSLATE_USAGE,
+            ));
+        }
+        dividend_specs.push((code, day));
     }
-    let retained_codes: Vec<String> = args
-        .flag_all("--retained-earnings")
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    let mut retained_codes = Vec::new();
+    let mut seen_retained = BTreeSet::new();
+    for value in args.flag_all("--retained-earnings") {
+        if value.trim().is_empty() {
+            return Err(usage(
+                "--retained-earnings account code must not be empty",
+                TRANSLATE_USAGE,
+            ));
+        }
+        if !seen_retained.insert(value.to_string()) {
+            return Err(usage(
+                format!("duplicate --retained-earnings account `{value}`"),
+                TRANSLATE_USAGE,
+            ));
+        }
+        retained_codes.push(value.to_string());
+    }
 
     let recycle_flag = args.switch("--recycle-cta");
     let recycle_args = if recycle_flag {
         let cta_code = required(args, "--cta-account", TRANSLATE_USAGE)?.to_string();
         let disposal_code = required(args, "--disposal-account", TRANSLATE_USAGE)?.to_string();
+        if cta_code == disposal_code {
+            return Err(usage(
+                "--cta-account and --disposal-account must be distinct",
+                TRANSLATE_USAGE,
+            ));
+        }
         let key = required(args, "--key", TRANSLATE_USAGE)?.to_string();
         if key.trim().is_empty() {
             return Err(usage("--key must not be blank", TRANSLATE_USAGE));
@@ -749,28 +785,64 @@ pub(crate) fn remeasure(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         historical_oids.push(oid);
     }
 
+    if let Some(entity) = args.flag("--entity")
+        && entity.trim().is_empty()
+    {
+        return Err(usage("--entity must not be blank", REMEASURE_USAGE));
+    }
+
     let mut non_monetary_specs = Vec::new();
+    let mut seen_non_monetary = BTreeSet::new();
     for value in args.flag_all("--non-monetary") {
-        non_monetary_specs.push(parse_code_date(value, "--non-monetary", REMEASURE_USAGE)?);
+        let (code, day) = parse_code_date(value, "--non-monetary", REMEASURE_USAGE)?;
+        if !seen_non_monetary.insert(code.clone()) {
+            return Err(usage(
+                format!("duplicate --non-monetary account `{code}`"),
+                REMEASURE_USAGE,
+            ));
+        }
+        non_monetary_specs.push((code, day));
     }
     let mut historical_cost_specs = Vec::new();
+    let mut seen_hist_cost = BTreeSet::new();
     for value in args.flag_all("--historical-cost") {
-        historical_cost_specs.push(parse_code_date(
-            value,
-            "--historical-cost",
-            REMEASURE_USAGE,
-        )?);
+        let (code, day) = parse_code_date(value, "--historical-cost", REMEASURE_USAGE)?;
+        if !seen_hist_cost.insert(code.clone()) {
+            return Err(usage(
+                format!("duplicate --historical-cost account `{code}`"),
+                REMEASURE_USAGE,
+            ));
+        }
+        historical_cost_specs.push((code, day));
     }
-    let retained_codes: Vec<String> = args
-        .flag_all("--retained-earnings")
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    let mut retained_codes = Vec::new();
+    let mut seen_retained = BTreeSet::new();
+    for value in args.flag_all("--retained-earnings") {
+        if value.trim().is_empty() {
+            return Err(usage(
+                "--retained-earnings account code must not be empty",
+                REMEASURE_USAGE,
+            ));
+        }
+        if !seen_retained.insert(value.to_string()) {
+            return Err(usage(
+                format!("duplicate --retained-earnings account `{value}`"),
+                REMEASURE_USAGE,
+            ));
+        }
+        retained_codes.push(value.to_string());
+    }
 
     let plan_flag = args.switch("--plan-entry");
     let plan_args = if plan_flag {
         let adj_code = required(args, "--adjustment-account", REMEASURE_USAGE)?.to_string();
         let pnl_code = required(args, "--gain-loss-account", REMEASURE_USAGE)?.to_string();
+        if adj_code == pnl_code {
+            return Err(usage(
+                "--adjustment-account and --gain-loss-account must be distinct",
+                REMEASURE_USAGE,
+            ));
+        }
         let key = required(args, "--key", REMEASURE_USAGE)?.to_string();
         if key.trim().is_empty() {
             return Err(usage("--key must not be blank", REMEASURE_USAGE));

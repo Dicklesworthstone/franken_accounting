@@ -3364,6 +3364,229 @@ fn fx_remeasure_computes_verified_temporal_remeasurement_and_entry_plan() {
     assert!(err.render().contains("SpotClose"), "{}", err.render());
 }
 
+#[test]
+fn fx_translate_and_remeasure_refuse_malformed_flags_before_opening_book() {
+    let missing_book = PathBuf::from("/nonexistent-fa-fx-fail-fast-book-path");
+    let oid_a = format!("D:{}", "11".repeat(32));
+    let oid_b = format!("D:{}", "22".repeat(32));
+    let oid_c = format!("D:{}", "33".repeat(32));
+
+    let translate_cases: &[(&[&str], &str)] = &[
+        (
+            &[
+                "fx",
+                "translate",
+                "--period",
+                "FY2026-P01",
+                "--reporting-unit",
+                "USD",
+                "--closing-rate",
+                &oid_a,
+                "--average-rate",
+                &oid_b,
+                "--entity",
+                "   ",
+            ],
+            "--entity must not be blank",
+        ),
+        (
+            &[
+                "fx",
+                "translate",
+                "--period",
+                "FY2026-P01",
+                "--reporting-unit",
+                "USD",
+                "--closing-rate",
+                &oid_a,
+                "--average-rate",
+                &oid_b,
+                "--historical-rate",
+                &oid_c,
+                "--historical-rate",
+                &oid_c,
+            ],
+            "duplicate --historical-rate",
+        ),
+        (
+            &[
+                "fx",
+                "translate",
+                "--period",
+                "FY2026-P01",
+                "--reporting-unit",
+                "USD",
+                "--closing-rate",
+                &oid_a,
+                "--average-rate",
+                &oid_b,
+                "--retained-earnings",
+                "3200",
+                "--retained-earnings",
+                "3200",
+            ],
+            "duplicate --retained-earnings",
+        ),
+        (
+            &[
+                "fx",
+                "translate",
+                "--period",
+                "FY2026-P01",
+                "--reporting-unit",
+                "USD",
+                "--closing-rate",
+                &oid_a,
+                "--average-rate",
+                &oid_b,
+                "--recycle-cta",
+                "--cta-account",
+                "3900",
+                "--disposal-account",
+                "3900",
+                "--key",
+                "recycle-same",
+            ],
+            "must be distinct",
+        ),
+        (
+            &[
+                "fx",
+                "translate",
+                "--period",
+                "FY2026-P01",
+                "--reporting-unit",
+                "USD",
+                "--closing-rate",
+                &oid_a,
+                "--average-rate",
+                &oid_b,
+                "--recycle-cta",
+                "--cta-account",
+                "3900",
+                "--disposal-account",
+                "7900",
+                "--key",
+                "   ",
+            ],
+            "--key must not be blank",
+        ),
+    ];
+
+    for (args, expected) in translate_cases {
+        let (status, err) = run(&missing_book, args, None);
+        assert_eq!(
+            status,
+            2,
+            "expected usage exit 2 for {args:?}: {}",
+            err.render()
+        );
+        assert!(
+            err.render().contains(expected),
+            "expected `{expected}` in {}",
+            err.render()
+        );
+    }
+
+    let remeasure_cases: &[(&[&str], &str)] = &[
+        (
+            &[
+                "fx",
+                "remeasure",
+                "--period",
+                "FY2026-P01",
+                "--record-unit",
+                "EUR",
+                "--closing-rate",
+                &oid_a,
+                "--average-rate",
+                &oid_b,
+                "--entity",
+                " ",
+            ],
+            "--entity must not be blank",
+        ),
+        (
+            &[
+                "fx",
+                "remeasure",
+                "--period",
+                "FY2026-P01",
+                "--record-unit",
+                "EUR",
+                "--closing-rate",
+                &oid_a,
+                "--average-rate",
+                &oid_b,
+                "--non-monetary",
+                "1500=2026-01-01",
+                "--non-monetary",
+                "1500=2026-01-02",
+            ],
+            "duplicate --non-monetary",
+        ),
+        (
+            &[
+                "fx",
+                "remeasure",
+                "--period",
+                "FY2026-P01",
+                "--record-unit",
+                "EUR",
+                "--closing-rate",
+                &oid_a,
+                "--average-rate",
+                &oid_b,
+                "--plan-entry",
+                "--adjustment-account",
+                "1990",
+                "--gain-loss-account",
+                "1990",
+                "--key",
+                "rem-same",
+            ],
+            "must be distinct",
+        ),
+        (
+            &[
+                "fx",
+                "remeasure",
+                "--period",
+                "FY2026-P01",
+                "--record-unit",
+                "EUR",
+                "--closing-rate",
+                &oid_a,
+                "--average-rate",
+                &oid_b,
+                "--plan-entry",
+                "--adjustment-account",
+                "1990",
+                "--gain-loss-account",
+                "7800",
+                "--key",
+                "   ",
+            ],
+            "--key must not be blank",
+        ),
+    ];
+
+    for (args, expected) in remeasure_cases {
+        let (status, err) = run(&missing_book, args, None);
+        assert_eq!(
+            status,
+            2,
+            "expected usage exit 2 for {args:?}: {}",
+            err.render()
+        );
+        assert!(
+            err.render().contains(expected),
+            "expected `{expected}` in {}",
+            err.render()
+        );
+    }
+}
+
 fn head_nonce() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
