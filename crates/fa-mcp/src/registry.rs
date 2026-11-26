@@ -592,8 +592,12 @@ impl McpRegistry {
             }
         }
         let value_flags: BTreeSet<&str> = reg.value_flags().into_iter().collect();
+        let switches: BTreeSet<&str> = reg.switches().into_iter().collect();
         for h in &self.hidden_flags {
-            if !global.contains(h.as_str()) && !value_flags.contains(h.as_str()) {
+            if !global.contains(h.as_str())
+                && !value_flags.contains(h.as_str())
+                && !switches.contains(h.as_str())
+            {
                 return err(format!(
                     "hidden flag {h} is not a registered flag or switch"
                 ));

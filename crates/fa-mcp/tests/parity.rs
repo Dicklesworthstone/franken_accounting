@@ -668,12 +668,65 @@ fn fx_routes_lower_repeated_typed_destinations_and_preserve_operation_authority(
             "fa_fx_rate".to_string(),
             "fa_fx_routes".to_string(),
             "fa_fx_revalue".to_string(),
+            "fa_fx_translate".to_string(),
+            "fa_fx_remeasure".to_string(),
         ])
     );
     assert!(mcp.exposed(&[]).all(|tool| tool.cluster != "fa.fx"));
     assert_eq!(
         mcp.exposed(&["fa.fx".into()]).count(),
-        mcp.exposed(&[]).count() + 3,
+        mcp.exposed(&[]).count() + 5,
+    );
+
+    // Verify fa_fx_translate and fa_fx_remeasure lower repeated flags and require read authority.
+    let translate = mcp.tool_for("fx", Some("translate")).unwrap();
+    let t_args = json!({
+        "period": "2026-Q1",
+        "reporting_unit": "USD",
+        "closing_rate": "D:00000000000000000000000000000001",
+        "average_rate": "D:00000000000000000000000000000002",
+        "historical_rate": ["3000=D:00000000000000000000000000000003"],
+        "recycle_cta": true,
+        "cta_account": "3900",
+        "disposal_account": "4950",
+    });
+    let t_inv = translate.invocation(&mcp, reg, &t_args).unwrap();
+    let t_parsed = fa_cli::args::parse(&t_inv.argv, &reg.value_flags(), &reg.switches()).unwrap();
+    assert_eq!(t_parsed.positional, vec!["fx", "translate"]);
+    assert_eq!(t_parsed.flag("--period"), Some("2026-Q1"));
+    assert_eq!(t_parsed.flag("--reporting-unit"), Some("USD"));
+    assert!(t_parsed.switch("--recycle-cta"));
+    assert_eq!(
+        fa_cli::cli::bound_command_ops("fx", &t_parsed)
+            .unwrap()
+            .iter()
+            .map(|op| op.name())
+            .collect::<Vec<_>>(),
+        vec!["read"]
+    );
+    let remeasure = mcp.tool_for("fx", Some("remeasure")).unwrap();
+    let r_args = json!({
+        "period": "2026-Q1",
+        "record_unit": "EUR",
+        "closing_rate": "D:00000000000000000000000000000001",
+        "average_rate": "D:00000000000000000000000000000002",
+        "non_monetary": ["1500=D:00000000000000000000000000000003"],
+        "plan_entry": true,
+        "adjustment_account": "1950",
+        "gain_loss_account": "4960",
+    });
+    let r_inv = remeasure.invocation(&mcp, reg, &r_args).unwrap();
+    let r_parsed = fa_cli::args::parse(&r_inv.argv, &reg.value_flags(), &reg.switches()).unwrap();
+    assert_eq!(r_parsed.positional, vec!["fx", "remeasure"]);
+    assert_eq!(r_parsed.flag("--record-unit"), Some("EUR"));
+    assert!(r_parsed.switch("--plan-entry"));
+    assert_eq!(
+        fa_cli::cli::bound_command_ops("fx", &r_parsed)
+            .unwrap()
+            .iter()
+            .map(|op| op.name())
+            .collect::<Vec<_>>(),
+        vec!["read"]
     );
 
     let routes = mcp.tool_for("fx", Some("routes")).unwrap();

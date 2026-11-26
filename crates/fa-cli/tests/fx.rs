@@ -2851,3 +2851,520 @@ fn fx_conversion_verification_recomputes_valued_entries_and_catches_a_rewritten_
     assert!(rendered.contains(&first_vid), "{rendered}");
     assert!(rendered.contains("SpotClose"), "{rendered}");
 }
+
+/// fa-q3cx (plan §12.4, ASC 830-30 / IAS 21.39): `fa fx translate` folds a
+/// EUR-functional book directly from committed entries, translates into USD
+/// with retained PeriodClose/PeriodAverage/SpotClose Rate documents, verifies
+/// its certificate byte-for-byte, decomposes exact CTA, produces a balanced
+/// review-only CTA deconsolidation recycling proposal (`--recycle-cta`) without
+/// mutating the book, and refuses missing equity origination dates, missing
+/// SpotClose rates, and redacted Rate documents.
+#[test]
+fn fx_translate_computes_verified_current_rate_translation_cta_and_recycling_plan() {
+    let dir = std::env::temp_dir().join(format!("fa-fx-translate-cli-{}", std::process::id()));
+    let _ = std::fs::create_dir(&dir);
+    let book = dir.join(format!("book-{}", head_nonce()));
+    let units = fa_money::UnitRegistry::embedded().unwrap();
+    let keys = BookKeys::for_development(0x61);
+    let created = Book::create_dir(
+        &book,
+        keys.clone(),
+        fa_journal::BookSpec {
+            book_id: fa_model::Id128([0x61; 16]),
+            name: "Euro Sub".into(),
+            base_unit: units.lookup("EUR").unwrap(),
+            calendar: fa_time::FiscalCalendar::monthly("fiscal", 1, 1).unwrap(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        },
+        Entropy::deterministic(0x61),
+    )
+    .unwrap();
+    keys.save(&book.join("book.keys")).unwrap();
+    drop(created);
+
+    let write_file = |name: &str, content: &str| -> String {
+        let path = book.parent().unwrap().join(format!(
+            "{}-{name}",
+            book.file_name().unwrap().to_str().unwrap()
+        ));
+        std::fs::write(&path, content).unwrap();
+        path.display().to_string()
+    };
+
+    let chart = write_file(
+        "chart.json",
+        r#"{"accounts":[
+{"code":"1000","name":"EUR Cash","type":"Asset","unit":"EUR"},
+{"code":"2000","name":"EUR Debt","type":"Liability","unit":"EUR"},
+{"code":"3000","name":"EUR Share Capital","type":"Equity","unit":"EUR"},
+{"code":"3500","name":"USD CTA AOCI","type":"Equity","unit":"USD"},
+{"code":"4000","name":"EUR Revenue","type":"Revenue","unit":"EUR"},
+{"code":"5000","name":"EUR Expense","type":"Expense","unit":"EUR"},
+{"code":"7900","name":"USD Disposal Gain Loss","type":"Revenue","unit":"USD"}
+]}"#,
+    );
+    ok(&book, &["chart", "import", &chart]);
+    ok(&book, &["period", "create", "--fiscal-year", "2026"]);
+    ok(&book, &["period", "open", "FY2026-P01"]);
+
+    let ev_path = write_file("ev.txt", "Euro subsidiary transaction evidence");
+    let ev = ok(
+        &book,
+        &[
+            "document",
+            "add",
+            &ev_path,
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let ev_oid = text(data(&ev), "oid").to_string();
+
+    // Capital contribution: Dr Cash 1000 EUR, Cr Share Capital 1000 EUR on 2026-01-01
+    let cap_intent = write_file(
+        "cap.json",
+        r#"{"effective_date":"2026-01-01","idempotency_key":"cap-1","legs":[{"side":"debit","account":"1000","amount":"1000.00 EUR"},{"side":"credit","account":"3000","amount":"1000.00 EUR"}]}"#,
+    );
+    ok(
+        &book,
+        &["post", "--intent", &cap_intent, "--evidence", &ev_oid],
+    );
+
+    // Operating revenue: Dr Cash 500 EUR, Cr Revenue 500 EUR on 2026-01-15
+    let rev_intent = write_file(
+        "rev.json",
+        r#"{"effective_date":"2026-01-15","idempotency_key":"rev-1","legs":[{"side":"debit","account":"1000","amount":"500.00 EUR"},{"side":"credit","account":"4000","amount":"500.00 EUR"}]}"#,
+    );
+    ok(
+        &book,
+        &["post", "--intent", &rev_intent, "--evidence", &ev_oid],
+    );
+
+    // Operating expense: Dr Expense 200 EUR, Cr Debt 200 EUR on 2026-01-20
+    let exp_intent = write_file(
+        "exp.json",
+        r#"{"effective_date":"2026-01-20","idempotency_key":"exp-1","legs":[{"side":"debit","account":"5000","amount":"200.00 EUR"},{"side":"credit","account":"2000","amount":"200.00 EUR"}]}"#,
+    );
+    ok(
+        &book,
+        &["post", "--intent", &exp_intent, "--evidence", &ev_oid],
+    );
+    let pre_rates_seq = head(&book).to_string();
+
+    // Retain USD/EUR Rate documents: historical 1.10, average 1.15, closing 1.20
+    let add_rate = |name: &str, purpose: &str, as_of: &str, num: &str| -> String {
+        let p = write_file(
+            &format!("{name}.json"),
+            &format!(
+                r#"{{"base_unit":"USD","quote_unit":"EUR","rate_num":"{num}","rate_den":"100","rounding":"HalfEven","as_of":"{as_of}","retrieved_at_ns":1769817600000000000,"purpose":"{purpose}","source":"ecb {name}"}}"#
+            ),
+        );
+        let out = ok(&book, &["fx", "rate", "add", "--from-json", &p]);
+        format!("D:{}", text(data(&out), "oid"))
+    };
+    let hist_rate = add_rate("hist", "spot_close", "2026-01-01", "110");
+    let avg_rate = add_rate("avg", "period_average", "2026-01-31", "115");
+    let close_rate = add_rate("close", "period_close", "2026-01-31", "120");
+    let head_before = head(&book);
+
+    // Positive: translate with CTA deconsolidation recycling proposal.
+    // Cash = 1500 EUR @ 1.20 = 1800 USD; Debt = 200 EUR @ 1.20 = 240 USD => Net assets = 1560 USD.
+    // Capital = 1000 EUR @ 1.10 = 1100 USD; Net income = 300 EUR @ 1.15 = 345 USD.
+    // Non-CTA equity = 1445 USD => Ending CTA = 1560 - 1445 = 115.00 USD!
+    // Decomposition: equity spread = 1000*(1.20-1.10) = 100.00 USD; NI spread = 300*(1.20-1.15) = 15.00 USD; opening = 0.00 USD.
+    let translated = ok(
+        &book,
+        &[
+            "fx",
+            "translate",
+            "--period",
+            "FY2026-P01",
+            "--reporting-unit",
+            "USD",
+            "--closing-rate",
+            &close_rate,
+            "--average-rate",
+            &avg_rate,
+            "--historical-rate",
+            &hist_rate,
+            "--equity-date",
+            "3000=2026-01-01:current",
+            "--recycle-cta",
+            "--cta-account",
+            "3500",
+            "--disposal-account",
+            "7900",
+            "--key",
+            "recycle-p01",
+        ],
+    );
+    assert_eq!(text(&translated, "event"), "fx_translation_computed");
+    let d = data(&translated);
+    assert_eq!(d.get("verified"), Some(&Json::Bool(true)));
+    assert_eq!(text(d, "total_assets"), "1800.00 USD");
+    assert_eq!(text(d, "total_liabilities"), "240.00 USD");
+    assert_eq!(text(d, "total_contributed_equity"), "1100.00 USD");
+    assert_eq!(text(d, "translated_net_income"), "345.00 USD");
+    let cta = d.get("cta_schedule").expect("cta_schedule");
+    assert_eq!(text(cta, "opening_net_assets_retranslation"), "0.00 USD");
+    assert_eq!(text(cta, "period_net_income_spread"), "15.00 USD");
+    assert_eq!(text(cta, "equity_and_dividend_spread"), "100.00 USD");
+    assert_eq!(text(cta, "delta_cta_credit"), "115.00 USD");
+    assert_eq!(text(cta, "ending_cumulative_cta_credit"), "115.00 USD");
+    let recycling = d.get("recycling_proposal").expect("recycling_proposal");
+    assert_eq!(text(recycling, "effective_date"), "2026-01-31");
+    let legs = rows(recycling, "legs");
+    assert_eq!(legs.len(), 2);
+    assert_eq!(text(&legs[0], "account"), "3500");
+    assert_eq!(text(&legs[0], "side"), "debit");
+    assert_eq!(text(&legs[0], "amount"), "115.00 USD");
+    assert_eq!(text(&legs[1], "account"), "7900");
+    assert_eq!(text(&legs[1], "side"), "credit");
+    assert_eq!(text(&legs[1], "amount"), "115.00 USD");
+    // Review-only: book head did not advance.
+    assert_eq!(head(&book), head_before);
+
+    // Planted negative 1: omitting --equity-date for non-zero equity refuses cleanly.
+    let (status, err_eq) = run(
+        &book,
+        &[
+            "fx",
+            "translate",
+            "--period",
+            "FY2026-P01",
+            "--reporting-unit",
+            "USD",
+            "--closing-rate",
+            &close_rate,
+            "--average-rate",
+            &avg_rate,
+            "--historical-rate",
+            &hist_rate,
+        ],
+        None,
+    );
+    assert_ne!(status, 0, "{}", err_eq.render());
+    assert!(
+        err_eq.render().contains("--equity-date"),
+        "{}",
+        err_eq.render()
+    );
+
+    // Planted negative 2: omitting the historical SpotClose rate refuses with FA-REF-110.
+    let (status, err_hist) = run(
+        &book,
+        &[
+            "fx",
+            "translate",
+            "--period",
+            "FY2026-P01",
+            "--reporting-unit",
+            "USD",
+            "--closing-rate",
+            &close_rate,
+            "--average-rate",
+            &avg_rate,
+            "--equity-date",
+            "3000=2026-01-01:current",
+        ],
+        None,
+    );
+    assert_eq!(status, 3, "{}", err_hist.render());
+    assert!(
+        err_hist.render().contains("SpotClose"),
+        "{}",
+        err_hist.render()
+    );
+
+    // Planted negative 3: non-Equity account passed to --retained-earnings is refused.
+    let (status, err_re) = run(
+        &book,
+        &[
+            "fx",
+            "translate",
+            "--period",
+            "FY2026-P01",
+            "--reporting-unit",
+            "USD",
+            "--closing-rate",
+            &close_rate,
+            "--average-rate",
+            &avg_rate,
+            "--historical-rate",
+            &hist_rate,
+            "--equity-date",
+            "3000=2026-01-01:current",
+            "--retained-earnings",
+            "1000",
+        ],
+        None,
+    );
+    assert_eq!(status, 2, "{}", err_re.render());
+    assert!(
+        err_re.render().contains("not an Equity account"),
+        "{}",
+        err_re.render()
+    );
+
+    // Planted negative 4: identical --cta-account and --disposal-account refuses.
+    let (status, err_dup) = run(
+        &book,
+        &[
+            "fx",
+            "translate",
+            "--period",
+            "FY2026-P01",
+            "--reporting-unit",
+            "USD",
+            "--closing-rate",
+            &close_rate,
+            "--average-rate",
+            &avg_rate,
+            "--historical-rate",
+            &hist_rate,
+            "--equity-date",
+            "3000=2026-01-01:current",
+            "--recycle-cta",
+            "--cta-account",
+            "3500",
+            "--disposal-account",
+            "3500",
+            "--key",
+            "same-acct",
+        ],
+        None,
+    );
+    assert_eq!(status, 2, "{}", err_dup.render());
+    assert!(
+        err_dup.render().contains("must be distinct"),
+        "{}",
+        err_dup.render()
+    );
+
+    // Planted negative 5: bitemporal isolation refuses a Rate document recorded after --as-known-at.
+    let (status, err_bt) = run(
+        &book,
+        &[
+            "fx",
+            "translate",
+            "--period",
+            "FY2026-P01",
+            "--reporting-unit",
+            "USD",
+            "--closing-rate",
+            &close_rate,
+            "--average-rate",
+            &avg_rate,
+            "--historical-rate",
+            &hist_rate,
+            "--equity-date",
+            "3000=2026-01-01:current",
+            "--as-known-at",
+            &pre_rates_seq,
+        ],
+        None,
+    );
+    assert_eq!(status, 3, "{}", err_bt.render());
+    assert!(
+        err_bt
+            .render()
+            .contains("did not exist at recorded sequence"),
+        "{}",
+        err_bt.render()
+    );
+}
+
+/// fa-q3cx (plan §12.4, ASC 830-10-45-17 / IAS 21.23): `fa fx remeasure`
+/// folds foreign-currency record balances from committed entries, remeasures
+/// into the book's functional currency using monetary closing, non-monetary
+/// historical, historical-cost allocation, and flow average rates, verifies its
+/// certificate byte-for-byte, and produces a review-only remeasurement entry
+/// proposal (`--plan-entry`) without mutating the book.
+#[test]
+fn fx_remeasure_computes_verified_temporal_remeasurement_and_entry_plan() {
+    let dir = std::env::temp_dir().join(format!("fa-fx-remeasure-cli-{}", std::process::id()));
+    let _ = std::fs::create_dir(&dir);
+    let book = dir.join(format!("book-{}", head_nonce()));
+    ok(&book, &["book", "create", "--name", "Temporal Sub"]);
+
+    let write_file = |name: &str, content: &str| -> String {
+        let path = book.parent().unwrap().join(format!(
+            "{}-{name}",
+            book.file_name().unwrap().to_str().unwrap()
+        ));
+        std::fs::write(&path, content).unwrap();
+        path.display().to_string()
+    };
+
+    let chart = write_file(
+        "chart.json",
+        r#"{"accounts":[
+{"code":"1000","name":"EUR Cash","type":"Asset","unit":"EUR"},
+{"code":"1500","name":"EUR Equipment","type":"Asset","unit":"EUR"},
+{"code":"3000","name":"EUR Capital","type":"Equity","unit":"EUR"},
+{"code":"4000","name":"EUR Revenue","type":"Revenue","unit":"EUR"},
+{"code":"5100","name":"EUR Depreciation","type":"Expense","unit":"EUR"},
+{"code":"1990","name":"USD Remeasurement Adj","type":"Asset","unit":"USD"},
+{"code":"7800","name":"USD Remeasurement Gain Loss","type":"Revenue","unit":"USD"}
+]}"#,
+    );
+    ok(&book, &["chart", "import", &chart]);
+    ok(&book, &["period", "create", "--fiscal-year", "2026"]);
+    ok(&book, &["period", "open", "FY2026-P01"]);
+
+    let ev_path = write_file("ev.txt", "Temporal remeasurement evidence");
+    let ev = ok(
+        &book,
+        &[
+            "document",
+            "add",
+            &ev_path,
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let ev_oid = text(data(&ev), "oid").to_string();
+
+    let add_rate = |name: &str, purpose: &str, as_of: &str, num: &str| -> String {
+        let p = write_file(
+            &format!("{name}.json"),
+            &format!(
+                r#"{{"base_unit":"USD","quote_unit":"EUR","rate_num":"{num}","rate_den":"100","rounding":"HalfEven","as_of":"{as_of}","retrieved_at_ns":1769817600000000000,"purpose":"{purpose}","source":"ecb {name}"}}"#
+            ),
+        );
+        let out = ok(&book, &["fx", "rate", "add", "--from-json", &p]);
+        format!("D:{}", text(data(&out), "oid"))
+    };
+    let hist_rate = add_rate("hist", "spot_close", "2026-01-01", "110");
+    let avg_rate = add_rate("avg", "period_average", "2026-01-31", "115");
+    let close_rate = add_rate("close", "period_close", "2026-01-31", "120");
+    let post_rate = add_rate("post15", "spot_close", "2026-01-15", "115");
+
+    // 2026-01-01: Dr Equipment 600 EUR, Dr Cash 400 EUR, Cr Capital 1000 EUR
+    let init_intent = write_file(
+        "init.json",
+        &format!(
+            r#"{{"effective_date":"2026-01-01","idempotency_key":"rem-init","legs":[{{"side":"debit","account":"1500","amount":"600.00 EUR"}},{{"side":"debit","account":"1000","amount":"400.00 EUR"}},{{"side":"credit","account":"3000","amount":"1000.00 EUR"}}],"fx":{{"law":"SpotClose","rates":["{hist_rate}"]}}}}"#
+        ),
+    );
+    ok(
+        &book,
+        &["post", "--intent", &init_intent, "--evidence", &ev_oid],
+    );
+
+    // 2026-01-15: Dr Cash 200 EUR, Cr Revenue 200 EUR
+    let rev_intent = write_file(
+        "rev.json",
+        &format!(
+            r#"{{"effective_date":"2026-01-15","idempotency_key":"rem-rev","legs":[{{"side":"debit","account":"1000","amount":"200.00 EUR"}},{{"side":"credit","account":"4000","amount":"200.00 EUR"}}],"fx":{{"law":"SpotClose","rates":["{post_rate}"]}}}}"#
+        ),
+    );
+    ok(
+        &book,
+        &["post", "--intent", &rev_intent, "--evidence", &ev_oid],
+    );
+
+    // 2026-01-15: Dr Depreciation 100 EUR, Cr Equipment 100 EUR
+    let dep_intent = write_file(
+        "dep.json",
+        &format!(
+            r#"{{"effective_date":"2026-01-15","idempotency_key":"rem-dep","legs":[{{"side":"debit","account":"5100","amount":"100.00 EUR"}},{{"side":"credit","account":"1500","amount":"100.00 EUR"}}],"fx":{{"law":"SpotClose","rates":["{post_rate}"]}}}}"#
+        ),
+    );
+    ok(
+        &book,
+        &["post", "--intent", &dep_intent, "--evidence", &ev_oid],
+    );
+    let head_before = head(&book);
+
+    // Cash = 600 EUR @ 1.20 = 720 USD (MonetaryClosing)
+    // Equipment = 500 EUR @ 1.10 = 550 USD (NonMonetaryHistorical 2026-01-01)
+    // Capital = 1000 EUR @ 1.10 = 1100 USD (NonMonetaryHistorical 2026-01-01)
+    // Revenue = 200 EUR @ 1.15 = 230 USD (FlowAverage)
+    // Depreciation = 100 EUR @ 1.10 = 110 USD (HistoricalCostAllocation 2026-01-01)
+    // BS dr-cr = 720 + 550 - 1100 = 170 USD; pre-FX NI = 230 - 110 = 120 USD
+    // Delta remeasurement gain = 170 - 120 = +50.00 USD (credit)!
+    let remeasured = ok(
+        &book,
+        &[
+            "fx",
+            "remeasure",
+            "--period",
+            "FY2026-P01",
+            "--record-unit",
+            "EUR",
+            "--closing-rate",
+            &close_rate,
+            "--average-rate",
+            &avg_rate,
+            "--historical-rate",
+            &hist_rate,
+            "--non-monetary",
+            "1500=2026-01-01",
+            "--non-monetary",
+            "3000=2026-01-01",
+            "--historical-cost",
+            "5100=2026-01-01",
+            "--plan-entry",
+            "--adjustment-account",
+            "1990",
+            "--gain-loss-account",
+            "7800",
+            "--key",
+            "remeasure-p01",
+        ],
+    );
+    assert_eq!(text(&remeasured, "event"), "fx_remeasurement_computed");
+    let d = data(&remeasured);
+    assert_eq!(d.get("verified"), Some(&Json::Bool(true)));
+    assert_eq!(text(d, "pre_fx_net_income"), "120.00 USD");
+    assert_eq!(text(d, "delta_remeasurement_gain_credit"), "50.00 USD");
+    assert_eq!(text(d, "remeasured_net_income"), "170.00 USD");
+    let proposal = d.get("entry_proposal").expect("entry_proposal");
+    let legs = rows(proposal, "legs");
+    assert_eq!(legs.len(), 2);
+    assert_eq!(text(&legs[0], "account"), "1990");
+    assert_eq!(text(&legs[0], "side"), "debit");
+    assert_eq!(text(&legs[0], "amount"), "50.00 USD");
+    assert_eq!(text(&legs[1], "account"), "7800");
+    assert_eq!(text(&legs[1], "side"), "credit");
+    assert_eq!(text(&legs[1], "amount"), "50.00 USD");
+    assert_eq!(head(&book), head_before);
+
+    // Planted negative: missing historical SpotClose rate refuses with exit 3.
+    let (status, err) = run(
+        &book,
+        &[
+            "fx",
+            "remeasure",
+            "--period",
+            "FY2026-P01",
+            "--record-unit",
+            "EUR",
+            "--closing-rate",
+            &close_rate,
+            "--average-rate",
+            &avg_rate,
+            "--non-monetary",
+            "1500=2026-01-01",
+            "--non-monetary",
+            "3000=2026-01-01",
+            "--historical-cost",
+            "5100=2026-01-01",
+        ],
+        None,
+    );
+    assert_eq!(status, 3, "{}", err.render());
+    assert!(err.render().contains("SpotClose"), "{}", err.render());
+}
+
+fn head_nonce() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}

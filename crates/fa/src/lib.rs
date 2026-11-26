@@ -89,6 +89,7 @@ pub mod findings;
 pub mod functional_trial_balance;
 pub mod fx;
 pub mod fx_revaluation;
+pub mod fx_translation;
 pub mod general_ledger;
 pub mod indirect_cash_flow;
 pub mod intake;
@@ -328,6 +329,15 @@ pub use fx::{
 pub use fx_revaluation::{
     FxRevaluationRequest, FxRevaluationRoute, FxRevaluationRoutes, FxRevaluationRoutesRecorded,
     FxRevaluationRoutesRequest, PreparedFxRevaluation,
+};
+pub use fx_translation::{
+    CtaRecyclingPlanSpec, CtaRollForwardSchedule, EquityLayerSpec, FxRemeasurementOutcome,
+    FxRemeasurementRequest, FxTranslationOutcome, FxTranslationRequest, RemeasurementBasis,
+    RemeasurementEntryPlanSpec, RemeasurementInputLine, RemeasurementLineResult,
+    RemeasurementRunResult, TranslatedStatement, TranslationInputLine, TranslationItemKind,
+    TranslationLineResult, plan_cta_deconsolidation_recycling, plan_remeasurement_entry,
+    remeasure_temporal, translate_current_rate, verify_remeasurement_certificate,
+    verify_translation_certificate,
 };
 pub use general_ledger::{
     CASH_FLOW_FORMAT, CashFlow, CashFlowActivity, CashFlowAssignment, CashFlowDefinition,

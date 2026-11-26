@@ -39,6 +39,7 @@ mod external_subledger;
 mod finding;
 mod fx;
 mod fx_revaluation;
+mod fx_translation;
 mod intake;
 mod intake_provenance;
 mod issuance;

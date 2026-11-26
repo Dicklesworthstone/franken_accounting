@@ -119,10 +119,12 @@ pub(crate) fn fx_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ["fx", "routes", "set"] => return crate::fx_revaluation::set_routes(ctx, args),
         ["fx", "routes", "show"] => return crate::fx_revaluation::show_routes(ctx, args),
         ["fx", "revalue"] => return crate::fx_revaluation::revalue(ctx, args),
+        ["fx", "translate"] => return crate::fx_translation::translate(ctx, args),
+        ["fx", "remeasure"] => return crate::fx_translation::remeasure(ctx, args),
         ["fx", "rate", "add"] => {}
         _ => {
             return Err(usage(
-                "FX operations are rate add, routes set, routes show and revalue",
+                "FX operations are rate add, routes set, routes show, revalue, translate and remeasure",
                 RATE_USAGE,
             ));
         }

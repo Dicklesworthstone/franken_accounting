@@ -9171,6 +9171,47 @@ impl Book {
         ))
     }
 
+    /// Fold journal-derived balances and execute current-rate FX translation
+    /// (`ASC 830-30 / IAS 21.39`, plan §12.4) with immediate byte-for-byte
+    /// certificate replay and optional review-only CTA recycling proposal.
+    pub fn translate_fx_period(
+        &mut self,
+        request: &crate::FxTranslationRequest,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<crate::FxTranslationOutcome> {
+        let purposes = self.purposes();
+        let arithmetic = self.root.restrict::<asupersync::cx::cap::None>();
+        let mut budget = fa_money::rate::ArithmeticBudget::new(
+            &arithmetic,
+            fa_money::rate::BudgetLimits::uniform(1_000_000, 0),
+            4096,
+        );
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.translate_fx_period(&purposes, request, capability, &mut budget)
+        ))
+    }
+
+    /// Fold journal-derived balances and execute temporal-method FX
+    /// remeasurement (`ASC 830-10-45-17 / IAS 21.23`, plan §12.4) with
+    /// immediate byte-for-byte certificate replay and optional review-only
+    /// remeasurement entry proposal.
+    pub fn remeasure_fx_period(
+        &mut self,
+        request: &crate::FxRemeasurementRequest,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<crate::FxRemeasurementOutcome> {
+        let purposes = self.purposes();
+        let arithmetic = self.root.restrict::<asupersync::cx::cap::None>();
+        let mut budget = fa_money::rate::ArithmeticBudget::new(
+            &arithmetic,
+            fa_money::rate::BudgetLimits::uniform(1_000_000, 0),
+            4096,
+        );
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.remeasure_fx_period(&purposes, request, capability, &mut budget)
+        ))
+    }
+
     /// Install the complete effective-dated nominal-to-equity routing map.
     pub fn set_closing_routes(
         &mut self,
