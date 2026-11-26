@@ -1,22 +1,32 @@
-//! Formal-anchor hygiene checks (`fa-8x9`, plan §16.7). What they check:
+//! Formal-anchor verification checks (`fa-8x9`, `fa-09q8`, plan §6.7, §16.7).
+//! What they check:
 //! 1. `formal/lean/FrankenAccounting/RoundingLaws.lean` equals the text generated from
-//!    `registries/rounding_laws.toml`; a planted weakening of the half-ULP bound fails the diff.
-//! 2. The Lean sources contain no `sorry`/`admit` text, and the Rust implementations satisfy
+//!    `registries/rounding_laws.toml`, including executable Euclidean rounding definitions and
+//!    error-bound theorems; a planted weakening of the half-ULP bound fails the diff.
+//! 2. `formal/lean/FrankenAccounting/Period.lean` equals the text generated from
+//!    `registries/period_states.toml`; planting a non-case-bound `Locked -> Open` transition
+//!    breaks both the generated-file diff and the reachability invariant.
+//! 3. `FA-ART-LEAN-01` passes on-disk BLAKE3 + schema store verification and its kernel-queried
+//!    theorem inventory covers all 7 live Lean proof lanes (`FA-PROOF-01..07`) and `FA-INV-06.proofs`
+//!    with zero `sorry` and zero `Classical.choice`.
+//! 4. The Lean sources contain no `sorry`/`admit` text, and the Rust implementations satisfy
 //!    concrete vectors for the properties the Lean files state.
-//! 3. Each TLA+ spec in `formal/tla/` declares a specification, and an in-test Rust model of
+//! 5. Each TLA+ spec in `formal/tla/` declares a specification, and an in-test Rust model of
 //!    the two-phase hold explores its reachable states and catches a missing identity guard.
 //!
-//! Tool execution is separate (fa-2lsv). Lean builds under `formal/lean` (fa-09q8), and
-//! `scripts/check.sh --tlc-models` runs TLC and its planted faults (fa-dj6j).
-//! FA-INV-06.proofs is dormant until a real Lean build backs it. An earlier `.olean` "gate
-//! verifier" in this file returned a hard-coded pass without running any tool; it was removed.
+//! Live Lean 4 kernel execution runs via `bash scripts/check.sh --lean-proofs` (`scripts/lean_proofs.py`),
+//! and live TLC model checking runs via `scripts/check.sh --tlc-models` (`fa-dj6j`).
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeSet, VecDeque};
+use std::path::Path;
 
 use fa_money::{Amount, RoundingLaw, UnitId, largest_remainder};
 use fa_registry::Registries;
+use fa_registry::evidence_artifacts::{ArtifactWitness, EvidenceArtifacts};
+use fa_registry::g0::ProofLanes;
+use fa_registry::invariants::{Invariants, Status};
 
 const ROUNDING_LAWS_LEAN: &str =
     include_str!("../../../formal/lean/FrankenAccounting/RoundingLaws.lean");
@@ -29,21 +39,14 @@ const PERIOD_LEAN: &str = include_str!("../../../formal/lean/FrankenAccounting/P
 const BITEMPORAL_LEAN: &str =
     include_str!("../../../formal/lean/FrankenAccounting/Bitemporal.lean");
 const ESCROW_LEAN: &str = include_str!("../../../formal/lean/FrankenAccounting/Escrow.lean");
-
-const CLOSE_DAG_TLA: &str = include_str!("../../../formal/tla/CloseDagUnderCrashes.tla");
-const TWO_PHASE_TLA: &str = include_str!("../../../formal/tla/TwoPhaseWithExpiry.tla");
-const TWO_PHASE_BUGGY_TLA: &str =
-    include_str!("../../../formal/tla/TwoPhaseMissingIdentityGuard.tla");
-const DRAFT_PROMOTION_TLA: &str = include_str!("../../../formal/tla/DraftPromotionMovingTrunk.tla");
-const RESTATEMENT_TLA: &str = include_str!("../../../formal/tla/RestatementLifecycle.tla");
-const MERGE_TRAIN_TLA: &str = include_str!("../../../formal/tla/MergeTrain.tla");
+const PERIOD_STATES_TOML: &str = include_str!("../../../registries/period_states.toml");
 
 /// Generate the Lean 4 `RoundingLaws.lean` module directly from `registries/rounding_laws.toml`.
 fn generate_rounding_laws_lean(half_ulp_multiplier: u32) -> String {
     let registries = Registries::embedded().expect("embedded registries load");
     let mut out = String::new();
     out.push_str(
-        "-- GENERATED FROM registries/rounding_laws.toml BY fa-money formal_anchors generator (fa-8x9).\n\
+        "-- GENERATED FROM registries/rounding_laws.toml BY fa-money formal_anchors generator (fa-8x9, fa-09q8).\n\
          -- DO NOT EDIT BY HAND; registries/rounding_laws.toml is the single source of truth.\n\
          -- Invariant mapping: FA-INV-06 (rounding and residual bounds)\n\
          -- Evidence class: proof (Lean 4)\n\n\
@@ -82,10 +85,286 @@ fn generate_rounding_laws_lean(half_ulp_multiplier: u32) -> String {
          \x20   let r := n - q * d\n\
          \x20   q * d + r = n := by\n\
          \x20 intro r\n\
-         \x20 omega\n\n\
-         end FrankenAccounting.RoundingLaws\n"
+         \x20 omega\n\n"
     ));
+    out.push_str(
+        "/-- Executable integer division rounding for all nine registered laws over `d > 0`,\n\
+         \x20   defined via Euclidean quotient `q = Int.ediv n d` and remainder `r = Int.emod n d`\n\
+         \x20   (`d * q + r = n`, `0 ≤ r < d`). -/\n\
+         def roundDiv (law : RoundingLaw) (n d : Int) : Int :=\n\
+         \x20 let q := Int.ediv n d\n\
+         \x20 let r := Int.emod n d\n\
+         \x20 match law with\n\
+         \x20 | .HalfUp =>\n\
+         \x20     if 2 * r ≥ d then q + 1 else q\n\
+         \x20 | .HalfDown =>\n\
+         \x20     if 2 * r > d then q + 1 else q\n\
+         \x20 | .HalfEven =>\n\
+         \x20     if 2 * r > d then q + 1\n\
+         \x20     else if 2 * r < d then q\n\
+         \x20     else if Int.emod q 2 = 0 then q else q + 1\n\
+         \x20 | .HalfAwayFromZero =>\n\
+         \x20     if 2 * r > d then q + 1\n\
+         \x20     else if 2 * r < d then q\n\
+         \x20     else if n ≥ 0 then q + 1 else q\n\
+         \x20 | .HalfTowardZero =>\n\
+         \x20     if 2 * r > d then q + 1\n\
+         \x20     else if 2 * r < d then q\n\
+         \x20     else if n ≥ 0 then q else q + 1\n\
+         \x20 | .Ceiling =>\n\
+         \x20     if r = 0 then q else q + 1\n\
+         \x20 | .Floor =>\n\
+         \x20     q\n\
+         \x20 | .TowardZero =>\n\
+         \x20     if n ≥ 0 then q else if r = 0 then q else q + 1\n\
+         \x20 | .AwayFromZero =>\n\
+         \x20     if n ≥ 0 then (if r = 0 then q else q + 1) else q\n\n\
+         /-- Theorem (FA-INV-06): Every half-family law satisfies `2 * |n - roundDiv(law, n, d) * d| ≤ d`\n\
+         \x20   for all integers `n` and positive divisors `d`. -/\n\
+         theorem half_laws_satisfy_half_ulp_bound (law : RoundingLaw) (n d : Int)\n\
+         \x20   (hd : 0 < d) (hh : isHalfRounding law = true) :\n\
+         \x20   satisfiesHalfUlpBound (n - roundDiv law n d * d) d := by\n\
+         \x20 have hne : d ≠ 0 := by omega\n\
+         \x20 have hdiv : d * Int.ediv n d + Int.emod n d = n := Int.ediv_add_emod n d\n\
+         \x20 have hnn : 0 ≤ Int.emod n d := Int.emod_nonneg n hne\n\
+         \x20 have hlt : Int.emod n d < d := Int.emod_lt_of_pos n hd\n\
+         \x20 have hcomm : Int.ediv n d * d = d * Int.ediv n d := Int.mul_comm (Int.ediv n d) d\n\
+         \x20 have hplus : (Int.ediv n d + 1) * d = d * Int.ediv n d + d := by\n\
+         \x20   rw [Int.add_mul, Int.one_mul, hcomm]\n\
+         \x20 unfold satisfiesHalfUlpBound roundDiv\n\
+         \x20 refine ⟨hd, ?_⟩\n\
+         \x20 cases law <;> simp [isHalfRounding] at hh ⊢\n\
+         \x20 · split <;> omega\n\
+         \x20 · split <;> omega\n\
+         \x20 · split\n\
+         \x20   · omega\n\
+         \x20   · split\n\
+         \x20     · omega\n\
+         \x20     · split <;> omega\n\
+         \x20 · split\n\
+         \x20   · omega\n\
+         \x20   · split\n\
+         \x20     · omega\n\
+         \x20     · split <;> omega\n\
+         \x20 · split\n\
+         \x20   · omega\n\
+         \x20   · split\n\
+         \x20     · omega\n\
+         \x20     · split <;> omega\n\n\
+         /-- Theorem (FA-INV-06): Every directed law satisfies `|n - roundDiv(law, n, d) * d| < d`\n\
+         \x20   for all integers `n` and positive divisors `d`. -/\n\
+         theorem directed_laws_satisfy_directed_ulp_bound (law : RoundingLaw) (n d : Int)\n\
+         \x20   (hd : 0 < d) (hdir : isHalfRounding law = false) :\n\
+         \x20   satisfiesDirectedUlpBound (n - roundDiv law n d * d) d := by\n\
+         \x20 have hne : d ≠ 0 := by omega\n\
+         \x20 have hdiv : d * Int.ediv n d + Int.emod n d = n := Int.ediv_add_emod n d\n\
+         \x20 have hnn : 0 ≤ Int.emod n d := Int.emod_nonneg n hne\n\
+         \x20 have hlt : Int.emod n d < d := Int.emod_lt_of_pos n hd\n\
+         \x20 have hcomm : Int.ediv n d * d = d * Int.ediv n d := Int.mul_comm (Int.ediv n d) d\n\
+         \x20 have hplus : (Int.ediv n d + 1) * d = d * Int.ediv n d + d := by\n\
+         \x20   rw [Int.add_mul, Int.one_mul, hcomm]\n\
+         \x20 unfold satisfiesDirectedUlpBound roundDiv\n\
+         \x20 refine ⟨hd, ?_⟩\n\
+         \x20 cases law <;> simp [isHalfRounding] at hdir ⊢\n\
+         \x20 · split <;> omega\n\
+         \x20 · omega\n\
+         \x20 · split\n\
+         \x20   · omega\n\
+         \x20   · split <;> omega\n\
+         \x20 · split\n\
+         \x20   · split <;> omega\n\
+         \x20   · omega\n\n\
+         /-- Theorem (FA-INV-06): Exact multiples round without error under all nine laws. -/\n\
+         theorem exact_multiple_is_exact (law : RoundingLaw) (q d : Int) (hd : 0 < d) :\n\
+         \x20   roundDiv law (q * d) d = q := by\n\
+         \x20 have hne : d ≠ 0 := by omega\n\
+         \x20 have hq : Int.ediv (q * d) d = q := Int.mul_ediv_cancel q hne\n\
+         \x20 have hr : Int.emod (q * d) d = 0 := Int.mul_emod_left q d\n\
+         \x20 unfold roundDiv\n\
+         \x20 rw [hq, hr]\n\
+         \x20 cases law with\n\
+         \x20 | HalfUp => dsimp only; split <;> omega\n\
+         \x20 | HalfDown => dsimp only; split <;> omega\n\
+         \x20 | HalfEven =>\n\
+         \x20     dsimp only\n\
+         \x20     split\n\
+         \x20     · omega\n\
+         \x20     · split\n\
+         \x20       · rfl\n\
+         \x20       · omega\n\
+         \x20 | HalfAwayFromZero =>\n\
+         \x20     dsimp only\n\
+         \x20     split\n\
+         \x20     · omega\n\
+         \x20     · split\n\
+         \x20       · rfl\n\
+         \x20       · omega\n\
+         \x20 | HalfTowardZero =>\n\
+         \x20     dsimp only\n\
+         \x20     split\n\
+         \x20     · omega\n\
+         \x20     · split\n\
+         \x20       · rfl\n\
+         \x20       · omega\n\
+         \x20 | Ceiling => simp\n\
+         \x20 | Floor => rfl\n\
+         \x20 | TowardZero => dsimp only; split <;> simp\n\
+         \x20 | AwayFromZero => dsimp only; split <;> simp\n\n\
+         /-- Theorem (FA-INV-06): HalfEven breaks exact half-way ties to an even integer. -/\n\
+         theorem half_even_tie_is_even (n d : Int) (htie : 2 * Int.emod n d = d) :\n\
+         \x20   Int.emod (roundDiv .HalfEven n d) 2 = 0 := by\n\
+         \x20 unfold roundDiv\n\
+         \x20 dsimp only\n\
+         \x20 split\n\
+         \x20 · omega\n\
+         \x20 · split\n\
+         \x20   · omega\n\
+         \x20   · split\n\
+         \x20     · assumption\n\
+         \x20     · rename_i hne_even\n\
+         \x20       have hq_nn : 0 ≤ Int.emod (Int.ediv n d) 2 := Int.emod_nonneg (Int.ediv n d) (by omega)\n\
+         \x20       have hq_lt : Int.emod (Int.ediv n d) 2 < 2 := Int.emod_lt_of_pos (Int.ediv n d) (by omega)\n\
+         \x20       have hq_one : Int.emod (Int.ediv n d) 2 = 1 := by omega\n\
+         \x20       have hq_div : 2 * Int.ediv (Int.ediv n d) 2 + Int.emod (Int.ediv n d) 2 = Int.ediv n d :=\n\
+         \x20         Int.ediv_add_emod (Int.ediv n d) 2\n\
+         \x20       have heq : Int.ediv n d + 1 = (Int.ediv (Int.ediv n d) 2 + 1) * 2 := by omega\n\
+         \x20       rw [heq]\n\
+         \x20       exact Int.mul_emod_left (Int.ediv (Int.ediv n d) 2 + 1) 2\n\n\
+         end FrankenAccounting.RoundingLaws\n",
+    );
     out
+}
+
+fn lower_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(first) => first.to_lowercase().collect::<String>() + chars.as_str(),
+    }
+}
+
+/// Generate `formal/lean/FrankenAccounting/Period.lean` from `registries/period_states.toml`.
+fn generate_period_lean(period_states_toml: &str) -> (String, Vec<(String, String, bool)>) {
+    let doc = fa_registry::toml::parse(period_states_toml).expect("period_states.toml parses");
+    let states = doc
+        .arrays
+        .get("state")
+        .expect("period_states.toml [[state]]");
+    let transitions = doc
+        .arrays
+        .get("transition")
+        .expect("period_states.toml [[transition]]");
+
+    let mut out = String::new();
+    out.push_str(
+        "-- GENERATED FROM registries/period_states.toml BY fa-money formal_anchors generator (fa-8x9, fa-09q8).\n\
+         -- DO NOT EDIT BY HAND; registries/period_states.toml is the single source of truth.\n\
+         -- Invariant mapping: FA-INV-03 (period state machine & admissibility)\n\
+         -- Evidence class: proof (Lean 4)\n\n\
+         namespace FrankenAccounting.Period\n\n\
+         inductive PeriodState : Type\n",
+    );
+    for st in states {
+        let name = st.get("name").and_then(|v| v.as_str()).expect("state.name");
+        out.push_str(&format!("  | {name}\n"));
+    }
+    out.push_str(
+        "  deriving DecidableEq, Repr\n\n\
+         /-- Lawful single-step transitions of `registries/period_states.toml`, parameterized by `requiresCase`. -/\n\
+         inductive StepWithPolicy : Bool → PeriodState → PeriodState → Prop\n",
+    );
+    let mut edges = Vec::with_capacity(transitions.len());
+    for tr in transitions {
+        let action = tr
+            .get("action")
+            .and_then(|v| v.as_str())
+            .expect("transition.action");
+        let from = tr
+            .get("from")
+            .and_then(|v| v.as_str())
+            .expect("transition.from");
+        let to = tr
+            .get("to")
+            .and_then(|v| v.as_str())
+            .expect("transition.to");
+        let requires_case = tr
+            .get("requires_case")
+            .and_then(|v| v.as_bool())
+            .expect("transition.requires_case");
+        let ctor = format!("{}{from}To{to}", lower_first(action));
+        out.push_str(&format!(
+            "  | {ctor} : StepWithPolicy {requires_case} .{from} .{to}\n"
+        ));
+        edges.push((from.to_string(), to.to_string(), requires_case));
+    }
+    out.push_str(
+        "\n/-- Any lawful single-step transition (whether case-bound or ordinary). -/\n\
+         def Step (fromState toState : PeriodState) : Prop :=\n\
+         \x20 ∃ requiresCase : Bool, StepWithPolicy requiresCase fromState toState\n\n\
+         /-- Reflexive-transitive reachability using only non-case-bound transitions (`requiresCase = false`). -/\n\
+         inductive ReachableWithoutCase : PeriodState → PeriodState → Prop\n\
+         \x20 | refl (s : PeriodState) : ReachableWithoutCase s s\n\
+         \x20 | step {a b c : PeriodState} :\n\
+         \x20     StepWithPolicy false a b → ReachableWithoutCase b c → ReachableWithoutCase a c\n\n\
+         private theorem locked_is_sink_aux {a b : PeriodState}\n\
+         \x20   (h : ReachableWithoutCase a b) (ha : a = .Locked) : b = .Locked := by\n\
+         \x20 induction h with\n\
+         \x20 | refl _ => exact ha\n\
+         \x20 | step hstep _ _ =>\n\
+         \x20     subst ha\n\
+         \x20     cases hstep\n\n\
+         /-- Theorem (FA-INV-03): Once `Locked`, no sequence of non-case-bound transitions can leave `Locked`. -/\n\
+         theorem locked_is_sink_without_case (s : PeriodState)\n\
+         \x20   (h : ReachableWithoutCase .Locked s) : s = .Locked :=\n\
+         \x20 locked_is_sink_aux h rfl\n\n\
+         /-- Theorem (FA-INV-03): No path from `Locked` to `Open` exists without a case-bound `Reopen`. -/\n\
+         theorem locked_cannot_reach_open_without_case :\n\
+         \x20   ¬ ReachableWithoutCase .Locked .Open := by\n\
+         \x20 intro h\n\
+         \x20 have eq := locked_is_sink_without_case .Open h\n\
+         \x20 cases eq\n\n\
+         /-- Theorem (FA-INV-03): No path from `Locked` to `SoftClosed` exists without a case-bound `Reopen`. -/\n\
+         theorem locked_cannot_reach_softClosed_without_case :\n\
+         \x20   ¬ ReachableWithoutCase .Locked .SoftClosed := by\n\
+         \x20 intro h\n\
+         \x20 have eq := locked_is_sink_without_case .SoftClosed h\n\
+         \x20 cases eq\n\n\
+         /-- Theorem (FA-INV-03): `Future` is unreachable from any state (once opened, a period is never Future again). -/\n\
+         theorem future_unreachable_from_non_future (s : PeriodState) :\n\
+         \x20   ¬ Step s .Future := by\n\
+         \x20 intro ⟨_, h⟩\n\
+         \x20 cases h\n\n\
+         /-- Theorem (FA-INV-03): `Future` cannot jump directly to `Locked` without passing through `Open` and `Closed`. -/\n\
+         theorem no_direct_future_to_locked :\n\
+         \x20   ¬ Step .Future .Locked := by\n\
+         \x20 intro ⟨_, h⟩\n\
+         \x20 cases h\n\n\
+         /-- Theorem (FA-INV-03): `Open` cannot jump directly to `Locked` without first closing (`Closed`). -/\n\
+         theorem no_direct_open_to_locked :\n\
+         \x20   ¬ Step .Open .Locked := by\n\
+         \x20 intro ⟨_, h⟩\n\
+         \x20 cases h\n\n\
+         end FrankenAccounting.Period\n",
+    );
+    (out, edges)
+}
+
+fn can_reach_without_case(edges: &[(String, String, bool)], start: &str, target: &str) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(start.to_string());
+    queue.push_back(start.to_string());
+    while let Some(curr) = queue.pop_front() {
+        if curr == target {
+            return true;
+        }
+        for (from, to, requires_case) in edges {
+            if !requires_case && from == &curr && visited.insert(to.clone()) {
+                queue.push_back(to.clone());
+            }
+        }
+    }
+    false
 }
 
 #[test]
@@ -96,11 +375,161 @@ fn rounding_laws_toml_generates_lean_definitions_and_catches_planted_weakened_bo
         "formal/lean/FrankenAccounting/RoundingLaws.lean drifted from registries/rounding_laws.toml generator"
     );
 
-    // Planted negative (fa-8x9 acceptance): weakening the half-ULP bound to 1 ULP fails the diff.
+    // Planted negative (fa-8x9 / fa-09q8 acceptance): weakening the half-ULP bound to 1 ULP fails the diff.
     let weakened = generate_rounding_laws_lean(1);
     assert_ne!(
         weakened, ROUNDING_LAWS_LEAN,
         "weakening the half-ULP bound to 1 ULP must fail the generated-definition diff"
+    );
+}
+
+#[test]
+fn planted_period_transition_breaks_reachability() {
+    let (generated, edges) = generate_period_lean(PERIOD_STATES_TOML);
+    assert_eq!(
+        generated, PERIOD_LEAN,
+        "formal/lean/FrankenAccounting/Period.lean drifted from registries/period_states.toml generator"
+    );
+    assert!(
+        !can_reach_without_case(&edges, "Locked", "Open"),
+        "registered period_states.toml must not allow Locked -> Open without requires_case = true"
+    );
+    assert!(
+        !can_reach_without_case(&edges, "Locked", "SoftClosed"),
+        "registered period_states.toml must not allow Locked -> SoftClosed without requires_case = true"
+    );
+
+    // Planted negative (fa-09q8 acceptance): flipping Locked -> Open to requires_case = false
+    // breaks both the generated Lean file diff and the reachability invariant.
+    let needle = "action = \"Reopen\"\nfrom = \"Locked\"\nto = \"Open\"\ncapability = \"reopen\"\napprovals = 2\nrequires_case = true";
+    assert!(
+        PERIOD_STATES_TOML.contains(needle),
+        "period_states.toml missing expected Locked -> Open transition block"
+    );
+    let planted_toml = PERIOD_STATES_TOML.replacen(
+        needle,
+        "action = \"Reopen\"\nfrom = \"Locked\"\nto = \"Open\"\ncapability = \"reopen\"\napprovals = 2\nrequires_case = false",
+        1,
+    );
+    let (planted_lean, planted_edges) = generate_period_lean(&planted_toml);
+    assert_ne!(
+        planted_lean, PERIOD_LEAN,
+        "planting a non-case-bound Locked -> Open transition must fail the Period.lean generator diff"
+    );
+    assert!(
+        can_reach_without_case(&planted_edges, "Locked", "Open"),
+        "planted non-case-bound Locked -> Open transition must violate Locked->Open unreachability"
+    );
+}
+
+#[test]
+fn theorem_inventory_matches_proof_lanes() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let artifacts = EvidenceArtifacts::embedded().expect("evidence_artifacts.toml");
+    artifacts
+        .verify_store(repo_root)
+        .expect("evidence_artifacts.toml store verification must pass");
+    let lean_art = artifacts
+        .get("FA-ART-LEAN-01")
+        .expect("FA-ART-LEAN-01 must be registered");
+    let ArtifactWitness::Lean(lean) = &lean_art.witness else {
+        panic!("FA-ART-LEAN-01 must be a Lean witness");
+    };
+    assert!(
+        lean.theorem_inventory.len() >= 38,
+        "expected comprehensive Lean theorem inventory, found {}",
+        lean.theorem_inventory.len()
+    );
+    for thm in &lean.theorem_inventory {
+        assert_eq!(thm.sorry_count, 0, "theorem {} has sorry", thm.name);
+        for ax in &thm.axioms_used {
+            assert!(
+                ax != "sorryAx" && ax != "Classical.choice",
+                "theorem {} uses forbidden axiom {ax}",
+                thm.name
+            );
+        }
+    }
+
+    let invariants = Invariants::embedded().expect("invariants.toml");
+    let proof_lanes = ProofLanes::embedded(&invariants).expect("proof_lanes.toml");
+    let lean_sources = [
+        ("FrankenAccounting.Amount", AMOUNT_LEAN),
+        ("FrankenAccounting.RoundingLaws", ROUNDING_LAWS_LEAN),
+        ("FrankenAccounting.Allocation", ALLOCATION_LEAN),
+        ("FrankenAccounting.Supersession", SUPERSESSION_LEAN),
+        ("FrankenAccounting.Period", PERIOD_LEAN),
+        ("FrankenAccounting.Bitemporal", BITEMPORAL_LEAN),
+        ("FrankenAccounting.Escrow", ESCROW_LEAN),
+    ];
+
+    let live_lean_lanes: Vec<_> = proof_lanes
+        .lanes
+        .iter()
+        .filter(|l| l.engine == "lean4")
+        .collect();
+    assert_eq!(live_lean_lanes.len(), 7, "expected all 7 Lean proof lanes");
+    for lane in live_lean_lanes {
+        assert_eq!(
+            lane.status, "live",
+            "Lean proof lane {} must be live",
+            lane.id
+        );
+        assert_eq!(
+            lane.artifact.as_deref(),
+            Some("FA-ART-LEAN-01"),
+            "Lean proof lane {} must cite FA-ART-LEAN-01",
+            lane.id
+        );
+        assert!(
+            !lane.theorems.is_empty(),
+            "Lean proof lane {} must declare theorems",
+            lane.id
+        );
+        for thm_name in &lane.theorems {
+            let entry = lean
+                .theorem_inventory
+                .iter()
+                .find(|t| &t.name == thm_name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "lane {} theorem {thm_name} missing from FA-ART-LEAN-01",
+                        lane.id
+                    )
+                });
+            let short_name = thm_name.rsplit('.').next().expect("short theorem name");
+            let (_, src) = lean_sources
+                .iter()
+                .find(|(m, _)| *m == entry.module)
+                .unwrap_or_else(|| panic!("unknown Lean module {}", entry.module));
+            assert!(
+                src.contains(&format!("theorem {short_name}")),
+                "Lean source {} missing theorem declaration `{short_name}`",
+                entry.module
+            );
+        }
+    }
+
+    let inv06_proofs = invariants
+        .clauses
+        .iter()
+        .find(|c| c.invariant == "FA-INV-06" && c.id == "proofs")
+        .expect("FA-INV-06.proofs clause");
+    assert!(
+        matches!(inv06_proofs.status, Status::Live { .. }),
+        "FA-INV-06.proofs must be live"
+    );
+    assert_eq!(
+        inv06_proofs.artifact.as_deref(),
+        Some("FA-ART-LEAN-01"),
+        "FA-INV-06.proofs must cite FA-ART-LEAN-01"
+    );
+    assert!(
+        !inv06_proofs.theorems.is_empty(),
+        "FA-INV-06.proofs must list its Lean theorems"
     );
 }
 
@@ -306,3 +735,11 @@ fn tla_specs_declare_a_spec_and_the_rust_two_phase_model_catches_a_missing_ident
         .expect_err("removing identity-uniqueness guard must report double-release counterexample");
     assert!(counterexample.contains("SingleResolutionPerHold violated"));
 }
+
+const CLOSE_DAG_TLA: &str = include_str!("../../../formal/tla/CloseDagUnderCrashes.tla");
+const TWO_PHASE_TLA: &str = include_str!("../../../formal/tla/TwoPhaseWithExpiry.tla");
+const TWO_PHASE_BUGGY_TLA: &str =
+    include_str!("../../../formal/tla/TwoPhaseMissingIdentityGuard.tla");
+const DRAFT_PROMOTION_TLA: &str = include_str!("../../../formal/tla/DraftPromotionMovingTrunk.tla");
+const RESTATEMENT_TLA: &str = include_str!("../../../formal/tla/RestatementLifecycle.tla");
+const MERGE_TRAIN_TLA: &str = include_str!("../../../formal/tla/MergeTrain.tla");

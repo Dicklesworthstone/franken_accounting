@@ -1,0 +1,263 @@
+# Work-witness manifest for FA-ART-LEAN-01: Lean 4 constructive kernel proofs
+# across all 7 FrankenAccounting modules (fa-09q8, fa-vtzt). Every theorem's
+# axioms are queried directly from Lean's kernel via `#print axioms`.
+schema_version = 1
+artifact_id = "FA-ART-LEAN-01"
+kind = "lean"
+produced_by = "cargo test -p fa-money --test formal_anchors theorem_inventory_matches_proof_lanes"
+git_commit = "4f02b81c20700ee71de24410bcaa32b11d434ec5"
+lean_version = "Lean (version 4.12.0, arm64-apple-darwin23.6.0, commit dc2533473114, Release)"
+lake_manifest_sha256 = "bccf2ec97bfceba331be4ca59898588780a8cb81f654159e57b92d2fbf6fada8"
+olean_tar_sha256 = "91a91cd0878bab21981962774d6ee53b069535219eeb968b00fd9dc6c7a66fde"
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Allocation.allocateTwo_conserves_total"
+module = "FrankenAccounting.Allocation"
+sorry_count = 0
+axioms_used = ["propext", "Quot.sound"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Allocation.largestRemainder_conserves_total"
+module = "FrankenAccounting.Allocation"
+sorry_count = 0
+axioms_used = ["propext", "Quot.sound"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Allocation.floorShare_residual_bounded"
+module = "FrankenAccounting.Allocation"
+sorry_count = 0
+axioms_used = []
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Allocation.natSum_floorShares_mul_le"
+module = "FrankenAccounting.Allocation"
+sorry_count = 0
+axioms_used = ["propext"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Allocation.floorShares_sum_le_total"
+module = "FrankenAccounting.Allocation"
+sorry_count = 0
+axioms_used = ["propext", "Quot.sound"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Allocation.total_mul_lt_floorShares_plus_len_mul"
+module = "FrankenAccounting.Allocation"
+sorry_count = 0
+axioms_used = ["propext", "Quot.sound"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Allocation.remainder_lt_length"
+module = "FrankenAccounting.Allocation"
+sorry_count = 0
+axioms_used = ["propext", "Quot.sound"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Allocation.natSum_applyBumps"
+module = "FrankenAccounting.Allocation"
+sorry_count = 0
+axioms_used = ["propext"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Allocation.largestRemainder_list_conserves_total"
+module = "FrankenAccounting.Allocation"
+sorry_count = 0
+axioms_used = ["propext", "Quot.sound"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Allocation.natSum_bumpFirst"
+module = "FrankenAccounting.Allocation"
+sorry_count = 0
+axioms_used = ["propext", "Quot.sound"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Allocation.bumpFirst_conserves_total"
+module = "FrankenAccounting.Allocation"
+sorry_count = 0
+axioms_used = ["propext", "Quot.sound"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Allocation.share_within_one_unit_of_exact"
+module = "FrankenAccounting.Allocation"
+sorry_count = 0
+axioms_used = ["propext", "Quot.sound"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Allocation.bumped_nonzero_remainder_strictly_within_one_unit"
+module = "FrankenAccounting.Allocation"
+sorry_count = 0
+axioms_used = ["propext", "Quot.sound"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Amount.ExactAmount.add_assoc"
+module = "FrankenAccounting.Amount"
+sorry_count = 0
+axioms_used = ["propext"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Amount.ExactAmount.add_comm"
+module = "FrankenAccounting.Amount"
+sorry_count = 0
+axioms_used = ["propext"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Amount.ExactAmount.add_zero"
+module = "FrankenAccounting.Amount"
+sorry_count = 0
+axioms_used = ["propext"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Amount.ExactAmount.zero_add"
+module = "FrankenAccounting.Amount"
+sorry_count = 0
+axioms_used = ["propext"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Amount.ExactAmount.add_neg_cancel"
+module = "FrankenAccounting.Amount"
+sorry_count = 0
+axioms_used = ["propext"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Amount.ExactAmount.neg_add_cancel"
+module = "FrankenAccounting.Amount"
+sorry_count = 0
+axioms_used = ["propext"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Amount.checkedAdd_comm"
+module = "FrankenAccounting.Amount"
+sorry_count = 0
+axioms_used = ["propext"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Amount.checkedAdd_exact_when_some"
+module = "FrankenAccounting.Amount"
+sorry_count = 0
+axioms_used = []
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Bitemporal.knownAt_monotonic"
+module = "FrankenAccounting.Bitemporal"
+sorry_count = 0
+axioms_used = []
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Bitemporal.future_commit_invisible"
+module = "FrankenAccounting.Bitemporal"
+sorry_count = 0
+axioms_used = ["propext", "Quot.sound"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Escrow.escrow_conservation"
+module = "FrankenAccounting.Escrow"
+sorry_count = 0
+axioms_used = ["propext", "Quot.sound"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Escrow.admitHold_preserves_wellFormed"
+module = "FrankenAccounting.Escrow"
+sorry_count = 0
+axioms_used = ["propext", "Quot.sound"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Period.locked_is_sink_without_case"
+module = "FrankenAccounting.Period"
+sorry_count = 0
+axioms_used = []
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Period.locked_cannot_reach_open_without_case"
+module = "FrankenAccounting.Period"
+sorry_count = 0
+axioms_used = []
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Period.locked_cannot_reach_softClosed_without_case"
+module = "FrankenAccounting.Period"
+sorry_count = 0
+axioms_used = []
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Period.future_unreachable_from_non_future"
+module = "FrankenAccounting.Period"
+sorry_count = 0
+axioms_used = []
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Period.no_direct_future_to_locked"
+module = "FrankenAccounting.Period"
+sorry_count = 0
+axioms_used = []
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Period.no_direct_open_to_locked"
+module = "FrankenAccounting.Period"
+sorry_count = 0
+axioms_used = []
+
+[[theorem_inventory]]
+name = "FrankenAccounting.RoundingLaws.decomposition_conserves_numerator"
+module = "FrankenAccounting.RoundingLaws"
+sorry_count = 0
+axioms_used = ["propext", "Quot.sound"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.RoundingLaws.half_laws_satisfy_half_ulp_bound"
+module = "FrankenAccounting.RoundingLaws"
+sorry_count = 0
+axioms_used = ["propext", "Quot.sound"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.RoundingLaws.directed_laws_satisfy_directed_ulp_bound"
+module = "FrankenAccounting.RoundingLaws"
+sorry_count = 0
+axioms_used = ["propext", "Quot.sound"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.RoundingLaws.exact_multiple_is_exact"
+module = "FrankenAccounting.RoundingLaws"
+sorry_count = 0
+axioms_used = ["propext", "Quot.sound"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.RoundingLaws.half_even_tie_is_even"
+module = "FrankenAccounting.RoundingLaws"
+sorry_count = 0
+axioms_used = ["propext", "Quot.sound"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Supersession.reverse_preserves_balance"
+module = "FrankenAccounting.Supersession"
+sorry_count = 0
+axioms_used = []
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Supersession.exact_annihilation_net_zero"
+module = "FrankenAccounting.Supersession"
+sorry_count = 0
+axioms_used = ["propext", "Quot.sound"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Supersession.replacement_chain_equals_replacement"
+module = "FrankenAccounting.Supersession"
+sorry_count = 0
+axioms_used = ["propext", "Quot.sound"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Supersession.reclassification_zero_aggregate_net"
+module = "FrankenAccounting.Supersession"
+sorry_count = 0
+axioms_used = ["propext", "Quot.sound"]
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Supersession.reverse_of_reverse_equals_original"
+module = "FrankenAccounting.Supersession"
+sorry_count = 0
+axioms_used = []
+
+[[theorem_inventory]]
+name = "FrankenAccounting.Supersession.reverse_of_reverse_net_equals_original"
+module = "FrankenAccounting.Supersession"
+sorry_count = 0
+axioms_used = ["propext"]

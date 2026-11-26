@@ -51,4 +51,16 @@ theorem reclassification_zero_aggregate_net (reclass : EntryTotals) (h : isBalan
   unfold isBalanced at h
   omega
 
+/-- Theorem (FA-INV-08): Reversing a reversal reproduces the original entry totals identically. -/
+theorem reverse_of_reverse_equals_original (e : EntryTotals) :
+    reverseEntry (reverseEntry e) = e := by
+  cases e
+  rfl
+
+/-- Theorem (FA-INV-08): Reversal of a reversal has identical net effect `(debit - credit)` to the original. -/
+theorem reverse_of_reverse_net_equals_original (e : EntryTotals) :
+    let rr := reverseEntry (reverseEntry e)
+    rr.debits - rr.credits = e.debits - e.credits := by
+  simp [reverse_of_reverse_equals_original]
+
 end FrankenAccounting.Supersession

@@ -1991,6 +1991,7 @@ mod tests {
             open.insert(lane.owning_bead.clone());
         }
         check_open_bead_owners(&open, &unwired, &lanes).expect("all active owners accepted");
+        lanes.lanes[0].status = "dormant".into();
         lanes.lanes[0].owning_bead = "fa-8x9".into();
         open.remove("fa-8x9");
         let err = check_open_bead_owners(&open, &unwired, &lanes)
@@ -2443,6 +2444,7 @@ per_procedure_confusion = ["jet.round_amounts:90:0:0:1200"]
         // Activating a Lean proof lane (`FA-PROOF-01`) without a Lean build artifact
         // covering its theorems must fail cross-check (fa-2lsv / fa-vtzt).
         proof_lanes.lanes[0].status = "live".to_string();
+        proof_lanes.lanes[0].artifact = None;
         let err = verify_claim_artifact_cross_refs(
             &artifacts,
             &slo,

@@ -675,11 +675,16 @@ waiver = "forbidden"
 [[clause]]
 invariant = "FA-INV-06"
 id = "proofs"
-status = "dormant"
+status = "live"
 statement = "Lean lanes for rounding bounds and allocation conservation."
 evidence_class = "proof"
+checker_strength = "proof"
 first_gate = "G3"
-activating = ["fa-09q8"]
+owner = "fa-09q8"
+artifact = "FA-ART-LEAN-01"
+theorems = ["FrankenAccounting.RoundingLaws.half_laws_satisfy_half_ulp_bound", "FrankenAccounting.RoundingLaws.directed_laws_satisfy_directed_ulp_bound", "FrankenAccounting.RoundingLaws.exact_multiple_is_exact", "FrankenAccounting.RoundingLaws.half_even_tie_is_even", "FrankenAccounting.Allocation.largestRemainder_list_conserves_total", "FrankenAccounting.Allocation.bumpFirst_conserves_total", "FrankenAccounting.Allocation.remainder_lt_length", "FrankenAccounting.Allocation.share_within_one_unit_of_exact"]
+checkers = ["fa-money::tests/formal_anchors.rs::theorem_inventory_matches_proof_lanes"]
+negatives = ["fa-money::tests/formal_anchors.rs::rounding_laws_toml_generates_lean_definitions_and_catches_planted_weakened_bound", "fa-money::tests/formal_anchors.rs::planted_period_transition_breaks_reachability"]
 waiver = "forbidden"
 
 [[clause]]

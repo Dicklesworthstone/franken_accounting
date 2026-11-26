@@ -49,6 +49,7 @@
 #        bash scripts/check.sh --quick    # fmt, check, clippy, ubs (no tests, no deny)
 #        bash scripts/check.sh --bench    # smoke benchmarks + manifest/witness checks (fa-tu58)
 #        TLA2TOOLS_JAR=/path/to/tla2tools.jar bash scripts/check.sh --tlc-models  # Tier 2
+#        bash scripts/check.sh --lean-proofs                                       # Tier 2 (fa-09q8)
 #        CHECK_LOG_DIR=<dir> keeps the per-step logs somewhere other than a temp dir.
 # =============================================================================
 set -u
@@ -65,6 +66,9 @@ cd "$ROOT" || exit 1
 
 if [ "$#" -eq 1 ] && [ "$1" = "--tlc-models" ]; then
   exec python3 -B "$ROOT/scripts/tlc_models.py"
+fi
+if [ "$#" -eq 1 ] && [ "$1" = "--lean-proofs" ]; then
+  exec python3 -B "$ROOT/scripts/lean_proofs.py"
 fi
 
 QUICK=0
