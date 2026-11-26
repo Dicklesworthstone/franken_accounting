@@ -59,6 +59,13 @@ pub const SAMPLED: &[Sampled] = &[
         scale_flag: Some("--entries"),
     },
     Sampled {
+        bench_name: "trial_balance_100k",
+        workload: "trial_balance_100k",
+        counter: "accounts_covered",
+        scale: Scale::Fixed(100_000),
+        scale_flag: Some("--accounts"),
+    },
+    Sampled {
         bench_name: "register_rebuild_10m",
         workload: "register_rebuild",
         counter: "legs_folded",
@@ -66,9 +73,30 @@ pub const SAMPLED: &[Sampled] = &[
         scale_flag: Some("--legs"),
     },
     Sampled {
+        bench_name: "register_watermark_lag",
+        workload: "register_watermark_lag",
+        counter: "entries_flushed",
+        scale: Scale::Fixed(1_000),
+        scale_flag: Some("--entries"),
+    },
+    Sampled {
         bench_name: "known_at_trial_balance",
         workload: "known_at_trial_balance",
         counter: "entries_in_prefix",
+        scale: Scale::Fixed(1_000),
+        scale_flag: Some("--entries"),
+    },
+    Sampled {
+        bench_name: "close_dry_run",
+        workload: "close_dry_run",
+        counter: "entries_closed",
+        scale: Scale::Fixed(1_000),
+        scale_flag: Some("--entries"),
+    },
+    Sampled {
+        bench_name: "restatement_diff_certificate",
+        workload: "restatement_diff_certificate",
+        counter: "entries_diffed",
         scale: Scale::Fixed(1_000),
         scale_flag: Some("--entries"),
     },
@@ -84,6 +112,20 @@ pub const SAMPLED: &[Sampled] = &[
         workload: "lantern_jet_benford",
         counter: "legs_scanned",
         scale: Scale::Fixed(10_000_000),
+        scale_flag: Some("--legs"),
+    },
+    Sampled {
+        bench_name: "accumulator_checkpoint",
+        workload: "accumulator_checkpoint",
+        counter: "entries_covered",
+        scale: Scale::Fixed(1_000),
+        scale_flag: Some("--entries"),
+    },
+    Sampled {
+        bench_name: "memory_bytes_per_leg",
+        workload: "memory_bytes_per_leg",
+        counter: "legs_measured",
+        scale: Scale::Fixed(10_000),
         scale_flag: Some("--legs"),
     },
 ];
@@ -208,6 +250,118 @@ pub fn run_sample(
                     ));
                 }
                 counted = run.legs_scanned;
+                samples_us.push(run.elapsed_us);
+            }
+            legs
+        }
+        Scale::Fixed(_) if workload == "trial_balance_100k" => {
+            let accounts = args
+                .scale
+                .ok_or("trial_balance_100k needs --accounts <even count>")?;
+            let book = crate::ops::build_wide_trial_balance(accounts, args.seed)
+                .map_err(|e| e.to_string())?;
+            for _ in 0..args.rounds {
+                let run = book.read_trial_balance().map_err(|e| e.to_string())?;
+                if run.accounts_covered < accounts {
+                    return Err(format!(
+                        "trial_balance_100k covered {} accounts of {accounts}; no sample is drawn from it",
+                        run.accounts_covered
+                    ));
+                }
+                counted = run.accounts_covered;
+                samples_us.push(run.elapsed_us);
+            }
+            accounts
+        }
+        Scale::Fixed(_) if workload == "register_watermark_lag" => {
+            let entries = args
+                .scale
+                .ok_or("register_watermark_lag needs --entries <count>")?;
+            let mut book =
+                crate::ops::build_watermark_lag(entries, args.seed).map_err(|e| e.to_string())?;
+            for _ in 0..args.rounds {
+                let run = book.flush_one_round().map_err(|e| e.to_string())?;
+                if run.entries_flushed < entries {
+                    return Err(format!(
+                        "register_watermark_lag flushed {} entries of {entries}; no sample is drawn from it",
+                        run.entries_flushed
+                    ));
+                }
+                counted = run.entries_flushed;
+                samples_us.push(run.elapsed_us);
+            }
+            entries
+        }
+        Scale::Fixed(_) if workload == "close_dry_run" => {
+            let entries = args.scale.ok_or("close_dry_run needs --entries <count>")?;
+            let book =
+                crate::ops::build_close_dry_run(entries, args.seed).map_err(|e| e.to_string())?;
+            for _ in 0..args.rounds {
+                let run = book.rehearse().map_err(|e| e.to_string())?;
+                if run.entries_closed < entries {
+                    return Err(format!(
+                        "close_dry_run closed {} entries of {entries}; no sample is drawn from it",
+                        run.entries_closed
+                    ));
+                }
+                counted = run.entries_closed;
+                samples_us.push(run.elapsed_us);
+            }
+            entries
+        }
+        Scale::Fixed(_) if workload == "restatement_diff_certificate" => {
+            let entries = args
+                .scale
+                .ok_or("restatement_diff_certificate needs --entries <count>")?;
+            let book = crate::ops::build_restatement_diff(entries, args.seed)
+                .map_err(|e| e.to_string())?;
+            for _ in 0..args.rounds {
+                let run = book.certify_and_replay().map_err(|e| e.to_string())?;
+                if run.entries_diffed < entries {
+                    return Err(format!(
+                        "restatement_diff_certificate covered {} entries of {entries}; no sample is drawn from it",
+                        run.entries_diffed
+                    ));
+                }
+                counted = run.entries_diffed;
+                samples_us.push(run.elapsed_us);
+            }
+            entries
+        }
+        Scale::Fixed(_) if workload == "accumulator_checkpoint" => {
+            let entries = args
+                .scale
+                .ok_or("accumulator_checkpoint needs --entries <count>")?;
+            let mut book =
+                crate::ops::build_checkpoint(entries, args.seed).map_err(|e| e.to_string())?;
+            for _ in 0..args.rounds {
+                let run = book.checkpoint_and_verify().map_err(|e| e.to_string())?;
+                if run.entries_covered < entries {
+                    return Err(format!(
+                        "accumulator_checkpoint covered {} entries of {entries}; no sample is drawn from it",
+                        run.entries_covered
+                    ));
+                }
+                counted = run.entries_covered;
+                samples_us.push(run.elapsed_us);
+            }
+            entries
+        }
+        Scale::Fixed(_) if workload == "memory_bytes_per_leg" => {
+            let legs = args
+                .scale
+                .ok_or("memory_bytes_per_leg needs --legs <even count>")?;
+            let book =
+                crate::ops::build_leg_footprint(legs, args.seed).map_err(|e| e.to_string())?;
+            for _ in 0..args.rounds {
+                let run = book.measure().map_err(|e| e.to_string())?;
+                if run.legs_measured != legs {
+                    return Err(format!(
+                        "memory_bytes_per_leg measured {} legs of {legs}; no sample is drawn from it",
+                        run.legs_measured
+                    ));
+                }
+                counted = run.legs_measured;
                 samples_us.push(run.elapsed_us);
             }
             legs
@@ -509,8 +663,13 @@ mod tests {
             sampled("batched_post").map(|s| s.scale),
             Some(Scale::PerRound(100))
         );
-        assert!(sampled("trial_balance_100k").is_none());
+        assert_eq!(
+            sampled("trial_balance_100k").map(|s| s.scale_flag),
+            Some(Some("--accounts"))
+        );
+        assert!(sampled("endurance_sustained_post").is_none());
         assert!(sampled("no_such_bench").is_none());
+        assert_eq!(SAMPLED.len(), 13);
         // Every sampled bench has a manifest.
         let names: Vec<String> = load_embedded_manifests()
             .expect("manifests")

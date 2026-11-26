@@ -19,7 +19,7 @@ use fa_bench::{
 
 fn usage() {
     eprintln!(
-        "usage: fa-bench [--smoke] [--bench <name>] [--verify-manifests] [--verify-op-costs] [--json]\n       fa-bench --bench <name> --incumbent <previous fa-bench> [--worker-class <class>] [--legs|--entries <n>] [--dir <new dir>] [--rounds <n>] [--json]\n       fa-bench sample register_rebuild|lantern_jet_benford --legs <even count> [--rounds <n>] [--seed <n>]\n       fa-bench sample bundle_production_and_verify|balance_read_watermark|known_at_trial_balance --entries <n> [--rounds <n>] [--seed <n>]\n       fa-bench sample single_entry_post|batched_post --dir <new dir> [--rounds <n>] [--seed <n>]"
+        "usage: fa-bench [--smoke] [--bench <name>] [--verify-manifests] [--verify-op-costs] [--json]\n       fa-bench --bench <name> --incumbent <previous fa-bench> [--worker-class <class>] [--legs|--entries|--accounts <n>] [--dir <new dir>] [--rounds <n>] [--json]\n       fa-bench sample register_rebuild|lantern_jet_benford|memory_bytes_per_leg --legs <even count> [--rounds <n>] [--seed <n>]\n       fa-bench sample trial_balance_100k --accounts <even count> [--rounds <n>] [--seed <n>]\n       fa-bench sample bundle_production_and_verify|balance_read_watermark|register_watermark_lag|known_at_trial_balance|close_dry_run|restatement_diff_certificate|accumulator_checkpoint --entries <n> [--rounds <n>] [--seed <n>]\n       fa-bench sample single_entry_post|batched_post --dir <new dir> [--rounds <n>] [--seed <n>]"
     );
 }
 
@@ -52,7 +52,7 @@ fn sample(args: &[String]) -> ExitCode {
                 .map_err(|_| format!("{flag} takes a non-negative integer, not `{value}`"))
         };
         let parsed = match flag.as_str() {
-            "--legs" | "--entries" => number().map(|n| scale = Some(n)),
+            "--legs" | "--entries" | "--accounts" => number().map(|n| scale = Some(n)),
             "--rounds" => number().map(|n| rounds = n),
             "--seed" => number().map(|n| seed = n),
             "--dir" => {
@@ -60,7 +60,7 @@ fn sample(args: &[String]) -> ExitCode {
                 Ok(())
             }
             other => Err(format!(
-                "sample takes --legs, --entries, --dir, --rounds and --seed, not `{other}`"
+                "sample takes --legs, --entries, --accounts, --dir, --rounds and --seed, not `{other}`"
             )),
         };
         if let Err(why) = parsed {
@@ -109,8 +109,8 @@ fn main() -> ExitCode {
             "--json" => json = true,
             "--verify-manifests" => verify_manifests_only = true,
             "--verify-op-costs" => verify_op_costs_only = true,
-            "--bench" | "--incumbent" | "--worker-class" | "--legs" | "--entries" | "--rounds"
-            | "--dir" => {
+            "--bench" | "--incumbent" | "--worker-class" | "--legs" | "--entries"
+            | "--accounts" | "--rounds" | "--dir" => {
                 let Some(val) = args.next() else {
                     eprintln!("fa-bench: {arg} requires a value");
                     usage();
@@ -127,7 +127,7 @@ fn main() -> ExitCode {
                     "--incumbent" => incumbent = Some(val.clone()),
                     "--worker-class" => worker_class = Some(val.clone()),
                     "--dir" => dir = Some(std::path::PathBuf::from(&val)),
-                    "--legs" | "--entries" => match number() {
+                    "--legs" | "--entries" | "--accounts" => match number() {
                         Ok(n) => scale = Some(n),
                         Err(why) => {
                             eprintln!("fa-bench: {why}");

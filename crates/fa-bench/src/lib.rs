@@ -34,6 +34,7 @@
 
 pub mod bundle;
 pub mod driver;
+pub mod ops;
 pub mod post;
 pub mod reads;
 pub mod rebuild;
