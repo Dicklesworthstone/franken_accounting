@@ -64,9 +64,13 @@ fn check_options(
 }
 
 fn required<'a>(args: &'a Args, flag: &str, example: &str) -> Result<&'a str, Fail> {
-    args.flag(flag)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| usage(format!("{flag} is required"), example))
+    let Some(value) = args.flag(flag) else {
+        return Err(usage(format!("{flag} is required"), example));
+    };
+    if value.trim().is_empty() {
+        return Err(usage(format!("{flag} must not be blank"), example));
+    }
+    Ok(value)
 }
 
 fn parse_rate_oid(text: &str, flag: &str, example: &str) -> Result<Oid, Fail> {
@@ -452,6 +456,34 @@ pub(crate) fn translate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         retained_codes.push(value.to_string());
     }
+    for code in &seen_equity {
+        if seen_dividends.contains(code) {
+            return Err(usage(
+                format!(
+                    "account `{code}` cannot appear in both --equity-date and --dividend-account"
+                ),
+                TRANSLATE_USAGE,
+            ));
+        }
+        if seen_retained.contains(code) {
+            return Err(usage(
+                format!(
+                    "account `{code}` cannot appear in both --equity-date and --retained-earnings"
+                ),
+                TRANSLATE_USAGE,
+            ));
+        }
+    }
+    for code in &seen_dividends {
+        if seen_retained.contains(code) {
+            return Err(usage(
+                format!(
+                    "account `{code}` cannot appear in both --dividend-account and --retained-earnings"
+                ),
+                TRANSLATE_USAGE,
+            ));
+        }
+    }
 
     let recycle_flag = args.switch("--recycle-cta");
     let recycle_args = if recycle_flag {
@@ -464,9 +496,6 @@ pub(crate) fn translate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ));
         }
         let key = required(args, "--key", TRANSLATE_USAGE)?.to_string();
-        if key.trim().is_empty() {
-            return Err(usage("--key must not be blank", TRANSLATE_USAGE));
-        }
         Some((
             cta_code,
             disposal_code,
@@ -832,6 +861,34 @@ pub(crate) fn remeasure(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         retained_codes.push(value.to_string());
     }
+    for code in &seen_non_monetary {
+        if seen_hist_cost.contains(code) {
+            return Err(usage(
+                format!(
+                    "account `{code}` cannot appear in both --non-monetary and --historical-cost"
+                ),
+                REMEASURE_USAGE,
+            ));
+        }
+        if seen_retained.contains(code) {
+            return Err(usage(
+                format!(
+                    "account `{code}` cannot appear in both --non-monetary and --retained-earnings"
+                ),
+                REMEASURE_USAGE,
+            ));
+        }
+    }
+    for code in &seen_hist_cost {
+        if seen_retained.contains(code) {
+            return Err(usage(
+                format!(
+                    "account `{code}` cannot appear in both --historical-cost and --retained-earnings"
+                ),
+                REMEASURE_USAGE,
+            ));
+        }
+    }
 
     let plan_flag = args.switch("--plan-entry");
     let plan_args = if plan_flag {
@@ -844,9 +901,6 @@ pub(crate) fn remeasure(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ));
         }
         let key = required(args, "--key", REMEASURE_USAGE)?.to_string();
-        if key.trim().is_empty() {
-            return Err(usage("--key must not be blank", REMEASURE_USAGE));
-        }
         Some((
             adj_code,
             pnl_code,

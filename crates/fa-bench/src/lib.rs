@@ -23,12 +23,16 @@
 //!    checked against `registries/operation_costs.toml`.
 //!
 //! **Current §17 workload coverage (`fa-ykbp`, `fa-0hs4.27`):** `driver::SAMPLED`
-//! currently executes 7 of the 19 registered §17 workloads against a live
-//! incumbent in the same invocation (`single_entry_post`, `batched_post`,
-//! `balance_read_watermark`, `register_rebuild_10m`, `known_at_trial_balance`,
-//! `bundle_production_and_verify`, and `lantern_jet_benford`). The remaining
-//! 12 §17 benchmarks report [`BenchOutcome::Unmeasured`] with their reason
-//! until their workload harnesses land at the stated scale.
+//! executes all 19 of the 19 registered §17 workloads against a live incumbent
+//! in the same invocation (`single_entry_post`, `batched_post`, `bulk_migration`,
+//! `balance_read_watermark`, `trial_balance_100k`, `register_rebuild_10m`,
+//! `register_watermark_lag`, `known_at_trial_balance`, `close_dry_run`,
+//! `restatement_diff_certificate`, `bundle_production_and_verify`,
+//! `lantern_jet_benford`, `lantern_graph_trace`, `consolidation_branch`,
+//! `accumulator_checkpoint`, `cli_first_try_latency`, `mcp_tool_round_trip`,
+//! `memory_bytes_per_leg`, and `endurance_sustained_post`). Without
+//! `--incumbent <previous-release>`, every benchmark truthfully reports
+//! [`BenchOutcome::Unmeasured`] with no self-speedup timing claimed.
 
 #![forbid(unsafe_code)]
 

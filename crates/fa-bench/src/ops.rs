@@ -817,11 +817,8 @@ impl CheckpointBook {
 // FA-BENCH-18: memory_bytes_per_leg
 // ---------------------------------------------------------------------------
 
-/// Fixed serialized size of one `(account, unit, debits, credits)` register cell.
-const REGISTER_CELL_BYTES: u64 = 16 + 4 + 16 + 16;
-
 /// One timed live-book leg footprint measurement across stored `Entry` wire
-/// payloads, maintained register cells, and signed accumulator state.
+/// payloads, serialized maintained trial-balance bytes, and signed accumulator state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LegFootprintSample {
     pub elapsed_us: u64,
@@ -918,9 +915,8 @@ impl LegFootprintBook {
             .book
             .trial_balance(&self.ledger.periods)
             .map_err(exec)?;
-        let register_cell_bytes = u64::try_from(tb.rows.len())
-            .map_err(exec)?
-            .saturating_mul(REGISTER_CELL_BYTES);
+        let register_cell_bytes =
+            u64::try_from(tb.canonical_bytes().map_err(exec)?.len()).map_err(exec)?;
         let total_bytes = entry_payload_bytes
             .checked_add(register_cell_bytes)
             .and_then(|v| v.checked_add(self.checkpoint_bytes))

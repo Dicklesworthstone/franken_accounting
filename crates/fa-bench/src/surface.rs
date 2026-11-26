@@ -56,6 +56,70 @@ use crate::rebuild::{Ledger, exec, spec};
 /// Entries committed per sustained endurance round (`FA-BENCH-19`).
 pub const ENDURANCE_BATCH_ENTRIES: u64 = 10;
 
+/// Maximum legs packed into one `EntryClass::MIGRATION` chunk (`FA-BENCH-03`,
+/// matching `counting_unit = "chunk_1000_legs"` in `registries/slo.toml`).
+pub const MIGRATION_CHUNK_LEGS: u64 = 1_000;
+
+fn unique_bench_dir(tag: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "fa-bench-{tag}-{}-{nanos}-{seq}",
+        std::process::id()
+    ))
+}
+
+/// Owns a unique scratch directory created under `std::env::temp_dir()` and
+/// removes it on drop so surface benchmark runs do not leak `/tmp` books.
+struct BenchDir(PathBuf);
+
+impl Drop for BenchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn build_posted_dir_book(tag: &str, seed: u8) -> Result<(BenchDir, PathBuf), BenchError> {
+    let dir = BenchDir(unique_bench_dir(tag));
+    let book_id = Id128([seed; 16]);
+    let (spec, usd) = spec(book_id, "Bench Surface Read Book")?;
+    let keys = BookKeys::for_development(seed);
+    let book = Book::create_dir(
+        &dir.0,
+        keys.clone(),
+        spec,
+        Entropy::deterministic(u64::from(seed)),
+    )
+    .map_err(exec)?;
+    let keys_path = dir.0.join("book.keys");
+    keys.save(&keys_path).map_err(exec)?;
+    let mut ledger = Ledger::prepare(book, book_id, usd, u64::from(seed))?;
+    let members = (0..12_u64)
+        .map(|i| ledger.entry(tag, i))
+        .collect::<Result<Vec<_>, _>>()?;
+    let batch = PostBatch::new(format!("bench:{tag}-init").into_bytes(), members).map_err(exec)?;
+    ledger
+        .book
+        .post_batch(batch, &ledger.post)
+        .map_err(exec)?
+        .map_err(|r| exec(r.message))?;
+    let operator = principal_vid("operator");
+    let maintain = Capability::embedded(operator, &["read", "verify", "maintain"]).map_err(exec)?;
+    for period in &ledger.periods {
+        ledger
+            .book
+            .advance_registers(operator, &maintain, period)
+            .map_err(exec)?
+            .map_err(|r| exec(r.message))?;
+    }
+    drop(ledger);
+    Ok((dir, keys_path))
+}
+
 fn micros(start: Instant) -> Result<u64, BenchError> {
     u64::try_from(start.elapsed().as_micros()).map_err(exec)
 }
@@ -203,17 +267,19 @@ impl BulkMigrationBench {
             .map_err(exec)?
             .map_err(|r| exec(r.message))?;
 
-        let chunks = self.legs / 2;
+        let total_pairs = self.legs / 2;
+        let pairs_per_chunk = MIGRATION_CHUNK_LEGS / 2;
+        let expected_chunks = total_pairs.div_ceil(pairs_per_chunk);
         let mut state = self.seed ^ round.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let mut chunk_amounts = Vec::with_capacity(usize::try_from(chunks).map_err(exec)?);
+        let mut pair_amounts = Vec::with_capacity(usize::try_from(total_pairs).map_err(exec)?);
         let mut total_cents = 0i128;
-        for _ in 0..chunks {
+        for _ in 0..total_pairs {
             state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
             let cents = 100 + i128::from(state % 100_000);
             total_cents = total_cents
                 .checked_add(cents)
                 .ok_or_else(|| BenchError::Execution("bulk_migration total overflow".into()))?;
-            chunk_amounts.push(cents);
+            pair_amounts.push(cents);
         }
 
         let evidence = Document {
@@ -285,13 +351,24 @@ impl BulkMigrationBench {
         .map_err(|r| exec(r.message))?;
 
         let mut legs_migrated = 0u64;
-        for (i, cents) in chunk_amounts.into_iter().enumerate() {
-            let legs = vec![
-                LegPayload::simple(Side::Debit, cash, Amount::new(usd, cents)),
-                LegPayload::simple(Side::Credit, equity, Amount::new(usd, cents)),
-            ];
+        let chunk_size = usize::try_from(pairs_per_chunk).map_err(exec)?;
+        for (i, group) in pair_amounts.chunks(chunk_size).enumerate() {
+            let mut legs = Vec::with_capacity(group.len() * 2);
+            for &cents in group {
+                legs.push(LegPayload::simple(
+                    Side::Debit,
+                    cash,
+                    Amount::new(usd, cents),
+                ));
+                legs.push(LegPayload::simple(
+                    Side::Credit,
+                    equity,
+                    Amount::new(usd, cents),
+                ));
+            }
+            let chunk_legs = u64::try_from(legs.len()).map_err(exec)?;
             let source_id = book
-                .seal_text(&format!("legacy-row-{round}-{i}"))
+                .seal_text(&format!("legacy-chunk-{round}-{i}"))
                 .map_err(exec)?;
             let proposal = EntryPayload {
                 schema_minor: 0,
@@ -337,7 +414,7 @@ impl BulkMigrationBench {
             })
             .map_err(exec)?
             .map_err(|r| exec(r.message))?;
-            legs_migrated += 2;
+            legs_migrated += chunk_legs;
         }
 
         let run = book
@@ -372,9 +449,9 @@ impl BulkMigrationBench {
 
         let elapsed_us = micros(start)?;
         let chunks_tied = u64::try_from(tie.chunks.len()).map_err(exec)?;
-        if legs_migrated != self.legs || chunks_tied != chunks {
+        if legs_migrated != self.legs || chunks_tied != expected_chunks {
             return Err(BenchError::Execution(format!(
-                "bulk_migration witness mismatch: legs={legs_migrated}/{}, chunks={chunks_tied}/{chunks}",
+                "bulk_migration witness mismatch: legs={legs_migrated}/{}, chunks={chunks_tied}/{expected_chunks}",
                 self.legs
             )));
         }
@@ -914,6 +991,7 @@ pub struct CliLatencyBench {
     invocations: u64,
     authority: LaunchAuthority,
     argv: Vec<String>,
+    _dir: BenchDir,
 }
 
 pub fn build_cli_latency(invocations: u64) -> Result<CliLatencyBench, BenchError> {
@@ -922,18 +1000,20 @@ pub fn build_cli_latency(invocations: u64) -> Result<CliLatencyBench, BenchError
             "cli_first_try_latency needs at least 1 invocation".into(),
         ));
     }
+    let (book_dir, keys_path) = build_posted_dir_book("cli-triage", 79)?;
     let authority = LaunchAuthority::new(
-        PathBuf::from("/unused-bench-cli-book"),
-        None,
+        book_dir.0.clone(),
+        Some(keys_path),
         "bench-cli-agent",
         LaunchProfile::Agent,
-        &[],
+        &["read"],
     )
     .map_err(exec)?;
     Ok(CliLatencyBench {
         invocations,
         authority,
-        argv: vec!["capabilities".into(), "--json".into()],
+        argv: vec!["triage".into(), "--json".into()],
+        _dir: book_dir,
     })
 }
 
@@ -951,18 +1031,20 @@ impl CliLatencyBench {
                 fa_cli::entry::fa_with_authority(&self.argv, files, &self.authority, true);
             if exit != 0 {
                 return Err(BenchError::Execution(format!(
-                    "cli_first_try_latency exited {exit}: {}",
+                    "cli_first_try_latency triage exited {exit}: {}",
                     out.stderr
                 )));
             }
-            let mut saw_line = false;
+            let mut saw_triage = false;
             for line in out.stdout.lines() {
-                reg.check_line(line).map_err(exec)?;
-                saw_line = true;
+                let event = reg.check_line(line).map_err(exec)?;
+                if event == "book_triage" {
+                    saw_triage = true;
+                }
             }
-            if !saw_line {
+            if !saw_triage {
                 return Err(BenchError::Execution(
-                    "cli_first_try_latency emitted no robot JSON line".into(),
+                    "cli_first_try_latency emitted no book_triage robot event".into(),
                 ));
             }
             completed += 1;
@@ -979,7 +1061,8 @@ impl CliLatencyBench {
 // FA-BENCH-17: mcp_tool_round_trip
 // ---------------------------------------------------------------------------
 
-/// One timed batch of real read-class `fa_mcp::dispatch::run` tool dispatches.
+/// One timed batch of real read-class `fa_mcp::dispatch::run` tool dispatches
+/// (`fa_read_trial_balance` against a posted directory book).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct McpRoundTripSample {
     pub elapsed_us: u64,
@@ -990,6 +1073,7 @@ pub struct McpRoundTripBench {
     calls: u64,
     authority: LaunchAuthority,
     invocation: fa_mcp::registry::Invocation,
+    _dir: BenchDir,
 }
 
 pub fn build_mcp_round_trip(calls: u64) -> Result<McpRoundTripBench, BenchError> {
@@ -998,29 +1082,30 @@ pub fn build_mcp_round_trip(calls: u64) -> Result<McpRoundTripBench, BenchError>
             "mcp_tool_round_trip needs at least 1 call".into(),
         ));
     }
+    let (book_dir, keys_path) = build_posted_dir_book("mcp-read", 83)?;
     let reg = fa_cli::verbs::registry().map_err(exec)?;
     let mcp = McpRegistry::embedded().map_err(exec)?;
     let tool = mcp
-        .tool_by_wire("fa_orient_capabilities")
-        .or_else(|| mcp.tools.iter().find(|t| t.verb == "capabilities"))
-        .ok_or_else(|| BenchError::Execution("missing fa_orient_capabilities MCP tool".into()))?;
-    let empty_args = fa_mcp::dispatch::parse_wire_json("{}")
-        .ok_or_else(|| BenchError::Execution("empty JSON object".into()))?;
+        .tool_by_wire("fa_read_trial_balance")
+        .ok_or_else(|| BenchError::Execution("missing fa_read_trial_balance MCP tool".into()))?;
+    let tb_args = fa_mcp::dispatch::parse_wire_json("{\"period\":\"FY2026-P01\"}")
+        .ok_or_else(|| BenchError::Execution("valid JSON object".into()))?;
     let invocation = tool
-        .invocation(&mcp, reg, &empty_args)
+        .invocation(&mcp, reg, &tb_args)
         .map_err(|e| exec(format!("{e:?}")))?;
     let authority = LaunchAuthority::new(
-        PathBuf::from("/unused-bench-mcp-book"),
-        None,
+        book_dir.0.clone(),
+        Some(keys_path),
         "bench-mcp-agent",
         LaunchProfile::Agent,
-        &[],
+        &["read"],
     )
     .map_err(exec)?;
     Ok(McpRoundTripBench {
         calls,
         authority,
         invocation,
+        _dir: book_dir,
     })
 }
 
@@ -1032,11 +1117,16 @@ impl McpRoundTripBench {
         for _ in 0..self.calls {
             let reply =
                 fa_mcp::dispatch::run(reg, &self.invocation, &self.authority).map_err(exec)?;
-            if reply.exit != 0 || reply.error().is_some() || reply.lines.is_empty() {
+            if reply.exit != 0 || reply.error().is_some() {
                 return Err(BenchError::Execution(format!(
                     "mcp_tool_round_trip failed with exit {}: {}",
                     reply.exit, reply.stderr
                 )));
+            }
+            if !reply.lines.iter().any(|l| l.event == "trial_balance") {
+                return Err(BenchError::Execution(
+                    "mcp_tool_round_trip emitted no trial_balance event".into(),
+                ));
             }
             completed += 1;
         }
@@ -1178,10 +1268,10 @@ mod tests {
 
     #[test]
     fn six_remaining_section_17_workloads_verify_exact_witnesses() {
-        let mut mig = build_bulk_migration(8, 42).expect("build bulk migration");
+        let mut mig = build_bulk_migration(1_004, 42).expect("build bulk migration");
         let r_mig = mig.run_round().expect("run bulk migration");
-        assert_eq!(r_mig.legs_migrated, 8);
-        assert_eq!(r_mig.chunks_tied, 4);
+        assert_eq!(r_mig.legs_migrated, 1_004);
+        assert_eq!(r_mig.chunks_tied, 2);
 
         let gt = build_graph_trace(12, 42).expect("build graph trace");
         let r_gt = gt.run_trace().expect("run graph trace");
