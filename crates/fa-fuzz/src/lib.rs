@@ -124,24 +124,24 @@ pub const LIVE_TARGETS: &[FuzzTarget] = &[
     },
     FuzzTarget {
         name: "mcp_args",
-        description: "MCP tool JSON argument envelopes, forbidden-argument and host-path gates, CLI argv translation, mistake detectors, and wire round-trip without panic",
+        description: "MCP tool JSON argument envelopes, forbidden-argument and host-path gates, CLI argv translation, mistake detectors (including floats), and wire round-trip without panic",
         run: fuzz_mcp_args,
+    },
+    FuzzTarget {
+        name: "bundle",
+        description: "Dedicated .fab evidence and report bundle verifier (bundle + detached receipt + checkpoint + report container decoding) without panic",
+        run: fuzz_bundle,
+    },
+    FuzzTarget {
+        name: "certificate",
+        description: "Dedicated canonical report/plan/diff certificate decoder with decode-encode-decode fixed-point invariant and expected-digest verification without panic",
+        run: fuzz_certificate,
     },
 ];
 
 /// Dormant fuzz targets registered per `fa-tre` with their activating beads.
-pub const DORMANT_TARGETS: &[DormantTarget] = &[
-    DormantTarget {
-        name: "bundle",
-        activating_bead: "fa-yrhb",
-        description: "Dedicated .fab bundle container fuzzer (currently covered inside fa_verify_inputs)",
-    },
-    DormantTarget {
-        name: "certificate",
-        activating_bead: "fa-yrhb",
-        description: "Dedicated report certificate fuzzer (currently covered inside payload_decoders)",
-    },
-];
+/// All 16 planned fuzz targets are now live.
+pub const DORMANT_TARGETS: &[DormantTarget] = &[];
 
 /// Summary of a smoke run across one or all targets.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1346,6 +1346,15 @@ pub fn seeds_for_target(target_name: &str) -> Vec<Vec<u8>> {
                     .to_vec(),
             );
         }
+        "bundle" => {
+            seeds.push(g.bundle_bytes.clone());
+            seeds.push(g.receipt_bytes.clone());
+        }
+        "certificate" => {
+            seeds.push(g.report_cert_bytes.clone());
+            seeds.push(g.scenario_diff_cert_bytes.clone());
+            seeds.push(g.plan_bytes.clone());
+        }
         _ => {}
     }
     seeds
@@ -1509,8 +1518,8 @@ fn mcp_registries() -> &'static (
 }
 
 /// Fuzz target 14: MCP tool JSON argument envelope parser, forbidden-argument /
-/// host-path safety gates, CLI argv translation, mistake detectors, and wire
-/// JSON round-trip on arbitrary bytes/UTF-8 without panic.
+/// host-path safety gates, CLI argv translation, mistake detectors (including
+/// floating-point rejection on real wire JSON), and wire round-trip without panic.
 pub fn fuzz_mcp_args(bytes: &[u8]) {
     let (mcp, reg) = mcp_registries();
     let text = String::from_utf8_lossy(bytes);
@@ -1518,11 +1527,18 @@ pub fn fuzz_mcp_args(bytes: &[u8]) {
         let _ = fa_mcp::registry::shell_split(&text);
         let _ = mcp.calls_in_text(reg, &text);
     }
-    let Ok(parsed) = fa_cli::json::parse(&text) else {
-        return;
+    let wire = match fa_mcp::dispatch::parse_wire_json(&text) {
+        Some(v) => v,
+        None => {
+            let Ok(parsed) = fa_cli::json::parse(&text) else {
+                return;
+            };
+            fa_mcp::dispatch::to_wire(&parsed)
+        }
     };
-    let wire = fa_mcp::dispatch::to_wire(&parsed);
-    let _ = fa_mcp::dispatch::from_wire(&wire);
+    if let Some(cli_json) = fa_mcp::dispatch::from_wire(&wire) {
+        let _ = fa_mcp::dispatch::to_wire(&cli_json);
+    }
     let _ = fa_mcp::registry::forbidden_argument(&wire);
     let _ = fa_mcp::detect::floats(&wire);
 
@@ -1533,7 +1549,6 @@ pub fn fuzz_mcp_args(bytes: &[u8]) {
         let _ = tool.invocation(mcp, reg, &wire);
         let _ = fa_mcp::detect::instants(tool, &wire);
         let _ = fa_mcp::detect::placeholders(tool, &wire);
-        // Also exercise the canonical fx_translate / tb / post tools when selected by wire_name
         if let Some(post_tool) = mcp.tool_by_wire("fa_post_post") {
             let _ = post_tool.forbidden_path_argument(&wire);
             let _ = post_tool.invocation(mcp, reg, &wire);
@@ -1545,12 +1560,125 @@ pub fn fuzz_mcp_args(bytes: &[u8]) {
     }
 }
 
+/// Fuzz target 15: dedicated `.fab` evidence and report bundle container verifier
+/// across standalone bundles, detached receipts, and recipient-pinned checkpoints.
+pub fn fuzz_bundle(bytes: &[u8]) {
+    let golden = golden_seeds();
+    let keys = [golden.public_key];
+    let _ = fa_verify::verify_bundle(bytes, &keys, None);
+    let _ = fa_verify::verify_bundle(bytes, &keys, Some(&golden.receipt_bytes));
+    let _ = fa_verify::verify_bundle(&golden.bundle_bytes, &keys, Some(bytes));
+    let _ = fa_verify::report::verify_report(bytes, &keys, None, None);
+    let _ = fa_verify::report::verify_report(
+        bytes,
+        &keys,
+        Some(&golden.verify_checkpoint),
+        Some(&golden.receipt_bytes),
+    );
+    if bytes.len() >= 2 {
+        let split = (bytes[0] as usize) % bytes.len();
+        let (left, right) = bytes.split_at(split);
+        let _ = fa_verify::verify_bundle(left, &keys, Some(right));
+        let _ = fa_verify::report::verify_report(left, &keys, None, Some(right));
+    }
+}
+
+/// Fuzz target 16: dedicated canonical certificate decoder across all report,
+/// plan, aging, cash-flow, roll-forward, statement-diff, and scenario-diff
+/// certificate families, asserting decode-encode-decode fixed point without panic.
+pub fn fuzz_certificate(bytes: &[u8]) {
+    let golden = golden_seeds();
+    let keys = [golden.public_key];
+    if let Ok(cert) = PlanCertificate::decode(bytes)
+        && let Ok(re) = cert.canonical_bytes()
+    {
+        assert_eq!(
+            PlanCertificate::decode(&re).expect("re-decode PlanCertificate"),
+            cert
+        );
+    }
+    if let Ok(cert) = ReportCertificate::decode(bytes)
+        && let Ok(re) = cert.canonical_bytes()
+    {
+        assert_eq!(ReportCertificate::decode(&re), Ok(cert));
+    }
+    if let Ok(cert) = SummaryCertificate::decode(bytes)
+        && let Ok(re) = cert.canonical_bytes()
+    {
+        assert_eq!(SummaryCertificate::decode(&re), Ok(cert));
+    }
+    if let Ok(cert) = fa::QueryCertificate::decode(bytes)
+        && let Ok(re) = cert.canonical_bytes()
+    {
+        assert_eq!(fa::QueryCertificate::decode(&re), Ok(cert));
+    }
+    if let Ok(cert) = RollForwardCertificate::decode(bytes)
+        && let Ok(re) = cert.canonical_bytes()
+    {
+        assert_eq!(RollForwardCertificate::decode(&re), Ok(cert));
+    }
+    if let Ok(cert) = AgingCertificate::decode(bytes)
+        && let Ok(re) = cert.canonical_bytes()
+    {
+        assert_eq!(AgingCertificate::decode(&re), Ok(cert));
+    }
+    if let Ok(cert) = AgingReconciliationCertificate::decode(bytes)
+        && let Ok(re) = cert.canonical_bytes()
+    {
+        assert_eq!(AgingReconciliationCertificate::decode(&re), Ok(cert));
+    }
+    if let Ok(cert) = CashFlowCertificate::decode(bytes)
+        && let Ok(re) = cert.canonical_bytes()
+    {
+        assert_eq!(CashFlowCertificate::decode(&re), Ok(cert));
+    }
+    if let Ok(cert) = IndirectCashFlowCertificate::decode(bytes)
+        && let Ok(re) = cert.canonical_bytes()
+    {
+        assert_eq!(IndirectCashFlowCertificate::decode(&re), Ok(cert));
+    }
+    if let Ok(cert) = StatementDiffCertificate::decode(bytes)
+        && let Ok(re) = cert.canonical_bytes()
+    {
+        assert_eq!(StatementDiffCertificate::decode(&re), Ok(cert));
+    }
+    if let Ok(cert) = ScenarioDiffCertificate::decode(bytes)
+        && let Ok(re) = cert.canonical_bytes()
+    {
+        assert_eq!(ScenarioDiffCertificate::decode(&re), Ok(cert));
+    }
+    let _ = fa_verify::report::verify_report_expected(
+        bytes,
+        &keys,
+        Some(&golden.verify_checkpoint),
+        None,
+        Some(&[0x55; 32]),
+    );
+}
+
+/// Planted defect harness for `bundle`: panics on an unchecked prefix slice
+/// when the input starts with the `.fab` bundle prefix.
+pub fn buggy_bundle_verifier_with_planted_header_unwrap(bytes: &[u8]) {
+    if bytes.starts_with(b"fa:bundle:") && bytes.len() < 48 {
+        let _ = bytes.get(0..48).unwrap();
+    }
+    fuzz_bundle(bytes);
+}
+
+/// Planted defect harness for `certificate`: panics on an unchecked trailer
+/// slice when a certificate seed carries a mutated truncated tail.
+pub fn buggy_certificate_decoder_with_planted_header_unwrap(bytes: &[u8]) {
+    if bytes.starts_with(b"fa:report-certificate:") && bytes.len() < 64 {
+        let _ = bytes.get(0..64).unwrap();
+    }
+    fuzz_certificate(bytes);
+}
+
 /// Planted defect harness for `mcp_args`: panics if a forbidden authority
 /// argument (`grant` / `yes` / `book`) slips through JSON parsing.
 pub fn buggy_mcp_args_with_planted_forbidden_panic(bytes: &[u8]) {
     let text = String::from_utf8_lossy(bytes);
-    if let Ok(parsed) = fa_cli::json::parse(&text) {
-        let wire = fa_mcp::dispatch::to_wire(&parsed);
+    if let Some(wire) = fa_mcp::dispatch::parse_wire_json(&text) {
         assert!(
             fa_mcp::registry::forbidden_argument(&wire).is_none(),
             "planted panic on forbidden MCP authority argument"
@@ -1724,11 +1852,71 @@ mod tests {
 
     #[test]
     fn dormant_targets_name_their_activating_beads() {
-        assert_eq!(DORMANT_TARGETS.len(), 2);
+        assert_eq!(LIVE_TARGETS.len(), 16);
+        assert!(DORMANT_TARGETS.is_empty());
         for d in DORMANT_TARGETS {
             assert!(!d.name.is_empty());
             assert!(d.activating_bead.starts_with("fa-"));
             assert!(!d.description.is_empty());
+        }
+    }
+
+    #[test]
+    fn mcp_args_seeds_exercise_float_and_authority_detectors() {
+        let seeds = seeds_for_target("mcp_args");
+        let mut saw_float = false;
+        let mut saw_forbidden = false;
+        for seed in &seeds {
+            if let Ok(text) = core::str::from_utf8(seed)
+                && let Some(wire) = fa_mcp::dispatch::parse_wire_json(text)
+            {
+                if fa_mcp::detect::floats(&wire).is_some() {
+                    saw_float = true;
+                }
+                if fa_mcp::registry::forbidden_argument(&wire).is_some() {
+                    saw_forbidden = true;
+                }
+            }
+        }
+        assert!(
+            saw_float,
+            "mcp_args corpus must reach fa_mcp::detect::floats"
+        );
+        assert!(
+            saw_forbidden,
+            "mcp_args corpus must reach fa_mcp::registry::forbidden_argument"
+        );
+    }
+
+    #[test]
+    fn planted_panics_on_bundle_and_certificate_are_caught_within_smoke_budget() {
+        for (target, harness) in [
+            (
+                "bundle",
+                buggy_bundle_verifier_with_planted_header_unwrap as fn(&[u8]),
+            ),
+            (
+                "certificate",
+                buggy_certificate_decoder_with_planted_header_unwrap as fn(&[u8]),
+            ),
+        ] {
+            let seeds = seeds_for_target(target);
+            let mut rng = DetRng::new(0x000f_a77e_0004);
+            let mut caught = false;
+            'outer: for seed in &seeds {
+                if std::panic::catch_unwind(|| harness(seed)).is_err() {
+                    caught = true;
+                    break;
+                }
+                for _ in 0..64 {
+                    let mutated = rng.mutate_bytes(seed);
+                    if std::panic::catch_unwind(|| harness(&mutated)).is_err() {
+                        caught = true;
+                        break 'outer;
+                    }
+                }
+            }
+            assert!(caught, "{target} smoke campaign must catch planted panic");
         }
     }
 
