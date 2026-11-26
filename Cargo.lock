@@ -823,11 +823,13 @@ version = "0.0.1"
 dependencies = [
  "asupersync",
  "fa",
+ "fa-cli",
  "fa-demo",
  "fa-docket",
  "fa-gen",
  "fa-journal",
  "fa-lantern",
+ "fa-mcp",
  "fa-model",
  "fa-money",
  "fa-notary",

@@ -35,7 +35,7 @@ pub struct Sampled {
     pub scale_flag: Option<&'static str>,
 }
 
-/// Every §17 bench with a real workload.
+/// Every §17 bench with a real workload (all 19 of 19 rows in `registries/slo.toml`).
 pub const SAMPLED: &[Sampled] = &[
     Sampled {
         bench_name: "single_entry_post",
@@ -50,6 +50,13 @@ pub const SAMPLED: &[Sampled] = &[
         counter: "entries_committed",
         scale: Scale::PerRound(crate::post::BATCH_ENTRIES),
         scale_flag: None,
+    },
+    Sampled {
+        bench_name: "bulk_migration",
+        workload: "bulk_migration",
+        counter: "legs_migrated",
+        scale: Scale::Fixed(10_000),
+        scale_flag: Some("--legs"),
     },
     Sampled {
         bench_name: "balance_read_watermark",
@@ -115,10 +122,38 @@ pub const SAMPLED: &[Sampled] = &[
         scale_flag: Some("--legs"),
     },
     Sampled {
+        bench_name: "lantern_graph_trace",
+        workload: "lantern_graph_trace",
+        counter: "entries_traced",
+        scale: Scale::Fixed(1_000),
+        scale_flag: Some("--entries"),
+    },
+    Sampled {
+        bench_name: "consolidation_branch",
+        workload: "consolidation_branch",
+        counter: "entries_consolidated",
+        scale: Scale::Fixed(1_000),
+        scale_flag: Some("--entries"),
+    },
+    Sampled {
         bench_name: "accumulator_checkpoint",
         workload: "accumulator_checkpoint",
         counter: "entries_covered",
         scale: Scale::Fixed(1_000),
+        scale_flag: Some("--entries"),
+    },
+    Sampled {
+        bench_name: "cli_first_try_latency",
+        workload: "cli_first_try_latency",
+        counter: "invocations_timed",
+        scale: Scale::Fixed(10),
+        scale_flag: Some("--entries"),
+    },
+    Sampled {
+        bench_name: "mcp_tool_round_trip",
+        workload: "mcp_tool_round_trip",
+        counter: "calls_dispatched",
+        scale: Scale::Fixed(10),
         scale_flag: Some("--entries"),
     },
     Sampled {
@@ -127,6 +162,13 @@ pub const SAMPLED: &[Sampled] = &[
         counter: "legs_measured",
         scale: Scale::Fixed(10_000),
         scale_flag: Some("--legs"),
+    },
+    Sampled {
+        bench_name: "endurance_sustained_post",
+        workload: "endurance_sustained_post",
+        counter: "entries_committed",
+        scale: Scale::PerRound(crate::surface::ENDURANCE_BATCH_ENTRIES),
+        scale_flag: None,
     },
 ];
 
@@ -294,7 +336,7 @@ pub fn run_sample(
         }
         Scale::Fixed(_) if workload == "close_dry_run" => {
             let entries = args.scale.ok_or("close_dry_run needs --entries <count>")?;
-            let book =
+            let mut book =
                 crate::ops::build_close_dry_run(entries, args.seed).map_err(|e| e.to_string())?;
             for _ in 0..args.rounds {
                 let run = book.rehearse().map_err(|e| e.to_string())?;
@@ -366,6 +408,100 @@ pub fn run_sample(
             }
             legs
         }
+        Scale::Fixed(_) if workload == "bulk_migration" => {
+            let legs = args
+                .scale
+                .ok_or("bulk_migration needs --legs <even count>")?;
+            let mut bench =
+                crate::surface::build_bulk_migration(legs, args.seed).map_err(|e| e.to_string())?;
+            for _ in 0..args.rounds {
+                let run = bench.run_round().map_err(|e| e.to_string())?;
+                if run.legs_migrated != legs {
+                    return Err(format!(
+                        "bulk_migration migrated {} legs of {legs}; no sample is drawn from it",
+                        run.legs_migrated
+                    ));
+                }
+                counted = run.legs_migrated;
+                samples_us.push(run.elapsed_us);
+            }
+            legs
+        }
+        Scale::Fixed(_) if workload == "lantern_graph_trace" => {
+            let entries = args
+                .scale
+                .ok_or("lantern_graph_trace needs --entries <count>")?;
+            let book =
+                crate::surface::build_graph_trace(entries, args.seed).map_err(|e| e.to_string())?;
+            for _ in 0..args.rounds {
+                let run = book.run_trace().map_err(|e| e.to_string())?;
+                if run.entries_traced < entries {
+                    return Err(format!(
+                        "lantern_graph_trace traced {} entries of {entries}; no sample is drawn from it",
+                        run.entries_traced
+                    ));
+                }
+                counted = run.entries_traced;
+                samples_us.push(run.elapsed_us);
+            }
+            entries
+        }
+        Scale::Fixed(_) if workload == "consolidation_branch" => {
+            let entries = args
+                .scale
+                .ok_or("consolidation_branch needs --entries <count>")?;
+            let book = crate::surface::build_consolidation(entries, args.seed)
+                .map_err(|e| e.to_string())?;
+            for _ in 0..args.rounds {
+                let run = book.consolidate().map_err(|e| e.to_string())?;
+                if run.entries_consolidated < entries {
+                    return Err(format!(
+                        "consolidation_branch consolidated {} entries of {entries}; no sample is drawn from it",
+                        run.entries_consolidated
+                    ));
+                }
+                counted = run.entries_consolidated;
+                samples_us.push(run.elapsed_us);
+            }
+            entries
+        }
+        Scale::Fixed(_) if workload == "cli_first_try_latency" => {
+            let invocations = args
+                .scale
+                .ok_or("cli_first_try_latency needs --entries <count>")?;
+            let bench =
+                crate::surface::build_cli_latency(invocations).map_err(|e| e.to_string())?;
+            for _ in 0..args.rounds {
+                let run = bench.run_round().map_err(|e| e.to_string())?;
+                if run.invocations_timed != invocations {
+                    return Err(format!(
+                        "cli_first_try_latency timed {} invocations of {invocations}; no sample is drawn from it",
+                        run.invocations_timed
+                    ));
+                }
+                counted = run.invocations_timed;
+                samples_us.push(run.elapsed_us);
+            }
+            invocations
+        }
+        Scale::Fixed(_) if workload == "mcp_tool_round_trip" => {
+            let calls = args
+                .scale
+                .ok_or("mcp_tool_round_trip needs --entries <count>")?;
+            let bench = crate::surface::build_mcp_round_trip(calls).map_err(|e| e.to_string())?;
+            for _ in 0..args.rounds {
+                let run = bench.run_round().map_err(|e| e.to_string())?;
+                if run.calls_dispatched != calls {
+                    return Err(format!(
+                        "mcp_tool_round_trip dispatched {} calls of {calls}; no sample is drawn from it",
+                        run.calls_dispatched
+                    ));
+                }
+                counted = run.calls_dispatched;
+                samples_us.push(run.elapsed_us);
+            }
+            calls
+        }
         Scale::Fixed(_) => {
             let legs = args
                 .scale
@@ -383,6 +519,25 @@ pub fn run_sample(
                 samples_us.push(run.elapsed_us);
             }
             legs
+        }
+        Scale::PerRound(per_round) if workload == "endurance_sustained_post" => {
+            let dir = args.dir.ok_or_else(|| {
+                format!("{workload} writes a directory book: --dir <new directory>")
+            })?;
+            let mut book =
+                crate::surface::build_endurance(dir, args.seed).map_err(|e| e.to_string())?;
+            for _ in 0..args.rounds {
+                let run = book.run_cycle().map_err(|e| e.to_string())?;
+                if run.entries_committed != per_round {
+                    return Err(format!(
+                        "endurance cycle committed {} entries where it states {per_round}; no sample is drawn from it",
+                        run.entries_committed
+                    ));
+                }
+                counted += run.entries_committed;
+                samples_us.push(run.elapsed_us);
+            }
+            per_round * args.rounds
         }
         Scale::PerRound(per_round) => {
             let dir = args.dir.ok_or_else(|| {
@@ -667,17 +822,24 @@ mod tests {
             sampled("trial_balance_100k").map(|s| s.scale_flag),
             Some(Some("--accounts"))
         );
-        assert!(sampled("endurance_sustained_post").is_none());
+        assert_eq!(
+            sampled("endurance_sustained_post").map(|s| s.scale),
+            Some(Scale::PerRound(crate::surface::ENDURANCE_BATCH_ENTRIES))
+        );
         assert!(sampled("no_such_bench").is_none());
-        assert_eq!(SAMPLED.len(), 13);
-        // Every sampled bench has a manifest.
+        assert_eq!(SAMPLED.len(), 19);
+        // Every embedded §17 manifest has a live sampled driver, and vice versa.
         let names: Vec<String> = load_embedded_manifests()
             .expect("manifests")
             .into_iter()
             .map(|m| m.bench_name)
             .collect();
+        assert_eq!(names.len(), SAMPLED.len());
         for s in SAMPLED {
             assert!(names.iter().any(|n| n == s.bench_name), "{}", s.bench_name);
+        }
+        for name in &names {
+            assert!(sampled(name).is_some(), "missing sampled driver for {name}");
         }
     }
 

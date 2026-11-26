@@ -39,6 +39,7 @@ pub mod post;
 pub mod reads;
 pub mod rebuild;
 pub mod stats;
+pub mod surface;
 
 use std::fmt;
 

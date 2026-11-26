@@ -24,10 +24,11 @@
 use std::time::Instant;
 
 use fa::book::{Book, BookKeys, Entropy};
-use fa::{StatementDefinition, StatementDiffRequest, StatementSelection};
+use fa::{ClosingRoutesRequest, StatementDefinition, StatementDiffRequest, StatementSelection};
+use fa_journal::closing::YearEndCloseRequest;
 use fa_journal::{AccountSpec, Capability, Document, PostBatch, PostIntent, UnitPolicy};
 use fa_model::{
-    AccountType, EntryClass, EntryOrigin, EntryPayload, Id128, LegPayload, Oid, account_vid,
+    AccountType, Entry, EntryClass, EntryOrigin, EntryPayload, Id128, LegPayload, Oid, account_vid,
     domain_digest, principal_vid,
 };
 use fa_money::{Amount, Side};
@@ -45,7 +46,8 @@ fn post_batch_range(
     prefix: &str,
     start: u64,
     end: u64,
-) -> Result<(), BenchError> {
+) -> Result<Vec<fgdb_types::VId>, BenchError> {
+    let mut vids = Vec::with_capacity(usize::try_from(end.saturating_sub(start)).map_err(exec)?);
     let mut next = start;
     while next < end {
         let batch_end = (next + BATCH).min(end);
@@ -54,14 +56,15 @@ fn post_batch_range(
             .collect::<Result<Vec<_>, _>>()?;
         let batch = PostBatch::new(format!("bench:{prefix}-of:{next}").into_bytes(), members)
             .map_err(exec)?;
-        ledger
+        let posted = ledger
             .book
             .post_batch(batch, &ledger.post)
             .map_err(exec)?
             .map_err(|r| exec(r.message))?;
+        vids.extend(posted.entries.into_iter().map(|e| e.vid));
         next = batch_end;
     }
-    Ok(())
+    Ok(vids)
 }
 
 // ---------------------------------------------------------------------------
@@ -392,18 +395,23 @@ impl WatermarkLagBook {
 // FA-BENCH-09: close_dry_run
 // ---------------------------------------------------------------------------
 
-/// One timed close dry-run rehearsal (trial balance + Income Statement + Balance Sheet).
+/// One timed close dry-run rehearsal (trial balance + Balance Sheet + Income
+/// Statement + kernel `prepare_year_end_close` rehearsal).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CloseDryRunSample {
     pub elapsed_us: u64,
     pub entries_closed: u64,
+    pub closing_residuals: usize,
 }
 
 pub struct CloseDryRunBook {
     ledger: Ledger,
     bs_def: StatementDefinition,
     is_def: StatementDefinition,
+    close_cap: Capability,
+    close_req: YearEndCloseRequest,
     expected_digests: ([u8; 32], [u8; 32]),
+    expected_residuals: usize,
     pub entries_posted: u64,
 }
 
@@ -422,6 +430,50 @@ pub fn build_close_dry_run(entries: u64, seed: u64) -> Result<CloseDryRunBook, B
     )
     .map_err(exec)?;
     let mut ledger = Ledger::prepare(book, book_id, usd, seed)?;
+    let operator = principal_vid("operator");
+    let controller = principal_vid("controller");
+    let schema = Capability::embedded(operator, &["read", "schema_change"]).map_err(exec)?;
+    let close_cap = Capability::embedded(controller, &["read", "post", "close"]).map_err(exec)?;
+    let opening = DateDay::from_ymd(2026, 1, 1).map_err(|e| exec(format!("{e:?}")))?;
+    let re = account_vid(book_id, "3200");
+    let routes = [
+        (account_vid(book_id, "4000"), re),
+        (account_vid(book_id, "5000"), re),
+        (account_vid(book_id, "6000"), re),
+    ]
+    .into_iter()
+    .collect();
+    let route_desc = ledger
+        .book
+        .seal_text("bench year-end closing routes")
+        .map_err(exec)?;
+    ledger
+        .book
+        .set_closing_routes(
+            ClosingRoutesRequest {
+                principal: operator,
+                effective_from: opening,
+                routes,
+                idempotency_key: b"bench:close-routes".to_vec(),
+                description: route_desc,
+            },
+            &schema,
+        )
+        .map_err(exec)?
+        .map_err(|r| exec(r.message))?;
+    ledger
+        .book
+        .transition_period(
+            "FY2026-CLOSE",
+            PeriodTransition::Open,
+            controller,
+            1,
+            b"bench:open:FY2026-CLOSE",
+            &close_cap,
+        )
+        .map_err(exec)?
+        .map_err(|r| exec(r.message))?;
+
     post_batch_range(&mut ledger, "close", 0, entries)?;
     let bs_def = StatementDefinition::embedded("balance-sheet").map_err(exec)?;
     let is_def = StatementDefinition::embedded("income-statement").map_err(exec)?;
@@ -457,17 +509,35 @@ pub fn build_close_dry_run(entries: u64, seed: u64) -> Result<CloseDryRunBook, B
         b"fa-bench:statement:v1",
         &[&is_stmt.canonical_bytes().map_err(exec)?],
     );
+    let close_req = YearEndCloseRequest {
+        fiscal_year: 2026,
+        closing_period: "FY2026-CLOSE".into(),
+    };
+    let prepared = ledger
+        .book
+        .prepare_year_end_close(&close_req, &close_cap)
+        .map_err(exec)?
+        .map_err(|r| exec(r.message))?;
+    if prepared.is_noop() || prepared.residuals().is_empty() {
+        return Err(BenchError::Execution(
+            "close_dry_run prepare_year_end_close produced an empty close rehearsal".into(),
+        ));
+    }
+    let expected_residuals = prepared.residuals().len();
     Ok(CloseDryRunBook {
         ledger,
         bs_def,
         is_def,
+        close_cap,
+        close_req,
         expected_digests: (bs_digest, is_digest),
+        expected_residuals,
         entries_posted: entries,
     })
 }
 
 impl CloseDryRunBook {
-    pub fn rehearse(&self) -> Result<CloseDryRunSample, BenchError> {
+    pub fn rehearse(&mut self) -> Result<CloseDryRunSample, BenchError> {
         let start = Instant::now();
         let tb = self
             .ledger
@@ -500,6 +570,12 @@ impl CloseDryRunBook {
             )
             .map_err(exec)?
             .map_err(|r| exec(r.message))?;
+        let prepared = self
+            .ledger
+            .book
+            .prepare_year_end_close(&self.close_req, &self.close_cap)
+            .map_err(exec)?
+            .map_err(|r| exec(r.message))?;
         let elapsed_us = u64::try_from(start.elapsed().as_micros()).map_err(exec)?;
         let mut debits = 0i128;
         let mut credits = 0i128;
@@ -529,9 +605,17 @@ impl CloseDryRunBook {
                 "close dry-run statement digests drifted between rounds".into(),
             ));
         }
+        if prepared.is_noop() || prepared.residuals().len() != self.expected_residuals {
+            return Err(BenchError::Execution(format!(
+                "close dry-run closing residuals drifted: got {}, expected {}",
+                prepared.residuals().len(),
+                self.expected_residuals
+            )));
+        }
         Ok(CloseDryRunSample {
             elapsed_us,
             entries_closed: self.entries_posted,
+            closing_residuals: prepared.residuals().len(),
         })
     }
 }
@@ -653,6 +737,7 @@ pub struct CheckpointBook {
     witness: Capability,
     key: [u8; 32],
     next_index: u64,
+    last_leaf_count: u64,
 }
 
 pub fn build_checkpoint(entries: u64, seed: u64) -> Result<CheckpointBook, BenchError> {
@@ -674,11 +759,17 @@ pub fn build_checkpoint(entries: u64, seed: u64) -> Result<CheckpointBook, Bench
     let operator = principal_vid("operator");
     let witness = Capability::embedded(operator, &["witness"]).map_err(exec)?;
     let key = ledger.book.checkpoint_public_key();
+    let initial = ledger
+        .book
+        .checkpoint(operator, &witness)
+        .map_err(exec)?
+        .map_err(|r| exec(r.message))?;
     Ok(CheckpointBook {
         ledger,
         witness,
         key,
         next_index: entries,
+        last_leaf_count: initial.stored.state.leaf_count,
     })
 }
 
@@ -700,12 +791,21 @@ impl CheckpointBook {
         let verified =
             fa_verify::verify_checkpoint(&cp.checkpoint.bytes, &[self.key]).map_err(exec)?;
         let elapsed_us = u64::try_from(start.elapsed().as_micros()).map_err(exec)?;
-        if verified.checkpoint.leaf_count < self.next_index {
+        if verified.checkpoint.leaf_count != cp.stored.state.leaf_count {
             return Err(BenchError::Execution(format!(
-                "accumulator_checkpoint leaf_count {} < expected {}",
-                verified.checkpoint.leaf_count, self.next_index
+                "accumulator_checkpoint signed leaf_count {} != stored state leaf_count {}",
+                verified.checkpoint.leaf_count, cp.stored.state.leaf_count
             )));
         }
+        if verified.checkpoint.leaf_count <= self.last_leaf_count
+            || verified.checkpoint.leaf_count < self.next_index
+        {
+            return Err(BenchError::Execution(format!(
+                "accumulator_checkpoint leaf_count {} did not strictly advance past {} (expected >= {})",
+                verified.checkpoint.leaf_count, self.last_leaf_count, self.next_index
+            )));
+        }
+        self.last_leaf_count = verified.checkpoint.leaf_count;
         Ok(CheckpointSample {
             elapsed_us,
             entries_covered: self.next_index,
@@ -717,17 +817,26 @@ impl CheckpointBook {
 // FA-BENCH-18: memory_bytes_per_leg
 // ---------------------------------------------------------------------------
 
-/// One timed leg-wire footprint and decode-integrity measurement.
+/// Fixed serialized size of one `(account, unit, debits, credits)` register cell.
+const REGISTER_CELL_BYTES: u64 = 16 + 4 + 16 + 16;
+
+/// One timed live-book leg footprint measurement across stored `Entry` wire
+/// payloads, maintained register cells, and signed accumulator state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LegFootprintSample {
     pub elapsed_us: u64,
     pub legs_measured: u64,
+    pub entry_payload_bytes: u64,
+    pub register_cell_bytes: u64,
+    pub checkpoint_bytes: u64,
     pub total_payload_bytes: u64,
     pub bytes_per_leg: u64,
 }
 
 pub struct LegFootprintBook {
-    intents: Vec<PostIntent>,
+    ledger: Ledger,
+    entry_vids: Vec<fgdb_types::VId>,
+    checkpoint_bytes: u64,
     pub legs_count: u64,
 }
 
@@ -747,12 +856,28 @@ pub fn build_leg_footprint(legs: u64, seed: u64) -> Result<LegFootprintBook, Ben
     .map_err(exec)?;
     let mut ledger = Ledger::prepare(book, book_id, usd, seed)?;
     let entries = legs / 2;
-    let mut intents = Vec::with_capacity(usize::try_from(entries).map_err(exec)?);
-    for i in 0..entries {
-        intents.push(ledger.entry("mem", i)?);
+    let entry_vids = post_batch_range(&mut ledger, "mem", 0, entries)?;
+    let operator = principal_vid("operator");
+    let maintain = Capability::embedded(operator, &["read", "verify", "maintain"]).map_err(exec)?;
+    for period in &ledger.periods {
+        ledger
+            .book
+            .advance_registers(operator, &maintain, period)
+            .map_err(exec)?
+            .map_err(|r| exec(r.message))?;
     }
+    let witness = Capability::embedded(operator, &["witness"]).map_err(exec)?;
+    let cp = ledger
+        .book
+        .checkpoint(operator, &witness)
+        .map_err(exec)?
+        .map_err(|r| exec(r.message))?;
+    let checkpoint_bytes =
+        u64::try_from(cp.checkpoint.bytes.len() + cp.stored.bytes.len()).map_err(exec)?;
     Ok(LegFootprintBook {
-        intents,
+        ledger,
+        entry_vids,
+        checkpoint_bytes,
         legs_count: legs,
     })
 }
@@ -760,23 +885,46 @@ pub fn build_leg_footprint(legs: u64, seed: u64) -> Result<LegFootprintBook, Ben
 impl LegFootprintBook {
     pub fn measure(&self) -> Result<LegFootprintSample, BenchError> {
         let start = Instant::now();
-        let mut total_bytes = 0u64;
+        let mut entry_payload_bytes = 0u64;
         let mut legs_measured = 0u64;
-        for intent in &self.intents {
-            let encoded = intent.canonical_bytes().map_err(exec)?;
-            let decoded = PostIntent::decode(&encoded).map_err(exec)?;
-            if decoded != *intent {
+        for &vid in &self.entry_vids {
+            let (entry, _) = self
+                .ledger
+                .book
+                .read_entry(vid)
+                .map_err(exec)?
+                .ok_or_else(|| {
+                    BenchError::Execution(format!(
+                        "memory_bytes_per_leg missing posted entry {:?}",
+                        vid
+                    ))
+                })?;
+            let encoded = entry.encode().map_err(exec)?;
+            let decoded = Entry::decode(&encoded).map_err(exec)?;
+            if decoded != entry {
                 return Err(BenchError::Execution(
-                    "memory_bytes_per_leg canonical round-trip drifted".into(),
+                    "memory_bytes_per_leg stored Entry round-trip drifted".into(),
                 ));
             }
-            total_bytes = total_bytes
+            entry_payload_bytes = entry_payload_bytes
                 .checked_add(u64::try_from(encoded.len()).map_err(exec)?)
-                .ok_or_else(|| BenchError::Execution("total_bytes overflow".into()))?;
+                .ok_or_else(|| BenchError::Execution("entry_payload_bytes overflow".into()))?;
             legs_measured = legs_measured
-                .checked_add(u64::try_from(decoded.proposal().legs.len()).map_err(exec)?)
+                .checked_add(u64::try_from(decoded.proposal.legs.len()).map_err(exec)?)
                 .ok_or_else(|| BenchError::Execution("legs_measured overflow".into()))?;
         }
+        let tb = self
+            .ledger
+            .book
+            .trial_balance(&self.ledger.periods)
+            .map_err(exec)?;
+        let register_cell_bytes = u64::try_from(tb.rows.len())
+            .map_err(exec)?
+            .saturating_mul(REGISTER_CELL_BYTES);
+        let total_bytes = entry_payload_bytes
+            .checked_add(register_cell_bytes)
+            .and_then(|v| v.checked_add(self.checkpoint_bytes))
+            .ok_or_else(|| BenchError::Execution("total_payload_bytes overflow".into()))?;
         let elapsed_us = u64::try_from(start.elapsed().as_micros()).map_err(exec)?;
         if legs_measured != self.legs_count || total_bytes == 0 {
             return Err(BenchError::Execution(format!(
@@ -787,6 +935,9 @@ impl LegFootprintBook {
         Ok(LegFootprintSample {
             elapsed_us,
             legs_measured,
+            entry_payload_bytes,
+            register_cell_bytes,
+            checkpoint_bytes: self.checkpoint_bytes,
             total_payload_bytes: total_bytes,
             bytes_per_leg: total_bytes / legs_measured,
         })
@@ -809,9 +960,10 @@ mod tests {
         assert_eq!(r_lag.entries_flushed, 12);
         assert_eq!(r_lag.legs_folded, 24);
 
-        let close = build_close_dry_run(18, 42).expect("build close dry-run");
+        let mut close = build_close_dry_run(18, 42).expect("build close dry-run");
         let r_close = close.rehearse().expect("close dry-run");
         assert_eq!(r_close.entries_closed, 18);
+        assert!(r_close.closing_residuals > 0);
 
         let diff = build_restatement_diff(18, 42).expect("build restatement diff");
         let r_diff = diff.certify_and_replay().expect("restatement diff");
@@ -819,12 +971,21 @@ mod tests {
         assert!(r_diff.lines_diffed > 0);
 
         let mut cp = build_checkpoint(12, 42).expect("build checkpoint");
-        let r_cp = cp.checkpoint_and_verify().expect("checkpoint verify");
-        assert_eq!(r_cp.entries_covered, 13);
+        let r_cp1 = cp.checkpoint_and_verify().expect("checkpoint verify 1");
+        let r_cp2 = cp.checkpoint_and_verify().expect("checkpoint verify 2");
+        assert_eq!(r_cp1.entries_covered, 13);
+        assert_eq!(r_cp2.entries_covered, 14);
 
-        let mem = build_leg_footprint(40, 42).expect("build leg footprint");
+        let mem = build_leg_footprint(100, 42).expect("build leg footprint");
         let r_mem = mem.measure().expect("measure leg footprint");
-        assert_eq!(r_mem.legs_measured, 40);
-        assert!(r_mem.bytes_per_leg > 0 && r_mem.bytes_per_leg <= 400);
+        assert_eq!(r_mem.legs_measured, 100);
+        assert!(r_mem.entry_payload_bytes > 0);
+        assert!(r_mem.register_cell_bytes > 0);
+        assert!(r_mem.checkpoint_bytes > 0);
+        assert!(
+            r_mem.bytes_per_leg > 0 && r_mem.bytes_per_leg <= 400,
+            "unexpected bytes_per_leg: {}",
+            r_mem.bytes_per_leg
+        );
     }
 }
