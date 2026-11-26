@@ -144,17 +144,34 @@ res_stale = subprocess.run(
     ["bash", str(source / "scripts/docs_sync_check.sh"), str(note_fixture)],
     cwd=source, text=True, capture_output=True
 )
+# Negative control: README claiming `Verified at ...: PASS` while latest verdict note is RED must fail.
+subprocess.run(
+    ["git", "notes", "--ref=refs/notes/fa-verdict", "add", "-f", "-m",
+     f"fa-verdict v3\nverdict=red\ncommit={hex_low}\nfinished_utc=2026-10-25T12:00:00Z\n", hex_low],
+    cwd=note_fixture,
+    check=True,
+)
+(note_fixture / "README.md").write_text(
+    f"> <!-- fa-verified-status -->Verified at {hex_low[:12]} (2026-10-25): PASS\n"
+    "> **Status (2026-10-25):** fixture\n## TL;DR\n"
+)
+res_false_pass = subprocess.run(
+    ["bash", str(source / "scripts/docs_sync_check.sh"), str(note_fixture)],
+    cwd=source, text=True, capture_output=True
+)
 if (
     res_fresh.returncode == 0
     and "within 7 days of 2026-10-24 (1d)" in res_fresh.stdout + res_fresh.stderr
     and res_stale.returncode == 1
     and f"refs/notes/fa-verdict({hex_low[:12]})" in res_stale.stdout + res_stale.stderr
     and "FAIL readme-status-date" in res_stale.stdout + res_stale.stderr
+    and res_false_pass.returncode == 1
+    and "claims PASS while latest refs/notes/fa-verdict" in res_false_pass.stdout + res_false_pass.stderr
 ):
     print("PASS docs_sync_selftest::chronological-notes exit=0")
 else:
     failures += 1
-    print(f"FAIL docs_sync_selftest::chronological-notes fresh_rc={res_fresh.returncode} stale_rc={res_stale.returncode}")
+    print(f"FAIL docs_sync_selftest::chronological-notes fresh_rc={res_fresh.returncode} stale_rc={res_stale.returncode} false_pass_rc={res_false_pass.returncode}")
 
 print(f"fixtures={base}")
 print(f"cases={len(cases) + 1} failures={failures}")
@@ -350,15 +367,17 @@ status_line_no = 0
 status_date_str = ""
 verified_line_no = 0
 verified_date_str = ""
+verified_status_str = ""
 for lineno, line in enumerate(readme_text.splitlines(), 1):
     m_st = re.search(r"\*\*Status\s*\((\d{4}-\d{2}-\d{2})\):", line)
     if m_st and not status_date_str:
         status_line_no = lineno
         status_date_str = m_st.group(1)
-    m_vf = re.search(r"Verified at [0-9a-f]+\s*\((\d{4}-\d{2}-\d{2})\):", line)
+    m_vf = re.search(r"Verified at [0-9a-f]+\s*\((\d{4}-\d{2}-\d{2})\):\s*([A-Za-z]+)", line)
     if m_vf and not verified_date_str:
         verified_line_no = lineno
         verified_date_str = m_vf.group(1)
+        verified_status_str = m_vf.group(2).upper()
 
 if not status_date_str:
     print("LOG\tDOCS_SYNC_MISMATCH README.md:1: missing `> **Status (YYYY-MM-DD):` line")
@@ -367,6 +386,7 @@ else:
     status_dt = datetime.date.fromisoformat(status_date_str)
     ref_dt = datetime.date.fromisoformat(verified_date_str) if verified_date_str else status_dt
     ref_loc = f"README.md:{verified_line_no}" if verified_line_no else "refs/notes/fa-verdict"
+    latest_note_verdict = None
     # Also check chronologically latest refs/notes/fa-verdict note date if git repo is available.
     # `git notes list` sorts alphabetically by target commit hex OID, not execution time.
     p = subprocess.run(["git", "-C", str(root), "notes", "--ref=refs/notes/fa-verdict", "list"], capture_output=True, text=True)
@@ -383,6 +403,8 @@ else:
             m_ts = re.search(r"^finished_utc=(\S+)", p2.stdout, re.M)
             if not m_ts:
                 continue
+            m_vd = re.search(r"^verdict=(\S+)", p2.stdout, re.M)
+            verdict_val = m_vd.group(1).lower() if m_vd else "unknown"
             stamp = m_ts.group(1)
             try:
                 when = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
@@ -395,14 +417,19 @@ else:
                 when = datetime.datetime.combine(day, datetime.time.min, tzinfo=datetime.timezone.utc)
             if when.tzinfo is None:
                 when = when.replace(tzinfo=datetime.timezone.utc)
-            cand = (when, commit, day)
+            cand = (when, commit, day, verdict_val)
             if latest_note is None or cand[:2] > latest_note[:2]:
                 latest_note = cand
         if latest_note is not None:
             ref_dt = latest_note[2]
             ref_loc = f"refs/notes/fa-verdict({latest_note[1][:12]})"
+            latest_note_verdict = latest_note[3]
     delta_days = abs((ref_dt - status_dt).days)
-    if delta_days > 7:
+    if verified_status_str == "PASS" and latest_note_verdict is not None and latest_note_verdict != "pass":
+        msg = f"README.md:{verified_line_no}: claims PASS while latest refs/notes/fa-verdict ({ref_loc}) is verdict={latest_note_verdict}"
+        print(f"LOG\tDOCS_SYNC_MISMATCH {msg}")
+        print(f"FAIL\treadme-status-date\t{msg}")
+    elif delta_days > 7:
         msg = f"README.md:{status_line_no}: Status date {status_date_str} is {delta_days} days from verdict date {ref_dt.isoformat()} ({ref_loc}); max allowed is 7 days"
         print(f"LOG\tDOCS_SYNC_MISMATCH {msg}")
         print(f"FAIL\treadme-status-date\t{msg}")

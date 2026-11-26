@@ -43,10 +43,13 @@ if ! command -v ubs >/dev/null 2>&1; then
   gate_verdict
 fi
 
-# Package directories holding tracked Rust; a file outside crates/ and tools/
-# is scanned under its top-level directory, a root-level file on its own.
-mapfile -t TARGETS < <(git ls-files --cached --others --exclude-standard -- '*.rs' \
-  | awk -F/ '($1 == "crates" || $1 == "tools") && NF > 2 { print $1 "/" $2; next }
+# Package directories holding workspace Rust: all tracked Rust files, plus
+# untracked Rust files under crates/, tools/, or at the repo root (so
+# untracked standalone subtrees like web/ do not stall the Rust gate).
+mapfile -t TARGETS < <({
+  git ls-files --cached -- '*.rs'
+  git ls-files --others --exclude-standard -- 'crates/*.rs' 'crates/**/*.rs' 'tools/*.rs' 'tools/**/*.rs' ':(glob)*.rs'
+} | awk -F/ '($1 == "crates" || $1 == "tools") && NF > 2 { print $1 "/" $2; next }
              NF > 1 { print $1; next }
              { print }' | sort -u)
 if [ "${#TARGETS[@]}" -eq 0 ]; then

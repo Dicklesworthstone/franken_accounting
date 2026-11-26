@@ -2259,7 +2259,9 @@ fa produce --matter Doe-v-Acme --bundle --account 1000 --from 2026-03-01 --to 20
 ```
 
 The FRE 902 package states technical predicates; admissibility is counsel's
-call. `fa exhibit mark` is not wired yet (`fa-6l9`).
+call. `fa exhibit mark <document> --label <label> --matter <matter>` journals
+an `ExhibitMarked` attestation binding an exhibit label to a document in the
+open matter.
 
 ### Audit engagements
 
