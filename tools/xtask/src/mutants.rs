@@ -302,7 +302,15 @@ pub fn parse_campaign_artifact(text: &str) -> Result<CampaignArtifact, String> {
                     "verdict" => current.verdict = parse_toml_string(val, line_no)?,
                     "law" => current.law = parse_toml_string(val, line_no)?,
                     "file" => current.file = parse_toml_string(val, line_no)?,
-                    "row_digest" => current.row_digest = Some(parse_toml_string(val, line_no)?),
+                    "row_digest" => {
+                        let hex = parse_toml_string(val, line_no)?;
+                        if !is_hex64(&hex) {
+                            return Err(format!(
+                                "mutation artifact line {line_no}: invalid row_digest `{hex}`"
+                            ));
+                        }
+                        current.row_digest = Some(hex);
+                    }
                     other => {
                         return Err(format!(
                             "mutation artifact line {line_no}: unknown mutant key `{other}`"
@@ -319,7 +327,15 @@ pub fn parse_campaign_artifact(text: &str) -> Result<CampaignArtifact, String> {
                     "test" => current.test = parse_toml_string(val, line_no)?,
                     "excerpt" => current.excerpt = parse_toml_string(val, line_no)?,
                     "remote" => current.remote = parse_toml_string(val, line_no)?,
-                    "log_digest" => current.log_digest = Some(parse_toml_string(val, line_no)?),
+                    "log_digest" => {
+                        let hex = parse_toml_string(val, line_no)?;
+                        if !is_hex64(&hex) {
+                            return Err(format!(
+                                "mutation artifact line {line_no}: invalid kill log_digest `{hex}`"
+                            ));
+                        }
+                        current.log_digest = Some(hex);
+                    }
                     other => {
                         return Err(format!(
                             "mutation artifact line {line_no}: unknown kill key `{other}`"
@@ -441,6 +457,12 @@ pub fn verify_campaign_record(
             ));
         }
         for kill in &art_row.kills {
+            if kill.test.trim().is_empty() {
+                return Err(format!(
+                    "mutation campaign: `{}` has a [[mutant.kill]] with an empty test identifier",
+                    mutant.id
+                ));
+            }
             if !kill.excerpt.contains("FAILED") {
                 return Err(format!(
                     "mutation campaign: `{}` kill excerpt for `{}` does not show FAILED",

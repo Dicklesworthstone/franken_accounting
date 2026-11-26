@@ -2709,12 +2709,17 @@ per_procedure_confusion = ["jet.round_amounts:90:0:0:1200"]
         let fuzz_lib_text =
             fs::read_to_string(root.join("crates/fa-fuzz/src/lib.rs")).expect("fa-fuzz/src/lib.rs");
 
-        let checked = check_fuzz_targets_cite_existing_beads(&root, &fuzz_lib_text)
+        let _checked = check_fuzz_targets_cite_existing_beads(&root, &fuzz_lib_text)
             .expect("live fa-fuzz targets must cite existing beads");
-        assert!(
-            checked >= 3,
-            "expected >= 3 dormant fuzz targets, got {checked}"
+
+        // Positive control: a dormant target citing a real bead is accepted even
+        // once all built-in targets are promoted to LIVE_TARGETS.
+        let valid_dormant = format!(
+            "{fuzz_lib_text}\n    DormantTarget {{\n        name: \"valid_dormant_control\",\n        activating_bead: \"fa-yrhb\",\n    }},\n"
         );
+        let positive_checked = check_fuzz_targets_cite_existing_beads(&root, &valid_dormant)
+            .expect("dormant target citing real bead fa-yrhb must pass");
+        assert!(positive_checked >= 1);
 
         for nonexistent in ["fa-795", "fa-a6h", "fa-0t0"] {
             let planted = format!(

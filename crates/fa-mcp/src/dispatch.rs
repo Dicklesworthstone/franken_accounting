@@ -81,6 +81,13 @@ pub fn run(
     })
 }
 
+/// Parse arbitrary JSON text into the MCP wire representation (including
+/// floating-point numbers so detectors can be exercised directly on wire input).
+#[must_use]
+pub fn parse_wire_json(text: &str) -> Option<JsonValue> {
+    fastmcp_rust::serde_json::from_str(text).ok()
+}
+
 /// The closed-universe JSON the CLI speaks, as the JSON the MCP boundary
 /// speaks. Integers past `i64` travel as their decimal string, never a float.
 #[must_use]

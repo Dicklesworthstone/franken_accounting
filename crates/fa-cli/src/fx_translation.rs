@@ -393,8 +393,16 @@ pub(crate) fn translate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         TRANSLATE_USAGE,
     )?;
     let mut historical_oids = Vec::new();
+    let mut seen_hist = BTreeSet::new();
     for value in args.flag_all("--historical-rate") {
-        historical_oids.push(parse_rate_oid(value, "--historical-rate", TRANSLATE_USAGE)?);
+        let oid = parse_rate_oid(value, "--historical-rate", TRANSLATE_USAGE)?;
+        if !seen_hist.insert(oid) {
+            return Err(usage(
+                format!("duplicate --historical-rate document `{value}`"),
+                TRANSLATE_USAGE,
+            ));
+        }
+        historical_oids.push(oid);
     }
 
     let mut equity_specs = Vec::new();
@@ -416,17 +424,32 @@ pub(crate) fn translate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .collect();
 
     let recycle_flag = args.switch("--recycle-cta");
-    if !recycle_flag
-        && (args.flag("--cta-account").is_some()
+    let recycle_args = if recycle_flag {
+        let cta_code = required(args, "--cta-account", TRANSLATE_USAGE)?.to_string();
+        let disposal_code = required(args, "--disposal-account", TRANSLATE_USAGE)?.to_string();
+        let key = required(args, "--key", TRANSLATE_USAGE)?.to_string();
+        if key.trim().is_empty() {
+            return Err(usage("--key must not be blank", TRANSLATE_USAGE));
+        }
+        Some((
+            cta_code,
+            disposal_code,
+            key,
+            args.flag("--description").map(str::to_string),
+        ))
+    } else {
+        if args.flag("--cta-account").is_some()
             || args.flag("--disposal-account").is_some()
             || args.flag("--key").is_some()
-            || args.flag("--description").is_some())
-    {
-        return Err(usage(
-            "--cta-account, --disposal-account, --key and --description require --recycle-cta",
-            TRANSLATE_USAGE,
-        ));
-    }
+            || args.flag("--description").is_some()
+        {
+            return Err(usage(
+                "--cta-account, --disposal-account, --key and --description require --recycle-cta",
+                TRANSLATE_USAGE,
+            ));
+        }
+        None
+    };
 
     let capability = ctx.capability(args, &["read"])?;
     require_read(&capability)?;
@@ -511,10 +534,9 @@ pub(crate) fn translate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             }
         }
 
-        let recycle_cta = if recycle_flag {
-            let cta_code = required(args, "--cta-account", TRANSLATE_USAGE)?;
-            let disposal_code = required(args, "--disposal-account", TRANSLATE_USAGE)?;
-            let key = required(args, "--key", TRANSLATE_USAGE)?.to_string();
+        let recycle_cta = if let Some((cta_code, disposal_code, key, description)) =
+            recycle_args.as_ref()
+        {
             Some(CtaRecyclingPlanSpec {
                 cta_account: resolve_account(&by_code, cta_code, "--cta-account", TRANSLATE_USAGE)?,
                 disposal_gain_loss_account: resolve_account(
@@ -523,8 +545,8 @@ pub(crate) fn translate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "--disposal-account",
                     TRANSLATE_USAGE,
                 )?,
-                idempotency_key: key,
-                description: args.flag("--description").map(str::to_string),
+                idempotency_key: key.clone(),
+                description: description.clone(),
             })
         } else {
             None
@@ -715,8 +737,16 @@ pub(crate) fn remeasure(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         REMEASURE_USAGE,
     )?;
     let mut historical_oids = Vec::new();
+    let mut seen_hist = BTreeSet::new();
     for value in args.flag_all("--historical-rate") {
-        historical_oids.push(parse_rate_oid(value, "--historical-rate", REMEASURE_USAGE)?);
+        let oid = parse_rate_oid(value, "--historical-rate", REMEASURE_USAGE)?;
+        if !seen_hist.insert(oid) {
+            return Err(usage(
+                format!("duplicate --historical-rate document `{value}`"),
+                REMEASURE_USAGE,
+            ));
+        }
+        historical_oids.push(oid);
     }
 
     let mut non_monetary_specs = Vec::new();
@@ -738,17 +768,32 @@ pub(crate) fn remeasure(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .collect();
 
     let plan_flag = args.switch("--plan-entry");
-    if !plan_flag
-        && (args.flag("--adjustment-account").is_some()
+    let plan_args = if plan_flag {
+        let adj_code = required(args, "--adjustment-account", REMEASURE_USAGE)?.to_string();
+        let pnl_code = required(args, "--gain-loss-account", REMEASURE_USAGE)?.to_string();
+        let key = required(args, "--key", REMEASURE_USAGE)?.to_string();
+        if key.trim().is_empty() {
+            return Err(usage("--key must not be blank", REMEASURE_USAGE));
+        }
+        Some((
+            adj_code,
+            pnl_code,
+            key,
+            args.flag("--description").map(str::to_string),
+        ))
+    } else {
+        if args.flag("--adjustment-account").is_some()
             || args.flag("--gain-loss-account").is_some()
             || args.flag("--key").is_some()
-            || args.flag("--description").is_some())
-    {
-        return Err(usage(
-            "--adjustment-account, --gain-loss-account, --key and --description require --plan-entry",
-            REMEASURE_USAGE,
-        ));
-    }
+            || args.flag("--description").is_some()
+        {
+            return Err(usage(
+                "--adjustment-account, --gain-loss-account, --key and --description require --plan-entry",
+                REMEASURE_USAGE,
+            ));
+        }
+        None
+    };
 
     let capability = ctx.capability(args, &["read"])?;
     require_read(&capability)?;
@@ -828,10 +873,7 @@ pub(crate) fn remeasure(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             }
         }
 
-        let plan_entry = if plan_flag {
-            let adj_code = required(args, "--adjustment-account", REMEASURE_USAGE)?;
-            let pnl_code = required(args, "--gain-loss-account", REMEASURE_USAGE)?;
-            let key = required(args, "--key", REMEASURE_USAGE)?.to_string();
+        let plan_entry = if let Some((adj_code, pnl_code, key, description)) = plan_args.as_ref() {
             Some(RemeasurementEntryPlanSpec {
                 adjustment_account: resolve_account(
                     &by_code,
@@ -845,8 +887,8 @@ pub(crate) fn remeasure(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "--gain-loss-account",
                     REMEASURE_USAGE,
                 )?,
-                idempotency_key: key,
-                description: args.flag("--description").map(str::to_string),
+                idempotency_key: key.clone(),
+                description: description.clone(),
             })
         } else {
             None
