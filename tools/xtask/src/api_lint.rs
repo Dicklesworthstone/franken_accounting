@@ -81,9 +81,6 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "attach_book_to_book_tag",
     "balance_as_of",
     "calibrate_procedure_threshold",
-    "case",
-    "case_manifest",
-    "cases",
     "certificate_status",
     "certify_report",
     "certify_report_at_instant",
@@ -91,7 +88,6 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "certify_statement_at_instant",
     "certify_trial_balance",
     "certify_trial_balance_at_instant",
-    "checkpoints",
     "corroborated_tick_at",
     "custody_chain",
     "documents",
@@ -115,7 +111,6 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "head",
     "issued_capabilities",
     "issued_capability",
-    "issued_to",
     "latest_tick",
     "lots",
     "migration_run",
@@ -124,9 +119,7 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "open_items",
     "open_items_as_of",
     "open_items_report",
-    "originally_reported",
     "period_activity",
-    "period_activity_served",
     "period_transitions",
     "periods",
     "plan_legal_hold_release",
@@ -139,7 +132,6 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "read_certificate",
     "read_entry",
     "read_event",
-    "read_run",
     "replay_report",
     "replay_trial_balance",
     "resolve_known_at_instant",
@@ -151,7 +143,6 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "superseded_by",
     "trial_balance",
     "trial_balance_at",
-    "trial_balance_served",
     "verify_accumulator",
     "verify_availability",
     "verify_entities",
@@ -163,7 +154,6 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "verify_registers_each",
     "verify_replay",
     "verify_retention_policies",
-    "verify_schedules",
     "verify_search",
 ];
 
@@ -582,12 +572,12 @@ mod tests {
         let root = crate::default_workspace_root();
         let (scoped, legacy) = check_workspace(&root).expect("real workspace must pass api-lint");
         assert!(
-            scoped >= 170,
-            "expected at least 170 capability-gated Book reads, got {scoped}"
+            scoped >= 180,
+            "expected at least 180 capability-gated Book reads, got {scoped}"
         );
         assert!(
-            legacy > 0 && legacy <= 90,
-            "expected legacy unscoped Book read ratchet <= 90, got {legacy}"
+            legacy > 0 && legacy <= 80,
+            "expected legacy unscoped Book read ratchet <= 80, got {legacy}"
         );
 
         // Planted negative 1: a new pub Book read without a Capability parameter MUST fail.

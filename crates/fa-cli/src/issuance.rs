@@ -176,9 +176,11 @@ pub(crate) fn reported_known_at(
     period: &str,
 ) -> Result<fgdb_types::CommitSeq, Fail> {
     Ok(match view {
-        ReportedView::Originally => book.originally_reported(period)??.known_at,
+        ReportedView::Originally => book.originally_reported(capability, period)??.known_at,
         ReportedView::IssuedTo(audience) => {
-            book.issued_to(period, *audience)??.issuance.certified_at
+            book.issued_to(capability, period, *audience)??
+                .issuance
+                .certified_at
         }
         ReportedView::ReportedIn(certificate) => {
             book.reported_in(capability, certificate, period)??
@@ -196,14 +198,16 @@ pub(crate) fn reported_statement_source(
 ) -> Result<(fgdb_types::CommitSeq, Option<fa::ReportCertificate>), Fail> {
     let certificate = match view {
         ReportedView::Originally => {
-            let original = book.originally_reported(period)??;
+            let original = book.originally_reported(capability, period)??;
             match original.basis {
                 fa_journal::ReportedBasis::Issuance(record) => record.issuance.certificate,
                 fa_journal::ReportedBasis::Lock(_) => return Ok((original.known_at, None)),
             }
         }
         ReportedView::IssuedTo(audience) => {
-            book.issued_to(period, *audience)??.issuance.certificate
+            book.issued_to(capability, period, *audience)??
+                .issuance
+                .certificate
         }
         ReportedView::ReportedIn(certificate) => *certificate,
     };

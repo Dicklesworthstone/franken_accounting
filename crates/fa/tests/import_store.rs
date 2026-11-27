@@ -84,7 +84,9 @@ fn expected_oids(docs: &[Document]) -> Vec<Oid> {
 
 fn read_back(book: &mut Book, docs: &[Document], result: &ImportRecorded) {
     assert_eq!(
-        book.read_run(result.receipt.run).unwrap(),
+        book.read_run(&reader(), result.receipt.run)
+            .unwrap()
+            .unwrap(),
         Some(result.receipt.clone())
     );
     fa_journal::import::verify_receipt(&result.receipt, BOOK_ID, &expected_oids(docs)).unwrap();
@@ -196,7 +198,13 @@ fn scratch_imports_share_blob_storage_but_never_publish_into_the_source_journal(
     let docs = documents();
     let result = import(&mut scratch, docs.clone(), b"scratch-batch");
     read_back(&mut scratch, &docs, &result);
-    assert!(source.read_run(result.receipt.run).unwrap().is_none());
+    assert!(
+        source
+            .read_run(&reader(), result.receipt.run)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
     for doc in &docs {
         assert_eq!(source.document_commitment(&doc.oid()).unwrap(), None);
         assert!(source.custody_chain(&doc.oid()).unwrap().is_empty());

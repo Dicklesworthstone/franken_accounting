@@ -211,8 +211,9 @@ fn book(seed: u8) -> (Book, Oid, Oid) {
 fn a_case_is_journaled_numbered_determined_once_and_read_back() {
     let (mut book, narrative, authority) = book(0xc5);
     let restate = Capability::embedded(PRINCIPAL, &["restate"]).unwrap();
+    let reader = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let date = day(2026, 2, 1);
-    assert!(book.cases().unwrap().is_empty());
+    assert!(book.cases(&reader).unwrap().unwrap().is_empty());
 
     let opened = book
         .open_case(
@@ -318,15 +319,19 @@ fn a_case_is_journaled_numbered_determined_once_and_read_back() {
     assert_eq!(second.case.body.ordinal, 2);
     assert_eq!(second.case.state, CaseState::Determined);
     assert_eq!(
-        book.cases()
+        book.cases(&reader)
+            .unwrap()
             .unwrap()
             .iter()
             .map(|c| (c.body.ordinal, c.state))
             .collect::<Vec<_>>(),
         [(1, CaseState::Determined), (2, CaseState::Determined)]
     );
-    assert_eq!(book.case(1).unwrap().unwrap(), determined.case);
-    assert!(book.case(3).unwrap().is_none());
+    assert_eq!(
+        book.case(&reader, 1).unwrap().unwrap().unwrap(),
+        determined.case
+    );
+    assert!(book.case(&reader, 3).unwrap().unwrap().is_none());
 }
 
 #[test]
@@ -410,8 +415,12 @@ fn a_case_is_refused_before_anything_is_written() {
         .code,
         code::EVIDENCE_UNKNOWN
     );
+    let reader = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     assert_eq!(book.head().unwrap(), opened_at);
-    assert_eq!(book.case(1).unwrap().unwrap().state, CaseState::Proposed);
+    assert_eq!(
+        book.case(&reader, 1).unwrap().unwrap().unwrap().state,
+        CaseState::Proposed
+    );
 }
 
 /// fa-75j4 slice 2 (plan §8.3: Rehearsed "on a branch or scratch book, with
@@ -483,7 +492,10 @@ fn a_determined_case_is_rehearsed_with_its_retained_diff_certificate() {
         .unwrap_err();
     assert_eq!(missed.code, code::CASE_REHEARSAL, "{missed:?}");
     assert!(missed.message.contains("FY2025-P12"), "{missed:?}");
-    assert_eq!(book.case(1).unwrap().unwrap().state, CaseState::Determined);
+    assert_eq!(
+        book.case(&restate, 1).unwrap().unwrap().unwrap().state,
+        CaseState::Determined
+    );
     assert!(
         book.head().unwrap() > head,
         "the replayed certificate was retained"
@@ -550,7 +562,10 @@ fn a_determined_case_is_rehearsed_with_its_retained_diff_certificate() {
         .unwrap()
         .unwrap_err();
     assert_eq!(gone.code, code::CASE_REHEARSAL, "{gone:?}");
-    assert_eq!(book.case(2).unwrap().unwrap().state, CaseState::Determined);
+    assert_eq!(
+        book.case(&restate, 2).unwrap().unwrap().unwrap().state,
+        CaseState::Determined
+    );
 
     // Without restate nothing is replayed, retained or recorded.
     let head = book.head().unwrap();
@@ -589,7 +604,7 @@ fn a_rehearsed_case_is_approved_under_dual_control() {
     .unwrap()
     .unwrap();
     assert_eq!(
-        book.case_manifest(1).unwrap().unwrap_err().code,
+        book.case_manifest(&restate, 1).unwrap().unwrap_err().code,
         code::CASE_STATE,
         "only a Rehearsed case has a manifest"
     );
@@ -610,7 +625,7 @@ fn a_rehearsed_case_is_approved_under_dual_control() {
     book.rehearse_case(restate.clone(), 1, &certificate, date, b"rehearsal")
         .unwrap()
         .unwrap();
-    let manifest = book.case_manifest(1).unwrap().unwrap();
+    let manifest = book.case_manifest(&restate, 1).unwrap().unwrap();
     let digest = manifest.digest().unwrap();
     let approve = |book: &mut Book, who: u128| {
         book.approve(
@@ -636,7 +651,10 @@ fn a_rehearsed_case_is_approved_under_dual_control() {
         .unwrap()
         .unwrap_err();
     assert_eq!(selfish.code, "FA-REF-008", "{selfish:?}");
-    assert_eq!(book.case(1).unwrap().unwrap().state, CaseState::Rehearsed);
+    assert_eq!(
+        book.case(&restate, 1).unwrap().unwrap().unwrap().state,
+        CaseState::Rehearsed
+    );
 
     let approved = book
         .approve_case(restate.clone(), 1, vec![alice, bob], date, b"dual")
@@ -844,7 +862,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         .unwrap()
         .unwrap_err();
     assert_eq!(early.code, code::CASE_STATE, "{early:?}");
-    let manifest = book.case_manifest(1).unwrap().unwrap();
+    let manifest = book.case_manifest(&restate, 1).unwrap().unwrap();
     let plan = manifest.entries[0].plan;
     let digest = manifest.digest().unwrap();
     let approve = |book: &mut Book, who: u128| {
@@ -876,7 +894,10 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         .unwrap_err();
     assert_eq!(own_entry.code, "FA-REF-008", "{own_entry:?}");
     assert_eq!(book.head().unwrap(), head);
-    assert_eq!(book.case(1).unwrap().unwrap().state, CaseState::Rehearsed);
+    assert_eq!(
+        book.case(&restate, 1).unwrap().unwrap().unwrap().state,
+        CaseState::Rehearsed
+    );
     let original_approval = book
         .approve_case(restate.clone(), 1, vec![alice, bob], date, b"dual")
         .unwrap()
@@ -940,7 +961,10 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         .unwrap_err();
     assert_eq!(own.exit, 7, "{own:?}");
     assert_eq!(book.head().unwrap(), head);
-    assert_eq!(book.case(1).unwrap().unwrap().state, CaseState::Approved);
+    assert_eq!(
+        book.case(&restate, 1).unwrap().unwrap().unwrap().state,
+        CaseState::Approved
+    );
 
     let statement_selection = |period: &str| fa::StatementSelection {
         definition: fa::StatementDefinition::embedded("balance-sheet").unwrap(),
@@ -1973,7 +1997,7 @@ fn a_revision_case_revises_a_closed_periods_posting_through_its_post() {
     book.rehearse_case(restate.clone(), 1, &certificate, date, b"rehearsal")
         .unwrap()
         .unwrap();
-    let manifest = book.case_manifest(1).unwrap().unwrap();
+    let manifest = book.case_manifest(&restate, 1).unwrap().unwrap();
     let plan = manifest.entries[0].plan;
     let digest = manifest.digest().unwrap();
     let approve = |book: &mut Book, who: u128| {
@@ -2281,7 +2305,7 @@ fn a_restatement_case_restates_a_locked_periods_posting_under_independent_approv
     book.rehearse_case(restate.clone(), 1, &certificate, date, b"rehearsal")
         .unwrap()
         .unwrap();
-    let manifest = book.case_manifest(1).unwrap().unwrap();
+    let manifest = book.case_manifest(&restate, 1).unwrap().unwrap();
     let plan = manifest.entries[0].plan;
     let digest = manifest.digest().unwrap();
     let approve = |book: &mut Book, cap: &Capability| {
@@ -2318,7 +2342,10 @@ fn a_restatement_case_restates_a_locked_periods_posting_under_independent_approv
         );
         assert!(refused.cite.contains("restatement-"), "{}", refused.cite);
         assert_eq!(book.head().unwrap(), head);
-        assert_eq!(book.case(1).unwrap().unwrap().state, CaseState::Rehearsed);
+        assert_eq!(
+            book.case(&restate, 1).unwrap().unwrap().unwrap().state,
+            CaseState::Rehearsed
+        );
     }
     // Alice and Bob share only their issuer, the steward, who is no party.
     book.approve_case(restate, 1, vec![a, b], date, b"dual")
@@ -2607,7 +2634,7 @@ fn a_policy_change_retrospective_case_restates_a_locked_periods_posting_under_in
     book.rehearse_case(restate.clone(), 1, &certificate, date, b"pcr-rehearsal")
         .unwrap()
         .unwrap();
-    let manifest = book.case_manifest(1).unwrap().unwrap();
+    let manifest = book.case_manifest(&restate, 1).unwrap().unwrap();
     let plan = manifest.entries[0].plan;
     let digest = manifest.digest().unwrap();
     let approve = |book: &mut Book, cap: &Capability| {
@@ -2640,7 +2667,10 @@ fn a_policy_change_retrospective_case_restates_a_locked_periods_posting_under_in
             "{refused:?}"
         );
         assert_eq!(book.head().unwrap(), head);
-        assert_eq!(book.case(1).unwrap().unwrap().state, CaseState::Rehearsed);
+        assert_eq!(
+            book.case(&restate, 1).unwrap().unwrap().unwrap().state,
+            CaseState::Rehearsed
+        );
     }
     book.approve_case(restate.clone(), 1, vec![a, b], date, b"pcr-dual")
         .unwrap()

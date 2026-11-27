@@ -1637,6 +1637,24 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         description: &str,
     ) -> Outcome<fa_journal::KeyRegistered> {
         let principal = capability.holder();
+        if let Err(d) = fa_policy::admit_class(
+            &capability,
+            &fa_policy::Intent {
+                principal,
+                trunk: true,
+                op: fa_policy::Op::Approve,
+                book: self.context.book_id,
+                legs: &[],
+            },
+            fa_model::EntryClass::POLICY_CONTROL,
+        ) {
+            return Ok(Err(fa_journal::policy::refusal(&d)));
+        }
+        if let Err(refusal) = self.query(cx, |db, book| {
+            Ok(fa_journal::policy::current_at(db, book, &capability)?.map(|_| ()))
+        })? {
+            return Ok(Err(refusal));
+        }
         let public_key = key.public_key();
         let chain = self.query(cx, |db, context| {
             Ok(fa_journal::read_principal_keys(db, context, principal)?)

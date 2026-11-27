@@ -365,7 +365,12 @@ fn posted_custom_case(
     )
     .unwrap()
     .unwrap();
-    let digest = book.case_manifest(1).unwrap().unwrap().digest().unwrap();
+    let digest = book
+        .case_manifest(&restate, 1)
+        .unwrap()
+        .unwrap()
+        .digest()
+        .unwrap();
     let approvals = [VId(2), VId(3)]
         .into_iter()
         .map(|principal| {
@@ -431,14 +436,17 @@ fn issued_custom_case_comparisons_preserve_exact_sources_and_require_all_origina
             .unwrap()
             .is_err()
         );
-        let originally = book.originally_reported("FY2025-P12").unwrap().unwrap();
+        let originally = book
+            .originally_reported(&read, "FY2025-P12")
+            .unwrap()
+            .unwrap();
         assert_eq!(originally.known_at, source.known_at);
         assert!(
             matches!(originally.basis, fa_journal::ReportedBasis::Issuance(record)
             if record.issuance.certificate == source.digest)
         );
         assert_eq!(
-            book.issued_to("FY2025-P12", fa_journal::IssuedTo::Auditor)
+            book.issued_to(&read, "FY2025-P12", fa_journal::IssuedTo::Auditor)
                 .unwrap()
                 .unwrap()
                 .issuance

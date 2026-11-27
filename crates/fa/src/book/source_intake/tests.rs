@@ -302,8 +302,11 @@ fn mixed_source_batch_is_atomic_and_retry_uses_the_original_run() {
     assert!(retry.already_recorded);
     assert_eq!(retry.receipt, imported.receipt);
     assert_eq!(book.head().unwrap(), imported.receipt.recorded_at);
+    let reader = Capability::embedded(VId(1), &["read"]).unwrap();
     assert_eq!(
-        book.read_run(imported.receipt.run).unwrap(),
+        book.read_run(&reader, imported.receipt.run)
+            .unwrap()
+            .unwrap(),
         Some(imported.receipt)
     );
 }

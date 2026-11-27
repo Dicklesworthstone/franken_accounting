@@ -138,13 +138,22 @@ pub(crate) trait TimedBook {
     async fn advance_sweep_index(&mut self, cx: &Cx) -> Result<SweepIndexAdvance, BookError>;
 }
 
+fn daemon_read_cap() -> Result<Capability, BookError> {
+    Capability::embedded(fa_model::principal_vid("fad"), &["read"])
+        .map_err(|error| BookError::Kernel(fa_journal::KernelError::Corrupt(error.to_string())))
+}
+
 impl TimedBook for Book {
     fn latest_tick(&self, cx: &Cx) -> Result<Option<Tick>, BookError> {
-        Book::latest_tick_with(self, cx)
+        let cap = daemon_read_cap()?;
+        Book::latest_tick_with(self, cx, &cap)?
+            .map_err(|refusal| BookError::Kernel(fa_journal::KernelError::Corrupt(refusal.message)))
     }
 
     fn corroborated_tick_at(&self, cx: &Cx, at: CommitSeq) -> Result<Option<Tick>, BookError> {
-        Book::corroborated_tick_at_with(self, cx, at)
+        let cap = daemon_read_cap()?;
+        Book::corroborated_tick_at_with(self, cx, &cap, at)?
+            .map_err(|refusal| BookError::Kernel(fa_journal::KernelError::Corrupt(refusal.message)))
     }
 
     async fn record_tick(

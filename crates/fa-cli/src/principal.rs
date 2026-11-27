@@ -127,7 +127,22 @@ fn key_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let endorse = load_principal_key(ctx, args, "--endorse-key")?;
     let capability = ctx.capability(args, &["approve"])?;
     let principal = capability.holder();
-    let mut book = ctx.books.open(args)?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit_class(
+            &capability,
+            &fa_policy::Intent {
+                principal,
+                trunk: true,
+                op: fa_policy::Op::Approve,
+                book: book.context().book_id,
+                legs: &[],
+            },
+            fa_model::EntryClass::POLICY_CONTROL,
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.admit_current(&capability)??;
+        Ok(())
+    })?;
     let chain = book.principal_keys(principal)?;
     // Re-adding a key the chain holds is a retry: it answers with the
     // recorded generation, endorsed as it was.

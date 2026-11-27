@@ -83,6 +83,7 @@ pub struct WideTrialBalanceRead {
 /// registers at the exact watermark (`tail = 0`).
 pub struct WideTrialBalanceBook {
     book: Book,
+    read_cap: Capability,
     periods: Vec<String>,
     expected_rows: Vec<(fgdb_types::VId, u32, i128, i128)>,
     pub accounts_installed: u64,
@@ -252,6 +253,7 @@ pub fn build_wide_trial_balance(
         .collect();
     Ok(WideTrialBalanceBook {
         book,
+        read_cap,
         periods,
         expected_rows,
         accounts_installed: accounts,
@@ -263,8 +265,9 @@ impl WideTrialBalanceBook {
         let start = Instant::now();
         let (tb, served) = self
             .book
-            .trial_balance_served(&self.periods)
-            .map_err(exec)?;
+            .trial_balance_served(&self.read_cap, &self.periods)
+            .map_err(exec)?
+            .map_err(|r| exec(r.message))?;
         let elapsed_us = u64::try_from(start.elapsed().as_micros()).map_err(exec)?;
         let tail_length = match served {
             Served::Maintained(_) => served.tail_length().unwrap_or(usize::MAX),

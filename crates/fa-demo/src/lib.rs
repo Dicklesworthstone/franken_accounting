@@ -2542,7 +2542,7 @@ pub fn init_dir(
             avail_ver.drift
         )));
     }
-    let sched_ver = book.verify_schedules()?;
+    let sched_ver = book.verify_schedules(&maintain_cap)??;
     if !sched_ver.drift.is_empty() {
         return Err(DemoError::Verification(format!(
             "schedules drift: {:?}",

@@ -11953,6 +11953,145 @@ fn sync_reads_require_capability_and_context() {
             .unwrap()
             .is_green()
     );
+    assert_eq!(
+        book.read_run(&no_read_cap, VId(0x999))
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.read_run(&read_cap, VId(0x999))
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        book.case(&no_read_cap, 1).unwrap().unwrap_err().exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(book.case(&read_cap, 1).unwrap().unwrap().is_none());
+    assert_eq!(
+        book.cases(&no_read_cap).unwrap().unwrap_err().exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(book.cases(&read_cap).unwrap().unwrap().is_empty());
+    assert_eq!(
+        book.case_manifest(&no_read_cap, 1)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.case_manifest(&read_cap, 1).unwrap().unwrap_err().code,
+        fa_journal::refusal::code::CASE_UNKNOWN
+    );
+    assert_eq!(
+        book.checkpoints(&no_read_cap).unwrap().unwrap_err().exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(book.checkpoints(&read_cap).unwrap().unwrap().is_empty());
+    assert_eq!(
+        book.originally_reported(&no_read_cap, "FY2026-P01")
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.originally_reported(&jan_only, "FY2026-P02")
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.originally_reported(&jan_only, "FY2026-P01")
+            .unwrap()
+            .unwrap_err()
+            .code,
+        fa_journal::refusal::code::NOT_ORIGINALLY_REPORTED
+    );
+    assert_eq!(
+        book.issued_to(&no_read_cap, "FY2026-P01", fa_journal::IssuedTo::Auditor)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.issued_to(&jan_only, "FY2026-P02", fa_journal::IssuedTo::Auditor)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.verify_schedules(&no_read_cap)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.verify_schedules(&read_cap)
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
+    let p01 = vec!["FY2026-P01".to_string()];
+    let p02 = vec!["FY2026-P02".to_string()];
+    assert_eq!(
+        book.trial_balance_served(&no_read_cap, &p01)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.trial_balance_served(&jan_only, &p02)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(book.trial_balance_served(&jan_only, &p01).unwrap().is_ok());
+    assert_eq!(
+        book.period_activity_served(&no_read_cap, &p01)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.period_activity_served(&jan_only, &p02)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.period_activity_served(&jan_only, &p01)
+            .unwrap()
+            .is_ok()
+    );
+    // register_principal_key refuses missing approve op before observing existing keys.
+    let signing_key = fa_notary::SigningKey::from_seed(&[0x5e; 32]);
+    assert_eq!(
+        book.register_principal_key(
+            no_read_cap.clone(),
+            &signing_key,
+            None,
+            jan_10,
+            b"zc5w-key-refused",
+            "unauthorized key registration",
+        )
+        .unwrap()
+        .unwrap_err()
+        .exit,
+        fa_journal::exit::SAFETY
+    );
 
     // 7. Maintained-register fast path also observes caller Cx cancellation.
     let maintain = Capability::embedded(principal, &["read", "verify", "maintain"]).unwrap();

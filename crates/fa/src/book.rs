@@ -2512,10 +2512,18 @@ impl Book {
     /// period's first issuance to `audience` (FA-REF-173 when there is none).
     pub fn issued_to(
         &self,
+        capability: &fa_policy::Capability,
         period: &str,
         audience: fa_journal::IssuedTo,
     ) -> Outcome<fa_journal::IssuanceRecord> {
-        with_store!(&self.store, core => core.issued_to(&self.purposes(), period, audience))
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Err(refusal) = scope.admit_periods(&[period], None)? {
+            return Ok(Err(refusal));
+        }
+        with_store!(&self.store, core => core.issued_to(&scope.purposes, period, audience))
     }
 
     /// Where `AS REPORTED IN <certificate>` pins `period`'s reads (plan
@@ -2659,8 +2667,16 @@ impl Book {
     /// each entry the case will post (its Plan record, intent digest and
     /// planner) under the case's body and rehearsal. `fa approve --proposal`
     /// over its digest records an approval.
-    pub fn case_manifest(&self, ordinal: u32) -> Outcome<fa_journal::CaseManifest> {
-        with_store!(&self.store, core => core.case_manifest(&self.purposes(), ordinal))
+    pub fn case_manifest(
+        &self,
+        capability: &fa_policy::Capability,
+        ordinal: u32,
+    ) -> Outcome<fa_journal::CaseManifest> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        with_store!(&self.store, core => core.case_manifest(&scope.purposes, ordinal))
     }
 
     /// Approve case `ordinal` (plan §8.3: Rehearsed → Approved, "dual control,
@@ -2766,8 +2782,18 @@ impl Book {
     }
 
     /// Restatement case `ordinal` as its records state it.
-    pub fn case(&self, ordinal: u32) -> Result<Option<fa_journal::CaseView>, BookError> {
-        with_store!(&self.store, core => core.case(&self.purposes(), ordinal))
+    pub fn case(
+        &self,
+        capability: &fa_policy::Capability,
+        ordinal: u32,
+    ) -> Outcome<Option<fa_journal::CaseView>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.case(&scope.purposes, ordinal))?,
+        ))
     }
 
     /// Fixed original-reporting-versus-Post questions for a correction case,
@@ -2848,8 +2874,14 @@ impl Book {
     }
 
     /// Every restatement case of the book, by ordinal.
-    pub fn cases(&self) -> Result<Vec<fa_journal::CaseView>, BookError> {
-        with_store!(&self.store, core => core.cases(&self.purposes()))
+    pub fn cases(&self, capability: &fa_policy::Capability) -> Outcome<Vec<fa_journal::CaseView>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.cases(&scope.purposes))?,
+        ))
     }
 
     /// Total unmatched bank statement lines across all retained bank imports at
@@ -4998,8 +5030,18 @@ impl Book {
     }
 
     /// The receipt of the import run whose control entry is `run`.
-    pub fn read_run(&self, run: VId) -> Result<Option<fa_journal::RunReceipt>, BookError> {
-        with_store!(&self.store, core => core.read_run(&self.purposes(), run))
+    pub fn read_run(
+        &self,
+        capability: &fa_policy::Capability,
+        run: VId,
+    ) -> Outcome<Option<fa_journal::RunReceipt>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.read_run(&scope.purposes, run))?,
+        ))
     }
 
     /// Hand the document at `document` on from the capability's holder (its
@@ -5614,9 +5656,17 @@ impl Book {
     /// else its first Lock transition.
     pub fn originally_reported(
         &self,
+        capability: &fa_policy::Capability,
         period_code: &str,
     ) -> Outcome<fa_journal::OriginallyReported> {
-        with_store!(&self.store, core => core.originally_reported(&self.purposes(), period_code))
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Err(refusal) = scope.admit_periods(&[period_code], None)? {
+            return Ok(Err(refusal));
+        }
+        with_store!(&self.store, core => core.originally_reported(&scope.purposes, period_code))
     }
 
     /// Timed holds reached by the latest committed tick and still pending.
@@ -6693,8 +6743,17 @@ impl Book {
     /// reads the chain as recorded and recomputes nothing: a link it cannot
     /// follow is an error here, and [`Book::verify_accumulator`] is the
     /// check that recomputes each state from the journal.
-    pub fn checkpoints(&self) -> Result<Vec<fa_notary::StoredState>, BookError> {
-        with_store!(&self.store, core => core.checkpoints(&self.purposes()))
+    pub fn checkpoints(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<Vec<fa_notary::StoredState>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.checkpoints(&scope.purposes))?,
+        ))
     }
 
     /// Export a raw Notary proof or 80-byte checkpoint for the independent
@@ -8521,8 +8580,17 @@ impl Book {
     /// Compare every `Schedule` vertex and `SCHEDULED_BY` mirror with the
     /// journal fold (`fa verify schedules`, plan §7.6). Drift is a finding,
     /// never a repair.
-    pub fn verify_schedules(&self) -> Result<fa_journal::ScheduleVerification, BookError> {
-        with_store!(&self.store, core => core.verify_schedules(&self.purposes()))
+    pub fn verify_schedules(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<fa_journal::ScheduleVerification> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.verify_schedules(&scope.purposes))?,
+        ))
     }
 
     /// [`Self::verify_schedules`] after loading retained native history under
@@ -9128,17 +9196,27 @@ impl Book {
     /// cells plus the exact tail, or the literal fold and why (plan §17).
     pub fn trial_balance_served(
         &self,
+        capability: &fa_policy::Capability,
         periods: &[String],
-    ) -> Result<(TrialBalance, fa_registers::Served), BookError> {
-        with_store!(&self.store, core => core.trial_balance_served(&self.purposes(), periods))
+    ) -> Outcome<(TrialBalance, fa_registers::Served)> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.trial_balance_served(periods)
     }
 
     /// The period activity at the head and how it was served (plan §17).
     pub fn period_activity_served(
         &self,
+        capability: &fa_policy::Capability,
         periods: &[String],
-    ) -> Result<(TrialBalance, fa_registers::Served), BookError> {
-        with_store!(&self.store, core => core.period_activity_served(&self.purposes(), periods))
+    ) -> Outcome<(TrialBalance, fa_registers::Served)> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.period_activity_served(periods)
     }
 
     /// Stock balances through an inclusive civil date, including opening history.

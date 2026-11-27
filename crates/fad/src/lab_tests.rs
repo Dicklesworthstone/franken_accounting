@@ -231,7 +231,15 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
         );
         assert_eq!(server.book.head().unwrap(), before, "{}", token.principal());
         assert!(server.book.latest_tick().unwrap().is_none());
-        assert!(server.book.checkpoints().unwrap().is_empty());
+        let reader = Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        assert!(
+            server
+                .book
+                .checkpoints(&reader)
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
     }
     let mut forged = witness.canonical_bytes().unwrap();
     *forged.last_mut().unwrap() ^= 1;
@@ -286,7 +294,15 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
     assert_eq!(startup.exit, 3, "{}{}", startup.stdout, startup.stderr);
     assert!(startup.stdout.contains("FA-REF-144"));
     let first = server.book.latest_tick().unwrap().unwrap();
-    assert!(server.book.checkpoints().unwrap().is_empty());
+    let reader = Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    assert!(
+        server
+            .book
+            .checkpoints(&reader)
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
 
     let (created, _) = runtime.block_on(server.handle(&cx, checkpoint(&witness)));
     assert_eq!(created.exit, 0, "{}{}", created.stdout, created.stderr);
@@ -301,7 +317,7 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
             ..
         })
     ));
-    let checkpoints = server.book.checkpoints().unwrap();
+    let checkpoints = server.book.checkpoints(&reader).unwrap().unwrap();
     assert_eq!(checkpoints.len(), 1);
     assert_eq!(checkpoints[0].state.through_seq, tick_seq);
     assert!(checkpoints[0].recorded_at > tick_seq);
@@ -325,7 +341,7 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
     let (refused, _) = runtime.block_on(server.handle(&cx, checkpoint(&on_tick)));
     assert_eq!(refused.exit, 7, "{}{}", refused.stdout, refused.stderr);
     assert_eq!(server.book.head().unwrap(), expiry);
-    assert_eq!(server.book.checkpoints().unwrap().len(), 1);
+    assert_eq!(server.book.checkpoints(&reader).unwrap().unwrap().len(), 1);
     assert_ne!(server.book.latest_tick().unwrap(), Some(second));
     let after_expiry = server.book.head().unwrap();
     let latest = server.book.latest_tick().unwrap();
@@ -350,7 +366,7 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
     assert_eq!(revoked.exit, 7, "{}{}", revoked.stdout, revoked.stderr);
     assert_eq!(server.book.head().unwrap(), revoked_at);
     assert_eq!(server.book.latest_tick().unwrap(), latest);
-    assert_eq!(server.book.checkpoints().unwrap().len(), 1);
+    assert_eq!(server.book.checkpoints(&reader).unwrap().unwrap().len(), 1);
 }
 
 #[test]

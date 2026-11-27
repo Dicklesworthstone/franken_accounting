@@ -446,7 +446,7 @@ fn report(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     // frontier when an older layout's certificate left the entity.
     let source = match view {
         Some(crate::issuance::ReportedView::Originally) => {
-            let original = book.originally_reported(period)??;
+            let original = book.originally_reported(&cap, period)??;
             known_at = Some(original.known_at);
             match original.basis {
                 fa_journal::ReportedBasis::Issuance(record) => {
@@ -456,7 +456,7 @@ fn report(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             }
         }
         Some(crate::issuance::ReportedView::IssuedTo(audience)) => {
-            let issued = book.issued_to(period, audience)??;
+            let issued = book.issued_to(&cap, period, audience)??;
             Some(book.reported_statement(&cap, &issued.issuance.certificate, period)??)
         }
         Some(crate::issuance::ReportedView::ReportedIn(certificate)) => {

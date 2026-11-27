@@ -453,7 +453,7 @@ fn approve(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let book = ctx
             .books
             .open_admitted(args, |book| crate::rea::admit_read(book, who, &capability))?;
-        let manifest = book.case_manifest(ordinal)??;
+        let manifest = book.case_manifest(&capability, ordinal)??;
         let digest = manifest
             .digest()
             .map_err(|e| Fail::Internal(e.to_string()))?;
@@ -604,7 +604,7 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let book = ctx
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let Some(view) = book.case(ordinal)? else {
+    let Some(view) = book.case(&cap, ordinal)?? else {
         return Err(Fail::Refusal(fa_journal::refusal::Refusal::new(
             fa_journal::refusal::code::CASE_UNKNOWN,
             fa_journal::refusal::exit::REFUSAL,
@@ -679,7 +679,7 @@ fn diff(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let view = ctx
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?
-        .case(ordinal)?;
+        .case(&cap, ordinal)??;
     let Some(view) = view else {
         return Err(Fail::Refusal(fa_journal::refusal::Refusal::new(
             fa_journal::refusal::code::CASE_UNKNOWN,
@@ -975,7 +975,7 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let book = ctx
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let views = book.cases()?;
+    let views = book.cases(&cap)??;
     ctx.out.at_book(&book)?;
     let human = if views.is_empty() {
         "no restatement cases in this book".to_string()

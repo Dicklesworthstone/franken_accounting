@@ -112,7 +112,15 @@ fn scheduled_foreign_accrual_exports_replay_original_carrying_after_later_quotes
         reversal.proposal.origin,
         EntryOrigin::Schedule { .. }
     ));
-    assert!(fixture.book.verify_schedules().unwrap().is_green());
+    let reader = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
+    assert!(
+        fixture
+            .book
+            .verify_schedules(&reader)
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
     assert!(fixture.book.verify_fx_conversions(None).unwrap().is_green());
     let offset = certify(&mut fixture, TrialBalanceSelection::AsOf(day(2, 28)));
     let february = certify(

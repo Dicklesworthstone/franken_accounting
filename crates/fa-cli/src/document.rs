@@ -2421,14 +2421,17 @@ fn import_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     )
                 })?;
             let run_vid = parse_vid_arg(run_text, "import run vid")?;
-            let _capability = ctx.capability(args, &["read"])?;
+            let who = ctx.principal(args);
+            let cap = ctx.capability(args, &["read"])?;
             let cited = args.flag_all("--evidence");
             let mut oids = Vec::with_capacity(cited.len());
             for raw in cited {
                 oids.push(Oid(hex32(raw, "--evidence")?));
             }
-            let book = ctx.books.open(args)?;
-            let Some(receipt) = book.read_run(run_vid)? else {
+            let book = ctx
+                .books
+                .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
+            let Some(receipt) = book.read_run(&cap, run_vid)?? else {
                 return Err(usage(
                     format!("no import run {:032x} in this book", run_vid.0),
                     "pass the run_vid printed by `fa import run --json`",

@@ -1822,7 +1822,7 @@ fn checkpoint_list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let book = ctx
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let states = book.checkpoints()?;
+    let states = book.checkpoints(&cap)??;
     let mut human = Vec::new();
     let rows = states
         .iter()

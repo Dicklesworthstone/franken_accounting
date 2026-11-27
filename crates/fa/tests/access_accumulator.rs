@@ -61,7 +61,7 @@ fn reopened_book_acknowledges_the_checkpoint_it_published() {
     drop(book);
 
     let reopened = Book::open_dir(&dir, keys, Entropy::deterministic(73)).unwrap();
-    let states = reopened.checkpoints().unwrap();
+    let states = reopened.checkpoints(&read).unwrap().unwrap();
     let [stored] = states.as_slice() else {
         panic!("one checkpoint must survive reopen: {states:?}")
     };

@@ -129,7 +129,12 @@ fn post_only_preparer_imports_with_session_grade_source_and_receipt() {
         0,
     );
     assert_eq!(string(data(&imported), "source_kind"), "Upload");
-    let receipt = book.read_run(run_vid(&imported)).unwrap().unwrap();
+    let reader = fa::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    let receipt = book
+        .read_run(&reader, run_vid(&imported))
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(
         receipt.source,
         IntakeSource::Upload {

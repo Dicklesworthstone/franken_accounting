@@ -359,7 +359,8 @@ fn locked_case_reclose_posts_once_under_dual_control_and_exports_functional_proo
         fa::Entropy::deterministic(174),
     )
     .unwrap();
-    let case = book.case(1).unwrap().unwrap();
+    let reader = fa::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    let case = book.case(&reader, 1).unwrap().unwrap().unwrap();
     let (entry, recorded_at) = book.read_entry(case.posted[0].entry).unwrap().unwrap();
     assert_eq!(recorded_at.0 as i128, post_head);
     assert_eq!(entry.proposal.class, fa_model::EntryClass::CLOSING);

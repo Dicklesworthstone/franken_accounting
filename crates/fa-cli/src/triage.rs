@@ -760,7 +760,7 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
         .collect();
     // Restatement cases (plan §8.3): a rehearsed case waits for its
     // dual-control approval, the other journaled approval a book holds open.
-    let cases = book.cases()?;
+    let cases = book.cases(&capability)??;
     let rehearsed: Vec<_> = cases
         .iter()
         .filter(|c| c.state == fa_journal::CaseState::Rehearsed)

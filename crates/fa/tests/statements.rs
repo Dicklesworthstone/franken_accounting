@@ -945,10 +945,11 @@ fn the_first_statement_issuance_pins_as_originally_reported_to_its_certificate()
     let mut fixture = Fixture::new(0x9a);
     let usd = fixture.usd;
     fixture.transfer(day(2026, 2, 10), b"feb-sale", usd, ("1000", "4000"), 500);
+    let reader = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     assert_eq!(
         fixture
             .book
-            .originally_reported(FEBRUARY)
+            .originally_reported(&reader, FEBRUARY)
             .unwrap()
             .unwrap_err()
             .code,
@@ -1139,7 +1140,11 @@ fn the_first_statement_issuance_pins_as_originally_reported_to_its_certificate()
     // As originally reported is the issued certificate's coordinate, and the
     // statement there is the issued statement, byte for byte; as currently
     // stated differs by exactly the later correction.
-    let reported = fixture.book.originally_reported(FEBRUARY).unwrap().unwrap();
+    let reported = fixture
+        .book
+        .originally_reported(&controller, FEBRUARY)
+        .unwrap()
+        .unwrap();
     assert_eq!(reported.known_at, at);
     assert!(matches!(&reported.basis, ReportedBasis::Issuance(first) if **first == issued.record));
     let original = fixture
@@ -1243,12 +1248,30 @@ fn the_first_statement_issuance_pins_as_originally_reported_to_its_certificate()
     assert_eq!(
         fixture
             .book
-            .originally_reported(FEBRUARY)
+            .originally_reported(&controller, FEBRUARY)
             .unwrap()
             .unwrap()
             .known_at,
         at,
         "a later issuance never moves AS ORIGINALLY REPORTED"
+    );
+    assert_eq!(
+        fixture
+            .book
+            .originally_reported(&no_read, FEBRUARY)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        fixture
+            .book
+            .issued_to(&no_read, FEBRUARY, IssuedTo::Auditor)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
     );
 }
 
@@ -1270,7 +1293,7 @@ fn a_restatement_view_never_answers_from_an_unreported_coordinate() {
     assert_eq!(
         fixture
             .book
-            .originally_reported(FEBRUARY)
+            .originally_reported(&reader, FEBRUARY)
             .unwrap()
             .unwrap_err()
             .code,
@@ -1280,7 +1303,7 @@ fn a_restatement_view_never_answers_from_an_unreported_coordinate() {
         assert_eq!(
             fixture
                 .book
-                .issued_to(FEBRUARY, audience)
+                .issued_to(&reader, FEBRUARY, audience)
                 .unwrap()
                 .unwrap_err()
                 .code,
@@ -1291,7 +1314,7 @@ fn a_restatement_view_never_answers_from_an_unreported_coordinate() {
     assert_eq!(
         fixture
             .book
-            .issued_to("FY2099-P01", IssuedTo::Auditor)
+            .issued_to(&reader, "FY2099-P01", IssuedTo::Auditor)
             .unwrap()
             .unwrap_err()
             .code,

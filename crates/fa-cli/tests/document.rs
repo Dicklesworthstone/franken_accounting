@@ -2149,5 +2149,137 @@ fn read_only_cli_commands_refuse_unauthorized_tokens_before_observation() -> std
     assert_eq!(field(&att_shown, "holds"), Some("true"));
     let checkpoints = ok(&book, &["--token", &reader, "checkpoint", "list", "--json"]);
     assert_eq!(field(&checkpoints, "event"), Some("checkpoints"));
+
+    // Wave 7 Doctrine-8 regressions:
+    // 1. `fa document import receipt <run_vid>` must refuse tokens without read
+    //    authority identically for existing vs missing runs (zero existence oracle).
+    let import_file = write(&dir, "batch-item.txt", b"imported batch evidence");
+    let imported = ok(
+        &book,
+        &[
+            "document",
+            "import",
+            "run",
+            "--source",
+            "Connector",
+            "--file",
+            &import_file,
+            "--json",
+        ],
+    );
+    let run_vid = field(&imported, "run_vid").expect("run_vid").to_string();
+    let existing_receipt_err = refused(
+        &book,
+        &[
+            "--token", &post_only, "document", "import", "receipt", &run_vid, "--json",
+        ],
+        "FA-REF-011",
+        7,
+    );
+    let missing_receipt_err = refused(
+        &book,
+        &[
+            "--token",
+            &post_only,
+            "document",
+            "import",
+            "receipt",
+            missing_vid,
+            "--json",
+        ],
+        "FA-REF-011",
+        7,
+    );
+    assert_eq!(
+        field(&existing_receipt_err, "refusal_id"),
+        field(&missing_receipt_err, "refusal_id")
+    );
+    let receipt_shown = ok(
+        &book,
+        &[
+            "--token", &reader, "document", "import", "receipt", &run_vid, "--json",
+        ],
+    );
+    assert_eq!(field(&receipt_shown, "run_vid"), Some(run_vid.as_str()));
+
+    // 2. `fa principal key add` must refuse tokens without `approve` BEFORE
+    //    reading existing key generations (must not leak key-chain count).
+    let key1 = dir.join("p1.key").display().to_string();
+    let key2 = dir.join("p2.key").display().to_string();
+    ok(
+        &book,
+        &["principal", "key", "new", "--out", &key1, "--json"],
+    );
+    ok(
+        &book,
+        &["principal", "key", "new", "--out", &key2, "--json"],
+    );
+    ok(
+        &book,
+        &["principal", "key", "add", "--sign-key", &key1, "--json"],
+    );
+    refused(
+        &book,
+        &[
+            "--token",
+            &post_only,
+            "principal",
+            "key",
+            "add",
+            "--sign-key",
+            &key2,
+            "--json",
+        ],
+        "FA-REF-011",
+        7,
+    );
+
+    // 3. `fa bundle produce` without `--certificate` must admit book scope &
+    //    current authority BEFORE `bundle_request` inspects registered units.
+    let other_book = dir.join("other-book");
+    ok(
+        &other_book,
+        &["book", "create", "--name", "Other Co", "--json"],
+    );
+    let foreign_producer = dir.join("foreign-producer.token").display().to_string();
+    ok(
+        &other_book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "foreign-producer",
+            "--op",
+            "read",
+            "--op",
+            "produce",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+            "--grant",
+            "produce",
+            "--out",
+            &foreign_producer,
+            "--json",
+        ],
+    );
+    let (bundle_code, bundle_out, bundle_err) = fa(
+        &book,
+        &[
+            "--token",
+            &foreign_producer,
+            "bundle",
+            "produce",
+            "--balance",
+            "1000:NO_SUCH_UNIT",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        bundle_code, 7,
+        "foreign token must refuse before observing registered units: {bundle_out}\n{bundle_err}"
+    );
+    assert_eq!(field(&bundle_out, "event"), Some("error"));
     Ok(())
 }

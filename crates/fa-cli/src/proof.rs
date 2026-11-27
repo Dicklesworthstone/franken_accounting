@@ -899,28 +899,25 @@ pub(crate) fn bundle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         fa_policy::require(&capability, op, "producing an evidence bundle")
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
     }
-    let mut book = if report_source.is_some() {
-        ctx.books.open_admitted(args, |book| {
-            fa_policy::admit_read(&capability, principal, book.context().book_id)
-                .and_then(|()| {
-                    fa_policy::reach(
-                        &capability,
-                        &fa_policy::Reach {
-                            observes: capability
-                                .known_at_pin()
-                                .map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
-                            ..fa_policy::Reach::whole_book(true)
-                        },
-                        None,
-                    )
-                })
-                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-            book.admit_current(&capability)??;
-            Ok(())
-        })?
-    } else {
-        ctx.books.open(args)?
-    };
+    let mut book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit_read(&capability, principal, book.context().book_id)
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        if report_source.is_some() {
+            fa_policy::reach(
+                &capability,
+                &fa_policy::Reach {
+                    observes: capability
+                        .known_at_pin()
+                        .map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
+                    ..fa_policy::Reach::whole_book(true)
+                },
+                None,
+            )
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        }
+        book.admit_current(&capability)??;
+        Ok(())
+    })?;
     let mut request = bundle_request(&scope_args, args, &book, BUNDLE_EXAMPLE)?;
     let mut scope_name = if report_source.is_some() {
         "report"

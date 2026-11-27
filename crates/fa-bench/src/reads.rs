@@ -39,6 +39,7 @@ pub struct WatermarkRead {
 /// A posted book with maintained registers at the exact watermark (`tail = 0`).
 pub struct WatermarkBook {
     ledger: Ledger,
+    read_cap: Capability,
     expected_rows: Vec<(fgdb_types::VId, u32, i128, i128)>,
     pub entries_posted: u64,
 }
@@ -108,6 +109,7 @@ pub fn build_watermark(entries: u64, seed: u64) -> Result<WatermarkBook, BenchEr
         .collect();
     Ok(WatermarkBook {
         ledger,
+        read_cap,
         expected_rows,
         entries_posted: entries,
     })
@@ -121,8 +123,9 @@ impl WatermarkBook {
         let (tb, served) = self
             .ledger
             .book
-            .trial_balance_served(&self.ledger.periods)
-            .map_err(exec)?;
+            .trial_balance_served(&self.read_cap, &self.ledger.periods)
+            .map_err(exec)?
+            .map_err(|r| exec(r.message))?;
         let elapsed_us = u64::try_from(start.elapsed().as_micros()).map_err(exec)?;
         let tail_length = match served {
             Served::Maintained(_) => served.tail_length().unwrap_or(usize::MAX),
