@@ -84,7 +84,7 @@ diff = ["FA-INV-04.core", "FA-INV-07.branch", "FA-INV-07.originally-reported"]
 consolidate = ["FA-INV-01.per-entity", "FA-INV-04.core", "FA-INV-13.core"]
 recon = ["FA-INV-04.core", "FA-INV-13.core"]
 query = ["FA-INV-07.core", "FA-INV-07.branch"]
-rule = ["FA-INV-02.control-record", "FA-INV-05.rule-reproduction", "FA-INV-10.core"]
+rule = ["FA-INV-02.control-record", "FA-INV-05.rule-reproduction", "FA-INV-10.core", "FA-INV-10.post-evaluation"]
 procedure = ["FA-INV-07.core", "FA-INV-11.core", "FA-INV-11.finding-replay"]
 jet = ["FA-INV-07.core", "FA-INV-11.core", "FA-INV-11.finding-replay"]
 benford = ["FA-INV-07.core", "FA-INV-11.core", "FA-INV-11.finding-replay"]
@@ -102,7 +102,7 @@ subledger = ["FA-INV-12.core", "FA-INV-12.external-feed"]
 party = ["FA-INV-02.control-record", "FA-INV-07.book-scoped"]
 instrument = ["FA-INV-02.control-record", "FA-INV-07.book-scoped"]
 entity = ["FA-INV-01.per-entity", "FA-INV-02.control-record"]
-dimension = ["FA-INV-02.control-record", "FA-INV-16.core"]
+dimension = ["FA-INV-01.dimensions", "FA-INV-02.control-record", "FA-INV-16.core"]
 finding = ["FA-INV-11.finding-replay", "FA-INV-02.payload-immutable", "FA-INV-10.sod"]
 fx = ["FA-INV-01.base", "FA-INV-01.base-residual", "FA-INV-01.realized-fx", "FA-INV-04.functional-fold", "FA-INV-06.core"]
 bank = ["FA-INV-02.control-record", "FA-INV-05.external-retained", "FA-INV-12.core"]
@@ -291,11 +291,15 @@ waiver = "forbidden"
 [[clause]]
 invariant = "FA-INV-01"
 id = "dimensions"
-status = "dormant"
+status = "live"
 statement = "Required dimensions are present on every leg."
 evidence_class = "invariant"
+checker_strength = "differential"
 first_gate = "G2"
-activating = ["fa-ficc"]
+owner = "fa-ficc"
+checkers = ["fa-registers::tests/differential.rs::kernel_and_oracle_agree_on_the_dimension_law_across_seeds", "fa-journal::tests/genesis.rs::dimension_constraint_tests::dimension_constraints_match_reference_for_exact_values_and_account_locality"]
+negatives = ["fa-journal::tests/genesis.rs::dimension_constraint_tests::dimension_requirements_and_value_constraints_are_independent_and_historical", "fa-journal::tests/genesis.rs::dimension_constraint_tests::dimension_constraints_refuse_atomic_batches_and_dry_runs_without_partial_effects", "fa-journal::tests/genesis.rs::dimension_constraint_tests::dimension_constraints_are_rechecked_when_a_reviewed_draft_promotes"]
+depends = ["FA-INV-01.per-unit"]
 waiver = "forbidden"
 
 [[clause]]
@@ -939,11 +943,15 @@ waiver = "forbidden"
 [[clause]]
 invariant = "FA-INV-10"
 id = "post-evaluation"
-status = "dormant"
+status = "live"
 statement = "Rule-generated effects are authorized after evaluation against the caller's caveats and the rule's grant."
 evidence_class = "invariant"
+checker_strength = "negative_fixture"
 first_gate = "G2"
-activating = ["fa-c34"]
+owner = "fa-c34"
+checkers = ["fa-journal::tests/policy.rs::rule_authority::declared_rule_authority_is_enforced_during_preparation_and_commit"]
+negatives = ["fa-journal::tests/policy.rs::rule_authority::rule_authority_never_widens_the_callers_capability", "fa-journal::tests/policy.rs::rule_authority::changing_rule_authority_requires_new_activation_approvals"]
+depends = ["FA-INV-10.core"]
 waiver = "forbidden"
 
 [[clause]]

@@ -383,9 +383,7 @@ fn run_registry_probe(probe_name: &str) -> ProbeOutcome {
             if all_live {
                 ProbeOutcome::ok("registry_ok")
             } else {
-                ProbeOutcome::err(
-                    "FA-INV-10 still has dormant clauses (post-evaluation, whole-entry, access-log)",
-                )
+                ProbeOutcome::err("FA-INV-10 still has dormant clauses (whole-entry, access-log)")
             }
         }
         "g4_all_clauses_live" => {

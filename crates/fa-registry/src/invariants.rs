@@ -993,13 +993,13 @@ mod tests {
             ),
             (
                 "dormant with no activating bead",
-                good.replacen("activating = [\"fa-ficc\"]", "activating = []", 1),
+                good.replacen("activating = [\"fa-0mft\"]", "activating = []", 1),
             ),
             (
                 "activating twice",
                 good.replacen(
-                    "activating = [\"fa-ficc\"]",
-                    "activating = [\"fa-ficc\", \"fa-ficc\"]",
+                    "activating = [\"fa-0mft\"]",
+                    "activating = [\"fa-0mft\", \"fa-0mft\"]",
                     1,
                 ),
             ),
