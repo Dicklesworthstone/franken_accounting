@@ -138,7 +138,11 @@ fn oversized_scenario_plan_reopens_and_replays_real_certified_accounting() {
     let intent = PostIntent::new(proposal, Vec::new()).unwrap();
     assert!(intent.canonical_bytes().unwrap().len() > 16 * 1024);
     let before = book.head().unwrap();
-    let baseline = book.trial_balance(std::slice::from_ref(&period)).unwrap();
+    let reader = Capability::embedded(principal, &["read"]).unwrap();
+    let baseline = book
+        .trial_balance(&reader, std::slice::from_ref(&period))
+        .unwrap()
+        .unwrap();
     let ran = book
         .run_in_scenario(planner.clone(), "large", intent.clone())
         .unwrap()
@@ -156,7 +160,8 @@ fn oversized_scenario_plan_reopens_and_replays_real_certified_accounting() {
         EntryClass::SCENARIO_CONTROL
     );
     assert_eq!(
-        book.trial_balance(std::slice::from_ref(&period))
+        book.trial_balance(&reader, std::slice::from_ref(&period))
+            .unwrap()
             .unwrap()
             .rows,
         baseline.rows
@@ -232,5 +237,11 @@ fn oversized_scenario_plan_reopens_and_replays_real_certified_accounting() {
     assert_eq!(retry.recorded.control_entry, ran.recorded.control_entry);
     assert_eq!(retry.recorded.recorded_at, ran.recorded.recorded_at);
     assert_eq!(book.head().unwrap(), saved_at);
-    assert_eq!(book.trial_balance(&[period]).unwrap().rows, baseline.rows);
+    assert_eq!(
+        book.trial_balance(&reader, &[period])
+            .unwrap()
+            .unwrap()
+            .rows,
+        baseline.rows
+    );
 }

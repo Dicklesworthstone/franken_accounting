@@ -269,7 +269,10 @@ fn close_run_resumes_after_directory_reopen_without_duplicate_effects() {
     assert!(again.completed.is_empty());
     assert_eq!(again.run, resumed.run);
     assert_eq!(book.head().unwrap(), after_resume);
-    let balance = book.trial_balance_at(&[PERIOD.to_string()], None).unwrap();
+    let balance = book
+        .trial_balance_at(&cap(CLOSER, &["read"]), &[PERIOD.to_string()], None)
+        .unwrap()
+        .unwrap();
     let expense = balance.rows.iter().find(|row| row.code == "6000").unwrap();
     assert_eq!((expense.debits, expense.credits), (350, 0));
     assert!(

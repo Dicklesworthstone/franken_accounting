@@ -489,6 +489,9 @@ pub(crate) fn doctor_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "fa doctor --book <dir> --json",
         ));
     }
+    let capability = ctx.capability(args, &["read"])?;
+    fa_policy::require(&capability, fa_policy::Op::Read, "diagnosing the book")
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
     let mut checks = vec![registries()];
     let held = ctx.books.is_held();
     match ctx.books.locate(args) {
@@ -532,7 +535,12 @@ pub(crate) fn doctor_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ));
             checks.push(key_file(&keys));
             checks.push(writer_lease(&dir, held));
-            match ctx.books.open(args) {
+            match ctx.books.open_admitted(args, |book| {
+                crate::cli::admit_whole_book_read(book, &capability, &[], "diagnosing the book")
+            }) {
+                Err(Fail::Refusal(refusal)) if refusal.exit == fa_journal::exit::SAFETY => {
+                    return Err(Fail::Refusal(refusal));
+                }
                 Err(fail) => {
                     checks.push(Check::not_ok(
                         "book",

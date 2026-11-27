@@ -411,6 +411,7 @@ fn plan(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let capability = ctx.capability(args, &["close", "read"])?;
     let book = ctx.books.open_admitted(args, |book| {
         book.admit_statement_issuance(&capability)??;
+        crate::cli::admit_whole_book_read(book, &capability, &[], "planning statement issuance")?;
         Ok(())
     })?;
     let date = control_date(args, &book)?;
@@ -450,6 +451,17 @@ fn plan(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 }
 
 fn commit(ctx: &mut Ctx<'_>, args: &Args, path: &str, approvals: &[&str]) -> Result<(), Fail> {
+    let capability = ctx.capability(args, &["close", "read"])?;
+    fa_policy::require(
+        &capability,
+        fa_policy::Op::Close,
+        "issuing financial statements",
+    )
+    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        book.admit_statement_issuance(&capability)??;
+        Ok(())
+    })?;
     let bytes = read_plan_bytes(
         &ctx.files,
         path,
@@ -462,8 +474,6 @@ fn commit(ctx: &mut Ctx<'_>, args: &Args, path: &str, approvals: &[&str]) -> Res
             PLAN_EXAMPLE,
         )
     })?;
-    let capability = ctx.capability(args, &["close", "read"])?;
-    let mut book = ctx.books.open(args)?;
     let digest = plan
         .proposal_digest(book.context())
         .map_err(|e| Fail::Internal(format!("issuance plan digest: {e}")))?;

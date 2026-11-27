@@ -566,8 +566,8 @@ impl Book {
                 Err(refusal) => return Ok(Err(refusal)),
             };
         let periods = vec![period.to_string()];
-        let trunk = self.trial_balance_at(&periods, Some(known_at))?;
-        let draft = scratch.trial_balance_at(&periods, None)?;
+        let trunk = self.trial_balance_at_internal(&periods, Some(known_at))?;
+        let draft = scratch.trial_balance_at_internal(&periods, None)?;
         Ok(assemble(&rehearsal, &trunk, &draft, period))
     }
 
@@ -615,7 +615,7 @@ impl Book {
         let ReportOutput::TrialBalance(trunk) = certified.report else {
             return Ok(Err(invalid("draft source did not certify a trial balance")));
         };
-        let draft = scratch.trial_balance_at(&periods, None)?;
+        let draft = scratch.trial_balance_at_internal(&periods, None)?;
         let report = match assemble(&rehearsal, &trunk, &draft, period) {
             Ok(report) => report,
             Err(refusal) => return Ok(Err(refusal)),
@@ -679,7 +679,7 @@ impl Book {
             Ok(_) => return Ok(Err(invalid("draft source replay is not a trial balance"))),
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let draft = scratch.trial_balance_at(&[certificate.period().to_string()], None)?;
+        let draft = scratch.trial_balance_at_internal(&[certificate.period().to_string()], None)?;
         Ok(check_replay(certificate, &rehearsal, &trunk, &draft))
     }
 
@@ -702,7 +702,7 @@ impl Book {
             Err(refusal) => return Ok(Err(refusal)),
         };
         let checked_at = self.head()?;
-        match self.certificate_status(certificate.trunk())? {
+        match self.certificate_status_internal(certificate.trunk())? {
             Ok(CertificateStatus::Current { .. }) => {}
             Ok(CertificateStatus::SupersededBy { .. }) => {
                 return Ok(Ok(RehearsalCertificateStatus::Changed { checked_at }));

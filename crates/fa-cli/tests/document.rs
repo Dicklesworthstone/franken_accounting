@@ -2483,5 +2483,299 @@ fn read_only_cli_commands_refuse_unauthorized_tokens_before_observation() -> std
         "FA-REF-011",
         7,
     );
+
+    // Wave 9 Doctrine-8 regressions:
+    // 1. `fa doctor` must require whole-book Read authority BEFORE opening the
+    //    book or leaking book_id, head, period count, or account count.
+    for tok in [&post_only, &foreign_producer, &scoped_producer] {
+        let (doc_code, doc_out, doc_err) = fa(&book, &["--token", tok, "doctor", "--json"]);
+        assert_eq!(
+            doc_code, 7,
+            "doctor must refuse unauthorized/foreign/scoped token: {doc_out}\n{doc_err}"
+        );
+        assert_eq!(field(&doc_out, "event"), Some("error"));
+        assert!(
+            !doc_out.contains("opens at head"),
+            "doctor leaked book summary: {doc_out}"
+        );
+    }
+    let doctor_ok = ok(&book, &["--token", &reader, "doctor", "--json"]);
+    assert_eq!(field(&doctor_ok, "event"), Some("doctor"));
+
+    // 2. `fa statement issue --dry-run` requires BOTH `close` and whole-book `read`
+    //    BEFORE `control_date`; `fa statement issue --plan` requires `close` BEFORE
+    //    reading the plan file.
+    let close_only = dir.join("close-only.token").display().to_string();
+    ok(
+        &book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "close-only",
+            "--profile",
+            "human",
+            "--op",
+            "close",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "close",
+            "--out",
+            &close_only,
+            "--json",
+        ],
+    );
+    refused(
+        &book,
+        &[
+            "--token",
+            &close_only,
+            "statement",
+            "issue",
+            "--dry-run",
+            "--certificate",
+            missing_oid,
+            "--for",
+            "FY2026-P03",
+            "--issued-to",
+            "Public",
+            "--json",
+        ],
+        "FA-REF-011",
+        7,
+    );
+    let absent_file = dir.join("does-not-exist.bin").display().to_string();
+    refused(
+        &book,
+        &[
+            "--token",
+            &post_only,
+            "statement",
+            "issue",
+            "--plan",
+            &absent_file,
+            "--approval",
+            missing_vid,
+            "--json",
+        ],
+        "FA-REF-011",
+        7,
+    );
+
+    // 3. `fa document attest confirmed` & `represented` must admit authority BEFORE
+    //    unit-registry lookup or reading `--sign-key`.
+    for tok in [&post_only, &foreign_producer] {
+        let (att_code, att_out, att_err) = fa(
+            &book,
+            &[
+                "--token",
+                tok,
+                "document",
+                "attest",
+                "confirmed",
+                &doc_oid,
+                "--party",
+                "ACME",
+                "--balance",
+                "100 NO_SUCH_UNIT",
+                "--as-of",
+                "2026-03-01",
+                "--json",
+            ],
+        );
+        assert_eq!(
+            att_code, 7,
+            "document attest confirmed must refuse before unit lookup: {att_out}\n{att_err}"
+        );
+        assert_eq!(field(&att_out, "event"), Some("error"));
+    }
+    refused(
+        &book,
+        &[
+            "--token",
+            &post_only,
+            "document",
+            "attest",
+            "represented",
+            &doc_oid,
+            "--claim",
+            "complete",
+            "--as-of",
+            "2026-03-01",
+            "--sign-key",
+            &absent_file,
+            "--json",
+        ],
+        "FA-REF-011",
+        7,
+    );
+
+    // 4. `fa case rehearse` & `disclose` must refuse BEFORE reading file inputs
+    //    (`--certificate`, `--equity-request`), and all `fa case` control writes
+    //    must refuse BEFORE `control_date`.
+    for tok in [&post_only, &foreign_producer] {
+        let (reh_code, reh_out, reh_err) = fa(
+            &book,
+            &[
+                "--token",
+                tok,
+                "case",
+                "rehearse",
+                "1",
+                "--certificate",
+                &absent_file,
+                "--json",
+            ],
+        );
+        assert_eq!(
+            reh_code, 7,
+            "case rehearse must refuse before reading --certificate file: {reh_out}\n{reh_err}"
+        );
+        let (dis_code, dis_out, dis_err) = fa(
+            &book,
+            &[
+                "--token",
+                tok,
+                "case",
+                "disclose",
+                "1",
+                "--document",
+                &doc_oid,
+                "--equity-certificate",
+                missing_oid,
+                "--equity-request",
+                &absent_file,
+                "--json",
+            ],
+        );
+        assert_eq!(
+            dis_code, 7,
+            "case disclose must refuse before reading --equity-request file: {dis_out}\n{dis_err}"
+        );
+    }
+    for argv in [
+        vec![
+            "--token",
+            &post_only,
+            "case",
+            "open",
+            "--kind",
+            "Restatement",
+            "--periods",
+            "FY2026-P03",
+            "--json",
+        ],
+        vec![
+            "--token",
+            &post_only,
+            "case",
+            "determine",
+            "1",
+            "--on",
+            "2026-03-01",
+            "--authority",
+            &doc_oid,
+            "--json",
+        ],
+        vec![
+            "--token",
+            &post_only,
+            "case",
+            "approve",
+            "1",
+            "--approval",
+            missing_vid,
+            "--json",
+        ],
+        vec!["--token", &post_only, "case", "post", "1", "--json"],
+        vec!["--token", &post_only, "case", "close", "1", "--json"],
+    ] {
+        refused(&book, &argv, "FA-REF-011", 7);
+    }
+
+    // 5. `fa scenario fork|discard`, `fa book fork receivership`, and
+    //    `fa production open` (including revoked `produce` tokens) must refuse
+    //    BEFORE `control_date`.
+    for argv in [
+        vec!["--token", &reader, "scenario", "fork", "whatif", "--json"],
+        vec![
+            "--token", &reader, "scenario", "discard", "whatif", "--json",
+        ],
+        vec![
+            "--token",
+            &post_only,
+            "book",
+            "fork",
+            "receivership",
+            "--authority",
+            &doc_oid,
+            "--json",
+        ],
+        vec![
+            "--token",
+            &post_only,
+            "production",
+            "open",
+            "M1",
+            "--bates-prefix",
+            "EX",
+            "--json",
+        ],
+    ] {
+        refused(&book, &argv, "FA-REF-011", 7);
+    }
+    let revoked_producer = dir.join("revoked-producer.token").display().to_string();
+    let issued_prod = ok(
+        &book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "revoked-producer",
+            "--profile",
+            "human",
+            "--op",
+            "produce",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "produce",
+            "--out",
+            &revoked_producer,
+            "--json",
+        ],
+    );
+    let prod_commitment = field(&issued_prod, "commitment").unwrap().to_string();
+    ok(
+        &book,
+        &[
+            "capability",
+            "revoke",
+            "--commitment",
+            &prod_commitment,
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+            "--yes",
+            "--json",
+        ],
+    );
+    refused(
+        &book,
+        &[
+            "--token",
+            &revoked_producer,
+            "production",
+            "open",
+            "M1",
+            "--bates-prefix",
+            "EX",
+            "--json",
+        ],
+        "FA-REF-023",
+        7,
+    );
     Ok(())
 }

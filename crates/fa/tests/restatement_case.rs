@@ -981,8 +981,11 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         .unwrap()
         .unwrap()
         .certificate;
+    let reader = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     assert!(matches!(
-        book.certificate_status(&statement_before).unwrap().unwrap(),
+        book.certificate_status(&reader, &statement_before)
+            .unwrap()
+            .unwrap(),
         fa::CertificateStatus::Current { .. }
     ));
     let before_adjustment = book.head().unwrap();
@@ -1097,7 +1100,9 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         disclosure_digest: None,
     };
     assert_eq!(
-        book.certificate_status(&statement_before).unwrap().unwrap(),
+        book.certificate_status(&reader, &statement_before)
+            .unwrap()
+            .unwrap(),
         fa::CertificateStatus::SupersededBy {
             checked_at: book.head().unwrap(),
             later_entries: vec![case.posted[0].entry],
@@ -1106,7 +1111,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
     );
     assert!(
         matches!(
-            book.certificate_status(&unaffected_statement)
+            book.certificate_status(&reader, &unaffected_statement)
                 .unwrap()
                 .unwrap(),
             fa::CertificateStatus::Current { .. }
@@ -1601,7 +1606,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         code::CAPABILITY
     );
     assert_eq!(
-        book.post_case(reader, 1, date, b"post")
+        book.post_case(reader.clone(), 1, date, b"post")
             .unwrap()
             .unwrap_err()
             .code,
@@ -1637,13 +1642,17 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
     .unwrap();
     assert!(
         matches!(
-            book.certificate_status(&statement_after).unwrap().unwrap(),
+            book.certificate_status(&reader, &statement_after)
+                .unwrap()
+                .unwrap(),
             fa::CertificateStatus::Current { .. }
         ),
         "disclosure and opening another overlapping case are not monetary corrections"
     );
-    let fa::CertificateStatus::SupersededBy { cases, .. } =
-        book.certificate_status(&statement_before).unwrap().unwrap()
+    let fa::CertificateStatus::SupersededBy { cases, .. } = book
+        .certificate_status(&reader, &statement_before)
+        .unwrap()
+        .unwrap()
     else {
         panic!("the original case member remains a superseding contributor");
     };
@@ -1690,7 +1699,10 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
             cases,
             later_entries,
             ..
-        } = book.certificate_status(&statement_after).unwrap().unwrap()
+        } = book
+            .certificate_status(&reader, &statement_after)
+            .unwrap()
+            .unwrap()
         else {
             panic!("a reversal of a case correction changes the saved statement");
         };
@@ -2049,7 +2061,11 @@ fn a_revision_case_revises_a_closed_periods_posting_through_its_post() {
             .unwrap_err();
     assert_eq!(refused.code, code::CASE_MEMBERSHIP, "{refused:?}");
 
-    let before = book.trial_balance(&["FY2025-P12".to_string()]).unwrap();
+    let reader = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
+    let before = book
+        .trial_balance(&reader, &["FY2025-P12".to_string()])
+        .unwrap()
+        .unwrap();
     let posted = book.post_case(poster, 1, date, b"post").unwrap().unwrap();
     assert_eq!(posted.case.state, CaseState::Posted);
     let (revision, _) = book
@@ -2061,7 +2077,10 @@ fn a_revision_case_revises_a_closed_periods_posting_through_its_post() {
         derived.proposal_digest().unwrap()
     );
     assert_eq!(revision.proposal.class, EntryClass::REVISION);
-    let after = book.trial_balance(&["FY2025-P12".to_string()]).unwrap();
+    let after = book
+        .trial_balance(&reader, &["FY2025-P12".to_string()])
+        .unwrap()
+        .unwrap();
     let cash = |tb: &fa_registers::TrialBalance| {
         tb.rows
             .iter()
@@ -2369,7 +2388,11 @@ fn a_restatement_case_restates_a_locked_periods_posting_under_independent_approv
         .unwrap_err();
     assert_eq!(alone.code, code::CASE_MEMBERSHIP, "{alone:?}");
 
-    let before = book.trial_balance(&["FY2025-P12".to_string()]).unwrap();
+    let reader = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
+    let before = book
+        .trial_balance(&reader, &["FY2025-P12".to_string()])
+        .unwrap()
+        .unwrap();
     let posted = book.post_case(poster, 1, date, b"post").unwrap().unwrap();
     assert_eq!(posted.case.state, CaseState::Posted);
     let (restatement, _) = book
@@ -2381,7 +2404,10 @@ fn a_restatement_case_restates_a_locked_periods_posting_under_independent_approv
         restatement.proposal.proposal_digest().unwrap(),
         derived.proposal_digest().unwrap()
     );
-    let after = book.trial_balance(&["FY2025-P12".to_string()]).unwrap();
+    let after = book
+        .trial_balance(&reader, &["FY2025-P12".to_string()])
+        .unwrap()
+        .unwrap();
     let cash = |tb: &fa_registers::TrialBalance| {
         tb.rows
             .iter()
@@ -2699,7 +2725,11 @@ fn a_policy_change_retrospective_case_restates_a_locked_periods_posting_under_in
         .unwrap_err();
     assert_eq!(alone.code, code::CASE_MEMBERSHIP, "{alone:?}");
 
-    let before = book.trial_balance(&["FY2025-P12".to_string()]).unwrap();
+    let reader = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
+    let before = book
+        .trial_balance(&reader, &["FY2025-P12".to_string()])
+        .unwrap()
+        .unwrap();
     let posted = book
         .post_case(poster, 1, date, b"pcr-post")
         .unwrap()
@@ -2714,7 +2744,10 @@ fn a_policy_change_retrospective_case_restates_a_locked_periods_posting_under_in
         restatement.proposal.proposal_digest().unwrap(),
         derived.proposal_digest().unwrap()
     );
-    let after = book.trial_balance(&["FY2025-P12".to_string()]).unwrap();
+    let after = book
+        .trial_balance(&reader, &["FY2025-P12".to_string()])
+        .unwrap()
+        .unwrap();
     let cash = |tb: &fa_registers::TrialBalance| {
         tb.rows
             .iter()

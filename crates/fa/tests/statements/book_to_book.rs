@@ -25,6 +25,7 @@ fn parent_anchor_activations_leave_historical_statement_certificates_current() {
         })
         .collect::<Vec<_>>();
     let schema = Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap();
+    let read = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     for parent_known_at in [CommitSeq(12), CommitSeq(13)] {
         let activation = f
             .book
@@ -37,7 +38,7 @@ fn parent_anchor_activations_leave_historical_statement_certificates_current() {
             assert!(certified.certificate.known_at < head);
             assert_eq!(
                 f.book
-                    .certificate_status(&certified.certificate)
+                    .certificate_status(&read, &certified.certificate)
                     .unwrap()
                     .unwrap(),
                 CertificateStatus::Current { checked_at: head }

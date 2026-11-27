@@ -244,7 +244,7 @@ fn production_adapter_preserves_caller_cancellation_before_native_maintenance() 
         Some(publication.through)
     );
     assert_eq!(book.fold_period(period).unwrap(), expected);
-    assert!(book.latest_tick().unwrap().is_none());
+    assert!(book.latest_tick(&capability).unwrap().unwrap().is_none());
 }
 
 #[test]
@@ -327,7 +327,7 @@ fn production_adapter_preserves_caller_cancellation_before_functional_maintenanc
         book.verify_registers(period).unwrap().verified_through,
         None
     );
-    assert!(book.latest_tick().unwrap().is_none());
+    assert!(book.latest_tick(&capability).unwrap().unwrap().is_none());
 }
 
 fn publication(through: u64) -> Publication {

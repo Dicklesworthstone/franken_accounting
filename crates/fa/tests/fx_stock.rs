@@ -502,7 +502,10 @@ fn functional_statements_combine_retained_rates_and_replay_comparatives_after_ba
     // A new quote is evidence, not permission to revalue old entries.
     f.rate(day(1, 5), 90, "Unselected newer quote for statement test");
     assert!(matches!(
-        f.book.certificate_status(&saved).unwrap().unwrap(),
+        f.book
+            .certificate_status(&cap(&["read"]), &saved)
+            .unwrap()
+            .unwrap(),
         fa::CertificateStatus::Current { .. }
     ));
     let unchanged = f
@@ -517,7 +520,7 @@ fn functional_statements_combine_retained_rates_and_replay_comparatives_after_ba
 
     let later = f.post(b"statement-backdate", day(1, 20), 1_000, 13);
     assert!(
-        matches!(f.book.certificate_status(&saved).unwrap().unwrap(),
+        matches!(f.book.certificate_status(&cap(&["read"]), &saved).unwrap().unwrap(),
         fa::CertificateStatus::SupersededBy { later_entries, .. } if later_entries.contains(&later.vid))
     );
     assert_eq!(f.book.replay_report(&saved).unwrap().unwrap(), replay);

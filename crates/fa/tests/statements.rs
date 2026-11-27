@@ -443,11 +443,12 @@ fn retained_comparatives_replay_after_later_and_backdated_postings() {
         ("1000", "4000"),
         777,
     );
+    let read = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     for (certified, _, _) in &saved {
         assert!(matches!(
             fixture
                 .book
-                .certificate_status(&certified.certificate)
+                .certificate_status(&read, &certified.certificate)
                 .unwrap()
                 .unwrap(),
             CertificateStatus::Current { .. }
@@ -470,7 +471,7 @@ fn retained_comparatives_replay_after_later_and_backdated_postings() {
         assert_eq!(
             fixture
                 .book
-                .certificate_status(&certified.certificate)
+                .certificate_status(&read, &certified.certificate)
                 .unwrap()
                 .unwrap(),
             CertificateStatus::SupersededBy {
@@ -678,7 +679,7 @@ fn reservations_do_not_change_statements_and_resolution_posts_use_their_own_peri
         assert!(matches!(
             fixture
                 .book
-                .certificate_status(&certified.certificate)
+                .certificate_status(&read_cap, &certified.certificate)
                 .unwrap()
                 .unwrap(),
             CertificateStatus::Current { .. }
@@ -726,7 +727,7 @@ fn reservations_do_not_change_statements_and_resolution_posts_use_their_own_peri
         assert_eq!(
             fixture
                 .book
-                .certificate_status(&certified.certificate)
+                .certificate_status(&read_cap, &certified.certificate)
                 .unwrap()
                 .unwrap(),
             CertificateStatus::SupersededBy {
@@ -809,10 +810,11 @@ fn historical_zero_leaf_mappings_survive_a_later_covered_chart_extension() {
         )
         .unwrap()
         .unwrap();
+    let read_cap = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     assert!(matches!(
         fixture
             .book
-            .certificate_status(&certified.certificate)
+            .certificate_status(&read_cap, &certified.certificate)
             .unwrap()
             .unwrap(),
         CertificateStatus::Current { .. }
@@ -856,7 +858,7 @@ fn historical_zero_leaf_mappings_survive_a_later_covered_chart_extension() {
     assert_eq!(
         fixture
             .book
-            .certificate_status(&certified.certificate)
+            .certificate_status(&read_cap, &certified.certificate)
             .unwrap()
             .unwrap(),
         CertificateStatus::SupersededBy {
@@ -1610,7 +1612,7 @@ fn functional_income_preserves_actual_closing_source_reversals_and_closing_perio
         assert!(matches!(
             fixture
                 .book
-                .certificate_status(&certified.certificate)
+                .certificate_status(&read, &certified.certificate)
                 .unwrap()
                 .unwrap(),
             CertificateStatus::SupersededBy { later_entries, .. } if later_entries.contains(&target.vid)
@@ -1653,7 +1655,7 @@ fn functional_income_preserves_actual_closing_source_reversals_and_closing_perio
     assert_eq!(amounts(&stock, "total_equity", usd), &[7_500]);
     assert_eq!(amounts(&stock, "balance_check", usd), &[0]);
     assert!(
-        matches!(fixture.book.certificate_status(&certified.certificate).unwrap().unwrap(),
+        matches!(fixture.book.certificate_status(&read, &certified.certificate).unwrap().unwrap(),
         CertificateStatus::SupersededBy { later_entries, .. } if later_entries.contains(&adjustment.vid))
     );
     assert_eq!(

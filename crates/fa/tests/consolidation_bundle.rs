@@ -794,7 +794,11 @@ fn tiered_group_native_and_functional_reports_replay_and_verify_offline_after_so
             .unwrap()
             .unwrap();
         assert!(matches!(
-            group.book.certificate_status(certificate).unwrap().unwrap(),
+            group
+                .book
+                .certificate_status(&producer, certificate)
+                .unwrap()
+                .unwrap(),
             fa::CertificateStatus::Current { .. }
         ));
     }
@@ -803,7 +807,11 @@ fn tiered_group_native_and_functional_reports_replay_and_verify_offline_after_so
     group.transfer("later-lower-sales", "T", "1000", "4000", group.usd, 333);
     for certificate in [&native.certificate, &functional.certificate] {
         assert!(matches!(
-            group.book.certificate_status(certificate).unwrap().unwrap(),
+            group
+                .book
+                .certificate_status(&producer, certificate)
+                .unwrap()
+                .unwrap(),
             fa::CertificateStatus::SupersededBy { .. }
         ));
     }

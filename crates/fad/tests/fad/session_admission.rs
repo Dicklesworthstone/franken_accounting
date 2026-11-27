@@ -188,8 +188,8 @@ fn admission_errors_refuse_before_dispatch_access_receipts_and_command_ticks() {
                     Some(token.principal())
                 );
                 assert_eq!(server.book.head().unwrap(), before);
-                assert!(server.book.latest_tick().unwrap().is_none());
                 let reader = fa::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+                assert!(server.book.latest_tick(&reader).unwrap().unwrap().is_none());
                 assert!(
                     server
                         .book
@@ -262,8 +262,8 @@ fn hosted_mcp_admission_errors_stop_before_socket_time_evidence_or_spawn() {
         )
         .unwrap();
         assert_eq!(book.head().unwrap(), before);
-        assert!(book.latest_tick().unwrap().is_none());
         let reader = fa::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        assert!(book.latest_tick(&reader).unwrap().unwrap().is_none());
         assert!(book.checkpoints(&reader).unwrap().unwrap().is_empty());
     }
 }

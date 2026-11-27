@@ -141,11 +141,24 @@ fn postfork_holder_bound_reader_reads_only_replay_data_without_importing_authori
     );
     assert!(scope.read_entry(f.later, None).unwrap().unwrap().is_none());
     assert!(f.source.read_entry(f.later).unwrap().is_some());
-    let balance = scope.trial_balance_at(&periods, None).unwrap().unwrap();
-    assert_eq!(balance, f.replay.trial_balance(&periods).unwrap());
-    assert_ne!(balance.rows, f.source.trial_balance(&periods).unwrap().rows);
-
     let embedded = Capability::embedded(HOLDER, &["read"]).unwrap();
+    let balance = scope.trial_balance_at(&periods, None).unwrap().unwrap();
+    assert_eq!(
+        balance,
+        f.replay
+            .trial_balance(&embedded, &periods)
+            .unwrap()
+            .unwrap()
+    );
+    assert_ne!(
+        balance.rows,
+        f.source
+            .trial_balance(&embedded, &periods)
+            .unwrap()
+            .unwrap()
+            .rows
+    );
+
     let summary_request = SummaryRequest {
         selection: TrialBalanceSelection::Periods(periods.clone()),
         scope: SummaryScope::AllRoots,

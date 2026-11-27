@@ -1354,7 +1354,7 @@ impl Book {
         }
         let after = match scratch.as_ref() {
             Some(scratch) => {
-                scratch.trial_balance_at(std::slice::from_ref(&view.body.period), None)?
+                scratch.trial_balance_at_internal(std::slice::from_ref(&view.body.period), None)?
             }
             None => trunk.clone(),
         };
@@ -1456,8 +1456,8 @@ impl Book {
             Ok(reviews) => reviews,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let trunk =
-            self.trial_balance_at(std::slice::from_ref(&view.body.period), Some(known_at))?;
+        let trunk = self
+            .trial_balance_at_internal(std::slice::from_ref(&view.body.period), Some(known_at))?;
         self.rehearse_close_view(
             principal,
             capability,
@@ -1684,7 +1684,7 @@ impl Book {
         if let Err(refusal) = authorize(self, principal, capability, false)? {
             return Ok(Err(refusal));
         }
-        match self.certificate_status(certificate.trunk())? {
+        match self.certificate_status_internal(certificate.trunk())? {
             Ok(CertificateStatus::Current { .. }) => {}
             Ok(CertificateStatus::SupersededBy { .. }) => return Ok(Ok(false)),
             Err(refusal) => return Ok(Err(refusal)),
@@ -1717,7 +1717,7 @@ impl Book {
                 Ok(statement) => statement,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-            match self.certificate_status(&statement.certificate)? {
+            match self.certificate_status_internal(&statement.certificate)? {
                 Ok(CertificateStatus::Current { .. }) => {}
                 Ok(CertificateStatus::SupersededBy { .. }) => return Ok(Ok(false)),
                 Err(refusal) => return Ok(Err(refusal)),

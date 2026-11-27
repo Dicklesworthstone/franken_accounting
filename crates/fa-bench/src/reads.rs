@@ -96,7 +96,11 @@ pub fn build_watermark(entries: u64, seed: u64) -> Result<WatermarkBook, BenchEr
         .prepare_head_reads(operator, &read_cap)
         .map_err(exec)?
         .map_err(|r| exec(r.message))?;
-    let literal = ledger.book.trial_balance(&ledger.periods).map_err(exec)?;
+    let literal = ledger
+        .book
+        .trial_balance(&read_cap, &ledger.periods)
+        .map_err(exec)?
+        .map_err(|r| exec(r.message))?;
     if literal.rows.is_empty() {
         return Err(BenchError::Execution(
             "balance_read_watermark literal trial balance is unexpectedly empty".into(),
@@ -168,6 +172,7 @@ pub struct KnownAtRead {
 /// A posted book with a retained midpoint `CommitSeq` followed by later commits.
 pub struct KnownAtBook {
     ledger: Ledger,
+    read_cap: Capability,
     midpoint: CommitSeq,
     expected_rows: Vec<(fgdb_types::VId, u32, i128, i128)>,
     pub prefix_entries: u64,
@@ -192,11 +197,13 @@ pub fn build_known_at(entries: u64, seed: u64) -> Result<KnownAtBook, BenchError
     .map_err(exec)?;
     let mut ledger = Ledger::prepare(book, book_id, usd, seed)?;
     post_entries(&mut ledger, "ka1", 0, entries)?;
+    let read_cap = Capability::embedded(principal_vid("operator"), &["read"]).map_err(exec)?;
     let midpoint = ledger.book.head().map_err(exec)?;
     let expected = ledger
         .book
-        .trial_balance_at(&ledger.periods, Some(midpoint))
-        .map_err(exec)?;
+        .trial_balance_at(&read_cap, &ledger.periods, Some(midpoint))
+        .map_err(exec)?
+        .map_err(|r| exec(r.message))?;
     let expected_rows = expected
         .rows
         .iter()
@@ -205,6 +212,7 @@ pub fn build_known_at(entries: u64, seed: u64) -> Result<KnownAtBook, BenchError
     post_entries(&mut ledger, "ka2", entries, entries.saturating_mul(2))?;
     Ok(KnownAtBook {
         ledger,
+        read_cap,
         midpoint,
         expected_rows,
         prefix_entries: entries,
@@ -219,8 +227,9 @@ impl KnownAtBook {
         let tb = self
             .ledger
             .book
-            .trial_balance_at(&self.ledger.periods, Some(self.midpoint))
-            .map_err(exec)?;
+            .trial_balance_at(&self.read_cap, &self.ledger.periods, Some(self.midpoint))
+            .map_err(exec)?
+            .map_err(|r| exec(r.message))?;
         let elapsed_us = u64::try_from(start.elapsed().as_micros()).map_err(exec)?;
         if tb.known_at != self.midpoint {
             return Err(BenchError::Execution(format!(

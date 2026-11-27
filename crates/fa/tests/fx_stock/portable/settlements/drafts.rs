@@ -104,8 +104,13 @@ fn foreign_draft_review_preserves_carrying_reports_and_original_trunk() {
             .unwrap()
             .unwrap();
         let before = fixture.book.head().unwrap();
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
         let original_draft = fixture.book.draft(DRAFT).unwrap().unwrap();
-        let original_tb = fixture.book.trial_balance(&[PERIOD.into()]).unwrap();
+        let original_tb = fixture
+            .book
+            .trial_balance(&read_cap, &[PERIOD.into()])
+            .unwrap()
+            .unwrap();
         let original_items = fixture.book.open_items(None, None).unwrap();
         let certified = fixture
             .book
@@ -131,7 +136,6 @@ fn foreign_draft_review_preserves_carrying_reports_and_original_trunk() {
                 .iter()
                 .all(|pair| pair.source_seq == pair.scratch_seq)
         );
-        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
         assert!(
             scratch
                 .verify_fx_conversions(&read_cap, None)
@@ -176,7 +180,11 @@ fn foreign_draft_review_preserves_carrying_reports_and_original_trunk() {
         assert_eq!(fixture.book.head().unwrap(), before);
         assert_eq!(fixture.book.draft(DRAFT).unwrap().unwrap(), original_draft);
         assert_eq!(
-            fixture.book.trial_balance(&[PERIOD.into()]).unwrap(),
+            fixture
+                .book
+                .trial_balance(&read_cap, &[PERIOD.into()])
+                .unwrap()
+                .unwrap(),
             original_tb
         );
         assert_eq!(fixture.book.open_items(None, None).unwrap(), original_items);

@@ -87,7 +87,7 @@ pub(super) fn admit_disclosure(book: &Book, cap: &Capability) -> Result<(), Fail
 }
 
 pub(super) fn disclosure_comparisons(
-    ctx: &Ctx<'_>,
+    files: &crate::cli::Files,
     args: &Args,
 ) -> Result<Vec<CaseEquityDisclosureComparison>, Fail> {
     let mut domain = fa_model::Writer::new();
@@ -104,7 +104,7 @@ pub(super) fn disclosure_comparisons(
                 "--equity-certificate",
             )?;
             let bytes = crate::cli::read_bounded_plan_bytes(
-                &ctx.files,
+                files,
                 path,
                 &domain,
                 "equity comparison request",

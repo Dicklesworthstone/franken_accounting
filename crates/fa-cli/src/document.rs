@@ -1878,10 +1878,30 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let as_of_text = args.require("--as-of", "YYYY-MM-DD")?;
             let as_of = fa_time::DateDay::parse(as_of_text)
                 .map_err(|e| usage(format!("--as-of `{as_of_text}`: {e}"), example))?;
-            let key = crate::principal::load_principal_key(ctx, args, "--sign-key")?;
+            let routed = ctx.routed_through_daemon();
             let (attested, claim) = if kind == "confirmed" {
                 let capability = ctx.capability(args, &["produce"])?;
-                let mut book = ctx.books.open(args)?;
+                let mut book = ctx.books.open_admitted(args, |book| {
+                    fa_policy::admit(
+                        &capability,
+                        &fa_policy::Intent {
+                            principal: capability.holder(),
+                            trunk: true,
+                            op: fa_policy::Op::Produce,
+                            book: book.context().book_id,
+                            legs: &[],
+                        },
+                    )
+                    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+                    book.admit_current(&capability)??;
+                    Ok(())
+                })?;
+                let key = crate::principal::load_principal_key_from_files(
+                    &ctx.files,
+                    routed,
+                    args,
+                    "--sign-key",
+                )?;
                 crate::principal::sign_with(&mut book, key);
                 let party = args.require("--party", "the confirming party's code")?;
                 let balance_text = args.require("--balance", "\"<amount> <UNIT>\"")?;
@@ -1905,7 +1925,27 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     ));
                 }
                 let capability = ctx.capability(args, &["approve"])?;
-                let mut book = ctx.books.open(args)?;
+                let mut book = ctx.books.open_admitted(args, |book| {
+                    fa_policy::admit(
+                        &capability,
+                        &fa_policy::Intent {
+                            principal: capability.holder(),
+                            trunk: true,
+                            op: fa_policy::Op::Approve,
+                            book: book.context().book_id,
+                            legs: &[],
+                        },
+                    )
+                    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+                    book.admit_current(&capability)??;
+                    Ok(())
+                })?;
+                let key = crate::principal::load_principal_key_from_files(
+                    &ctx.files,
+                    routed,
+                    args,
+                    "--sign-key",
+                )?;
                 crate::principal::sign_with(&mut book, key);
                 let attested =
                     book.record_representation(&capability, &document, &claims, as_of)??;

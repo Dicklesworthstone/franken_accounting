@@ -148,7 +148,9 @@ fn fork(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         assumptions.push(Oid(crate::document::hex32(text, "--evidence")?));
     }
     let capability = ctx.capability(args, &["post"])?;
-    let mut book = ctx.books.open(args)?;
+    let mut book = ctx
+        .books
+        .open_admitted(args, |book| admit_scenario_control(book, &capability))?;
     let date = control_date(args, &book)?;
     let default_desc = format!("scenario {name}");
     let description = args.flag("--description").unwrap_or(&default_desc);
@@ -242,7 +244,34 @@ pub(crate) fn fork_receivership(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fa
         }
     };
     let capability = ctx.capability(args, &["receivership", "hold", "post"])?;
-    let mut book = ctx.books.open(args)?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        let holder = capability.holder();
+        let book_id = book.context().book_id;
+        fa_policy::admit(
+            &capability,
+            &fa_policy::Intent {
+                principal: holder,
+                trunk: true,
+                op: fa_policy::Op::Receivership,
+                book: book_id,
+                legs: &[],
+            },
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        fa_policy::admit_class(
+            &capability,
+            &fa_policy::Intent {
+                principal: holder,
+                trunk: true,
+                op: fa_policy::Op::Hold,
+                book: book_id,
+                legs: &[],
+            },
+            fa_model::EntryClass::HOLD_CONTROL,
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        admit_scenario_control(book, &capability)
+    })?;
     let date = control_date(args, &book)?;
     let description = args
         .flag("--description")
@@ -599,7 +628,9 @@ pub(crate) fn render_scenario_diff(
 fn discard(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let name = scenario_name(args, "discard")?.to_string();
     let capability = ctx.capability(args, &["post"])?;
-    let mut book = ctx.books.open(args)?;
+    let mut book = ctx
+        .books
+        .open_admitted(args, |book| admit_scenario_control(book, &capability))?;
     let date = control_date(args, &book)?;
     let default_desc = format!("discard scenario {name}");
     let description = args
@@ -621,5 +652,24 @@ fn discard(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             recorded.recorded_at.0
         ),
     );
+    Ok(())
+}
+
+/// Authority before any book observation for `ScenarioControl` mutations
+/// (matching `fa_journal::scenario::admit`, doctrine 8).
+fn admit_scenario_control(book: &fa::Book, capability: &fa_policy::Capability) -> Result<(), Fail> {
+    fa_policy::admit_class(
+        capability,
+        &fa_policy::Intent {
+            principal: capability.holder(),
+            trunk: false,
+            op: fa_policy::Op::Post,
+            book: book.context().book_id,
+            legs: &[],
+        },
+        fa_model::EntryClass::SCENARIO_CONTROL,
+    )
+    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    book.admit_current(capability)??;
     Ok(())
 }

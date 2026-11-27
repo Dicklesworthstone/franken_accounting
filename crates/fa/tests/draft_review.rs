@@ -354,7 +354,12 @@ fn retained_review_replays_under_a_historical_ceiling_but_requires_current_autho
     let mut f = Fixture::new();
     let original_head = f.book.head().unwrap();
     let source_draft = f.book.draft(DRAFT).unwrap().unwrap();
-    let source_tb = f.book.trial_balance(&[PERIOD.into()]).unwrap();
+    let reader = cap(REVIEWER, &["read"]);
+    let source_tb = f
+        .book
+        .trial_balance(&reader, &[PERIOD.into()])
+        .unwrap()
+        .unwrap();
     let certified = f
         .book
         .certify_draft_diff(REVIEWER, &producer(), DRAFT, PERIOD)
@@ -362,7 +367,13 @@ fn retained_review_replays_under_a_historical_ceiling_but_requires_current_autho
         .unwrap();
     assert_eq!(f.book.head().unwrap(), original_head);
     assert_eq!(f.book.draft(DRAFT).unwrap().unwrap(), source_draft);
-    assert_eq!(f.book.trial_balance(&[PERIOD.into()]).unwrap(), source_tb);
+    assert_eq!(
+        f.book
+            .trial_balance(&reader, &[PERIOD.into()])
+            .unwrap()
+            .unwrap(),
+        source_tb
+    );
     let report = certified.report;
     assert_eq!(report.source_known_at, original_head);
     assert_eq!(report.rehearsal_known_at, CommitSeq(original_head.0 + 1));

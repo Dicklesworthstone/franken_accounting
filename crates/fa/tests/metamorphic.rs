@@ -431,13 +431,16 @@ fn metamorphic_fold_invariance_under_commutative_reorder() {
 
         let fold_a = f_a.book.fold_period(&f_a.march).expect("fold a");
         let fold_b = f_b.book.fold_period(&f_b.march).expect("fold b");
+        let read_cap = Capability::embedded(f_a.principal, &["read"]).expect("read cap");
         let tb_a = f_a
             .book
-            .trial_balance(std::slice::from_ref(&f_a.march))
+            .trial_balance(&read_cap, std::slice::from_ref(&f_a.march))
+            .expect("tb a io")
             .expect("tb a");
         let tb_b = f_b
             .book
-            .trial_balance(std::slice::from_ref(&f_b.march))
+            .trial_balance(&read_cap, std::slice::from_ref(&f_b.march))
+            .expect("tb b io")
             .expect("tb b");
         let bs_sel = StatementSelection {
             definition: StatementDefinition::embedded("balance-sheet").expect("balance-sheet"),
@@ -818,12 +821,15 @@ fn metamorphic_scratch_replay_preserves_folds_and_reports() {
         assert_eq!(src_fold.pending, scr_fold.pending);
         assert_eq!(src_fold.entries, scr_fold.entries);
 
+        let read_cap = Capability::embedded(f.principal, &["read"]).expect("read cap");
         let src_tb = f
             .book
-            .trial_balance(std::slice::from_ref(&f.march))
+            .trial_balance(&read_cap, std::slice::from_ref(&f.march))
+            .expect("src tb io")
             .expect("src tb");
         let scr_tb = scratch
-            .trial_balance(std::slice::from_ref(&f.march))
+            .trial_balance(&read_cap, std::slice::from_ref(&f.march))
+            .expect("scratch tb io")
             .expect("scratch tb");
         assert_eq!(src_tb.rows, scr_tb.rows);
         assert_eq!(src_tb.unit_totals, scr_tb.unit_totals);
@@ -1043,15 +1049,16 @@ fn metamorphic_bundle_idempotence_and_redaction_preserves_certified_results() {
                 .expect("post ok");
         }
 
-        let fold_before = f.book.fold_period(&f.march).expect("fold before");
-        let tb_before = f
-            .book
-            .trial_balance(std::slice::from_ref(&f.march))
-            .expect("tb before");
-
         let priv_cap =
             Capability::embedded(f.principal, &["privileged", "witness", "produce", "read"])
                 .expect("priv cap");
+        let fold_before = f.book.fold_period(&f.march).expect("fold before");
+        let tb_before = f
+            .book
+            .trial_balance(&priv_cap, std::slice::from_ref(&f.march))
+            .expect("tb before io")
+            .expect("tb before");
+
         let cp = f
             .book
             .checkpoint(f.principal, &priv_cap)
@@ -1096,7 +1103,8 @@ fn metamorphic_bundle_idempotence_and_redaction_preserves_certified_results() {
         let fold_after = f.book.fold_period(&f.march).expect("fold after");
         let tb_after = f
             .book
-            .trial_balance(std::slice::from_ref(&f.march))
+            .trial_balance(&priv_cap, std::slice::from_ref(&f.march))
+            .expect("tb after io")
             .expect("tb after");
         assert_eq!(fold_before, fold_after);
         assert_eq!(tb_before.rows, tb_after.rows);
@@ -1228,10 +1236,12 @@ fn promote_through_draft(
 /// Every report of the period at the head: its fold, stock trial balance,
 /// balance sheet and income statement.
 fn period_reports(f: &FixtureBook) -> (Fold, TrialBalance, Statement, Statement) {
+    let read_cap = Capability::embedded(f.principal, &["read"]).expect("read cap");
     let fold = f.book.fold_period(&f.march).expect("fold");
     let tb = f
         .book
-        .trial_balance(std::slice::from_ref(&f.march))
+        .trial_balance(&read_cap, std::slice::from_ref(&f.march))
+        .expect("trial balance io")
         .expect("trial balance");
     let selection = |name: &str| StatementSelection {
         definition: StatementDefinition::embedded(name).expect("embedded definition"),
@@ -2243,8 +2253,10 @@ fn import_legs_into_fresh_book(
             .expect("post_batch io")
             .expect("post_batch ok");
     }
+    let read_cap = Capability::embedded(f.principal, &["read"]).expect("read cap");
     f.book
-        .trial_balance(std::slice::from_ref(&f.march))
+        .trial_balance(&read_cap, std::slice::from_ref(&f.march))
+        .expect("imported trial balance io")
         .expect("imported trial balance")
 }
 
@@ -2471,10 +2483,12 @@ fn planted_breaks_are_caught_for_every_metamorphic_relation() {
             .expect("post ok");
     }
 
+    let read_cap = Capability::embedded(f.principal, &["read"]).expect("read cap");
     let fold = f.book.fold_period(&f.march).expect("fold");
     let tb = f
         .book
-        .trial_balance(std::slice::from_ref(&f.march))
+        .trial_balance(&read_cap, std::slice::from_ref(&f.march))
+        .expect("tb io")
         .expect("tb");
     let bs = f
         .book

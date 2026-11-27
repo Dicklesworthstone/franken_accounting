@@ -520,7 +520,12 @@ fn close_statement_comparative_currentness_is_checked_beyond_the_primary_balance
         )
         .unwrap()
         .unwrap();
-    let primary = f.book.trial_balance_at(&[PERIOD.into()], None).unwrap();
+    let reader = cap(REVIEWER, &["read"]);
+    let primary = f
+        .book
+        .trial_balance_at(&reader, &[PERIOD.into()], None)
+        .unwrap()
+        .unwrap();
     post_dated_expense(
         &mut f,
         FIRST,
@@ -535,7 +540,11 @@ fn close_statement_comparative_currentness_is_checked_beyond_the_primary_balance
         b"offsetting-comparative-only",
         true,
     );
-    let current = f.book.trial_balance_at(&[PERIOD.into()], None).unwrap();
+    let current = f
+        .book
+        .trial_balance_at(&reader, &[PERIOD.into()], None)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         primary.rows, current.rows,
         "the selected January stock is unchanged"
@@ -551,7 +560,7 @@ fn close_statement_comparative_currentness_is_checked_beyond_the_primary_balance
     );
     assert!(matches!(
         f.book
-            .certificate_status(certified.certificate.trunk())
+            .certificate_status(&reader, certified.certificate.trunk())
             .unwrap()
             .unwrap(),
         fa::CertificateStatus::Current { .. }
@@ -674,7 +683,12 @@ fn complete_graph_rehearses_dependencies_and_cumulative_balances_without_trunk_w
         .find(|period| period.code == PERIOD)
         .unwrap()
         .state;
-    let baseline = f.book.trial_balance(&[PERIOD.into()]).unwrap();
+    let reader = cap(REVIEWER, &["read"]);
+    let baseline = f
+        .book
+        .trial_balance(&reader, &[PERIOD.into()])
+        .unwrap()
+        .unwrap();
     let certified = f
         .book
         .certify_close_run_rehearsal(REVIEWER, &producer(), RUN)
@@ -724,7 +738,13 @@ fn complete_graph_rehearses_dependencies_and_cumulative_balances_without_trunk_w
             .state,
         state
     );
-    assert_eq!(f.book.trial_balance(&[PERIOD.into()]).unwrap(), baseline);
+    assert_eq!(
+        f.book
+            .trial_balance(&reader, &[PERIOD.into()])
+            .unwrap()
+            .unwrap(),
+        baseline
+    );
     let bytes = certified.certificate.canonical_bytes().unwrap();
     let decoded = CloseRunRehearsalCertificate::decode(&bytes).unwrap();
     assert_eq!(decoded, certified.certificate);
@@ -746,7 +766,12 @@ fn independent_reviews_that_overspend_together_refuse_without_partial_effects() 
     // spend 1,200. Only a sequential native rehearsal detects that interaction.
     f.start(600, 600, true);
     let head = f.book.head().unwrap();
-    let before = f.book.trial_balance(&[PERIOD.into()]).unwrap();
+    let reader = cap(REVIEWER, &["read"]);
+    let before = f
+        .book
+        .trial_balance(&reader, &[PERIOD.into()])
+        .unwrap()
+        .unwrap();
     let refusal = f
         .book
         .certify_close_run_rehearsal(REVIEWER, &producer(), RUN)
@@ -759,7 +784,13 @@ fn independent_reviews_that_overspend_together_refuse_without_partial_effects() 
     );
     assert!(refusal.message.contains("a-second"), "{refusal}");
     assert_eq!(f.book.head().unwrap(), head);
-    assert_eq!(f.book.trial_balance(&[PERIOD.into()]).unwrap(), before);
+    assert_eq!(
+        f.book
+            .trial_balance(&reader, &[PERIOD.into()])
+            .unwrap()
+            .unwrap(),
+        before
+    );
     for draft in [FIRST, SECOND] {
         assert_eq!(
             f.book.draft(draft).unwrap().unwrap().state,
@@ -781,7 +812,12 @@ fn close_execution_refuses_combined_overspend_before_any_task_publishes() {
     let mut f = Fixture::new(Some(-1_000));
     f.start(600, 600, true);
     let head = f.book.head().unwrap();
-    let baseline = f.book.trial_balance(&[PERIOD.into()]).unwrap();
+    let reader = cap(REVIEWER, &["read"]);
+    let baseline = f
+        .book
+        .trial_balance(&reader, &[PERIOD.into()])
+        .unwrap()
+        .unwrap();
     let first = f.book.draft(FIRST).unwrap().unwrap();
     let second = f.book.draft(SECOND).unwrap().unwrap();
     for _ in 0..2 {
@@ -805,7 +841,13 @@ fn close_execution_refuses_combined_overspend_before_any_task_publishes() {
         assert_eq!(task, "a-second");
         assert_eq!(refusal.code, fa_journal::refusal::code::AVAILABILITY_LOWER);
         assert_eq!(f.book.head().unwrap(), head);
-        assert_eq!(f.book.trial_balance(&[PERIOD.into()]).unwrap(), baseline);
+        assert_eq!(
+            f.book
+                .trial_balance(&reader, &[PERIOD.into()])
+                .unwrap()
+                .unwrap(),
+            baseline
+        );
         assert_eq!(f.book.draft(FIRST).unwrap().unwrap(), first);
         assert_eq!(f.book.draft(SECOND).unwrap().unwrap(), second);
     }
@@ -827,7 +869,11 @@ fn close_execution_rehearses_remaining_tasks_at_the_exact_limit_without_reapplyi
     assert_eq!(execution.completed.len(), 1);
     assert_eq!(execution.completed[0].task, "a-second");
     assert_eq!(f.book.head().unwrap(), CommitSeq(before.0 + 1));
-    let balance = f.book.trial_balance(&[PERIOD.into()]).unwrap();
+    let balance = f
+        .book
+        .trial_balance(&cap(REVIEWER, &["read"]), &[PERIOD.into()])
+        .unwrap()
+        .unwrap();
     let cash = balance.rows.iter().find(|row| row.code == "1000").unwrap();
     assert_eq!((cash.debits, cash.credits), (0, 1_000));
     assert_eq!((cash.debits_pending, cash.credits_pending), (0, 0));
@@ -1366,7 +1412,7 @@ fn pending_transition_freshness_tracks_period_control_and_matches_execution() {
     let checked_at = f.book.head().unwrap();
     assert!(matches!(
         f.book
-            .certificate_status(certified.certificate.trunk())
+            .certificate_status(&cap(REVIEWER, &["read"]), certified.certificate.trunk())
             .unwrap()
             .unwrap(),
         fa::CertificateStatus::Current { .. },
@@ -1546,7 +1592,11 @@ fn reviewed_close_execution_accepts_retention_and_an_independent_certificate_pro
             .filter(|task| task.completion.is_some())
             .all(|task| task.rehearsal == Some(*certified.certificate.digest()))
     );
-    let balance = f.book.trial_balance(&[PERIOD.into()]).unwrap();
+    let balance = f
+        .book
+        .trial_balance(&cap(REVIEWER, &["read"]), &[PERIOD.into()])
+        .unwrap()
+        .unwrap();
     let cash = balance.rows.iter().find(|row| row.code == "1000").unwrap();
     assert_eq!((cash.debits, cash.credits), (0, 1_250));
     assert_eq!((cash.debits_pending, cash.credits_pending), (0, 0));
@@ -1577,7 +1627,12 @@ fn reviewed_close_execution_rejects_offsetting_posted_and_pending_baseline_chang
             RehearsalCertificateStatus::Changed { checked_at: head },
             "offsetting posted or pending gross activity invalidates the monetary baseline",
         );
-        let baseline = f.book.trial_balance(&[PERIOD.into()]).unwrap();
+        let reader = cap(REVIEWER, &["read"]);
+        let baseline = f
+            .book
+            .trial_balance(&reader, &[PERIOD.into()])
+            .unwrap()
+            .unwrap();
         let cash = baseline.rows.iter().find(|row| row.code == "1000").unwrap();
         assert_eq!(cash.debits, cash.credits, "posted net is unchanged");
         assert_eq!(
@@ -1607,7 +1662,13 @@ fn reviewed_close_execution_rejects_offsetting_posted_and_pending_baseline_chang
         );
         assert!(refusal.fix.contains("close dry-run"));
         assert_eq!(f.book.head().unwrap(), head);
-        assert_eq!(f.book.trial_balance(&[PERIOD.into()]).unwrap(), baseline);
+        assert_eq!(
+            f.book
+                .trial_balance(&reader, &[PERIOD.into()])
+                .unwrap()
+                .unwrap(),
+            baseline
+        );
         assert_eq!(f.book.draft(FIRST).unwrap().unwrap(), first);
         assert_eq!(f.book.draft(SECOND).unwrap().unwrap(), second);
         assert_eq!(
@@ -1864,7 +1925,7 @@ fn reviewed_close_execution_preserves_native_approvals_and_receipt_only_freshnes
     );
     assert!(matches!(
         f.book
-            .certificate_status(certified.certificate.trunk())
+            .certificate_status(&cap(REVIEWER, &["read"]), certified.certificate.trunk())
             .unwrap()
             .unwrap(),
         fa::CertificateStatus::Current { .. }

@@ -219,6 +219,7 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
         )
     };
     let before = server.book.head().unwrap();
+    let reader = Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     for token in [&never_issued, &revoked, &wrong_book, &expired, &no_witness] {
         let (response, _) = runtime.block_on(server.handle(&cx, checkpoint(token)));
         assert_eq!(
@@ -230,8 +231,7 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
             response.stderr
         );
         assert_eq!(server.book.head().unwrap(), before, "{}", token.principal());
-        assert!(server.book.latest_tick().unwrap().is_none());
-        let reader = Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        assert!(server.book.latest_tick(&reader).unwrap().unwrap().is_none());
         assert!(
             server
                 .book
@@ -271,7 +271,7 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
                 response.stdout, response.stderr
             );
             assert_eq!(server.book.head().unwrap(), before, "{argv:?}");
-            assert!(server.book.latest_tick().unwrap().is_none());
+            assert!(server.book.latest_tick(&reader).unwrap().unwrap().is_none());
         }
     }
     // A separating Human grant does not release principal or operation binding.
@@ -293,8 +293,7 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
     let (startup, _) = runtime.block_on(server.handle(&cx, checkpoint(&witness)));
     assert_eq!(startup.exit, 3, "{}{}", startup.stdout, startup.stderr);
     assert!(startup.stdout.contains("FA-REF-144"));
-    let first = server.book.latest_tick().unwrap().unwrap();
-    let reader = Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    let first = server.book.latest_tick(&reader).unwrap().unwrap().unwrap();
     assert!(
         server
             .book
@@ -307,7 +306,7 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
     let (created, _) = runtime.block_on(server.handle(&cx, checkpoint(&witness)));
     assert_eq!(created.exit, 0, "{}{}", created.stdout, created.stderr);
     assert!(created.stdout.contains("\"checkpoint_created\""));
-    let second = server.book.latest_tick().unwrap().unwrap();
+    let second = server.book.latest_tick(&reader).unwrap().unwrap().unwrap();
     assert!(second.observed_utc_ns > first.observed_utc_ns);
     let (entry, tick_seq) = server.book.read_entry(second.entry).unwrap().unwrap();
     assert!(matches!(
@@ -342,13 +341,16 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
     assert_eq!(refused.exit, 7, "{}{}", refused.stdout, refused.stderr);
     assert_eq!(server.book.head().unwrap(), expiry);
     assert_eq!(server.book.checkpoints(&reader).unwrap().unwrap().len(), 1);
-    assert_ne!(server.book.latest_tick().unwrap(), Some(second));
+    assert_ne!(
+        server.book.latest_tick(&reader).unwrap().unwrap(),
+        Some(second)
+    );
     let after_expiry = server.book.head().unwrap();
-    let latest = server.book.latest_tick().unwrap();
+    let latest = server.book.latest_tick(&reader).unwrap().unwrap();
     let (again, _) = runtime.block_on(server.handle(&cx, checkpoint(&on_tick)));
     assert_eq!(again.exit, 7, "{}{}", again.stdout, again.stderr);
     assert_eq!(server.book.head().unwrap(), after_expiry);
-    assert_eq!(server.book.latest_tick().unwrap(), latest);
+    assert_eq!(server.book.latest_tick(&reader).unwrap().unwrap(), latest);
 
     server
         .book
@@ -365,7 +367,7 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
     let (revoked, _) = runtime.block_on(server.handle(&cx, checkpoint(&witness)));
     assert_eq!(revoked.exit, 7, "{}{}", revoked.stdout, revoked.stderr);
     assert_eq!(server.book.head().unwrap(), revoked_at);
-    assert_eq!(server.book.latest_tick().unwrap(), latest);
+    assert_eq!(server.book.latest_tick(&reader).unwrap().unwrap(), latest);
     assert_eq!(server.book.checkpoints(&reader).unwrap().unwrap().len(), 1);
 }
 
@@ -429,7 +431,8 @@ fn critical_requests_admit_before_observation_and_preserve_preview_frontiers() {
         let (response, _) = runtime.block_on(server.handle(&cx, request(&argv)));
         assert_eq!(response.exit, 0, "{}{}", response.stdout, response.stderr);
     }
-    assert!(server.book.latest_tick().unwrap().is_none());
+    let reader = fa::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    assert!(server.book.latest_tick(&reader).unwrap().unwrap().is_none());
     let before = server.book.head().unwrap();
     for (argv, exit) in [
         (
@@ -464,7 +467,10 @@ fn critical_requests_admit_before_observation_and_preserve_preview_frontiers() {
             response.stdout, response.stderr
         );
         assert_eq!(server.book.head().unwrap(), before, "{argv:?}");
-        assert!(server.book.latest_tick().unwrap().is_none(), "{argv:?}");
+        assert!(
+            server.book.latest_tick(&reader).unwrap().unwrap().is_none(),
+            "{argv:?}"
+        );
     }
     let mut forged = request(&["period", "soft-close", "FY2026-P03", "--json"]);
     forged.token = Some(vec![0; 32]);
@@ -489,7 +495,7 @@ fn critical_requests_admit_before_observation_and_preserve_preview_frontiers() {
             .state,
         PeriodState::Open
     );
-    let first = server.book.latest_tick().unwrap().unwrap();
+    let first = server.book.latest_tick(&reader).unwrap().unwrap().unwrap();
     let (closed, _) = runtime.block_on(server.handle(&cx, close));
     assert_eq!(closed.exit, 0, "{}{}", closed.stdout, closed.stderr);
     assert_eq!(
@@ -503,7 +509,7 @@ fn critical_requests_admit_before_observation_and_preserve_preview_frontiers() {
             .state,
         PeriodState::SoftClosed
     );
-    let second = server.book.latest_tick().unwrap().unwrap();
+    let second = server.book.latest_tick(&reader).unwrap().unwrap().unwrap();
     assert!(second.observed_utc_ns > first.observed_utc_ns);
     assert_eq!(
         server.status_data().get("timed_cycles"),
@@ -560,7 +566,7 @@ fn critical_requests_admit_before_observation_and_preserve_preview_frontiers() {
         vec!["sweep", "now", "--json"],
         vec!["schedule", "sweep", "--json"],
     ] {
-        let previous = server.book.latest_tick().unwrap().unwrap();
+        let previous = server.book.latest_tick(&reader).unwrap().unwrap().unwrap();
         let (response, _) = runtime.block_on(server.handle(&cx, request(&argv)));
         assert_eq!(
             response.exit, 0,
@@ -568,7 +574,14 @@ fn critical_requests_admit_before_observation_and_preserve_preview_frontiers() {
             response.stdout, response.stderr
         );
         assert!(
-            server.book.latest_tick().unwrap().unwrap().observed_utc_ns > previous.observed_utc_ns
+            server
+                .book
+                .latest_tick(&reader)
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .observed_utc_ns
+                > previous.observed_utc_ns
         );
     }
 }
@@ -864,7 +877,8 @@ fn server_wakes_configured_registers_only_when_a_request_commits() {
     assert_eq!(work.register_maintenance().unwrap().attempts(), 2);
     assert_eq!(work.deadline(), scheduled);
     assert!(!work.timing_enabled());
-    assert!(server.book.latest_tick().unwrap().is_none());
+    let reader = fa::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    assert!(server.book.latest_tick(&reader).unwrap().unwrap().is_none());
 }
 
 /// Feed `bytes` to a fresh connection, serve it with an echo handler, and

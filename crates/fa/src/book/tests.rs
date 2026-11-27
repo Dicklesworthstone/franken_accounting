@@ -5107,7 +5107,7 @@ fn register_maintenance_with_caller_context_preserves_cancellation_and_exact_fol
     assert!(!repeated.wrote);
     assert_eq!(repeated.fold, expected);
     assert_eq!(book.head().unwrap(), published_at);
-    assert!(book.latest_tick().unwrap().is_none());
+    assert!(book.latest_tick(&capability).unwrap().unwrap().is_none());
 }
 
 #[test]
@@ -5390,13 +5390,19 @@ fn authorized_head_reads_use_maintained_cells_and_preserve_history_and_scope() {
     .unwrap()
     .unwrap();
     let head = book.head().unwrap();
-    let literal_stock = book.trial_balance_at(&periods, Some(head)).unwrap();
     let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
+    let literal_stock = book
+        .trial_balance_at(&read_cap, &periods, Some(head))
+        .unwrap()
+        .unwrap();
     let literal_activity = book
         .period_activity(&read_cap, &periods, Some(head))
         .unwrap()
         .unwrap();
-    let historical = book.trial_balance_at(&periods, Some(first_at)).unwrap();
+    let historical = book
+        .trial_balance_at(&read_cap, &periods, Some(first_at))
+        .unwrap()
+        .unwrap();
     assert_eq!(literal_stock.unit_totals[&usd.0], (300_000, 300_000));
     assert_eq!(literal_activity.unit_totals[&usd.0], (300_000, 300_000));
     assert_eq!(historical.unit_totals[&usd.0], (150_000, 150_000));
@@ -5530,7 +5536,10 @@ fn authorized_head_reads_use_maintained_cells_and_preserve_history_and_scope() {
         .unwrap();
     assert!(matches!(mutable_cells, Served::Literal(_)));
     assert!(!book.verify_registers(&march).unwrap().is_green());
-    let literal_stock = book.trial_balance_at(&periods, Some(damaged_at)).unwrap();
+    let literal_stock = book
+        .trial_balance_at(&reader, &periods, Some(damaged_at))
+        .unwrap()
+        .unwrap();
     let literal_activity = book
         .period_activity(&reader, &periods, Some(damaged_at))
         .unwrap()
@@ -5622,8 +5631,11 @@ fn authorized_historical_reports_pin_cache_tail_and_authority_to_the_selected_pr
     .unwrap()
     .unwrap()
     .recorded_at();
-    let literal_stock = book.trial_balance_at(&periods, Some(selected)).unwrap();
     let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
+    let literal_stock = book
+        .trial_balance_at(&read_cap, &periods, Some(selected))
+        .unwrap()
+        .unwrap();
     let literal_activity = book
         .period_activity(&read_cap, &periods, Some(selected))
         .unwrap()
@@ -5700,7 +5712,10 @@ fn authorized_historical_reports_pin_cache_tail_and_authority_to_the_selected_pr
         .unwrap();
     assert_eq!(assert_reports(&book), historical_reports);
     assert_eq!(
-        book.trial_balance(&periods).unwrap().unit_totals[&usd.0],
+        book.trial_balance(&read_cap, &periods)
+            .unwrap()
+            .unwrap()
+            .unit_totals[&usd.0],
         (862_345, 862_345)
     );
 
@@ -5863,7 +5878,7 @@ fn scoped_reads_refuse_before_construction_and_a_revoked_token_never_reads_histo
     assert_eq!(scope.read_entry(vid, Some(before)).unwrap().unwrap(), None);
     assert_eq!(
         scope.trial_balance_at(&months, None).unwrap().unwrap(),
-        book.trial_balance(&months).unwrap()
+        book.trial_balance(&reader, &months).unwrap().unwrap()
     );
 
     // known_at ≤ pin: the head and any later frontier refuse; the pin admits.
@@ -5887,7 +5902,9 @@ fn scoped_reads_refuse_before_construction_and_a_revoked_token_never_reads_histo
             .trial_balance_at(&months, Some(before))
             .unwrap()
             .unwrap(),
-        book.trial_balance_at(&months, Some(before)).unwrap()
+        book.trial_balance_at(&reader, &months, Some(before))
+            .unwrap()
+            .unwrap()
     );
 
     // periods ⊆ {March}: March's activity and explanation admit; the
@@ -7109,9 +7126,13 @@ fn instant_certificates_keep_their_original_frontier_and_tick_brackets() {
     );
     assert_eq!(closed.report.unit_totals[&usd.0], (450_000, 450_000));
     assert_eq!(
-        book.trial_balance(&["FY2026-P03".into()])
-            .unwrap()
-            .unit_totals[&usd.0],
+        book.trial_balance(
+            &Capability::embedded(VId(1), &["read"]).unwrap(),
+            &["FY2026-P03".into()],
+        )
+        .unwrap()
+        .unwrap()
+        .unit_totals[&usd.0],
         (600_000, 600_000)
     );
 
@@ -7239,7 +7260,14 @@ fn instant_certificate_replay_checks_upper_tick_beyond_the_report_prefix() {
             .unwrap_err();
         assert_eq!(refusal.code, crate::certificate::code::CERTIFICATE_INVALID);
         assert_eq!(refusal.exit, fa_journal::exit::VERIFICATION);
-        assert!(book.certificate_status(&certificate).unwrap().is_err());
+        assert!(
+            book.certificate_status(
+                &Capability::embedded(VId(1), &["read"]).unwrap(),
+                &certificate,
+            )
+            .unwrap()
+            .is_err()
+        );
         assert_eq!(
             book.head().unwrap(),
             head,
@@ -7280,17 +7308,17 @@ fn certified_trial_balance_replays_after_later_and_backdated_postings() {
     let serialized = certified.certificate.canonical_bytes().unwrap();
     let certificate = ReportCertificate::decode(&serialized).unwrap();
     assert_eq!(certificate, certified.certificate);
+    let reader = Capability::embedded(VId(1), &["read"]).unwrap();
     assert_eq!(
-        book.replay_trial_balance(
-            &Capability::embedded(VId(1), &["read"]).unwrap(),
-            &certificate,
-        )
-        .unwrap()
-        .unwrap(),
+        book.replay_trial_balance(&reader, &certificate)
+            .unwrap()
+            .unwrap(),
         certified.report
     );
     assert!(matches!(
-        book.certificate_status(&certificate).unwrap().unwrap(),
+        book.certificate_status(&reader, &certificate)
+            .unwrap()
+            .unwrap(),
         CertificateStatus::Current { .. }
     ));
     // Repeated selections normalize to exactly the same artifact at the
@@ -7315,24 +7343,27 @@ fn certified_trial_balance_replays_after_later_and_backdated_postings() {
     .unwrap()
     .unwrap();
     assert!(matches!(
-        book.certificate_status(&certificate).unwrap().unwrap(),
+        book.certificate_status(&reader, &certificate)
+            .unwrap()
+            .unwrap(),
         CertificateStatus::Current { .. }
     ));
     assert_eq!(
-        book.replay_trial_balance(
-            &Capability::embedded(VId(1), &["read"]).unwrap(),
-            &certificate,
-        )
-        .unwrap()
-        .unwrap()
-        .canonical_bytes()
-        .unwrap(),
+        book.replay_trial_balance(&reader, &certificate)
+            .unwrap()
+            .unwrap()
+            .canonical_bytes()
+            .unwrap(),
         certificate.output
     );
     let backdated = post_rent(&mut book, usd, VId(1), day, b"backdated-march", 150_000)
         .unwrap()
         .unwrap();
-    let superseded = match book.certificate_status(&certificate).unwrap().unwrap() {
+    let superseded = match book
+        .certificate_status(&reader, &certificate)
+        .unwrap()
+        .unwrap()
+    {
         CertificateStatus::SupersededBy {
             later_entries,
             checked_at,
@@ -7350,7 +7381,8 @@ fn certified_trial_balance_replays_after_later_and_backdated_postings() {
     assert_eq!(later_entries, vec![backdated.entry_ref().vid]);
     assert_eq!(checked_at, book.head().unwrap());
     assert_eq!(
-        book.trial_balance(&["FY2026-P03".into()])
+        book.trial_balance(&reader, &["FY2026-P03".into()])
+            .unwrap()
             .unwrap()
             .unit_totals[&usd.0],
         (300_000, 300_000)
@@ -7467,7 +7499,9 @@ fn generic_certificates_replay_exact_reports_and_retain_each_report_family() {
         );
         assert_eq!(book.head().unwrap(), retained.recorded_at);
         assert_eq!(
-            book.certificate_status(&loaded).unwrap().unwrap(),
+            book.certificate_status(&producer, &loaded)
+                .unwrap()
+                .unwrap(),
             CertificateStatus::Current {
                 checked_at: retained.recorded_at,
             }
@@ -7551,10 +7585,11 @@ fn report_status_respects_account_filters_and_the_complete_explanation_fold() {
     )
     .unwrap()
     .unwrap();
+    let reader = Capability::embedded(VId(1), &["read"]).unwrap();
     for result in [&explanation, &filtered, &all] {
         assert!(
             matches!(
-                book.certificate_status(&result.certificate)
+                book.certificate_status(&reader, &result.certificate)
                     .unwrap()
                     .unwrap(),
                 CertificateStatus::Current { .. }
@@ -7584,7 +7619,7 @@ fn report_status_respects_account_filters_and_the_complete_explanation_fold() {
         .vid;
     assert!(
         matches!(
-            book.certificate_status(&filtered.certificate)
+            book.certificate_status(&reader, &filtered.certificate)
                 .unwrap()
                 .unwrap(),
             CertificateStatus::Current { .. }
@@ -7594,7 +7629,9 @@ fn report_status_respects_account_filters_and_the_complete_explanation_fold() {
     for result in [&explanation, &all] {
         assert!(
             matches!(
-                book.certificate_status(&result.certificate).unwrap().unwrap(),
+                book.certificate_status(&reader, &result.certificate)
+                    .unwrap()
+                    .unwrap(),
                 CertificateStatus::SupersededBy { later_entries, .. }
                     if later_entries == vec![later]
             ),
@@ -7622,7 +7659,9 @@ fn report_status_respects_account_filters_and_the_complete_explanation_fold() {
     .vid;
     assert!(
         matches!(
-            book.certificate_status(&explanation.certificate).unwrap().unwrap(),
+            book.certificate_status(&reader, &explanation.certificate)
+                .unwrap()
+                .unwrap(),
             CertificateStatus::SupersededBy { later_entries, .. }
                 if later_entries == vec![later]
         ),
@@ -7630,7 +7669,9 @@ fn report_status_respects_account_filters_and_the_complete_explanation_fold() {
     );
     assert!(
         matches!(
-            book.certificate_status(&filtered.certificate).unwrap().unwrap(),
+            book.certificate_status(&reader, &filtered.certificate)
+                .unwrap()
+                .unwrap(),
             CertificateStatus::SupersededBy { later_entries, .. }
                 if later_entries == vec![april]
         ),
@@ -7714,7 +7755,10 @@ fn report_replay_keeps_historical_account_metadata_and_status_refuses_rebinding(
             | ReportOutput::RegulatorySchedule(_) => {}
         }
         let refusal = book
-            .certificate_status(&result.certificate)
+            .certificate_status(
+                &Capability::embedded(VId(1), &["read"]).unwrap(),
+                &result.certificate,
+            )
             .unwrap()
             .unwrap_err();
         assert_eq!(refusal.code, crate::certificate::code::CERTIFICATE_INVALID);
@@ -7921,24 +7965,22 @@ fn certificate_status_detects_period_catalog_changes_without_a_new_entry() {
         control.proposal.legs.is_empty(),
         "no later accounting Entry can explain this period-membership change"
     );
+    let reader = Capability::embedded(VId(1), &["read"]).unwrap();
     let refusal = book
-        .certificate_status(&certified.certificate)
+        .certificate_status(&reader, &certified.certificate)
         .unwrap()
         .unwrap_err();
     assert_eq!(refusal.code, crate::certificate::code::CERTIFICATE_INVALID);
     assert_eq!(refusal.exit, fa_journal::exit::VERIFICATION);
     assert_eq!(
-        book.replay_trial_balance(
-            &Capability::embedded(VId(1), &["read"]).unwrap(),
-            &certified.certificate,
-        )
-        .unwrap()
-        .unwrap(),
+        book.replay_trial_balance(&reader, &certified.certificate)
+            .unwrap()
+            .unwrap(),
         certified.report,
         "metadata changes do not rewrite the original historical report"
     );
     assert_eq!(
-        book.certificate_status(&current.certificate)
+        book.certificate_status(&reader, &current.certificate)
             .unwrap()
             .unwrap(),
         CertificateStatus::Current { checked_at: after }
@@ -8013,7 +8055,11 @@ fn native_certificate_retention_checks_presented_and_current_authority() {
         .unwrap()
         .unwrap();
     let original_bytes = certified.certificate.canonical_bytes().unwrap();
-    let original_fold = book.trial_balance(&["FY2026-P03".to_string()]).unwrap();
+    let reader = Capability::embedded(VId(1), &["read"]).unwrap();
+    let original_fold = book
+        .trial_balance(&reader, &["FY2026-P03".to_string()])
+        .unwrap()
+        .unwrap();
     let agent_report = book
         .certify_trial_balance(
             TrialBalanceSelection::Activity(vec!["FY2026-P03".to_string()]),
@@ -8184,7 +8230,10 @@ fn native_certificate_retention_checks_presented_and_current_authority() {
             .unwrap(),
         agent_report.certificate
     );
-    let after_fold = book.trial_balance(&["FY2026-P03".to_string()]).unwrap();
+    let after_fold = book
+        .trial_balance(&reader, &["FY2026-P03".to_string()])
+        .unwrap()
+        .unwrap();
     assert_eq!(after_fold.known_at, agent_stored.recorded_at);
     assert_eq!(after_fold.rows, original_fold.rows);
     assert_eq!(after_fold.unit_totals, original_fold.unit_totals);
@@ -8199,8 +8248,13 @@ fn native_certificate_retention_checks_presented_and_current_authority() {
     );
     assert_eq!(after_fold.activity, original_fold.activity);
     assert_eq!(
-        book.trial_balance_at(&["FY2026-P03".to_string()], Some(original_fold.known_at))
-            .unwrap(),
+        book.trial_balance_at(
+            &reader,
+            &["FY2026-P03".to_string()],
+            Some(original_fold.known_at),
+        )
+        .unwrap()
+        .unwrap(),
         original_fold
     );
 
@@ -8291,7 +8345,7 @@ fn retained_certificates_are_idempotent_without_changing_the_certified_report() 
         certified.report
     );
     assert_eq!(
-        book.certificate_status(&certified.certificate)
+        book.certificate_status(&producer, &certified.certificate)
             .unwrap()
             .unwrap(),
         CertificateStatus::Current {
@@ -8958,7 +9012,14 @@ fn certificate_replay_detects_rewrites_and_retirements_after_its_snapshot() {
             .unwrap_err();
         assert_eq!(refusal.code, crate::certificate::code::CERTIFICATE_INVALID);
         assert_eq!(refusal.exit, fa_journal::exit::VERIFICATION);
-        assert!(book.certificate_status(&certificate).unwrap().is_err());
+        assert!(
+            book.certificate_status(
+                &Capability::embedded(VId(1), &["read"]).unwrap(),
+                &certificate,
+            )
+            .unwrap()
+            .is_err()
+        );
     }
 }
 
@@ -9194,6 +9255,7 @@ fn certificate_transition_run(book: &mut Book, run: VId, kind: u8) -> VId {
 fn certificate_status_tracks_migration_activation_not_staging_or_abandonment() {
     use crate::{CertificateStatus, TrialBalanceSelection};
     use fa_journal::migration::kind;
+    let reader = Capability::embedded(VId(1), &["read"]).unwrap();
     for outcome in [kind::ABANDON, kind::FINALIZE] {
         let (mut book, usd, evidence, body) = certificate_migration_fixture(false);
         let selection = TrialBalanceSelection::AsOf(body.opening_date);
@@ -9203,7 +9265,7 @@ fn certificate_status_tracks_migration_activation_not_staging_or_abandonment() {
             .unwrap();
         let run = certificate_open_run(&mut book, evidence, &body);
         assert!(matches!(
-            book.certificate_status(&before_run.certificate)
+            book.certificate_status(&reader, &before_run.certificate)
                 .unwrap()
                 .unwrap(),
             CertificateStatus::Current { .. }
@@ -9212,7 +9274,7 @@ fn certificate_status_tracks_migration_activation_not_staging_or_abandonment() {
             certificate_stage_chunk(&mut book, evidence, &body, "FY2026-OPEN", body.opening_date);
         assert!(
             matches!(
-                book.certificate_status(&before_run.certificate)
+                book.certificate_status(&reader, &before_run.certificate)
                     .unwrap()
                     .unwrap(),
                 CertificateStatus::Current { .. }
@@ -9229,13 +9291,17 @@ fn certificate_status_tracks_migration_activation_not_staging_or_abandonment() {
         if outcome == kind::FINALIZE {
             assert_eq!(current.unit_totals[&usd.0], (1_000, 1_000));
             assert!(matches!(
-                book.certificate_status(&before_run.certificate).unwrap().unwrap(),
+                book.certificate_status(&reader, &before_run.certificate)
+                    .unwrap()
+                    .unwrap(),
                 CertificateStatus::SupersededBy { later_entries, .. }
                     if later_entries == vec![chunk, control]
             ));
             assert!(
                 matches!(
-                    book.certificate_status(&staged.certificate).unwrap().unwrap(),
+                    book.certificate_status(&reader, &staged.certificate)
+                        .unwrap()
+                        .unwrap(),
                     CertificateStatus::SupersededBy { later_entries, .. }
                         if later_entries == vec![control]
                 ),
@@ -9246,7 +9312,7 @@ fn certificate_status_tracks_migration_activation_not_staging_or_abandonment() {
             for certified in [&before_run, &staged] {
                 assert!(
                     matches!(
-                        book.certificate_status(&certified.certificate)
+                        book.certificate_status(&reader, &certified.certificate)
                             .unwrap()
                             .unwrap(),
                         CertificateStatus::Current { .. }
@@ -9562,11 +9628,12 @@ fn certificate_status_excludes_full_detail_summarized_by_opening_balances() {
         .unwrap()
         .unwrap();
     let control = certificate_transition_run(&mut book, run, fa_journal::migration::kind::FINALIZE);
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     for certified in &excluded {
         assert!(certified.report.rows.is_empty());
         assert!(
             matches!(
-                book.certificate_status(&certified.certificate)
+                book.certificate_status(&read_cap, &certified.certificate)
                     .unwrap()
                     .unwrap(),
                 CertificateStatus::Current { .. }
@@ -9574,17 +9641,13 @@ fn certificate_status_excludes_full_detail_summarized_by_opening_balances() {
             "FullDetail before the run's opening date stays excluded after finalization"
         );
         assert_eq!(
-            book.replay_trial_balance(
-                &Capability::embedded(VId(1), &["read"]).unwrap(),
-                &certified.certificate,
-            )
-            .unwrap()
-            .unwrap(),
+            book.replay_trial_balance(&read_cap, &certified.certificate)
+                .unwrap()
+                .unwrap(),
             certified.report
         );
     }
     assert!(book.balance_as_of(prior_day, None).unwrap().rows.is_empty());
-    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     assert!(
         book.period_activity(&read_cap, &["FY2025-P12".into()], None)
             .unwrap()
@@ -9600,7 +9663,9 @@ fn certificate_status_excludes_full_detail_summarized_by_opening_balances() {
         (1_000, 1_000)
     );
     assert!(matches!(
-        book.certificate_status(&opening.certificate).unwrap().unwrap(),
+        book.certificate_status(&read_cap, &opening.certificate)
+            .unwrap()
+            .unwrap(),
         CertificateStatus::SupersededBy { later_entries, .. } if later_entries == vec![control]
     ));
 }
@@ -9687,7 +9752,7 @@ fn certificate_status_ignores_period_controls_but_tracks_later_reservation_relea
     for certified in &certificates {
         assert!(
             matches!(
-                book.certificate_status(&certified.certificate)
+                book.certificate_status(&read, &certified.certificate)
                     .unwrap()
                     .unwrap(),
                 CertificateStatus::Current { .. }
@@ -9726,7 +9791,9 @@ fn certificate_status_ignores_period_controls_but_tracks_later_reservation_relea
     for certified in certificates {
         assert!(
             matches!(
-                book.certificate_status(&certified.certificate).unwrap().unwrap(),
+                book.certificate_status(&read, &certified.certificate)
+                    .unwrap()
+                    .unwrap(),
                 CertificateStatus::SupersededBy { later_entries, .. } if later_entries == vec![resolution]
             ),
             "the zero-leg April resolution releases March's selected reservation"
@@ -10080,7 +10147,13 @@ fn memory_book_creates_installs_opens_posts_folds_and_refuses() {
         .unwrap();
     assert_eq!(fold.entries, 1);
     assert!(book.verify_registers(&march).unwrap().is_green());
-    let tb = book.trial_balance(&[march]).unwrap();
+    let tb = book
+        .trial_balance(
+            &Capability::embedded(principal, &["read"]).unwrap(),
+            &[march],
+        )
+        .unwrap()
+        .unwrap();
     assert!(tb.is_balanced());
     assert_eq!(
         book.accounts()
@@ -11026,7 +11099,15 @@ fn directory_book_persists_across_reopen() {
         .expect("kernel")
         .expect("recorded");
     assert!(matches!(again, Posted::AlreadyRecorded { .. }));
-    assert!(book.trial_balance(&[march]).unwrap().is_balanced());
+    assert!(
+        book.trial_balance(
+            &Capability::embedded(principal, &["read"]).unwrap(),
+            &[march],
+        )
+        .unwrap()
+        .unwrap()
+        .is_balanced()
+    );
 }
 
 /// VFS calls in order: the operation and every path argument it was given.
@@ -12338,6 +12419,114 @@ fn sync_reads_require_capability_and_context() {
         fa_journal::exit::SAFETY
     );
     assert!(book.period_activity(&jan_only, &p01, None).unwrap().is_ok());
+
+    // Wave 9 migrated Book reads & instant-certificate upper-tick frontier enforcement:
+    assert_eq!(
+        book.latest_tick(&no_read_cap).unwrap().unwrap_err().exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.latest_tick(&jan_only).unwrap().unwrap_err().exit,
+        fa_journal::exit::SAFETY
+    );
+    let prev_tick = book
+        .latest_tick(&read_cap)
+        .unwrap()
+        .unwrap()
+        .expect("earlier instant-coordinate test recorded a tick");
+    assert_eq!(
+        Some(prev_tick),
+        book.latest_tick_with(&live_cx, &read_cap).unwrap().unwrap()
+    );
+
+    assert_eq!(
+        book.certificate_status(&no_read_cap, &cert_p02)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.certificate_status(&jan_only, &cert_p02)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.certificate_status(&read_cap, &cert_p02)
+            .unwrap()
+            .is_ok()
+    );
+
+    let tb_before = book.head().unwrap();
+    let pinned_tb_cap = read_cap.clone().known_at_most(CommitSeq(tb_before.0 - 1));
+    assert_eq!(
+        book.trial_balance(&no_read_cap, &p01)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.trial_balance(&jan_only, &p02)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.trial_balance_at(&pinned_tb_cap, &p01, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.trial_balance_at(&pinned_tb_cap, &p01, Some(CommitSeq(tb_before.0 - 1)))
+            .unwrap()
+            .is_ok()
+    );
+    assert!(book.trial_balance(&jan_only, &p01).unwrap().is_ok());
+
+    // Instant-certificate replay observes TimeEvidence ticks up to
+    // `time_selection.resolution.frontier` (> `known_at`), so a token pinned
+    // only to `known_at` must be refused before replaying the upper bracket.
+    let base_ns = prev_tick.observed_utc_ns + 1_000;
+    certificate_tick(&mut book, base_ns + 100, true);
+    certificate_tick(&mut book, base_ns + 110, true);
+    let instant_cert = book
+        .certify_trial_balance_at_instant(crate::TrialBalanceSelection::AsOf(jan_10), base_ns + 105)
+        .unwrap()
+        .unwrap()
+        .certificate;
+    let instant_frontier = CommitSeq(
+        instant_cert
+            .time_selection
+            .as_ref()
+            .unwrap()
+            .resolution
+            .frontier,
+    );
+    assert!(
+        instant_cert.known_at < instant_frontier,
+        "instant certificate upper tick must sit beyond report known_at"
+    );
+    let pinned_to_known_at = read_cap.clone().known_at_most(instant_cert.known_at);
+    assert_eq!(
+        book.replay_trial_balance(&pinned_to_known_at, &instant_cert)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY,
+        "replay_trial_balance must not observe upper-bracket TimeEvidence beyond known_at_pin"
+    );
+    let pinned_to_frontier = read_cap.clone().known_at_most(instant_frontier);
+    assert!(
+        book.replay_trial_balance(&pinned_to_frontier, &instant_cert)
+            .unwrap()
+            .is_ok()
+    );
 
     // 7. Maintained-register fast path also observes caller Cx cancellation.
     let maintain = Capability::embedded(principal, &["read", "verify", "maintain"]).unwrap();

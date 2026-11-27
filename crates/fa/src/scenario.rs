@@ -306,7 +306,7 @@ impl Book {
         let trunk = if activity {
             self.period_activity_internal(periods, Some(fork_at))?
         } else {
-            self.trial_balance_at(periods, Some(fork_at))?
+            self.trial_balance_at_internal(periods, Some(fork_at))?
         };
         let through = view.intents.len();
         self.diff_view(view, through, &trunk, periods, activity)
@@ -351,7 +351,7 @@ impl Book {
         let other = if activity {
             scenario.book.period_activity_internal(periods, None)?
         } else {
-            scenario.book.trial_balance_at(periods, None)?
+            scenario.book.trial_balance_at_internal(periods, None)?
         };
         let rows = diff_rows(trunk, &other)?;
         let view = &scenario.view;

@@ -351,7 +351,9 @@ fn open(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
     };
     let capability = ctx.capability(args, &["restate"])?;
-    let mut book = ctx.books.open(args)?;
+    let mut book = ctx
+        .books
+        .open_admitted(args, |book| admit_case_control(book, &capability))?;
     let date = control_date(args, &book)?;
     let done = book.open_case(
         capability,
@@ -397,7 +399,9 @@ fn determine(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )),
     };
     let capability = ctx.capability(args, &["restate"])?;
-    let mut book = ctx.books.open(args)?;
+    let mut book = ctx
+        .books
+        .open_admitted(args, |book| admit_case_control(book, &capability))?;
     let date = control_date(args, &book)?;
     let done = book.determine_case(capability, ordinal, determination, date, key.as_bytes())??;
     ctx.out.at_book(&book)?;
@@ -418,6 +422,15 @@ fn rehearse(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     })?;
     // Authority before any read of the certificate file or the book.
     let capability = ctx.capability(args, &["restate", "read", "produce"])?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        admit_case_control(book, &capability)?;
+        crate::cli::admit_whole_book_read(
+            book,
+            &capability,
+            &[fa_policy::Op::Restate, fa_policy::Op::Produce],
+            "rehearsing a restatement case",
+        )
+    })?;
     let certificate = fa::ScenarioDiffCertificate::decode(&ctx.files.read_bytes(path)?)?;
     let key = match args.flag("--key") {
         Some(key) => key.to_string(),
@@ -426,7 +439,6 @@ fn rehearse(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             &[&ordinal.to_le_bytes(), certificate.digest()],
         )),
     };
-    let mut book = ctx.books.open(args)?;
     let date = control_date(args, &book)?;
     let done = book.rehearse_case(capability, ordinal, &certificate, date, key.as_bytes())??;
     ctx.out.at_book(&book)?;
@@ -499,7 +511,9 @@ fn approve(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ))
         }
     };
-    let mut book = ctx.books.open(args)?;
+    let mut book = ctx
+        .books
+        .open_admitted(args, |book| admit_case_control(book, &capability))?;
     let date = control_date(args, &book)?;
     let done = book.approve_case(capability, ordinal, approvals, date, key.as_bytes())??;
     ctx.out.at_book(&book)?;
@@ -520,7 +534,9 @@ fn post(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             &[&ordinal.to_le_bytes()],
         )),
     };
-    let mut book = ctx.books.open(args)?;
+    let mut book = ctx
+        .books
+        .open_admitted(args, |book| admit_case_control(book, &capability))?;
     let date = control_date(args, &book)?;
     let done = book.post_case(capability, ordinal, date, key.as_bytes())??;
     ctx.out.at_book(&book)?;
@@ -555,12 +571,10 @@ fn disclose(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )),
     };
     let capability = ctx.capability(args, &["restate", "read"])?;
-    // The comparison requests are file inputs; read them before the book
-    // borrow starts so the mutable borrow of ctx.books is unambiguous.
-    let equity = equity::disclosure_comparisons(ctx, args)?;
     let mut book = ctx
         .books
         .open_admitted(args, |book| equity::admit_disclosure(book, &capability))?;
+    let equity = equity::disclosure_comparisons(&ctx.files, args)?;
     let date = control_date(args, &book)?;
     let done = book.disclose_case_with_equity(
         capability,
@@ -589,11 +603,32 @@ fn close(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )),
     };
     let capability = ctx.capability(args, &["restate", "read"])?;
-    let mut book = ctx.books.open(args)?;
+    let mut book = ctx
+        .books
+        .open_admitted(args, |book| admit_case_control(book, &capability))?;
     let date = control_date(args, &book)?;
     let done = book.close_case(capability, ordinal, date, key.as_bytes())??;
     ctx.out.at_book(&book)?;
     recorded(ctx, "case_closed", &done, "closed");
+    Ok(())
+}
+
+/// Authority before any book observation for `CaseControl` mutations
+/// (matching `fa_journal::case::admit`, doctrine 8).
+fn admit_case_control(book: &fa::Book, capability: &fa_policy::Capability) -> Result<(), Fail> {
+    fa_policy::admit_class(
+        capability,
+        &fa_policy::Intent {
+            principal: capability.holder(),
+            trunk: true,
+            op: fa_policy::Op::Restate,
+            book: book.context().book_id,
+            legs: &[],
+        },
+        fa_model::EntryClass::CASE_CONTROL,
+    )
+    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    book.admit_current(capability)??;
     Ok(())
 }
 

@@ -1838,11 +1838,12 @@ impl Book {
             Ok(scope) => scope,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        if let Err(refusal) = scope.admit_whole_book(known_at)? {
-            return Ok(Err(refusal));
-        }
+        let seq = match scope.admit_whole_book(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         Ok(Ok(
-            with_store!(&self.store, core => core.events(&scope.purposes, known_at))?,
+            with_store!(&self.store, core => core.events(&scope.purposes, Some(seq)))?,
         ))
     }
 
@@ -3856,12 +3857,13 @@ impl Book {
             Ok(scope) => scope,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        if let Err(refusal) = scope.admit_whole_book(known_at)? {
-            return Ok(Err(refusal));
-        }
+        let seq = match scope.admit_whole_book(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         Ok(Ok(
             with_store!(&self.store, core => core.migration_source_manifest(
-                &scope.purposes, run, known_at,
+                &scope.purposes, run, Some(seq),
             ))?,
         ))
     }
@@ -5725,8 +5727,11 @@ impl Book {
     }
 
     /// The latest committed TimeEvidence tick, if any.
-    pub fn latest_tick(&self) -> Result<Option<fa_journal::Tick>, BookError> {
-        with_store!(&self.store, core => core.latest_tick(&self.purposes()))
+    pub fn latest_tick(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<Option<fa_journal::Tick>> {
+        self.latest_tick_with(&self.root, capability)
     }
 
     /// Read the latest tick under the caller's serving context and authority.
@@ -6325,15 +6330,31 @@ impl Book {
             Ok(scope) => scope,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        if let Err(refusal) =
-            scope.admit_report(&certificate.selection, Some(certificate.known_at))?
-        {
+        let observed_seq = certificate
+            .time_selection
+            .as_ref()
+            .map_or(certificate.known_at, |t| {
+                certificate.known_at.max(CommitSeq(t.resolution.frontier))
+            });
+        if let Err(refusal) = scope.admit_report(&certificate.selection, Some(observed_seq))? {
             return Ok(Err(refusal));
         }
         with_store!(&self.store, core => core.replay_trial_balance(&scope.purposes, certificate))
     }
 
     pub fn certificate_status(
+        &self,
+        capability: &fa_policy::Capability,
+        certificate: &crate::ReportCertificate,
+    ) -> Outcome<crate::CertificateStatus> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        with_store!(&self.store, core => core.certificate_status(&scope.purposes, certificate))
+    }
+
+    pub(crate) fn certificate_status_internal(
         &self,
         certificate: &crate::ReportCertificate,
     ) -> Outcome<crate::CertificateStatus> {
@@ -8679,11 +8700,12 @@ impl Book {
             Ok(scope) => scope,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        if let Err(refusal) = scope.admit_whole_book(known_at)? {
-            return Ok(Err(refusal));
-        }
+        let seq = match scope.admit_whole_book(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         Ok(Ok(
-            with_store!(&self.store, core => core.verify_fx_conversions(&scope.purposes, known_at))?,
+            with_store!(&self.store, core => core.verify_fx_conversions(&scope.purposes, Some(seq)))?,
         ))
     }
 
@@ -8714,10 +8736,11 @@ impl Book {
             Ok(scope) => scope,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        if let Err(refusal) = scope.admit_whole_book(known_at)? {
-            return Ok(Err(refusal));
-        }
-        Ok(Ok(self.verify_periods_internal(&scope.purposes, known_at)?))
+        let seq = match scope.admit_whole_book(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(self.verify_periods_internal(&scope.purposes, Some(seq))?))
     }
 
     pub(crate) fn verify_periods_internal(
@@ -9237,13 +9260,39 @@ impl Book {
     }
 
     /// Stock balances from inception through the latest selected period's end.
-    pub fn trial_balance(&self, periods: &[String]) -> Result<TrialBalance, BookError> {
-        self.trial_balance_at(periods, None)
+    pub fn trial_balance(
+        &self,
+        capability: &fa_policy::Capability,
+        periods: &[String],
+    ) -> Outcome<TrialBalance> {
+        self.trial_balance_at(capability, periods, None)
     }
 
     /// Stock balances through the latest selected period, at a recorded frontier.
     /// `None` selects the current head; the result records the resolved sequence.
     pub fn trial_balance_at(
+        &self,
+        capability: &fa_policy::Capability,
+        periods: &[String],
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<TrialBalance> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let selection = crate::ReportSelection::TrialBalance(
+            crate::TrialBalanceSelection::Periods(periods.to_vec()),
+        );
+        let seq = match scope.admit_report(&selection, known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.trial_balance_at(&scope.purposes, periods, Some(seq)))?,
+        ))
+    }
+
+    pub(crate) fn trial_balance_at_internal(
         &self,
         periods: &[String],
         known_at: Option<CommitSeq>,

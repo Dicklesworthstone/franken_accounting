@@ -136,7 +136,8 @@ fn tasks(terminal: bool) -> Vec<ReviewedCloseTask> {
 }
 
 fn cash_net(book: &Book) -> i128 {
-    book.trial_balance(&[PERIOD.into()])
+    book.trial_balance(&cap(CLOSER, &["read"]), &[PERIOD.into()])
+        .unwrap()
         .unwrap()
         .rows
         .iter()
@@ -611,8 +612,12 @@ fn combined_rehearsal_rejects_an_issuance_invalidated_by_a_hypothetical_draft() 
         .unwrap()
         .unwrap();
     let before = f.book.head().unwrap();
-    let balance = f.book.trial_balance(&[PERIOD.into()]).unwrap();
     let producer = cap(CLOSER, &["read", "produce"]);
+    let balance = f
+        .book
+        .trial_balance(&producer, &[PERIOD.into()])
+        .unwrap()
+        .unwrap();
     let refusal = f
         .book
         .certify_close_run_rehearsal(CLOSER, &producer, "combined")
@@ -620,7 +625,13 @@ fn combined_rehearsal_rejects_an_issuance_invalidated_by_a_hypothetical_draft() 
         .unwrap_err();
     assert!(refusal.message.contains("statement"), "{refusal:?}");
     assert_eq!(f.book.head().unwrap(), before);
-    assert_eq!(f.book.trial_balance(&[PERIOD.into()]).unwrap(), balance);
+    assert_eq!(
+        f.book
+            .trial_balance(&producer, &[PERIOD.into()])
+            .unwrap()
+            .unwrap(),
+        balance
+    );
     let status = f
         .book
         .close_run_status("combined", &closer())

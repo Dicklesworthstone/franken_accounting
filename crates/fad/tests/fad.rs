@@ -1016,8 +1016,10 @@ fn explicit_key_bootstrap_records_ticks_and_clean_stop_releases_the_timed_book()
         fa::Entropy::deterministic(101),
     )
     .unwrap();
+    let reader = fa::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     let tick = reopened
-        .latest_tick()
+        .latest_tick(&reader)
+        .unwrap()
         .unwrap()
         .expect("daemon journaled real TimeEvidence");
     let (entry, _) = reopened.read_entry(tick.entry).unwrap().unwrap();

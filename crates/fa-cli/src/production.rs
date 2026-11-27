@@ -251,7 +251,22 @@ fn open(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .unwrap_or("open")
         .to_string();
     let capability = ctx.capability(args, &["produce"])?;
-    let mut book = ctx.books.open(args)?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit_class(
+            &capability,
+            &fa_policy::Intent {
+                principal: capability.holder(),
+                trunk: true,
+                op: fa_policy::Op::Produce,
+                book: book.context().book_id,
+                legs: &[],
+            },
+            fa_model::EntryClass::PRODUCTION_CONTROL,
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.admit_current(&capability)??;
+        Ok(())
+    })?;
     let date = control_date(args, &book)?;
     let profile = ProductionProfile {
         book_id: book.context().book_id,

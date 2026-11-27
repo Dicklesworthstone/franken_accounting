@@ -239,7 +239,10 @@ pub fn build_wide_trial_balance(
         .map_err(exec)?
         .map_err(|r| exec(r.message))?;
     let periods = vec![period];
-    let literal = book.trial_balance(&periods).map_err(exec)?;
+    let literal = book
+        .trial_balance(&read_cap, &periods)
+        .map_err(exec)?
+        .map_err(|r| exec(r.message))?;
     if literal.rows.len() != usize::try_from(accounts).map_err(exec)? {
         return Err(BenchError::Execution(format!(
             "trial_balance_100k expected {accounts} rows, got {}",
@@ -545,8 +548,9 @@ impl CloseDryRunBook {
         let tb = self
             .ledger
             .book
-            .trial_balance(&self.ledger.periods)
-            .map_err(exec)?;
+            .trial_balance(&self.close_cap, &self.ledger.periods)
+            .map_err(exec)?
+            .map_err(|r| exec(r.message))?;
         let bs = self
             .ledger
             .book
@@ -835,6 +839,7 @@ pub struct LegFootprintSample {
 
 pub struct LegFootprintBook {
     ledger: Ledger,
+    read_cap: Capability,
     entry_vids: Vec<fgdb_types::VId>,
     checkpoint_bytes: u64,
     pub legs_count: u64,
@@ -874,8 +879,10 @@ pub fn build_leg_footprint(legs: u64, seed: u64) -> Result<LegFootprintBook, Ben
         .map_err(|r| exec(r.message))?;
     let checkpoint_bytes =
         u64::try_from(cp.checkpoint.bytes.len() + cp.stored.bytes.len()).map_err(exec)?;
+    let read_cap = Capability::embedded(operator, &["read"]).map_err(exec)?;
     Ok(LegFootprintBook {
         ledger,
+        read_cap,
         entry_vids,
         checkpoint_bytes,
         legs_count: legs,
@@ -916,8 +923,9 @@ impl LegFootprintBook {
         let tb = self
             .ledger
             .book
-            .trial_balance(&self.ledger.periods)
-            .map_err(exec)?;
+            .trial_balance(&self.read_cap, &self.ledger.periods)
+            .map_err(exec)?
+            .map_err(|r| exec(r.message))?;
         let register_cell_bytes =
             u64::try_from(tb.canonical_bytes().map_err(exec)?.len()).map_err(exec)?;
         let total_bytes = entry_payload_bytes
