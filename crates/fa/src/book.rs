@@ -2551,9 +2551,16 @@ impl Book {
     /// Every statement issuance of `period`, by ordinal, or of the book.
     pub fn statement_issuances(
         &self,
+        capability: &fa_policy::Capability,
         period: Option<&str>,
-    ) -> Result<Vec<fa_journal::IssuanceRecord>, BookError> {
-        with_store!(&self.store, core => core.statement_issuances(&self.purposes(), period))
+    ) -> Outcome<Vec<fa_journal::IssuanceRecord>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.statement_issuances(&scope.purposes, period))?,
+        ))
     }
 
     /// Open a restatement case over `periods` (plan §8.3, Appendix B
@@ -2847,8 +2854,17 @@ impl Book {
 
     /// Total unmatched bank statement lines across all retained bank imports at
     /// the head, and the first manifest with unmatched lines (in import order).
-    pub fn unmatched_bank_lines(&self) -> Result<(usize, Option<fa_model::Oid>), BookError> {
-        with_store!(&self.store, core => core.unmatched_bank_lines(&self.purposes()))
+    pub fn unmatched_bank_lines(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<(usize, Option<fa_model::Oid>)> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.unmatched_bank_lines(&scope.purposes))?,
+        ))
     }
 
     /// Open the production profile of `profile.matter` (plan §13.2, bead
@@ -2908,9 +2924,16 @@ impl Book {
     /// Every matter's Bates range for `document`.
     pub fn document_bates_ranges(
         &self,
+        capability: &fa_policy::Capability,
         document: &fa_model::Oid,
-    ) -> Result<Vec<(fa_journal::ProductionProfile, fa_journal::RecordedRange)>, BookError> {
-        with_store!(&self.store, core => core.document_bates_ranges(&self.purposes(), document))
+    ) -> Outcome<Vec<(fa_journal::ProductionProfile, fa_journal::RecordedRange)>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.document_bates_ranges(&scope.purposes, document))?,
+        ))
     }
 
     /// Mark `document` as exhibit `label` in `matter` (plan §13.2, Appendix B
@@ -3097,20 +3120,25 @@ impl Book {
         capability: &fa_policy::Capability,
         engagement: &str,
     ) -> Outcome<Option<fa_journal::UncorrectedSummary>> {
-        if let Err(refusal) = self.admit_whole_book_read(&self.root, capability)? {
-            return Ok(Err(refusal));
-        }
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         Ok(Ok(self
-            .uncorrected_inputs(engagement)?
+            .uncorrected_inputs(&scope.purposes, engagement)?
             .map(|inputs| inputs.summary)))
     }
 
     /// Reconstruct each engagement in the bounded ancestry once. Every
     /// ancestor's own out-of-period corrections affect its rollover only;
     /// only unresolved source proposals continue into the next engagement.
-    fn uncorrected_inputs(&self, engagement: &str) -> Result<Option<UncorrectedInputs>, BookError> {
+    fn uncorrected_inputs(
+        &self,
+        purposes: &PurposeContexts,
+        engagement: &str,
+    ) -> Result<Option<UncorrectedInputs>, BookError> {
         let Some(mut chain) = with_store!(&self.store, core => core.uncorrected_engagement_chain(
-            &self.purposes(), engagement,
+            purposes, engagement,
         ))?
         else {
             return Ok(None);
@@ -3120,17 +3148,17 @@ impl Book {
                 "an engagement's SUD source ancestry is empty".into(),
             ))
         })?;
-        let types: std::collections::BTreeMap<u128, fa_model::AccountType> = self
-            .accounts()?
-            .into_iter()
-            .map(|row| (row.vid.0, fa_model::AccountType(row.account_type)))
-            .collect();
+        let types: std::collections::BTreeMap<u128, fa_model::AccountType> =
+            with_store!(&self.store, core => core.accounts(purposes))?
+                .into_iter()
+                .map(|row| (row.vid.0, fa_model::AccountType(row.account_type)))
+                .collect();
         let account_type = |vid: VId| types.get(&vid.0).copied();
         let mut prior_summary = None;
         let mut source_proposals = std::collections::BTreeMap::new();
         for source in chain {
             let corrections = with_store!(&self.store, core => core.out_of_period_corrections(
-                &self.purposes(), &source.profile.scope_periods,
+                purposes, &source.profile.scope_periods,
             ))?;
             prior_summary = Some(fa_journal::uncorrected_misstatements(
                 &source,
@@ -3149,7 +3177,7 @@ impl Book {
             }
         }
         let corrections = with_store!(&self.store, core => core.out_of_period_corrections(
-            &self.purposes(), &view.profile.scope_periods,
+            purposes, &view.profile.scope_periods,
         ))?;
         let summary = fa_journal::uncorrected_misstatements(
             &view,
@@ -3186,12 +3214,16 @@ impl Book {
         capability: &fa_policy::Capability,
     ) -> Outcome<Option<(crate::UncorrectedStatement, crate::UncorrectedStatement)>> {
         use fa_statements::StatementKind;
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         let Some(UncorrectedInputs {
             view,
             corrections,
             source_proposals,
             summary,
-        }) = self.uncorrected_inputs(engagement)?
+        }) = self.uncorrected_inputs(&scope.purposes, engagement)?
         else {
             return Ok(Ok(None));
         };
@@ -3215,22 +3247,22 @@ impl Book {
             Ok(definition) => definition,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let accounts: std::collections::BTreeMap<u128, fa_statements::Account> = self
-            .accounts()?
-            .into_iter()
-            .map(|row| {
-                (
-                    row.vid.0,
-                    fa_statements::Account {
-                        id: row.vid.0,
-                        code: row.code,
-                        name: row.name,
-                        account_type: row.account_type,
-                        is_leaf: row.is_leaf,
-                    },
-                )
-            })
-            .collect();
+        let accounts: std::collections::BTreeMap<u128, fa_statements::Account> =
+            with_store!(&self.store, core => core.accounts(&scope.purposes))?
+                .into_iter()
+                .map(|row| {
+                    (
+                        row.vid.0,
+                        fa_statements::Account {
+                            id: row.vid.0,
+                            code: row.code,
+                            name: row.name,
+                            account_type: row.account_type,
+                            is_leaf: row.is_leaf,
+                        },
+                    )
+                })
+                .collect();
         let uncorrected: std::collections::BTreeSet<u32> =
             summary.items.iter().map(|item| item.ordinal).collect();
         let legs: Vec<(u128, fa_money::Side, i128)> = view
@@ -5051,8 +5083,18 @@ impl Book {
     }
 
     /// The legal hold placed as `hold`, with its release if one is recorded.
-    pub fn legal_hold(&self, hold: VId) -> Result<Option<fa_journal::LegalHold>, BookError> {
-        with_store!(&self.store, core => core.legal_hold(&self.purposes(), hold))
+    pub fn legal_hold(
+        &self,
+        capability: &fa_policy::Capability,
+        hold: VId,
+    ) -> Outcome<Option<fa_journal::LegalHold>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.legal_hold(&scope.purposes, hold))?,
+        ))
     }
 
     /// Build the sealed `PolicyControl` proposal that activates `policy`
@@ -5336,8 +5378,18 @@ impl Book {
     }
 
     /// The legal holds active on `subject`, ascending.
-    pub fn legal_holds_on(&self, subject: VId) -> Result<Vec<VId>, BookError> {
-        with_store!(&self.store, core => core.legal_holds_on(&self.purposes(), subject))
+    pub fn legal_holds_on(
+        &self,
+        capability: &fa_policy::Capability,
+        subject: VId,
+    ) -> Outcome<Vec<VId>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.legal_holds_on(&scope.purposes, subject))?,
+        ))
     }
 
     /// The document's public commitment, without reading its byte payload.
@@ -5582,10 +5634,19 @@ impl Book {
         with_store!(&self.store, core => core.latest_tick(&self.purposes()))
     }
 
-    /// Read the latest tick under the caller's serving context.
-    pub fn latest_tick_with(&self, cx: &Cx) -> Result<Option<fa_journal::Tick>, BookError> {
-        let purposes = PurposeContexts::narrow_runtime_root(cx);
-        with_store!(&self.store, core => core.latest_tick(&purposes))
+    /// Read the latest tick under the caller's serving context and authority.
+    pub fn latest_tick_with(
+        &self,
+        cx: &Cx,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<Option<fa_journal::Tick>> {
+        let scope = match self.admit_whole_book_read(cx, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.latest_tick(&scope.purposes))?,
+        ))
     }
 
     /// The latest corroborated TimeEvidence tick known at recorded frontier
@@ -5598,14 +5659,21 @@ impl Book {
         with_store!(&self.store, core => core.corroborated_tick_at(&self.purposes(), at))
     }
 
-    /// Read the corroborated tick at `at` under the caller's serving context.
+    /// Read the corroborated tick at `at` under the caller's serving context
+    /// and authority.
     pub fn corroborated_tick_at_with(
         &self,
         cx: &Cx,
+        capability: &fa_policy::Capability,
         at: CommitSeq,
-    ) -> Result<Option<fa_journal::Tick>, BookError> {
-        let purposes = PurposeContexts::narrow_runtime_root(cx);
-        with_store!(&self.store, core => core.corroborated_tick_at(&purposes, at))
+    ) -> Outcome<Option<fa_journal::Tick>> {
+        let scope = match self.admit_whole_book_read(cx, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.corroborated_tick_at(&scope.purposes, at))?,
+        ))
     }
 
     /// Journal the caller's clock observation under its context and
@@ -5765,8 +5833,17 @@ impl Book {
 
     /// Refold the disposable paged sweep index from the authoritative journal
     /// and report any drift without mutating the book (plan §5.4, §7.6).
-    pub fn verify_sweep_index(&self) -> Result<fa_journal::SweepIndexVerification, BookError> {
-        with_store!(&self.store, core => core.verify_sweep_index(&self.purposes()))
+    pub fn verify_sweep_index(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<fa_journal::SweepIndexVerification> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.verify_sweep_index(&scope.purposes))?,
+        ))
     }
 
     /// Every account of the chart, sorted by code.
@@ -5820,8 +5897,21 @@ impl Book {
 
     /// The register fold of each period, in order, from one read of the
     /// journal: each equals that period's [`Book::fold_period`].
-    pub fn fold_periods(&self, period_codes: &[&str]) -> Result<Vec<Fold>, BookError> {
-        with_store!(&self.store, core => core.fold_periods(&self.purposes(), period_codes))
+    pub fn fold_periods(
+        &self,
+        capability: &fa_policy::Capability,
+        period_codes: &[&str],
+    ) -> Outcome<Vec<Fold>> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Err(refusal) = scope.admit_periods(period_codes, None)? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(
+            with_store!(&self.store, core => core.fold_periods(&scope.purposes, period_codes))?,
+        ))
     }
 
     /// Certify a trial balance without writing to the book. Retain the returned
@@ -6076,10 +6166,19 @@ impl Book {
     /// any object.
     pub fn regulatory_schedule(
         &self,
+        capability: &fa_policy::Capability,
         selection: crate::RegulatorySelection,
         known_at: Option<CommitSeq>,
     ) -> Outcome<crate::Statement> {
-        with_store!(&self.store, core => core.regulatory_schedule(&self.purposes(), selection, known_at))
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let reach = crate::ReportSelection::RegulatorySchedule(Box::new(selection.clone()));
+        if let Err(refusal) = scope.admit_report(&reach, known_at)? {
+            return Ok(Err(refusal));
+        }
+        with_store!(&self.store, core => core.regulatory_schedule(&scope.purposes, selection, known_at))
     }
 
     /// Resolve a UTC instant from retained ticks without reading a clock.
@@ -8533,11 +8632,18 @@ impl Book {
     /// `to` (`fa diff`; see [`crate::ledger_diff`]).
     pub fn ledger_diff(
         &self,
+        capability: &fa_policy::Capability,
         selection: &crate::TrialBalanceSelection,
         from: CommitSeq,
         to: Option<CommitSeq>,
-    ) -> Result<crate::LedgerDiff, BookError> {
-        with_store!(&self.store, core => core.ledger_diff(&self.purposes(), selection, from, to))
+    ) -> Outcome<crate::LedgerDiff> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.ledger_diff(&scope.purposes, selection, from, to))?,
+        ))
     }
 
     /// Run a compiled profile query at `known_at` (`fa query`; see

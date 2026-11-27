@@ -1817,7 +1817,11 @@ fn arguments(args: &Args, example: &str) -> Result<(), Fail> {
 /// them. It recomputes nothing; `fa verify accumulator` does.
 fn checkpoint_list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     arguments(args, "fa checkpoint list --book <dir> --json")?;
-    let book = ctx.books.open(args)?;
+    let who = ctx.principal(args);
+    let cap = ctx.capability(args, &["read"])?;
+    let book = ctx
+        .books
+        .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
     let states = book.checkpoints()?;
     let mut human = Vec::new();
     let rows = states

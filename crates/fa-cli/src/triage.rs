@@ -728,7 +728,7 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
     let accounts = book.accounts()?.len();
     let open_codes: Vec<&str> = open.iter().map(String::as_str).collect();
     let pending_cells: usize = book
-        .fold_periods(&open_codes)?
+        .fold_periods(&capability, &open_codes)??
         .iter()
         .map(|fold| fold.pending.len())
         .sum();
@@ -765,7 +765,8 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
         .iter()
         .filter(|c| c.state == fa_journal::CaseState::Rehearsed)
         .collect();
-    let (unmatched_bank_lines, first_unmatched_bank_import) = book.unmatched_bank_lines()?;
+    let (unmatched_bank_lines, first_unmatched_bank_import) =
+        book.unmatched_bank_lines(&capability)??;
     // Findings: every recorded run, and each finding's current review
     // status at the head (Open until acknowledged or dismissed).
     let mut open_findings: Vec<(&'static str, usize)> =

@@ -1928,3 +1928,226 @@ fn retention_policy_dual_control_cut_cadence_and_verify_end_to_end() -> std::io:
     assert_eq!(field(&held_preview, "refusal_id"), Some("FA-REF-117"));
     Ok(())
 }
+
+/// Doctrine 8 (authorization precedes observation): read-only CLI commands
+/// (`document hold show`, `document custody`, `document attest register-equals
+/// <vid>`, `checkpoint list`, and `case approve <n> --dry-run`) must refuse a
+/// token without `read` authority BEFORE observing the book, returning the
+/// same safety refusal whether the target exists or not.
+#[test]
+fn read_only_cli_commands_refuse_unauthorized_tokens_before_observation() -> std::io::Result<()> {
+    let dir = tmp("read-auth-gate")?;
+    let book = dir.join("book");
+    ok(&book, &["book", "create", "--name", "Gate Co", "--json"]);
+    let chart = write(
+        &dir,
+        "chart.json",
+        br#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"}]}"#,
+    );
+    ok(&book, &["chart", "import", &chart, "--json"]);
+    ok(
+        &book,
+        &["period", "create", "--fiscal-year", "2026", "--json"],
+    );
+    ok(&book, &["period", "open", "FY2026-P03", "--json"]);
+    let file = write(&dir, "invoice.txt", b"march rent invoice");
+    let doc_out = ok(&book, &["document", "add", &file, "--json"]);
+    let doc_oid = field(&doc_out, "oid").expect("doc oid").to_string();
+    let order_file = write(&dir, "hold-order.txt", b"preservation order");
+    let order_out = ok(&book, &["document", "add", &order_file, "--json"]);
+    let order_oid = field(&order_out, "oid").expect("order oid").to_string();
+    let hold_out = ok(
+        &book,
+        &[
+            "document",
+            "hold",
+            "place",
+            "--authority",
+            &order_oid,
+            "--subject",
+            &doc_oid,
+            "--json",
+        ],
+    );
+    let hold_vid = field(&hold_out, "hold_vid").expect("hold_vid").to_string();
+    let att_out = ok(
+        &book,
+        &[
+            "document",
+            "attest",
+            "register-equals",
+            "--account",
+            "1000",
+            "--period",
+            "FY2026-P03",
+            "--evidence",
+            &doc_oid,
+            "--json",
+        ],
+    );
+    let att_vid = field(&att_out, "attestation_vid")
+        .expect("attestation_vid")
+        .to_string();
+    ok(
+        &book,
+        &["checkpoint", "create", "--grant", "witness", "--json"],
+    );
+
+    let post_only = dir.join("post-only.token").display().to_string();
+    ok(
+        &book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "poster-no-read",
+            "--op",
+            "post",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "post",
+            "--out",
+            &post_only,
+            "--json",
+        ],
+    );
+    let reader = dir.join("reader.token").display().to_string();
+    ok(
+        &book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "whole-reader",
+            "--op",
+            "read",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+            "--out",
+            &reader,
+            "--json",
+        ],
+    );
+
+    let missing_vid = "ffffffffffffffffffffffffffffffff";
+    let missing_oid = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+    let gated_pairs: Vec<(Vec<&str>, Vec<&str>)> = vec![
+        (
+            vec![
+                "--token", &post_only, "document", "hold", "show", &hold_vid, "--json",
+            ],
+            vec![
+                "--token",
+                &post_only,
+                "document",
+                "hold",
+                "show",
+                missing_vid,
+                "--json",
+            ],
+        ),
+        (
+            vec![
+                "--token", &post_only, "document", "custody", &doc_oid, "--json",
+            ],
+            vec![
+                "--token",
+                &post_only,
+                "document",
+                "custody",
+                missing_oid,
+                "--json",
+            ],
+        ),
+        (
+            vec![
+                "--token",
+                &post_only,
+                "document",
+                "attest",
+                "register-equals",
+                &att_vid,
+                "--json",
+            ],
+            vec![
+                "--token",
+                &post_only,
+                "document",
+                "attest",
+                "register-equals",
+                missing_vid,
+                "--json",
+            ],
+        ),
+        (
+            vec![
+                "--token",
+                &post_only,
+                "case",
+                "approve",
+                "1",
+                "--dry-run",
+                "--json",
+            ],
+            vec![
+                "--token",
+                &post_only,
+                "case",
+                "approve",
+                "999",
+                "--dry-run",
+                "--json",
+            ],
+        ),
+    ];
+    for (existing, missing) in gated_pairs {
+        let existing_out = refused(&book, &existing, "FA-REF-011", 7);
+        let missing_out = refused(&book, &missing, "FA-REF-011", 7);
+        assert_eq!(
+            field(&existing_out, "refusal_id"),
+            field(&missing_out, "refusal_id"),
+            "existence oracle leaked between {existing:?} and {missing:?}"
+        );
+    }
+    refused(
+        &book,
+        &["--token", &post_only, "checkpoint", "list", "--json"],
+        "FA-REF-011",
+        7,
+    );
+
+    // An authorized whole-book reader succeeds on each read path.
+    let hold_shown = ok(
+        &book,
+        &[
+            "--token", &reader, "document", "hold", "show", &hold_vid, "--json",
+        ],
+    );
+    assert_eq!(field(&hold_shown, "hold_vid"), Some(hold_vid.as_str()));
+    let custody_shown = ok(
+        &book,
+        &[
+            "--token", &reader, "document", "custody", &doc_oid, "--json",
+        ],
+    );
+    assert_eq!(field(&custody_shown, "event"), Some("custody_chain"));
+    let att_shown = ok(
+        &book,
+        &[
+            "--token",
+            &reader,
+            "document",
+            "attest",
+            "register-equals",
+            &att_vid,
+            "--json",
+        ],
+    );
+    assert_eq!(field(&att_shown, "holds"), Some("true"));
+    let checkpoints = ok(&book, &["--token", &reader, "checkpoint", "list", "--json"]);
+    assert_eq!(field(&checkpoints, "event"), Some("checkpoints"));
+    Ok(())
+}

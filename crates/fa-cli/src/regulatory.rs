@@ -155,7 +155,10 @@ pub(crate) fn statement_regulatory(ctx: &mut Ctx<'_>, args: &Args) -> Result<(),
                 EXAMPLE,
             ));
         }
-        (book.regulatory_schedule(selection, known_at)??, None)
+        (
+            book.regulatory_schedule(&capability, selection, known_at)??,
+            None,
+        )
     };
     // Present every amount and run the edits before retaining a certificate
     // or emitting a success.

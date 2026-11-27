@@ -1211,14 +1211,35 @@ fn the_first_statement_issuance_pins_as_originally_reported_to_its_certificate()
         (code::CONFLICT, 6),
         "a plan for an ordinal another issuance took is stale"
     );
-    let all = fixture.book.statement_issuances(Some(FEBRUARY)).unwrap();
+    let all = fixture
+        .book
+        .statement_issuances(&controller, Some(FEBRUARY))
+        .unwrap()
+        .unwrap();
     assert_eq!(
         all.iter()
             .map(|r| (r.issuance.ordinal, r.issuance.issued_to))
             .collect::<Vec<_>>(),
         [(1, IssuedTo::Auditor), (2, IssuedTo::Lender)]
     );
-    assert_eq!(fixture.book.statement_issuances(None).unwrap(), all);
+    assert_eq!(
+        fixture
+            .book
+            .statement_issuances(&controller, None)
+            .unwrap()
+            .unwrap(),
+        all
+    );
+    let no_read = Capability::embedded(PRINCIPAL, &["post"]).unwrap();
+    assert_eq!(
+        fixture
+            .book
+            .statement_issuances(&no_read, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
     assert_eq!(
         fixture
             .book

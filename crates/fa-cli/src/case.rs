@@ -449,7 +449,10 @@ fn approve(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let capability = ctx.capability(args, &["restate", "read"])?;
     if dry_run {
-        let book = ctx.books.open(args)?;
+        let who = ctx.principal(args);
+        let book = ctx
+            .books
+            .open_admitted(args, |book| crate::rea::admit_read(book, who, &capability))?;
         let manifest = book.case_manifest(ordinal)??;
         let digest = manifest
             .digest()

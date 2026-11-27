@@ -93,9 +93,7 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "certify_trial_balance_at_instant",
     "checkpoints",
     "corroborated_tick_at",
-    "corroborated_tick_at_with",
     "custody_chain",
-    "document_bates_ranges",
     "documents",
     "draft",
     "drafts",
@@ -112,7 +110,6 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "explain_entry_lineage",
     "flow_of_funds_exhibit",
     "fold_period",
-    "fold_periods",
     "format_journal",
     "has_delta_since",
     "head",
@@ -120,10 +117,6 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "issued_capability",
     "issued_to",
     "latest_tick",
-    "latest_tick_with",
-    "ledger_diff",
-    "legal_hold",
-    "legal_holds_on",
     "lots",
     "migration_run",
     "migration_source_manifest",
@@ -147,7 +140,6 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "read_entry",
     "read_event",
     "read_run",
-    "regulatory_schedule",
     "replay_report",
     "replay_trial_balance",
     "resolve_known_at_instant",
@@ -156,12 +148,10 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "search",
     "spec",
     "statement",
-    "statement_issuances",
     "superseded_by",
     "trial_balance",
     "trial_balance_at",
     "trial_balance_served",
-    "unmatched_bank_lines",
     "verify_accumulator",
     "verify_availability",
     "verify_entities",
@@ -175,7 +165,6 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "verify_retention_policies",
     "verify_schedules",
     "verify_search",
-    "verify_sweep_index",
 ];
 
 /// Strip comments and string/char literals while preserving line numbers so
@@ -492,36 +481,23 @@ pub fn check_book_source(book_rs: &str, display_path: &str) -> Vec<String> {
     }
 
     for method in &methods {
-        // Every context-accepting Book constructor (`*_in` without receiver)
-        // must accept `&Cx` or `&PurposeContexts`.
-        if matches!(
-            method.name.as_str(),
-            "create_memory_in" | "create_dir_in" | "open_dir_in"
-        ) && !method.has_context_param()
-        {
-            violations.push(format!(
-                "{display_path}:{}: `Book::{}` must accept a `&Cx` or `&PurposeContexts` parameter",
-                method.line, method.name
-            ));
-            continue;
-        }
-
-        // Every coordinate/context-aware read entry point must take BOTH Cx and Capability.
-        if (method.name.ends_with("_at_coordinate")
-            || method.name == "read_scope_in"
-            || method.name == "read_scope_for_replay_in")
-            && method.is_immutable_receiver()
-            && method.is_fallible()
-        {
-            if !method.has_capability_param() {
-                violations.push(format!(
-                    "{display_path}:{}: `Book::{}` must accept a `Capability` parameter",
-                    method.line, method.name
-                ));
-            }
+        // Every context-scoped `*_in` method (except the `AS REPORTED IN` verb
+        // `reported_in`) must accept `&Cx` or `&PurposeContexts`, and any `&self`
+        // fallible `*_in` read or `*_at_coordinate` read must also accept `Capability`.
+        let is_context_in = method.name.ends_with("_in") && method.name != "reported_in";
+        if is_context_in || method.name.ends_with("_at_coordinate") {
             if !method.has_context_param() {
                 violations.push(format!(
                     "{display_path}:{}: `Book::{}` must accept a `&Cx` or `&PurposeContexts` parameter",
+                    method.line, method.name
+                ));
+            }
+            if method.is_immutable_receiver()
+                && method.is_fallible()
+                && !method.has_capability_param()
+            {
+                violations.push(format!(
+                    "{display_path}:{}: `Book::{}` must accept a `Capability` parameter",
                     method.line, method.name
                 ));
             }
@@ -606,10 +582,13 @@ mod tests {
         let root = crate::default_workspace_root();
         let (scoped, legacy) = check_workspace(&root).expect("real workspace must pass api-lint");
         assert!(
-            scoped >= 160,
-            "expected at least 160 capability-gated Book reads, got {scoped}"
+            scoped >= 170,
+            "expected at least 170 capability-gated Book reads, got {scoped}"
         );
-        assert!(legacy > 0);
+        assert!(
+            legacy > 0 && legacy <= 90,
+            "expected legacy unscoped Book read ratchet <= 90, got {legacy}"
+        );
 
         // Planted negative 1: a new pub Book read without a Capability parameter MUST fail.
         let book_src =
@@ -652,18 +631,24 @@ mod tests {
             "planted async unscoped Book read must fail api_lint: {errs:?}"
         );
 
-        // Planted negative 4: context-accepting constructor missing `&Cx` MUST fail.
-        let injected_open_no_cx = book_src.replacen(
-            "pub fn open_dir_in(",
-            "pub fn open_dir_in_orig(",
+        // Planted negative 4: any `*_in` constructor or read missing `&Cx` or `Capability` MUST fail.
+        let injected_in_bad = book_src.replacen(
+            "impl Book {",
+            "impl Book {\n    pub fn rogue_open_in(dir: &Path) -> Result<Self, BookError> { unimplemented!() }\n    pub fn rogue_read_in(&self, cx: &Cx) -> Outcome<TrialBalance> { unimplemented!() }\n",
             1,
-        ) + "\nimpl Book { pub fn open_dir_in(dir: &Path) -> Result<Self, BookError> { unimplemented!() } }\n";
-        let open_errs = check_book_source(&injected_open_no_cx, "crates/fa/src/book.rs");
+        );
+        let in_errs = check_book_source(&injected_in_bad, "crates/fa/src/book.rs");
         assert!(
-            open_errs
+            in_errs
                 .iter()
-                .any(|e| e.contains("open_dir_in") && e.contains("&Cx")),
-            "planted open_dir_in missing &Cx must fail api_lint: {open_errs:?}"
+                .any(|e| e.contains("rogue_open_in") && e.contains("&Cx")),
+            "planted *_in constructor missing &Cx must fail api_lint: {in_errs:?}"
+        );
+        assert!(
+            in_errs
+                .iter()
+                .any(|e| e.contains("rogue_read_in") && e.contains("Capability")),
+            "planted *_in read missing Capability must fail api_lint: {in_errs:?}"
         );
 
         // Planted negative 5: client socket I/O using Budget::INFINITE MUST fail.

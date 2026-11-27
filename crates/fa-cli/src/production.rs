@@ -388,7 +388,7 @@ fn document(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let book = ctx
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let ranges = book.document_bates_ranges(&oid)?;
+    let ranges = book.document_bates_ranges(&cap, &oid)??;
     ctx.out.at_book(&book)?;
     let human = if ranges.is_empty() {
         format!(

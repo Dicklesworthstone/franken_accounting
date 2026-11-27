@@ -293,8 +293,8 @@ fn show_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )));
     };
     let custody = custody_events(&book.custody_chain(&oid)?)?;
-    let holds = book.legal_holds_on(document_vid(&oid))?;
-    let bates = book.document_bates_ranges(&oid)?;
+    let holds = book.legal_holds_on(&cap, document_vid(&oid))??;
+    let bates = book.document_bates_ranges(&cap, &oid)??;
     ctx.out.at_book(&book)?;
     let oid_hex = hex(&oid.0);
     let human = format!(
@@ -1357,7 +1357,11 @@ fn custody_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         );
         return Ok(());
     }
-    let book = ctx.books.open(args)?;
+    let who = ctx.principal(args);
+    let cap = ctx.capability(args, &["read"])?;
+    let book = ctx
+        .books
+        .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
     let chain = book.custody_chain(&oid)?;
     ctx.out.at_book(&book)?;
     let events = custody_events(&chain)?;
@@ -1658,8 +1662,12 @@ fn hold_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     )
                 })?;
             let hold_vid = parse_vid_arg(hold_text, "hold vid")?;
-            let book = ctx.books.open(args)?;
-            let Some(hold) = book.legal_hold(hold_vid)? else {
+            let who = ctx.principal(args);
+            let cap = ctx.capability(args, &["read"])?;
+            let book = ctx
+                .books
+                .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
+            let Some(hold) = book.legal_hold(&cap, hold_vid)?? else {
                 return Err(usage(
                     format!("no legal hold {:032x} in this book", hold_vid.0),
                     "pass the hold_vid printed by `fa hold place --json`",
@@ -1727,7 +1735,7 @@ fn hold_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let book = ctx
                 .books
                 .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-            let holds = book.legal_holds_on(subject)?;
+            let holds = book.legal_holds_on(&cap, subject)??;
             ctx.out.at_book(&book)?;
             ctx.out.event(
                 "legal_holds",
@@ -2054,7 +2062,11 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 .or_else(|| args.flag("--attestation"))
             {
                 let vid = parse_vid_arg(vid_text, "attestation vid")?;
-                let book = ctx.books.open(args)?;
+                let who = ctx.principal(args);
+                let cap = ctx.capability(args, &["read"])?;
+                let book = ctx
+                    .books
+                    .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
                 let Some(holds) = book.assertion_holds(vid)? else {
                     return Err(usage(
                         format!("no RegisterEquals attestation {:032x} in this book", vid.0),

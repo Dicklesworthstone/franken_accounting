@@ -6295,7 +6295,13 @@ fn production_format_refusals_assign_no_bates_and_preserve_the_journal() {
             profile,
             "{matter}"
         );
-        assert!(book.document_bates_ranges(&document).unwrap().is_empty());
+        let reader = Capability::embedded(producer.holder(), &["read"]).unwrap();
+        assert!(
+            book.document_bates_ranges(&reader, &document)
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     // Direct journal production is independent of delivery. Rendering its
@@ -10329,7 +10335,11 @@ fn a_legal_hold_through_the_facade_lifts_only_with_a_second_humans_approval() {
         )
         .expect("kernel")
         .expect("placed");
-    assert_eq!(book.legal_holds_on(ledger.vid).unwrap(), vec![placed.hold]);
+    let reader = Capability::embedded(counsel, &["read"]).expect("read");
+    assert_eq!(
+        book.legal_holds_on(&reader, ledger.vid).unwrap().unwrap(),
+        vec![placed.hold]
+    );
     let plan = book
         .plan_legal_hold_release(placed.hold, counsel, day, b"release")
         .expect("kernel")
@@ -10352,9 +10362,13 @@ fn a_legal_hold_through_the_facade_lifts_only_with_a_second_humans_approval() {
         .release_legal_hold(&plan, &holder, &[approval])
         .expect("kernel")
         .expect("released");
-    assert_eq!(book.legal_holds_on(ledger.vid).unwrap(), Vec::<VId>::new());
     assert_eq!(
-        book.legal_hold(placed.hold)
+        book.legal_holds_on(&reader, ledger.vid).unwrap().unwrap(),
+        Vec::<VId>::new()
+    );
+    assert_eq!(
+        book.legal_hold(&reader, placed.hold)
+            .unwrap()
             .unwrap()
             .expect("a hold")
             .released,
@@ -10423,8 +10437,9 @@ fn the_receivership_fork_needs_its_authority_and_is_one_per_book() {
     assert_eq!(forked.appointment, appointment);
     assert_eq!(forked.hold.through, Some(appointment));
     assert!(!forked.hold.already_recorded && !forked.branch.already_recorded);
+    let reader = Capability::embedded(receiver, &["read"]).expect("read");
     assert_eq!(
-        book.legal_holds_on(ledger.vid).unwrap(),
+        book.legal_holds_on(&reader, ledger.vid).unwrap().unwrap(),
         vec![forked.hold.hold],
         "the pre-appointment document is held"
     );
@@ -10512,8 +10527,12 @@ fn a_refused_receivership_fork_writes_no_hold() {
         .unwrap_err();
     assert_eq!((r.code, r.exit), ("FA-REF-032", 6), "{r}");
     assert_eq!(book.head().expect("head"), head, "nothing written");
+    let reader = Capability::embedded(receiver, &["read"]).expect("read");
     assert!(
-        book.legal_holds_on(ledger.vid).unwrap().is_empty(),
+        book.legal_holds_on(&reader, ledger.vid)
+            .unwrap()
+            .unwrap()
+            .is_empty(),
         "no hold"
     );
 }
@@ -11777,6 +11796,162 @@ fn sync_reads_require_capability_and_context() {
             .unwrap()
             .unwrap()
             .is_empty()
+    );
+    assert_eq!(
+        book.uncorrected_by_line("FY2026", "income-statement", "balance-sheet", &no_read_cap)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.uncorrected_by_line("FY2026", "income-statement", "balance-sheet", &read_cap)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        book.latest_tick_with(&live_cx, &no_read_cap)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(matches!(
+        book.latest_tick_with(&cancelled_cx, &read_cap),
+        Err(BookError::Context(_))
+    ));
+    assert!(
+        book.latest_tick_with(&live_cx, &read_cap)
+            .unwrap()
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        book.corroborated_tick_at_with(&live_cx, &no_read_cap, head)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(matches!(
+        book.corroborated_tick_at_with(&cancelled_cx, &read_cap, head),
+        Err(BookError::Context(_))
+    ));
+    assert!(
+        book.corroborated_tick_at_with(&live_cx, &read_cap, head)
+            .unwrap()
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        book.fold_periods(&no_read_cap, &["FY2026-P01"])
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.fold_periods(&jan_only, &["FY2026-P02"])
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.fold_periods(&jan_only, &["FY2026-P01"])
+            .unwrap()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        book.unmatched_bank_lines(&no_read_cap)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(book.unmatched_bank_lines(&read_cap).unwrap().unwrap().0, 0);
+    assert_eq!(
+        book.statement_issuances(&no_read_cap, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.statement_issuances(&read_cap, None)
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        book.legal_hold(&no_read_cap, VId(0x999))
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.legal_hold(&read_cap, VId(0x999))
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        book.legal_holds_on(&no_read_cap, e_jan)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.legal_holds_on(&read_cap, e_jan)
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        book.document_bates_ranges(&no_read_cap, &doc.oid())
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.document_bates_ranges(&read_cap, &doc.oid())
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    let diff_sel = crate::TrialBalanceSelection::Periods(vec!["FY2026-P01".into()]);
+    assert_eq!(
+        book.ledger_diff(&no_read_cap, &diff_sel, seq_after_jan, Some(head))
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.ledger_diff(&read_cap, &diff_sel, seq_after_jan, Some(head))
+            .unwrap()
+            .unwrap()
+            .to,
+        head
+    );
+    assert_eq!(
+        book.verify_sweep_index(&no_read_cap)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.verify_sweep_index(&read_cap)
+            .unwrap()
+            .unwrap()
+            .is_green()
     );
 
     // 7. Maintained-register fast path also observes caller Cx cancellation.

@@ -508,7 +508,7 @@ pub(crate) fn issuances(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let book = ctx
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let records = book.statement_issuances(period)?;
+    let records = book.statement_issuances(&cap, period)??;
     ctx.out.at_book(&book)?;
     let human = if records.is_empty() {
         format!(

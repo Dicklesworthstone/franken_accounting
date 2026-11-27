@@ -112,7 +112,7 @@ pub(crate) fn diff_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         None => book.head()?,
     };
     let (to, to_time) = frontier(args, "--to", &book)?;
-    let diff = book.ledger_diff(&selection, from, to)?;
+    let diff = book.ledger_diff(&capability, &selection, from, to)??;
     // The envelope's coordinate is the `--to` read: its retained tick
     // evidence when an instant selected it, and the effective selection
     // named as `fa tb` names it.
