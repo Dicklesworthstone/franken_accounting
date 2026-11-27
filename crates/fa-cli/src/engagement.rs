@@ -1057,7 +1057,7 @@ fn sud(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .engagement(&engagement)?
         .ok_or_else(|| unknown(&engagement))?;
     let summary = book
-        .uncorrected_misstatements(&engagement)?
+        .uncorrected_misstatements(&cap, &engagement)??
         .ok_or_else(|| unknown(&engagement))?;
     // Each --definition names the income statement (rollover) or balance
     // sheet (iron curtain) whose lines the summary is attributed to; the

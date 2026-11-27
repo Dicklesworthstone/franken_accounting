@@ -2870,7 +2870,7 @@ fn retention_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let book = ctx
                 .books
                 .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-            let active = book.active_retention_policies()?;
+            let active = book.active_retention_policies(&cap)??;
             ctx.out.at_book(&book)?;
             let rows: Vec<Json> = active
                 .iter()
@@ -2988,7 +2988,7 @@ fn retention_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let book = ctx
                 .books
                 .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-            let active = book.check_checkpoint_cadence(cadence_commits, cadence_days)??;
+            let active = book.check_checkpoint_cadence(&cap, cadence_commits, cadence_days)??;
             ctx.out.at_book(&book)?;
             ctx.out.event(
                 "retention_cadence_checked",

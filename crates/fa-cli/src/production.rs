@@ -298,7 +298,7 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let book = ctx
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let views = book.productions()?;
+    let views = book.productions(&cap)??;
     ctx.out.at_book(&book)?;
     let human = if views.is_empty() {
         "no production profiles in this book".to_string()

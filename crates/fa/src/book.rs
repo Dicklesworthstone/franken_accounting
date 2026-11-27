@@ -742,15 +742,41 @@ impl Book {
         spec: BookSpec,
         entropy: Entropy,
     ) -> Result<Self, BookError> {
-        let owner_token = keys.owner_token();
         let (runtime, root) = Self::runtime_and_root()?;
         let purposes = PurposeContexts::narrow_runtime_root(&root);
+        Self::create_memory_with_purposes(runtime, root, &purposes, keys, spec, entropy)
+    }
+
+    /// Create an in-memory book under the caller's [`Cx`] (`fa-zc5w`,
+    /// plan §15.2, doctrine 3). Cancellation on `cx` is observed before opening
+    /// storage and throughout genesis.
+    pub fn create_memory_in(
+        cx: &Cx,
+        keys: BookKeys,
+        spec: BookSpec,
+        entropy: Entropy,
+    ) -> Result<Self, BookError> {
+        let purposes = PurposeContexts::narrow_runtime_root(cx);
+        purposes.commit().checkpoint().map_err(BookError::Context)?;
+        let (runtime, root) = Self::runtime_and_root()?;
+        Self::create_memory_with_purposes(runtime, root, &purposes, keys, spec, entropy)
+    }
+
+    fn create_memory_with_purposes(
+        runtime: Runtime,
+        root: Cx,
+        purposes: &PurposeContexts,
+        keys: BookKeys,
+        spec: BookSpec,
+        entropy: Entropy,
+    ) -> Result<Self, BookError> {
+        let owner_token = keys.owner_token();
         let vfs = purposes
             .commit()
             .with_restriction(MemVfs::new)
             .map_err(|e| BookError::Io(PathBuf::from("book"), e))?;
         let core = runtime.block_on(AsyncBook::create_with_vfs(
-            &purposes,
+            purposes,
             vfs,
             Path::new("book"),
             keys,
@@ -772,11 +798,39 @@ impl Book {
         spec: BookSpec,
         entropy: Entropy,
     ) -> Result<Self, BookError> {
-        let owner_token = keys.owner_token();
         let (runtime, root) = Self::runtime_and_root()?;
         let purposes = PurposeContexts::narrow_runtime_root(&root);
+        Self::create_dir_with_purposes(runtime, root, &purposes, dir, keys, spec, entropy)
+    }
+
+    /// Create a directory book at `<dir>/store` under the caller's [`Cx`]
+    /// (`fa-zc5w`, plan §15.2, doctrine 3). Cancellation on `cx` is observed
+    /// before touching the filesystem or genesis store.
+    pub fn create_dir_in(
+        cx: &Cx,
+        dir: &Path,
+        keys: BookKeys,
+        spec: BookSpec,
+        entropy: Entropy,
+    ) -> Result<Self, BookError> {
+        let purposes = PurposeContexts::narrow_runtime_root(cx);
+        purposes.commit().checkpoint().map_err(BookError::Context)?;
+        let (runtime, root) = Self::runtime_and_root()?;
+        Self::create_dir_with_purposes(runtime, root, &purposes, dir, keys, spec, entropy)
+    }
+
+    fn create_dir_with_purposes(
+        runtime: Runtime,
+        root: Cx,
+        purposes: &PurposeContexts,
+        dir: &Path,
+        keys: BookKeys,
+        spec: BookSpec,
+        entropy: Entropy,
+    ) -> Result<Self, BookError> {
+        let owner_token = keys.owner_token();
         let core = runtime.block_on(AsyncBook::create_with_vfs(
-            &purposes,
+            purposes,
             UnixVfs::new(),
             dir,
             keys,
@@ -799,14 +853,40 @@ impl Book {
     /// Open the directory book at `<dir>/store`, rebuilding the context from
     /// the spec journaled at genesis.
     pub fn open_dir(dir: &Path, keys: BookKeys, entropy: Entropy) -> Result<Self, BookError> {
+        let (runtime, root) = Self::runtime_and_root()?;
+        let purposes = PurposeContexts::narrow_runtime_root(&root);
+        Self::open_dir_with_purposes(runtime, root, &purposes, dir, keys, entropy)
+    }
+
+    /// Open the directory book at `<dir>/store` under the caller's [`Cx`]
+    /// (`fa-zc5w`, plan §15.2, doctrine 3). Cancellation on `cx` is observed
+    /// before touching the filesystem or store.
+    pub fn open_dir_in(
+        cx: &Cx,
+        dir: &Path,
+        keys: BookKeys,
+        entropy: Entropy,
+    ) -> Result<Self, BookError> {
+        let purposes = PurposeContexts::narrow_runtime_root(cx);
+        purposes.query().checkpoint().map_err(BookError::Context)?;
+        let (runtime, root) = Self::runtime_and_root()?;
+        Self::open_dir_with_purposes(runtime, root, &purposes, dir, keys, entropy)
+    }
+
+    fn open_dir_with_purposes(
+        runtime: Runtime,
+        root: Cx,
+        purposes: &PurposeContexts,
+        dir: &Path,
+        keys: BookKeys,
+        entropy: Entropy,
+    ) -> Result<Self, BookError> {
         if dir.is_dir() && !dir.join("store").is_dir() {
             return Err(BookError::NoBook);
         }
         let owner_token = keys.owner_token();
-        let (runtime, root) = Self::runtime_and_root()?;
-        let purposes = PurposeContexts::narrow_runtime_root(&root);
         let core = runtime.block_on(AsyncBook::open_with_vfs(
-            &purposes,
+            purposes,
             UnixVfs::new(),
             dir,
             keys,
@@ -2812,8 +2892,17 @@ impl Book {
     }
 
     /// Every matter's production profile.
-    pub fn productions(&self) -> Result<Vec<fa_journal::ProductionView>, BookError> {
-        with_store!(&self.store, core => core.productions(&self.purposes()))
+    pub fn productions(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<Vec<fa_journal::ProductionView>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.productions(&scope.purposes))?,
+        ))
     }
 
     /// Every matter's Bates range for `document`.
@@ -3005,11 +3094,15 @@ impl Book {
     /// parameters. `None` when there is no such engagement.
     pub fn uncorrected_misstatements(
         &self,
+        capability: &fa_policy::Capability,
         engagement: &str,
-    ) -> Result<Option<fa_journal::UncorrectedSummary>, BookError> {
-        Ok(self
+    ) -> Outcome<Option<fa_journal::UncorrectedSummary>> {
+        if let Err(refusal) = self.admit_whole_book_read(&self.root, capability)? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(self
             .uncorrected_inputs(engagement)?
-            .map(|inputs| inputs.summary))
+            .map(|inputs| inputs.summary)))
     }
 
     /// Reconstruct each engagement in the bounded ancestry once. Every
@@ -3375,8 +3468,17 @@ impl Book {
     }
 
     /// Every scenario of the book.
-    pub fn scenarios(&self) -> Result<Vec<fa_journal::ScenarioView>, BookError> {
-        with_store!(&self.store, core => core.scenarios(&self.purposes()))
+    pub fn scenarios(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<Vec<fa_journal::ScenarioView>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.scenarios(&scope.purposes))?,
+        ))
     }
 
     /// Post one entry under the accounting laws (plan §5).
@@ -4982,8 +5084,15 @@ impl Book {
     /// Read all active [`fa_journal::RetentionPolicy`] objects recorded in this book.
     pub fn active_retention_policies(
         &self,
-    ) -> Result<Vec<fa_journal::ActiveRetentionPolicy>, BookError> {
-        with_store!(&self.store, core => core.active_retention_policies(&self.purposes()))
+        capability: &fa_policy::Capability,
+    ) -> Outcome<Vec<fa_journal::ActiveRetentionPolicy>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.active_retention_policies(&scope.purposes))?,
+        ))
     }
 
     /// Calibrate a registered Lantern procedure's threshold parameter on clean
@@ -5169,11 +5278,16 @@ impl Book {
     /// retention floor in this book (plan §8.5, bead fa-9xf9).
     pub fn check_checkpoint_cadence(
         &self,
+        capability: &fa_policy::Capability,
         cadence_commits: u64,
         cadence_days: Option<u32>,
     ) -> Outcome<Vec<fa_journal::ActiveRetentionPolicy>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         with_store!(&self.store, core => core.check_checkpoint_cadence(
-            &self.purposes(), cadence_commits, cadence_days,
+            &scope.purposes, cadence_commits, cadence_days,
         ))
     }
 
@@ -9090,13 +9204,41 @@ impl Book {
     /// is retained; a new scope after a mutation must admit current authority
     /// again. Neither a capability nor an authorization record is installed
     /// into the replay.
+    /// Admit `capability` for whole-book read access under `cx` before any
+    /// storage observation (`fa-zc5w`, doctrine 8).
+    fn admit_whole_book_read<'b>(
+        &'b self,
+        cx: &Cx,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<ReadScope<'b>> {
+        let scope = match self.read_scope_in(cx, capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Err(refusal) = scope.admit_whole_book(None)? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(scope))
+    }
+
     pub fn read_scope_for_replay<'b>(
         &'b self,
         replay: &'b Book,
         principal: VId,
         capability: &fa_policy::Capability,
     ) -> Outcome<ReadScope<'b>> {
-        let admitted = match self.read_scope(principal, capability)? {
+        self.read_scope_for_replay_in(&self.root, replay, principal, capability)
+    }
+
+    /// [`Book::read_scope_for_replay`] bound to the caller's [`Cx`] (`fa-zc5w`).
+    pub fn read_scope_for_replay_in<'b>(
+        &'b self,
+        cx: &Cx,
+        replay: &'b Book,
+        principal: VId,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<ReadScope<'b>> {
+        let admitted = match self.read_scope_in(cx, principal, capability)? {
             Ok(admitted) => admitted,
             Err(refusal) => return Ok(Err(refusal)),
         };
@@ -9639,6 +9781,11 @@ impl ReadScope<'_> {
     /// bypassing authorization or observing storage before admission.
     fn resolve_coordinate_known_at(&self, coordinate: &crate::Coordinate) -> Outcome<CommitSeq> {
         self.checkpoint()?;
+        if !std::ptr::eq(self.book, self.authority_source)
+            && let Err(refusal) = self.admit_current_source()?
+        {
+            return Ok(Err(refusal));
+        }
         if !coordinate.is_trunk() {
             return Ok(Err(fa_journal::Refusal::new(
                 fa_journal::refusal::code::CLASS_NOT_IMPLEMENTED,
@@ -9691,6 +9838,7 @@ impl ReadScope<'_> {
                     return Ok(Err(refusal));
                 }
                 let periods = with_store!(&self.book.store, core => core.query(&self.purposes, |db, book| {
+                    fa_registers::resolve_known_at(db, Some(seq))?;
                     let mut codes = Vec::new();
                     for row in fa_journal::op_witness::vertices_at(db, seq).map_err(KernelError::from)? {
                         self.purposes.query().checkpoint().map_err(BookError::Context)?;

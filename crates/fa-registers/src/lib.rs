@@ -2289,6 +2289,7 @@ fn maintained_sums<V: asupersync::fs::Vfs + Clone>(
     history: Option<&mut ReportHistoryMemo>,
     check_civil_dates: bool,
 ) -> Result<Result<MaintainedStock, String>, RegisterError> {
+    report_checkpoint(cx)?;
     let mut source = match history {
         Some(history) => Some(history.read(db, cx, book, seq)?),
         None => None,
@@ -2324,6 +2325,7 @@ fn maintained_sums<V: asupersync::fs::Vfs + Clone>(
     };
     let mut populated_periods = None;
     for period in periods {
+        report_checkpoint(cx)?;
         stock.periods.insert(period.code.clone());
         let head = match maintained_fold_at(db, cx, book, &period.code, &accounts, seq) {
             Ok(head) => head,
@@ -2490,6 +2492,7 @@ fn period_activity_served_at_inner<V: asupersync::fs::Vfs + Clone>(
     known_at: Option<CommitSeq>,
     history: Option<&mut ReportHistoryMemo>,
 ) -> Result<(TrialBalance, Served), RegisterError> {
+    report_checkpoint(cx)?;
     let seq = resolve_known_at(db, known_at)?;
     let selected = select_periods(db, book, periods, seq)?;
     let mut source = match history {
@@ -2504,6 +2507,7 @@ fn period_activity_served_at_inner<V: asupersync::fs::Vfs + Clone>(
     let mut served = Vec::new();
     let mut populated_periods = None;
     for code in &selected {
+        report_checkpoint(cx)?;
         let head = match maintained_fold_at(db, cx, book, code, &accounts, seq) {
             Ok(head) => head,
             Err(RegisterError::Overflow | RegisterError::Capacity(_)) => {

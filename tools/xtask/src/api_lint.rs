@@ -77,7 +77,6 @@ const NON_READ_BOOK_HELPERS: &[&str] = &[
 const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "access_log",
     "accounts",
-    "active_retention_policies",
     "assertion_holds",
     "attach_book_to_book_tag",
     "balance_as_of",
@@ -92,7 +91,6 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "certify_statement_at_instant",
     "certify_trial_balance",
     "certify_trial_balance_at_instant",
-    "check_checkpoint_cadence",
     "checkpoints",
     "corroborated_tick_at",
     "corroborated_tick_at_with",
@@ -143,7 +141,6 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "plan_transition",
     "principal_keys",
     "production",
-    "productions",
     "query_native",
     "rea_snapshot",
     "read_certificate",
@@ -156,7 +153,6 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "resolve_known_at_instant",
     "run_procedure",
     "scenario",
-    "scenarios",
     "search",
     "spec",
     "statement",
@@ -165,7 +161,6 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "trial_balance",
     "trial_balance_at",
     "trial_balance_served",
-    "uncorrected_misstatements",
     "unmatched_bank_lines",
     "verify_accumulator",
     "verify_availability",
@@ -497,8 +492,24 @@ pub fn check_book_source(book_rs: &str, display_path: &str) -> Vec<String> {
     }
 
     for method in &methods {
+        // Every context-accepting Book constructor (`*_in` without receiver)
+        // must accept `&Cx` or `&PurposeContexts`.
+        if matches!(
+            method.name.as_str(),
+            "create_memory_in" | "create_dir_in" | "open_dir_in"
+        ) && !method.has_context_param()
+        {
+            violations.push(format!(
+                "{display_path}:{}: `Book::{}` must accept a `&Cx` or `&PurposeContexts` parameter",
+                method.line, method.name
+            ));
+            continue;
+        }
+
         // Every coordinate/context-aware read entry point must take BOTH Cx and Capability.
-        if (method.name.ends_with("_at_coordinate") || method.name == "read_scope_in")
+        if (method.name.ends_with("_at_coordinate")
+            || method.name == "read_scope_in"
+            || method.name == "read_scope_for_replay_in")
             && method.is_immutable_receiver()
             && method.is_fallible()
         {
@@ -641,7 +652,21 @@ mod tests {
             "planted async unscoped Book read must fail api_lint: {errs:?}"
         );
 
-        // Planted negative 4: client socket I/O using Budget::INFINITE MUST fail.
+        // Planted negative 4: context-accepting constructor missing `&Cx` MUST fail.
+        let injected_open_no_cx = book_src.replacen(
+            "pub fn open_dir_in(",
+            "pub fn open_dir_in_orig(",
+            1,
+        ) + "\nimpl Book { pub fn open_dir_in(dir: &Path) -> Result<Self, BookError> { unimplemented!() } }\n";
+        let open_errs = check_book_source(&injected_open_no_cx, "crates/fa/src/book.rs");
+        assert!(
+            open_errs
+                .iter()
+                .any(|e| e.contains("open_dir_in") && e.contains("&Cx")),
+            "planted open_dir_in missing &Cx must fail api_lint: {open_errs:?}"
+        );
+
+        // Planted negative 5: client socket I/O using Budget::INFINITE MUST fail.
         let bad_client =
             "pub fn call() { let cx = runtime.request_cx_with_budget(Budget::INFINITE); }";
         let client_errs = check_client_source(bad_client, "crates/fa-cli/src/client.rs");

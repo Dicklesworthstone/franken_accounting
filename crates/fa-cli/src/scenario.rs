@@ -295,7 +295,7 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let book = ctx
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let scenarios = book.scenarios()?;
+    let scenarios = book.scenarios(&cap)??;
     ctx.out.at_book(&book)?;
     let human = if scenarios.is_empty() {
         "no scenarios in this book".to_string()
@@ -340,7 +340,7 @@ pub(crate) fn branch_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
     let drafts = book.drafts()?;
-    let scenarios = book.scenarios()?;
+    let scenarios = book.scenarios(&cap)??;
     ctx.out.at_book(&book)?;
     let mut human: Vec<String> = drafts
         .iter()

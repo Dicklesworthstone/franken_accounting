@@ -11669,4 +11669,146 @@ fn sync_reads_require_capability_and_context() {
         ),
         "cancelling Cx after ReadScope admission must abort explain_balance_at_coordinate"
     );
+
+    // 4. Context-accepting constructors & replay scope honor cancellation BEFORE
+    //    touching storage/filesystem.
+    let spec_copy = book.spec().unwrap();
+    assert!(
+        matches!(
+            Book::create_memory_in(
+                &cancelled_cx,
+                BookKeys::for_development(0x5d),
+                spec_copy.clone(),
+                Entropy::deterministic(0x5d),
+            ),
+            Err(BookError::Context(_))
+        ),
+        "pre-cancelled Cx must abort Book::create_memory_in before genesis"
+    );
+    assert!(
+        matches!(
+            Book::open_dir_in(
+                &cancelled_cx,
+                std::path::Path::new("/nonexistent-zc5w-book"),
+                BookKeys::for_development(0x5d),
+                Entropy::deterministic(0x5d),
+            ),
+            Err(BookError::Context(_))
+        ),
+        "pre-cancelled Cx must abort Book::open_dir_in before filesystem inspection"
+    );
+    let replay = Book::create_memory_in(
+        &live_cx,
+        BookKeys::for_development(0x5d),
+        spec_copy,
+        Entropy::deterministic(0x5d),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            book.read_scope_for_replay_in(&cancelled_cx, &replay, principal, &read_cap),
+            Err(BookError::Context(_))
+        ),
+        "pre-cancelled Cx must abort Book::read_scope_for_replay_in"
+    );
+
+    // 5. EffectiveSelector::All rejects future CommitSeq without scanning.
+    let head = book.head().unwrap();
+    assert!(
+        matches!(
+            book.trial_balance_at_coordinate(
+                &live_cx,
+                &read_cap,
+                &Coordinate::at_seq(CommitSeq(head.0 + 99), EffectiveSelector::All),
+            ),
+            Err(BookError::Registers(
+                fa_registers::RegisterError::InvalidSelection(ref msg)
+            )) if msg.contains("beyond book head")
+        ),
+        "EffectiveSelector::All must reject a future CommitSeq as InvalidSelection"
+    );
+
+    // 6. Migrated whole-book reads enforce read capability before observation.
+    assert_eq!(
+        book.productions(&no_read_cap).unwrap().unwrap_err().exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(book.productions(&read_cap).unwrap().unwrap().is_empty());
+    assert_eq!(
+        book.scenarios(&no_read_cap).unwrap().unwrap_err().exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(book.scenarios(&read_cap).unwrap().unwrap().is_empty());
+    assert_eq!(
+        book.active_retention_policies(&no_read_cap)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.active_retention_policies(&read_cap)
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        book.uncorrected_misstatements(&no_read_cap, "FY2026")
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.uncorrected_misstatements(&read_cap, "FY2026")
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        book.check_checkpoint_cadence(&no_read_cap, 100, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.check_checkpoint_cadence(&read_cap, 100, None)
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 7. Maintained-register fast path also observes caller Cx cancellation.
+    let maintain = Capability::embedded(principal, &["read", "verify", "maintain"]).unwrap();
+    book.advance_registers(principal, &maintain, "FY2026-P01")
+        .unwrap()
+        .unwrap();
+    let maint_cx = rt.request_cx_with_budget(Budget::INFINITE);
+    let maint_scope = book
+        .read_scope_in(&maint_cx, principal, &read_cap)
+        .unwrap()
+        .unwrap();
+    let (tb_served, served) = maint_scope
+        .trial_balance_served(&["FY2026-P01".into()])
+        .unwrap()
+        .unwrap();
+    assert!(matches!(served, fa_registers::Served::Maintained(_)));
+    assert_eq!(
+        tb_served
+            .rows
+            .iter()
+            .find(|r| r.code == "1000")
+            .unwrap()
+            .debits,
+        10_000
+    );
+    maint_cx.set_cancel_requested(true);
+    assert!(
+        matches!(
+            maint_scope.trial_balance_at_coordinate(&Coordinate::period("FY2026-P01")),
+            Err(BookError::Context(_))
+        ),
+        "cancelling Cx must abort maintained-register trial_balance_at_coordinate"
+    );
 }
