@@ -611,7 +611,14 @@ pub(crate) fn produce_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let claims = parse_claims(ctx, args)?;
     let principal = ctx.principal(args);
     let capability = ctx.capability(args, &["read", "produce"])?;
-    let mut book = ctx.books.open(args)?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit_read(&capability, principal, book.context().book_id)
+            .and_then(|()| fa_policy::require(&capability, fa_policy::Op::Produce, "produce"))
+            .and_then(|()| fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None))
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.admit_current(&capability)??;
+        Ok(())
+    })?;
     let target = ctx.files.resolve(out);
     if target.exists() {
         return Err(usage(

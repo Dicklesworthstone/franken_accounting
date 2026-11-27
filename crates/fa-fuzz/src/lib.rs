@@ -1165,8 +1165,9 @@ fn build_golden_seeds() -> GoldenSeeds {
         .statement
         .through_seq;
     let journal = book
-        .format_journal(date, Some(through))
-        .expect("golden interop selection");
+        .format_journal(&produce_cap, date, Some(through))
+        .expect("golden interop selection")
+        .expect("golden interop admitted");
     let ads_package = fa_formats::ads::write_ads_package(&journal).expect("golden ADS package");
     let interop_exports = vec![
         fa_formats::saft::write_saft_xml(&journal).expect("golden SAF-T"),

@@ -2611,7 +2611,7 @@ fn package_intake_records_human_custody_without_claiming_generated_provenance() 
     );
     assert!(!policy.grade_by_name("Generated").unwrap().intake);
     assert_eq!(document.retrieved_by, principal);
-    let custody = book.custody_chain(&package).unwrap();
+    let custody = book.custody_chain(&reader, &package).unwrap().unwrap();
     assert_eq!(custody.len(), 1);
     assert_eq!(
         custody[0].0.body,
@@ -2643,7 +2643,10 @@ fn package_intake_records_human_custody_without_claiming_generated_provenance() 
         book.read_document_for(&reader, &package).unwrap().unwrap(),
         DocumentRead::Full(document)
     );
-    assert_eq!(book.custody_chain(&package).unwrap(), custody);
+    assert_eq!(
+        book.custody_chain(&reader, &package).unwrap().unwrap(),
+        custody
+    );
 }
 
 #[test]

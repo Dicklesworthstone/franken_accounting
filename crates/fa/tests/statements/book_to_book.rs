@@ -1196,9 +1196,11 @@ fn expense(report: &fa::consolidation::BookToBookReconciliation) -> &BookToBookB
 }
 
 fn pending_total(fixture: &Fixture, at: Option<CommitSeq>) -> (i128, i128) {
+    let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
     fixture
         .book
-        .period_activity(&[JANUARY.into()], at)
+        .period_activity(&read_cap, &[JANUARY.into()], at)
+        .unwrap()
         .unwrap()
         .pending_unit_totals
         .get(&fixture.usd.0)

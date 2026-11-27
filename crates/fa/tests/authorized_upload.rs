@@ -96,7 +96,8 @@ fn synchronous_upload_derives_identity_and_publishes_one_custody_receipt() {
         assert!(!added.already_recorded);
         assert_eq!(added.recorded_at.0, before.0 + 1);
         assert_eq!(book.head().unwrap(), added.recorded_at);
-        let custody = book.custody_chain(&added.oid).unwrap();
+        let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
+        let custody = book.custody_chain(&read_cap, &added.oid).unwrap().unwrap();
         assert_eq!(custody.len(), 1);
         assert_eq!(custody[0].1, added.recorded_at);
         assert_eq!(
@@ -127,7 +128,11 @@ fn a_human_reupload_does_not_upgrade_existing_machine_evidence() {
         .unwrap()
         .unwrap();
     let before = book.head().unwrap();
-    let chain = book.custody_chain(&original.oid).unwrap();
+    let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
+    let chain = book
+        .custody_chain(&read_cap, &original.oid)
+        .unwrap()
+        .unwrap();
     let mut retry = request(b"same evidence");
     retry.asserted_grade = Some(grade("HumanUpload"));
     let repeated = book.upload_document(&human, retry).unwrap().unwrap();
@@ -136,7 +141,12 @@ fn a_human_reupload_does_not_upgrade_existing_machine_evidence() {
     assert_eq!(repeated.oid, original.oid);
     assert_eq!(repeated.recorded_at, original.recorded_at);
     assert_eq!(book.head().unwrap(), before);
-    assert_eq!(book.custody_chain(&original.oid).unwrap(), chain);
+    assert_eq!(
+        book.custody_chain(&read_cap, &original.oid)
+            .unwrap()
+            .unwrap(),
+        chain
+    );
 }
 
 #[test]
@@ -242,7 +252,14 @@ fn large_session_uploads_use_the_book_store_and_keep_authority_after_reopen() {
         (repeated.oid, repeated.recorded_at, repeated.grade),
         (added.oid, added.recorded_at, added.grade)
     );
-    assert_eq!(book.custody_chain(&added.oid).unwrap().len(), 1);
+    let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
+    assert_eq!(
+        book.custody_chain(&read_cap, &added.oid)
+            .unwrap()
+            .unwrap()
+            .len(),
+        1
+    );
     assert_eq!(book.head().unwrap(), added.recorded_at);
 }
 
@@ -284,7 +301,21 @@ fn scratch_directory_dispatch_keeps_new_evidence_out_of_the_source_journal() {
     assert!(!added.already_recorded);
     assert_eq!(added.grade, grade("AgentUpload"));
     assert_eq!(source.document_commitment(&added.oid).unwrap(), None);
-    assert!(source.custody_chain(&added.oid).unwrap().is_empty());
+    let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
+    assert!(
+        source
+            .custody_chain(&read_cap, &added.oid)
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(source.head().unwrap(), before);
-    assert_eq!(scratch.custody_chain(&added.oid).unwrap().len(), 1);
+    assert_eq!(
+        scratch
+            .custody_chain(&read_cap, &added.oid)
+            .unwrap()
+            .unwrap()
+            .len(),
+        1
+    );
 }

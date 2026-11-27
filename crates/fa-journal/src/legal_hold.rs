@@ -1029,15 +1029,20 @@ pub async fn place_legal_hold<V: asupersync::fs::Vfs + Clone>(
 /// Plan the release of `hold` without committing: the hold is read at the
 /// head and must be an active Place of this book (FA-REF-118). Authority is
 /// not judged here; the commit judges it, before any read.
+#[allow(clippy::too_many_arguments)]
 pub fn plan_release<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
+    capability: &Capability,
     hold: VId,
     principal_ref: VId,
     effective_date: DateDay,
     idempotency_key: &[u8],
     description: Erasable<String>,
 ) -> Outcome<ReleasePlan> {
+    if let Err(r) = admit(db, book, capability, principal_ref, "Release")? {
+        return Ok(Err(r));
+    }
     let Some(placed) = read_legal_hold(db, book.book_id, hold)? else {
         return Ok(Err(unknown_hold(
             hold,

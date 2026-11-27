@@ -126,11 +126,14 @@ fn xbrl_income_survives_real_year_end_close_source_reversals_and_reclose() {
             fa::Entropy::deterministic(44),
         )
         .unwrap();
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
         let journal = book
             .format_journal(
+                &read_cap,
                 closed_coordinate.effective_through,
                 Some(fgdb_types::CommitSeq(closed_coordinate.known_at_seq)),
             )
+            .unwrap()
             .unwrap();
         [
             (

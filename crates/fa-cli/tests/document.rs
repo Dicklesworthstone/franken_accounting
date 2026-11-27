@@ -2281,5 +2281,207 @@ fn read_only_cli_commands_refuse_unauthorized_tokens_before_observation() -> std
         "foreign token must refuse before observing registered units: {bundle_out}\n{bundle_err}"
     );
     assert_eq!(field(&bundle_out, "event"), Some("error"));
+
+    // Wave 8 Doctrine-8 regressions:
+    // 1. `fa bundle produce` without `--certificate` with a SCOPED read+produce
+    //    token must refuse exit 7 BEFORE `bundle_request` probes registered units.
+    let scoped_producer = dir.join("scoped-producer.token").display().to_string();
+    ok(
+        &book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "scoped-producer",
+            "--op",
+            "read",
+            "--op",
+            "produce",
+            "--effective-through",
+            "2026-01-31",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+            "--grant",
+            "produce",
+            "--out",
+            &scoped_producer,
+            "--json",
+        ],
+    );
+    let (scoped_bundle_code, scoped_bundle_out, scoped_bundle_err) = fa(
+        &book,
+        &[
+            "--token",
+            &scoped_producer,
+            "bundle",
+            "produce",
+            "--balance",
+            "1000:NO_SUCH_UNIT",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        scoped_bundle_code, 7,
+        "scoped read+produce token must refuse before observing registered units: {scoped_bundle_out}\n{scoped_bundle_err}"
+    );
+    assert_eq!(field(&scoped_bundle_out, "event"), Some("error"));
+
+    // 2. `fa proof evidence-disclosure` and `fa proof balance` must refuse
+    //    foreign and scoped read+produce tokens BEFORE `book.read_entry` or
+    //    unit-registry lookup (zero entry-existence or unit-registry oracle).
+    for tok in [&foreign_producer, &scoped_producer] {
+        let (ex_code, ex_out, ex_err) = fa(
+            &book,
+            &[
+                "--token",
+                tok,
+                "proof",
+                "evidence-disclosure",
+                "--entry",
+                &hold_vid,
+                "--document",
+                &doc_oid,
+                "--json",
+            ],
+        );
+        let (miss_code, miss_out, miss_err) = fa(
+            &book,
+            &[
+                "--token",
+                tok,
+                "proof",
+                "evidence-disclosure",
+                "--entry",
+                missing_vid,
+                "--document",
+                &doc_oid,
+                "--json",
+            ],
+        );
+        assert_eq!(
+            ex_code, 7,
+            "proof evidence-disclosure must refuse before read_entry (existing): {ex_out}\n{ex_err}"
+        );
+        assert_eq!(
+            miss_code, 7,
+            "proof evidence-disclosure must refuse before read_entry (missing): {miss_out}\n{miss_err}"
+        );
+        assert_eq!(
+            field(&ex_out, "refusal_id"),
+            field(&miss_out, "refusal_id"),
+            "proof evidence-disclosure leaked entry existence"
+        );
+        let (bal_code, bal_out, bal_err) = fa(
+            &book,
+            &[
+                "--token",
+                tok,
+                "proof",
+                "balance",
+                "--account",
+                "1000",
+                "--unit",
+                "NO_SUCH_UNIT",
+                "--json",
+            ],
+        );
+        assert_eq!(
+            bal_code, 7,
+            "proof balance must refuse before unit lookup: {bal_out}\n{bal_err}"
+        );
+        assert_eq!(field(&bal_out, "event"), Some("error"));
+    }
+
+    // 3. `fa produce --bundle` must refuse foreign and scoped read+produce
+    //    tokens BEFORE `control_date` or `bundle_request` probes book state.
+    for (idx, tok) in [&foreign_producer, &scoped_producer]
+        .into_iter()
+        .enumerate()
+    {
+        let out_dir = dir.join(format!("unauth-prod-{idx}")).display().to_string();
+        let (prod_code, prod_out, prod_err) = fa(
+            &book,
+            &[
+                "--token",
+                tok,
+                "produce",
+                "--matter",
+                "M1",
+                "--bundle",
+                "--balance",
+                "1000:NO_SUCH_UNIT",
+                "--out",
+                &out_dir,
+                "--json",
+            ],
+        );
+        assert_eq!(
+            prod_code, 7,
+            "produce --bundle must refuse before unit/control_date lookup: {prod_out}\n{prod_err}"
+        );
+        assert_eq!(field(&prod_out, "event"), Some("error"));
+    }
+
+    // 4. `fa hold release <hold_vid> --dry-run` must refuse tokens without
+    //    `hold` authority identically for existing vs missing holds.
+    for tok in [&post_only, &reader] {
+        let ex_hold = refused(
+            &book,
+            &[
+                "--token",
+                tok,
+                "hold",
+                "release",
+                &hold_vid,
+                "--dry-run",
+                "--json",
+            ],
+            "FA-REF-011",
+            7,
+        );
+        let miss_hold = refused(
+            &book,
+            &[
+                "--token",
+                tok,
+                "hold",
+                "release",
+                missing_vid,
+                "--dry-run",
+                "--json",
+            ],
+            "FA-REF-011",
+            7,
+        );
+        assert_eq!(
+            field(&ex_hold, "refusal_id"),
+            field(&miss_hold, "refusal_id"),
+            "hold release --dry-run leaked hold existence"
+        );
+    }
+
+    // 5. `fa statement issue --dry-run` must admit `IssuanceControl::Issue`
+    //    BEFORE `control_date` observes ticks or periods.
+    refused(
+        &book,
+        &[
+            "--token",
+            &post_only,
+            "statement",
+            "issue",
+            "--dry-run",
+            "--certificate",
+            missing_oid,
+            "--for",
+            "FY2026-P03",
+            "--issued-to",
+            "Public",
+            "--json",
+        ],
+        "FA-REF-011",
+        7,
+    );
     Ok(())
 }

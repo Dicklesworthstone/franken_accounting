@@ -2851,6 +2851,18 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         Ok(Ok(source))
     }
 
+    /// Admit `capability` for statement issuance (`IssuanceControl::Issue`)
+    /// before observing control dates, ticks, or period state (doctrine 8).
+    pub fn admit_statement_issuance(
+        &self,
+        cx: &PurposeContexts,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<()> {
+        self.query(cx, |db, book| {
+            Ok(fa_journal::issuance::admit(db, book, capability)?)
+        })
+    }
+
     /// Plan the issuance of the retained statement certificate `certificate`
     /// for `period` to `issued_to` (plan §12.5, Appendix B `IssueStatements`,
     /// bead fa-wrrw): the period's next ordinal and a once-sealed
@@ -4937,6 +4949,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     pub fn plan_legal_hold_release(
         &self,
         cx: &PurposeContexts,
+        capability: &fa_policy::Capability,
         hold: VId,
         principal: VId,
         effective_date: DateDay,
@@ -4947,6 +4960,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(fa_journal::plan_release(
                 db,
                 book,
+                capability,
                 hold,
                 principal,
                 effective_date,

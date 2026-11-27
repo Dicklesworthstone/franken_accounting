@@ -653,11 +653,13 @@ fn reservations_do_not_change_statements_and_resolution_posts_use_their_own_peri
         disposition: None,
     });
     let hold = fixture.commit(pending).entry_ref();
+    let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
     let held_at = fixture.book.head().unwrap();
     assert_eq!(
         fixture
             .book
-            .period_activity(&[JANUARY.into()], Some(held_at))
+            .period_activity(&read_cap, &[JANUARY.into()], Some(held_at))
+            .unwrap()
             .unwrap()
             .pending_unit_totals[&usd.0],
         (200, 200)
@@ -701,7 +703,8 @@ fn reservations_do_not_change_statements_and_resolution_posts_use_their_own_peri
     assert_eq!(
         fixture
             .book
-            .period_activity(&[JANUARY.into()], Some(head))
+            .period_activity(&read_cap, &[JANUARY.into()], Some(head))
+            .unwrap()
             .unwrap()
             .pending_unit_totals[&usd.0],
         (0, 0)
@@ -709,7 +712,8 @@ fn reservations_do_not_change_statements_and_resolution_posts_use_their_own_peri
     assert_eq!(
         fixture
             .book
-            .period_activity(&[JANUARY.into()], Some(held_at))
+            .period_activity(&read_cap, &[JANUARY.into()], Some(held_at))
+            .unwrap()
             .unwrap()
             .pending_unit_totals[&usd.0],
         (200, 200)
@@ -1697,7 +1701,12 @@ fn xbrl_activity_omits_foreign_pending_only_rows_and_requires_read_authority() {
         inputs.income_balances,
         std::collections::BTreeMap::from([(("4000".into(), "USD".into()), -10_000),])
     );
-    let journal = fixture.book.format_journal(through, Some(at)).unwrap();
+    let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
+    let journal = fixture
+        .book
+        .format_journal(&read_cap, through, Some(at))
+        .unwrap()
+        .unwrap();
     assert!(
         journal
             .entries

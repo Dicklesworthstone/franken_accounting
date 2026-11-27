@@ -912,7 +912,8 @@ fn operator_confirmation_preserves_identity_paths_and_exact_void_plan_capability
             &[verb, "--intent", "-", "--dry-run"],
             Some(&intent),
         );
-        let access = f.book.access_log(before).unwrap();
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        let access = f.book.access_log(&read_cap, before).unwrap().unwrap();
         assert_eq!(access.len(), 1);
         assert_eq!(access[0].record.command, verb);
         assert_eq!(access[0].record.principal_name, "operator-a");

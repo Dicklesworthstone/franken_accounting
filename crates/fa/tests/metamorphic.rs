@@ -1525,7 +1525,12 @@ fn format_export_roles_follow_the_selected_known_at_prefix() {
         (Some(assigned), vec!["noncontrolling_interest".into()]),
         (None, Vec::new()),
     ] {
-        let journal = fixture.book.format_journal(through, pin).unwrap();
+        let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
+        let journal = fixture
+            .book
+            .format_journal(&read_cap, through, pin)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             journal
                 .accounts
@@ -1607,7 +1612,12 @@ fn format_export_preserves_native_dimension_identities_and_untagged_legs() {
         }
     }
     let through = DateDay::from_ymd(2026, 3, 31).unwrap();
-    let historical = fixture.book.format_journal(through, before_tagged).unwrap();
+    let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
+    let historical = fixture
+        .book
+        .format_journal(&read_cap, through, before_tagged)
+        .unwrap()
+        .unwrap();
     assert_eq!(historical.entries.len(), 1);
     assert!(
         historical
@@ -1618,7 +1628,11 @@ fn format_export_preserves_native_dimension_identities_and_untagged_legs() {
     );
     assert!(!fa_formats::csv_gl::write_csv_gl(&historical).contains("dimension_set_v1"));
 
-    let journal = fixture.book.format_journal(through, None).unwrap();
+    let journal = fixture
+        .book
+        .format_journal(&read_cap, through, None)
+        .unwrap()
+        .unwrap();
     assert_eq!(journal.entries.len(), 2);
     let tagged: Vec<_> = journal
         .entries
@@ -1655,10 +1669,12 @@ fn metamorphic_export_reread_identity_on_fixture_books() {
         let mut f = setup_book(seed, 0x49);
         let entries = generate_many_entries(seed, f.usd, f.eur, 500);
         post_entries_batched(&mut f, &entries, "reread");
+        let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
         let journal = f
             .book
-            .format_journal(through, None)
-            .expect("format journal");
+            .format_journal(&read_cap, through, None)
+            .expect("format journal")
+            .expect("format journal admitted");
         assert_eq!(journal.entries.len(), 500, "seed {seed:#018x}");
         let (_, tb, _, _) = period_reports(&f);
         check_export_reread(seed, &journal, &tb).unwrap_or_else(|e| panic!("{e}"));
@@ -2290,10 +2306,12 @@ fn export_import_identity_on_fixture_books() {
         let mut f = setup_book(seed, 0x49);
         let entries = generate_many_entries(seed, f.usd, f.eur, 500);
         post_entries_batched(&mut f, &entries, "export-src");
+        let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
         let journal = f
             .book
-            .format_journal(through, None)
-            .expect("format journal");
+            .format_journal(&read_cap, through, None)
+            .expect("format journal")
+            .expect("format journal admitted");
         assert_eq!(journal.entries.len(), 500, "seed {seed:#018x}");
         let (_, tb, _, _) = period_reports(&f);
         check_export_reread(seed, &journal, &tb).unwrap_or_else(|e| panic!("{e}"));

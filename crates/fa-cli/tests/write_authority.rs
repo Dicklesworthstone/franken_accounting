@@ -2036,7 +2036,8 @@ fn requires_dry_run_operator_tokens_refuse_control_and_metadata_writes_but_allow
         let periods = m.book.periods().unwrap();
         let (exit, out) = m.bound(&authorities[0], &words);
         assert_eq!(exit, 0, "{words:?}: {out:?}");
-        let access = m.book.access_log(before).unwrap();
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        let access = m.book.access_log(&read_cap, before).unwrap().unwrap();
         if let Some(command) = access_command {
             assert_eq!(access.len(), 1, "{words:?} owes exactly one access receipt");
             let access = &access[0];

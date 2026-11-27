@@ -229,7 +229,7 @@ pub(crate) fn export_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 seq.0
             )));
         }
-        let journal = book.format_journal(through, Some(seq))?;
+        let journal = book.format_journal(&capability, through, Some(seq))??;
         // A migration chunk counts only when its run makes it visible.
         // Derive witness cells from the authenticated checkpoint, including
         // hidden chunks and units absent from the visible extract. An
@@ -985,7 +985,7 @@ fn export_warehouse_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let _ = book
                 .read_scope(principal, &capability)??
                 .admit_report(&fa::TrialBalanceSelection::AsOf(through).into(), Some(seq))??;
-            let journal = book.format_journal(through, Some(seq))?;
+            let journal = book.format_journal(&capability, through, Some(seq))??;
             prepared = Some((cert_bytes, *artifact.digest(), journal));
         } else if let Some(selection) = &selection {
             let scope = book.read_scope(principal, &capability)??;
@@ -1009,7 +1009,7 @@ fn export_warehouse_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     ));
                 }
             };
-            let journal = book.format_journal(through, Some(seq))?;
+            let journal = book.format_journal(&capability, through, Some(seq))??;
             let stream = fa_formats::csv_gl::write_ndjson_gl_stream(&journal)
                 .map_err(|e| Fail::Internal(format!("warehouse ndjson writer: {e}")))?;
             let cert_digest = journal.coordinate.certificate_digest;
@@ -1286,7 +1286,8 @@ pub(crate) fn verify_export(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             &selection.into(),
             Some(fgdb_types::CommitSeq(claimed.known_at)),
         )??;
-        selected = Some(book.format_journal(claimed.effective_through, Some(seq))?);
+        selected =
+            Some(book.format_journal(&capability, claimed.effective_through, Some(seq))??);
         Ok(())
     })?;
     let journal =
@@ -1554,7 +1555,7 @@ fn verify_part370_export(ctx: &mut Ctx<'_>, args: &Args, path: &str) -> Result<(
             "{name} differs from what fa export part370 writes at this coordinate, first at line {line}"
         )));
     }
-    let journal = book.format_journal(effective_date, Some(seq))?;
+    let journal = book.format_journal(&capability, effective_date, Some(seq))??;
     if journal.coordinate != *coordinate {
         return Err(Fail::Internal(
             "the Part 370 coordinate is not the journal's at the same date and prefix".into(),
@@ -1687,7 +1688,7 @@ fn verify_warehouse_export(ctx: &mut Ctx<'_>, args: &Args, path: &str) -> Result
         let selection = fa::TrialBalanceSelection::AsOf(effective_through);
         let seq =
             scope.admit_report(&selection.into(), Some(fgdb_types::CommitSeq(known_at)))??;
-        let journal = book.format_journal(effective_through, Some(seq))?;
+        let journal = book.format_journal(&capability, effective_through, Some(seq))??;
         if receipt.report_certificate_digest != journal.coordinate.certificate_digest {
             let cert_bytes = book
                 .read_report_artifact(

@@ -155,7 +155,8 @@ fn post_only_preparer_imports_with_session_grade_source_and_receipt() {
             .tag
     );
     assert_eq!(document.bytes, bytes);
-    let chain = book.custody_chain(&oid).unwrap();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    let chain = book.custody_chain(&read_cap, &oid).unwrap().unwrap();
     assert_eq!(chain.len(), 1);
     assert_eq!(chain[0].0.holder(), authority.principal_vid());
 }
@@ -175,7 +176,8 @@ fn human_import_and_exact_retry_never_relabel_an_earlier_agent_upload() {
         0,
     );
     let original = read(&mut book, &oid);
-    let custody = book.custody_chain(&oid).unwrap();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    let custody = book.custody_chain(&read_cap, &oid).unwrap().unwrap();
     let imported = invoke(
         &mut book,
         &human,
@@ -221,7 +223,10 @@ fn human_import_and_exact_retry_never_relabel_an_earlier_agent_upload() {
     assert_eq!(retained.grade, original.grade);
     assert_eq!(retained.retrieved_by, agent.principal_vid());
     assert_eq!(retained.bytes, original.bytes);
-    assert_eq!(book.custody_chain(&oid).unwrap(), custody);
+    assert_eq!(
+        book.custody_chain(&read_cap, &oid).unwrap().unwrap(),
+        custody
+    );
 }
 
 #[test]

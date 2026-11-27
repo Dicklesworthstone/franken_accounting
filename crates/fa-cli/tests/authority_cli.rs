@@ -533,7 +533,8 @@ fn revoked_report_and_evidence_authority_cannot_disclose_book_or_instant_metadat
             Some(&Json::Int(i128::from(tick.recorded_at.0))),
         );
     }
-    let access = book.access_log(before).unwrap();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    let access = book.access_log(&read_cap, before).unwrap().unwrap();
     assert_eq!(access.len(), 1);
     assert_eq!(access[0].record.command, "tb");
     assert_eq!(access[0].record.principal_name, "report-preparer");
@@ -559,7 +560,7 @@ fn revoked_report_and_evidence_authority_cannot_disclose_book_or_instant_metadat
                 .and_then(Json::as_str),
             Some("FA-REF-150"),
         );
-        let access = book.access_log(before_attempt).unwrap();
+        let access = book.access_log(&read_cap, before_attempt).unwrap().unwrap();
         assert_eq!(
             access.len(),
             1,
@@ -1497,7 +1498,8 @@ mod source_draft_tests {
             canonical_argv: &[&str],
             command: &str,
         ) {
-            let records = self.book.access_log(before).unwrap();
+            let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+            let records = self.book.access_log(&read_cap, before).unwrap().unwrap();
             assert_eq!(records.len(), 1, "exactly one bound-command audit receipt");
             let access = &records[0];
             assert_eq!(access.record.command, command);
@@ -2016,7 +2018,14 @@ mod source_draft_tests {
         assert_eq!(exit, 3, "unreviewed detail: {refused:?}");
         assert_eq!(text(field(&refused, "data"), "refusal_id"), "FA-REF-192");
         assert_eq!(f.book.head().unwrap(), before);
-        assert!(f.book.access_log(before).unwrap().is_empty());
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        assert!(
+            f.book
+                .access_log(&read_cap, before)
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(f.journal().rows, journal.rows);
         assert!(
             f.book
@@ -2708,7 +2717,12 @@ mod source_draft_tests {
             source_at, settlement_at,
             "one atomic accounting publication"
         );
-        let verified = f.book.verify_fx_conversions(None).unwrap();
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        let verified = f
+            .book
+            .verify_fx_conversions(&read_cap, None)
+            .unwrap()
+            .unwrap();
         assert!(verified.is_green(), "{:?}", verified.drift);
     }
 
@@ -2949,7 +2963,14 @@ mod source_draft_tests {
         assert!(!format!("{refused:?}").contains("987654.32"));
         assert!(!format!("{refused:?}").contains("98765432"));
         assert_eq!(f.book.head().unwrap(), before);
-        assert!(f.book.access_log(before).unwrap().is_empty());
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        assert!(
+            f.book
+                .access_log(&read_cap, before)
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(f.journal().rows, journal.rows);
     }
 

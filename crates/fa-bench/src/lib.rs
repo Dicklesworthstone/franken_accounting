@@ -1744,10 +1744,13 @@ mod tests {
 
         // The period states are identical at the two prefixes. The later
         // scan must charge the newly posted rows and their provenance edges.
+        let read_cap = Capability::embedded(operator, &["read"]).expect("read capability");
         let mut verify_periods = |known_at| {
             let (verified, _, raw) = book
                 .measure_with_op_witness_raw(|book| {
-                    book.verify_periods(known_at).map_err(|e| e.to_string())
+                    book.verify_periods(&read_cap, known_at)
+                        .map_err(|e| e.to_string())?
+                        .map_err(|r| r.to_string())
                 })
                 .expect("verify periods with census");
             assert!(verified.is_green());

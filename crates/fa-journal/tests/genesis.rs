@@ -4941,9 +4941,11 @@ impl Harness {
     }
 
     fn plan_hold_release(&self, hold: VId, key: &[u8]) -> Result<ReleasePlan, Refusal> {
+        let cap = Capability::embedded(PRINCIPAL, &["hold"]).expect("hold");
         plan_release(
             &self.db,
             &self.book,
+            &cap,
             hold,
             PRINCIPAL,
             DateDay::from_ymd(2026, 3, 25).unwrap(),

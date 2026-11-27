@@ -266,7 +266,12 @@ fn portable_access_log_export_verifies_offline_and_preserves_its_retained_checkp
         let (code, log) = bound(authority, &["access", "log"]);
         assert_eq!(code, 0, "{}", log.render());
     }
-    let events = f.open().access_log(fgdb_types::CommitSeq(after)).unwrap();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    let events = f
+        .open()
+        .access_log(&read_cap, fgdb_types::CommitSeq(after))
+        .unwrap()
+        .unwrap();
     assert_eq!(events.len(), 2);
     let created = f.checkpoint();
     let oid = text(&created, "oid");

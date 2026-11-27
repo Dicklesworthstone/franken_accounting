@@ -200,7 +200,14 @@ fn scoped_uploads_refuse_before_reading_or_opening_evidence_sources() {
         .unwrap();
     assert_eq!(added.recorded_at.0, before.0 + 1);
     assert!(bytes.is_empty());
-    assert_eq!(book.custody_chain(&added.oid).unwrap().len(), 1);
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
+    assert_eq!(
+        book.custody_chain(&read_cap, &added.oid)
+            .unwrap()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -219,7 +226,8 @@ fn exact_reader_budget_succeeds_overflow_refuses_and_retry_preserves_custody() {
         .upload_document_from_reader(&agent(), &mut bytes, upload(4))
         .unwrap()
         .unwrap();
-    let custody = book.custody_chain(&added.oid).unwrap();
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
+    let custody = book.custody_chain(&read_cap, &added.oid).unwrap().unwrap();
     let before_retry = book.head().unwrap();
     let mut bytes = &b"abcd"[..];
     let retry = book
@@ -229,7 +237,10 @@ fn exact_reader_budget_succeeds_overflow_refuses_and_retry_preserves_custody() {
     assert_eq!(retry.oid, added.oid);
     assert_eq!(retry.grade, added.grade);
     assert_eq!(book.head().unwrap(), before_retry);
-    assert_eq!(book.custody_chain(&added.oid).unwrap(), custody);
+    assert_eq!(
+        book.custody_chain(&read_cap, &added.oid).unwrap().unwrap(),
+        custody
+    );
     let reader = Capability::embedded(VId(454), &["read", "privileged"]).unwrap();
     let DocumentRead::Full(document) = book
         .read_document_for(&reader, &added.oid)
@@ -336,5 +347,12 @@ fn external_evidence_uses_the_destination_store_not_the_source_vfs() {
         panic!("expected full evidence")
     };
     assert_eq!(document.bytes, bytes);
-    assert_eq!(book.custody_chain(&added.oid).unwrap().len(), 1);
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
+    assert_eq!(
+        book.custody_chain(&read_cap, &added.oid)
+            .unwrap()
+            .unwrap()
+            .len(),
+        1
+    );
 }

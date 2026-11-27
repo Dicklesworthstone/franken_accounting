@@ -4497,7 +4497,7 @@ fn async_book_honors_caller_cancellation_before_reads_and_writes() {
         );
         assert!(book.legal_hold(&cx, hold.hold).unwrap().is_some());
         let release = book
-            .plan_legal_hold_release(&cx, hold.hold, VId(1), day, b"lab-release")
+            .plan_legal_hold_release(&cx, &counsel, hold.hold, VId(1), day, b"lab-release")
             .unwrap()
             .unwrap();
         let digest = book.legal_hold_release_digest(&release).unwrap();
@@ -4546,7 +4546,14 @@ fn async_book_honors_caller_cancellation_before_reads_and_writes() {
             Err(BookError::Context(_))
         ));
         assert!(matches!(
-            book.plan_legal_hold_release(&cx, hold.hold, VId(1), day, b"cancelled-release"),
+            book.plan_legal_hold_release(
+                &cx,
+                &counsel,
+                hold.hold,
+                VId(1),
+                day,
+                b"cancelled-release"
+            ),
             Err(BookError::Context(_))
         ));
         assert!(matches!(
@@ -5384,7 +5391,11 @@ fn authorized_head_reads_use_maintained_cells_and_preserve_history_and_scope() {
     .unwrap();
     let head = book.head().unwrap();
     let literal_stock = book.trial_balance_at(&periods, Some(head)).unwrap();
-    let literal_activity = book.period_activity(&periods, Some(head)).unwrap();
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
+    let literal_activity = book
+        .period_activity(&read_cap, &periods, Some(head))
+        .unwrap()
+        .unwrap();
     let historical = book.trial_balance_at(&periods, Some(first_at)).unwrap();
     assert_eq!(literal_stock.unit_totals[&usd.0], (300_000, 300_000));
     assert_eq!(literal_activity.unit_totals[&usd.0], (300_000, 300_000));
@@ -5520,7 +5531,10 @@ fn authorized_head_reads_use_maintained_cells_and_preserve_history_and_scope() {
     assert!(matches!(mutable_cells, Served::Literal(_)));
     assert!(!book.verify_registers(&march).unwrap().is_green());
     let literal_stock = book.trial_balance_at(&periods, Some(damaged_at)).unwrap();
-    let literal_activity = book.period_activity(&periods, Some(damaged_at)).unwrap();
+    let literal_activity = book
+        .period_activity(&reader, &periods, Some(damaged_at))
+        .unwrap()
+        .unwrap();
     let before = snapshot(&book);
     let scope = book.read_scope(principal, &reader).unwrap().unwrap();
     for ((report, served), literal) in [
@@ -5609,7 +5623,11 @@ fn authorized_historical_reports_pin_cache_tail_and_authority_to_the_selected_pr
     .unwrap()
     .recorded_at();
     let literal_stock = book.trial_balance_at(&periods, Some(selected)).unwrap();
-    let literal_activity = book.period_activity(&periods, Some(selected)).unwrap();
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
+    let literal_activity = book
+        .period_activity(&read_cap, &periods, Some(selected))
+        .unwrap()
+        .unwrap();
     assert_eq!(literal_stock.unit_totals[&usd.0], (162_345, 162_345));
     let reader = Capability::embedded(principal, &["read"])
         .unwrap()
@@ -7103,7 +7121,9 @@ fn instant_certificates_keep_their_original_frontier_and_tick_brackets() {
         let decoded = ReportCertificate::decode(&encoded).unwrap();
         assert_eq!(decoded, saved.certificate);
         assert_eq!(
-            book.replay_trial_balance(&decoded).unwrap().unwrap(),
+            book.replay_trial_balance(&Capability::embedded(VId(1), &["read"]).unwrap(), &decoded,)
+                .unwrap()
+                .unwrap(),
             saved.report
         );
     }
@@ -7127,7 +7147,10 @@ fn instant_certificates_keep_their_original_frontier_and_tick_brackets() {
     hasher.update(&raw[..raw.len() - 32]);
     forged.digest = hasher.finalize().0;
     let decoded = ReportCertificate::decode(&forged.canonical_bytes().unwrap()).unwrap();
-    let refusal = book.replay_trial_balance(&decoded).unwrap().unwrap_err();
+    let refusal = book
+        .replay_trial_balance(&Capability::embedded(VId(1), &["read"]).unwrap(), &decoded)
+        .unwrap()
+        .unwrap_err();
     assert_eq!((refusal.code, refusal.exit), ("FA-REF-150", 8));
 
     let sequence = book
@@ -7170,7 +7193,14 @@ fn instant_certificate_replay_checks_upper_tick_beyond_the_report_prefix() {
                 .frontier,
         );
         assert!(certificate.known_at < upper.recorded_at);
-        assert!(book.replay_trial_balance(&certificate).unwrap().is_ok());
+        assert!(
+            book.replay_trial_balance(
+                &Capability::embedded(VId(1), &["read"]).unwrap(),
+                &certificate,
+            )
+            .unwrap()
+            .is_ok()
+        );
 
         // The upper bracket lies outside the report's native read closure.
         // Its later alteration must still invalidate the time interpretation.
@@ -7201,7 +7231,10 @@ fn instant_certificate_replay_checks_upper_tick_beyond_the_report_prefix() {
         ));
         let head = book.head().unwrap();
         let refusal = book
-            .replay_trial_balance(&certificate)
+            .replay_trial_balance(
+                &Capability::embedded(VId(1), &["read"]).unwrap(),
+                &certificate,
+            )
             .unwrap()
             .unwrap_err();
         assert_eq!(refusal.code, crate::certificate::code::CERTIFICATE_INVALID);
@@ -7248,7 +7281,12 @@ fn certified_trial_balance_replays_after_later_and_backdated_postings() {
     let certificate = ReportCertificate::decode(&serialized).unwrap();
     assert_eq!(certificate, certified.certificate);
     assert_eq!(
-        book.replay_trial_balance(&certificate).unwrap().unwrap(),
+        book.replay_trial_balance(
+            &Capability::embedded(VId(1), &["read"]).unwrap(),
+            &certificate,
+        )
+        .unwrap()
+        .unwrap(),
         certified.report
     );
     assert!(matches!(
@@ -7281,11 +7319,14 @@ fn certified_trial_balance_replays_after_later_and_backdated_postings() {
         CertificateStatus::Current { .. }
     ));
     assert_eq!(
-        book.replay_trial_balance(&certificate)
-            .unwrap()
-            .unwrap()
-            .canonical_bytes()
-            .unwrap(),
+        book.replay_trial_balance(
+            &Capability::embedded(VId(1), &["read"]).unwrap(),
+            &certificate,
+        )
+        .unwrap()
+        .unwrap()
+        .canonical_bytes()
+        .unwrap(),
         certificate.output
     );
     let backdated = post_rent(&mut book, usd, VId(1), day, b"backdated-march", 150_000)
@@ -7315,7 +7356,12 @@ fn certified_trial_balance_replays_after_later_and_backdated_postings() {
         (300_000, 300_000)
     );
     assert_eq!(
-        book.replay_trial_balance(&certificate).unwrap().unwrap(),
+        book.replay_trial_balance(
+            &Capability::embedded(VId(1), &["read"]).unwrap(),
+            &certificate,
+        )
+        .unwrap()
+        .unwrap(),
         certified.report,
         "replay must never replace the certified coordinate with HEAD"
     );
@@ -7384,10 +7430,13 @@ fn generic_certificates_replay_exact_reports_and_retain_each_report_family() {
             result.report
         );
         assert_eq!(
-            book.replay_trial_balance(&result.certificate)
-                .unwrap()
-                .unwrap_err()
-                .code,
+            book.replay_trial_balance(
+                &Capability::embedded(VId(1), &["read"]).unwrap(),
+                &result.certificate,
+            )
+            .unwrap()
+            .unwrap_err()
+            .code,
             crate::certificate::code::CERTIFICATE_INVALID,
             "the typed trial-balance API must refuse a different report family"
         );
@@ -7879,9 +7928,12 @@ fn certificate_status_detects_period_catalog_changes_without_a_new_entry() {
     assert_eq!(refusal.code, crate::certificate::code::CERTIFICATE_INVALID);
     assert_eq!(refusal.exit, fa_journal::exit::VERIFICATION);
     assert_eq!(
-        book.replay_trial_balance(&certified.certificate)
-            .unwrap()
-            .unwrap(),
+        book.replay_trial_balance(
+            &Capability::embedded(VId(1), &["read"]).unwrap(),
+            &certified.certificate,
+        )
+        .unwrap()
+        .unwrap(),
         certified.report,
         "metadata changes do not rewrite the original historical report"
     );
@@ -8108,9 +8160,12 @@ fn native_certificate_retention_checks_presented_and_current_authority() {
     );
     assert_eq!(book.head().unwrap(), published);
     assert_eq!(
-        book.replay_trial_balance(&certified.certificate)
-            .unwrap()
-            .unwrap(),
+        book.replay_trial_balance(
+            &Capability::embedded(VId(1), &["read"]).unwrap(),
+            &certified.certificate,
+        )
+        .unwrap()
+        .unwrap(),
         certified.report
     );
 
@@ -8227,9 +8282,12 @@ fn retained_certificates_are_idempotent_without_changing_the_certified_report() 
     );
     assert_eq!(book.head().unwrap(), retained.recorded_at);
     assert_eq!(
-        book.replay_trial_balance(&certified.certificate)
-            .unwrap()
-            .unwrap(),
+        book.replay_trial_balance(
+            &Capability::embedded(VId(1), &["read"]).unwrap(),
+            &certified.certificate,
+        )
+        .unwrap()
+        .unwrap(),
         certified.report
     );
     assert_eq!(
@@ -8386,7 +8444,12 @@ fn historical_inline_certificate_retries_do_not_reselect_placement() {
         certificate
     );
     assert_eq!(
-        book.replay_trial_balance(&certificate).unwrap().unwrap(),
+        book.replay_trial_balance(
+            &Capability::embedded(VId(1), &["read"]).unwrap(),
+            &certificate,
+        )
+        .unwrap()
+        .unwrap(),
         certified.report
     );
     let retained = book
@@ -8449,9 +8512,12 @@ fn initial_certificate_retention_can_follow_unrelated_commits() {
         retained
     );
     assert_eq!(
-        book.replay_trial_balance(&certified.certificate)
-            .unwrap()
-            .unwrap(),
+        book.replay_trial_balance(
+            &Capability::embedded(VId(1), &["read"]).unwrap(),
+            &certified.certificate,
+        )
+        .unwrap()
+        .unwrap(),
         certified.report,
         "delayed retention preserves the original historical report"
     );
@@ -8546,7 +8612,12 @@ fn restored_certificate_bytes_do_not_hide_a_later_record_version() {
         certificate
     );
     assert_eq!(
-        book.replay_trial_balance(&certificate).unwrap().unwrap(),
+        book.replay_trial_balance(
+            &Capability::embedded(VId(1), &["read"]).unwrap(),
+            &certificate,
+        )
+        .unwrap()
+        .unwrap(),
         certified.report,
         "the original report and certificate remain readable in history"
     );
@@ -8696,9 +8767,12 @@ fn certificate_binds_selectors_registry_native_inputs_and_exact_amounts() {
     assert_ne!(activity.certificate.digest, original.digest);
     assert!(activity.report.activity);
     assert_eq!(
-        book.replay_trial_balance(&activity.certificate)
-            .unwrap()
-            .unwrap(),
+        book.replay_trial_balance(
+            &Capability::embedded(VId(1), &["read"]).unwrap(),
+            &activity.certificate,
+        )
+        .unwrap()
+        .unwrap(),
         activity.report
     );
     for tamper in 0..8 {
@@ -8715,7 +8789,10 @@ fn certificate_binds_selectors_registry_native_inputs_and_exact_amounts() {
             6 => altered.output_digest[0] ^= 1,
             _ => altered.journal_leaves += 1,
         }
-        let refusal = book.replay_trial_balance(&altered).unwrap().unwrap_err();
+        let refusal = book
+            .replay_trial_balance(&Capability::embedded(VId(1), &["read"]).unwrap(), &altered)
+            .unwrap()
+            .unwrap_err();
         assert_eq!(
             refusal.code,
             crate::certificate::code::CERTIFICATE_INVALID,
@@ -8787,7 +8864,9 @@ fn replay_takes_the_retained_raw_text_closure_and_names_an_unavailable_one() {
         let legacy = trial.certificate.resealed_under(closure);
         assert_ne!(legacy.registry_digest, trial.certificate.registry_digest);
         assert_eq!(
-            book.replay_trial_balance(&legacy).unwrap().unwrap(),
+            book.replay_trial_balance(&Capability::embedded(VId(1), &["read"]).unwrap(), &legacy)
+                .unwrap()
+                .unwrap(),
             trial.report
         );
     }
@@ -8871,7 +8950,10 @@ fn certificate_replay_detects_rewrites_and_retirements_after_its_snapshot() {
         .unwrap();
         assert_eq!(old.proposal.effective_date, day);
         let refusal = book
-            .replay_trial_balance(&certificate)
+            .replay_trial_balance(
+                &Capability::embedded(VId(1), &["read"]).unwrap(),
+                &certificate,
+            )
             .unwrap()
             .unwrap_err();
         assert_eq!(refusal.code, crate::certificate::code::CERTIFICATE_INVALID);
@@ -9175,9 +9257,12 @@ fn certificate_status_tracks_migration_activation_not_staging_or_abandonment() {
         }
         for certified in [&before_run, &staged] {
             assert_eq!(
-                book.replay_trial_balance(&certified.certificate)
-                    .unwrap()
-                    .unwrap(),
+                book.replay_trial_balance(
+                    &Capability::embedded(VId(1), &["read"]).unwrap(),
+                    &certified.certificate,
+                )
+                .unwrap()
+                .unwrap(),
                 certified.report,
                 "the original known-at remains reproducible across lifecycle changes"
             );
@@ -9489,21 +9574,27 @@ fn certificate_status_excludes_full_detail_summarized_by_opening_balances() {
             "FullDetail before the run's opening date stays excluded after finalization"
         );
         assert_eq!(
-            book.replay_trial_balance(&certified.certificate)
-                .unwrap()
-                .unwrap(),
+            book.replay_trial_balance(
+                &Capability::embedded(VId(1), &["read"]).unwrap(),
+                &certified.certificate,
+            )
+            .unwrap()
+            .unwrap(),
             certified.report
         );
     }
     assert!(book.balance_as_of(prior_day, None).unwrap().rows.is_empty());
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     assert!(
-        book.period_activity(&["FY2025-P12".into()], None)
+        book.period_activity(&read_cap, &["FY2025-P12".into()], None)
+            .unwrap()
             .unwrap()
             .rows
             .is_empty()
     );
     assert_eq!(
-        book.period_activity(&["FY2026-OPEN".into()], None)
+        book.period_activity(&read_cap, &["FY2026-OPEN".into()], None)
+            .unwrap()
             .unwrap()
             .unit_totals[&usd.0],
         (1_000, 1_000)
@@ -9641,9 +9732,12 @@ fn certificate_status_ignores_period_controls_but_tracks_later_reservation_relea
             "the zero-leg April resolution releases March's selected reservation"
         );
         assert_eq!(
-            book.replay_trial_balance(&certified.certificate)
-                .unwrap()
-                .unwrap(),
+            book.replay_trial_balance(
+                &Capability::embedded(VId(1), &["read"]).unwrap(),
+                &certified.certificate,
+            )
+            .unwrap()
+            .unwrap(),
             certified.report
         );
     }
@@ -10341,7 +10435,7 @@ fn a_legal_hold_through_the_facade_lifts_only_with_a_second_humans_approval() {
         vec![placed.hold]
     );
     let plan = book
-        .plan_legal_hold_release(placed.hold, counsel, day, b"release")
+        .plan_legal_hold_release(&holder, placed.hold, counsel, day, b"release")
         .expect("kernel")
         .expect("planned");
     let digest = book.legal_hold_release_digest(&plan).unwrap();
@@ -10887,7 +10981,12 @@ fn directory_book_persists_across_reopen() {
         .expect("the retained certificate survived reopen");
     assert_eq!(certificate, certified_report.certificate);
     assert_eq!(
-        book.replay_trial_balance(&certificate).unwrap().unwrap(),
+        book.replay_trial_balance(
+            &Capability::embedded(VId(1), &["read"]).unwrap(),
+            &certificate,
+        )
+        .unwrap()
+        .unwrap(),
         certified_report.report
     );
     assert_eq!(
@@ -12092,6 +12191,153 @@ fn sync_reads_require_capability_and_context() {
         .exit,
         fa_journal::exit::SAFETY
     );
+
+    // Wave 8 migrated Book reads & pre-observation admission checks:
+    assert_eq!(
+        book.admit_statement_issuance(&no_read_cap)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    let close_cap = Capability::embedded(principal, &["close"]).unwrap();
+    assert!(book.admit_statement_issuance(&close_cap).unwrap().is_ok());
+
+    assert_eq!(
+        book.plan_legal_hold_release(&read_cap, VId(0x999), principal, jan_10, b"rel-denied")
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.events(&no_read_cap, None).unwrap().unwrap_err().exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(book.events(&read_cap, None).unwrap().unwrap().is_empty());
+    assert_eq!(
+        book.migration_source_manifest(&no_read_cap, VId(0x999), None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.migration_source_manifest(&read_cap, VId(0x999), None)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        book.custody_chain(&no_read_cap, &doc.oid())
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.custody_chain(&read_cap, &doc.oid())
+            .unwrap()
+            .unwrap()
+            .len(),
+        1
+    );
+    let feb_10 = DateDay::from_ymd(2026, 2, 10).unwrap();
+    let jan_only_date = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .effective_through(DateDay::from_ymd(2026, 1, 31).unwrap());
+    assert_eq!(
+        book.format_journal(&no_read_cap, jan_10, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.format_journal(&jan_only_date, feb_10, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.format_journal(&jan_only_date, jan_10, None)
+            .unwrap()
+            .is_ok()
+    );
+    let cert_p02 = book
+        .certify_trial_balance(crate::TrialBalanceSelection::Periods(p02.clone()), None)
+        .unwrap()
+        .unwrap()
+        .certificate;
+    assert_eq!(
+        book.replay_trial_balance(&no_read_cap, &cert_p02)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.replay_trial_balance(&jan_only, &cert_p02)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.replay_trial_balance(&read_cap, &cert_p02)
+            .unwrap()
+            .is_ok()
+    );
+    assert_eq!(
+        book.access_log(&no_read_cap, CommitSeq(0))
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(book.access_log(&read_cap, CommitSeq(0)).unwrap().is_ok());
+    assert_eq!(
+        book.verify_fx_conversions(&no_read_cap, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.verify_fx_conversions(&read_cap, None)
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
+    assert_eq!(
+        book.verify_periods(&no_read_cap, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.verify_periods(&read_cap, None)
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
+    assert_eq!(
+        book.period_activity(&no_read_cap, &p01, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.period_activity(&jan_only, &p02, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(book.period_activity(&jan_only, &p01, None).unwrap().is_ok());
 
     // 7. Maintained-register fast path also observes caller Cx cancellation.
     let maintain = Capability::embedded(principal, &["read", "verify", "maintain"]).unwrap();

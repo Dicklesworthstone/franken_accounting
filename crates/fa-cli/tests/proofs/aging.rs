@@ -966,7 +966,11 @@ fn due_date_aging_workpapers_export_to_file_and_inline_with_independent_request_
         .unwrap();
     assert_eq!(text(&inline, "text"), workpaper);
     let book = fixture.open();
-    let accesses = book.access_log(fgdb_types::CommitSeq(before)).unwrap();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    let accesses = book
+        .access_log(&read_cap, fgdb_types::CommitSeq(before))
+        .unwrap()
+        .unwrap();
     assert_eq!(
         accesses.len(),
         1,

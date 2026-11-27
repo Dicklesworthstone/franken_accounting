@@ -88,8 +88,8 @@ impl Book {
             }
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let before = self.verify_periods(Some(known_at))?;
-        let current = self.verify_periods(None)?;
+        let before = self.verify_periods_internal(&scope.purposes, Some(known_at))?;
+        let current = self.verify_periods_internal(&scope.purposes, None)?;
         if !before.is_green() || !current.is_green() {
             return Ok(Err(crate::draft_review::invalid(
                 "the reviewed period lifecycle does not match its retained native history",

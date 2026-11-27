@@ -2549,7 +2549,7 @@ pub fn init_dir(
             sched_ver.drift
         )));
     }
-    let per_ver = book.verify_periods(None)?;
+    let per_ver = book.verify_periods(&maintain_cap, None)??;
     if !per_ver.drift.is_empty() {
         return Err(DemoError::Verification(format!(
             "periods drift: {:?}",

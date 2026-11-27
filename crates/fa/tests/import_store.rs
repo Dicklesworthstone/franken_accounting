@@ -107,7 +107,8 @@ fn read_back(book: &mut Book, docs: &[Document], result: &ImportRecorded) {
             book.document_commitment(&doc.oid()).unwrap(),
             Some(doc.doc_commit())
         );
-        let custody = book.custody_chain(&doc.oid()).unwrap();
+        let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
+        let custody = book.custody_chain(&read_cap, &doc.oid()).unwrap().unwrap();
         assert_eq!(custody.len(), 1);
         assert_eq!(custody[0].1, result.receipt.recorded_at);
     }
@@ -207,7 +208,14 @@ fn scratch_imports_share_blob_storage_but_never_publish_into_the_source_journal(
     );
     for doc in &docs {
         assert_eq!(source.document_commitment(&doc.oid()).unwrap(), None);
-        assert!(source.custody_chain(&doc.oid()).unwrap().is_empty());
+        let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
+        assert!(
+            source
+                .custody_chain(&read_cap, &doc.oid())
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
     }
     assert_eq!(source.head().unwrap(), before);
     // An explicit source import is a distinct publication. Existing blob

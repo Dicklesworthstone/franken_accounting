@@ -223,9 +223,11 @@ offsetting-out,2025-12-31,{LEGACY_EQUITY},50.00,,USD,Offsetting equity reversal,
         source_binding(&prepared).get("complete"),
         Some(&Json::Bool(false))
     );
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     let book = fixture.open();
     let manifest = book
-        .migration_source_manifest(run_id(&fixture), None)
+        .migration_source_manifest(&read_cap, run_id(&fixture), None)
+        .unwrap()
         .unwrap()
         .unwrap();
     assert_eq!(hex(&manifest.digest().unwrap()), digest);
@@ -449,8 +451,10 @@ fn unbound_package(fixture: &Fixture, parsed_source: Option<&str>) -> (String, V
         )
         .unwrap()
         .unwrap();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     assert!(
-        book.migration_source_manifest(run.vid, None)
+        book.migration_source_manifest(&read_cap, run.vid, None)
+            .unwrap()
             .unwrap()
             .is_none()
     );
@@ -487,7 +491,12 @@ fn empty_retained_packages_resume_binding_without_regeneration_or_invalid_select
         assert!(
             fixture
                 .open()
-                .migration_source_manifest(run_id(&fixture), None)
+                .migration_source_manifest(
+                    &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                    run_id(&fixture),
+                    None,
+                )
+                .unwrap()
                 .unwrap()
                 .is_none()
         );
@@ -593,7 +602,12 @@ fn empty_retained_packages_resume_binding_without_regeneration_or_invalid_select
         }
         let manifest = fixture
             .open()
-            .migration_source_manifest(run_id(&fixture), None)
+            .migration_source_manifest(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                run_id(&fixture),
+                None,
+            )
+            .unwrap()
             .unwrap()
             .unwrap();
         assert_eq!(manifest.package_oid, parse_oid(&package));
@@ -793,8 +807,10 @@ fn staged_legacy_unbound_packages_keep_retry_and_finalization_without_retroactiv
         })
         .unwrap()
         .unwrap();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     assert!(
-        book.migration_source_manifest(run_id(&fixture), None)
+        book.migration_source_manifest(&read_cap, run_id(&fixture), None)
+            .unwrap()
             .unwrap()
             .is_none()
     );
@@ -834,7 +850,8 @@ fn staged_legacy_unbound_packages_keep_retry_and_finalization_without_retroactiv
     assert!(
         fixture
             .open()
-            .migration_source_manifest(run_id(&fixture), None)
+            .migration_source_manifest(&read_cap, run_id(&fixture), None)
+            .unwrap()
             .unwrap()
             .is_none()
     );
@@ -853,7 +870,8 @@ fn staged_legacy_unbound_packages_keep_retry_and_finalization_without_retroactiv
     assert!(
         fixture
             .open()
-            .migration_source_manifest(run_id(&fixture), None)
+            .migration_source_manifest(&read_cap, run_id(&fixture), None)
+            .unwrap()
             .unwrap()
             .is_none()
     );

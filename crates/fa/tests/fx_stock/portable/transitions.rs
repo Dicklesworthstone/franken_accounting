@@ -121,7 +121,15 @@ fn scheduled_foreign_accrual_exports_replay_original_carrying_after_later_quotes
             .unwrap()
             .is_green()
     );
-    assert!(fixture.book.verify_fx_conversions(None).unwrap().is_green());
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    assert!(
+        fixture
+            .book
+            .verify_fx_conversions(&read_cap, None)
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
     let offset = certify(&mut fixture, TrialBalanceSelection::AsOf(day(2, 28)));
     let february = certify(
         &mut fixture,

@@ -87,8 +87,10 @@ fn source_bound_account_ads_proves_partial_and_finalized_populations_and_rejects
     );
     let book = fixture.open();
     let key = book.checkpoint_public_key();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     let manifest = book
-        .migration_source_manifest(run_id(&fixture), None)
+        .migration_source_manifest(&read_cap, run_id(&fixture), None)
+        .unwrap()
         .unwrap()
         .unwrap();
     assert_eq!(manifest.chunks.len(), 2);

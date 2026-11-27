@@ -134,9 +134,11 @@ fn bound_cli_refuses_offsetting_omission_and_preserves_terminal_retry_and_v4_pro
         Some(&Json::Bool(false))
     );
 
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     let book = fixture.open();
     let manifest = book
-        .migration_source_manifest(vid(&fixture.run_vid), None)
+        .migration_source_manifest(&read_cap, vid(&fixture.run_vid), None)
+        .unwrap()
         .unwrap()
         .unwrap();
     assert_eq!(text(bound, "book_id"), hex(&book.context().book_id.0));
@@ -151,9 +153,11 @@ fn bound_cli_refuses_offsetting_omission_and_preserves_terminal_retry_and_v4_pro
     );
     assert!(
         book.migration_source_manifest(
+            &read_cap,
             vid(&fixture.run_vid),
             Some(CommitSeq((before + 1) as u64)),
         )
+        .unwrap()
         .unwrap()
         .is_none()
     );
@@ -531,10 +535,12 @@ fn upload_then_binding_expiry_preserves_package_and_recovers_under_current_autho
     assert_eq!(events.len(), 1);
     assert_eq!(text(data(&events[0]), "refusal_id"), "FA-REF-014");
     assert_eq!(head(&fixture.book), i128::from(expires.0));
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     assert!(
         fixture
             .open()
-            .migration_source_manifest(vid(&fixture.run_vid), None)
+            .migration_source_manifest(&read_cap, vid(&fixture.run_vid), None)
+            .unwrap()
             .unwrap()
             .is_none()
     );

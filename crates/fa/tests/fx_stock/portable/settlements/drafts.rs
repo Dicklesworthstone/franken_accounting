@@ -131,7 +131,14 @@ fn foreign_draft_review_preserves_carrying_reports_and_original_trunk() {
                 .iter()
                 .all(|pair| pair.source_seq == pair.scratch_seq)
         );
-        assert!(scratch.verify_fx_conversions(None).unwrap().is_green());
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        assert!(
+            scratch
+                .verify_fx_conversions(&read_cap, None)
+                .unwrap()
+                .unwrap()
+                .is_green()
+        );
         let items = scratch.open_items(None, None).unwrap();
         for (target, expected) in targets.into_iter().zip(remaining) {
             let item = items

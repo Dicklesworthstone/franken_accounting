@@ -247,7 +247,14 @@ fn retained_rate_values_a_real_invoice_without_revaluing_history() {
     assert_eq!(receipt.doc_commit, rate.doc_commit().unwrap());
     assert_eq!(receipt.grade, grade("HumanUpload"));
     assert!(receipt.recorded_at > before_upload);
-    assert_eq!(f.book.custody_chain(&receipt.oid).unwrap().len(), 1);
+    assert_eq!(
+        f.book
+            .custody_chain(&cap(&["read"]), &receipt.oid)
+            .unwrap()
+            .unwrap()
+            .len(),
+        1
+    );
     let DocumentRead::Full(document) = f
         .book
         .read_document_for(&cap(&["read"]), &receipt.oid)
@@ -618,7 +625,14 @@ fn typed_rate_upload_preserves_the_original_uploader_evidence_grade() {
     assert_eq!(repeat.doc_commit, first.doc_commit);
     assert_eq!(repeat.recorded_at, first.recorded_at);
     assert_eq!(repeat.grade, grade("AgentUpload"));
-    assert_eq!(f.book.custody_chain(&first.oid).unwrap().len(), 1);
+    assert_eq!(
+        f.book
+            .custody_chain(&cap(&["read"]), &first.oid)
+            .unwrap()
+            .unwrap()
+            .len(),
+        1
+    );
     let denied = f
         .book
         .upload_fx_rate(&cap(&["read"]), &rate)

@@ -173,7 +173,13 @@ pub(crate) fn proof_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         fa_policy::require(&capability, op, "exporting accounting proofs")
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
     }
-    let mut book = ctx.books.open(args)?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit_read(&capability, principal, book.context().book_id)
+            .and_then(|()| fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None))
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.admit_current(&capability)??;
+        Ok(())
+    })?;
     if kind == "evidence-disclosure" {
         let entry_vid = entry.ok_or_else(|| usage("--entry is required", EXAMPLE))?;
         let document = Oid(fixed_hex(required(args, "--document")?, "--document")?);
@@ -902,19 +908,18 @@ pub(crate) fn bundle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut book = ctx.books.open_admitted(args, |book| {
         fa_policy::admit_read(&capability, principal, book.context().book_id)
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-        if report_source.is_some() {
-            fa_policy::reach(
-                &capability,
-                &fa_policy::Reach {
-                    observes: capability
-                        .known_at_pin()
-                        .map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
-                    ..fa_policy::Reach::whole_book(true)
-                },
-                None,
-            )
+        let reach = if report_source.is_some() {
+            fa_policy::Reach {
+                observes: capability
+                    .known_at_pin()
+                    .map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
+                ..fa_policy::Reach::whole_book(true)
+            }
+        } else {
+            fa_policy::Reach::whole_book(true)
+        };
+        fa_policy::reach(&capability, &reach, None)
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-        }
         book.admit_current(&capability)??;
         Ok(())
     })?;

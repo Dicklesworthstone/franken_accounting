@@ -198,7 +198,11 @@ fn recorded_access_events_reach_signed_checkpoints_and_complete_offline_proofs()
     assert_eq!(access_leaves.len(), 2);
     assert_eq!(access_leaves[0].record_digest, first.digest);
     assert_eq!(access_leaves[1].record_digest, second.digest);
-    assert_eq!(book.access_log(CommitSeq(0)).unwrap(), vec![first, second]);
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    assert_eq!(
+        book.access_log(&read_cap, CommitSeq(0)).unwrap().unwrap(),
+        vec![first, second]
+    );
 
     // These exports and the direct log read do not invent additional records;
     // the session layer, not proof construction, owns access-attempt recording.

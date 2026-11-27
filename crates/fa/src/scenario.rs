@@ -304,7 +304,7 @@ impl Book {
         };
         let fork_at = view.body.fork_at;
         let trunk = if activity {
-            self.period_activity(periods, Some(fork_at))?
+            self.period_activity_internal(periods, Some(fork_at))?
         } else {
             self.trial_balance_at(periods, Some(fork_at))?
         };
@@ -349,7 +349,7 @@ impl Book {
             Err(refusal) => return Ok(Err(refusal)),
         };
         let other = if activity {
-            scenario.book.period_activity(periods, None)?
+            scenario.book.period_activity_internal(periods, None)?
         } else {
             scenario.book.trial_balance_at(periods, None)?
         };

@@ -1831,9 +1831,19 @@ impl Book {
     /// List committed REA economic events at `known_at` (`None` = head), ordered by `(occurred_on, code)`.
     pub fn events(
         &self,
+        capability: &fa_policy::Capability,
         known_at: Option<CommitSeq>,
-    ) -> Result<Vec<fa_journal::EventRow>, BookError> {
-        with_store!(&self.store, core => core.events(&self.purposes(), known_at))
+    ) -> Outcome<Vec<fa_journal::EventRow>> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Err(refusal) = scope.admit_whole_book(known_at)? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(
+            with_store!(&self.store, core => core.events(&scope.purposes, known_at))?,
+        ))
     }
 
     /// Read a committed REA economic event by `vid` at `known_at` (`None` = head).
@@ -2466,6 +2476,12 @@ impl Book {
     /// Every draft of the book.
     pub fn drafts(&self) -> Result<Vec<fa_journal::DraftView>, BookError> {
         with_store!(&self.store, core => core.drafts(&self.purposes()))
+    }
+
+    /// Admit `capability` for statement issuance (`IssuanceControl::Issue`)
+    /// before observing control dates, ticks, or period state (doctrine 8).
+    pub fn admit_statement_issuance(&self, capability: &fa_journal::Capability) -> Outcome<()> {
+        with_store!(&self.store, core => core.admit_statement_issuance(&self.purposes(), capability))
     }
 
     /// Plan the issuance of the retained statement certificate `certificate`
@@ -3832,11 +3848,21 @@ impl Book {
     /// unbound run. Absence never establishes source completeness.
     pub fn migration_source_manifest(
         &self,
+        capability: &fa_policy::Capability,
         run: VId,
         known_at: Option<CommitSeq>,
-    ) -> Result<Option<fa_model::migration_source::SourceManifest>, BookError> {
-        with_store!(&self.store, core => core.migration_source_manifest(
-            &self.purposes(), run, known_at,
+    ) -> Outcome<Option<fa_model::migration_source::SourceManifest>> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Err(refusal) = scope.admit_whole_book(known_at)? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(
+            with_store!(&self.store, core => core.migration_source_manifest(
+                &scope.purposes, run, known_at,
+            ))?,
         ))
     }
 
@@ -5061,9 +5087,16 @@ impl Book {
     /// The document's chain of custody, verified, oldest first.
     pub fn custody_chain(
         &self,
+        capability: &fa_policy::Capability,
         document: &fa_model::Oid,
-    ) -> Result<Vec<(fa_journal::CustodyEvent, CommitSeq)>, BookError> {
-        with_store!(&self.store, core => core.custody_chain(&self.purposes(), document))
+    ) -> Outcome<Vec<(fa_journal::CustodyEvent, CommitSeq)>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.custody_chain(&scope.purposes, document))?,
+        ))
     }
 
     /// Place a legal hold (plan §8.5) over `reach` — named entries,
@@ -5091,13 +5124,14 @@ impl Book {
     /// [`Book::release_legal_hold`] commits exactly the planned proposal.
     pub fn plan_legal_hold_release(
         &self,
+        capability: &fa_policy::Capability,
         hold: VId,
         principal: VId,
         effective_date: DateDay,
         idempotency_key: &[u8],
     ) -> Outcome<fa_journal::ReleasePlan> {
         with_store!(&self.store, core => core.plan_legal_hold_release(
-            &self.purposes(), hold, principal, effective_date, idempotency_key,
+            &self.purposes(), capability, hold, principal, effective_date, idempotency_key,
         ))
     }
 
@@ -5622,10 +5656,21 @@ impl Book {
     /// interop shape every `fa-formats` exporter reads (plan §8.6, §15.9).
     pub fn format_journal(
         &self,
+        capability: &fa_policy::Capability,
         effective_through: fa_time::DateDay,
         known_at: Option<CommitSeq>,
-    ) -> Result<fa_formats::FormatJournal, BookError> {
-        with_store!(&self.store, core => core.format_journal(&self.purposes(), effective_through, known_at))
+    ) -> Outcome<fa_formats::FormatJournal> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let seq = match scope.admit_as_of(effective_through, known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(with_store!(&self.store, core => core.format_journal(
+            &scope.purposes, effective_through, Some(seq)
+        ))?))
     }
 
     /// The FDIC Part 370 input snapshot at end of day `as_of`, as known at
@@ -6273,9 +6318,19 @@ impl Book {
     /// refusing changed inputs, unavailable history or different output bytes.
     pub fn replay_trial_balance(
         &self,
+        capability: &fa_policy::Capability,
         certificate: &crate::ReportCertificate,
     ) -> Outcome<TrialBalance> {
-        with_store!(&self.store, core => core.replay_trial_balance(&self.purposes(), certificate))
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Err(refusal) =
+            scope.admit_report(&certificate.selection, Some(certificate.known_at))?
+        {
+            return Ok(Err(refusal));
+        }
+        with_store!(&self.store, core => core.replay_trial_balance(&scope.purposes, certificate))
     }
 
     pub fn certificate_status(
@@ -6320,10 +6375,16 @@ impl Book {
     /// Every AccessEvent recorded after `since`, in recording order.
     pub fn access_log(
         &self,
+        capability: &fa_policy::Capability,
         since: CommitSeq,
-    ) -> Result<Vec<crate::access_log::RecordedAccess>, BookError> {
-        let purposes = self.purposes();
-        with_store!(&self.store, core => self.runtime.block_on(core.access_log(&purposes, since)))
+    ) -> Outcome<Vec<crate::access_log::RecordedAccess>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(with_store!(&self.store, core => self.runtime.block_on(
+            core.access_log(&scope.purposes, since)
+        ))?))
     }
 
     /// Read a pinned access-log selection under current whole-book authority.
@@ -8611,9 +8672,19 @@ impl Book {
     /// names (plan §6.4, §15.3 `fa verify fx-conversion`; FA-INV-01 `base`).
     pub fn verify_fx_conversions(
         &self,
+        capability: &fa_policy::Capability,
         known_at: Option<CommitSeq>,
-    ) -> Result<fa_journal::FxConversionVerification, BookError> {
-        with_store!(&self.store, core => core.verify_fx_conversions(&self.purposes(), known_at))
+    ) -> Outcome<fa_journal::FxConversionVerification> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Err(refusal) = scope.admit_whole_book(known_at)? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(
+            with_store!(&self.store, core => core.verify_fx_conversions(&scope.purposes, known_at))?,
+        ))
     }
 
     /// Verify FX laws against complete native history after reopening a book.
@@ -8636,9 +8707,25 @@ impl Book {
     /// cannot discover a year whose control and all period vertices were retired.
     pub fn verify_periods(
         &self,
+        capability: &fa_policy::Capability,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<fa_journal::PeriodVerification> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Err(refusal) = scope.admit_whole_book(known_at)? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(self.verify_periods_internal(&scope.purposes, known_at)?))
+    }
+
+    pub(crate) fn verify_periods_internal(
+        &self,
+        purposes: &PurposeContexts,
         known_at: Option<CommitSeq>,
     ) -> Result<fa_journal::PeriodVerification, BookError> {
-        with_store!(&self.store, core => core.verify_periods(&self.purposes(), known_at))
+        with_store!(&self.store, core => core.verify_periods(purposes, known_at))
     }
 
     /// Verify complete native Entry history and period projections at one
@@ -9233,6 +9320,26 @@ impl Book {
     /// Literal movements in the selected periods, with each period counted once.
     /// This does not apply income-statement class exclusions.
     pub fn period_activity(
+        &self,
+        capability: &fa_policy::Capability,
+        periods: &[String],
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<TrialBalance> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let selection = crate::TrialBalanceSelection::Activity(periods.to_vec()).into();
+        let seq = match scope.admit_report(&selection, known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.period_activity(&scope.purposes, periods, Some(seq)))?,
+        ))
+    }
+
+    pub(crate) fn period_activity_internal(
         &self,
         periods: &[String],
         known_at: Option<CommitSeq>,
@@ -9924,7 +10031,7 @@ pub struct ReadScope<'b> {
     /// source handle, including when the query target is a historical replay.
     authority_source: &'b Book,
     authority: fa_journal::policy::ReadAuthority,
-    purposes: PurposeContexts,
+    pub(crate) purposes: PurposeContexts,
 }
 
 impl ReadScope<'_> {

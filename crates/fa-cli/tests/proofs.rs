@@ -226,7 +226,11 @@ impl Fixture {
 
     fn assert_proof_accesses_since(&self, before: u64, principal: &str, count: usize) {
         let book = self.open();
-        let events = book.access_log(fgdb_types::CommitSeq(before)).unwrap();
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        let events = book
+            .access_log(&read_cap, fgdb_types::CommitSeq(before))
+            .unwrap()
+            .unwrap();
         assert_eq!(events.len(), count, "one receipt per bound export");
         for (index, event) in events.iter().enumerate() {
             let observed = before + u64::try_from(index).unwrap();
@@ -1425,7 +1429,11 @@ fn a_bound_agent_needs_explicit_read_and_produce_and_cannot_select_a_host_file()
     // observes; the host path is refused before the book is opened, so the
     // receipts are the only publication.
     let book = f.open();
-    let events = book.access_log(fgdb_types::CommitSeq(before)).unwrap();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    let events = book
+        .access_log(&read_cap, fgdb_types::CommitSeq(before))
+        .unwrap()
+        .unwrap();
     let commands: Vec<&str> = events
         .iter()
         .map(|event| {

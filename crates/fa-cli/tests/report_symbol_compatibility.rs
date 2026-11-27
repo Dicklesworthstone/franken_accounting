@@ -340,7 +340,11 @@ impl Fixture {
             Entropy::deterministic(183),
         )
         .unwrap()
-        .access_log(since)
+        .access_log(
+            &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+            since,
+        )
+        .unwrap()
         .unwrap()
         .len() as u64
     }

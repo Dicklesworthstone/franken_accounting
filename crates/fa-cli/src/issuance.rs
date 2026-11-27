@@ -409,7 +409,10 @@ fn plan(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )),
     };
     let capability = ctx.capability(args, &["close", "read"])?;
-    let book = ctx.books.open(args)?;
+    let book = ctx.books.open_admitted(args, |book| {
+        book.admit_statement_issuance(&capability)??;
+        Ok(())
+    })?;
     let date = control_date(args, &book)?;
     let plan = book.plan_statement_issuance(
         &capability,

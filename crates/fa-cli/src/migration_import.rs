@@ -1598,8 +1598,12 @@ fn source_manifest(loaded: &Loaded) -> Result<SourceManifest, Fail> {
 /// A native binding must describe this exact retained package, including its
 /// source order and declared row count. A new, internally consistent Workpaper
 /// cannot replace a bound package, even before the first chunk is staged.
-fn verified_source_binding(book: &Book, loaded: &Loaded) -> Result<Option<SourceManifest>, Fail> {
-    let Some(manifest) = book.migration_source_manifest(loaded.run.vid, None)? else {
+fn verified_source_binding(
+    book: &Book,
+    cap: &Capability,
+    loaded: &Loaded,
+) -> Result<Option<SourceManifest>, Fail> {
+    let Some(manifest) = book.migration_source_manifest(cap, loaded.run.vid, None)?? else {
         return Ok(None);
     };
     if manifest != source_manifest(loaded)? {
@@ -1612,7 +1616,7 @@ fn verified_source_binding(book: &Book, loaded: &Loaded) -> Result<Option<Source
 
 fn bind_source(book: &mut Book, cap: &Capability, loaded: &Loaded) -> Result<RunControlled, Fail> {
     admit_book(book, cap, true)?;
-    let existing = verified_source_binding(book, loaded)?;
+    let existing = verified_source_binding(book, cap, loaded)?;
     let manifest = source_manifest(loaded)?;
     // This retained sealed value is used only to derive the native fixed
     // identity. No nonce is derived, and it is never the new control's text.
@@ -1655,8 +1659,8 @@ fn bind_source(book: &mut Book, cap: &Capability, loaded: &Loaded) -> Result<Run
     )??)
 }
 
-fn source_binding_fields(book: &Book, loaded: &Loaded) -> Result<Json, Fail> {
-    let Some(manifest) = verified_source_binding(book, loaded)? else {
+fn source_binding_fields(book: &Book, cap: &Capability, loaded: &Loaded) -> Result<Json, Fail> {
+    let Some(manifest) = verified_source_binding(book, cap, loaded)? else {
         return Ok(Json::Null);
     };
     let digest = manifest
@@ -2122,7 +2126,7 @@ fn load_package(
         period,
         tie,
     };
-    verified_source_binding(book, &loaded)?;
+    verified_source_binding(book, cap, &loaded)?;
     Ok(loaded)
 }
 
@@ -2133,7 +2137,11 @@ fn side_name(side: Side) -> &'static str {
     }
 }
 
-fn fields(book: &Book, loaded: &Loaded) -> Result<Vec<(&'static str, Json)>, Fail> {
+fn fields(
+    book: &Book,
+    cap: &Capability,
+    loaded: &Loaded,
+) -> Result<Vec<(&'static str, Json)>, Fail> {
     let chunks = loaded
         .package
         .proposals
@@ -2249,7 +2257,7 @@ fn fields(book: &Book, loaded: &Loaded) -> Result<Vec<(&'static str, Json)>, Fai
         ("run_state", s(loaded.run.state.name())),
         ("ties_out", Json::Bool(loaded.tie.mismatches.is_empty())),
         ("chunks", Json::Arr(chunks)),
-        ("source_binding", source_binding_fields(book, loaded)?),
+        ("source_binding", source_binding_fields(book, cap, loaded)?),
     ];
     fields.push((
         "sole_opening_source",
@@ -2424,7 +2432,7 @@ pub(crate) fn import_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 tie,
             }
         };
-        verified_source_binding(&book, &loaded)?;
+        verified_source_binding(&book, &cap, &loaded)?;
         let review = review_text(&book, &loaded)?;
         if let Some(path) = args.flag("--plan-out") {
             write_post_plan(&ctx.files, path, &loaded.document.bytes)?;
@@ -2457,7 +2465,7 @@ pub(crate) fn import_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         } else {
             Json::Null
         };
-        let mut output = fields(&book, &loaded)?;
+        let mut output = fields(&book, &cap, &loaded)?;
         output.push(("source_binding_receipt", binding));
         output.push(("recorded_at", Json::Int(i128::from(added.recorded_at.0))));
         output.push(("already_recorded", Json::Bool(added.already_recorded)));
@@ -2486,7 +2494,7 @@ pub(crate) fn import_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if action == "show" {
         ctx.out.at_book(&book)?;
         let review = review_text(&book, &loaded)?;
-        ctx.out.event("migration_import_package", fields(&book, &loaded)?, &format!(
+        ctx.out.event("migration_import_package", fields(&book, &cap, &loaded)?, &format!(
             "legacy {} package D:{} for `{}`: {}/{} exact chunks staged; run {}; finalization remains an independently approved native transition\n{review}",
             loaded.package.kind.mode_name(), hex(&package_oid.0), loaded.run.body.run_key, loaded.tie.chunks.len(), loaded.package.proposals.len(), loaded.run.state.name(),
         ));

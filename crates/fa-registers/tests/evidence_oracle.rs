@@ -1429,9 +1429,11 @@ impl Book {
             [32; 32],
             [32; 24],
         );
+        let cap = Capability::embedded(VId(u128::from(PREPARER)), &["hold"]).expect("hold");
         let plan = plan_release(
             &self.db,
             &self.book,
+            &cap,
             hold,
             VId(u128::from(PREPARER)),
             DateDay::from_ymd(2026, 3, 25).unwrap(),

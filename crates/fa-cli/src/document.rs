@@ -292,7 +292,7 @@ fn show_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "list the documents the book holds with `fa document list --json`",
         )));
     };
-    let custody = custody_events(&book.custody_chain(&oid)?)?;
+    let custody = custody_events(&book.custody_chain(&cap, &oid)??)?;
     let holds = book.legal_holds_on(&cap, document_vid(&oid))??;
     let bates = book.document_bates_ranges(&cap, &oid)??;
     ctx.out.at_book(&book)?;
@@ -1362,7 +1362,7 @@ fn custody_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let book = ctx
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let chain = book.custody_chain(&oid)?;
+    let chain = book.custody_chain(&cap, &oid)??;
     ctx.out.at_book(&book)?;
     let events = custody_events(&chain)?;
     ctx.out.event(
@@ -1578,7 +1578,7 @@ fn hold_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         "commit with `fa hold release <hold_vid> --plan <file> --approval <vid>`",
                     ));
                 }
-                let plan = book.plan_legal_hold_release(hold, who, date, &key)??;
+                let plan = book.plan_legal_hold_release(&capability, hold, who, date, &key)??;
                 let digest = book.legal_hold_release_digest(&plan)?;
                 let bytes = encode_release_plan(&plan)?;
                 let plan_out = args.flag("--plan-out");
@@ -1618,7 +1618,7 @@ fn hold_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     }
                     decoded
                 }
-                None => book.plan_legal_hold_release(hold, who, date, &key)??,
+                None => book.plan_legal_hold_release(&capability, hold, who, date, &key)??,
             };
             let digest = book.legal_hold_release_digest(&plan)?;
             let approvals = approval_flags
