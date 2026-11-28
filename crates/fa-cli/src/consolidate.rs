@@ -66,6 +66,11 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
         )
     })?;
     let (known_at, requested_utc_ns) = known_at_flag(args, &book, &ctx.out)?;
+    // Both native reads and certificates may need saved commit history on a
+    // reopened book. A functional report prepares its valuation sources below.
+    if !functional {
+        book.prepare_report_history(who, &capability, known_at)??;
+    }
     let (group, functional_unit, certificate) = if certify {
         let certified = if functional {
             match requested_utc_ns {
@@ -80,9 +85,6 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
                 }
             }
         } else {
-            // Admission precedes loading, and the requested prefix (not merely
-            // HEAD) decides whether cold retained native history is required.
-            book.prepare_report_history(who, &capability, known_at)??;
             let selection = fa::ReportSelection::DeclaredConsolidation {
                 period: period.clone(),
             };

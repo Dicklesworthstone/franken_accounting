@@ -28690,7 +28690,21 @@ fn consolidate_eliminates_a_groups_intercompany_and_investments_and_allocates_th
     let (code, replayed) = run(&["replay", &cert]);
     assert_eq!(code, 0, "{replayed}");
     assert_eq!(replayed, original);
-    // The prefix before it still consolidates, to the same run.
+    // Reopen with the delta window retired. The old prefix still consolidates
+    // to the original group even though the new charge prevents a HEAD report.
+    {
+        use fa::{Book, BookKeys, Entropy};
+        let keys = BookKeys::load(&book.join("book.keys")).unwrap();
+        let selected = fgdb_types::CommitSeq(u64::try_from(at).unwrap());
+        let mut handle = Book::open_dir(&book, keys.clone(), Entropy::production()).unwrap();
+        let head = handle.head().unwrap();
+        assert!(selected < head);
+        handle.compact_storage().unwrap();
+        drop(handle);
+        let reopened = Book::open_dir(&book, keys, Entropy::production()).unwrap();
+        assert!(!reopened.has_delta_since(selected).unwrap());
+        assert_eq!(reopened.head().unwrap(), head);
+    }
     let (code, out) = run(&[
         "consolidate",
         "--period",
