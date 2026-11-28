@@ -435,17 +435,29 @@ fn sources(
     infos: &BTreeMap<usize, metadata::EntryInfo<'_>>,
     migration_activations: &BTreeMap<u64, u64>,
 ) -> Result<(BookParameters, BTreeMap<usize, valuation::CheckedEntry>), ReportError> {
-    let group = matches!(
+    // The outer verifier reconstructs the retained TimeEvidence brackets from
+    // the complete observation frontier before replay. Valuation still reads
+    // only the monetary prefix at cert.known_at, not that later frontier.
+    let instant_supported = matches!(
         cert.selection,
-        Selection::Consolidation(_) | Selection::DeclaredConsolidation(_)
+        Selection::Periods(_)
+            | Selection::AsOf(_)
+            | Selection::Activity(_)
+            | Selection::Statement(_)
+            | Selection::Consolidation(_)
+            | Selection::DeclaredConsolidation(_)
     );
-    if cert.branch != [0; 16] || (cert.time_selection.is_some() && !group) {
+    if cert.branch != [0; 16] || (cert.time_selection.is_some() && !instant_supported) {
         return Err(failed(
             "supported_report",
             "functional valuation requires trunk and a supported time selector",
         ));
     }
-    let spec = BookParameters::read(book_bytes, &cert.book)?;
+    let spec = if cert.time_selection.is_some() {
+        BookParameters::read_with_time_policy(book_bytes, &cert.book, true)?
+    } else {
+        BookParameters::read(book_bytes, &cert.book)?
+    };
     if !schema.calendar_matches(&spec.calendar)
         || !registry
             .units

@@ -1350,6 +1350,10 @@ fn functional_trial_balance_certificate_keeps_original_instant_brackets_on_repla
     fixture.post("instant-tb-january", "2026-01-05", "100.00", 11);
     let expected_prefix = head(&fixture.book);
     tick(UPPER_NS);
+    let earlier = ok(
+        &fixture.book,
+        &["checkpoint", "create", "--grant", "witness"],
+    );
     fixture.post("instant-tb-later", "2026-02-05", "200.00", 12);
     let original = ok_many(
         &fixture.book,
@@ -1378,6 +1382,73 @@ fn functional_trial_balance_certificate_keeps_original_instant_brackets_on_repla
         ok_many(&fixture.book, &["replay", &reference])[0],
         original[0]
     );
+
+    let certificate =
+        fa::ReportCertificate::decode(&unhex(text(data(&original[1]), "bytes"))).unwrap();
+    let selected_time = certificate.time_selection.as_ref().unwrap();
+    assert!(selected_time.resolution.frontier > certificate.known_at.0);
+    assert!(integer(data(&earlier), "through_seq") >= expected_prefix);
+    assert!(
+        integer(data(&earlier), "through_seq") < i128::from(selected_time.resolution.frontier)
+    );
+    // Covering the monetary prefix and both ticks is still insufficient
+    // when the retained observation frontier extends beyond the checkpoint.
+    let before = head(&fixture.book);
+    let (status, refusal) = run(
+        &fixture.book,
+        &[
+            "bundle",
+            "produce",
+            "--certificate",
+            &reference,
+            "--state",
+            text(data(&earlier), "oid"),
+        ],
+    );
+    assert_eq!(status, 3, "{}", refusal.render());
+    assert_eq!(text(data(&refusal), "refusal_id"), "FA-REF-126");
+    assert_eq!(head(&fixture.book), before);
+
+    let checkpoint = ok(
+        &fixture.book,
+        &["checkpoint", "create", "--grant", "witness"],
+    );
+    let key: [u8; 32] = unhex(text(data(&checkpoint), "public_key"))
+        .try_into()
+        .unwrap();
+    let before = head(&fixture.book);
+    let produced = ok(
+        &fixture.book,
+        &[
+            "bundle",
+            "produce",
+            "--certificate",
+            &reference,
+            "--state",
+            text(data(&checkpoint), "oid"),
+        ],
+    );
+    let verified = fa_verify::report::verify_report_expected(
+        &unhex(text(data(&produced), "bytes")),
+        &[key],
+        None,
+        Some(&unhex(text(data(&produced), "receipt"))),
+        Some(&certificate.digest),
+    )
+    .unwrap();
+    assert_eq!(i128::from(verified.known_at), expected_prefix);
+    assert_eq!(verified.output, certificate.output);
+    assert!(verified.functional_trial_balance.is_some());
+    let verified_time = verified.time_selection.as_ref().unwrap();
+    assert_eq!(verified_time.requested_utc_ns, LOWER_NS + 5_000_000_000);
+    assert_eq!(verified_time.frontier, selected_time.resolution.frontier);
+    assert_eq!(verified_time.resolved_seq, certificate.known_at.0);
+    assert_eq!(verified_time.lower_entry, selected_time.lower_entry.0);
+    assert_eq!(
+        verified_time.upper_entry,
+        selected_time.upper_entry.map(|entry| entry.0)
+    );
+    assert_eq!(head(&fixture.book), before, "export is read-only");
 }
 
 /// The checkpoint key is an explicit fixture-owner trust premise. The

@@ -1106,13 +1106,13 @@ fn offline_registry_profile(certificate: &ReportCertificate) -> bool {
                 | ReportSelection::FunctionalConsolidation { .. }
                 | ReportSelection::DeclaredConsolidation { .. }
                 | ReportSelection::DeclaredFunctionalConsolidation { .. }
+                | ReportSelection::FunctionalTrialBalance(_)
+                | ReportSelection::FunctionalDimensionTrialBalance { .. }
+                | ReportSelection::FunctionalStatement(_)
         ) || (certificate.time_selection.is_none()
             && matches!(
                 &certificate.selection,
                 ReportSelection::TrialBalance(_)
-                    | ReportSelection::FunctionalTrialBalance(_)
-                    | ReportSelection::FunctionalDimensionTrialBalance { .. }
-                    | ReportSelection::FunctionalStatement(_)
                     | ReportSelection::CustomStatement(_)
                     | ReportSelection::RegulatorySchedule(_)
             ))))
@@ -1130,7 +1130,7 @@ pub(crate) fn offline_report_registries(
 ) -> Result<Vec<(String, Vec<u8>)>, Refusal> {
     if !offline_registry_profile(certificate) {
         return Err(invalid(
-            "portable report registries require a native statement, dimension-filtered trial-balance, open-item, balance-explanation, sequence-selected native or functional trial-balance, functional, custom or regulatory statement, or one-book consolidation certificate",
+            "portable report registries require a native statement, dimension-filtered trial-balance, open-item, balance-explanation, sequence-selected native trial-balance, functional trial-balance or statement, sequence-selected custom or regulatory statement, or one-book consolidation certificate",
         ));
     }
     let sources = report_registries(&certificate.selection);
@@ -1176,7 +1176,7 @@ pub(crate) fn offline_report_registries_at<V: Vfs + Clone>(
 ) -> Outcome<Vec<(String, Vec<u8>)>> {
     if !offline_registry_profile(certificate) {
         return Ok(Err(invalid(
-            "portable report registries require a native statement, dimension-filtered trial-balance, open-item, balance-explanation, sequence-selected native or functional trial-balance, functional, custom or regulatory statement, or one-book consolidation certificate",
+            "portable report registries require a native statement, dimension-filtered trial-balance, open-item, balance-explanation, sequence-selected native trial-balance, functional trial-balance or statement, sequence-selected custom or regulatory statement, or one-book consolidation certificate",
         )));
     }
     match registry_epoch::resolve(db, cx, book, certificate)? {

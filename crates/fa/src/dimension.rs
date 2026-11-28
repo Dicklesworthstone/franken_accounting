@@ -610,7 +610,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     }
 
     /// Retain the original TimeEvidence brackets along with the dimension and
-    /// functional valuation inputs. Portable export keeps its sequence-only law.
+    /// functional valuation inputs, including for portable report export.
     pub async fn certify_functional_dimension_trial_balance_at_instant(
         &mut self,
         cx: &PurposeContexts,

@@ -491,3 +491,6 @@ mod settlements;
 
 #[path = "portable/migration.rs"]
 mod migration;
+
+#[path = "portable/instant.rs"]
+mod instant;

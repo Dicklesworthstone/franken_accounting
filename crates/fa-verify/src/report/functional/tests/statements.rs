@@ -842,3 +842,53 @@ fn aggregate_revaluation_reproduces_hand_calculated_balance_sheet_and_income() {
         );
     }
 }
+
+#[test]
+fn functional_statement_instants_keep_comparatives_and_original_observation_frontier() {
+    use super::temporal::{instant, tick, with_time};
+
+    let (mut records, rates) = history();
+    // Put the original close and its reversals before the lower tick. The
+    // later backdate and unused quote stay inside the newer observed bucket.
+    for record in &mut records {
+        if record.envelope.commit_seq >= 12 {
+            record.envelope.commit_seq += 1;
+        }
+    }
+    records.extend([tick(12, 100, false), tick(15, 200, true)]);
+    records.sort_by_key(|record| record.envelope.commit_seq);
+    for activity in [false, true] {
+        for (time, later_sale) in [
+            (instant(150, 12, 12, (12, 100, false), None), 0),
+            (
+                instant(150, 15, 14, (12, 100, false), Some((15, 200, true))),
+                9990,
+            ),
+            (instant(200, 15, 15, (15, 200, true), None), 9990),
+        ] {
+            for periods in [vec!["P2".into()], vec!["P1".into(), "P2".into()]] {
+                let mut request = request(activity);
+                request.current = periods;
+                request.known_at = time.resolved_seq;
+                let expected = expected(&request, later_sale);
+                let output = output(&expected, &request);
+                let (bundle, signed, _) =
+                    pack_statement(&records, &request, &book(&[]), &rates, &output);
+                let (instant_bundle, pin) = with_time(&bundle, &time);
+                let verified = verify(&instant_bundle, &signed, &pin).unwrap();
+                assert_eq!(verified.known_at, time.resolved_seq);
+                assert_eq!(verified.time_selection, Some(time.clone()));
+                assert_eq!(verified.functional_statement, Some(expected));
+                assert_eq!(verified.output, output);
+
+                let mut forged_time = time.clone();
+                forged_time.lower.observed_utc_ns += 1;
+                let (forged, pin) = with_time(&bundle, &forged_time);
+                assert_eq!(
+                    verify(&forged, &signed, &pin).unwrap_err().predicate,
+                    "time_selection"
+                );
+            }
+        }
+    }
+}

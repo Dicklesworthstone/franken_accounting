@@ -6528,14 +6528,19 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     | crate::ReportSelection::RegulatorySchedule(_)
             ))
             && (certificate.branch_id != fa_model::Id128::TRUNK
-                || (!consolidation && certificate.time_selection.is_some()))
+                || (certificate.time_selection.is_some()
+                    && matches!(
+                        &certificate.selection,
+                        crate::ReportSelection::CustomStatement(_)
+                            | crate::ReportSelection::RegulatorySchedule(_)
+                    )))
         {
             return Ok(Err(fa_journal::Refusal::new(
                 fa_notary::code::SCOPE_UNSUPPORTED,
                 fa_journal::exit::REFUSAL,
-                "portable group reports require trunk, and other functional, custom statement and regulatory reports require a sequence-selected trunk certificate",
+                "portable functional and group reports require trunk; custom and regulatory statements also require a recorded-sequence selector",
                 "plan §5.3 / §13.3 (the independent valuation profile has explicit source coordinates)",
-                "certify fa tb --functional, fa statement --functional or fa consolidate at a fixed recorded sequence before exporting",
+                "certify fa tb --functional, fa statement --functional or fa consolidate on trunk; use a fixed recorded sequence for custom or regulatory statements",
             )));
         }
         let history_start = if let ReportBundleCertificate::StatementTrace(trace) = report {
@@ -6997,13 +7002,16 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Some(Err(refusal)) => return Ok(Err(refusal)),
             Some(Ok(basis)) => basis,
         };
-        // Group arithmetic uses known_at, while its time brackets may have been
-        // observed later. The selected checkpoint must cover both coordinates.
-        if consolidation && journal.through_seq < closure_frontier {
+        // Functional and group arithmetic use known_at, while the retained
+        // time brackets may have been observed later. Their source validators
+        // use the monetary prefix; the checkpoint must cover both coordinates.
+        if (consolidation || certificate.selection.uses_functional_valuations())
+            && journal.through_seq < closure_frontier
+        {
             return Ok(Err(fa_journal::Refusal::new(
                 fa_notary::code::SCOPE_UNSUPPORTED,
                 fa_journal::exit::REFUSAL,
-                "the checkpoint predates the consolidated report's retained frontier",
+                "the checkpoint predates the report's retained frontier",
                 "plan §13.3 (complete authenticated report inputs)",
                 "select a checkpoint covering the report's full observation frontier",
             )));
@@ -7310,7 +7318,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     &journal,
                     &checkpoint,
                     &bytes,
-                    closure_frontier,
+                    certificate.known_at,
                     &bodies,
                     registries,
                     book_spec,

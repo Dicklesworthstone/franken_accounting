@@ -318,3 +318,34 @@ fn an_abandoned_import_stays_absent_from_portable_functional_reports() {
     assert!(verified.functional_trial_balance.unwrap().cells.is_empty());
     assert_eq!(verified.output, certificate.output);
 }
+
+#[test]
+fn functional_instant_export_preserves_the_migration_genesis_refusal() {
+    let mut fixture = Fixture::new();
+    let body = stage(&mut fixture, true);
+    finish(&mut fixture, &body, fa_journal::migration::kind::FINALIZE);
+    let instant = fa_time::UtcInstant::parse("2026-03-01T00:00:00Z")
+        .unwrap()
+        .unix_ns();
+    super::instant::tick(&mut fixture.book, instant, true);
+    let certificate = fixture
+        .book
+        .certify_functional_trial_balance_at_instant(
+            &producer(),
+            TrialBalanceSelection::AsOf(day(1, 31)),
+            instant,
+        )
+        .unwrap()
+        .unwrap()
+        .certificate;
+    let state = checkpoint(&mut fixture.book);
+    let head = fixture.book.head().unwrap();
+    let refusal = fixture
+        .book
+        .produce_report_bundle(PRINCIPAL, &producer(), Some(state), &certificate)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refusal.code, fa_notary::code::SCOPE_UNSUPPORTED);
+    assert!(refusal.message.contains("migration-genesis admission"));
+    assert_eq!(fixture.book.head().unwrap(), head);
+}
