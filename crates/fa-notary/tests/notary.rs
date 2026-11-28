@@ -177,6 +177,25 @@ impl Harness {
             .expect("tick admitted")
     }
 
+    /// Independent oracle from the certified graph query used by the original
+    /// checkpoint producer, including when the delta window is unavailable.
+    fn certified_chain_at(&self, through: CommitSeq) -> [u8; 32] {
+        let params = fgdb_gql::GqlParameters::new()
+            .with_uint64("at", through.0)
+            .unwrap();
+        let (_, certificate) = self
+            .db
+            .execute_certified(
+                &self.ctx().query(),
+                "MATCH (n:Entry) FOR SYSTEM_TIME AS OF SEQ $at RETURN COUNT(*) AS c",
+                &params,
+                self.book.symbols.clone(),
+                fgdb_gql::GqlQueryPolicy::new(1 << 24, 1, 1 << 26, 1 << 20),
+            )
+            .unwrap();
+        certificate.snapshot_identity.0
+    }
+
     /// Publish a first state and a correctly signed checkpoint atomically,
     /// choosing its time reference explicitly. This constructs genuine legacy
     /// bytes, or an originally published invalid reference, without rewriting
@@ -213,25 +232,12 @@ impl Harness {
         let payload = state.canonical_bytes().unwrap();
         let oid = state_oid(&payload);
         let vid = state_vid(&oid);
-        let params = fgdb_gql::GqlParameters::new()
-            .with_uint64("at", through.0)
-            .unwrap();
-        let (_, certificate) = self
-            .db
-            .execute_certified(
-                &ctx.query(),
-                "MATCH (n:Entry) FOR SYSTEM_TIME AS OF SEQ $at RETURN COUNT(*) AS c",
-                &params,
-                self.book.symbols.clone(),
-                fgdb_gql::GqlQueryPolicy::new(1 << 24, 1, 1 << 26, 1 << 20),
-            )
-            .unwrap();
         let signed = fa_notary::TransparencyCheckpoint::sign(
             fa_notary::checkpoint::CheckpointBody {
                 statement: journal.statement(),
                 state_oid: oid,
                 scope_index_root: fa_notary::ScopeIndex::of(&journal).root(),
-                substrate_chain_commitment: certificate.snapshot_identity.0,
+                substrate_chain_commitment: self.certified_chain_at(through),
                 witness_policy_oid: None,
                 time_evidence_oid,
             },
@@ -2620,6 +2626,16 @@ fn checkpoints_are_signed_by_the_book_key_and_forgeries_are_refused() {
     assert_ne!(
         later.substrate_chain_commitment,
         signed.substrate_chain_commitment
+    );
+    // The retained-marker shortcut must sign exactly the bytes the original
+    // certified-query writer signed, including at a historical frontier.
+    assert_eq!(
+        signed.substrate_chain_commitment,
+        h.certified_chain_at(c.stored.state.through_seq)
+    );
+    assert_eq!(
+        later.substrate_chain_commitment,
+        h.certified_chain_at(next.stored.state.through_seq)
     );
 
     let cp = &c.checkpoint.checkpoint;
@@ -5231,6 +5247,7 @@ fn accumulator_shared_observation_requires_a_complete_retained_delta_window() {
     let ctx = h.ctx();
     let (before, work) =
         fa_notary::verify_accumulator_counted(&h.db, &ctx, &h.book, &h.signer).unwrap();
+    assert!(before.is_green(), "{before:?}");
     assert_eq!(work.shared_prefixes, 2, "{work:?}");
     let Harness {
         runtime,

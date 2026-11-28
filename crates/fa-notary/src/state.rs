@@ -326,14 +326,24 @@ pub struct StoredCheckpoint {
 }
 
 /// The substrate's chain commitment at `at`: the Chronicle marker-chain
-/// hash a certified read at that sequence names (`snapshot_identity`). The
-/// read itself is a fixed count; only its certificate is used.
+/// hash a certified read at that sequence names (`snapshot_identity`).
+/// Chronicle assigns that chain hash as the committed marker's object ID.
+/// Read the exact retained marker without running a graph aggregate. Origin
+/// and unloaded/retired windows still use the native certified snapshot.
 fn chain_commitment<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     ctx: &PurposeContexts,
     book: &BookContext,
     at: CommitSeq,
 ) -> Result<Digest, KernelError> {
+    ctx.query()
+        .checkpoint()
+        .map_err(WriteTxnError::Interrupted)?;
+    match fa_journal::rows::marker_at(db, at) {
+        Ok(Some(marker)) => return Ok(marker.marker_oid.0),
+        Ok(None) | Err(KernelError::Read(fgdb::ReadError::DeltaCursorRetired { .. })) => {}
+        Err(error) => return Err(error),
+    }
     const READ: &str = "MATCH (n:Entry) FOR SYSTEM_TIME AS OF SEQ $at RETURN COUNT(*) AS c";
     let refused = |what: String| {
         KernelError::Corrupt(format!("the chain-commitment read at {}: {what}", at.0))
@@ -694,7 +704,8 @@ fn walk<V: asupersync::fs::Vfs + Clone>(
             other => Err(other),
         }
     }
-    let mut out: Vec<StoredState> = Vec::new();
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
     let root = fa_journal::op_witness::vertex_at(db, book_root(), at)?
         .ok_or_else(|| KernelError::Corrupt("the book root vertex is missing".into()))?;
     let mut next = match head_of(&root) {
@@ -702,7 +713,7 @@ fn walk<V: asupersync::fs::Vfs + Clone>(
         Err(e) => return Ok((out, Some(content(e)?))),
     };
     while let Some(oid) = next {
-        if out.iter().any(|o| o.oid == oid) {
+        if !seen.insert(oid) {
             return Ok((out, Some("the accumulator chain has a cycle".into())));
         }
         match load(db, &oid, at) {
