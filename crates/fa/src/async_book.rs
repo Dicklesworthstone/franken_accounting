@@ -1908,6 +1908,33 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         Ok(Ok((rehearsal.source, report.entries)))
     }
 
+    /// A fresh Open checks statement evidence at HEAD. If the Open response
+    /// was lost, recheck the evidence as it stood at the run's birth. The
+    /// journal still authenticates the original Open, owner, complete graph
+    /// and description before accepting a retry. Completion and the terminal
+    /// period transition have their own current-source checks.
+    async fn verify_opening_issuance(
+        &mut self,
+        cx: &PurposeContexts,
+        name: &str,
+        period: &str,
+        ordinal: u32,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<()> {
+        // Both callers admit current whole-book Read and Close first.
+        let opening = self.query(cx, |db, book| {
+            let run = fa_model::close_run_vid(book.book_id, name);
+            Ok(db
+                .vertex(run)
+                .map_err(KernelError::from)?
+                .map(|row| row.created_at))
+        })?;
+        Ok(self
+            .verify_statement_issuance_checkpoint(cx, period, ordinal, opening, capability)
+            .await?
+            .map(|_| ()))
+    }
+
     /// Resolve retained reviews and execute their complete historical replay
     /// before creating one immutable close graph. No monetary task runs here.
     #[allow(clippy::too_many_arguments)]
@@ -1950,13 +1977,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             let action = match task.action {
                 crate::ReviewedCloseAction::RequireCurrentStatementIssuance { ordinal } => {
                     if let Err(refusal) = self
-                        .verify_statement_issuance_checkpoint(
-                            cx,
-                            period,
-                            ordinal,
-                            None,
-                            &capability,
-                        )
+                        .verify_opening_issuance(cx, name, period, ordinal, &capability)
                         .await?
                     {
                         return Ok(Err(refusal));
@@ -2044,11 +2065,11 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             if let fa_journal::CloseTaskAction::RequireCurrentStatementIssuance { ordinal } =
                 task.action
                 && let Err(refusal) = self
-                    .verify_statement_issuance_checkpoint(
+                    .verify_opening_issuance(
                         cx,
+                        &definition.name,
                         &definition.period,
                         ordinal,
-                        None,
                         capability,
                     )
                     .await?
