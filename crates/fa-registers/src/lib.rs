@@ -70,9 +70,10 @@ pub use fx::{
     fold_functional_stock, fold_functional_stock_tagged, fold_period_functional,
     fold_period_functional_excluding_classes, fold_period_functional_tagged,
     fold_periods_functional_excluding_classes, fold_periods_functional_excluding_classes_counted,
-    plan_cta_deconsolidation_recycling, plan_remeasurement_entry, remeasure_temporal,
-    translate_current_rate, verify_functional_fold, verify_functional_fold_excluding_classes,
-    verify_functional_stock, verify_remeasurement_certificate, verify_translation_certificate,
+    fold_periods_functional_tagged, plan_cta_deconsolidation_recycling, plan_remeasurement_entry,
+    remeasure_temporal, translate_current_rate, verify_functional_fold,
+    verify_functional_fold_excluding_classes, verify_functional_stock,
+    verify_remeasurement_certificate, verify_translation_certificate,
 };
 pub use lots::{
     LotDisposalPlan, LotDisposalRequest, LotDisposalSlice, LotItem, LotReliefEdge, LotsReport,

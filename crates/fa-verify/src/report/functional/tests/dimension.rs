@@ -404,6 +404,113 @@ fn v13_stock_and_activity_match_independent_one_sided_bytes_and_original_ordinal
     }
 }
 
+#[test]
+fn multiple_periods_keep_each_projected_digest_and_ignore_unselected_watermarks() {
+    let (mut records, rate) = one_sided_history();
+    let base_pair = |amount| {
+        pair(amount, amount)
+            .into_iter()
+            .map(|mut leg| {
+                leg.unit = 0;
+                leg.base = None;
+                leg
+            })
+            .collect::<Vec<_>>()
+    };
+    records.push(tagged(
+        &entry(
+            8,
+            1,
+            40,
+            b"second-period-selected-credit",
+            &base_pair(5),
+            None,
+            None,
+            None,
+        ),
+        7,
+        &[None, Some(value("fund", "root"))],
+    ));
+    records.push(entry(
+        9,
+        1,
+        41,
+        b"later-untagged-entry",
+        &base_pair(1_000),
+        None,
+        None,
+        None,
+    ));
+    let selected = Selection::Activity(vec!["P1".into(), "P2".into()]);
+    let spec = book(&[]);
+    let (report, output) = replay_selected(
+        &records,
+        selected.clone(),
+        9,
+        &spec,
+        std::slice::from_ref(&rate),
+        &[],
+        "fund",
+        "root",
+    )
+    .unwrap();
+    assert_eq!(
+        report.cells,
+        [VerifiedFunctionalCell {
+            account: id("3000"),
+            unit_id: 0,
+            entity: None,
+            debits: 0,
+            credits: 6,
+            entry_count: 2,
+        }]
+    );
+    assert_eq!((report.entries, report.watermark), (2, Some(8)));
+    assert!(report.pending.is_empty());
+    let mut commitment = Writer::default();
+    commitment.u32(0).count(2);
+    for period in ["P1", "P2"] {
+        let (single, _) = replay_selected(
+            &records,
+            Selection::Activity(vec![period.into()]),
+            9,
+            &spec,
+            std::slice::from_ref(&rate),
+            &[],
+            "fund",
+            "root",
+        )
+        .unwrap();
+        commitment
+            .bytes(period.as_bytes())
+            .fixed(&single.fold_digest);
+    }
+    assert_eq!(
+        report.fold_digest,
+        hash_parts(
+            b"fa:functional-trial-balance-activity:v1",
+            &[&commitment.buf]
+        )
+    );
+    let (bundle, signed, pin) = pack_dimension(
+        &records,
+        &selected,
+        9,
+        &spec,
+        &[rate],
+        &output,
+        &[],
+        "fund",
+        "root",
+    );
+    assert_eq!(
+        verify(&bundle, &signed, Some(&pin))
+            .unwrap()
+            .functional_trial_balance,
+        Some(report)
+    );
+}
+
 fn entity_pair(entity: &'static str, native: i128, base: i128, base_native: bool) -> Vec<TestLeg> {
     pair(native, base)
         .into_iter()

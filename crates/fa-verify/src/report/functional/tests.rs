@@ -5,6 +5,7 @@ mod consolidation;
 mod custom_statement;
 mod dimension;
 mod migration;
+mod multi_period;
 mod revaluation;
 mod settlement;
 mod statements;

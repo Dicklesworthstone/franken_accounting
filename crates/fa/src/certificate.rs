@@ -138,7 +138,7 @@ pub enum TrialBalanceSelection {
 }
 
 impl TrialBalanceSelection {
-    fn is_canonical(&self) -> bool {
+    pub(crate) fn is_canonical(&self) -> bool {
         match self {
             Self::Periods(periods) | Self::Activity(periods) => {
                 !periods.is_empty()
@@ -152,7 +152,7 @@ impl TrialBalanceSelection {
         }
     }
 
-    fn normalize(mut self) -> Self {
+    pub(crate) fn normalize(mut self) -> Self {
         if let Self::Periods(periods) | Self::Activity(periods) = &mut self {
             periods.sort();
             periods.dedup();

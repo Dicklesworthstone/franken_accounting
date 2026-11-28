@@ -18,9 +18,10 @@ use fa_journal::{LimitScope, UnitPolicy};
 use fa_model::symbols::label;
 use fa_model::{Writer, period_vid};
 use fa_money::UnitId;
-use fa_registers::{FunctionalCell, FunctionalStockCell, RegisterError};
+use fa_registers::{FunctionalCell, FunctionalFold, FunctionalStockCell, RegisterError};
 use fa_time::DateDay;
 use fgdb::Database;
+use fgdb_crypto::Hasher;
 use fgdb_types::{CommitSeq, QueryCx, VId};
 
 use crate::{Outcome, TrialBalanceSelection};
@@ -69,7 +70,9 @@ impl From<FunctionalStockCell> for FunctionalTrialBalanceCell {
     }
 }
 
-/// Functional stock through one period or date, or one period's activity.
+/// Functional stock through the latest selected period or one date, or the
+/// combined activity of the selected periods. A stock selection includes all
+/// earlier history; an activity selection includes only its named periods.
 /// All account metadata comes from the selected prefix; replay needs no current
 /// chart lookup to recover the original display. Empty reports remain explicit.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,21 +173,16 @@ impl FunctionalTrialBalance {
 }
 
 pub(crate) fn supported_selection(selection: &TrialBalanceSelection) -> bool {
-    match selection {
-        TrialBalanceSelection::Periods(periods) | TrialBalanceSelection::Activity(periods) => {
-            periods.len() == 1 && !periods[0].is_empty() && periods[0].len() <= 128
-        }
-        TrialBalanceSelection::AsOf(_) => true,
-    }
+    selection.clone().normalize().is_canonical()
 }
 
 pub(crate) fn invalid_selection() -> Refusal {
     Refusal::new(
         code::STRUCTURE,
         exit::USAGE,
-        "functional trial balance selects one period for stock or activity, or one stock date",
+        "functional trial balance requires a nonempty bounded list of period codes, or one stock date",
         "plan §5.3 / §13.6 (one fixed functional report scope)",
-        "select one --period, one --as-of date, or --activity with one --period",
+        "select --period codes or --fiscal-year for stock, add --activity for period movements, or choose one --as-of date",
     )
 }
 
@@ -230,12 +228,35 @@ fn report_filtered_at<V: Vfs + Clone>(
     if !supported_selection(selection) {
         return Ok(Err(invalid_selection()));
     }
+    // Ordinary reads and certificates share the same canonical selector.
+    // Repeated period names must never count activity twice.
+    let selection = selection.clone().normalize();
     // Preserve the public functional read's checked chart contract: journaled
     // declarations and lifecycle controls authenticate every historical mirror.
     // A forged display name, code or account type must never become certified
     // merely because the entry-derived functional amounts still balance.
     let chart = fa_journal::chart::read_at(db, book, at)?;
-    let mut report = match selection {
+    let mut report = match &selection {
+        TrialBalanceSelection::Activity(periods) if periods.len() > 1 => {
+            let names: Vec<_> = periods.iter().map(String::as_str).collect();
+            let folds = match filter {
+                Some(filter) => fa_registers::fold_periods_functional_tagged(
+                    db,
+                    book,
+                    &names,
+                    Some(at),
+                    filter,
+                )?,
+                None => fa_registers::fold_periods_functional_excluding_classes(
+                    db,
+                    book,
+                    &names,
+                    Some(at),
+                    &[],
+                )?,
+            };
+            combine_activity(&selection, &folds)?
+        }
         TrialBalanceSelection::Activity(periods) => {
             let fold = match filter {
                 Some(filter) => fa_registers::fold_period_functional_tagged(
@@ -278,7 +299,7 @@ fn report_filtered_at<V: Vfs + Clone>(
             }
         }
         TrialBalanceSelection::AsOf(_) | TrialBalanceSelection::Periods(_) => {
-            let through = match selection {
+            let through = match &selection {
                 TrialBalanceSelection::AsOf(day) => *day,
                 TrialBalanceSelection::Periods(periods) => {
                     // A period's mirrored end date cannot choose the accounting
@@ -296,26 +317,32 @@ fn report_filtered_at<V: Vfs + Clone>(
                             "inspect fa verify periods at the same known-at prefix; preserve native history",
                         )));
                     }
-                    let code = &periods[0];
-                    let row = db
-                        .vertex_at(period_vid(&book.calendar.id, code), at)
-                        .map_err(fa_journal::KernelError::from)?
-                        .filter(|row| row.labels.contains(&label::PERIOD))
-                        .ok_or_else(|| {
-                            RegisterError::InvalidSelection(format!(
-                                "unknown period {code} at sequence {}",
-                                at.0
-                            ))
-                        })?;
-                    let period = PeriodRow::decode(&row)?;
-                    if period.calendar_id != book.calendar.id || period.end <= period.start {
-                        return Err(fa_journal::KernelError::Corrupt(
-                            "functional stock period has a different calendar or invalid bounds"
-                                .into(),
-                        )
-                        .into());
+                    let mut latest = None;
+                    for code in periods {
+                        let row = db
+                            .vertex_at(period_vid(&book.calendar.id, code), at)
+                            .map_err(fa_journal::KernelError::from)?
+                            .filter(|row| row.labels.contains(&label::PERIOD))
+                            .ok_or_else(|| {
+                                RegisterError::InvalidSelection(format!(
+                                    "unknown period {code} at sequence {}",
+                                    at.0
+                                ))
+                            })?;
+                        let period = PeriodRow::decode(&row)?;
+                        if period.calendar_id != book.calendar.id || period.end <= period.start {
+                            return Err(fa_journal::KernelError::Corrupt(
+                                "functional stock period has a different calendar or invalid bounds"
+                                    .into(),
+                            )
+                            .into());
+                        }
+                        let end = period.end.pred().map_err(fa_journal::KernelError::from)?;
+                        latest = Some(latest.map_or(end, |previous: DateDay| previous.max(end)));
                     }
-                    period.end.pred().map_err(fa_journal::KernelError::from)?
+                    latest.ok_or_else(|| {
+                        RegisterError::InvalidSelection("stock requires a selected period".into())
+                    })?
                 }
                 TrialBalanceSelection::Activity(_) => unreachable!("activity handled above"),
             };
@@ -352,4 +379,88 @@ fn report_filtered_at<V: Vfs + Clone>(
         report.accounts.insert(cell.account, account.clone());
     }
     Ok(Ok(report))
+}
+
+/// Combine complete independent period folds without losing legal-entity or
+/// pending coordinates. The aggregate source commitment binds each canonical
+/// period name and its existing fold digest, including empty periods and any
+/// dimension selection. Single-period reports never use this envelope, so
+/// their original canonical output and source digests remain unchanged.
+fn combine_activity(
+    selection: &TrialBalanceSelection,
+    folds: &[FunctionalFold],
+) -> Result<FunctionalTrialBalance, RegisterError> {
+    let Some(first) = folds.first() else {
+        return Err(RegisterError::InvalidSelection(
+            "functional activity requires selected periods".into(),
+        ));
+    };
+    let base_unit = first.base_unit;
+    let known_at = first.known_at;
+    let mut entries = 0u64;
+    let mut watermark = None;
+    for fold in folds {
+        if fold.base_unit != base_unit || fold.known_at != known_at {
+            return Err(RegisterError::ProjectionDrift(
+                "functional activity periods do not share one unit and recorded prefix".into(),
+            ));
+        }
+        entries = entries
+            .checked_add(fold.entries)
+            .ok_or(RegisterError::Overflow)?;
+        if let Some(at) = fold.watermark {
+            watermark = Some(watermark.map_or(at, |previous: CommitSeq| previous.max(at)));
+        }
+    }
+    let mut writer = Writer::new();
+    writer.u32(base_unit.0).list(folds, |writer, fold| {
+        writer.str(&fold.period).fixed(&fold.fold_digest);
+    });
+    let mut digest = Hasher::new();
+    digest.update(b"fa:functional-trial-balance-activity:v1");
+    digest.update(&writer.finish().map_err(RegisterError::Encoding)?);
+    Ok(FunctionalTrialBalance {
+        selection: selection.clone(),
+        effective_through: None,
+        base_unit,
+        known_at,
+        cells: combine_cells(folds.iter().flat_map(|fold| &fold.cells))?,
+        pending: combine_cells(folds.iter().flat_map(|fold| &fold.pending))?,
+        watermark,
+        entries,
+        fold_digest: digest.finalize().0,
+        accounts: BTreeMap::new(),
+    })
+}
+
+fn combine_cells<'a>(
+    cells: impl Iterator<Item = &'a FunctionalCell>,
+) -> Result<Vec<FunctionalTrialBalanceCell>, RegisterError> {
+    let mut combined = BTreeMap::new();
+    for cell in cells {
+        let key = (cell.key.account, cell.key.unit_id, cell.key.entity.clone());
+        let total = combined
+            .entry(key)
+            .or_insert_with(|| FunctionalTrialBalanceCell {
+                account: cell.key.account,
+                unit_id: cell.key.unit_id,
+                entity: cell.key.entity.clone(),
+                debits: 0,
+                credits: 0,
+                entry_count: 0,
+            });
+        total.debits = total
+            .debits
+            .checked_add(cell.debits)
+            .ok_or(RegisterError::Overflow)?;
+        total.credits = total
+            .credits
+            .checked_add(cell.credits)
+            .ok_or(RegisterError::Overflow)?;
+        total.entry_count = total
+            .entry_count
+            .checked_add(cell.entry_count)
+            .ok_or(RegisterError::Overflow)?;
+    }
+    Ok(combined.into_values().collect())
 }
