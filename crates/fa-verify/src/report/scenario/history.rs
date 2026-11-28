@@ -286,7 +286,9 @@ pub(super) fn plans<'a>(
                         book: expected.book_id,
                         day: assumption.day,
                         period: &assumption.period,
-                        period_state: fork_states.get(&assumption.period).copied()
+                        period_state: fork_states
+                            .get(&assumption.period)
+                            .copied()
                             .or_else(|| fork_schema.period_state(&assumption.period).map(|p| p.3))
                             .ok_or_else(|| failed("scenario_period", "missing fork period"))?,
                         legs: &assumption.legs,

@@ -1139,7 +1139,14 @@ fn declared_consolidation_certifies_shared_account_pairs_and_preserves_legacy_re
         assert_eq!(ok(&path, &["replay", &retained])[0], certified[0]);
         let (exit, stdout, _) = call(
             &path,
-            &["bundle", "produce", "--certificate", &retained, "--state", earlier_oid],
+            &[
+                "bundle",
+                "produce",
+                "--certificate",
+                &retained,
+                "--state",
+                earlier_oid,
+            ],
             None,
         );
         assert_eq!(exit, 3, "{stdout}");

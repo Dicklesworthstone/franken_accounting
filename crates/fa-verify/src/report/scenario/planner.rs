@@ -205,8 +205,18 @@ pub(super) fn check(
     let fork_period_state = match effect.period_state {
         1 => "Open",
         2 if can_post_softclosed => "SoftClosed",
-        2 => return Err(failed("scenario_period", "SoftClosed requires post_softclosed")),
-        _ => return Err(failed("scenario_period", "fork period refuses Original entries")),
+        2 => {
+            return Err(failed(
+                "scenario_period",
+                "SoftClosed requires post_softclosed",
+            ));
+        }
+        _ => {
+            return Err(failed(
+                "scenario_period",
+                "fork period refuses Original entries",
+            ));
+        }
     };
 
     let count = r.count(256, 20, "capability.ceilings")?;
@@ -354,8 +364,12 @@ mod tests {
         let schema = Schema::default();
         for state in [0, 1, 2, 3, 4] {
             let effect = Effect {
-                period_state: state, period: "FY2026-P01", day: 0, book: [1; 16],
-                legs: &[], schema: &schema,
+                period_state: state,
+                period: "FY2026-P01",
+                day: 0,
+                book: [1; 16],
+                legs: &[],
+                schema: &schema,
             };
             for (ops, softclosed) in [(&[1][..], false), (&[1, 2][..], true)] {
                 let result = check(&capability(7, ops, &[], false), 7, 8, 10, &effect);

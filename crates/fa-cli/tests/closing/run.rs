@@ -80,10 +80,16 @@ fn close_start_resolves_an_inline_statement_package_against_the_book() {
     let (code, refusal) = run(
         &f.book,
         &[
-            "close", "start", "--run", "auditor-package",
-            "--period", PERIOD, "--tasks",
+            "close",
+            "start",
+            "--run",
+            "auditor-package",
+            "--period",
+            PERIOD,
+            "--tasks",
             r#"{"statement_package":"auditor","transition":"close"}"#,
-            "--as", CONTROLLER,
+            "--as",
+            CONTROLLER,
         ],
     );
     assert_eq!(code, 3, "{}", refusal.render());

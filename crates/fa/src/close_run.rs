@@ -522,7 +522,9 @@ impl Book {
         for id in ["balance-sheet", "income-statement"] {
             let definition = crate::StatementDefinition::embedded(id)
                 .map_err(|error| corrupt(&error.to_string()))?;
-            let digest = definition.digest().map_err(|error| corrupt(&error.to_string()))?;
+            let digest = definition
+                .digest()
+                .map_err(|error| corrupt(&error.to_string()))?;
             let Some(record) = issuances.iter().rev().find(|record| {
                 original.is_none_or(|at| record.recorded_at < at)
                     && record.issuance.issued_to == audience
@@ -531,23 +533,34 @@ impl Book {
                 return Ok(Err(fa_journal::Refusal::new(
                     fa_journal::refusal::code::NOT_ISSUED_TO,
                     fa_journal::exit::REFUSAL,
-                    format!("the {period} statement package lacks an issued {id} for {}", audience.name()),
+                    format!(
+                        "the {period} statement package lacks an issued {id} for {}",
+                        audience.name()
+                    ),
                     "plan §7.5 / §12.5 (a close package requires both issued statements for the selected audience)",
                     "certify and issue each missing statement for this period and audience, then start the close",
                 )));
             };
-            let certificate = match self.reported_statement(&capability, &record.issuance.certificate, period)? {
-                Ok(certificate) => certificate,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
+            let certificate =
+                match self.reported_statement(&capability, &record.issuance.certificate, period)? {
+                    Ok(certificate) => certificate,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
             let (selection, functional) = match certificate.selection {
                 crate::ReportSelection::Statement(selection) => (selection, false),
                 crate::ReportSelection::FunctionalStatement(selection) => (selection, true),
-                _ => return Err(corrupt("built-in statement issuance has a different retained report family")),
+                _ => {
+                    return Err(corrupt(
+                        "built-in statement issuance has a different retained report family",
+                    ));
+                }
             };
             let current_columns = (functional, selection.comparative);
-            if selection.periods.len() != 1 || selection.periods[0] != period
-                || columns.as_ref().is_some_and(|previous| previous != &current_columns)
+            if selection.periods.len() != 1
+                || selection.periods[0] != period
+                || columns
+                    .as_ref()
+                    .is_some_and(|previous| previous != &current_columns)
             {
                 return Ok(Err(fa_journal::Refusal::new(
                     fa_journal::refusal::code::NOT_REPORTED_IN,
@@ -562,7 +575,9 @@ impl Book {
             tasks.push(ReviewedCloseTask {
                 id: id.to_string(),
                 depends_on: Vec::new(),
-                action: ReviewedCloseAction::RequireCurrentStatementIssuance { ordinal: record.issuance.ordinal },
+                action: ReviewedCloseAction::RequireCurrentStatementIssuance {
+                    ordinal: record.issuance.ordinal,
+                },
             });
         }
         tasks.push(ReviewedCloseTask {

@@ -124,7 +124,7 @@ commands:
   scenario     <bundle> --key K... --scenario-request Q [--receipt R] [--expect H]
                                                 conditional additive scenario mathematics;
                                                 historical admission and native markers unjudged
-  report       <bundle> --key K... [--checkpoint C] [--receipt R] [--expect H]
+  report       <bundle> --key K... [--checkpoint C] [--receipt R] [--expect H] [--expect-utc-ns N]
                [--units N,N,... | --base-unit N | --equity-diff-request Q] [--view detail]
                [--subledger CODE --control-account A --through D --known-at N]
                [--external-feed FEED --control-account A --through D --known-at N [--population-manifest FILE | --reviewed-population-manifest FILE]]
@@ -188,6 +188,9 @@ options:
   --state S      access-log raw form: canonical AccumulatorState exported for C's signed state_oid
   --book HEX32 --branch HEX32  access-log: independently selected identities, required for
                  portable proofs; use 32 zeroes for trunk. Neither flag opens a source book.
+  --expect-utc-ns N  report: require the authenticated requested instant to equal N nanoseconds
+                 since the Unix epoch. Two instants in the same clock bucket remain distinct.
+                 A sequence-selected report fails this check. Existing trust requirements apply.
   --expect-checkpoint HEX64  the exact signed checkpoint OID retained by the recipient.
                  Access logs pair it with --book and --branch. ADS pairs it with --through.
   --after-seq N --through-seq N  access-log: recipient-selected recording interval (N, N];
@@ -266,7 +269,7 @@ const COMMANDS: [&str; 14] = [
 ];
 
 /// Flags that take a value, and the switches.
-const VALUE_FLAGS: [&str; 35] = [
+const VALUE_FLAGS: [&str; 36] = [
     "--state",
     "--book",
     "--branch",
@@ -288,6 +291,7 @@ const VALUE_FLAGS: [&str; 35] = [
     "--prefix",
     "--kind",
     "--expect",
+    "--expect-utc-ns",
     "--receipt",
     "--units",
     "--unit-definition",
@@ -368,6 +372,7 @@ fn admitted(command: &str) -> &'static [&'static str] {
             "--receipt",
             "--checkpoint",
             "--expect",
+            "--expect-utc-ns",
             "--units",
             "--base-unit",
             "--equity-diff-request",
@@ -904,6 +909,18 @@ fn account_interval(args: &Args) -> Result<ScopeClaim, Usage> {
         from: int(args, "--from", &command)?,
         to: int(args, "--to", &command)?,
     })
+}
+
+fn expected_report_instant(raw: &str) -> Result<u64, Usage> {
+    if raw.bytes().all(|byte| byte.is_ascii_digit())
+        && let Ok(ns) = raw.parse::<u64>()
+    {
+        return Ok(ns);
+    }
+    Err(usage(
+        "--expect-utc-ns requires an unsigned decimal u64",
+        "pass the expected UTC instant in nanoseconds since the Unix epoch",
+    ))
 }
 
 /// Statements include zero-valued lines for the recipient's complete native
@@ -1571,6 +1588,10 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
         }
         "report" => {
             let file = subject(args, "a report bundle file")?;
+            let expected_utc_ns = args
+                .one("--expect-utc-ns")
+                .map(expected_report_instant)
+                .transpose()?;
             let detail_view = match args.one("--view") {
                 None => false,
                 Some("detail") => true,
@@ -1944,6 +1965,35 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
                             ),
                         ],
                     ));
+                    if let Some(expected) = expected_utc_ns {
+                        let actual = report
+                            .time_selection
+                            .as_ref()
+                            .map(|time| time.requested_utc_ns);
+                        let reason = match actual {
+                            None => Some(
+                                "the report was selected by sequence and has no requested instant",
+                            ),
+                            Some(ns) if ns != expected => Some(
+                                "the report's requested instant differs from the recipient's instant",
+                            ),
+                            Some(_) => None,
+                        };
+                        checks.push(Check {
+                            name: "recipient_instant",
+                            scope: "requested_utc_ns",
+                            verdict: if reason.is_none() {
+                                Verdict::Pass
+                            } else {
+                                Verdict::Fail
+                            },
+                            detail: vec![
+                                ("expected_utc_ns", n(expected)),
+                                ("requested_utc_ns", actual.map_or(Json::Null, n)),
+                            ],
+                            reason: reason.map(str::to_owned),
+                        });
+                    }
                     if let Some(time) = &report.time_selection {
                         checks.push(Check::pass(
                             "time_selection",
@@ -7498,6 +7548,42 @@ mod tests {
         ]
         .map(str::to_string);
         assert_eq!(run(&malformed, &no_read).exit, EXIT_USAGE);
+    }
+
+    #[test]
+    fn recipient_instant_usage_is_checked_before_io() {
+        let key = key_hex();
+        let no_read = |_: &str| -> std::io::Result<Vec<u8>> { panic!("unexpected file access") };
+        for value in [
+            "",
+            "-1",
+            "+1",
+            "1.0",
+            "2026-01-01T00:00:00Z",
+            "18446744073709551616",
+        ] {
+            let args =
+                ["report", "missing", "--key", &key, "--expect-utc-ns", value].map(str::to_string);
+            assert_eq!(run(&args, &no_read).exit, EXIT_USAGE, "{value}");
+        }
+        for args in [
+            vec![
+                "report",
+                "missing",
+                "--expect-utc-ns",
+                "42",
+                "--expect-utc-ns=42",
+            ],
+            vec!["bundle", "missing", "--expect-utc-ns", "42"],
+        ] {
+            let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
+            assert_eq!(run(&args, &no_read).exit, EXIT_USAGE);
+        }
+        assert_eq!(expected_report_instant("0").unwrap(), 0);
+        assert_eq!(
+            expected_report_instant("18446744073709551615").unwrap(),
+            u64::MAX
+        );
     }
 
     #[test]

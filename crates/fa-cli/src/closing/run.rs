@@ -75,14 +75,34 @@ fn checklist(text: &str) -> Result<CloseChecklist, Fail> {
         .map_err(|error| usage(format!("invalid close task JSON: {error}"), EXAMPLE))?;
     if let Json::Obj(fields) = &value {
         if fields.len() != 2 {
-            return Err(usage("a statement package requires exactly statement_package and transition", EXAMPLE));
+            return Err(usage(
+                "a statement package requires exactly statement_package and transition",
+                EXAMPLE,
+            ));
         }
-        let audience = value.get("statement_package").and_then(Json::as_str)
+        let audience = value
+            .get("statement_package")
+            .and_then(Json::as_str)
             .and_then(fa_journal::IssuedTo::parse)
-            .ok_or_else(|| usage("statement_package must name a registered issuance audience", EXAMPLE))?;
-        let transition = value.get("transition").and_then(Json::as_str)
-            .ok_or_else(|| usage("a statement package requires its terminal transition", EXAMPLE))?;
-        return Ok(CloseChecklist::StatementPackage(audience, parse_transition(transition)?));
+            .ok_or_else(|| {
+                usage(
+                    "statement_package must name a registered issuance audience",
+                    EXAMPLE,
+                )
+            })?;
+        let transition = value
+            .get("transition")
+            .and_then(Json::as_str)
+            .ok_or_else(|| {
+                usage(
+                    "a statement package requires its terminal transition",
+                    EXAMPLE,
+                )
+            })?;
+        return Ok(CloseChecklist::StatementPackage(
+            audience,
+            parse_transition(transition)?,
+        ));
     }
     let rows = value
         .as_arr()
@@ -460,10 +480,18 @@ pub(super) fn start(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .flag("--description")
         .unwrap_or("start reviewed close run");
     let view = match checklist {
-        CloseChecklist::Explicit(tasks) => book.start_close_run(capability, name, period, tasks, description)??,
-        CloseChecklist::StatementPackage(audience, transition) => book.start_statement_package_close(
-            capability, name, period, audience, transition, description,
-        )??,
+        CloseChecklist::Explicit(tasks) => {
+            book.start_close_run(capability, name, period, tasks, description)??
+        }
+        CloseChecklist::StatementPackage(audience, transition) => book
+            .start_statement_package_close(
+                capability,
+                name,
+                period,
+                audience,
+                transition,
+                description,
+            )??,
     };
     ctx.out.at_book(&book)?;
     ctx.out.effective(format!("period:{}", view.body.period));
@@ -955,7 +983,10 @@ mod tests {
     fn statement_package_requires_an_audience_and_one_terminal_transition() {
         assert!(matches!(
             checklist(r#"{"statement_package":"auditor","transition":"lock"}"#),
-            Ok(CloseChecklist::StatementPackage(fa_journal::IssuedTo::Auditor, PeriodTransition::Lock))
+            Ok(CloseChecklist::StatementPackage(
+                fa_journal::IssuedTo::Auditor,
+                PeriodTransition::Lock
+            ))
         ));
         for text in [
             r#"{"statement_package":"auditor"}"#,
