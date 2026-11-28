@@ -255,7 +255,9 @@ fn sample_multi_unit_journal() -> FormatJournal {
 #[test]
 fn embedded_formats_registry_matches_fa_formats_surface() {
     let formats = Formats::embedded().expect("registries/formats.toml must parse");
-    assert_eq!(formats.rows.len(), 26);
+    assert_eq!(formats.rows.len(), 28);
+    assert!(formats.by_name("sage_intacct_csv_v1").is_some());
+    assert!(formats.by_name("sage_50_csv_v1").is_some());
     assert!(
         formats
             .by_name("aicpa_ads_gl_v2")

@@ -3662,3 +3662,323 @@ fn export_import_identity(export_format: &str) {
         );
     }
 }
+
+/// fa-txgy.2: synthetic Sage Intacct and Sage 50 US general-ledger CSV exports
+/// import through the real `fa migrate import` CLI + independent approvals +
+/// native finalization, and tie out account-by-account with exact amounts
+/// against synthetic Sage Trial Balance CSV exports.
+#[test]
+fn sage_export_trial_balance_ties_account_by_account() {
+    use fa_formats::legacy::{AccountMap, SageEdition, parse_sage_trial_balance_csv};
+    use fa_formats::{UnitCatalog, format_exact_decimal};
+
+    let units = UnitCatalog::embedded().expect("units");
+    let (_, usd_scale) = units.lookup_code("USD").expect("USD");
+
+    let intacct_gl = concat!(
+        "Journal Entry,Entry Date,Posted Date,Account Number,Debit Amount,Credit Amount,Currency,Memo,Document ID,Created By,Approved By\n",
+        "SI-2025-001,2025-12-20,2025-12-20T14:00:00Z,1010,2500.75,,USD,Synthetic Sage Intacct cash funding,DOC-SI-1,intacct-prep,intacct-ctrl\n",
+        "SI-2025-001,2025-12-20,2025-12-20T14:00:00Z,3100,,2500.75,USD,Synthetic Sage Intacct cash funding,DOC-SI-1,intacct-prep,intacct-ctrl\n",
+        "SI-2025-002,12/27/2025,2025-12-27T17:15:00Z,1400,842.33,,USD,Synthetic container inventory arrival,DOC-SI-2,intacct-prep,intacct-ctrl\n",
+        "SI-2025-002,12/27/2025,2025-12-27T17:15:00Z,2010,,842.33,USD,Synthetic container inventory arrival,DOC-SI-2,intacct-prep,intacct-ctrl\n",
+        "SI-2025-003,2025-12-30,2025-12-30T11:45:00Z,2010,200.00,,USD,Partial supplier wire payment,DOC-SI-3,intacct-prep,intacct-ctrl\n",
+        "SI-2025-003,2025-12-30,2025-12-30T11:45:00Z,1010,,200.00,USD,Partial supplier wire payment,DOC-SI-3,intacct-prep,intacct-ctrl\n",
+    );
+    let intacct_tb_csv = concat!(
+        "Account number,Account name,Opening Balance,Debit,Credit,Closing Balance,Currency\n",
+        "1010,Operating Cash,0.00,2500.75,200.00,2300.75,USD\n",
+        "1400,Inventory Lots,0.00,842.33,0.00,842.33,USD\n",
+        "2010,Accounts Payable,0.00,200.00,842.33,-642.33,USD\n",
+        "3100,Opening Equity,0.00,0.00,2500.75,-2500.75,USD\n",
+    );
+
+    let sage50_gl = concat!(
+        "Reference,Date,G/L Account,Amount,Description,Currency\n",
+        "S50-2025-01,12/21/2025,1010,1450.50,Synthetic Sage 50 cash funding,USD\n",
+        "S50-2025-01,12/21/2025,3100,-1450.50,Synthetic Sage 50 cash funding,USD\n",
+        "S50-2025-02,2025-12-29,1400,315.25,Synthetic Sage 50 landed inventory,USD\n",
+        "S50-2025-02,2025-12-29,2010,-315.25,Synthetic Sage 50 landed inventory,USD\n",
+    );
+    let sage50_tb_csv = concat!(
+        "Account ID,Account Description,Debit Amt,Credit Amt,Currency\n",
+        "1010,Operating Cash,1450.50,,USD\n",
+        "1400,Inventory Lots,315.25,,USD\n",
+        "2010,Accounts Payable,,315.25,USD\n",
+        "3100,Opening Equity,,1450.50,USD\n",
+    );
+
+    let mut acct_map = AccountMap::new(["1000", "1300", "2000", "3000"]);
+    acct_map.allow_passthrough_leaf_codes = false;
+    acct_map.insert("1010", "1000");
+    acct_map.insert("1400", "1300");
+    acct_map.insert("2010", "2000");
+    acct_map.insert("3100", "3000");
+
+    for (format, expected_edition, gl_csv, tb_csv) in [
+        (
+            "sage-intacct-csv",
+            SageEdition::Intacct,
+            intacct_gl,
+            intacct_tb_csv,
+        ),
+        (
+            "sage-50-csv",
+            SageEdition::Sage50Us,
+            sage50_gl,
+            sage50_tb_csv,
+        ),
+    ] {
+        let parsed_tb = parse_sage_trial_balance_csv(tb_csv, &units, &acct_map, "USD")
+            .expect("parse synthetic Sage TB CSV");
+        assert_eq!(parsed_tb.edition, expected_edition);
+        assert_eq!(parsed_tb.lines.len(), 4);
+
+        static NEXT_SAGE: AtomicU64 = AtomicU64::new(0);
+        let dir = loop {
+            let path = std::env::temp_dir().join(format!(
+                "fa-sage-tieout-{}-{}",
+                std::process::id(),
+                NEXT_SAGE.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => break path,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create sage fixture {}: {error}", path.display()),
+            }
+        };
+        let book = dir.join("book");
+        ok(
+            &book,
+            &[
+                "book",
+                "create",
+                "--name",
+                &format!("Sage tie-out ({format})"),
+                "--base-unit",
+                "USD",
+                "--opening-date",
+                "2026-07-01",
+            ],
+        );
+        let write_file = |name: &str, body: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            p.display().to_string()
+        };
+        let add_doc = |name: &str, body: &str| {
+            let p = write_file(name, body);
+            let out = ok(
+                &book,
+                &[
+                    "document",
+                    "add",
+                    &p,
+                    "--kind",
+                    "Spreadsheet",
+                    "--mime",
+                    "text/csv",
+                    "--grade",
+                    "HumanUpload",
+                ],
+            );
+            text(data(&out), "oid").to_string()
+        };
+
+        let chart_path = write_file(
+            "chart.json",
+            r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"1300","name":"Inventory","type":"Asset","unit":"USD"},{"code":"2000","name":"Accounts Payable","type":"Liability","unit":"USD"},{"code":"3000","name":"Opening Equity","type":"Equity","unit":"USD"}]}"#,
+        );
+        ok(&book, &["chart", "import", &chart_path]);
+        ok(&book, &["period", "create", "--fiscal-year", "2026"]);
+
+        let gl_oid = add_doc("sage-gl.csv", gl_csv);
+        let tb_oid = add_doc("sage-tb.csv", tb_csv);
+
+        let run_lines: Vec<Json> = parsed_tb
+            .lines
+            .iter()
+            .map(|line| {
+                obj(vec![
+                    ("account", s(&line.account_code)),
+                    ("unit", s("USD")),
+                    ("net", s(format_exact_decimal(line.mantissa, usd_scale))),
+                ])
+            })
+            .collect();
+        let open_intent = obj(vec![
+            ("run_key", s(format!("sage-run-{format}"))),
+            ("source_system", s(format)),
+            ("mode", s("OpeningOnly")),
+            ("trial_balance", s(&tb_oid)),
+            ("opening_date", s("2026-01-01")),
+            ("lines", Json::Arr(run_lines)),
+        ]);
+        let open_path = write_file("open-run.json", &open_intent.render());
+        let opened = ok(&book, &["migrate", "open", "--intent", &open_path]);
+        let run_vid = text(data(&opened), "run_vid").to_string();
+
+        // Negative control: a 1-cent tampered Sage export fails tie-out at prepare
+        // and publishes nothing.
+        let tampered_gl = if format == "sage-intacct-csv" {
+            gl_csv.replace("2500.75", "2500.76")
+        } else {
+            gl_csv.replace("1450.50", "1450.51")
+        };
+        assert_ne!(tampered_gl, gl_csv);
+        let tampered_oid = add_doc("sage-gl-tampered.csv", &tampered_gl);
+        let bad_import = obj(vec![
+            ("run", s(format!("MR:{run_vid}"))),
+            ("source", s(format!("D:{tampered_oid}"))),
+            ("format", s(format)),
+            (
+                "account_map",
+                obj(vec![
+                    ("1010", s("1000")),
+                    ("1400", s("1300")),
+                    ("2010", s("2000")),
+                    ("3100", s("3000")),
+                ]),
+            ),
+        ]);
+        let bad_path = write_file("bad-import.json", &bad_import.render());
+        let before_bad = head(&book);
+        let (bad_status, bad_out) = run(
+            &book,
+            &[
+                "migrate", "import", "--action", "prepare", "--intent", &bad_path,
+            ],
+        );
+        assert_eq!(bad_status, 2, "{}", bad_out.render());
+        assert_eq!(head(&book), before_bad);
+
+        // Real import workflow: prepare -> dual-approve -> stage -> finalize.
+        let import_intent = obj(vec![
+            ("run", s(format!("MR:{run_vid}"))),
+            ("source", s(format!("D:{gl_oid}"))),
+            ("format", s(format)),
+            (
+                "account_map",
+                obj(vec![
+                    ("1010", s("1000")),
+                    ("1400", s("1300")),
+                    ("2010", s("2000")),
+                    ("3100", s("3000")),
+                ]),
+            ),
+        ]);
+        let import_path = write_file("import.json", &import_intent.render());
+        let prepared = ok(
+            &book,
+            &[
+                "migrate",
+                "import",
+                "--action",
+                "prepare",
+                "--intent",
+                &import_path,
+            ],
+        );
+        assert_eq!(text(&prepared, "event"), "migration_import_prepared");
+        let package = text(data(&prepared), "package_oid").to_string();
+        let chunks = rows(data(&prepared), "chunks");
+        assert!(!chunks.is_empty());
+
+        for (index, chunk) in chunks.iter().enumerate() {
+            let digest = text(chunk, "proposal_digest");
+            let a1 = ok(
+                &book,
+                &["approve", "--proposal", digest, "--as", "sage-reviewer-one"],
+            );
+            let a2 = ok(
+                &book,
+                &["approve", "--proposal", digest, "--as", "sage-reviewer-two"],
+            );
+            let idx_str = index.to_string();
+            let staged = ok(
+                &book,
+                &[
+                    "migrate",
+                    "import",
+                    "--action",
+                    "stage",
+                    "--package",
+                    &package,
+                    "--chunk",
+                    &idx_str,
+                    "--approval",
+                    text(data(&a1), "approval_vid"),
+                    "--approval",
+                    text(data(&a2), "approval_vid"),
+                ],
+            );
+            assert_eq!(text(&staged, "event"), "migration_import_staged");
+        }
+
+        let fin_plan = dir.join("finalize.plan").display().to_string();
+        let planned_fin = ok(
+            &book,
+            &["migrate", "finalize", &run_vid, "--plan-out", &fin_plan],
+        );
+        let fin_digest = text(data(&planned_fin), "proposal_digest");
+        let fa1 = ok(
+            &book,
+            &[
+                "approve",
+                "--proposal",
+                fin_digest,
+                "--as",
+                "sage-finalizer-one",
+            ],
+        );
+        let fa2 = ok(
+            &book,
+            &[
+                "approve",
+                "--proposal",
+                fin_digest,
+                "--as",
+                "sage-finalizer-two",
+            ],
+        );
+        let finalized = ok(
+            &book,
+            &[
+                "migrate",
+                "finalize",
+                &run_vid,
+                "--plan",
+                &fin_plan,
+                "--approval",
+                text(data(&fa1), "approval_vid"),
+                "--approval",
+                text(data(&fa2), "approval_vid"),
+            ],
+        );
+        assert_eq!(text(data(&finalized), "to"), "Finalized");
+
+        // Tie out FA's trial balance account-by-account with exact amounts
+        // against the parsed synthetic Sage Trial Balance CSV!
+        let fa_tb = ok(&book, &["tb", "--period", OPENING]);
+        let observed: Vec<(String, String)> = rows(data(&fa_tb), "rows")
+            .iter()
+            .map(|row| (text(row, "code").to_string(), text(row, "net").to_string()))
+            .collect();
+        let expected: Vec<(String, String)> = parsed_tb
+            .lines
+            .iter()
+            .map(|line| {
+                (
+                    line.account_code.clone(),
+                    format!("{} USD", format_exact_decimal(line.mantissa, usd_scale)),
+                )
+            })
+            .collect();
+        assert_eq!(
+            observed, expected,
+            "{format}: FA trial balance must tie account-by-account to synthetic Sage Trial Balance CSV"
+        );
+
+        ok(&book, &["registers", "advance", "--period", OPENING]);
+        ok(&book, &["verify", "registers", "--period", OPENING]);
+    }
+}

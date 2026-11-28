@@ -383,3 +383,29 @@ round_trip_identity = true
 certified_coordinate = true
 plan_ref = "§8.6, §16.3"
 summary = "ADS-shaped GL package using v3 text encoding whose complete Trial_Balance is derived from nonempty GL_Detail when the source journal contains no balance assertions. The reader independently verifies every cell and restores the original assertion-free journal, preserving its content certificate. This repository profile is not external AICPA conformance evidence."
+
+[[format]]
+id = 27
+name = "sage_intacct_csv_v1"
+kind = "legacy_gl_export"
+direction = "import"
+mime = "text/csv"
+extension = "csv"
+oracle_tool = "none"
+round_trip_identity = false
+certified_coordinate = false
+plan_ref = "§8.6"
+summary = "Sage Intacct General Ledger Detail CSV legacy export reader (required headers: Journal Entry, Entry Date, Account Number, Debit Amount, Credit Amount; optional: Posted Date, Currency, Memo, Document ID, Created By, Approved By) with four-digit years and exact fixed-scale amounts; other Sage editions or custom exports refuse with a fix hint pointing to csv_gl_v1 and LegacyColumnMap."
+
+[[format]]
+id = 28
+name = "sage_50_csv_v1"
+kind = "legacy_gl_export"
+direction = "import"
+mime = "text/csv"
+extension = "csv"
+oracle_tool = "none"
+round_trip_identity = false
+certified_coordinate = false
+plan_ref = "§8.6"
+summary = "Sage 50 US (Peachtree) General Journal CSV legacy export reader with column headings enabled (required headers: Reference, Date, G/L Account, Amount; optional: Description, Currency), four-digit years, and exact signed fixed-scale amounts; headerless or other Sage edition exports refuse with a fix hint pointing to csv_gl_v1 and LegacyColumnMap."

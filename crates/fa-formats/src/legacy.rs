@@ -5,6 +5,9 @@
 //! - QuickBooks Online/Desktop Journal Report CSV (`quickbooks_csv_v1`)
 //! - Xero Journal / Account Transactions CSV (`xero_csv_v1`)
 //! - NetSuite General Ledger Detail CSV (`netsuite_csv_v1`)
+//! - Sage Intacct General Ledger Detail CSV (`sage_intacct_csv_v1`) and
+//!   Sage 50 US (Peachtree) General Journal CSV (`sage_50_csv_v1`), plus
+//!   documented Sage Trial Balance CSV tie-out readers (`fa-txgy.2`)
 //! - Generic GL CSV with a declared column map (`csv_gl_v1` + `LegacyColumnMap`)
 //! - Beancount v3 ledgers (`beancount_v3`: single-unit transactions; see
 //!   [`parse_beancount_ledger`] for the subset)
@@ -41,6 +44,8 @@ pub enum LegacyFormat {
     QuickBooksCsv,
     XeroCsv,
     NetSuiteCsv,
+    SageIntacctCsv,
+    Sage50Csv,
     GenericCsv,
     Beancount,
     Hledger,
@@ -54,6 +59,8 @@ impl LegacyFormat {
             Self::QuickBooksCsv => "quickbooks_csv_v1",
             Self::XeroCsv => "xero_csv_v1",
             Self::NetSuiteCsv => "netsuite_csv_v1",
+            Self::SageIntacctCsv => "sage_intacct_csv_v1",
+            Self::Sage50Csv => "sage_50_csv_v1",
             Self::GenericCsv => "csv_gl_v1",
             Self::Beancount => "beancount_v3",
             Self::Hledger => "hledger_journal",
@@ -67,6 +74,8 @@ impl LegacyFormat {
             Self::QuickBooksCsv => "quickbooks-csv",
             Self::XeroCsv => "xero-csv",
             Self::NetSuiteCsv => "netsuite-csv",
+            Self::SageIntacctCsv => "sage-intacct-csv",
+            Self::Sage50Csv => "sage-50-csv",
             Self::GenericCsv => "legacy-csv",
             Self::Beancount => "beancount",
             Self::Hledger => "hledger",
@@ -94,6 +103,10 @@ impl LegacyFormat {
                 }
                 Self::XeroCsv => parse_xero_csv(source, units, account_map, default_unit),
                 Self::NetSuiteCsv => parse_netsuite_csv(source, units, account_map, default_unit),
+                Self::SageIntacctCsv => {
+                    parse_sage_intacct_csv(source, units, account_map, default_unit)
+                }
+                Self::Sage50Csv => parse_sage_50_csv(source, units, account_map, default_unit),
                 Self::Beancount => parse_beancount_ledger(source, units, account_map),
                 Self::Hledger => parse_hledger_journal(source, units, account_map),
                 Self::GenericCsv => {
@@ -109,6 +122,8 @@ impl LegacyFormat {
             Self::QuickBooksCsv => quickbooks_csv_columns(default_unit),
             Self::XeroCsv => xero_csv_columns(default_unit),
             Self::NetSuiteCsv => netsuite_csv_columns(default_unit),
+            Self::SageIntacctCsv => sage_intacct_csv_columns(default_unit),
+            Self::Sage50Csv => sage_50_csv_columns(default_unit),
             Self::QuickBooksIif => {
                 return parse_iif_with_timestamps(
                     source,
@@ -603,6 +618,60 @@ fn parse_date_flexible(format: &'static str, raw: &str) -> Result<DateDay, Forma
             } else {
                 (parts[2], parts[0], parts[1])
             };
+            let y: i32 = y_s.parse().map_err(|_| FormatError::Parse {
+                format,
+                detail: format!("invalid year in date {trimmed:?}"),
+            })?;
+            let m: u8 = m_s.parse().map_err(|_| FormatError::Parse {
+                format,
+                detail: format!("invalid month in date {trimmed:?}"),
+            })?;
+            let d: u8 = d_s.parse().map_err(|_| FormatError::Parse {
+                format,
+                detail: format!("invalid day in date {trimmed:?}"),
+            })?;
+            return DateDay::from_ymd(y, m, d).map_err(|e| FormatError::Parse {
+                format,
+                detail: format!("invalid civil date {trimmed:?}: {e}"),
+            });
+        }
+    }
+    parse_date_iso(format, trimmed)
+}
+
+/// Strict four-digit-year date parser for Sage exports (`YYYY-MM-DD`,
+/// `YYYY/MM/DD`, or `MM/DD/YYYY`). Two-digit years (e.g. `12/20/25`) are
+/// refused instead of guessing a century pivot.
+fn parse_date_four_digit_year(format: &'static str, raw: &str) -> Result<DateDay, FormatError> {
+    let trimmed = raw.trim();
+    if trimmed.contains('/') {
+        let parts: Vec<&str> = trimmed.split('/').collect();
+        if parts.len() == 3 {
+            let (y_s, m_s, d_s) = if parts[0].len() == 4 {
+                (parts[0], parts[1], parts[2])
+            } else if parts[2].len() == 4 {
+                (parts[2], parts[0], parts[1])
+            } else {
+                return Err(FormatError::Parse {
+                    format,
+                    detail: format!(
+                        "invalid date {trimmed:?}: ambiguous or two-digit year; export with four-digit years (YYYY-MM-DD or MM/DD/YYYY)"
+                    ),
+                });
+            };
+            if !(1..=2).contains(&m_s.len())
+                || !(1..=2).contains(&d_s.len())
+                || ![y_s, m_s, d_s]
+                    .iter()
+                    .all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return Err(FormatError::Parse {
+                    format,
+                    detail: format!(
+                        "invalid date {trimmed:?}; expected YYYY-MM-DD, YYYY/MM/DD, or MM/DD/YYYY with four-digit year"
+                    ),
+                });
+            }
             let y: i32 = y_s.parse().map_err(|_| FormatError::Parse {
                 format,
                 detail: format!("invalid year in date {trimmed:?}"),
@@ -1663,6 +1732,434 @@ fn netsuite_csv_columns(default_unit_code: &str) -> LegacyColumnMap {
 }
 
 // ---------------------------------------------------------------------------
+// 4b. Sage General Ledger & Trial Balance CSV (`sage_intacct_csv_v1`,
+//     `sage_50_csv_v1`; bead `fa-txgy.2`)
+// ---------------------------------------------------------------------------
+
+/// Documented Sage products supported by the named Sage CSV readers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SageEdition {
+    /// Sage Intacct General Ledger Detail / Trial Balance CSV exports.
+    Intacct,
+    /// Sage 50 US (Peachtree) General Journal / Working Trial Balance CSV
+    /// exports with column headings enabled and four-digit years.
+    Sage50Us,
+}
+
+/// Fix hint emitted whenever a Sage CSV does not match a documented layout.
+pub const SAGE_UNKNOWN_LAYOUT_FIX_HINT: &str = "supported documented Sage GL CSV layouts are: (1) sage-intacct-csv requiring headers `Journal Entry, Entry Date, Account Number, Debit Amount, Credit Amount` (optional: Posted Date, Currency, Memo, Document ID, Created By, Approved By); (2) sage-50-csv (Sage 50 US with headings and four-digit years) requiring headers `Reference, Date, G/L Account, Amount` (optional: Description, Currency). For Sage 100/200/300/X3, headerless exports, or custom reports, pass format `csv` (`csv_gl_v1`) with an explicit `LegacyColumnMap` (`[columns]` and `[account_map]`).";
+
+/// Fix hint emitted whenever a Sage Trial Balance CSV does not match a documented layout.
+pub const SAGE_UNKNOWN_TB_LAYOUT_FIX_HINT: &str = "supported documented Sage Trial Balance CSV layouts are: (1) Sage Intacct Trial Balance (`Account number, Account name, Opening Balance, Debit, Credit, Closing Balance`, optional `Currency`); (2) Sage 50 US Working Trial Balance (`Account ID, Account Description, Debit Amt, Credit Amt`, optional `Currency`). Export one of these documented layouts or declare the trial balance lines explicitly.";
+
+/// Parse a documented Sage Intacct General Ledger Detail CSV export into a `LegacyImportBatch`.
+pub fn parse_sage_intacct_csv(
+    src: &str,
+    units: &UnitCatalog,
+    account_map: &AccountMap,
+    default_unit_code: &str,
+) -> Result<LegacyImportBatch, FormatError> {
+    parse_tabular_csv_with_format(
+        LegacyFormat::SageIntacctCsv,
+        src,
+        &sage_intacct_csv_columns(default_unit_code),
+        units,
+        account_map,
+        LegacyTimestampProfile::ExactNanoseconds,
+    )
+}
+
+fn sage_intacct_csv_columns(default_unit_code: &str) -> LegacyColumnMap {
+    LegacyColumnMap {
+        source_system: LegacyFormat::SageIntacctCsv
+            .default_source_system()
+            .to_owned(),
+        default_unit: default_unit_code.to_owned(),
+        entry_id_column: "Journal Entry".to_owned(),
+        effective_date_column: "Entry Date".to_owned(),
+        date_order: None,
+        recorded_at_column: Some("Posted Date".to_owned()),
+        account_column: "Account Number".to_owned(),
+        debit_column: Some("Debit Amount".to_owned()),
+        credit_column: Some("Credit Amount".to_owned()),
+        signed_amount_column: None,
+        side_column: None,
+        amount_column: None,
+        debit_marker: "D".to_owned(),
+        credit_marker: "C".to_owned(),
+        unit_column: Some("Currency".to_owned()),
+        description_column: Some("Memo".to_owned()),
+        memo_column: Some("Document ID".to_owned()),
+        entered_by_column: Some("Created By".to_owned()),
+        approved_by_column: Some("Approved By".to_owned()),
+        account_mappings: BTreeMap::new(),
+        dimension_columns: BTreeMap::new(),
+    }
+}
+
+/// Parse a documented Sage 50 US (Peachtree) General Journal CSV export (with
+/// column headings and four-digit years) into a `LegacyImportBatch`.
+pub fn parse_sage_50_csv(
+    src: &str,
+    units: &UnitCatalog,
+    account_map: &AccountMap,
+    default_unit_code: &str,
+) -> Result<LegacyImportBatch, FormatError> {
+    parse_tabular_csv_with_format(
+        LegacyFormat::Sage50Csv,
+        src,
+        &sage_50_csv_columns(default_unit_code),
+        units,
+        account_map,
+        LegacyTimestampProfile::ExactNanoseconds,
+    )
+}
+
+fn sage_50_csv_columns(default_unit_code: &str) -> LegacyColumnMap {
+    LegacyColumnMap {
+        source_system: LegacyFormat::Sage50Csv.default_source_system().to_owned(),
+        default_unit: default_unit_code.to_owned(),
+        entry_id_column: "Reference".to_owned(),
+        effective_date_column: "Date".to_owned(),
+        date_order: None,
+        recorded_at_column: None,
+        account_column: "G/L Account".to_owned(),
+        debit_column: None,
+        credit_column: None,
+        signed_amount_column: Some("Amount".to_owned()),
+        side_column: None,
+        amount_column: None,
+        debit_marker: "D".to_owned(),
+        credit_marker: "C".to_owned(),
+        unit_column: Some("Currency".to_owned()),
+        description_column: Some("Description".to_owned()),
+        memo_column: Some("Description".to_owned()),
+        entered_by_column: None,
+        approved_by_column: None,
+        account_mappings: BTreeMap::new(),
+        dimension_columns: BTreeMap::new(),
+    }
+}
+
+/// Inspect the exact CSV header row and dispatch exclusively to a documented
+/// Sage GL CSV layout (`SageIntacctCsv` or `Sage50Csv`). Unknown or custom
+/// Sage layouts are never guessed and refuse with [`SAGE_UNKNOWN_LAYOUT_FIX_HINT`].
+pub fn parse_sage_csv(
+    src: &str,
+    units: &UnitCatalog,
+    account_map: &AccountMap,
+    default_unit_code: &str,
+) -> Result<LegacyImportBatch, FormatError> {
+    const FMT: &str = "sage_csv";
+    let mut header: Option<BTreeSet<String>> = None;
+    for record in CsvRecords::legacy(src, FMT) {
+        let CsvRecord::Row { fields, .. } = record? else {
+            continue;
+        };
+        header = Some(fields.into_iter().map(|h| h.trim().to_owned()).collect());
+        break;
+    }
+    let Some(cols) = header else {
+        return Err(FormatError::Parse {
+            format: FMT,
+            detail: format!("empty Sage CSV export; fix: {SAGE_UNKNOWN_LAYOUT_FIX_HINT}"),
+        });
+    };
+    let is_intacct = [
+        "Journal Entry",
+        "Entry Date",
+        "Account Number",
+        "Debit Amount",
+        "Credit Amount",
+    ]
+    .iter()
+    .all(|req| cols.contains(*req));
+    let is_sage50 = ["Reference", "Date", "G/L Account", "Amount"]
+        .iter()
+        .all(|req| cols.contains(*req));
+    match (is_intacct, is_sage50) {
+        (true, false) => parse_sage_intacct_csv(src, units, account_map, default_unit_code),
+        (false, true) => parse_sage_50_csv(src, units, account_map, default_unit_code),
+        _ => Err(FormatError::Parse {
+            format: FMT,
+            detail: format!(
+                "unrecognized Sage CSV layout with headers {:?}; fix: {SAGE_UNKNOWN_LAYOUT_FIX_HINT}",
+                cols.iter().collect::<Vec<_>>()
+            ),
+        }),
+    }
+}
+
+/// Parsed, balanced trial balance from a documented Sage Trial Balance CSV export.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SageTrialBalanceBatch {
+    pub edition: SageEdition,
+    pub row_count: usize,
+    pub lines: Vec<TrialBalanceLine>,
+}
+
+/// Parse a documented Sage Trial Balance CSV export (Sage Intacct Trial Balance
+/// or Sage 50 US Working Trial Balance) into exact, balanced `TrialBalanceLine`s
+/// mapped through `account_map`.
+///
+/// Unknown layouts refuse with [`SAGE_UNKNOWN_TB_LAYOUT_FIX_HINT`] and are
+/// never guessed. Floating-point literals, row-level footing mismatches
+/// (`Opening + Debit - Credit != Closing`), and unbalanced trial balances are
+/// refused.
+pub fn parse_sage_trial_balance_csv(
+    src: &str,
+    units: &UnitCatalog,
+    account_map: &AccountMap,
+    default_unit_code: &str,
+) -> Result<SageTrialBalanceBatch, FormatError> {
+    const FMT: &str = "sage_trial_balance_csv";
+    let mut header_idx: Option<(SageEdition, BTreeMap<String, usize>)> = None;
+    let mut by_account: BTreeMap<(String, UnitId), i128> = BTreeMap::new();
+    let mut by_unit_totals: BTreeMap<String, (i128, i128)> = BTreeMap::new();
+    let mut row_count = 0usize;
+
+    for record in CsvRecords::legacy(src, FMT) {
+        let CsvRecord::Row { line, fields } = record? else {
+            continue;
+        };
+        if header_idx.is_none() {
+            let mut map = BTreeMap::new();
+            for (i, h) in fields.iter().enumerate() {
+                let name = h.trim();
+                if name.is_empty() {
+                    return Err(FormatError::Parse {
+                        format: FMT,
+                        detail: format!(
+                            "line {line}: empty Trial Balance CSV header column {}; fix: {SAGE_UNKNOWN_TB_LAYOUT_FIX_HINT}",
+                            i + 1
+                        ),
+                    });
+                }
+                if map.insert(name.to_owned(), i).is_some() {
+                    return Err(FormatError::Parse {
+                        format: FMT,
+                        detail: format!("line {line}: duplicate CSV header column {name:?}"),
+                    });
+                }
+            }
+            let is_intacct = [
+                "Account number",
+                "Opening Balance",
+                "Debit",
+                "Credit",
+                "Closing Balance",
+            ]
+            .iter()
+            .all(|req| map.contains_key(*req));
+            let is_sage50 = ["Account ID", "Debit Amt", "Credit Amt"]
+                .iter()
+                .all(|req| map.contains_key(*req));
+            let edition = match (is_intacct, is_sage50) {
+                (true, false) => SageEdition::Intacct,
+                (false, true) => SageEdition::Sage50Us,
+                _ => {
+                    return Err(FormatError::Parse {
+                        format: FMT,
+                        detail: format!(
+                            "line {line}: unrecognized Sage Trial Balance CSV layout {:?}; fix: {SAGE_UNKNOWN_TB_LAYOUT_FIX_HINT}",
+                            map.keys().collect::<Vec<_>>()
+                        ),
+                    });
+                }
+            };
+            header_idx = Some((edition, map));
+            continue;
+        }
+
+        let Some((edition, headers)) = header_idx.as_ref() else {
+            return Err(FormatError::Parse {
+                format: FMT,
+                detail: format!(
+                    "line {line}: missing Sage Trial Balance CSV header; fix: {SAGE_UNKNOWN_TB_LAYOUT_FIX_HINT}"
+                ),
+            });
+        };
+        if fields.len() != headers.len() {
+            return Err(FormatError::Parse {
+                format: FMT,
+                detail: format!(
+                    "line {line}: CSV record has {} columns; header declares {}",
+                    fields.len(),
+                    headers.len()
+                ),
+            });
+        }
+        let get = |col: &str| -> &str {
+            headers
+                .get(col)
+                .and_then(|&i| fields.get(i))
+                .map(|s| s.trim())
+                .unwrap_or("")
+        };
+        let unit_raw = get("Currency");
+        let unit_code = if unit_raw.is_empty() {
+            default_unit_code
+        } else {
+            unit_raw
+        };
+        let (uid, scale) =
+            units
+                .lookup_code(unit_code)
+                .ok_or_else(|| FormatError::UnknownUnit {
+                    format: FMT,
+                    unit: unit_code.to_owned(),
+                })?;
+
+        let (raw_account, closing) = match edition {
+            SageEdition::Intacct => {
+                let acct = get("Account number");
+                let parse_opt = |col: &str| -> Result<i128, FormatError> {
+                    let v = get(col);
+                    if v.is_empty() {
+                        Ok(0)
+                    } else {
+                        parse_exact_decimal(FMT, v, scale)
+                    }
+                };
+                let opening = parse_opt("Opening Balance")?;
+                let debit = parse_opt("Debit")?;
+                let credit = parse_opt("Credit")?;
+                let closing = parse_opt("Closing Balance")?;
+                if debit < 0 || credit < 0 {
+                    return Err(FormatError::Parse {
+                        format: FMT,
+                        detail: format!(
+                            "line {line}: Sage Intacct Trial Balance Debit/Credit columns must be non-negative"
+                        ),
+                    });
+                }
+                let computed = opening
+                    .checked_add(debit)
+                    .and_then(|v| v.checked_sub(credit))
+                    .ok_or_else(|| FormatError::Overflow {
+                        format: FMT,
+                        detail: format!("line {line}: trial balance row arithmetic overflow"),
+                    })?;
+                if computed != closing {
+                    return Err(FormatError::Parse {
+                        format: FMT,
+                        detail: format!(
+                            "line {line}: account {acct:?} closing balance {closing} does not equal Opening ({opening}) + Debit ({debit}) - Credit ({credit}) = {computed}"
+                        ),
+                    });
+                }
+                (acct, closing)
+            }
+            SageEdition::Sage50Us => {
+                let acct = get("Account ID");
+                let dr_str = get("Debit Amt");
+                let cr_str = get("Credit Amt");
+                let debit = if dr_str.is_empty() {
+                    0
+                } else {
+                    parse_exact_decimal(FMT, dr_str, scale)?
+                };
+                let credit = if cr_str.is_empty() {
+                    0
+                } else {
+                    parse_exact_decimal(FMT, cr_str, scale)?
+                };
+                if debit < 0 || credit < 0 {
+                    return Err(FormatError::Parse {
+                        format: FMT,
+                        detail: format!(
+                            "line {line}: Sage 50 Trial Balance Debit Amt/Credit Amt columns must be non-negative"
+                        ),
+                    });
+                }
+                let net = debit
+                    .checked_sub(credit)
+                    .ok_or_else(|| FormatError::Overflow {
+                        format: FMT,
+                        detail: format!("line {line}: trial balance net overflow"),
+                    })?;
+                (acct, net)
+            }
+        };
+        if raw_account.is_empty() {
+            return Err(FormatError::Parse {
+                format: FMT,
+                detail: format!("line {line}: empty account identifier in Sage Trial Balance CSV"),
+            });
+        }
+        let account_code = account_map.resolve(FMT, raw_account)?;
+        row_count += 1;
+
+        let cell = by_account.entry((account_code, uid)).or_insert(0);
+        *cell = cell
+            .checked_add(closing)
+            .ok_or_else(|| FormatError::Overflow {
+                format: FMT,
+                detail: format!("line {line}: account trial balance accumulation overflow"),
+            })?;
+        let (dr_total, cr_total) = by_unit_totals.entry(unit_code.to_owned()).or_insert((0, 0));
+        if closing >= 0 {
+            *dr_total = dr_total
+                .checked_add(closing)
+                .ok_or_else(|| FormatError::Overflow {
+                    format: FMT,
+                    detail: format!("line {line}: trial balance debit total overflow"),
+                })?;
+        } else {
+            let mag = closing.checked_neg().ok_or_else(|| FormatError::Overflow {
+                format: FMT,
+                detail: format!("line {line}: trial balance credit magnitude overflow"),
+            })?;
+            *cr_total = cr_total
+                .checked_add(mag)
+                .ok_or_else(|| FormatError::Overflow {
+                    format: FMT,
+                    detail: format!("line {line}: trial balance credit total overflow"),
+                })?;
+        }
+    }
+
+    let Some((edition, _)) = header_idx else {
+        return Err(FormatError::Parse {
+            format: FMT,
+            detail: format!("empty Sage Trial Balance CSV; fix: {SAGE_UNKNOWN_TB_LAYOUT_FIX_HINT}"),
+        });
+    };
+    if row_count == 0 {
+        return Err(FormatError::Parse {
+            format: FMT,
+            detail: "Sage Trial Balance CSV contains zero account rows".into(),
+        });
+    }
+    for (unit_code, (debits, credits)) in by_unit_totals {
+        if debits != credits {
+            return Err(FormatError::UnbalancedEntry {
+                format: FMT,
+                entry_id: "trial-balance".into(),
+                unit_code,
+                debits,
+                credits,
+            });
+        }
+    }
+    let lines = by_account
+        .into_iter()
+        .filter_map(|((account_code, unit), mantissa)| {
+            (mantissa != 0).then_some(TrialBalanceLine {
+                account_code,
+                unit,
+                mantissa,
+            })
+        })
+        .collect();
+    Ok(SageTrialBalanceBatch {
+        edition,
+        row_count,
+        lines,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // 5. Generic GL CSV with declared `LegacyColumnMap` (`csv_gl_v1`)
 // ---------------------------------------------------------------------------
 
@@ -1741,10 +2238,16 @@ fn parse_tabular_csv_with_format(
                 &column_map.account_column,
             ] {
                 if !map.contains_key(req.as_str()) {
+                    let hint = match format {
+                        LegacyFormat::SageIntacctCsv | LegacyFormat::Sage50Csv => {
+                            format!("; fix: {SAGE_UNKNOWN_LAYOUT_FIX_HINT}")
+                        }
+                        _ => String::new(),
+                    };
                     return Err(FormatError::Parse {
                         format: fmt_name,
                         detail: format!(
-                            "missing required CSV header column {req:?} (found {:?})",
+                            "missing required CSV header column {req:?} (found {:?}){hint}",
                             map.keys().collect::<Vec<_>>()
                         ),
                     });
@@ -1849,6 +2352,13 @@ fn parse_tabular_csv_with_format(
         let effective_date = get(&column_map.effective_date_column);
         let eff_date = match column_map.date_order {
             Some(order) => order.parse_date(fmt_name, effective_date)?,
+            None if matches!(
+                format,
+                LegacyFormat::SageIntacctCsv | LegacyFormat::Sage50Csv
+            ) =>
+            {
+                parse_date_four_digit_year(fmt_name, effective_date)?
+            }
             None => parse_date_flexible(fmt_name, effective_date)?,
         };
         let raw_account = get(&column_map.account_column);
@@ -5291,5 +5801,192 @@ SAP-501,12/11/2025,2025-11-12T20:00:00Z,0000800000,-1900.25,Year-end AR billing,
                 .unwrap_or(0);
             assert_eq!(obs, exp, "account {acct} post-migration fold mismatch");
         }
+    }
+
+    #[test]
+    fn sage_documented_layout_reads_exact_amounts() {
+        let units = UnitCatalog::embedded().expect("units");
+        let (usd, _) = units.lookup_code("USD").expect("USD");
+        let mut map = AccountMap::new(["1000", "1300", "2000", "3000"]);
+        map.allow_passthrough_leaf_codes = false;
+        map.insert("1010", "1000");
+        map.insert("1400", "1300");
+        map.insert("2010", "2000");
+        map.insert("3100", "3000");
+
+        // 1. Documented Sage Intacct General Ledger Detail CSV layout
+        // (supports both ISO YYYY-MM-DD and US MM/DD/YYYY with 4-digit years).
+        let intacct_gl = concat!(
+            "Journal Entry,Entry Date,Posted Date,Account Number,Debit Amount,Credit Amount,Currency,Memo,Document ID,Created By,Approved By\n",
+            "GJ-2025-001,2025-12-20,2025-12-20T14:30:00Z,1010,1250.75,,USD,Opening cash deposit,DOC-001,sage-prep,sage-ctrl\n",
+            "GJ-2025-001,2025-12-20,2025-12-20T14:30:00Z,3100,,1250.75,USD,Opening cash deposit,DOC-001,sage-prep,sage-ctrl\n",
+            "GJ-2025-002,12/28/2025,2025-12-28T16:00:00Z,1400,480.25,,USD,Synthetic container lot,DOC-002,sage-prep,sage-ctrl\n",
+            "GJ-2025-002,12/28/2025,2025-12-28T16:00:00Z,2010,,480.25,USD,Synthetic container lot,DOC-002,sage-prep,sage-ctrl\n",
+        );
+        let batch_intacct = parse_sage_csv(intacct_gl, &units, &map, "USD").expect("intacct");
+        assert_eq!(batch_intacct.format, LegacyFormat::SageIntacctCsv);
+        assert_eq!(batch_intacct.source_system, "sage-intacct-csv");
+        assert_eq!(batch_intacct.row_count, 4);
+        assert_eq!(batch_intacct.chunks.len(), 2);
+        assert_eq!(
+            batch_intacct.chunks[0].effective_date,
+            DateDay::parse("2025-12-20").unwrap()
+        );
+        assert_eq!(
+            batch_intacct.chunks[1].effective_date,
+            DateDay::parse("2025-12-28").unwrap()
+        );
+        assert_eq!(
+            batch_intacct.chunks[0]
+                .provenance
+                .source_entered_by
+                .as_deref(),
+            Some("sage-prep")
+        );
+        assert_eq!(
+            batch_intacct.chunks[0]
+                .provenance
+                .source_approved_by
+                .as_deref(),
+            Some("sage-ctrl")
+        );
+        assert_eq!(
+            batch_intacct.trial_balance,
+            vec![
+                TrialBalanceLine {
+                    account_code: "1000".into(),
+                    unit: usd,
+                    mantissa: 125_075,
+                },
+                TrialBalanceLine {
+                    account_code: "1300".into(),
+                    unit: usd,
+                    mantissa: 48_025,
+                },
+                TrialBalanceLine {
+                    account_code: "2000".into(),
+                    unit: usd,
+                    mantissa: -48_025,
+                },
+                TrialBalanceLine {
+                    account_code: "3000".into(),
+                    unit: usd,
+                    mantissa: -125_075,
+                },
+            ]
+        );
+
+        // Matching Sage Intacct Trial Balance CSV ties out line for line.
+        let intacct_tb = concat!(
+            "Account number,Account name,Opening Balance,Debit,Credit,Closing Balance,Currency\n",
+            "1010,Operating Cash,0.00,1250.75,0.00,1250.75,USD\n",
+            "1400,Inventory Lots,0.00,480.25,0.00,480.25,USD\n",
+            "2010,Accounts Payable,0.00,0.00,480.25,-480.25,USD\n",
+            "3100,Opening Equity,0.00,0.00,1250.75,-1250.75,USD\n",
+        );
+        let parsed_intacct_tb =
+            parse_sage_trial_balance_csv(intacct_tb, &units, &map, "USD").expect("intacct tb");
+        assert_eq!(parsed_intacct_tb.edition, SageEdition::Intacct);
+        assert_eq!(parsed_intacct_tb.lines, batch_intacct.trial_balance);
+
+        // 2. Documented Sage 50 US (Peachtree) General Journal CSV layout
+        // (single signed Amount column, headings enabled, four-digit years).
+        let sage50_gl = concat!(
+            "Reference,Date,G/L Account,Amount,Description,Currency\n",
+            "S50-100,12/22/2025,1010,305.40,Opening cash transfer,USD\n",
+            "S50-100,12/22/2025,3100,-305.40,Opening cash transfer,USD\n",
+            "S50-101,2025-12-29,1400,99.60,Inbound freight accrual,USD\n",
+            "S50-101,2025-12-29,2010,-99.60,Inbound freight accrual,USD\n",
+        );
+        let batch_50 = parse_sage_csv(sage50_gl, &units, &map, "USD").expect("sage50");
+        assert_eq!(batch_50.format, LegacyFormat::Sage50Csv);
+        assert_eq!(batch_50.source_system, "sage-50-csv");
+        assert_eq!(batch_50.chunks.len(), 2);
+
+        let sage50_tb = concat!(
+            "Account ID,Account Description,Debit Amt,Credit Amt,Currency\n",
+            "1010,Operating Cash,305.40,,USD\n",
+            "1400,Inventory Lots,99.60,,USD\n",
+            "2010,Accounts Payable,,99.60,USD\n",
+            "3100,Opening Equity,,305.40,USD\n",
+        );
+        let parsed_50_tb =
+            parse_sage_trial_balance_csv(sage50_tb, &units, &map, "USD").expect("sage50 tb");
+        assert_eq!(parsed_50_tb.edition, SageEdition::Sage50Us);
+        assert_eq!(parsed_50_tb.lines, batch_50.trial_balance);
+
+        // Scientific notation is refused on Sage exports (FA-INV-05).
+        let float_sage = concat!(
+            "Reference,Date,G/L Account,Amount,Description\n",
+            "S50-FLT,2025-12-22,1010,1e2,Float forbidden\n",
+            "S50-FLT,2025-12-22,3100,-100.00,Float forbidden\n",
+        );
+        assert!(matches!(
+            parse_sage_50_csv(float_sage, &units, &map, "USD"),
+            Err(FormatError::FloatForbidden { .. })
+        ));
+    }
+
+    #[test]
+    fn sage_unknown_layout_refuses_with_fix_hint() {
+        let units = UnitCatalog::embedded().expect("units");
+        let mut map = AccountMap::new(["1000", "3000"]);
+        map.insert("1010", "1000");
+        map.insert("3100", "3000");
+
+        // 1. Undocumented Sage 100/300/X3 custom report layout refuses with exact fix hint.
+        let sage_300_custom = concat!(
+            "BATCHNBR,ENTRYNBR,TRANSDATE,ACCTID,TRANSAMT,TRANSDESC\n",
+            "0001,0001,2025-12-20,1010,100.00,Custom Sage 300 export\n",
+            "0001,0001,2025-12-20,3100,-100.00,Custom Sage 300 export\n",
+        );
+        let err = parse_sage_csv(sage_300_custom, &units, &map, "USD")
+            .expect_err("unknown Sage layout must refuse");
+        let msg = err.to_string();
+        assert!(msg.contains("sage-intacct-csv"), "{msg}");
+        assert!(msg.contains("sage-50-csv"), "{msg}");
+        assert!(msg.contains("LegacyColumnMap"), "{msg}");
+        assert!(msg.contains("csv_gl_v1"), "{msg}");
+
+        // 2. Headerless Sage 50 export refuses rather than guessing positional columns.
+        let headerless_sage50 = concat!(
+            "S50-01,12/20/2025,1010,100.00,Cash\n",
+            "S50-01,12/20/2025,3100,-100.00,Equity\n",
+        );
+        let err_headerless = parse_sage_50_csv(headerless_sage50, &units, &map, "USD")
+            .expect_err("headerless Sage 50 must refuse");
+        assert!(err_headerless.to_string().contains("LegacyColumnMap"));
+
+        // 3. Ambiguous two-digit year refuses rather than guessing a century pivot.
+        let two_digit_year = concat!(
+            "Reference,Date,G/L Account,Amount,Description\n",
+            "S50-YY,12/20/25,1010,100.00,Two digit year\n",
+            "S50-YY,12/20/25,3100,-100.00,Two digit year\n",
+        );
+        let err_yy = parse_sage_50_csv(two_digit_year, &units, &map, "USD")
+            .expect_err("two-digit year must refuse");
+        assert!(err_yy.to_string().contains("four-digit years"), "{err_yy}");
+
+        // 4. Unknown Sage Trial Balance CSV layout refuses with exact fix hint.
+        let unknown_tb = "Acct,Desc,Bal\n1010,Cash,100.00\n3100,Equity,-100.00\n";
+        let err_tb = parse_sage_trial_balance_csv(unknown_tb, &units, &map, "USD")
+            .expect_err("unknown Sage TB layout must refuse");
+        let tb_msg = err_tb.to_string();
+        assert!(tb_msg.contains("Sage Intacct Trial Balance"), "{tb_msg}");
+        assert!(
+            tb_msg.contains("Sage 50 US Working Trial Balance"),
+            "{tb_msg}"
+        );
+
+        // 5. Sage Intacct TB row where Opening + Debit - Credit != Closing refuses.
+        let bad_row_tb = concat!(
+            "Account number,Account name,Opening Balance,Debit,Credit,Closing Balance\n",
+            "1010,Cash,0.00,100.00,0.00,100.01\n",
+            "3100,Equity,0.00,0.00,100.01,-100.01\n",
+        );
+        assert!(matches!(
+            parse_sage_trial_balance_csv(bad_row_tb, &units, &map, "USD"),
+            Err(FormatError::Parse { .. })
+        ));
     }
 }

@@ -31,6 +31,7 @@ mod check;
 mod eval;
 mod intent;
 mod ir;
+pub mod landed_cost;
 mod lex;
 mod parse;
 mod proof;

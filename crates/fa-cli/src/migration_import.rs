@@ -306,6 +306,8 @@ fn format_name(format: LegacyFormat) -> &'static str {
         LegacyFormat::QuickBooksCsv => "quickbooks-csv",
         LegacyFormat::XeroCsv => "xero-csv",
         LegacyFormat::NetSuiteCsv => "netsuite-csv",
+        LegacyFormat::SageIntacctCsv => "sage-intacct-csv",
+        LegacyFormat::Sage50Csv => "sage-50-csv",
         LegacyFormat::GenericCsv => "csv",
         LegacyFormat::Beancount => "beancount",
         LegacyFormat::Hledger => "hledger",
@@ -351,13 +353,15 @@ impl ImportRequest {
             "quickbooks-csv" => LegacyFormat::QuickBooksCsv,
             "xero-csv" => LegacyFormat::XeroCsv,
             "netsuite-csv" => LegacyFormat::NetSuiteCsv,
+            "sage-intacct-csv" => LegacyFormat::SageIntacctCsv,
+            "sage-50-csv" => LegacyFormat::Sage50Csv,
             "csv" => LegacyFormat::GenericCsv,
             "beancount" => LegacyFormat::Beancount,
             "hledger" => LegacyFormat::Hledger,
             _ => {
                 return Err(usage(
                     "unsupported legacy source format",
-                    "format: quickbooks-iif | quickbooks-csv | xero-csv | netsuite-csv | csv | beancount | hledger",
+                    "format: quickbooks-iif | quickbooks-csv | xero-csv | netsuite-csv | sage-intacct-csv | sage-50-csv | csv | beancount | hledger",
                 ));
             }
         };

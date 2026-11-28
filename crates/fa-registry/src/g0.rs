@@ -2856,6 +2856,8 @@ impl Formats {
             "quickbooks_csv_v1",
             "xero_csv_v1",
             "netsuite_csv_v1",
+            "sage_intacct_csv_v1",
+            "sage_50_csv_v1",
         ] {
             if !seen_names.contains(required) {
                 return Err(invalid(
@@ -2946,8 +2948,8 @@ mod tests {
         assert_eq!(fx_laws.application_difference_kinds.len(), 5);
 
         let formats = Formats::embedded().expect("formats.toml");
-        // Row 26 preserves assertion-free journals with a derived ADS trial balance.
-        assert_eq!(formats.rows.len(), 26);
+        // Rows 27-28 add documented Sage Intacct and Sage 50 US legacy GL CSV readers.
+        assert_eq!(formats.rows.len(), 28);
     }
 
     #[test]
