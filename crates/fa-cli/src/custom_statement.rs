@@ -155,7 +155,25 @@ fn define(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let cap = ctx.capability(args, &["rule_change"])?;
     let who = ctx.principal(args);
     let book = ctx.books.open_admitted(args, |book| {
-        book.admit_rule_change(who, &cap)??;
+        // Match `fa::statement_definition::admit_definition`: nonpublishing
+        // plan preparation allows `requires_dry_run` while refusing Agents on
+        // trunk, missing `rule_change`, wrong-book, scoped, expired, or
+        // revoked capabilities before reading the caller's `--file`.
+        fa_policy::admit_preparation(
+            &cap,
+            &fa_policy::Intent {
+                principal: who,
+                trunk: true,
+                op: fa_policy::Op::RuleChange,
+                book: book.context().book_id,
+                legs: &[],
+            },
+            &fa_policy::Reach::whole_book(true),
+            None,
+            None,
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.admit_current(&cap)??;
         Ok(())
     })?;
     let definition = file_definition(&ctx.files, args)?;

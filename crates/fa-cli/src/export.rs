@@ -1192,6 +1192,12 @@ pub(crate) fn verify_export(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             VERIFY_EXAMPLE,
         ));
     }
+    let capability = ctx.capability(args, &["read", "verify"])?;
+    for op in [Op::Read, Op::Verify] {
+        fa_policy::require(&capability, op, "verifying an export against the journal")
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    }
+    ctx.books.admit_current_before_input(args, &capability)?;
     let contents = if format == "ads" {
         // Host-path containment judged the package directory; its tables
         // must be regular files in it, never links that lead elsewhere.
@@ -1273,11 +1279,6 @@ pub(crate) fn verify_export(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             (ndjson_coordinate(first).map_err(&failed)?, "framing")
         }
     };
-    let capability = ctx.capability(args, &["read", "verify"])?;
-    for op in [Op::Read, Op::Verify] {
-        fa_policy::require(&capability, op, "verifying an export against the journal")
-            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-    }
     let mut selected = None;
     let book = ctx.books.open_admitted(args, |book| {
         let scope = book.read_scope(capability.holder(), &capability)??;
@@ -1432,6 +1433,19 @@ fn verify_part370_export(ctx: &mut Ctx<'_>, args: &Args, path: &str) -> Result<(
             VERIFY_EXAMPLE,
         ));
     }
+    let capability = ctx.capability(args, &["read", "verify"])?;
+    for op in [Op::Read, Op::Verify] {
+        fa_policy::require(
+            &capability,
+            op,
+            "verifying a Part 370 package against the journal",
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    }
+    let who = capability.holder();
+    let book = ctx
+        .books
+        .open_admitted(args, |book| crate::rea::admit_read(book, who, &capability))?;
     for name in PART370_FILES {
         let inner = format!("{path}/{name}");
         let regular = std::fs::symlink_metadata(ctx.files.resolve(&inner))
@@ -1505,19 +1519,6 @@ fn verify_part370_export(ctx: &mut Ctx<'_>, args: &Args, path: &str) -> Result<(
             uninsured_amount_mantissa: money("uninsured")?,
         });
     }
-    let capability = ctx.capability(args, &["read", "verify"])?;
-    for op in [Op::Read, Op::Verify] {
-        fa_policy::require(
-            &capability,
-            op,
-            "verifying a Part 370 package against the journal",
-        )
-        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-    }
-    let who = capability.holder();
-    let book = ctx
-        .books
-        .open_admitted(args, |book| crate::rea::admit_read(book, who, &capability))?;
     let seq = fgdb_types::CommitSeq(known_at);
     let bank = book.part370_book(effective_date, Some(seq), &capability)??;
     let coordinate = &bank.coordinate;
@@ -1620,6 +1621,12 @@ fn ndjson_coordinate(stream: &str) -> Result<Claimed, String> {
 }
 
 fn verify_warehouse_export(ctx: &mut Ctx<'_>, args: &Args, path: &str) -> Result<(), Fail> {
+    let capability = ctx.capability(args, &["read", "verify"])?;
+    for op in [Op::Read, Op::Verify] {
+        fa_policy::require(&capability, op, "verifying a warehouse export receipt")
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    }
+    ctx.books.admit_current_before_input(args, &capability)?;
     let text = ctx.files.read_text(path)?;
     let failed = |message: String| Fail::Verification {
         message,
@@ -1677,11 +1684,6 @@ fn verify_warehouse_export(ctx: &mut Ctx<'_>, args: &Args, path: &str) -> Result
     .map_err(|e| failed(format!("warehouse receipt effective_through: {e}")))?;
     let known_at =
         known_at_raw.ok_or_else(|| failed("warehouse receipt has no known_at_seq".into()))?;
-    let capability = ctx.capability(args, &["read", "verify"])?;
-    for op in [Op::Read, Op::Verify] {
-        fa_policy::require(&capability, op, "verifying a warehouse export receipt")
-            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-    }
     let mut selected = None;
     let book = ctx.books.open_admitted(args, |book| {
         let scope = book.read_scope(capability.holder(), &capability)??;

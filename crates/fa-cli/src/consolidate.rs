@@ -697,21 +697,17 @@ fn recon_anchor(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         },
     )?;
     let mut book = ctx.books.open_admitted(args, |book| {
-        fa_policy::require(
+        fa_policy::admit_class(
             &capability,
-            fa_policy::Op::SchemaChange,
-            "anchoring an adjustment-layer book",
+            &fa_policy::Intent {
+                principal: capability.holder(),
+                trunk: true,
+                op: fa_policy::Op::SchemaChange,
+                book: book.context().book_id,
+                legs: &[],
+            },
+            fa_model::EntryClass::SCHEMA_CONTROL,
         )
-        .and_then(|()| fa_policy::scope(&capability, book.context().book_id))
-        .and_then(|()| fa_policy::admit_direct_write(&capability))
-        .and_then(|()| {
-            fa_policy::reach_class(
-                &capability,
-                &fa_policy::Reach::whole_book(true),
-                None,
-                fa_model::EntryClass::SCHEMA_CONTROL,
-            )
-        })
         .map_err(|d| Fail::Refusal(fa_journal::policy::refusal(&d)))?;
         book.admit_current(&capability)??;
         Ok(())
@@ -828,6 +824,11 @@ fn recon_post(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     let intent_path = args.require("--intent", "<file|->")?;
     let pre_cap = ctx.capability(args, &["post"])?;
+    if pre_cap.profile() == fa_policy::Profile::Agent {
+        return Err(Fail::Refusal(fa_journal::policy::refusal(
+            &fa_policy::Denial::AgentOnTrunk,
+        )));
+    }
     fa_policy::require(
         &pre_cap,
         fa_policy::Op::Post,
@@ -842,13 +843,16 @@ fn recon_post(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let who = ctx.principal(args);
     let capability = ctx.capability(args, crate::fx::posting_ops(&doc))?;
     let mut book = ctx.books.open_admitted(args, |book| {
-        fa_policy::require(
+        fa_policy::admit_base(
             &capability,
-            fa_policy::Op::Post,
-            "posting an adjustment-layer entry",
+            &fa_policy::Intent {
+                principal: who,
+                trunk: true,
+                op: fa_policy::Op::Post,
+                book: book.context().book_id,
+                legs: &[],
+            },
         )
-        .and_then(|()| fa_policy::scope(&capability, book.context().book_id))
-        .and_then(|()| fa_policy::admit_direct_write(&capability))
         .map_err(|d| Fail::Refusal(fa_journal::policy::refusal(&d)))?;
         crate::fx::admit_intent_sources(book, &capability, &doc)
     })?;

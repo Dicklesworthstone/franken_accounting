@@ -422,6 +422,42 @@ fn summary(view: &CloseRunView) -> String {
     lines.join("\n")
 }
 
+/// Admit a CloseControl command before reading `--tasks` / `--plan` or
+/// stamping book metadata (matching `fa_journal::close_run::admit`).
+/// Previews (`--dry-run`) permit `requires_dry_run` tokens; committing routes
+/// enforce `admit_direct_write` via `admit_class`.
+fn admit_close_control(
+    book: &fa::Book,
+    principal: fgdb_types::VId,
+    capability: &fa::Capability,
+    preview: bool,
+) -> Result<(), Fail> {
+    let intent = fa_policy::Intent {
+        principal,
+        trunk: true,
+        op: fa_policy::Op::Close,
+        book: book.context().book_id,
+        legs: &[],
+    };
+    let permission =
+        fa_policy::admit_read(capability, principal, book.context().book_id).and_then(|()| {
+            if preview {
+                fa_policy::admit_preparation(
+                    capability,
+                    &intent,
+                    &fa_policy::Reach::whole_book(true),
+                    None,
+                    Some(fa_model::EntryClass::CLOSE_CONTROL),
+                )
+            } else {
+                fa_policy::admit_class(capability, &intent, fa_model::EntryClass::CLOSE_CONTROL)
+            }
+        });
+    permission.map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    book.admit_current(capability)??;
+    Ok(())
+}
+
 pub(super) fn start(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     options(
         args,
@@ -434,7 +470,7 @@ pub(super) fn start(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let principal = ctx.principal(args);
     let capability = ctx.capability(args, &["read", "close"])?;
     let mut book = ctx.books.open_admitted(args, |book| {
-        crate::rea::admit_read(book, principal, &capability)
+        admit_close_control(book, principal, &capability, false)
     })?;
     let text = task_input(&ctx.files, input)?;
     let tasks = task_definition(&text)?;
@@ -539,7 +575,7 @@ pub(super) fn execute(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let principal = ctx.principal(args);
     let capability = ctx.capability(args, &["read", "close", "approve"])?;
     let mut book = ctx.books.open_admitted(args, |book| {
-        crate::rea::admit_read(book, principal, &capability)
+        admit_close_control(book, principal, &capability, false)
     })?;
     let description = args
         .flag("--description")
@@ -758,7 +794,7 @@ pub(super) fn step(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     let capability = ctx.capability(args, ops)?;
     let mut book = ctx.books.open_admitted(args, |book| {
-        crate::rea::admit_read(book, principal, &capability)
+        admit_close_control(book, principal, &capability, preview)
     })?;
     let description = args
         .flag("--description")

@@ -3396,6 +3396,77 @@ fn read_only_cli_commands_refuse_unauthorized_tokens_before_observation() -> std
                 "--json",
             ],
         ),
+        // Wave 13 fresh-eyes regressions: Agent trunk refusal before file read
+        // in recon post, export verify (standard/part370/warehouse), and close
+        // start/run/step pre-file-read & zero-coordinate-leak admission.
+        (
+            "recon post --intent (agent post_only)",
+            vec![
+                "--token",
+                &post_only,
+                "recon",
+                "post",
+                "--reason-code",
+                "M1-PERM-MEALS",
+                "--intent",
+                bogus_rel,
+                "--json",
+            ],
+        ),
+        (
+            "verify export csv-gl (reader without verify)",
+            vec![
+                "--token", &reader, "verify", "export", "csv-gl", bogus_rel, "--json",
+            ],
+        ),
+        (
+            "verify export part370 (reader without verify)",
+            vec![
+                "--token", &reader, "verify", "export", "part370", bogus_rel, "--json",
+            ],
+        ),
+        (
+            "verify export warehouse (reader without verify)",
+            vec![
+                "--token",
+                &reader,
+                "verify",
+                "export",
+                "warehouse",
+                bogus_rel,
+                "--json",
+            ],
+        ),
+        (
+            "close start --tasks (reader without close)",
+            vec![
+                "--token",
+                &reader,
+                "close",
+                "start",
+                "--run",
+                "dec",
+                "--period",
+                "FY2026-P01",
+                "--tasks",
+                bogus_rel,
+                "--json",
+            ],
+        ),
+        (
+            "close run --plan (reader without close)",
+            vec![
+                "--token", &reader, "close", "run", "--run", "dec", "--task", "t1", "--plan",
+                bogus_rel, "--json",
+            ],
+        ),
+        (
+            "close step --plan (reader without close)",
+            vec![
+                "--token", &reader, "close", "step", "--run", "dec", "--task", "t1", "--plan",
+                bogus_rel, "--json",
+            ],
+        ),
     ];
     for (label, argv) in no_coord_cases {
         let (code, out, err) = fa_in_dir(&book, &dir, &argv);

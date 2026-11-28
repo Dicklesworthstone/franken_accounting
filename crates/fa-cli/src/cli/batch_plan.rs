@@ -592,10 +592,21 @@ pub(super) fn commit(ctx: &mut Ctx<'_>, args: &Args, plan: BatchPlan) -> Result<
         .collect();
     let capability = ctx.capability(args, &["post"])?;
     let mut book = ctx.books.open_admitted(args, |book| {
-        fa_policy::require(&capability, fa_policy::Op::Post, "committing a batch plan")
-            .and_then(|()| fa_policy::scope(&capability, book.context().book_id))
-            .and_then(|()| fa_policy::admit_direct_write(&capability))
-            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        // Match `fa_journal::batch::authorize_plan_batch`: refuse Agents on
+        // trunk, missing `post`, wrong-book, and scoped tokens before stamping
+        // coordinates, while permitting `requires_dry_run` tokens committing
+        // their own verified batch plan certificate.
+        fa_policy::admit_for_post(
+            &capability,
+            &fa_policy::Intent {
+                principal: capability.holder(),
+                trunk: true,
+                op: fa_policy::Op::Post,
+                book: book.context().book_id,
+                legs: &[],
+            },
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         book.admit_current(&capability)??;
         Ok(())
     })?;

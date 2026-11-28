@@ -548,6 +548,91 @@ fn a_requires_dry_run_token_still_reads_and_commits_its_verified_posting_plan() 
         Some(text(&plan, "bytes")),
     );
     assert_eq!(f.book.head().unwrap(), recorded);
+
+    // A `requires_dry_run` token also commits its own verified batch plan,
+    // while an Agent token attempting `commit --plan` on that batch plan is
+    // refused before stamping `book` or `coordinate`. Issue the agent token
+    // before rehearsing so its issuance does not advance the book frontier
+    // between `batch_plan` and `commit --plan`.
+    let agent_cap = Capability::new(
+        principal_vid("batch-agent"),
+        Profile::Agent,
+        &[Op::Post],
+        principal_vid(ISSUER),
+    )
+    .unwrap()
+    .holder_bound(possession_digest(&[0x39; 32]));
+    let agent_tok = CapabilityToken::new("batch-agent", agent_cap, [0x39; 32]).unwrap();
+    let agent_auth = f.issue(&agent_tok);
+    let batch_intent = format!(
+        r#"{{"idempotency_key":"rehearsed-batch","intents":[{{"effective_date":"2026-03-15","idempotency_key":"rehearsed-batch-1","evidence":["{evidence}"],"legs":[{{"side":"debit","account":"1000","amount":"3.00 USD"}},{{"side":"credit","account":"4000","amount":"3.00 USD"}}]}},{{"effective_date":"2026-03-16","idempotency_key":"rehearsed-batch-2","evidence":["{evidence}"],"legs":[{{"side":"debit","account":"1000","amount":"4.00 USD"}},{{"side":"credit","account":"4000","amount":"4.00 USD"}}]}}]}}"#
+    );
+    let batch_plan = f.ok(
+        &authority,
+        &["post", "--intent", "-", "--dry-run"],
+        Some(&batch_intent),
+    );
+    assert_eq!(text(&batch_plan, "event"), "batch_plan");
+    let batch_bytes = text(&batch_plan, "bytes").to_string();
+    // Plan delivery under a bound token records its AccessEvent before
+    // capturing the batch snapshot; the refused Agent commit must not
+    // advance the book beyond that snapshot.
+    let after_plan = f.book.head().unwrap();
+    let (agent_exit, agent_refused) =
+        f.run(&agent_auth, &["commit", "--plan", "-"], Some(&batch_bytes));
+    assert_eq!(agent_exit, 7, "{}", agent_refused.render());
+    assert_eq!(text(&agent_refused, "refusal_id"), "FA-REF-013");
+    assert_eq!(agent_refused.get("book"), Some(&Json::Null));
+    assert_eq!(agent_refused.get("coordinate"), Some(&Json::Null));
+    assert_eq!(f.book.head().unwrap(), after_plan);
+
+    let batch_committed = f.ok(&authority, &["commit", "--plan", "-"], Some(&batch_bytes));
+    assert_eq!(text(&batch_committed, "event"), "batch_plan_committed");
+    let after_batch = f.book.head().unwrap();
+    assert!(after_batch > after_plan);
+    f.ok(&authority, &["commit", "--plan", "-"], Some(&batch_bytes));
+    assert_eq!(f.book.head().unwrap(), after_batch);
+
+    // Nonpublishing `statement define` preview also remains admissible under
+    // `requires_dry_run` (matching `statement_definition::admit_definition`).
+    let rule_tok = requiring_dry_run(&token("rehearsed-statement-planner", &[Op::RuleChange], 38));
+    let rule_issuer =
+        Capability::embedded(principal_vid(ISSUER), &["issue_capability", "rule_change"]).unwrap();
+    f.book
+        .issue_capability(
+            rule_issuer,
+            rule_tok.capability().clone(),
+            DateDay::parse("2026-03-15").unwrap(),
+            b"issue-rehearsed-statement-planner",
+            "operator-token rule-preview issuance",
+        )
+        .unwrap()
+        .unwrap();
+    let rule_preview = f.authority(&rule_tok);
+    let tpl = f.owner(&["statement", "template", "--definition", "balance-sheet"]);
+    let layout_src = text(&tpl, "source").replacen(
+        "name = \"balance-sheet\"",
+        "name = \"rehearsed-custom-bs\"",
+        1,
+    );
+    assert!(layout_src.contains("name = \"rehearsed-custom-bs\""));
+    let before_define = f.book.head().unwrap();
+    let defined = f.ok(
+        &rule_preview,
+        &[
+            "statement",
+            "define",
+            "--file",
+            "-",
+            "--from",
+            "2026-01-01",
+            "--key",
+            "rehearsed-stmt-def",
+        ],
+        Some(&layout_src),
+    );
+    assert_eq!(text(&defined, "event"), "statement_definition_plan");
+    assert_eq!(f.book.head().unwrap(), before_define);
 }
 
 #[test]
