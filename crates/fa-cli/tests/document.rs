@@ -16,13 +16,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fa_cli::verbs::registry;
 
 fn fa(dir: &Path, args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_fa"))
-        .arg("--book")
-        .arg(dir)
-        .args(args)
-        .env_remove("FA_BOOK")
-        .output()
-        .expect("run fa");
+    fa_with_cwd(dir, None, args)
+}
+
+fn fa_in_dir(dir: &Path, cwd: &Path, args: &[&str]) -> (i32, String, String) {
+    fa_with_cwd(dir, Some(cwd), args)
+}
+
+fn fa_with_cwd(dir: &Path, cwd: Option<&Path>, args: &[&str]) -> (i32, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fa"));
+    cmd.arg("--book").arg(dir).args(args).env_remove("FA_BOOK");
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
+    }
+    let out = cmd.output().expect("run fa");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     if args.contains(&"--json") {
         let reg = registry().expect("verbs.toml");
@@ -2777,5 +2784,329 @@ fn read_only_cli_commands_refuse_unauthorized_tokens_before_observation() -> std
         "FA-REF-023",
         7,
     );
+
+    // Wave 10 Doctrine-8 pre-file-read & revocation regressions:
+    // Run from `dir` with an existing relative garbage file `bogus-input.bin`
+    // so tokens holding the launch op (`scoped_witness`, `revoked_producer`,
+    // `revoked_controls`, and agent `post_only`) pass both the launch op gate
+    // and launch path confinement (`resolve_in_files_root`); if any handler
+    // read/parsed the file before admitting authority it would fail with exit 2
+    // instead of refusing with exit 7.
+    let _ = write(&dir, "bogus-input.bin", b"not valid plan/review/key/json");
+    let bogus_rel = "bogus-input.bin";
+    let revoked_controls = dir.join("revoked-controls.token").display().to_string();
+    let issued_ctrl = ok(
+        &book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "revoked-controls",
+            "--profile",
+            "human",
+            "--op",
+            "rule_change",
+            "--op",
+            "hold",
+            "--op",
+            "approve",
+            "--op",
+            "reconcile",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "rule_change",
+            "--grant",
+            "hold",
+            "--grant",
+            "approve",
+            "--grant",
+            "reconcile",
+            "--out",
+            &revoked_controls,
+            "--json",
+        ],
+    );
+    let ctrl_commitment = field(&issued_ctrl, "commitment").unwrap().to_string();
+    ok(
+        &book,
+        &[
+            "capability",
+            "revoke",
+            "--commitment",
+            &ctrl_commitment,
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+            "--yes",
+            "--json",
+        ],
+    );
+
+    // 1. `fa rule activate --plan` must refuse BEFORE reading `--plan`.
+    for tok in [&post_only, &foreign_producer, &revoked_controls] {
+        let (code, out, err) = fa_in_dir(
+            &book,
+            &dir,
+            &[
+                "--token",
+                tok,
+                "rule",
+                "activate",
+                "--plan",
+                bogus_rel,
+                "--approval",
+                missing_vid,
+                "--json",
+            ],
+        );
+        assert_eq!(
+            code, 7,
+            "rule activate --plan must refuse before reading --plan: {out}\n{err}"
+        );
+        assert_eq!(field(&out, "event"), Some("error"));
+    }
+
+    // 2. `fa checkpoint witness` must refuse unauthorized, foreign, and scoped
+    //    witness tokens BEFORE reading `--key` (or `--previous` / `--onto`).
+    let scoped_witness = dir.join("scoped-witness.token").display().to_string();
+    ok(
+        &book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "scoped-witness",
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--op",
+            "witness",
+            "--effective-through",
+            "2026-01-31",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+            "--grant",
+            "witness",
+            "--out",
+            &scoped_witness,
+            "--json",
+        ],
+    );
+    for tok in [&post_only, &foreign_producer, &scoped_witness] {
+        let (code, out, err) = fa_in_dir(
+            &book,
+            &dir,
+            &[
+                "--token",
+                tok,
+                "checkpoint",
+                "witness",
+                "--key",
+                bogus_rel,
+                "--out",
+                "witness-unauth.bin",
+                "--json",
+            ],
+        );
+        assert_eq!(
+            code, 7,
+            "checkpoint witness must refuse before reading --key: {out}\n{err}"
+        );
+        assert_eq!(field(&out, "event"), Some("error"));
+        assert!(!dir.join("witness-unauth.bin").exists());
+    }
+
+    // 3. `fa exhibit mark` must refuse unauthorized, foreign, and revoked
+    //    `produce` tokens BEFORE reading `--sign-key`.
+    for tok in [&post_only, &foreign_producer] {
+        let (code, out, err) = fa_in_dir(
+            &book,
+            &dir,
+            &[
+                "--token",
+                tok,
+                "exhibit",
+                "mark",
+                &doc_oid,
+                "--label",
+                "EX-1",
+                "--matter",
+                "M1",
+                "--sign-key",
+                bogus_rel,
+                "--json",
+            ],
+        );
+        assert_eq!(
+            code, 7,
+            "exhibit mark must refuse before reading --sign-key: {out}\n{err}"
+        );
+        assert_eq!(field(&out, "event"), Some("error"));
+    }
+    let (ex_rev_code, ex_rev_out, ex_rev_err) = fa_in_dir(
+        &book,
+        &dir,
+        &[
+            "--token",
+            &revoked_producer,
+            "exhibit",
+            "mark",
+            &doc_oid,
+            "--label",
+            "EX-1",
+            "--matter",
+            "M1",
+            "--sign-key",
+            bogus_rel,
+            "--json",
+        ],
+    );
+    assert_eq!(
+        ex_rev_code, 7,
+        "revoked produce token must refuse exhibit mark before reading --sign-key: {ex_rev_out}\n{ex_rev_err}"
+    );
+    assert_eq!(field(&ex_rev_out, "refusal_id"), Some("FA-REF-023"));
+
+    // 4. `fa hold release --plan` must refuse BEFORE reading `--plan`.
+    for (tok, expected_ref) in [
+        (&post_only, "FA-REF-011"),
+        (&reader, "FA-REF-011"),
+        (&revoked_controls, "FA-REF-023"),
+    ] {
+        let (code, out, err) = fa_in_dir(
+            &book,
+            &dir,
+            &[
+                "--token",
+                tok,
+                "hold",
+                "release",
+                &hold_vid,
+                "--plan",
+                bogus_rel,
+                "--approval",
+                missing_vid,
+                "--json",
+            ],
+        );
+        assert_eq!(
+            code, 7,
+            "hold release --plan must refuse before reading --plan: {out}\n{err}"
+        );
+        assert_eq!(field(&out, "refusal_id"), Some(expected_ref));
+    }
+
+    // 5. `fa document attest review` and `register-equals` must refuse BEFORE
+    //    reading `--sign-key`.
+    for tok in [&post_only, &foreign_producer, &revoked_controls] {
+        let (rev_code, rev_out, rev_err) = fa_in_dir(
+            &book,
+            &dir,
+            &[
+                "--token",
+                tok,
+                "document",
+                "attest",
+                "review",
+                &doc_oid,
+                "--sign-key",
+                bogus_rel,
+                "--json",
+            ],
+        );
+        assert_eq!(
+            rev_code, 7,
+            "document attest review must refuse before reading --sign-key: {rev_out}\n{rev_err}"
+        );
+        assert_eq!(field(&rev_out, "event"), Some("error"));
+
+        let (reg_code, reg_out, reg_err) = fa_in_dir(
+            &book,
+            &dir,
+            &[
+                "--token",
+                tok,
+                "document",
+                "attest",
+                "register-equals",
+                "--account",
+                "1000",
+                "--period",
+                "FY2026-P03",
+                "--sign-key",
+                bogus_rel,
+                "--json",
+            ],
+        );
+        assert_eq!(
+            reg_code, 7,
+            "document attest register-equals must refuse before reading --sign-key: {reg_out}\n{reg_err}"
+        );
+        assert_eq!(field(&reg_out, "event"), Some("error"));
+    }
+
+    // 6. `fa document attest manual --review` and `--intent` must refuse
+    //    unauthorized, foreign, and Agent-profile tokens BEFORE reading
+    //    `--review`, `--intent`, or `--sign-key`.
+    for tok in [&reader, &foreign_producer, &post_only] {
+        let (rev_code, rev_out, rev_err) = fa_in_dir(
+            &book,
+            &dir,
+            &[
+                "--token",
+                tok,
+                "document",
+                "attest",
+                "manual",
+                "--review",
+                bogus_rel,
+                "--digest",
+                missing_oid,
+                "--reason",
+                "NoDocumentIssued",
+                "--statement",
+                "test",
+                "--sign-key",
+                bogus_rel,
+                "--json",
+            ],
+        );
+        assert_eq!(
+            rev_code, 7,
+            "document attest manual --review must refuse before reading --review/--sign-key: {rev_out}\n{rev_err}"
+        );
+        assert_eq!(field(&rev_out, "event"), Some("error"));
+
+        let (int_code, int_out, int_err) = fa_in_dir(
+            &book,
+            &dir,
+            &[
+                "--token",
+                tok,
+                "document",
+                "attest",
+                "manual",
+                "--intent",
+                bogus_rel,
+                "--reason",
+                "NoDocumentIssued",
+                "--statement",
+                "test",
+                "--sign-key",
+                bogus_rel,
+                "--json",
+            ],
+        );
+        assert_eq!(
+            int_code, 7,
+            "document attest manual --intent must refuse before reading --intent/--sign-key: {int_out}\n{int_err}"
+        );
+        assert_eq!(field(&int_out, "event"), Some("error"));
+    }
     Ok(())
 }

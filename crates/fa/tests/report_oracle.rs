@@ -1030,11 +1030,15 @@ fn report_families_match_reference_oracle_across_multiseed_campaign_and_kill_pla
         // -------------------------------------------------------------------
         // A. Trial Balance (stock & period activity) at both known_at frontiers
         // -------------------------------------------------------------------
+        let read_cap = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
         for (seq, o_len, cutoff) in [
             (known_after_p1_seq, known_after_p1_oracle, p1_day2),
             (head_seq, head_oracle, p2_end_inclusive),
         ] {
-            let tb = book.balance_as_of(cutoff, Some(seq)).unwrap();
+            let tb = book
+                .balance_as_of(&read_cap, cutoff, Some(seq))
+                .unwrap()
+                .unwrap();
             let o_stock = oracle.stock_known(cutoff, oracle.known_after(o_len));
             for row in &tb.rows {
                 let cell = o_stock

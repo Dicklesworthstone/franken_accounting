@@ -164,7 +164,16 @@ fn uploaded_anchor_documents_are_inert_until_an_authorized_atomic_activation() {
     );
     assert_eq!(f.book.head().unwrap(), head);
     // An anchor is a recognized nonmonetary schema control in chart replay.
-    assert!(f.book.balance_as_of(day(2026, 1, 31), None).is_ok());
+    assert!(
+        f.book
+            .balance_as_of(
+                &Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
+                day(2026, 1, 31),
+                None,
+            )
+            .unwrap()
+            .is_ok()
+    );
 }
 
 #[test]
@@ -289,7 +298,12 @@ impl BridgeFixture {
         let parent = self
             .parent
             .book
-            .balance_as_of(through, Some(self.parent_at))
+            .balance_as_of(
+                &Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
+                through,
+                Some(self.parent_at),
+            )
+            .unwrap()
             .unwrap();
         self.layer
             .book

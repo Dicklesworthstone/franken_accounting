@@ -1661,8 +1661,8 @@ fn admit_transition<V: asupersync::fs::Vfs + Clone>(
     ) {
         return Ok(Err(policy::refusal(&denial)));
     }
-    if let Err(denial) = fa_policy::current(capability, db.frontier()?) {
-        return Ok(Err(policy::refusal(&denial)));
+    if let Err(refusal) = policy::current_at(db, book, capability)? {
+        return Ok(Err(refusal));
     }
     Ok(Ok(calendar_period))
 }

@@ -418,6 +418,23 @@ fn commit_activation(
     path: &str,
     approvals: &[&str],
 ) -> Result<(), Fail> {
+    let capability = ctx.capability(args, &["rule_change"])?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit_class(
+            &capability,
+            &fa_policy::Intent {
+                principal: capability.holder(),
+                trunk: true,
+                op: fa_policy::Op::RuleChange,
+                book: book.context().book_id,
+                legs: &[],
+            },
+            fa_model::EntryClass::POLICY_CONTROL,
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.admit_current(&capability)??;
+        Ok(())
+    })?;
     let bytes = read_plan_bytes(
         &ctx.files,
         path,
@@ -430,8 +447,6 @@ fn commit_activation(
             ACTIVATE,
         )
     })?;
-    let capability = ctx.capability(args, &["rule_change"])?;
-    let mut book = ctx.books.open(args)?;
     let digest = plan
         .proposal_digest(book.context())
         .map_err(|e| Fail::Internal(format!("rule activation digest: {e}")))?;

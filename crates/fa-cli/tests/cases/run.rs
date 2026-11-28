@@ -1901,9 +1901,12 @@ impl<'c> BookRun<'c> {
     ) -> Result<i128, String> {
         let day =
             fa_time::DateDay::parse(&observed.to_string()).map_err(|error| error.to_string())?;
-        let report = book
-            .balance_as_of(day, Some(recorded))
+        let read = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"])
             .map_err(|error| error.to_string())?;
+        let report = book
+            .balance_as_of(&read, day, Some(recorded))
+            .map_err(|error| error.to_string())?
+            .map_err(|refusal| refusal.to_string())?;
         if report.known_at != recorded || report.effective_through != Some(day) {
             return Err(format!(
                 "worksheet cash read at {observed} has the wrong coordinate"

@@ -290,8 +290,8 @@ pub async fn register_principal_key<V: asupersync::fs::Vfs + Clone>(
     ) {
         return Ok(Err(crate::policy::refusal(&d)));
     }
-    if let Err(d) = fa_policy::current(&req.capability, db.frontier()?) {
-        return Ok(Err(crate::policy::refusal(&d)));
+    if let Err(r) = crate::policy::current_at(db, book, &req.capability)? {
+        return Ok(Err(r));
     }
     if req.key.book_id != book.book_id {
         return Ok(Err(Refusal::new(

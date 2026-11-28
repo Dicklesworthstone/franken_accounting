@@ -1962,8 +1962,8 @@ fn admit_control<V: asupersync::fs::Vfs + Clone>(
     ) {
         return Ok(Err(denial(&d)));
     }
-    if let Err(d) = fa_policy::current(&req.capability, db.frontier()?) {
-        return Ok(Err(denial(&d)));
+    if let Err(r) = crate::policy::current_at(db, book, &req.capability)? {
+        return Ok(Err(r));
     }
     Ok(Ok(()))
 }

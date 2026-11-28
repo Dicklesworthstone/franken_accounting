@@ -1068,8 +1068,8 @@ pub(crate) fn admit_schema_change<V: asupersync::fs::Vfs + Clone>(
     ) {
         return Ok(Some(crate::policy::refusal(&d)));
     }
-    if let Err(d) = fa_policy::current(capability, db.frontier()?) {
-        return Ok(Some(crate::policy::refusal(&d)));
+    if let Err(r) = crate::policy::current_at(db, book, capability)? {
+        return Ok(Some(r));
     }
     Ok(None)
 }

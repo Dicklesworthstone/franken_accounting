@@ -911,8 +911,8 @@ pub async fn install_chart<V: asupersync::fs::Vfs + Clone>(
     ) {
         return Ok(Err(crate::policy::refusal(&denial)));
     }
-    if let Err(denial) = fa_policy::current(capability, db.frontier()?) {
-        return Ok(Err(crate::policy::refusal(&denial)));
+    if let Err(r) = crate::policy::current_at(db, book, capability)? {
+        return Ok(Err(r));
     }
     // Structural refusals first; nothing is written.
     for a in accounts {

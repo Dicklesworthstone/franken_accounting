@@ -9360,10 +9360,15 @@ impl Book {
     /// available; other cutoffs retain the literal journal fold.
     pub fn balance_as_of(
         &self,
+        capability: &fa_policy::Capability,
         day: DateDay,
         known_at: Option<CommitSeq>,
-    ) -> Result<TrialBalance, BookError> {
-        with_store!(&self.store, core => core.balance_as_of(&self.purposes(), day, known_at))
+    ) -> Outcome<TrialBalance> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.balance_as_of(day, known_at)
     }
 
     /// Literal movements in the selected periods, with each period counted once.

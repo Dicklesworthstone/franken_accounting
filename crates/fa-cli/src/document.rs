@@ -32,13 +32,6 @@ use crate::proof::write_new;
 
 const MANUAL_REVIEW_EXAMPLE: &str = "fa document attest manual --review <file|hex|-> --digest <review_digest> --reason <name|code> --statement <text> --json";
 
-/// Where `fa document attest manual` takes its proposal from: a retained
-/// `fa post` review (fa-kokk), or an intent it seals afresh.
-enum ManualSource<'a> {
-    Review(Box<PostIntent>),
-    Intent(&'a str),
-}
-
 const ADD_EXAMPLE: &str = "fa document add invoice.pdf --kind Invoice --mime application/pdf --grade HumanUpload --book <dir> --json";
 const EVIDENCE_EXAMPLE: &str = r#""evidence": ["<document oid hex>"] or [{"document_oid": "<hex>", "doc_commit": "<hex>", "role": "Source"}], or --evidence <oid>"#;
 /// The role a bare oid citation takes.
@@ -1570,7 +1563,22 @@ fn hold_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 .map(|k| k.as_bytes().to_vec())
                 .unwrap_or_else(|| format!("hold:release:{:032x}", hold.0).into_bytes());
             let approval_flags = args.flag_all("--approval");
-            let mut book = ctx.books.open(args)?;
+            let mut book = ctx.books.open_admitted(args, |book| {
+                fa_policy::admit_class(
+                    &capability,
+                    &fa_policy::Intent {
+                        principal: who,
+                        trunk: true,
+                        op: fa_policy::Op::Hold,
+                        book: book.context().book_id,
+                        legs: &[],
+                    },
+                    fa_model::EntryClass::HOLD_CONTROL,
+                )
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+                book.admit_current(&capability)??;
+                Ok(())
+            })?;
             if args.switch("--dry-run") || args.flag("--plan-out").is_some() {
                 if args.flag("--plan").is_some() || !approval_flags.is_empty() {
                     return Err(usage(
@@ -1831,9 +1839,29 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 against.push(Oid(hex32(a, "--against")?));
             }
             against.sort();
-            let key = crate::principal::load_principal_key(ctx, args, "--sign-key")?;
+            let routed = ctx.routed_through_daemon();
             let capability = ctx.capability(args, &["approve"])?;
-            let mut book = ctx.books.open(args)?;
+            let mut book = ctx.books.open_admitted(args, |book| {
+                fa_policy::admit(
+                    &capability,
+                    &fa_policy::Intent {
+                        principal: capability.holder(),
+                        trunk: true,
+                        op: fa_policy::Op::Approve,
+                        book: book.context().book_id,
+                        legs: &[],
+                    },
+                )
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+                book.admit_current(&capability)??;
+                Ok(())
+            })?;
+            let key = crate::principal::load_principal_key_from_files(
+                &ctx.files,
+                routed,
+                args,
+                "--sign-key",
+            )?;
             crate::principal::sign_with(&mut book, key);
             let attested = book.record_review(&capability, &document, against)??;
             ctx.out.at_book(&book)?;
@@ -1977,29 +2005,26 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             // --review-out` retained, so the assertion binds the same
             // proposal_digest an approval binds (fa-kokk); `--intent` seals a
             // fresh proposal of its own.
-            let source = match args.flag("--review") {
-                Some(_) => {
-                    for flag in ["--intent", "--plan-out"] {
-                        if args.flag(flag).is_some() {
-                            return Err(usage(
-                                format!(
-                                    "a restored review supplies the complete unchanged proposal; it takes no {flag}"
-                                ),
-                                MANUAL_REVIEW_EXAMPLE,
-                            ));
-                        }
+            let review_mode = args.flag("--review").is_some();
+            let intent_path = if review_mode {
+                for flag in ["--intent", "--plan-out"] {
+                    if args.flag(flag).is_some() {
+                        return Err(usage(
+                            format!(
+                                "a restored review supplies the complete unchanged proposal; it takes no {flag}"
+                            ),
+                            MANUAL_REVIEW_EXAMPLE,
+                        ));
                     }
-                    ManualSource::Review(Box::new(restore_post_review(ctx, args)?))
                 }
-                None if args.flag("--digest").is_some() => {
-                    return Err(usage(
-                        "--digest names a review; it requires --review",
-                        MANUAL_REVIEW_EXAMPLE,
-                    ));
-                }
-                None => {
-                    ManualSource::Intent(args.require("--intent", "entry.json (or - for stdin)")?)
-                }
+                None
+            } else if args.flag("--digest").is_some() {
+                return Err(usage(
+                    "--digest names a review; it requires --review",
+                    MANUAL_REVIEW_EXAMPLE,
+                ));
+            } else {
+                Some(args.require("--intent", "entry.json (or - for stdin)")?)
             };
             let reason_text = args.require("--reason", "NoDocumentIssued")?;
             let statement = args.require(
@@ -2023,30 +2048,91 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         )
                     })?
             };
-            let key = crate::principal::load_principal_key(ctx, args, "--sign-key")?;
-            let (mut book, proposal, capability) = match source {
-                ManualSource::Review(review) => {
-                    let capability = ctx.capability(args, &["post"])?;
-                    (ctx.books.open(args)?, review.proposal().clone(), capability)
-                }
-                ManualSource::Intent(intent_path) => {
-                    let who = ctx.principal(args);
-                    let text = ctx.files.read_text(intent_path)?;
-                    let doc = parse_json(intent_path, &text)?;
-                    let capability = ctx.capability(args, crate::fx::posting_ops(&doc))?;
-                    let mut book = ctx.books.open_admitted(args, |book| {
-                        crate::fx::admit_intent_sources(book, &capability, &doc)
+            let routed = ctx.routed_through_daemon();
+            let (mut book, proposal, capability, key) = if review_mode {
+                let capability = ctx.capability(args, &["post"])?;
+                {
+                    let _ = ctx.books.open_admitted(args, |book| {
+                        fa_policy::admit(
+                            &capability,
+                            &fa_policy::Intent {
+                                principal: capability.holder(),
+                                trunk: true,
+                                op: fa_policy::Op::Post,
+                                book: book.context().book_id,
+                                legs: &[],
+                            },
+                        )
+                        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+                        book.admit_current(&capability)??;
+                        Ok(())
                     })?;
-                    let proposal = build_proposal_from_intent(
-                        &ctx.out,
-                        &mut book,
-                        args,
-                        &doc,
-                        who,
-                        capability.clone(),
-                    )?;
-                    (book, proposal, capability)
                 }
+                let review = restore_post_review(ctx, args)?;
+                let book = ctx.books.open_admitted(args, |book| {
+                    fa_policy::admit(
+                        &capability,
+                        &fa_policy::Intent {
+                            principal: capability.holder(),
+                            trunk: true,
+                            op: fa_policy::Op::Post,
+                            book: book.context().book_id,
+                            legs: &[],
+                        },
+                    )
+                    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+                    book.admit_current(&capability)??;
+                    Ok(())
+                })?;
+                let key = crate::principal::load_principal_key_from_files(
+                    &ctx.files,
+                    routed,
+                    args,
+                    "--sign-key",
+                )?;
+                (book, review.proposal().clone(), capability, key)
+            } else {
+                let intent_path = intent_path.expect("non-review mode requires --intent");
+                if let Some(authority) = ctx.authority().cloned() {
+                    let cap = authority.capability();
+                    let _ = ctx.books.open_admitted(args, |book| {
+                        fa_policy::admit(
+                            cap,
+                            &fa_policy::Intent {
+                                principal: cap.holder(),
+                                trunk: true,
+                                op: fa_policy::Op::Post,
+                                book: book.context().book_id,
+                                legs: &[],
+                            },
+                        )
+                        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+                        book.admit_current(cap)??;
+                        Ok(())
+                    })?;
+                }
+                let who = ctx.principal(args);
+                let text = ctx.files.read_text(intent_path)?;
+                let doc = parse_json(intent_path, &text)?;
+                let capability = ctx.capability(args, crate::fx::posting_ops(&doc))?;
+                let mut book = ctx.books.open_admitted(args, |book| {
+                    crate::fx::admit_intent_sources(book, &capability, &doc)
+                })?;
+                let key = crate::principal::load_principal_key_from_files(
+                    &ctx.files,
+                    routed,
+                    args,
+                    "--sign-key",
+                )?;
+                let proposal = build_proposal_from_intent(
+                    &ctx.out,
+                    &mut book,
+                    args,
+                    &doc,
+                    who,
+                    capability.clone(),
+                )?;
+                (book, proposal, capability, key)
             };
             let proposal_digest = proposal
                 .proposal_digest()
@@ -2135,7 +2221,7 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let entity = args.flag("--entity").map(str::to_string);
             let known_at = head_or_seq(args)?;
             let evidence = sorted_evidence(args)?;
-            let key = crate::principal::load_principal_key(ctx, args, "--sign-key")?;
+            let routed = ctx.routed_through_daemon();
             let capability = ctx.capability(args, &["reconcile"])?;
             // Authority precedes observation: the record law's admission,
             // decided from the capability alone, runs before the cell is
@@ -2143,6 +2229,12 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let mut book = ctx
                 .books
                 .open_admitted(args, |book| admit_reconciler(book, &capability))?;
+            let key = crate::principal::load_principal_key_from_files(
+                &ctx.files,
+                routed,
+                args,
+                "--sign-key",
+            )?;
             let unit_id = match args.flag("--unit") {
                 Some(u) => {
                     book.context()

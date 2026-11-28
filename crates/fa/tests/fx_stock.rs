@@ -282,7 +282,11 @@ fn stock_carries_earlier_periods_and_keeps_effective_and_recorded_boundaries_sep
     assert_eq!((receivable.debits, receivable.credits), (19_600, 0));
     assert_eq!(receivable.net(), Some(19_600));
     assert_eq!(receivable.entry_count, 3);
-    let native = f.book.balance_as_of(day(2, 28), None).unwrap();
+    let native = f
+        .book
+        .balance_as_of(&cap(&["read"]), day(2, 28), None)
+        .unwrap()
+        .unwrap();
     assert_eq!(native.unit_totals.get(&f.eur.0), Some(&(17_000, 17_000)));
 
     // Merely retaining a newer quote for the same source date cannot revalue

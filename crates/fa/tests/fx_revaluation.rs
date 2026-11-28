@@ -522,7 +522,11 @@ fn retained_asset_and_liability_revaluation_posts_only_the_signed_cumulative_del
         ),
         (26_000, 26_000)
     );
-    let native = f.book.balance_as_of(day(31), None).unwrap();
+    let native = f
+        .book
+        .balance_as_of(&cap(&["read"]), day(31), None)
+        .unwrap()
+        .unwrap();
     assert_eq!(native.unit_totals.get(&f.eur.0), Some(&(20_000, 20_000)));
     assert_eq!(native.unit_totals.get(&f.usd.0), Some(&(4_000, 4_000)));
 }

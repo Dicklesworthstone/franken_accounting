@@ -1438,8 +1438,8 @@ pub async fn record_review<V: asupersync::fs::Vfs + Clone>(
     if let Err(r) = human_reviewer(capability, reviewer, book) {
         return Ok(Err(r));
     }
-    if let Err(d) = fa_policy::current(capability, db.frontier()?) {
-        return Ok(Err(crate::policy::refusal(&d)));
+    if let Err(r) = crate::policy::current_at(db, book, capability)? {
+        return Ok(Err(r));
     }
     let by = Attester {
         binding: binding(capability)?,
@@ -1542,6 +1542,9 @@ pub async fn record_confirmation<V: asupersync::fs::Vfs + Clone>(
     ) {
         return Ok(Err(crate::policy::refusal(&d)));
     }
+    if let Err(r) = crate::policy::current_at(db, book, capability)? {
+        return Ok(Err(r));
+    }
     if book.units.get(balance.unit).is_none() {
         return Ok(Err(Refusal::new(
             code::UNIT_UNREGISTERED,
@@ -1553,9 +1556,6 @@ pub async fn record_confirmation<V: asupersync::fs::Vfs + Clone>(
             "plan §4.4 (amounts are mantissas at a registered unit's scale)",
             "state the balance in a unit registered in registries/units.toml",
         )));
-    }
-    if let Err(d) = fa_policy::current(capability, db.frontier()?) {
-        return Ok(Err(crate::policy::refusal(&d)));
     }
     let by = Attester {
         binding: binding(capability)?,
@@ -1651,6 +1651,12 @@ pub async fn record_representation<V: asupersync::fs::Vfs + Clone>(
     as_of: DateDay,
 ) -> Outcome<Attested> {
     let policy = EvidencePolicy::embedded().map_err(|e| KernelError::Corrupt(e.to_string()))?;
+    if let Err(r) = human_reviewer(capability, principal, book) {
+        return Ok(Err(r));
+    }
+    if let Err(r) = crate::policy::current_at(db, book, capability)? {
+        return Ok(Err(r));
+    }
     let max = fa_model::limits::MAX_DESCRIPTION_BYTES;
     let readable = claims.iter().all(|c| {
         c.open(&book.seal_key, max)
@@ -1666,12 +1672,6 @@ pub async fn record_representation<V: asupersync::fs::Vfs + Clone>(
             "plan §11.12 AttestationClaim::Represented { claims[], as_of }",
             "state each representation with its own --claim <text>",
         )));
-    }
-    if let Err(r) = human_reviewer(capability, principal, book) {
-        return Ok(Err(r));
-    }
-    if let Err(d) = fa_policy::current(capability, db.frontier()?) {
-        return Ok(Err(crate::policy::refusal(&d)));
     }
     let by = Attester {
         binding: binding(capability)?,
@@ -1791,6 +1791,25 @@ pub async fn record_manual_assertion<V: asupersync::fs::Vfs + Clone>(
 ) -> Outcome<Attested> {
     let policy = EvidencePolicy::embedded().map_err(|e| KernelError::Corrupt(e.to_string()))?;
     let reasons = ReasonCodes::embedded().map_err(|e| KernelError::Corrupt(e.to_string()))?;
+    // Authorization precedes observation: the assertion is the preparer's,
+    // made under the capability that will post the proposal, and runs before
+    // opening the statement under the book's seal key or disclosing book_id.
+    if let Err(d) = fa_policy::admit_class(
+        capability,
+        &fa_policy::Intent {
+            principal: proposal.principal_ref,
+            trunk: true,
+            op: Op::Post,
+            book: book.book_id,
+            legs: &[],
+        },
+        proposal.class,
+    ) {
+        return Ok(Err(crate::policy::refusal(&d)));
+    }
+    if let Err(r) = crate::policy::current_at(db, book, capability)? {
+        return Ok(Err(r));
+    }
     let readable = statement
         .open(&book.seal_key, fa_model::limits::MAX_DESCRIPTION_BYTES)
         .is_ok_and(|s| !s.trim().is_empty());
@@ -1816,21 +1835,6 @@ pub async fn record_manual_assertion<V: asupersync::fs::Vfs + Clone>(
             "set book_id to this book's id (fa book info --json)",
         )));
     }
-    // Authorization precedes observation: the assertion is the preparer's,
-    // made under the capability that will post the proposal.
-    if let Err(d) = fa_policy::admit_class(
-        capability,
-        &fa_policy::Intent {
-            principal: proposal.principal_ref,
-            trunk: true,
-            op: Op::Post,
-            book: book.book_id,
-            legs: &[],
-        },
-        proposal.class,
-    ) {
-        return Ok(Err(crate::policy::refusal(&d)));
-    }
     if reasons.get(MANUAL_ASSERTION_SCOPE, reason_code).is_none() {
         return Ok(Err(reason_refusal(&reasons, reason_code)));
     }
@@ -1843,9 +1847,6 @@ pub async fn record_manual_assertion<V: asupersync::fs::Vfs + Clone>(
             format!("class `{class_name}` does not admit a ManualAssertion in place of a document"),
             "cite a document recorded with `fa document add <file> --json`; never fabricate one",
         )));
-    }
-    if let Err(d) = fa_policy::current(capability, db.frontier()?) {
-        return Ok(Err(crate::policy::refusal(&d)));
     }
     let by = Attester {
         binding: binding(capability)?,
@@ -1922,8 +1923,8 @@ pub async fn commit_register_equals<V: asupersync::fs::Vfs + Clone>(
     if let Err(r) = admit_reconciler(capability, book.book_id) {
         return Ok(Err(r));
     }
-    if let Err(d) = fa_policy::current(capability, db.frontier()?) {
-        return Ok(Err(crate::policy::refusal(&d)));
+    if let Err(r) = crate::policy::current_at(db, book, capability)? {
+        return Ok(Err(r));
     }
     let by = Attester {
         binding: binding(capability)?,

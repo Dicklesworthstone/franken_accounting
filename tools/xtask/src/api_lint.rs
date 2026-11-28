@@ -78,7 +78,6 @@ const NON_READ_BOOK_HELPERS: &[&str] = &[
 const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "accounts",
     "assertion_holds",
-    "balance_as_of",
     "calibrate_procedure_threshold",
     "certify_report",
     "certify_report_at_instant",

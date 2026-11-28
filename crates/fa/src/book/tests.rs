@@ -7521,7 +7521,11 @@ fn generic_certificates_replay_exact_reports_and_retain_each_report_family() {
     );
     assert_eq!(
         trial.report,
-        ReportOutput::TrialBalance(book.balance_as_of(day, Some(at)).unwrap())
+        ReportOutput::TrialBalance(
+            book.balance_as_of(&producer, day, Some(at))
+                .unwrap()
+                .unwrap()
+        )
     );
 }
 
@@ -9287,7 +9291,10 @@ fn certificate_status_tracks_migration_activation_not_staging_or_abandonment() {
             .unwrap();
         assert!(staged.report.rows.is_empty());
         let control = certificate_transition_run(&mut book, run, outcome);
-        let current = book.balance_as_of(body.opening_date, None).unwrap();
+        let current = book
+            .balance_as_of(&reader, body.opening_date, None)
+            .unwrap()
+            .unwrap();
         if outcome == kind::FINALIZE {
             assert_eq!(current.unit_totals[&usd.0], (1_000, 1_000));
             assert!(matches!(
@@ -9647,7 +9654,13 @@ fn certificate_status_excludes_full_detail_summarized_by_opening_balances() {
             certified.report
         );
     }
-    assert!(book.balance_as_of(prior_day, None).unwrap().rows.is_empty());
+    assert!(
+        book.balance_as_of(&read_cap, prior_day, None)
+            .unwrap()
+            .unwrap()
+            .rows
+            .is_empty()
+    );
     assert!(
         book.period_activity(&read_cap, &["FY2025-P12".into()], None)
             .unwrap()
@@ -9784,7 +9797,10 @@ fn certificate_status_ignores_period_controls_but_tracks_later_reservation_relea
         .entry_ref()
         .vid;
     assert_eq!(
-        book.balance_as_of(day, None).unwrap().pending_unit_totals[&usd.0],
+        book.balance_as_of(&read, day, None)
+            .unwrap()
+            .unwrap()
+            .pending_unit_totals[&usd.0],
         (0, 0)
     );
     assert_cash_current(&book);
@@ -12526,6 +12542,193 @@ fn sync_reads_require_capability_and_context() {
         book.replay_trial_balance(&pinned_to_frontier, &instant_cert)
             .unwrap()
             .is_ok()
+    );
+
+    // Wave 10 migrated Book::balance_as_of & kernel revocation pre-observation checks:
+    assert_eq!(
+        book.balance_as_of(&no_read_cap, jan_10, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    let p01_periods_only = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .for_periods(&["FY2026-P01"])
+        .unwrap();
+    assert_eq!(
+        book.balance_as_of(&p01_periods_only, jan_10, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY,
+        "balance_as_of spans from inception and must refuse periods-scoped capabilities"
+    );
+    assert_eq!(
+        book.balance_as_of(&jan_only_date, feb_10, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY,
+        "balance_as_of must refuse effective dates beyond the effective caveat"
+    );
+    assert_eq!(
+        book.balance_as_of(&pinned_tb_cap, jan_10, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY,
+        "balance_as_of at HEAD must refuse known_at-pinned capabilities"
+    );
+    assert!(
+        book.balance_as_of(&jan_only_date, jan_10, None)
+            .unwrap()
+            .is_ok()
+    );
+    assert!(book.balance_as_of(&read_cap, feb_10, None).unwrap().is_ok());
+
+    // Kernel revocation/expiry pre-observation checks (Wave 10):
+    // A revoked or expired capability must fail with exit::SAFETY BEFORE
+    // record_confirmation probes book.units (UNIT_UNREGISTERED exit 3), BEFORE
+    // record_representation / record_manual_assertion unseal under book.seal_key
+    // or disclose book.book_id, and before register_principal_key / transition_period.
+    let issuer = Capability::embedded(
+        VId(910),
+        &["issue_capability", "produce", "approve", "close", "post"],
+    )
+    .unwrap();
+    let holder = VId(911);
+    let revocable = fa_policy::Capability::new(
+        holder,
+        fa_policy::Profile::Human,
+        &[
+            fa_policy::Op::Produce,
+            fa_policy::Op::Approve,
+            fa_policy::Op::Close,
+            fa_policy::Op::Post,
+        ],
+        issuer.holder(),
+    )
+    .unwrap()
+    .for_books(&[book.context().book_id])
+    .unwrap()
+    .holder_bound(fa_policy::possession_digest(&[0x91; 32]));
+    book.issue_capability(
+        issuer.clone(),
+        revocable.clone(),
+        jan_10,
+        b"wave10-issue-revocable",
+        "Wave 10 revocation pre-observation check",
+    )
+    .unwrap()
+    .unwrap();
+    book.revoke_capability(
+        issuer,
+        revocable.commitment().unwrap(),
+        jan_10,
+        b"wave10-revoke-revocable",
+        "Revoke Wave 10 capability",
+    )
+    .unwrap()
+    .unwrap();
+    let expired_produce = Capability::embedded(holder, &["produce"])
+        .unwrap()
+        .expiring_at(book.head().unwrap());
+    let probe_doc = Oid([0x93; 32]);
+    let signing_key = fa_notary::SigningKey::from_seed(&[0x92; 32]);
+    let bogus_unit = Amount::new(fa_money::UnitId(999_999), 100);
+    let conf_revoked = book
+        .record_confirmation(&revocable, &probe_doc, VId(912), bogus_unit, jan_10)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (conf_revoked.code, conf_revoked.exit),
+        ("FA-REF-023", fa_journal::exit::SAFETY),
+        "revoked capability must fail BEFORE book.units oracle"
+    );
+    let conf_expired = book
+        .record_confirmation(&expired_produce, &probe_doc, VId(912), bogus_unit, jan_10)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (conf_expired.code, conf_expired.exit),
+        ("FA-REF-014", fa_journal::exit::SAFETY),
+        "expired capability must fail BEFORE book.units oracle"
+    );
+    let rep_revoked = book
+        .record_representation(&revocable, &probe_doc, &[], jan_10)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (rep_revoked.code, rep_revoked.exit),
+        ("FA-REF-023", fa_journal::exit::SAFETY),
+        "revoked capability must fail BEFORE checking claims/seal_key"
+    );
+    let wrong_book_proposal = EntryPayload {
+        schema_minor: 0,
+        book_id: Id128([0xde; 16]),
+        branch_id: Id128::TRUNK,
+        class: EntryClass::ORIGINAL,
+        effective_date: jan_10,
+        document_date: None,
+        description: book.seal_text("probe").unwrap(),
+        effective_period: None,
+        unit_totals: Vec::new(),
+        legs: Vec::new(),
+        control: None,
+        base_totals: None,
+        idempotency_key: b"wave10-manual-probe".to_vec(),
+        origin: EntryOrigin::Intent {
+            intent_oid: Oid([0x94; 32]),
+            intent_kind: 1,
+        },
+        principal_ref: holder,
+        session_ref: None,
+        evidence: Vec::new(),
+        supersession: Vec::new(),
+        pending: None,
+        external_ids: Vec::new(),
+        extensions: Vec::new(),
+        tags: Vec::new(),
+    };
+    let manual_revoked = book
+        .record_manual_assertion(&revocable, &wrong_book_proposal, 9_999, "   ")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (manual_revoked.code, manual_revoked.exit),
+        ("FA-REF-023", fa_journal::exit::SAFETY),
+        "revoked capability must fail BEFORE unsealing statement or disclosing book_id"
+    );
+    let key_revoked = book
+        .register_principal_key(
+            revocable.clone(),
+            &signing_key,
+            None,
+            jan_10,
+            b"wave10-revoked-key",
+            "Revoked principal key registration",
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (key_revoked.code, key_revoked.exit),
+        ("FA-REF-023", fa_journal::exit::SAFETY)
+    );
+    let period_revoked = book
+        .transition_period(
+            "FY2026-P01",
+            PeriodTransition::SoftClose,
+            holder,
+            1,
+            b"wave10-revoked-period",
+            &revocable,
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (period_revoked.code, period_revoked.exit),
+        ("FA-REF-023", fa_journal::exit::SAFETY)
     );
 
     // 7. Maintained-register fast path also observes caller Cx cancellation.

@@ -101,7 +101,12 @@ fn post_observation(
 
 fn cash_at(fixture: &Fixture, through: Day, known_at: CommitSeq) -> i128 {
     let day = fa_time::DateDay::parse(&through.to_string()).unwrap();
-    let report = fixture.open().balance_as_of(day, Some(known_at)).unwrap();
+    let read = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    let report = fixture
+        .open()
+        .balance_as_of(&read, day, Some(known_at))
+        .unwrap()
+        .unwrap();
     assert_eq!(report.known_at, known_at);
     assert_eq!(report.effective_through, Some(day));
     let cash = report.rows.iter().find(|row| row.code == "1000").unwrap();

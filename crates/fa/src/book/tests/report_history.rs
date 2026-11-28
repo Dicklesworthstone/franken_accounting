@@ -106,12 +106,15 @@ fn civil_date_convenience_reads_reuse_history_and_keep_exact_frontiers() {
         Ok(fa_registers::balance_as_of(db, context, through, Some(selected))?)
     }))
     .unwrap();
-    assert_eq!(book.balance_as_of(through, None).unwrap(), expected);
+    let reader = Capability::embedded(principal, &["read"]).unwrap();
+    assert_eq!(
+        book.balance_as_of(&reader, through, None).unwrap().unwrap(),
+        expected
+    );
     let (at, cold) = work(&book);
     assert_eq!(at, Some(selected));
     assert_eq!((cold.metadata_scans, cold.population_scans), (1, 1));
 
-    let reader = Capability::embedded(principal, &["read"]).unwrap();
     let scope = book.read_scope(principal, &reader).unwrap().unwrap();
     assert_eq!(
         scope.balance_as_of(through, None).unwrap().unwrap(),
@@ -122,7 +125,10 @@ fn civil_date_convenience_reads_reuse_history_and_keep_exact_frontiers() {
     // Both convenience routes remain exact without waiting for another
     // reader's optional memo, just like the explicit served API.
     let held = with_store!(&book.store, core => core.report_history.lock().unwrap());
-    assert_eq!(book.balance_as_of(through, None).unwrap(), expected);
+    assert_eq!(
+        book.balance_as_of(&reader, through, None).unwrap().unwrap(),
+        expected
+    );
     assert_eq!(
         scope.balance_as_of(through, None).unwrap().unwrap(),
         expected
@@ -140,7 +146,7 @@ fn civil_date_convenience_reads_reuse_history_and_keep_exact_frontiers() {
     .unwrap()
     .unwrap();
     let head = book.head().unwrap();
-    let current = book.balance_as_of(through, None).unwrap();
+    let current = book.balance_as_of(&reader, through, None).unwrap().unwrap();
     assert_eq!(current.known_at, head);
     assert_eq!(current.unit_totals[&usd.0], (300_000, 300_000));
     let (at, suffix) = work(&book);
@@ -157,7 +163,9 @@ fn civil_date_convenience_reads_reuse_history_and_keep_exact_frontiers() {
     assert!(suffix.delta_rows > 0);
 
     assert_eq!(
-        book.balance_as_of(through, Some(selected)).unwrap(),
+        book.balance_as_of(&reader, through, Some(selected))
+            .unwrap()
+            .unwrap(),
         expected
     );
     assert_eq!(
@@ -191,7 +199,10 @@ fn civil_date_convenience_caveats_precede_any_register_history_access() {
 
     // A later whole-book reader can populate the memo; the admitted narrow
     // convenience read must still leave even its work counters untouched.
-    assert_eq!(book.balance_as_of(through, None).unwrap(), allowed);
+    assert_eq!(
+        book.balance_as_of(&reader, through, None).unwrap().unwrap(),
+        allowed
+    );
     let warmed = work(&book);
     assert_eq!(warmed.1.metadata_scans, 1);
     assert_eq!(

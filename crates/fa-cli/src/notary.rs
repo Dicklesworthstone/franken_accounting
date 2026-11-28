@@ -2054,6 +2054,20 @@ fn checkpoint_witness(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .flag("--state")
         .map(|text| crate::proof::fixed_hex(text, "--state").map(fa_model::Oid))
         .transpose()?;
+    let actor = ctx.principal(args);
+    let capability = ctx.capability(args, &["read"])?;
+    fa_policy::require(&capability, Op::Witness, "witnessing a checkpoint")
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    let book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit_read(&capability, actor, book.context().book_id)
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        crate::cli::admit_whole_book_read(
+            book,
+            &capability,
+            &[Op::Witness],
+            "witnessing a checkpoint",
+        )
+    })?;
     let witness = load_witness_key(&ctx.files, key_path)?;
     let previous = args
         .flag("--previous")
@@ -2063,11 +2077,6 @@ fn checkpoint_witness(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .flag("--onto")
         .map(|path| ctx.files.read_bytes(path))
         .transpose()?;
-    let actor = ctx.principal(args);
-    let capability = ctx.capability(args, &["read"])?;
-    fa_policy::require(&capability, Op::Witness, "witnessing a checkpoint")
-        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-    let book = ctx.books.open(args)?;
     let witnessed = book.witness_checkpoint(
         actor,
         &capability,
