@@ -1100,20 +1100,22 @@ fn offline_registry_profile(certificate: &ReportCertificate) -> bool {
             | ReportSelection::OpenItems { .. }
             | ReportSelection::ExplainBalance { .. }
     ) || (certificate.branch_id == Id128::TRUNK
-        && certificate.time_selection.is_none()
-        && matches!(
+        && (matches!(
             &certificate.selection,
-            ReportSelection::TrialBalance(_)
-                | ReportSelection::FunctionalTrialBalance(_)
-                | ReportSelection::FunctionalDimensionTrialBalance { .. }
-                | ReportSelection::FunctionalStatement(_)
-                | ReportSelection::CustomStatement(_)
-                | ReportSelection::RegulatorySchedule(_)
-                | ReportSelection::Consolidation { .. }
+            ReportSelection::Consolidation { .. }
                 | ReportSelection::FunctionalConsolidation { .. }
                 | ReportSelection::DeclaredConsolidation { .. }
                 | ReportSelection::DeclaredFunctionalConsolidation { .. }
-        ))
+        ) || (certificate.time_selection.is_none()
+            && matches!(
+                &certificate.selection,
+                ReportSelection::TrialBalance(_)
+                    | ReportSelection::FunctionalTrialBalance(_)
+                    | ReportSelection::FunctionalDimensionTrialBalance { .. }
+                    | ReportSelection::FunctionalStatement(_)
+                    | ReportSelection::CustomStatement(_)
+                    | ReportSelection::RegulatorySchedule(_)
+            ))))
 }
 
 /// Canonical registry inputs carried by native statements, dimension slices,

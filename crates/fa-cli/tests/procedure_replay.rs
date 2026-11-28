@@ -1061,7 +1061,7 @@ fn declared_consolidation_certifies_shared_account_pairs_and_preserves_legacy_re
     // Two adjacent witness ticks bracket the reports before the role changes.
     const LOWER: u64 = 1_773_576_000_000_000_000;
     const REQUESTED: u64 = LOWER + 5_000_000_000;
-    let (lower, upper) = {
+    let (lower, upper, trusted_key) = {
         let runtime = RuntimeBuilder::new().build().unwrap();
         let root = runtime.request_cx_with_budget(Budget::INFINITE);
         let witness = Capability::embedded(VId(7), &["witness"]).unwrap();
@@ -1073,8 +1073,15 @@ fn declared_consolidation_certifies_shared_account_pairs_and_preserves_legacy_re
                 .unwrap()
                 .unwrap()
         };
-        (tick(LOWER), tick(LOWER + 10_000_000_000))
+        let lower = tick(LOWER);
+        let upper = tick(LOWER + 10_000_000_000);
+        (lower, upper, book.checkpoint_public_key())
     };
+
+    // This checkpoint covers both clock ticks and all accounting at the
+    // resolved sequence, but predates the report's eventual observation frontier.
+    let earlier_state = ok(&path, &["checkpoint", "create", "--grant", "witness"]);
+    let earlier_oid = text(data(&earlier_state[0]), "oid");
 
     // With roles assigned, the existing aggregate law handles the remaining
     // 40.00 only. The 125.00 already declared must never be eliminated twice.
@@ -1132,11 +1139,44 @@ fn declared_consolidation_certifies_shared_account_pairs_and_preserves_legacy_re
         assert_eq!(ok(&path, &["replay", &retained])[0], certified[0]);
         let (exit, stdout, _) = call(
             &path,
-            &["bundle", "produce", "--certificate", &retained],
+            &["bundle", "produce", "--certificate", &retained, "--state", earlier_oid],
             None,
         );
         assert_eq!(exit, 3, "{stdout}");
         assert!(stdout.contains("FA-REF-126"), "{stdout}");
+
+        ok(&path, &["checkpoint", "create", "--grant", "witness"]);
+        let bundle = file.with_extension("fab");
+        let receipt = file.with_extension("receipt");
+        ok(
+            &path,
+            &[
+                "bundle",
+                "produce",
+                "--certificate",
+                &retained,
+                "--out",
+                bundle.to_str().unwrap(),
+                "--receipt-out",
+                receipt.to_str().unwrap(),
+            ],
+        );
+        let verified = fa_verify::report::verify_report_expected(
+            &std::fs::read(bundle).unwrap(),
+            &[trusted_key],
+            None,
+            Some(&std::fs::read(receipt).unwrap()),
+            Some(&certificate.digest),
+        )
+        .unwrap();
+        assert_eq!(verified.output, certificate.output);
+        assert!(verified.consolidation.is_some());
+        let observed = verified.time_selection.unwrap();
+        assert_eq!(observed.requested_utc_ns, REQUESTED);
+        assert_eq!(observed.frontier, time.resolution.frontier);
+        assert_eq!(observed.resolved_seq, certificate.known_at.0);
+        assert_eq!(observed.lower_entry, lower.entry_ref.vid.0);
+        assert_eq!(observed.upper_entry, Some(upper.entry_ref.vid.0));
     }
     let role_certificate = format!("C:{}", text(data(&with_roles[1]), "oid"));
 

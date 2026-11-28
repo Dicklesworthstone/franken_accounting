@@ -6528,12 +6528,12 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     | crate::ReportSelection::RegulatorySchedule(_)
             ))
             && (certificate.branch_id != fa_model::Id128::TRUNK
-                || certificate.time_selection.is_some())
+                || (!consolidation && certificate.time_selection.is_some()))
         {
             return Ok(Err(fa_journal::Refusal::new(
                 fa_notary::code::SCOPE_UNSUPPORTED,
                 fa_journal::exit::REFUSAL,
-                "portable functional, custom statement, regulatory schedule and consolidation reports require a sequence-selected trunk certificate",
+                "portable group reports require trunk, and other functional, custom statement and regulatory reports require a sequence-selected trunk certificate",
                 "plan §5.3 / §13.3 (the independent valuation profile has explicit source coordinates)",
                 "certify fa tb --functional, fa statement --functional or fa consolidate at a fixed recorded sequence before exporting",
             )));
@@ -6997,6 +6997,17 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Some(Err(refusal)) => return Ok(Err(refusal)),
             Some(Ok(basis)) => basis,
         };
+        // Group arithmetic uses known_at, while its time brackets may have been
+        // observed later. The selected checkpoint must cover both coordinates.
+        if consolidation && journal.through_seq < closure_frontier {
+            return Ok(Err(fa_journal::Refusal::new(
+                fa_notary::code::SCOPE_UNSUPPORTED,
+                fa_journal::exit::REFUSAL,
+                "the checkpoint predates the consolidated report's retained frontier",
+                "plan §13.3 (complete authenticated report inputs)",
+                "select a checkpoint covering the report's full observation frontier",
+            )));
+        }
         // The verifier authenticates migration run bodies and activation links.
         // The legacy replacement format still leaves its row alias ambiguous.
         if matches!(report, ReportBundleCertificate::StatementTrace(_))
@@ -7288,7 +7299,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     &journal,
                     &checkpoint,
                     &bytes,
-                    closure_frontier,
+                    certificate.known_at,
                     &bodies,
                     registries,
                     book_spec,

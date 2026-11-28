@@ -388,12 +388,9 @@ pub(super) fn replay(
     infos: &BTreeMap<usize, metadata::EntryInfo<'_>>,
     visible_migrations: &BTreeSet<u64>,
 ) -> Result<(VerifiedConsolidation, Vec<u8>), ReportError> {
-    if cert.branch != [0; 16]
-        || cert.time_selection.is_some()
-        || cert.functional != functional_amounts.is_some()
-    {
+    if cert.branch != [0; 16] || cert.functional != functional_amounts.is_some() {
         return Err(invalid(
-            "consolidation requires a sequence-selected trunk and its exact valuation basis",
+            "consolidation requires trunk and its exact valuation basis",
         ));
     }
     if units.is_empty() || units.len() > 4096 || !units.windows(2).all(|pair| pair[0] < pair[1]) {
@@ -401,7 +398,11 @@ pub(super) fn replay(
             "consolidation requires the canonical complete unit universe",
         ));
     }
-    let spec = functional::BookParameters::read(book_bytes, &cert.book)?;
+    let spec = functional::BookParameters::read_with_time_policy(
+        book_bytes,
+        &cert.book,
+        cert.time_selection.is_some(),
+    )?;
     if spec.entities.len() < 2
         || spec.entities.len() != spec.entity_names.len()
         || !schema.calendar_matches(&spec.calendar)

@@ -143,6 +143,14 @@ pub(super) struct BookParameters {
 }
 impl BookParameters {
     pub(super) fn read(bytes: &[u8], expected_book: &[u8; 16]) -> Result<Self, ReportError> {
+        Self::read_with_time_policy(bytes, expected_book, false)
+    }
+
+    pub(super) fn read_with_time_policy(
+        bytes: &[u8],
+        expected_book: &[u8; 16],
+        instant: bool,
+    ) -> Result<Self, ReportError> {
         if bytes.len() > MAX_BOOK_BYTES {
             return Err(failed("bounded_input", "Book parameters exceed 1 MiB"));
         }
@@ -206,6 +214,12 @@ impl BookParameters {
         }
         if r.remaining() > 0 {
             r.i32("book.opening_date")?;
+            if instant {
+                return Err(failed(
+                    "time_genesis_policy",
+                    "instant reports cannot authenticate an opening-date admission policy",
+                ));
+            }
         }
         r.finish("functional Book parameters")?;
         Ok(Self {
@@ -363,10 +377,14 @@ fn sources(
     infos: &BTreeMap<usize, metadata::EntryInfo<'_>>,
     migration_activations: &BTreeMap<u64, u64>,
 ) -> Result<(BookParameters, BTreeMap<usize, valuation::CheckedEntry>), ReportError> {
-    if cert.time_selection.is_some() || cert.branch != [0; 16] {
+    let group = matches!(
+        cert.selection,
+        Selection::Consolidation(_) | Selection::DeclaredConsolidation(_)
+    );
+    if cert.branch != [0; 16] || (cert.time_selection.is_some() && !group) {
         return Err(failed(
             "supported_report",
-            "functional profile requires a sequence-selected trunk",
+            "functional valuation requires trunk and a supported time selector",
         ));
     }
     let spec = BookParameters::read(book_bytes, &cert.book)?;

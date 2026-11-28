@@ -1821,12 +1821,6 @@ fn verify_report_with_subledger_inputs(
     if let Selection::Consolidation(period) | Selection::DeclaredConsolidation(period) =
         &cert.selection
     {
-        if cert.time_selection.is_some() {
-            return Err(failed(
-                "supported_report",
-                "consolidation requires a sequence-selected trunk report",
-            ));
-        }
         let definitions = consolidation_registry
             .as_ref()
             .ok_or_else(|| failed("registry_closure", "missing consolidation registries"))?;
@@ -1882,7 +1876,7 @@ fn verify_report_with_subledger_inputs(
             output_digest: cert.output_digest,
             checkpoint: signed,
             known_at: cert.known_at,
-            time_selection: None,
+            time_selection: cert.time_selection,
             effective_through: Some(through),
             activity: false,
             periods: vec![period.clone()],

@@ -38,7 +38,7 @@ const FUNCTIONAL_REGISTRIES: [&str; 7] = [
     "rounding_laws",
 ];
 
-/// Return the valuation posture only for the exact sequence-selected trunk
+/// Return the valuation posture only for the exact trunk
 /// consolidation header. Complete certificate replay precedes assembly; the
 /// independent verifier checks its full encoding and recomputes its output.
 pub(super) fn profile(certificate: &[u8], journal: &Journal, known_at: CommitSeq) -> Option<bool> {
@@ -95,7 +95,7 @@ pub fn assemble(
 ) -> Outcome<Bundle> {
     let Some(valued) = profile(certificate, journal, known_at) else {
         return Ok(Err(refused(
-            "portable consolidation requires this book's sequence-selected trunk v6/v14 native or v7/v15 functional certificate",
+            "portable consolidation requires this book's trunk v6/v14 native or v7/v15 functional certificate",
         )));
     };
     let expected = if valued {
