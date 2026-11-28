@@ -3108,5 +3108,135 @@ fn read_only_cli_commands_refuse_unauthorized_tokens_before_observation() -> std
         );
         assert_eq!(field(&int_out, "event"), Some("error"));
     }
+
+    // Wave 11 zero-coordinate-leak (`open_admitted`) regressions:
+    // Unauthorized, scoped, Agent-profile, or revoked tokens on commands
+    // converted from `ctx.books.open(args)` to `open_admitted` must exit 7
+    // with `"book":null` and `"coordinate":null` (no book_id or head disclosure).
+    let no_coord_cases: Vec<(&str, Vec<&str>)> = vec![
+        (
+            "document read (scoped)",
+            vec![
+                "--token",
+                &scoped_producer,
+                "document",
+                "read",
+                &doc_oid,
+                "--json",
+            ],
+        ),
+        (
+            "document read (post_only)",
+            vec![
+                "--token", &post_only, "document", "read", &doc_oid, "--json",
+            ],
+        ),
+        (
+            "document redact (reader)",
+            vec!["--token", &reader, "document", "redact", &doc_oid, "--json"],
+        ),
+        (
+            "document disclose (scoped)",
+            vec![
+                "--token",
+                &scoped_producer,
+                "document",
+                "disclose",
+                &doc_oid,
+                "--chunk",
+                "0",
+                "--json",
+            ],
+        ),
+        (
+            "document custody --to (agent post_only)",
+            vec![
+                "--token",
+                &post_only,
+                "document",
+                "custody",
+                &doc_oid,
+                "--to",
+                "custodian",
+                "--json",
+            ],
+        ),
+        (
+            "document erase (reader)",
+            vec!["--token", &reader, "document", "erase", &doc_oid, "--json"],
+        ),
+        (
+            "hold place (post_only)",
+            vec![
+                "--token",
+                &post_only,
+                "hold",
+                "place",
+                "--authority",
+                &doc_oid,
+                "--subject",
+                &doc_oid,
+                "--json",
+            ],
+        ),
+        (
+            "document add (reader)",
+            vec![
+                "--token", &reader, "document", "add", bogus_rel, "--kind", "Receipt", "--json",
+            ],
+        ),
+        (
+            "document import run (reader)",
+            vec![
+                "--token",
+                &reader,
+                "document",
+                "import",
+                "run",
+                "--source",
+                "Connector",
+                bogus_rel,
+                "--json",
+            ],
+        ),
+        (
+            "rule activate --dry-run (revoked)",
+            vec![
+                "--token",
+                &revoked_controls,
+                "rule",
+                "activate",
+                missing_oid,
+                "--from",
+                "2026-04-01",
+                "--dry-run",
+                "--json",
+            ],
+        ),
+        (
+            "checkpoint create (scoped_witness)",
+            vec!["--token", &scoped_witness, "checkpoint", "create", "--json"],
+        ),
+        (
+            "sweep now (post_only)",
+            vec!["--token", &post_only, "sweep", "now", "--json"],
+        ),
+    ];
+    for (label, argv) in no_coord_cases {
+        let (code, out, err) = fa_in_dir(&book, &dir, &argv);
+        assert_eq!(
+            code, 7,
+            "{label} must refuse with exit 7 before stamping book/coordinate: {out}\n{err}"
+        );
+        assert_eq!(field(&out, "event"), Some("error"), "{label}: {out}");
+        assert!(
+            out.contains("\"book\":null"),
+            "{label} leaked book_id before admission: {out}"
+        );
+        assert!(
+            out.contains("\"coordinate\":null"),
+            "{label} leaked coordinate/head before admission: {out}"
+        );
+    }
     Ok(())
 }

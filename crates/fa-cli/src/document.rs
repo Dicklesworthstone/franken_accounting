@@ -352,10 +352,12 @@ fn add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mime = args.flag("--mime").unwrap_or("application/octet-stream");
     let retrieved_by = ctx.principal(args);
     let authority = ctx.authority().cloned();
-    let mut book = ctx.books.open(args)?;
-    if let Some(authority) = &authority {
-        book.preflight_intake(authority.capability(), fa::IntakeAction::Upload)??;
-    }
+    let mut book = ctx.books.open_admitted(args, |book| {
+        if let Some(authority) = &authority {
+            book.preflight_intake(authority.capability(), fa::IntakeAction::Upload)??;
+        }
+        Ok(())
+    })?;
     crate::intake_provenance::check_mime(&policy, mime)?;
     let bytes = crate::intake::read_document(&ctx.files, path)?;
     let added = if let Some(authority) = &authority {
@@ -887,12 +889,18 @@ fn extract_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let who = ctx.principal(args);
     let capability = ctx.capability(args, &["read", "post"])?;
     let authority = ctx.authority().cloned();
-    let mut book = ctx.books.open(args)?;
-    // Authorization precedes observation (doctrine 8): the upload is
-    // admitted before the source is read.
-    if let Some(authority) = &authority {
-        book.preflight_intake(authority.capability(), fa::IntakeAction::Upload)??;
-    }
+    // Authorization precedes observation (doctrine 8): both the upload and the
+    // source read are admitted before stamping the book or reading the source.
+    let mut book = ctx.books.open_admitted(args, |book| {
+        if let Some(authority) = &authority {
+            book.preflight_intake(authority.capability(), fa::IntakeAction::Upload)??;
+        }
+        fa_policy::admit_read(&capability, capability.holder(), book.context().book_id)
+            .and_then(|()| fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None))
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.admit_current(&capability)??;
+        Ok(())
+    })?;
     let source = match book.read_document_for(&capability, &source_oid)?? {
         DocumentRead::Full(doc) => doc,
         DocumentRead::Redacted(_) => {
@@ -1092,7 +1100,13 @@ fn read_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let out_path = args.flag("--out");
     let policy = policy()?;
     let capability = ctx.capability(args, &["read"])?;
-    let mut book = ctx.books.open(args)?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit_read(&capability, capability.holder(), book.context().book_id)
+            .and_then(|()| fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None))
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.admit_current(&capability)??;
+        Ok(())
+    })?;
     let read = book.read_document_for(&capability, &oid)??;
     ctx.out.at_book(&book)?;
     match read {
@@ -1212,7 +1226,31 @@ fn redact_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         })?;
     let oid = Oid(hex32(oid_text, "document oid")?);
     let capability = ctx.capability(args, &["privileged"])?;
-    let mut book = ctx.books.open(args)?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit(
+            &capability,
+            &fa_policy::Intent {
+                principal: capability.holder(),
+                trunk: true,
+                op: fa_policy::Op::Privileged,
+                book: book.context().book_id,
+                legs: &[],
+            },
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        if let Some(contract) = capability.redaction() {
+            return Err(Fail::Refusal(fa_journal::policy::refusal(
+                &fa_policy::Denial::OutOfScope {
+                    caveat: "redaction",
+                    value: format!(
+                        "deriving a redacted view from unredacted bytes (the token is confined to contract {contract}'s views)"
+                    ),
+                },
+            )));
+        }
+        book.admit_current(&capability)??;
+        Ok(())
+    })?;
     let derived = book.derive_redacted_view(&capability, &oid)??;
     ctx.out.at_book(&book)?;
     let oid_hex = hex(&oid.0);
@@ -1262,7 +1300,20 @@ fn disclose_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let out_path = args.flag("--out");
     let policy = policy()?;
     let capability = ctx.capability(args, &["read", "produce"])?;
-    let mut book = ctx.books.open(args)?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit_read(&capability, capability.holder(), book.context().book_id)
+            .and_then(|()| {
+                fa_policy::require(
+                    &capability,
+                    fa_policy::Op::Produce,
+                    "exporting document disclosures",
+                )
+            })
+            .and_then(|()| fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None))
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.admit_current(&capability)??;
+        Ok(())
+    })?;
     let artifact = book.export_document_disclosure(&capability, &oid, &chunks)??;
     ctx.out.at_book(&book)?;
     if let Some(path) = out_path {
@@ -1329,7 +1380,21 @@ fn custody_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if let Some(to_text) = args.flag("--to") {
         let to = parse_principal_or_vid(to_text);
         let capability = ctx.capability(args, &["post"])?;
-        let mut book = ctx.books.open(args)?;
+        let mut book = ctx.books.open_admitted(args, |book| {
+            fa_policy::admit(
+                &capability,
+                &fa_policy::Intent {
+                    principal: capability.holder(),
+                    trunk: true,
+                    op: fa_policy::Op::Post,
+                    book: book.context().book_id,
+                    legs: &[],
+                },
+            )
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            book.admit_current(&capability)??;
+            Ok(())
+        })?;
         let moved = book.transfer_custody(&capability, &oid, to)??;
         ctx.out.at_book(&book)?;
         let event_vid = format!("{:032x}", moved.event.0);
@@ -1402,7 +1467,21 @@ fn erase_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         })?;
     let subject = parse_subject_vid(subject_text, "erase subject")?;
     let capability = ctx.capability(args, &["erase"])?;
-    let book = ctx.books.open(args)?;
+    let book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit(
+            &capability,
+            &fa_policy::Intent {
+                principal: capability.holder(),
+                trunk: true,
+                op: fa_policy::Op::Erase,
+                book: book.context().book_id,
+                legs: &[],
+            },
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.admit_current(&capability)??;
+        Ok(())
+    })?;
     let refusal = book.erasure_cut(&capability, subject)?;
     Err(Fail::Refusal(refusal))
 }
@@ -1503,7 +1582,22 @@ fn hold_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     format!("hold:{kind}:{}", &auth_hex[..32]).into_bytes()
                 });
             let capability = ctx.capability(args, &["hold"])?;
-            let mut book = ctx.books.open(args)?;
+            let mut book = ctx.books.open_admitted(args, |book| {
+                fa_policy::admit_class(
+                    &capability,
+                    &fa_policy::Intent {
+                        principal: capability.holder(),
+                        trunk: true,
+                        op: fa_policy::Op::Hold,
+                        book: book.context().book_id,
+                        legs: &[],
+                    },
+                    fa_model::EntryClass::HOLD_CONTROL,
+                )
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+                book.admit_current(&capability)??;
+                Ok(())
+            })?;
             let placed =
                 book.place_legal_hold(&capability, reach, &authority, &key, date, description)??;
             ctx.out.at_book(&book)?;
@@ -2193,7 +2287,7 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 let book = ctx
                     .books
                     .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-                let Some(holds) = book.assertion_holds(vid)? else {
+                let Some(holds) = book.assertion_holds(&cap, vid)?? else {
                     return Err(usage(
                         format!("no RegisterEquals attestation {:032x} in this book", vid.0),
                         "pass the attestation_vid printed by `fa attest register-equals --account ...`",
@@ -2310,7 +2404,9 @@ fn record_register_equals(
     evidence: Vec<Oid>,
 ) -> Result<(), Fail> {
     let attested = book.record_register_equals(capability, claim, evidence)??;
-    let holds = book.assertion_holds(attested.vid)?.unwrap_or(true);
+    let holds = book
+        .assertion_holds(capability, attested.vid)??
+        .unwrap_or(true);
     out.at_book(book)?;
     let vid_hex = format!("{:032x}", attested.vid.0);
     let cell_hex = hex(&claim.fold_digest);
@@ -2468,8 +2564,10 @@ fn import_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 (parse_intake_source(args.flag("--source"), who), grade.tag)
             };
             fa_journal::custody::admit_source(&source)?;
-            let mut book = ctx.books.open(args)?;
-            book.preflight_intake(&capability, fa::IntakeAction::ImportRun)??;
+            let mut book = ctx.books.open_admitted(args, |book| {
+                book.preflight_intake(&capability, fa::IntakeAction::ImportRun)??;
+                Ok(())
+            })?;
             crate::intake_provenance::check_mime(&policy, mime)?;
             crate::intake_provenance::check_import_header(args.flag("--key"), description)?;
             let raw_bytes = crate::intake::read_documents(&ctx.files, &paths)?;

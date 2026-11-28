@@ -2096,11 +2096,42 @@ impl Book {
     }
 
     /// `principal`'s signing-key chain as the journal records it.
+    /// Admits whole-book `Read` or `principal`'s own current `Approve`
+    /// (`PolicyControl`) authority for key registration.
     pub fn principal_keys(
         &self,
+        capability: &fa_policy::Capability,
         principal: VId,
-    ) -> Result<Vec<fa_journal::KeyGeneration>, BookError> {
-        with_store!(&self.store, core => core.principal_keys(&self.purposes(), principal))
+    ) -> Outcome<Vec<fa_journal::KeyGeneration>> {
+        let purposes = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope.purposes,
+            Err(read_refusal) => {
+                if principal == capability.holder()
+                    && fa_policy::admit_class(
+                        capability,
+                        &fa_policy::Intent {
+                            principal,
+                            trunk: true,
+                            op: fa_policy::Op::Approve,
+                            book: self.context().book_id,
+                            legs: &[],
+                        },
+                        fa_model::EntryClass::POLICY_CONTROL,
+                    )
+                    .is_ok()
+                {
+                    match self.admit_current(capability)? {
+                        Ok(()) => self.purposes(),
+                        Err(refusal) => return Ok(Err(refusal)),
+                    }
+                } else {
+                    return Ok(Err(read_refusal));
+                }
+            }
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.principal_keys(&purposes, principal))?,
+        ))
     }
 
     /// Revoke a capability by its commitment under `capability` (plan §14.2):
@@ -2949,7 +2980,44 @@ impl Book {
     }
 
     /// The production profile of `matter` and every range it assigned.
+    /// One matter's production profile and every Bates range assigned under it.
+    /// Admits whole-book `Read` or current trunk `Produce` (`ProductionControl`).
     pub fn production(
+        &self,
+        capability: &fa_policy::Capability,
+        matter: &str,
+    ) -> Outcome<Option<fa_journal::ProductionView>> {
+        let purposes = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope.purposes,
+            Err(read_refusal) => {
+                if fa_policy::admit_class(
+                    capability,
+                    &fa_policy::Intent {
+                        principal: capability.holder(),
+                        trunk: true,
+                        op: fa_policy::Op::Produce,
+                        book: self.context().book_id,
+                        legs: &[],
+                    },
+                    fa_model::EntryClass::PRODUCTION_CONTROL,
+                )
+                .is_ok()
+                {
+                    match self.admit_current(capability)? {
+                        Ok(()) => self.purposes(),
+                        Err(refusal) => return Ok(Err(refusal)),
+                    }
+                } else {
+                    return Ok(Err(read_refusal));
+                }
+            }
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.production(&purposes, matter))?,
+        ))
+    }
+
+    pub(crate) fn production_internal(
         &self,
         matter: &str,
     ) -> Result<Option<fa_journal::ProductionView>, BookError> {
@@ -3148,16 +3216,66 @@ impl Book {
     }
 
     /// The engagement `engagement` and every proposal it journaled.
+    fn admit_engagement_read(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<fgdb_types::PurposeContexts> {
+        match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => Ok(Ok(scope.purposes)),
+            Err(read_refusal) => {
+                if fa_policy::admit_class(
+                    capability,
+                    &fa_policy::Intent {
+                        principal: capability.holder(),
+                        trunk: true,
+                        op: fa_policy::Op::Produce,
+                        book: self.context().book_id,
+                        legs: &[],
+                    },
+                    fa_model::EntryClass::ENGAGEMENT_CONTROL,
+                )
+                .is_ok()
+                {
+                    match self.admit_current(capability)? {
+                        Ok(()) => Ok(Ok(self.purposes())),
+                        Err(refusal) => Ok(Err(refusal)),
+                    }
+                } else {
+                    Ok(Err(read_refusal))
+                }
+            }
+        }
+    }
+
+    /// One engagement's profile and recorded lifecycle controls.
+    /// Admits whole-book `Read` or current trunk `Produce` (`EngagementControl`).
     pub fn engagement(
         &self,
+        capability: &fa_policy::Capability,
         engagement: &str,
-    ) -> Result<Option<fa_journal::EngagementView>, BookError> {
-        with_store!(&self.store, core => core.engagement(&self.purposes(), engagement))
+    ) -> Outcome<Option<fa_journal::EngagementView>> {
+        let purposes = match self.admit_engagement_read(capability)? {
+            Ok(purposes) => purposes,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.engagement(&purposes, engagement))?,
+        ))
     }
 
     /// Every engagement of the book.
-    pub fn engagements(&self) -> Result<Vec<fa_journal::EngagementView>, BookError> {
-        with_store!(&self.store, core => core.engagements(&self.purposes()))
+    /// Admits whole-book `Read` or current trunk `Produce` (`EngagementControl`).
+    pub fn engagements(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<Vec<fa_journal::EngagementView>> {
+        let purposes = match self.admit_engagement_read(capability)? {
+            Ok(purposes) => purposes,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.engagements(&purposes))?,
+        ))
     }
 
     /// The summary of uncorrected misstatements of `engagement` (plan
@@ -5609,8 +5727,32 @@ impl Book {
 
     /// Check whether the `RegisterEquals` attestation at `vid` holds at its
     /// recorded sequence (plan §9.4).
-    pub fn assertion_holds(&self, vid: VId) -> Result<Option<bool>, BookError> {
-        with_store!(&self.store, core => core.assertion_holds(&self.purposes(), vid))
+    /// Whether a committed `RegisterEquals` attestation still holds against
+    /// the current journal fold. Admits whole-book `Read` or current trunk
+    /// `Reconcile` authority.
+    pub fn assertion_holds(
+        &self,
+        capability: &fa_policy::Capability,
+        vid: VId,
+    ) -> Outcome<Option<bool>> {
+        let purposes = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope.purposes,
+            Err(read_refusal) => {
+                if fa_journal::attestation::admit_reconciler(capability, self.context().book_id)
+                    .is_ok()
+                {
+                    match self.admit_current(capability)? {
+                        Ok(()) => self.purposes(),
+                        Err(refusal) => return Ok(Err(refusal)),
+                    }
+                } else {
+                    return Ok(Err(read_refusal));
+                }
+            }
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.assertion_holds(&purposes, vid))?,
+        ))
     }
 
     /// Read a committed entry back by its derived identity, verifying its digests.
@@ -6796,13 +6938,20 @@ impl Book {
     }
 
     /// Recompute every accumulator state from its journal prefix, and every
-    /// checkpoint from the same prefix and the book's key.
-    /// This reads the whole open embedded book, like the other current read
-    /// methods; scoped session admission is not implemented here. The result
-    /// verifies entry prefixes and the book's own checkpoint signatures, not
-    /// witnesses or document-receipt claims.
-    pub fn verify_accumulator(&self) -> Result<fa_notary::AccumulatorVerification, BookError> {
-        with_store!(&self.store, core => core.verify_accumulator(&self.purposes()))
+    /// checkpoint from the same prefix and the book's key under current
+    /// whole-book `Read` authority. The result verifies entry prefixes and the
+    /// book's own checkpoint signatures, not witnesses or document-receipt claims.
+    pub fn verify_accumulator(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<fa_notary::AccumulatorVerification> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.verify_accumulator(&scope.purposes))?,
+        ))
     }
 
     /// Verify the accumulator after loading only the retained delta interval

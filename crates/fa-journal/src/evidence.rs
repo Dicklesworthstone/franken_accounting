@@ -1614,13 +1614,13 @@ pub async fn attach_evidence<V: asupersync::fs::Vfs + Clone>(
     ) {
         return Ok(Err(crate::policy::refusal(&d)));
     }
+    // The capability is current and unrevoked at the admission point (plan §14.2).
+    if let Err(r) = crate::policy::current_at(db, book, capability)? {
+        return Ok(Err(r));
+    }
     let body_digest = supplement.body_digest()?;
     let svid = supplemental_vid(book.book_id, &body_digest);
     let payload = supplement.canonical_bytes()?;
-    // The capability is current at the admission point (plan §14.2).
-    if let Err(d) = fa_policy::current(capability, db.frontier()?) {
-        return Ok(Err(crate::policy::refusal(&d)));
-    }
 
     let txn_cx = ctx.txn();
     let mut txn = db.begin(&txn_cx)?;

@@ -465,8 +465,8 @@ pub(super) fn admit<V: Vfs + Clone>(
     ) {
         return Ok(Err(refusal(&denial)));
     }
-    if let Err(denial) = fa_policy::current(capability, db.frontier()?) {
-        return Ok(Err(refusal(&denial)));
+    if let Err(refused) = crate::policy::current_at(db, book, capability)? {
+        return Ok(Err(refused));
     }
     let policy =
         EvidencePolicy::embedded().map_err(|error| KernelError::Corrupt(error.to_string()))?;

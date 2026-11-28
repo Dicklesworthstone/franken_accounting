@@ -339,7 +339,7 @@ impl Book {
         if let Err(refusal) = self.admit_volume_reads(capability.holder(), capability, true)? {
             return Ok(Err(refusal));
         }
-        let Some(view) = self.production(matter)? else {
+        let Some(view) = self.production_internal(matter)? else {
             return Ok(Err(unknown_matter(matter)));
         };
         if let Err(refusal) = volume_label(volume) {
@@ -500,7 +500,7 @@ impl Book {
         if let Err(refusal) = self.admit_volume_reads(principal, capability, true)? {
             return Ok(Err(refusal));
         }
-        if self.production(matter)?.is_none() {
+        if self.production_internal(matter)?.is_none() {
             return Ok(Err(unknown_matter(matter)));
         }
         if let Err(refusal) = volume_label(volume) {
@@ -649,7 +649,7 @@ impl Book {
             Ok(held) => held,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let view = self.production(&profile.matter)?;
+        let view = self.production_internal(&profile.matter)?;
         let mut records = Vec::with_capacity(produced.ranges.len());
         let mut natives = Vec::new();
         let mut rows = Vec::new();

@@ -320,7 +320,14 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
     assert_eq!(checkpoints.len(), 1);
     assert_eq!(checkpoints[0].state.through_seq, tick_seq);
     assert!(checkpoints[0].recorded_at > tick_seq);
-    assert!(server.book.verify_accumulator().unwrap().is_green());
+    assert!(
+        server
+            .book
+            .verify_accumulator(&reader)
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
 
     // Existing capability expiry is a sequence bound. This token is valid
     // before the command tick, then expires exactly at that publication.

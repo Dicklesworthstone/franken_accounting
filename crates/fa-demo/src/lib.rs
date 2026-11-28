@@ -2507,7 +2507,7 @@ pub fn init_dir(
     let head_seq = book.head()?;
 
     // 9. Self-verify all 6 verification dimensions before returning.
-    let acc_ver = book.verify_accumulator()?;
+    let acc_ver = book.verify_accumulator(&maintain_cap)??;
     if !acc_ver.is_green() || acc_ver.states.is_empty() {
         return Err(DemoError::Verification(format!(
             "accumulator verification failed: {acc_ver:?}"

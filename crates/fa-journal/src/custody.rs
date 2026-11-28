@@ -570,8 +570,8 @@ pub async fn transfer_custody<V: asupersync::fs::Vfs + Clone>(
     ) {
         return Ok(Err(crate::policy::refusal(&d)));
     }
-    if let Err(d) = fa_policy::current(capability, db.frontier()?) {
-        return Ok(Err(crate::policy::refusal(&d)));
+    if let Err(r) = crate::policy::current_at(db, book, capability)? {
+        return Ok(Err(r));
     }
     let txn_cx = ctx.txn();
     let mut txn = db.begin(&txn_cx)?;

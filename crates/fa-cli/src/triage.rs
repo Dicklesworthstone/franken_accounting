@@ -301,7 +301,10 @@ impl RegisterLag {
 /// The derived state still equals the journal's refold: the checks, and the
 /// watermark lag of every materialized period's register cache (read in the
 /// same pass).
-fn derived_state(book: &Book) -> (Vec<Check>, Vec<RegisterLag>) {
+fn derived_state(
+    book: &Book,
+    capability: &fa_policy::Capability,
+) -> (Vec<Check>, Vec<RegisterLag>) {
     let mut checks = Vec::new();
     let mut lag = Vec::new();
     // Registers: every period with materialized cells.
@@ -443,8 +446,8 @@ fn derived_state(book: &Book) -> (Vec<Check>, Vec<RegisterLag>) {
             "fa verify availability --json",
         ),
     });
-    checks.push(match book.verify_accumulator() {
-        Ok(v) if v.is_green() => Check::ok(
+    checks.push(match book.verify_accumulator(capability) {
+        Ok(Ok(v)) if v.is_green() => Check::ok(
             "accumulator",
             Class::Verification,
             if v.states.is_empty() {
@@ -456,7 +459,7 @@ fn derived_state(book: &Book) -> (Vec<Check>, Vec<RegisterLag>) {
                 )
             },
         ),
-        Ok(v) => Check::not_ok(
+        Ok(Ok(v)) => Check::not_ok(
             "accumulator",
             Class::Verification,
             Status::Fail,
@@ -470,6 +473,13 @@ fn derived_state(book: &Book) -> (Vec<Check>, Vec<RegisterLag>) {
             "fa verify accumulator --json shows the findings",
         )
         .with_command("fa verify accumulator --json"),
+        Ok(Err(r)) => Check::not_ok(
+            "accumulator",
+            Class::Verification,
+            Status::Fail,
+            format!("{}: {}", r.code, r.message),
+            "fa verify accumulator --json",
+        ),
         Err(e) => Check::not_ok(
             "accumulator",
             Class::Verification,
@@ -569,7 +579,7 @@ pub(crate) fn doctor_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                             book.context().book_id.to_hex()
                         ),
                     ));
-                    checks.extend(derived_state(&book).0);
+                    checks.extend(derived_state(&book, &capability).0);
                 }
             }
         }
@@ -752,7 +762,7 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
         .iter()
         .filter(|r| matches!(r.status, fa_journal::ReversalStatus::Blocked { .. }))
         .count();
-    let (derived, register_lag) = derived_state(&book);
+    let (derived, register_lag) = derived_state(&book, &capability);
     // Drafts: a draft never holds an intent the kernel refused, so an open
     // draft with planned intents is work awaiting promotion by an approver
     // who is not its owner (plan §15.2). No other approval is persisted
@@ -810,7 +820,7 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
         }
     };
 
-    let engagements = book.engagements()?;
+    let engagements = book.engagements(&capability)??;
     let active_audit_engagement = engagements.iter().find(|e| {
         e.state == fa_journal::EngagementState::Open
             && matches!(

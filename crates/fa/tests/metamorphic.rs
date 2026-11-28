@@ -1111,8 +1111,9 @@ fn metamorphic_bundle_idempotence_and_redaction_preserves_certified_results() {
         assert_eq!(tb_before.unit_totals, tb_after.unit_totals);
         assert!(
             f.book
-                .verify_accumulator()
-                .expect("verify_accumulator")
+                .verify_accumulator(&priv_cap)
+                .expect("verify_accumulator io")
+                .expect("verify_accumulator ok")
                 .is_green()
         );
     }

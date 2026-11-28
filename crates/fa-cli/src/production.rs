@@ -293,8 +293,10 @@ fn open(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         load_file_format,
         protective_order,
     };
-    let opened = book.open_production(capability, profile, date, key.as_bytes())??;
-    let view = book.production(&matter)?.ok_or_else(|| unknown(&matter))?;
+    let opened = book.open_production(capability.clone(), profile, date, key.as_bytes())??;
+    let view = book
+        .production(&capability, &matter)??
+        .ok_or_else(|| unknown(&matter))?;
     ctx.out.at_book(&book)?;
     ctx.out.event(
         "production_opened",
@@ -367,7 +369,9 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let book = ctx
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let view = book.production(&matter)?.ok_or_else(|| unknown(&matter))?;
+    let view = book
+        .production(&cap, &matter)??
+        .ok_or_else(|| unknown(&matter))?;
     ctx.out.at_book(&book)?;
     let mut human = vec![format!(
         "matter {matter}: Bates prefix {}, next {}, {} document(s)",

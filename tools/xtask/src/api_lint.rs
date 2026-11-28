@@ -77,7 +77,6 @@ const NON_READ_BOOK_HELPERS: &[&str] = &[
 /// the lint so the list can only shrink toward zero.
 const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "accounts",
-    "assertion_holds",
     "calibrate_procedure_threshold",
     "certify_report",
     "certify_report_at_instant",
@@ -93,8 +92,6 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "due_holds",
     "due_reversals",
     "effective_date_aging",
-    "engagement",
-    "engagements",
     "evaluate_register_equals",
     "explain_balance",
     "explain_entry_evidence",
@@ -115,8 +112,6 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "periods",
     "plan_migration_transition",
     "plan_transition",
-    "principal_keys",
-    "production",
     "query_native",
     "rea_snapshot",
     "read_certificate",
@@ -130,7 +125,6 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "spec",
     "statement",
     "superseded_by",
-    "verify_accumulator",
     "verify_availability",
     "verify_entities",
     "verify_open_items",

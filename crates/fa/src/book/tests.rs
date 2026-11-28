@@ -5006,10 +5006,17 @@ fn checkpoint_requires_its_holder_witness_authority_and_current_capability() {
         assert_eq!((refusal.code, refusal.exit), (code, 7));
         assert_eq!(book.head().unwrap(), before);
     }
-    assert!(book.verify_accumulator().unwrap().states.is_empty());
+    let acc_reader = PolicyCapability::embedded(principal, &["read"]).unwrap();
+    assert!(
+        book.verify_accumulator(&acc_reader)
+            .unwrap()
+            .unwrap()
+            .states
+            .is_empty()
+    );
     let published = book.checkpoint(principal, &witness).unwrap().unwrap();
     assert!(published.stored.recorded_at > before);
-    let checked = book.verify_accumulator().unwrap();
+    let checked = book.verify_accumulator(&acc_reader).unwrap().unwrap();
     assert!(checked.is_green());
     assert_eq!(checked.states.len(), 1);
     assert_eq!(checked.states[0].oid, published.stored.oid);
@@ -5042,7 +5049,14 @@ fn checkpoint_requires_its_holder_witness_authority_and_current_capability() {
     assert_eq!(book.head().unwrap(), revoked_at);
     let renewed = PolicyCapability::embedded(principal, &["witness", "read"]).unwrap();
     book.checkpoint(principal, &renewed).unwrap().unwrap();
-    assert_eq!(book.verify_accumulator().unwrap().states.len(), 2);
+    assert_eq!(
+        book.verify_accumulator(&acc_reader)
+            .unwrap()
+            .unwrap()
+            .states
+            .len(),
+        2
+    );
 }
 
 #[test]
@@ -6307,7 +6321,11 @@ fn production_format_refusals_assign_no_bates_and_preserve_the_journal() {
                 .unwrap();
         }
         let before = book.head().unwrap();
-        let profile = book.production(matter).unwrap().unwrap();
+        let profile = book
+            .production(&producer, matter)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(profile.next_bates, 41);
         assert!(profile.ranges.is_empty());
         let refusal = book
@@ -6326,7 +6344,10 @@ fn production_format_refusals_assign_no_bates_and_preserve_the_journal() {
         assert!(refusal.message.contains(message), "{matter}: {refusal:?}");
         assert_eq!(book.head().unwrap(), before, "{matter}");
         assert_eq!(
-            book.production(matter).unwrap().unwrap(),
+            book.production(&producer, matter)
+                .unwrap()
+                .unwrap()
+                .unwrap(),
             profile,
             "{matter}"
         );
@@ -12729,6 +12750,175 @@ fn sync_reads_require_capability_and_context() {
     assert_eq!(
         (period_revoked.code, period_revoked.exit),
         ("FA-REF-023", fa_journal::exit::SAFETY)
+    );
+
+    // Wave 11 migrated Book reads & issue/revoke pre-observation revocation checks:
+    // 1. verify_accumulator requires whole-book Read.
+    for denied in [&no_read_cap, &jan_only, &p01_periods_only, &pinned_tb_cap] {
+        assert_eq!(
+            book.verify_accumulator(denied).unwrap().unwrap_err().exit,
+            fa_journal::exit::SAFETY
+        );
+    }
+    assert!(
+        book.verify_accumulator(&read_cap)
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
+
+    // 2. principal_keys admits whole-book Read or self-registration Approve.
+    let holder_approve = Capability::embedded(holder, &["approve"]).unwrap();
+    let other_approve = Capability::embedded(VId(919), &["approve"]).unwrap();
+    assert_eq!(
+        book.principal_keys(&no_read_cap, holder)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.principal_keys(&other_approve, holder)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.principal_keys(&revocable, holder)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-023"
+    );
+    assert!(book.principal_keys(&read_cap, holder).unwrap().is_ok());
+    assert!(
+        book.principal_keys(&holder_approve, holder)
+            .unwrap()
+            .is_ok()
+    );
+
+    // 3. assertion_holds admits whole-book Read or trunk Reconcile.
+    let reconciler = Capability::embedded(holder, &["reconcile"]).unwrap();
+    assert_eq!(
+        book.assertion_holds(&no_read_cap, VId(999))
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.assertion_holds(&jan_only, VId(999))
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(book.assertion_holds(&read_cap, VId(999)).unwrap().is_ok());
+    assert!(book.assertion_holds(&reconciler, VId(999)).unwrap().is_ok());
+
+    // 4. production, engagement, engagements admit whole-book Read or trunk Produce.
+    let producer_only = Capability::embedded(holder, &["produce"]).unwrap();
+    for denied in [&no_read_cap, &jan_only, &p01_periods_only] {
+        assert_eq!(
+            book.production(denied, "M1").unwrap().unwrap_err().exit,
+            fa_journal::exit::SAFETY
+        );
+        assert_eq!(
+            book.engagement(denied, "E1").unwrap().unwrap_err().exit,
+            fa_journal::exit::SAFETY
+        );
+        assert_eq!(
+            book.engagements(denied).unwrap().unwrap_err().exit,
+            fa_journal::exit::SAFETY
+        );
+    }
+    assert_eq!(
+        book.production(&revocable, "M1").unwrap().unwrap_err().code,
+        "FA-REF-023"
+    );
+    assert_eq!(
+        book.engagement(&revocable, "E1").unwrap().unwrap_err().code,
+        "FA-REF-023"
+    );
+    assert_eq!(
+        book.engagements(&revocable).unwrap().unwrap_err().code,
+        "FA-REF-023"
+    );
+    assert!(book.production(&read_cap, "M1").unwrap().is_ok());
+    assert!(book.production(&producer_only, "M1").unwrap().is_ok());
+    assert!(book.engagement(&read_cap, "E1").unwrap().is_ok());
+    assert!(book.engagement(&producer_only, "E1").unwrap().is_ok());
+    assert!(book.engagements(&read_cap).unwrap().is_ok());
+    assert!(book.engagements(&producer_only).unwrap().is_ok());
+
+    // 5. Revoked `issue_capability` token must refuse with FA-REF-023 BEFORE
+    //    empty-idempotency-key or unbound-issued-capability STRUCTURE checks.
+    let root_issuer = Capability::embedded(VId(920), &["issue_capability", "read"]).unwrap();
+    let revocable_issuer = fa_policy::Capability::new(
+        VId(921),
+        fa_policy::Profile::Human,
+        &[fa_policy::Op::IssueCapability, fa_policy::Op::Read],
+        root_issuer.holder(),
+    )
+    .unwrap()
+    .for_books(&[book.context().book_id])
+    .unwrap()
+    .holder_bound(fa_policy::possession_digest(&[0x95; 32]));
+    book.issue_capability(
+        root_issuer.clone(),
+        revocable_issuer.clone(),
+        jan_10,
+        b"wave11-issue-revocable-issuer",
+        "Issue revocable issuer for Wave 11 check",
+    )
+    .unwrap()
+    .unwrap();
+    book.revoke_capability(
+        root_issuer,
+        revocable_issuer.commitment().unwrap(),
+        jan_10,
+        b"wave11-revoke-revocable-issuer",
+        "Revoke issuer for Wave 11 check",
+    )
+    .unwrap()
+    .unwrap();
+    let revoke_err = book
+        .revoke_capability(
+            revocable_issuer.clone(),
+            [0xaa; 32],
+            jan_10,
+            b"",
+            "empty key must not shadow FA-REF-023",
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (revoke_err.code, revoke_err.exit),
+        ("FA-REF-023", fa_journal::exit::SAFETY),
+        "revoked issuer must fail revoke_capability BEFORE empty-key STRUCTURE check"
+    );
+    let unbound_child = fa_policy::Capability::new(
+        VId(922),
+        fa_policy::Profile::Human,
+        &[fa_policy::Op::Read],
+        VId(999),
+    )
+    .unwrap();
+    let issue_err = book
+        .issue_capability(
+            revocable_issuer,
+            unbound_child,
+            jan_10,
+            b"",
+            "bad child must not shadow FA-REF-023",
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (issue_err.code, issue_err.exit),
+        ("FA-REF-023", fa_journal::exit::SAFETY),
+        "revoked issuer must fail issue_capability BEFORE child STRUCTURE check"
     );
 
     // 7. Maintained-register fast path also observes caller Cx cancellation.

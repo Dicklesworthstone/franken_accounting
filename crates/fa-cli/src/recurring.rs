@@ -108,7 +108,27 @@ fn sweep(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         } else {
             None
         };
-    let mut book = ctx.books.open(args)?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        if let Some(cap) = &user_cap {
+            let system = fa_journal::rows::system_principal(book.context().book_id);
+            if cap.profile() != fa_policy::Profile::System || cap.holder() != system {
+                return Err(Fail::Refusal(fa_journal::Refusal::new(
+                    fa_journal::refusal::code::CAPABILITY,
+                    fa_journal::exit::SAFETY,
+                    format!(
+                        "the sweep runs as the book's System principal {:032x}; this request is principal {:032x} under a {} capability",
+                        system.0,
+                        cap.holder().0,
+                        cap.profile().name()
+                    ),
+                    "plan §5.4 (the sweep runs as the System principal), sod_policy.toml expiry-sweep / reversal-sweep",
+                    "run the sweep from the daemon (its System capability); a person releases a hold with Resolution(Voids) or reverses an entry by hand",
+                )));
+            }
+            book.admit_current(cap)??;
+        }
+        Ok(())
+    })?;
     let capability = match user_cap {
         Some(cap) => cap,
         None => {

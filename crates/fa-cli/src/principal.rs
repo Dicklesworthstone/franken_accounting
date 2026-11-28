@@ -143,7 +143,7 @@ fn key_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         book.admit_current(&capability)??;
         Ok(())
     })?;
-    let chain = book.principal_keys(principal)?;
+    let chain = book.principal_keys(&capability, principal)??;
     // Re-adding a key the chain holds is a retry: it answers with the
     // recorded generation, endorsed as it was.
     let retry = chain.iter().any(|g| g.key.public_key == key.public_key());
@@ -241,7 +241,21 @@ pub(crate) fn detached_approval(ctx: &mut Ctx<'_>, args: &Args) -> Result<bool, 
     }
     let signature = signature.map(decode_approval_signature).transpose()?;
     let capability = ctx.capability(args, &["approve"])?;
-    let mut book = ctx.books.open(args)?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit_base(
+            &capability,
+            &fa_policy::Intent {
+                principal: capability.holder(),
+                trunk: true,
+                op: fa_policy::Op::Approve,
+                book: book.context().book_id,
+                legs: &[],
+            },
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.admit_current(&capability)??;
+        Ok(())
+    })?;
     if prepare {
         let request = book.prepare_approval_signature(&capability, digest)??;
         let body = request.approval.canonical_bytes().map_err(|error| {

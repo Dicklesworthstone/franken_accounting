@@ -1886,7 +1886,22 @@ pub(crate) fn checkpoint_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
     let capability = ctx.capability(args, &[])?;
     fa_policy::require(&capability, Op::Witness, "writing this intent (`witness`)")
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-    let mut book = ctx.books.open(args)?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit(
+            &capability,
+            &fa_policy::Intent {
+                principal: actor,
+                trunk: true,
+                op: Op::Witness,
+                book: book.context().book_id,
+                legs: &[],
+            },
+        )
+        .and_then(|()| fa_policy::admit_direct_write(&capability))
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.admit_current(&capability)??;
+        Ok(())
+    })?;
     let created = book.checkpoint(actor, &capability)??;
     ctx.out.at_book(&book)?;
     let stored = &created.stored;

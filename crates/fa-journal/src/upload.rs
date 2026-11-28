@@ -252,14 +252,14 @@ fn admit_upload<V: asupersync::fs::Vfs + Clone>(
         Ok(kind) => kind,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    if let Err(refusal) = policy::current_at(db, book, capability)? {
+        return Ok(Err(refusal));
+    }
     let source = IntakeSource::Upload {
         principal: capability.holder(),
     };
     if let Err(refusal) = crate::custody::admit_source(&source) {
         return Ok(Err(refusal));
-    }
-    if let Err(denial) = fa_policy::current(capability, db.frontier()?) {
-        return Ok(Err(policy::refusal(&denial)));
     }
     let txn_cx = cx.txn();
     let txn = db.begin(&txn_cx)?;

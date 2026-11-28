@@ -92,7 +92,7 @@ fn carry_forward(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "carrying an engagement's misstatements forward",
         )
     })?;
-    let codes = engagement_codes(&book)?;
+    let codes = engagement_codes(&book, &capability)?;
     let turned_around_sources = qualified_sources(args, "--turned-around-source", &codes)?;
     let corrected_sources = qualified_sources(args, "--corrected-source", &codes)?;
     let date = control_date(args, &book)?;
@@ -234,9 +234,12 @@ fn sources_json(
 
 /// The engagement codes of the book, by vertex: a carry-forward names its
 /// prior engagement by vertex.
-fn engagement_codes(book: &fa::Book) -> Result<BTreeMap<u128, String>, Fail> {
+fn engagement_codes(
+    book: &fa::Book,
+    capability: &fa_policy::Capability,
+) -> Result<BTreeMap<u128, String>, Fail> {
     Ok(book
-        .engagements()?
+        .engagements(capability)??
         .into_iter()
         .map(|e| (e.vid.0, e.profile.engagement))
         .collect())
@@ -734,9 +737,9 @@ fn open(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         report_release_day: report_release,
         capability_commitment: commitment,
     };
-    let opened = book.open_engagement(capability, profile, date, key.as_bytes())??;
+    let opened = book.open_engagement(capability.clone(), profile, date, key.as_bytes())??;
     let view = book
-        .engagement(&engagement)?
+        .engagement(&capability, &engagement)??
         .ok_or_else(|| unknown(&engagement))?;
     ctx.out.at_book(&book)?;
     ctx.out.event(
@@ -773,7 +776,7 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let book = ctx
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let views = book.engagements()?;
+    let views = book.engagements(&cap)??;
     let units = book.context().units.clone();
     ctx.out.at_book(&book)?;
     let human = if views.is_empty() {
@@ -820,7 +823,7 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
     let view = book
-        .engagement(&engagement)?
+        .engagement(&cap, &engagement)??
         .ok_or_else(|| unknown(&engagement))?;
     let units = book.context().units.clone();
     let codes = account_codes(&book)?;
@@ -933,7 +936,7 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let engagements = if view.carry_forwards.is_empty() {
         BTreeMap::new()
     } else {
-        engagement_codes(&book)?
+        engagement_codes(&book, &cap)?
     };
     let carry_forwards = view
         .carry_forwards
@@ -1054,7 +1057,7 @@ fn sud(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
     let view = book
-        .engagement(&engagement)?
+        .engagement(&cap, &engagement)??
         .ok_or_else(|| unknown(&engagement))?;
     let summary = book
         .uncorrected_misstatements(&cap, &engagement)??
@@ -1147,7 +1150,7 @@ fn sud(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         })
         .collect::<Result<Vec<_>, Fail>>()?;
     let codes = if summary.carried_from.is_some() {
-        engagement_codes(&book)?
+        engagement_codes(&book, &cap)?
     } else {
         BTreeMap::new()
     };
@@ -1354,7 +1357,7 @@ fn propose(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     );
     let date = control_date(args, &book)?;
     let proposed = book.propose_adjustment(
-        capability,
+        capability.clone(),
         &engagement,
         effective_date,
         legs,
@@ -1365,6 +1368,7 @@ fn propose(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     emit_proposal(
         &ctx.out,
         &book,
+        &capability,
         &engagement,
         proposed.proposal.ordinal,
         "adjustment_proposed",
@@ -1378,6 +1382,7 @@ fn propose(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 fn emit_proposal(
     out: &Out,
     book: &fa::Book,
+    capability: &fa_policy::Capability,
     engagement: &str,
     ordinal: u32,
     event: &str,
@@ -1386,7 +1391,7 @@ fn emit_proposal(
     already_recorded: bool,
 ) -> Result<(), Fail> {
     let view = book
-        .engagement(engagement)?
+        .engagement(capability, engagement)??
         .ok_or_else(|| unknown(engagement))?;
     let proposal = view
         .proposals
@@ -1512,7 +1517,7 @@ fn decide(ctx: &mut Ctx<'_>, args: &Args, book_it: bool) -> Result<(), Fail> {
     })?;
     let date = control_date(args, &book)?;
     let decided = book.decide_adjustment(
-        capability,
+        capability.clone(),
         &engagement,
         ordinal,
         decision,
@@ -1522,6 +1527,7 @@ fn decide(ctx: &mut Ctx<'_>, args: &Args, book_it: bool) -> Result<(), Fail> {
     emit_proposal(
         &ctx.out,
         &book,
+        &capability,
         &engagement,
         ordinal,
         "adjustment_decided",

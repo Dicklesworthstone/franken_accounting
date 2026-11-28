@@ -2807,8 +2807,8 @@ pub async fn revoke_capability<V: asupersync::fs::Vfs + Clone>(
     ) {
         return Ok(Err(refusal(&d)));
     }
-    if let Err(d) = fa_policy::current(&req.capability, db.frontier()?) {
-        return Ok(Err(refusal(&d)));
+    if let Err(r) = current_at(db, book, &req.capability)? {
+        return Ok(Err(r));
     }
     let proposal = EntryPayload {
         schema_minor: fa_model::entry::EXTENSIONS_MINOR,
@@ -3167,8 +3167,8 @@ pub async fn issue_capability<V: asupersync::fs::Vfs + Clone>(
     if let Err(denial) = fa_policy::admit_direct_write(&req.capability) {
         return Ok(Err(refusal(&denial)));
     }
-    if let Err(d) = fa_policy::current(&req.capability, db.frontier()?) {
-        return Ok(Err(refusal(&d)));
+    if let Err(r) = current_at(db, book, &req.capability)? {
+        return Ok(Err(r));
     }
     let usage = |message: &str| {
         Ok(Err(Refusal::new(

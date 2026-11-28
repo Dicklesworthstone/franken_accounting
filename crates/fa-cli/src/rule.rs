@@ -380,7 +380,22 @@ fn plan_activation(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         str::to_string,
     );
     let capability = ctx.capability(args, &["rule_change"])?;
-    let book = ctx.books.open(args)?;
+    let book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit_class(
+            &capability,
+            &fa_policy::Intent {
+                principal: capability.holder(),
+                trunk: true,
+                op: fa_policy::Op::RuleChange,
+                book: book.context().book_id,
+                legs: &[],
+            },
+            fa_model::EntryClass::POLICY_CONTROL,
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.admit_current(&capability)??;
+        Ok(())
+    })?;
     let plan = book.plan_rule_activation(&capability, &digest, from, key.as_bytes())??;
     let proposal = plan
         .proposal_digest(book.context())
