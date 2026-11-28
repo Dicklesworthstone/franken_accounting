@@ -28555,7 +28555,7 @@ fn consolidate_eliminates_a_groups_intercompany_and_investments_and_allocates_th
     let (code, status) = run(&["certificate", "status", &cert]);
     assert_eq!(code, 0, "{status}");
     assert_eq!(text(&doc(&status), "status"), "Current", "{status}");
-    // Planted: an instant selector cannot be certified by this format.
+    // Without a retained clock observation the instant must refuse.
     let (code, out) = run(&[
         "consolidate",
         "--period",
@@ -28564,7 +28564,8 @@ fn consolidate_eliminates_a_groups_intercompany_and_investments_and_allocates_th
         "2026-03-31T00:00:00Z",
         "--certify",
     ]);
-    assert_ne!(code, 0, "{out}");
+    assert_eq!(code, 3, "{out}");
+    assert_eq!(text(&doc(&out), "refusal_id"), "FA-REF-151");
 
     // A reader can inspect the group, but publishing a certificate needs
     // Produce. The token session confines host files to its working directory.

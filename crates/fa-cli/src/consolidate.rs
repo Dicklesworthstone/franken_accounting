@@ -67,17 +67,18 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
     })?;
     let (known_at, requested_utc_ns) = known_at_flag(args, &book, &ctx.out)?;
     let (group, functional_unit, certificate) = if certify {
-        if requested_utc_ns.is_some() {
-            return Err(usage(
-                "a consolidation certificate binds a recorded sequence; an instant's TimeEvidence is not part of its format",
-                format!(
-                    "use --as-known-at {} to certify this consolidation",
-                    known_at.map_or_else(|| "HEAD".to_string(), |seq| seq.0.to_string())
-                ),
-            ));
-        }
         let certified = if functional {
-            book.certify_functional_consolidation(who, &capability, &period, known_at)??
+            match requested_utc_ns {
+                Some(instant) => book.certify_functional_consolidation_at_instant(
+                    who,
+                    &capability,
+                    &period,
+                    instant,
+                )??,
+                None => {
+                    book.certify_functional_consolidation(who, &capability, &period, known_at)??
+                }
+            }
         } else {
             // Admission precedes loading, and the requested prefix (not merely
             // HEAD) decides whether cold retained native history is required.
@@ -87,7 +88,10 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
             };
             book.read_scope(who, &capability)??
                 .admit_report(&selection, known_at)??;
-            book.certify_report(selection, known_at)??
+            match requested_utc_ns {
+                Some(instant) => book.certify_report_at_instant(selection, instant)??,
+                None => book.certify_report(selection, known_at)??,
+            }
         };
         match certified.report {
             fa::ReportOutput::Consolidation(group) if !functional => {

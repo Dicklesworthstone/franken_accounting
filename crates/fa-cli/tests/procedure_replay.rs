@@ -1058,6 +1058,24 @@ fn declared_consolidation_certifies_shared_account_pairs_and_preserves_legacy_re
         })
         .collect();
 
+    // Two adjacent witness ticks bracket the reports before the role changes.
+    const LOWER: u64 = 1_773_576_000_000_000_000;
+    const REQUESTED: u64 = LOWER + 5_000_000_000;
+    let (lower, upper) = {
+        let runtime = RuntimeBuilder::new().build().unwrap();
+        let root = runtime.request_cx_with_budget(Budget::INFINITE);
+        let witness = Capability::embedded(VId(7), &["witness"]).unwrap();
+        let keys = BookKeys::load(&path.join("book.keys")).unwrap();
+        let mut book = Book::open_dir(&path, keys, Entropy::production()).unwrap();
+        let mut tick = |ns| {
+            runtime
+                .block_on(book.record_tick(&root, ns, true, &witness))
+                .unwrap()
+                .unwrap()
+        };
+        (tick(LOWER), tick(LOWER + 10_000_000_000))
+    };
+
     // With roles assigned, the existing aggregate law handles the remaining
     // 40.00 only. The 125.00 already declared must never be eliminated twice.
     for (account, role) in [
@@ -1082,6 +1100,44 @@ fn declared_consolidation_certifies_shared_account_pairs_and_preserves_legacy_re
             .count(),
         1
     );
+    // Reopen after the changes. Both bases must certify the earlier 40.00
+    // gross, preserve the witness identities, and replay the full robot row.
+    for functional in [false, true] {
+        let file = dir.join(if functional {
+            "functional-instant.cert"
+        } else {
+            "native-instant.cert"
+        });
+        let mut args = vec![
+            "consolidate",
+            "--period",
+            "FY2026-P01",
+            "--as-known-at",
+            "2026-03-15T12:00:05Z",
+            "--certificate-out",
+            file.to_str().unwrap(),
+        ];
+        if functional {
+            args.push("--functional");
+        }
+        let certified = ok(&path, &args);
+        assert_totals(&certified[0], "40.00 USD");
+        let certificate = fa::ReportCertificate::decode(&std::fs::read(&file).unwrap()).unwrap();
+        let time = certificate.time_selection.unwrap();
+        assert_eq!(time.resolution.requested_utc_ns, REQUESTED);
+        assert_eq!(time.lower_entry, lower.entry_ref.vid);
+        assert_eq!(time.upper_entry, Some(upper.entry_ref.vid));
+        assert_eq!(certificate.known_at.0, upper.recorded_at.0 - 1);
+        let retained = format!("C:{}", text(data(&certified[1]), "oid"));
+        assert_eq!(ok(&path, &["replay", &retained])[0], certified[0]);
+        let (exit, stdout, _) = call(
+            &path,
+            &["bundle", "produce", "--certificate", &retained],
+            None,
+        );
+        assert_eq!(exit, 3, "{stdout}");
+        assert!(stdout.contains("FA-REF-126"), "{stdout}");
+    }
     let role_certificate = format!("C:{}", text(data(&with_roles[1]), "oid"));
 
     ok(

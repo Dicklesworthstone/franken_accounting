@@ -1568,6 +1568,21 @@ impl Book {
         )))
     }
 
+    /// Certify a functional consolidation at a retained clock instant,
+    /// including the TimeEvidence used to select its journal prefix.
+    pub fn certify_functional_consolidation_at_instant(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        period: &str,
+        requested_utc_ns: u64,
+    ) -> Outcome<crate::CertifiedReport> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.certify_functional_consolidation_at_instant(
+            &purposes, principal, capability, period, requested_utc_ns,
+        )))
+    }
+
     /// Read journaled native subledgers at one prefix under current authority.
     pub fn native_subledgers(
         &self,

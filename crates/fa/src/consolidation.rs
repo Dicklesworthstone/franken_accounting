@@ -1187,6 +1187,35 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         Ok(result)
     }
 
+    /// Bind the original TimeEvidence observations as well as the resolved
+    /// group report and its functional-currency valuation sources.
+    pub async fn certify_functional_consolidation_at_instant(
+        &mut self,
+        cx: &PurposeContexts,
+        principal: VId,
+        capability: &Capability,
+        period: &str,
+        requested_utc_ns: u64,
+    ) -> Outcome<crate::CertifiedReport> {
+        if let Err(refusal) = self
+            .prepare_functional_report(cx, principal, capability, None, true)
+            .await?
+        {
+            return Ok(Err(refusal));
+        }
+        let result = self.certify_report_at_instant(
+            cx,
+            crate::ReportSelection::DeclaredFunctionalConsolidation {
+                period: period.to_string(),
+            },
+            requested_utc_ns,
+        )?;
+        if let Err(refusal) = self.admit_functional_report(cx, principal, capability, None, true)? {
+            return Ok(Err(refusal));
+        }
+        Ok(result)
+    }
+
     /// Anchor this book as an `AdjustmentLayer` (tax, statutory, or management)
     /// referencing `parent_book_id` at committed sequence `parent_known_at`
     /// (plan §12.2, bead `fa-259c`). Re-anchoring to a higher `parent_known_at`
