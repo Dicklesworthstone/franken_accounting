@@ -591,7 +591,14 @@ pub(super) fn commit(ctx: &mut Ctx<'_>, args: &Args, plan: BatchPlan) -> Result<
         .map(|entry| entry.proposal.class)
         .collect();
     let capability = ctx.capability(args, &["post"])?;
-    let mut book = ctx.books.open(args)?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        fa_policy::require(&capability, fa_policy::Op::Post, "committing a batch plan")
+            .and_then(|()| fa_policy::scope(&capability, book.context().book_id))
+            .and_then(|()| fa_policy::admit_direct_write(&capability))
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.admit_current(&capability)??;
+        Ok(())
+    })?;
     let posted = match book.commit_batch_plan(plan.clone(), &capability)? {
         Ok(posted) => posted,
         Err(refusal) if refusal.code == fa_journal::refusal::code::PLAN_INVALIDATED => {

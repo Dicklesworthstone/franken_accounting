@@ -498,7 +498,7 @@ fn parse_document(text: &str) -> Result<ProducedDocument, Fail> {
 
 /// `--withhold <oid>` (repeatable) and `--privilege <file.json>`: the
 /// documents withheld in full and each claim's metadata.
-fn parse_claims(ctx: &Ctx<'_>, args: &Args) -> Result<fa::PrivilegeClaims, Fail> {
+fn parse_claims(files: &crate::cli::Files, args: &Args) -> Result<fa::PrivilegeClaims, Fail> {
     let mut claims = fa::PrivilegeClaims::default();
     for text in args.flag_all("--withhold") {
         claims
@@ -508,7 +508,7 @@ fn parse_claims(ctx: &Ctx<'_>, args: &Args) -> Result<fa::PrivilegeClaims, Fail>
     let Some(path) = one_flag(args, "--privilege", PRODUCE_EXAMPLE)? else {
         return Ok(claims);
     };
-    let text = ctx.files.read_text(path)?;
+    let text = files.read_text(path)?;
     let doc = crate::cli::parse_json(path, &text)?;
     let bad = |what: String| usage(format!("--privilege {path}: {what}"), PRIVILEGE_EXAMPLE);
     let Json::Arr(rows) = doc else {
@@ -644,7 +644,6 @@ pub(crate) fn produce_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .unwrap_or(fa::DEFAULT_PRODUCTION_VOLUME)
         .to_string();
     let explicit_key = one_flag(args, "--key", PRODUCE_EXAMPLE)?.map(str::to_string);
-    let claims = parse_claims(ctx, args)?;
     let principal = ctx.principal(args);
     let capability = ctx.capability(args, &["read", "produce"])?;
     let mut book = ctx.books.open_admitted(args, |book| {
@@ -655,6 +654,7 @@ pub(crate) fn produce_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         book.admit_current(&capability)??;
         Ok(())
     })?;
+    let claims = parse_claims(&ctx.files, args)?;
     let target = ctx.files.resolve(out);
     if target.exists() {
         return Err(usage(

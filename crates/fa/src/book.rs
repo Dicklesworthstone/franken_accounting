@@ -5702,13 +5702,60 @@ impl Book {
     }
 
     /// Evaluate a `RegisterEquals` balance assertion for `key` at `known_at`
-    /// (head when `None`; plan §9.4).
+    /// (head when `None`; plan §9.4). Admits whole-book `Read` at `known_at`
+    /// or current trunk `Reconcile` authority covering `known_at`.
     pub fn evaluate_register_equals(
         &self,
+        capability: &fa_policy::Capability,
         key: &fa_registers::EntityCellKey,
         known_at: Option<CommitSeq>,
-    ) -> Result<fa_registers::RegisterEquals, BookError> {
-        with_store!(&self.store, core => core.evaluate_register_equals(&self.purposes(), key, known_at))
+    ) -> Outcome<fa_registers::RegisterEquals> {
+        let purposes = match self.read_scope_in(&self.root, capability.holder(), capability)? {
+            Ok(scope) => match scope.admit_whole_book(known_at)? {
+                Ok(_) => scope.purposes,
+                Err(read_refusal) => match self.admit_reconcile_whole_book(capability, known_at)? {
+                    Ok(purposes) => purposes,
+                    Err(_) => return Ok(Err(read_refusal)),
+                },
+            },
+            Err(read_refusal) => match self.admit_reconcile_whole_book(capability, known_at)? {
+                Ok(purposes) => purposes,
+                Err(reconcile_refusal) => {
+                    if fa_journal::attestation::admit_reconciler(capability, self.context().book_id)
+                        .is_ok()
+                    {
+                        return Ok(Err(reconcile_refusal));
+                    }
+                    return Ok(Err(read_refusal));
+                }
+            },
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.evaluate_register_equals(&purposes, key, known_at))?,
+        ))
+    }
+
+    fn admit_reconcile_whole_book(
+        &self,
+        capability: &fa_policy::Capability,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<fgdb_types::PurposeContexts> {
+        if let Err(refusal) =
+            fa_journal::attestation::admit_reconciler(capability, self.context().book_id)
+        {
+            return Ok(Err(refusal));
+        }
+        let mut reach = fa_policy::Reach::whole_book(true);
+        if let Some(seq) = known_at {
+            reach.observes = fa_policy::Observes::At(seq);
+        }
+        if let Err(denial) = fa_policy::reach(capability, &reach, None) {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        match self.admit_current(capability)? {
+            Ok(()) => Ok(Ok(self.purposes())),
+            Err(refusal) => Ok(Err(refusal)),
+        }
     }
 
     /// Record `claim` as an immutable `RegisterEquals` attestation resting on
@@ -5737,18 +5784,17 @@ impl Book {
     ) -> Outcome<Option<bool>> {
         let purposes = match self.admit_whole_book_read(&self.root, capability)? {
             Ok(scope) => scope.purposes,
-            Err(read_refusal) => {
-                if fa_journal::attestation::admit_reconciler(capability, self.context().book_id)
-                    .is_ok()
-                {
-                    match self.admit_current(capability)? {
-                        Ok(()) => self.purposes(),
-                        Err(refusal) => return Ok(Err(refusal)),
+            Err(read_refusal) => match self.admit_reconcile_whole_book(capability, None)? {
+                Ok(purposes) => purposes,
+                Err(reconcile_refusal) => {
+                    if fa_journal::attestation::admit_reconciler(capability, self.context().book_id)
+                        .is_ok()
+                    {
+                        return Ok(Err(reconcile_refusal));
                     }
-                } else {
                     return Ok(Err(read_refusal));
                 }
-            }
+            },
         };
         Ok(Ok(
             with_store!(&self.store, core => core.assertion_holds(&purposes, vid))?,

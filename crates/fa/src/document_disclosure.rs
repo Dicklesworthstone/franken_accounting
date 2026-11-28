@@ -50,13 +50,12 @@ fn export_refusal(error: DisclosureExportError) -> Refusal {
     )
 }
 
-fn preflight(book: Id128, capability: &Capability, requested: &[u64]) -> Result<(), Refusal> {
+fn preflight_authority(book: Id128, capability: &Capability) -> Result<(), Refusal> {
     fa_policy::admit_read(capability, capability.holder(), book)
         .and_then(|()| {
             fa_policy::require(capability, Op::Produce, "exporting document disclosures")
         })
-        .map_err(|denial| fa_journal::policy::refusal(&denial))?;
-    disclosure::validate_request(requested).map_err(export_refusal)
+        .map_err(|denial| fa_journal::policy::refusal(&denial))
 }
 
 fn finish(
@@ -146,7 +145,14 @@ impl Book {
         requested_chunks: &[u64],
     ) -> Outcome<DocumentDisclosureArtifact> {
         let book = self.context().book_id;
-        if let Err(refusal) = preflight(book, capability, requested_chunks) {
+        if let Err(refusal) = preflight_authority(book, capability) {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = self.admit_current(capability)? {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = disclosure::validate_request(requested_chunks).map_err(export_refusal)
+        {
             return Ok(Err(refusal));
         }
         // Never use add_document/fetch_document or caller-selected contracts.
@@ -160,9 +166,10 @@ impl Book {
 
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     /// The same protected export on the caller's runtime/filesystem. Read and
-    /// produce admission precedes request inspection and storage observation.
-    /// Cancellation is checked before reading and before/after encoding; no
-    /// new runtime, detached task, view derivation or publication is introduced.
+    /// produce admission (including expiry and revocation) precedes request
+    /// inspection and storage observation. Cancellation is checked before
+    /// reading and before/after encoding; no new runtime, detached task, view
+    /// derivation or publication is introduced.
     pub async fn export_document_disclosure(
         &mut self,
         cx: &PurposeContexts,
@@ -171,11 +178,20 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         requested_chunks: &[u64],
     ) -> Outcome<DocumentDisclosureArtifact> {
         let book = self.context().book_id;
-        if let Err(refusal) = preflight(book, capability, requested_chunks) {
+        if let Err(refusal) = preflight_authority(book, capability) {
             return Ok(Err(refusal));
         }
         let query = cx.query();
         query.checkpoint().map_err(BookError::Context)?;
+        if let Err(refusal) = self.query(cx, |db, book_ctx| {
+            Ok(fa_journal::policy::current_at(db, book_ctx, capability)?.map(|_| ()))
+        })? {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = disclosure::validate_request(requested_chunks).map_err(export_refusal)
+        {
+            return Ok(Err(refusal));
+        }
         let read = match self.read_document_for(cx, capability, document).await? {
             Ok(read) => read,
             Err(refusal) => return Ok(Err(refusal)),
@@ -359,6 +375,15 @@ mod tests {
             h.export(&expired, &[0]).unwrap().unwrap_err().code,
             "FA-REF-014"
         );
+        // Expiry precedes request-shape inspection (empty or unsorted chunk lists).
+        assert_eq!(
+            h.export(&expired, &[]).unwrap().unwrap_err().code,
+            "FA-REF-014"
+        );
+        assert_eq!(
+            h.export(&expired, &[2, 1]).unwrap().unwrap_err().code,
+            "FA-REF-014"
+        );
         assert_eq!(h.head(), head);
         let cx = h.cx();
         let context = h.book.context().clone();
@@ -381,6 +406,15 @@ mod tests {
         let head = h.head();
         assert_eq!(
             h.export(&reader, &[0]).unwrap().unwrap_err().code,
+            "FA-REF-023"
+        );
+        // Revocation precedes request-shape inspection (empty or unsorted chunk lists).
+        assert_eq!(
+            h.export(&reader, &[]).unwrap().unwrap_err().code,
+            "FA-REF-023"
+        );
+        assert_eq!(
+            h.export(&reader, &[2, 1]).unwrap().unwrap_err().code,
             "FA-REF-023"
         );
         assert_eq!(h.head(), head);

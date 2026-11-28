@@ -214,12 +214,12 @@ fn accounts_line(rule: &CompiledRule) -> String {
 /// `fa rule check <rule-file|->`.
 fn check(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let path = source(args, CHECK)?;
-    let text = ctx.files.read_text(path)?;
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read"])?;
     let book = ctx
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
+    let text = ctx.files.read_text(path)?;
     let rule = compile_rule(book.context(), &text).map_err(Fail::Refusal)?;
     let mut fields = rule_fields(&rule);
     fields.push((
@@ -246,13 +246,13 @@ fn check(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 /// `fa rule propose <rule-file|-> [--key K]`.
 fn propose(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let path = source(args, PROPOSE)?;
-    let text = ctx.files.read_text(path)?;
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["rule_change"])?;
     let mut book = ctx.books.open_admitted(args, |book| {
         book.admit_rule_change(who, &cap)??;
         Ok(())
     })?;
+    let text = ctx.files.read_text(path)?;
     // The default key is the source's own digest (64 hex digits, within the
     // key bound), so proposing the same text again is a retry.
     let key = args.flag("--key").map_or_else(
@@ -1062,9 +1062,9 @@ fn eval(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ));
         }
     };
-    let text = match from_journal {
+    let rule_path = match from_journal {
         Some(_) => None,
-        None => Some(ctx.files.read_text(source(args, EVAL)?)?),
+        None => Some(source(args, EVAL)?),
     };
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read"])?;
@@ -1076,6 +1076,10 @@ fn eval(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         selected = Some(book.rea_snapshot(Some(seq))?);
         Ok(())
     })?;
+    let text = match rule_path {
+        Some(path) => Some(ctx.files.read_text(path)?),
+        None => None,
+    };
     let rea = selected.ok_or_else(|| Fail::Internal("event snapshot is missing".into()))?;
     let rule = match (&text, from_journal) {
         (Some(text), _) => compile_rule(book.context(), text).map_err(Fail::Refusal)?,
@@ -1200,9 +1204,9 @@ fn backtest(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             BACKTEST,
         ));
     }
-    let text = match from_journal {
+    let rule_path = match from_journal {
         Some(_) => None,
-        None => Some(ctx.files.read_text(source(args, BACKTEST)?)?),
+        None => Some(source(args, BACKTEST)?),
     };
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read"])?;
@@ -1214,6 +1218,10 @@ fn backtest(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         selected = Some(book.rea_snapshot(Some(seq))?);
         Ok(())
     })?;
+    let text = match rule_path {
+        Some(path) => Some(ctx.files.read_text(path)?),
+        None => None,
+    };
     let rea = selected.ok_or_else(|| Fail::Internal("event snapshot is missing".into()))?;
     let held = |digest: &[u8; 32]| -> Result<CompiledRule, Fail> {
         let (_, version) = book.rule_version(digest, Some(rea.known_at), &cap)??;
@@ -1462,6 +1470,17 @@ fn test(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if corpus.is_empty() {
         return Err(usage("rule test needs --golden <file|dir>", TEST));
     }
+    let rule_path = match from_journal {
+        Some(_) => None,
+        None => Some(source(args, TEST)?),
+    };
+    let who = ctx.principal(args);
+    let cap = ctx.capability(args, &["read"])?;
+    let book = ctx.books.open_admitted(args, |book| {
+        let scope = book.read_scope(who, &cap)??;
+        let _admitted = scope.admit_whole_book(None)??;
+        Ok(())
+    })?;
     let mut cases = Vec::new();
     for path in &corpus {
         let resolved = ctx.files.resolve(path);
@@ -1493,17 +1512,10 @@ fn test(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             GOLDEN,
         ));
     }
-    let text = match from_journal {
-        Some(_) => None,
-        None => Some(ctx.files.read_text(source(args, TEST)?)?),
+    let text = match rule_path {
+        Some(path) => Some(ctx.files.read_text(path)?),
+        None => None,
     };
-    let who = ctx.principal(args);
-    let cap = ctx.capability(args, &["read"])?;
-    let book = ctx.books.open_admitted(args, |book| {
-        let scope = book.read_scope(who, &cap)??;
-        let _admitted = scope.admit_whole_book(None)??;
-        Ok(())
-    })?;
     let rule = match (&text, from_journal) {
         (Some(text), _) => compile_rule(book.context(), text).map_err(Fail::Refusal)?,
         (None, Some(digest)) => {

@@ -76,11 +76,16 @@ pub(crate) fn admit_read(book: &fa::Book, who: VId, cap: &fa::Capability) -> Res
 
 /// The one JSON object an `add` reads, with its fields checked against
 /// `allowed` so a misspelled field is a usage error, never ignored.
-fn read_object(ctx: &Ctx<'_>, args: &Args, allowed: &[&str], example: &str) -> Result<Json, Fail> {
+fn read_object(
+    files: &crate::cli::Files,
+    args: &Args,
+    allowed: &[&str],
+    example: &str,
+) -> Result<Json, Fail> {
     let [_, _, path] = args.positional.as_slice() else {
         return Err(usage("add needs one JSON file (or - for stdin)", example));
     };
-    let doc = parse_json(path, &ctx.files.read_text(path)?)?;
+    let doc = parse_json(path, &files.read_text(path)?)?;
     let Json::Obj(fields) = &doc else {
         return Err(usage(format!("{path} must be one JSON object"), example));
     };
@@ -246,8 +251,17 @@ fn emit_recorded(
 
 fn party_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     const FIX: &str = "{\"code\": \"V-17\", \"kind\": \"Vendor\", \"name\": \"Acme Supplies\", \"identifiers\": {\"ein\": \"12-3456789\"}, \"external_ids\": [{\"system\": \"qbo\", \"id\": \"55\"}]}";
+    if args.positional.len() != 3 {
+        return Err(usage("add needs one JSON file (or - for stdin)", FIX));
+    }
+    let who = ctx.principal(args);
+    let capability = ctx.capability(args, &["schema_change"])?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        book.admit_rea_change(who, &capability)??;
+        Ok(())
+    })?;
     let doc = read_object(
-        ctx,
+        &ctx.files,
         args,
         &["code", "kind", "name", "identifiers", "external_ids"],
         FIX,
@@ -272,12 +286,6 @@ fn party_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let key = args
         .flag("--key")
         .map_or_else(|| format!("party:{code}"), str::to_string);
-    let who = ctx.principal(args);
-    let capability = ctx.capability(args, &["schema_change"])?;
-    let mut book = ctx.books.open_admitted(args, |book| {
-        book.admit_rea_change(who, &capability)??;
-        Ok(())
-    })?;
     let mut sealed = Vec::with_capacity(identifiers.len());
     for (field, value) in &identifiers {
         sealed.push((field.clone(), book.seal_text(value)?));
@@ -296,8 +304,17 @@ fn party_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 
 fn instrument_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     const FIX: &str = "{\"code\": \"BA-1\", \"name\": \"Operating account\", \"kind\": \"BankAccount\", \"unit\": \"USD\", \"held_at\": \"BANK-1\", \"mirrors\": \"1000\"}";
+    if args.positional.len() != 3 {
+        return Err(usage("add needs one JSON file (or - for stdin)", FIX));
+    }
+    let who = ctx.principal(args);
+    let capability = ctx.capability(args, &["schema_change"])?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        book.admit_rea_change(who, &capability)??;
+        Ok(())
+    })?;
     let doc = read_object(
-        ctx,
+        &ctx.files,
         args,
         &[
             "code",
@@ -316,12 +333,6 @@ fn instrument_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let unit_code = required(&doc, "unit", FIX)?;
     let held_at = required(&doc, "held_at", FIX)?;
     let mirrors = required(&doc, "mirrors", FIX)?;
-    let who = ctx.principal(args);
-    let capability = ctx.capability(args, &["schema_change"])?;
-    let mut book = ctx.books.open_admitted(args, |book| {
-        book.admit_rea_change(who, &capability)??;
-        Ok(())
-    })?;
     let book_id = book.context().book_id;
     let unit = book.context().units.lookup(unit_code).ok_or_else(|| {
         usage(
@@ -361,8 +372,17 @@ fn instrument_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 /// from `valid_from`. The kernel judges the set as a whole.
 fn instrument_profile(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     const FIX: &str = "{\"instrument\": \"DEP-1001\", \"capacity\": \"JNT\", \"product\": \"MMDA\", \"primary\": \"CUST-001\", \"interest_account\": \"2101\", \"valid_from\": \"2026-01-01\", \"participants\": [{\"party\": \"CUST-001\", \"role\": \"owner\", \"ownership_bps\": 5000}, {\"party\": \"CUST-002\", \"role\": \"owner\", \"ownership_bps\": 5000}]}";
+    if args.positional.len() != 3 {
+        return Err(usage("add needs one JSON file (or - for stdin)", FIX));
+    }
+    let who = ctx.principal(args);
+    let capability = ctx.capability(args, &["schema_change"])?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        book.admit_rea_change(who, &capability)??;
+        Ok(())
+    })?;
     let doc = read_object(
-        ctx,
+        &ctx.files,
         args,
         &[
             "instrument",
@@ -407,12 +427,6 @@ fn instrument_profile(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let Some(rows) = doc.get("participants").and_then(Json::as_arr) else {
         return Err(usage("`participants` is a list of objects", FIX));
     };
-    let who = ctx.principal(args);
-    let capability = ctx.capability(args, &["schema_change"])?;
-    let mut book = ctx.books.open_admitted(args, |book| {
-        book.admit_rea_change(who, &capability)??;
-        Ok(())
-    })?;
     let book_id = book.context().book_id;
     let count = |row: &Json, field: &str| -> Result<u32, Fail> {
         match row.get(field) {
@@ -806,8 +820,17 @@ fn optional_date(doc: &Json, field: &str, example: &str) -> Result<Option<DateDa
 /// under its declared name; any other code is a new legal entity.
 fn entity_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     const FIX: &str = "{\"code\": \"ACME-DE\", \"name\": \"Acme GmbH\", \"jurisdiction\": \"DE\", \"functional_unit\": \"USD\", \"formed\": \"2019-04-01\", \"external_ids\": [{\"system\": \"lei\", \"id\": \"5299001ABCDEF\"}]}";
+    if args.positional.len() != 3 {
+        return Err(usage("add needs one JSON file (or - for stdin)", FIX));
+    }
+    let who = ctx.principal(args);
+    let capability = ctx.capability(args, &["schema_change"])?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        book.admit_rea_change(who, &capability)??;
+        Ok(())
+    })?;
     let doc = read_object(
-        ctx,
+        &ctx.files,
         args,
         &[
             "code",
@@ -830,12 +853,6 @@ fn entity_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let key = args
         .flag("--key")
         .map_or_else(|| format!("entity:{code}"), str::to_string);
-    let who = ctx.principal(args);
-    let capability = ctx.capability(args, &["schema_change"])?;
-    let mut book = ctx.books.open_admitted(args, |book| {
-        book.admit_rea_change(who, &capability)??;
-        Ok(())
-    })?;
     let functional_unit = book.context().units.lookup(unit_code).ok_or_else(|| {
         usage(
             format!("unknown unit `{unit_code}`"),

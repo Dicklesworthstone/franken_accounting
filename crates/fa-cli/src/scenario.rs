@@ -30,6 +30,24 @@ pub(crate) fn scenario_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         Some("run") => {
             let name = scenario_name(args, "run")?.to_string();
             let path = args.require("--intent", "entry.json (or - for stdin)")?;
+            let capability = ctx.capability(args, &["post"])?;
+            fa_policy::require(
+                &capability,
+                fa_policy::Op::Post,
+                "running an intent in a scenario",
+            )
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            if let Some(classes) = capability.classes()
+                && !classes.contains(&fa_model::EntryClass::SCENARIO_CONTROL)
+            {
+                return Err(Fail::Refusal(fa_journal::policy::refusal(
+                    &fa_policy::Denial::OutOfScope {
+                        caveat: "classes",
+                        value: "ScenarioControl".into(),
+                    },
+                )));
+            }
+            ctx.books.admit_current_before_input(args, &capability)?;
             let text = ctx.files.read_text(path)?;
             let doc = parse_json(path, &text)?;
             plan_document_into_scenario(ctx, args, &name, None, &doc)

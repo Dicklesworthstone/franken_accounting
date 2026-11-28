@@ -2345,7 +2345,7 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 period,
                 entity,
             };
-            let claim = book.evaluate_register_equals(&cell, known_at)?;
+            let claim = book.evaluate_register_equals(&capability, &cell, known_at)??;
             crate::principal::sign_with(&mut book, key);
             record_register_equals(&ctx.out, &mut book, &capability, &claim, evidence)
         }
@@ -2448,12 +2448,14 @@ pub(crate) fn assert_balance_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), F
     let entity = args.flag("--entity").map(str::to_string);
     let known_at = head_or_seq(args)?;
     let evidence = sorted_evidence(args)?;
-    let key = crate::principal::load_principal_key(ctx, args, "--sign-key")?;
+    let routed = ctx.routed_through_daemon();
     let capability = ctx.capability(args, &["reconcile"])?;
-    // Admitted before the balance is parsed or the cell evaluated.
+    // Admitted before the key file is read, the balance is parsed, or the cell evaluated.
     let mut book = ctx
         .books
         .open_admitted(args, |book| admit_reconciler(book, &capability))?;
+    let key =
+        crate::principal::load_principal_key_from_files(&ctx.files, routed, args, "--sign-key")?;
     let balance = fa_money::Amount::parse(balance_text, &book.context().units)
         .map_err(|e| usage(format!("--balance `{balance_text}`: {e}"), FIX))?;
     let cell = fa::EntityCellKey {
@@ -2462,7 +2464,7 @@ pub(crate) fn assert_balance_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), F
         period,
         entity,
     };
-    let mut claim = book.evaluate_register_equals(&cell, known_at)?;
+    let mut claim = book.evaluate_register_equals(&capability, &cell, known_at)??;
     claim.amount = balance;
     crate::principal::sign_with(&mut book, key);
     record_register_equals(&ctx.out, &mut book, &capability, &claim, evidence)

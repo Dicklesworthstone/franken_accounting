@@ -92,7 +92,6 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "due_holds",
     "due_reversals",
     "effective_date_aging",
-    "evaluate_register_equals",
     "explain_balance",
     "explain_entry_evidence",
     "explain_entry_lineage",

@@ -827,6 +827,15 @@ fn recon_post(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )),
     };
     let intent_path = args.require("--intent", "<file|->")?;
+    let pre_cap = ctx.capability(args, &["post"])?;
+    fa_policy::require(
+        &pre_cap,
+        fa_policy::Op::Post,
+        "posting an adjustment-layer entry",
+    )
+    .and_then(|()| fa_policy::admit_direct_write(&pre_cap))
+    .map_err(|d| Fail::Refusal(fa_journal::policy::refusal(&d)))?;
+    ctx.books.admit_current_before_input(args, &pre_cap)?;
     let text = ctx.files.read_text(intent_path)?;
     let doc = crate::json::parse(&text)
         .map_err(|e| usage(format!("{intent_path}: {e}"), RECON_POST_EXAMPLE))?;

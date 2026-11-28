@@ -3221,6 +3221,181 @@ fn read_only_cli_commands_refuse_unauthorized_tokens_before_observation() -> std
             "sweep now (post_only)",
             vec!["--token", &post_only, "sweep", "now", "--json"],
         ),
+        // Wave 12 pre-file-read & zero-coordinate-leak regressions: every command
+        // receives an existing relative garbage file (`bogus_rel`) that fails with
+        // exit 2 if read/parsed before capability admission.
+        (
+            "bank reconcile --sign-key (post_only)",
+            vec![
+                "--token",
+                &post_only,
+                "bank",
+                "reconcile",
+                "--import",
+                missing_oid,
+                "--source-known-at",
+                "1",
+                "--sign-key",
+                bogus_rel,
+                "--json",
+            ],
+        ),
+        (
+            "principal key add --sign-key (reader)",
+            vec![
+                "--token",
+                &reader,
+                "principal",
+                "key",
+                "add",
+                "--sign-key",
+                bogus_rel,
+                "--json",
+            ],
+        ),
+        (
+            "assert-balance --sign-key (reader)",
+            vec![
+                "--token",
+                &reader,
+                "assert-balance",
+                "--account",
+                "1000",
+                "--period",
+                "FY2026-P01",
+                "--balance",
+                "0.00 USD",
+                "--sign-key",
+                bogus_rel,
+                "--json",
+            ],
+        ),
+        (
+            "statement lint --file (post_only)",
+            vec![
+                "--token",
+                &post_only,
+                "statement",
+                "lint",
+                "--file",
+                bogus_rel,
+                "--json",
+            ],
+        ),
+        (
+            "statement define --file (reader)",
+            vec![
+                "--token",
+                &reader,
+                "statement",
+                "define",
+                "--file",
+                bogus_rel,
+                "--from",
+                "2026-01-01",
+                "--key",
+                "stmt-k1",
+                "--json",
+            ],
+        ),
+        (
+            "statement activate --plan (revoked)",
+            vec![
+                "--token",
+                &revoked_controls,
+                "statement",
+                "activate",
+                "--plan",
+                bogus_rel,
+                "--json",
+            ],
+        ),
+        (
+            "rule check (post_only)",
+            vec!["--token", &post_only, "rule", "check", bogus_rel, "--json"],
+        ),
+        (
+            "rule propose (reader)",
+            vec!["--token", &reader, "rule", "propose", bogus_rel, "--json"],
+        ),
+        (
+            "rule eval (post_only)",
+            vec![
+                "--token", &post_only, "rule", "eval", bogus_rel, "--event", "e1", "--json",
+            ],
+        ),
+        (
+            "rule backtest (post_only)",
+            vec![
+                "--token", &post_only, "rule", "backtest", bogus_rel, "--json",
+            ],
+        ),
+        (
+            "rule test --golden (post_only)",
+            vec![
+                "--token", &post_only, "rule", "test", bogus_rel, "--golden", bogus_rel, "--json",
+            ],
+        ),
+        (
+            "produce --privilege (reader)",
+            vec![
+                "--token",
+                &reader,
+                "produce",
+                "--matter",
+                "M1",
+                "--document",
+                &doc_oid,
+                "--privilege",
+                bogus_rel,
+                "--out",
+                "fresh-prod-dir",
+                "--json",
+            ],
+        ),
+        (
+            "party add (reader)",
+            vec!["--token", &reader, "party", "add", bogus_rel, "--json"],
+        ),
+        (
+            "instrument add (reader)",
+            vec!["--token", &reader, "instrument", "add", bogus_rel, "--json"],
+        ),
+        (
+            "instrument profile (reader)",
+            vec![
+                "--token",
+                &reader,
+                "instrument",
+                "profile",
+                bogus_rel,
+                "--json",
+            ],
+        ),
+        (
+            "entity add (reader)",
+            vec!["--token", &reader, "entity", "add", bogus_rel, "--json"],
+        ),
+        (
+            "scenario run --intent (reader)",
+            vec![
+                "--token", &reader, "scenario", "run", "s1", "--intent", bogus_rel, "--json",
+            ],
+        ),
+        (
+            "recon post --intent (reader)",
+            vec![
+                "--token",
+                &reader,
+                "recon",
+                "post",
+                "--reason-code",
+                "M1-PERM-MEALS",
+                "--intent",
+                bogus_rel,
+                "--json",
+            ],
+        ),
     ];
     for (label, argv) in no_coord_cases {
         let (code, out, err) = fa_in_dir(&book, &dir, &argv);

@@ -62,12 +62,15 @@ fn options(args: &Args, allowed: &[&str], switches: &[&str], example: &str) -> R
     Ok(())
 }
 
-fn file_definition(ctx: &Ctx<'_>, args: &Args) -> Result<CustomStatementDefinition, Fail> {
+fn file_definition(
+    files: &crate::cli::Files,
+    args: &Args,
+) -> Result<CustomStatementDefinition, Fail> {
     let path = args.require(
         "--file",
         "a custom statement TOML file, or - for inline source",
     )?;
-    let source = ctx.files.read_text(path)?;
+    let source = files.read_text(path)?;
     CustomStatementDefinition::from_toml(&source).map_err(|error| {
         usage(
             format!("statement definition: {error}"),
@@ -116,12 +119,16 @@ fn lint(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         &[],
         EXAMPLE,
     )?;
-    let definition = file_definition(ctx, args)?;
+    let _path = args.require(
+        "--file",
+        "a custom statement TOML file, or - for inline source",
+    )?;
     let cap = ctx.capability(args, &["read"])?;
     let who = ctx.principal(args);
     let mut book = ctx
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
+    let definition = file_definition(&ctx.files, args)?;
     let (known_at, _) = known_at_read_flag(args, &book, &ctx.out, &cap)?;
     crate::cli::prepare_native_certificate_history(&mut book, &cap, known_at)?;
     let at = known_at.unwrap_or(book.head()?);
@@ -138,7 +145,10 @@ fn define(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         &["--dry-run"],
         DEFINE,
     )?;
-    let definition = file_definition(ctx, args)?;
+    let _path = args.require(
+        "--file",
+        "a custom statement TOML file, or - for inline source",
+    )?;
     let from = args.require("--from", "the civil date the layout takes effect")?;
     let from = DateDay::parse(from).map_err(|e| usage(format!("--from: {e:?}"), DEFINE))?;
     let key = args.require("--key", "a stable activation intent key")?;
@@ -148,6 +158,7 @@ fn define(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         book.admit_rule_change(who, &cap)??;
         Ok(())
     })?;
+    let definition = file_definition(&ctx.files, args)?;
     let plan = book.plan_statement_definition(&cap, definition, from, key.as_bytes())??;
     let digest = plan
         .proposal_digest()
@@ -190,6 +201,12 @@ fn activate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ));
         }
     };
+    let cap = ctx.capability(args, &["rule_change"])?;
+    let who = ctx.principal(args);
+    let mut book = ctx.books.open_admitted(args, |book| {
+        book.admit_rule_change(who, &cap)??;
+        Ok(())
+    })?;
     let bytes = crate::cli::read_plan_bytes(
         &ctx.files,
         path,
@@ -198,12 +215,6 @@ fn activate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     )?;
     let plan = fa::statement_definition::StatementDefinitionPlan::decode(&bytes)
         .map_err(|e| usage(format!("invalid statement activation review: {e}"), DEFINE))?;
-    let cap = ctx.capability(args, &["rule_change"])?;
-    let who = ctx.principal(args);
-    let mut book = ctx.books.open_admitted(args, |book| {
-        book.admit_rule_change(who, &cap)??;
-        Ok(())
-    })?;
     let digest = plan
         .proposal_digest()
         .map_err(|e| Fail::Internal(format!("statement activation digest: {e}")))?;

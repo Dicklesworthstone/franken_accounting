@@ -122,9 +122,13 @@ fn key_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ADD_EXAMPLE,
         ));
     }
-    let key = load_principal_key(ctx, args, "--sign-key")?
-        .ok_or_else(|| usage("principal key add needs --sign-key <key file>", ADD_EXAMPLE))?;
-    let endorse = load_principal_key(ctx, args, "--endorse-key")?;
+    if args.flag("--sign-key").is_none() {
+        return Err(usage(
+            "principal key add needs --sign-key <key file>",
+            ADD_EXAMPLE,
+        ));
+    }
+    let routed = ctx.routed_through_daemon();
     let capability = ctx.capability(args, &["approve"])?;
     let principal = capability.holder();
     let mut book = ctx.books.open_admitted(args, |book| {
@@ -143,6 +147,9 @@ fn key_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         book.admit_current(&capability)??;
         Ok(())
     })?;
+    let key = load_principal_key_from_files(&ctx.files, routed, args, "--sign-key")?
+        .ok_or_else(|| usage("principal key add needs --sign-key <key file>", ADD_EXAMPLE))?;
+    let endorse = load_principal_key_from_files(&ctx.files, routed, args, "--endorse-key")?;
     let chain = book.principal_keys(&capability, principal)??;
     // Re-adding a key the chain holds is a retry: it answers with the
     // recorded generation, endorsed as it was.

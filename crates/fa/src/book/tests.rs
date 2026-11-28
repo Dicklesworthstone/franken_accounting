@@ -12907,7 +12907,7 @@ fn sync_reads_require_capability_and_context() {
     .unwrap();
     let issue_err = book
         .issue_capability(
-            revocable_issuer,
+            revocable_issuer.clone(),
             unbound_child,
             jan_10,
             b"",
@@ -12920,6 +12920,109 @@ fn sync_reads_require_capability_and_context() {
         ("FA-REF-023", fa_journal::exit::SAFETY),
         "revoked issuer must fail issue_capability BEFORE child STRUCTURE check"
     );
+
+    // 6. Wave 12 capability ratchet: `Book::evaluate_register_equals` and
+    //    `Book::assertion_holds` enforce Read or whole-book trunk Reconcile
+    //    (refusing missing op, Agent, scoped Reconcile, and revoked tokens).
+    let eval_cell = fa_registers::EntityCellKey {
+        account: cash,
+        unit_id: usd.0,
+        period: "FY2026-P01".into(),
+        entity: None,
+    };
+    let agent_reconcile = fa_policy::Capability::new(
+        VId(923),
+        fa_policy::Profile::Agent,
+        &[fa_policy::Op::Reconcile],
+        principal,
+    )
+    .unwrap();
+    let scoped_reconcile = Capability::embedded(principal, &["reconcile"])
+        .unwrap()
+        .for_periods(&["FY2026-P01"])
+        .unwrap();
+    let reconcile_only = Capability::embedded(principal, &["reconcile"]).unwrap();
+    let reconcile_issuer =
+        Capability::embedded(VId(924), &["issue_capability", "reconcile"]).unwrap();
+    let revocable_reconcile = fa_policy::Capability::new(
+        VId(925),
+        fa_policy::Profile::Human,
+        &[fa_policy::Op::Reconcile],
+        reconcile_issuer.holder(),
+    )
+    .unwrap()
+    .for_books(&[book.context().book_id])
+    .unwrap()
+    .holder_bound(fa_policy::possession_digest(&[0x96; 32]));
+    book.issue_capability(
+        reconcile_issuer.clone(),
+        revocable_reconcile.clone(),
+        jan_10,
+        b"wave12-issue-revocable-reconcile",
+        "Issue revocable reconciler for Wave 12 check",
+    )
+    .unwrap()
+    .unwrap();
+    book.revoke_capability(
+        reconcile_issuer,
+        revocable_reconcile.commitment().unwrap(),
+        jan_10,
+        b"wave12-revoke-revocable-reconcile",
+        "Revoke reconciler for Wave 12 check",
+    )
+    .unwrap()
+    .unwrap();
+    for denied in [
+        &no_read_cap,
+        &p01_periods_only,
+        &agent_reconcile,
+        &scoped_reconcile,
+    ] {
+        assert_eq!(
+            book.evaluate_register_equals(denied, &eval_cell, None)
+                .unwrap()
+                .unwrap_err()
+                .exit,
+            fa_journal::exit::SAFETY,
+            "evaluate_register_equals must refuse unauthorized or scoped capability"
+        );
+        assert_eq!(
+            book.assertion_holds(denied, VId(0xdead))
+                .unwrap()
+                .unwrap_err()
+                .exit,
+            fa_journal::exit::SAFETY,
+            "assertion_holds must refuse unauthorized or scoped capability"
+        );
+    }
+    for revoked_cap in [&revocable_issuer, &revocable_reconcile] {
+        assert_eq!(
+            book.evaluate_register_equals(revoked_cap, &eval_cell, None)
+                .unwrap()
+                .unwrap_err()
+                .code,
+            "FA-REF-023",
+            "evaluate_register_equals must return FA-REF-023 for revoked Read or Reconcile"
+        );
+        assert_eq!(
+            book.assertion_holds(revoked_cap, VId(0xdead))
+                .unwrap()
+                .unwrap_err()
+                .code,
+            "FA-REF-023",
+            "assertion_holds must return FA-REF-023 for revoked Read or Reconcile"
+        );
+    }
+    let eval_by_read = book
+        .evaluate_register_equals(&read_cap, &eval_cell, None)
+        .unwrap()
+        .unwrap();
+    let eval_by_reconcile = book
+        .evaluate_register_equals(&reconcile_only, &eval_cell, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(eval_by_read, eval_by_reconcile);
+    assert_eq!(eval_by_read.amount.mantissa, 10_000);
 
     // 7. Maintained-register fast path also observes caller Cx cancellation.
     let maintain = Capability::embedded(principal, &["read", "verify", "maintain"]).unwrap();
