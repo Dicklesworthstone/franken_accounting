@@ -61,6 +61,10 @@ const FLAGS: &[&str] = &[
 ];
 const SWITCHES: &[&str] = &["--dry-run", "--review-only", "--case-review", "--certify"];
 
+pub(crate) fn inline_task_input(value: &str) -> bool {
+    value.trim_start().starts_with(['[', '{'])
+}
+
 pub(crate) fn close_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if args.positional.len() != 2 {
         return Err(usage(

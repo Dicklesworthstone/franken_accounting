@@ -75,6 +75,23 @@ fn task<'a>(view: &'a Json, id: &str) -> &'a Json {
 }
 
 #[test]
+fn close_start_resolves_an_inline_statement_package_against_the_book() {
+    let f = Fixture::new(false);
+    let (code, refusal) = run(
+        &f.book,
+        &[
+            "close", "start", "--run", "auditor-package",
+            "--period", PERIOD, "--tasks",
+            r#"{"statement_package":"auditor","transition":"close"}"#,
+            "--as", CONTROLLER,
+        ],
+    );
+    assert_eq!(code, 3, "{}", refusal.render());
+    assert!(refusal.render().contains("FA-REF-173"));
+    assert!(refusal.render().contains("balance-sheet"));
+}
+
+#[test]
 fn close_run_resumes_real_draft_tasks_then_closes_and_independently_locks_the_period() {
     let f = Fixture::new(false);
     f.post("source-sale", "1000", "4000", "100.00");

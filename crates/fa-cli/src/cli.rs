@@ -3072,7 +3072,7 @@ fn host_path_arguments<'a>(verb: &str, args: &'a Args) -> Vec<(&'static str, &'a
     if verb == "close"
         && let Some(value) = args.flag("--tasks")
         && value != "-"
-        && !value.trim_start().starts_with('[')
+        && !crate::closing::inline_task_input(value)
     {
         paths.push(("--tasks", value, HostPath::Content));
     }

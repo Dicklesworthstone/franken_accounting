@@ -975,6 +975,22 @@ Use each returned certificate's full `oid` in `close-tasks.json`:
 ]
 ```
 
+For a statement close, let the book build the checklist from the statements
+delivered to one audience. For example, this creates two issuance checks and
+a terminal task named `finish` that depends on both.
+
+```bash
+fa close start --run march-auditor --period FY2026-P03 \
+  --tasks '{"statement_package":"auditor","transition":"close"}' --as controller --json
+```
+
+The checklist selects the latest issued built-in balance sheet and income
+statement for that period and audience. Both must use the same valuation basis
+and comparative periods. The run pins their issuance ordinals at opening.
+Rehearsal replays both reports and the terminal transition rechecks their
+accounting sources. Use the same retained-review and period-plan steps below
+with the generated run name.
+
 The controller must hold current Read and Close authority, and each draft
 promotion additionally requires Approve and a principal distinct from its
 preparer. Every original planner's authority, evidence and approvals are

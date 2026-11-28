@@ -493,6 +493,86 @@ impl Book {
         self.start_reviewed_close_run(capability, name, period, tasks, description)
     }
 
+    /// Open a period-close checklist for the balance sheet and income statement
+    /// delivered to one audience. The two issuances must use the embedded
+    /// definitions, the same valuation basis and the same reporting columns.
+    /// Each generated task binds an immutable ordinal. Reopening the same
+    /// name resolves the selection at its original opening, even if more
+    /// statements have since been issued.
+    pub fn start_statement_package_close(
+        &mut self,
+        capability: Capability,
+        name: &str,
+        period: &str,
+        audience: fa_journal::IssuedTo,
+        transition: PeriodTransition,
+        description: &str,
+    ) -> Outcome<CloseRunView> {
+        if let Err(refusal) = admit_execution(self, &capability)? {
+            return Ok(Err(refusal));
+        }
+        let original = match self.close_run_status(name, &capability)? {
+            Ok(view) => view.map(|view| view.opened_at),
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let issuances = self.statement_issuances(Some(period))?;
+        let mut columns = None;
+        let mut tasks = Vec::with_capacity(3);
+        let mut prerequisites = Vec::with_capacity(2);
+        for id in ["balance-sheet", "income-statement"] {
+            let definition = crate::StatementDefinition::embedded(id)
+                .map_err(|error| corrupt(&error.to_string()))?;
+            let digest = definition.digest().map_err(|error| corrupt(&error.to_string()))?;
+            let Some(record) = issuances.iter().rev().find(|record| {
+                original.is_none_or(|at| record.recorded_at < at)
+                    && record.issuance.issued_to == audience
+                    && record.issuance.definition_digest == digest
+            }) else {
+                return Ok(Err(fa_journal::Refusal::new(
+                    fa_journal::refusal::code::NOT_ISSUED_TO,
+                    fa_journal::exit::REFUSAL,
+                    format!("the {period} statement package lacks an issued {id} for {}", audience.name()),
+                    "plan §7.5 / §12.5 (a close package requires both issued statements for the selected audience)",
+                    "certify and issue each missing statement for this period and audience, then start the close",
+                )));
+            };
+            let certificate = match self.reported_statement(&capability, &record.issuance.certificate, period)? {
+                Ok(certificate) => certificate,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let (selection, functional) = match certificate.selection {
+                crate::ReportSelection::Statement(selection) => (selection, false),
+                crate::ReportSelection::FunctionalStatement(selection) => (selection, true),
+                _ => return Err(corrupt("built-in statement issuance has a different retained report family")),
+            };
+            let current_columns = (functional, selection.comparative);
+            if selection.periods.len() != 1 || selection.periods[0] != period
+                || columns.as_ref().is_some_and(|previous| previous != &current_columns)
+            {
+                return Ok(Err(fa_journal::Refusal::new(
+                    fa_journal::refusal::code::NOT_REPORTED_IN,
+                    fa_journal::exit::REFUSAL,
+                    "the issued close statements have incompatible primary periods, comparative periods or valuation bases",
+                    "plan §7.5 / §12.5 (the close package reports one common period on a consistent basis)",
+                    "issue the balance sheet and income statement for the same single period, audience, comparative periods and valuation basis",
+                )));
+            }
+            columns = Some(current_columns);
+            prerequisites.push(id.to_string());
+            tasks.push(ReviewedCloseTask {
+                id: id.to_string(),
+                depends_on: Vec::new(),
+                action: ReviewedCloseAction::RequireCurrentStatementIssuance { ordinal: record.issuance.ordinal },
+            });
+        }
+        tasks.push(ReviewedCloseTask {
+            id: "finish".to_string(),
+            depends_on: prerequisites,
+            action: ReviewedCloseAction::PeriodTransition(transition),
+        });
+        self.start_close_run(capability, name, period, tasks, description)
+    }
+
     /// Execute ready tasks in lexical task-ID order, resuming from their
     /// durable native receipts. Every task obtains a fresh native basis and
     /// rechecks current authority before publication. This call never creates

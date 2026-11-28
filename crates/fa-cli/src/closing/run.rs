@@ -18,7 +18,7 @@ const EXAMPLE: &str = "fa close start --run december --period FY2026-P12 --tasks
 const MAX_TASK_INPUT_BYTES: usize = 65_536;
 
 fn task_input(files: &Files, input: &str) -> Result<String, Fail> {
-    if input.trim_start().starts_with('[') {
+    if super::inline_task_input(input) {
         if input.len() > MAX_TASK_INPUT_BYTES {
             return Err(usage("close task input exceeds 64 KiB", EXAMPLE));
         }
@@ -50,12 +50,40 @@ fn task_input(files: &Files, input: &str) -> Result<String, Fail> {
     String::from_utf8(bytes).map_err(|_| usage("close task input must be UTF-8 JSON", EXAMPLE))
 }
 
-fn task_definition(text: &str) -> Result<Vec<ReviewedCloseTask>, Fail> {
+enum CloseChecklist {
+    Explicit(Vec<ReviewedCloseTask>),
+    StatementPackage(fa_journal::IssuedTo, PeriodTransition),
+}
+
+fn parse_transition(value: &str) -> Result<PeriodTransition, Fail> {
+    match value {
+        "soft-close" => Ok(PeriodTransition::SoftClose),
+        "close" => Ok(PeriodTransition::Close),
+        "lock" => Ok(PeriodTransition::Lock),
+        other => Err(usage(
+            format!("unsupported close task transition {other}"),
+            "use soft-close, close or lock",
+        )),
+    }
+}
+
+fn checklist(text: &str) -> Result<CloseChecklist, Fail> {
     if text.len() > MAX_TASK_INPUT_BYTES {
         return Err(usage("close task input exceeds 64 KiB", EXAMPLE));
     }
     let value = crate::json::parse(text)
         .map_err(|error| usage(format!("invalid close task JSON: {error}"), EXAMPLE))?;
+    if let Json::Obj(fields) = &value {
+        if fields.len() != 2 {
+            return Err(usage("a statement package requires exactly statement_package and transition", EXAMPLE));
+        }
+        let audience = value.get("statement_package").and_then(Json::as_str)
+            .and_then(fa_journal::IssuedTo::parse)
+            .ok_or_else(|| usage("statement_package must name a registered issuance audience", EXAMPLE))?;
+        let transition = value.get("transition").and_then(Json::as_str)
+            .ok_or_else(|| usage("a statement package requires its terminal transition", EXAMPLE))?;
+        return Ok(CloseChecklist::StatementPackage(audience, parse_transition(transition)?));
+    }
     let rows = value
         .as_arr()
         .ok_or_else(|| usage("--tasks is a JSON array of task objects", EXAMPLE))?;
@@ -121,17 +149,7 @@ fn task_definition(text: &str) -> Result<Vec<ReviewedCloseTask>, Fail> {
                 ReviewedCloseAction::DraftCertificate(parse_digest(digest, "certificate")?)
             }
             (None, Some(_), None, None, None, None) => {
-                ReviewedCloseAction::PeriodTransition(match string("transition")? {
-                    "soft-close" => PeriodTransition::SoftClose,
-                    "close" => PeriodTransition::Close,
-                    "lock" => PeriodTransition::Lock,
-                    other => {
-                        return Err(usage(
-                            format!("unsupported close task transition {other}"),
-                            "use soft-close, close or lock; posting tasks name a retained draft certificate",
-                        ));
-                    }
-                })
+                ReviewedCloseAction::PeriodTransition(parse_transition(string("transition")?)?)
             }
             (None, None, Some(Json::Int(year)), None, None, None) => {
                 ReviewedCloseAction::VerifyYearEndClose {
@@ -224,7 +242,7 @@ fn task_definition(text: &str) -> Result<Vec<ReviewedCloseTask>, Fail> {
             action,
         });
     }
-    Ok(tasks)
+    Ok(CloseChecklist::Explicit(tasks))
 }
 
 fn receipt_json(receipt: &CloseTaskReceipt) -> Json {
@@ -437,11 +455,16 @@ pub(super) fn start(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         crate::rea::admit_read(book, principal, &capability)
     })?;
     let text = task_input(&ctx.files, input)?;
-    let tasks = task_definition(&text)?;
+    let checklist = checklist(&text)?;
     let description = args
         .flag("--description")
         .unwrap_or("start reviewed close run");
-    let view = book.start_close_run(capability, name, period, tasks, description)??;
+    let view = match checklist {
+        CloseChecklist::Explicit(tasks) => book.start_close_run(capability, name, period, tasks, description)??,
+        CloseChecklist::StatementPackage(audience, transition) => book.start_statement_package_close(
+            capability, name, period, audience, transition, description,
+        )??,
+    };
     ctx.out.at_book(&book)?;
     ctx.out.effective(format!("period:{}", view.body.period));
     ctx.out.event(
@@ -920,6 +943,29 @@ pub(super) fn step(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn task_definition(text: &str) -> Result<Vec<ReviewedCloseTask>, Fail> {
+        match checklist(text)? {
+            CloseChecklist::Explicit(tasks) => Ok(tasks),
+            _ => panic!("expected explicit tasks"),
+        }
+    }
+
+    #[test]
+    fn statement_package_requires_an_audience_and_one_terminal_transition() {
+        assert!(matches!(
+            checklist(r#"{"statement_package":"auditor","transition":"lock"}"#),
+            Ok(CloseChecklist::StatementPackage(fa_journal::IssuedTo::Auditor, PeriodTransition::Lock))
+        ));
+        for text in [
+            r#"{"statement_package":"auditor"}"#,
+            r#"{"statement_package":"unknown","transition":"close"}"#,
+            r#"{"statement_package":"auditor","transition":"open"}"#,
+            r#"{"statement_package":"auditor","transition":"close","skip":"income-statement"}"#,
+        ] {
+            assert!(checklist(text).is_err());
+        }
+    }
 
     #[test]
     fn close_task_input_refuses_ambiguous_or_unimplemented_actions() {
