@@ -1501,15 +1501,6 @@ fn write_observation(w: &mut Writer, tick: &fa_time::TimeObservation) {
         .bool(tick.monotonic_ok);
 }
 
-fn read_observation(r: &mut Reader<'_>) -> Result<fa_time::TimeObservation, fa_model::DecodeError> {
-    Ok(fa_time::TimeObservation {
-        recorded_at: r.u64("tick sequence")?,
-        observed_utc_ns: r.u64("tick observed UTC nanoseconds")?,
-        source: r.u8("tick source")?,
-        monotonic_ok: r.bool("tick monotonic corroboration")?,
-    })
-}
-
 fn write_time_selection(w: &mut Writer, time: &fa_journal::InstantSelection) {
     let resolution = &time.resolution;
     w.u64(resolution.requested_utc_ns)
@@ -1521,29 +1512,6 @@ fn write_time_selection(w: &mut Writer, time: &fa_journal::InstantSelection) {
         .opt(time.upper_entry.as_ref(), |w, vid| {
             w.u128(vid.0);
         });
-}
-
-fn read_time_selection(
-    r: &mut Reader<'_>,
-) -> Result<fa_journal::InstantSelection, fa_model::DecodeError> {
-    let requested_utc_ns = r.u64("requested UTC nanoseconds")?;
-    let frontier = r.u64("TimeEvidence frontier")?;
-    let resolved_seq = r.u64("resolved known-at")?;
-    let lower = read_observation(r)?;
-    let upper = r.opt("upper tick", read_observation)?;
-    let lower_entry = VId(r.u128("lower tick entry")?);
-    let upper_entry = r.opt("upper tick entry", |r| Ok(VId(r.u128("upper tick entry")?)))?;
-    Ok(fa_journal::InstantSelection {
-        resolution: fa_time::InstantResolution {
-            requested_utc_ns,
-            frontier,
-            resolved_seq,
-            lower,
-            upper,
-        },
-        lower_entry,
-        upper_entry,
-    })
 }
 
 impl ReportCertificate {
@@ -1733,8 +1701,8 @@ impl ReportCertificate {
             let output_digest = r.fixed("output digest")?;
             let time_selection = match version {
                 1 => None,
-                2 => Some(read_time_selection(&mut r)?),
-                _ => r.opt("TimeEvidence selection", read_time_selection)?,
+                2 => Some(fa_journal::InstantSelection::read(&mut r)?),
+                _ => r.opt("TimeEvidence selection", fa_journal::InstantSelection::read)?,
             };
             let digest = r.fixed("certificate digest")?;
             r.finish()?;
@@ -3770,7 +3738,10 @@ mod tests {
         assert_eq!(certificate.body_bytes().unwrap(), expected);
         assert_eq!(certificate.format(), INSTANT_CERTIFICATE_FORMAT);
         let mut reader = Reader::new(&time_bytes);
-        assert_eq!(read_time_selection(&mut reader).unwrap(), time);
+        assert_eq!(
+            fa_journal::InstantSelection::read(&mut reader).unwrap(),
+            time
+        );
         reader.finish().unwrap();
 
         certificate.selection = ReportSelection::OpenItems {
@@ -3781,7 +3752,12 @@ mod tests {
         let time_offset = with_time.len() - time_bytes.len() - 1;
         assert_eq!(with_time[time_offset], 1);
         let mut reader = Reader::new(&with_time[time_offset..]);
-        assert_eq!(reader.opt("time", read_time_selection).unwrap(), Some(time));
+        assert_eq!(
+            reader
+                .opt("time", fa_journal::InstantSelection::read)
+                .unwrap(),
+            Some(time)
+        );
         reader.finish().unwrap();
         certificate.time_selection = None;
         let without_time = certificate.body_bytes().unwrap();

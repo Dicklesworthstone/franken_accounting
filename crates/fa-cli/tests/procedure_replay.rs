@@ -1132,6 +1132,22 @@ fn declared_consolidation_certifies_shared_account_pairs_and_preserves_legacy_re
         let certificate = fa::ReportCertificate::decode(&std::fs::read(&file).unwrap()).unwrap();
         let time = certificate.time_selection.unwrap();
         assert_eq!(time.resolution.requested_utc_ns, REQUESTED);
+        let coordinate = certified[0]
+            .get("coordinate")
+            .and_then(|row| row.get("time_evidence"))
+            .expect("consolidation publishes the retained clock evidence");
+        assert_eq!(
+            number(coordinate, "requested_utc_ns"),
+            i128::from(REQUESTED)
+        );
+        assert_eq!(
+            number(coordinate, "frontier"),
+            i128::from(time.resolution.frontier)
+        );
+        assert_eq!(
+            number(coordinate, "resolved_seq"),
+            i128::from(certificate.known_at.0)
+        );
         assert_eq!(time.lower_entry, lower.entry_ref.vid);
         assert_eq!(time.upper_entry, Some(upper.entry_ref.vid));
         assert_eq!(certificate.known_at.0, upper.recorded_at.0 - 1);

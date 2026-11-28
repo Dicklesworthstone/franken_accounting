@@ -95,6 +95,8 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
                 None => book.certify_report(selection, known_at)??,
             }
         };
+        ctx.out
+            .time_selection(certified.certificate.time_selection.as_ref());
         match certified.report {
             fa::ReportOutput::Consolidation(group) if !functional => {
                 (*group, None, Some(certified.certificate))
