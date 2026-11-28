@@ -293,6 +293,7 @@ fn signed_scenario_checks_declared_planner_scope_even_outside_report_period() {
     assert_eq!(verified.planner_declarations.len(), 1);
     let declaration = &verified.planner_declarations[0];
     assert_eq!(declaration.capability_commitment, commitment);
+    assert_eq!(declaration.fork_period_state, "Open");
     assert_eq!(declaration.checked_effect_scopes, ["books", "classes"]);
     assert_eq!(verified.historical_admission, "not_judged");
 }

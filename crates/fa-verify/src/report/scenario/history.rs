@@ -163,6 +163,7 @@ pub(super) fn plans<'a>(
     envelopes: &[LeafEnvelope],
     records: &[(usize, &'a [u8])],
     fork_schema: &metadata::Schema,
+    fork_states: &BTreeMap<String, u8>,
     declarations: &mut Vec<super::ScenarioPlannerDeclaration>,
 ) -> Result<Vec<AssumedEntry<'a>>, ReportError> {
     let expected_id = identity(
@@ -285,6 +286,9 @@ pub(super) fn plans<'a>(
                         book: expected.book_id,
                         day: assumption.day,
                         period: &assumption.period,
+                        period_state: fork_states.get(&assumption.period).copied()
+                            .or_else(|| fork_schema.period_state(&assumption.period).map(|p| p.3))
+                            .ok_or_else(|| failed("scenario_period", "missing fork period"))?,
                         legs: &assumption.legs,
                         schema: fork_schema,
                     },

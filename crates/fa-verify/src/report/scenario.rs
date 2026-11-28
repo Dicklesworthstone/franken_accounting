@@ -435,6 +435,19 @@ pub fn verify_scenario_math_expected(
     }
     input.finish("scenario trunk transport")?;
     let historical = super::historical_inputs(&source, &prefix.envelopes, &records, &bodies)?;
+    // The scenario can add only Original entries in this method. Its period
+    // states therefore stay at the fork, even if trunk closes a period later.
+    let mut fork_states = BTreeMap::new();
+    for change in super::procedure::period_transitions(
+        &source.book,
+        &prefix.envelopes,
+        &records,
+        &historical.infos,
+    )?
+    .into_values()
+    {
+        fork_states.insert(change.period, change.to);
+    }
     let mut planner_declarations = Vec::with_capacity(cert.intents.len());
     let assumed = history::plans(
         &cert,
@@ -442,6 +455,7 @@ pub fn verify_scenario_math_expected(
         &prefix.envelopes,
         &records,
         &historical.schema,
+        &fork_states,
         &mut planner_declarations,
     )?;
     history::seq_map(map, &cert, expected, &prefix.envelopes)?;

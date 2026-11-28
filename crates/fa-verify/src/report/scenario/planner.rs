@@ -17,6 +17,8 @@ pub struct ScenarioPlannerDeclaration {
     pub recorded_at: u64,
     pub holder: u128,
     pub issuer: u128,
+    /// Independently replayed state of the assumed entry's period at the fork.
+    pub fork_period_state: &'static str,
     pub capability_commitment: [u8; 32],
     /// Declared scope caveats independently checked against the assumed effects.
     pub checked_effect_scopes: Vec<&'static str>,
@@ -28,6 +30,7 @@ pub(super) struct Effect<'a> {
     pub book: [u8; 16],
     pub day: i32,
     pub period: &'a str,
+    pub period_state: u8,
     pub legs: &'a [Leg],
     pub schema: &'a Schema,
 }
@@ -148,8 +151,10 @@ fn check_effect_scope(
                 }
                 Ok(class)
             })?;
-            if !classes.contains(&1) {
-                return Err(scope_error("assumed Original is outside declared classes"));
+            if !classes.contains(&1) || !classes.contains(&26) {
+                return Err(scope_error(
+                    "both the assumed Original and its ScenarioControl Plan must be in declared classes",
+                ));
             }
             "classes"
         }
@@ -183,17 +188,26 @@ pub(super) fn check(
     let count = r.count(22, 1, "capability.ops")?;
     let mut previous = None;
     let mut can_post = false;
+    let mut can_post_softclosed = false;
     for _ in 0..count {
         let op = r.u8("capability.op")?;
         if op >= 22 || previous.is_some_and(|last| last >= op) {
             return Err(refuse("unsupported or unordered planner operation"));
         }
         can_post |= op == 1; // Op::Post, stable wire tag.
+        can_post_softclosed |= op == 2; // Op::PostSoftclosed.
         previous = Some(op);
     }
     if !can_post {
         return Err(refuse("planner capability omits the post operation"));
     }
+
+    let fork_period_state = match effect.period_state {
+        1 => "Open",
+        2 if can_post_softclosed => "SoftClosed",
+        2 => return Err(failed("scenario_period", "SoftClosed requires post_softclosed")),
+        _ => return Err(failed("scenario_period", "fork period refuses Original entries")),
+    };
 
     let count = r.count(256, 20, "capability.ceilings")?;
     let mut ceilings = BTreeMap::new();
@@ -251,6 +265,7 @@ pub(super) fn check(
         recorded_at,
         holder,
         issuer,
+        fork_period_state,
         capability_commitment: framed(b"fa:capability:v1", &[bytes]),
         checked_effect_scopes,
     })
@@ -294,6 +309,7 @@ mod tests {
             book: [17; 16],
             day: 100,
             period: "FY2026-P01",
+            period_state: 1,
             legs: &legs,
             schema: &Schema::default(),
         };
@@ -330,6 +346,25 @@ mod tests {
             let mut trailing = bytes;
             trailing.push(0);
             assert!(check(&trailing, 7, 8, 10, &effect).is_err());
+        }
+    }
+
+    #[test]
+    fn original_period_admission_uses_the_fork_state_and_the_planners_operations() {
+        let schema = Schema::default();
+        for state in [0, 1, 2, 3, 4] {
+            let effect = Effect {
+                period_state: state, period: "FY2026-P01", day: 0, book: [1; 16],
+                legs: &[], schema: &schema,
+            };
+            for (ops, softclosed) in [(&[1][..], false), (&[1, 2][..], true)] {
+                let result = check(&capability(7, ops, &[], false), 7, 8, 10, &effect);
+                match (state, softclosed) {
+                    (1, _) => assert_eq!(result.unwrap().fork_period_state, "Open"),
+                    (2, true) => assert_eq!(result.unwrap().fork_period_state, "SoftClosed"),
+                    _ => assert_eq!(result.unwrap_err().predicate, "scenario_period"),
+                }
+            }
         }
     }
 
@@ -375,6 +410,7 @@ mod tests {
             book: [9; 16],
             day: 31,
             period: "January",
+            period_state: 1,
             legs: &legs,
             schema: &schema,
         };
@@ -405,6 +441,8 @@ mod tests {
         }
         let mut other_book = Writer::default();
         other_book.count(1).fixed(&[8; 16]);
+        let mut only_original = Writer::default();
+        only_original.count(1).u16(1);
         let mut only_control = Writer::default();
         only_control.count(1).u16(26);
         for (tag, invalid) in [
@@ -420,6 +458,7 @@ mod tests {
             (6, u64::MAX.to_le_bytes().to_vec()),
             (7, vec![1; 16]),
             (13, only_control.buf),
+            (13, only_original.buf),
         ] {
             assert_eq!(
                 check_effect_scope(tag, &invalid, &effect)
