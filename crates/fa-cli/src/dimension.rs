@@ -641,13 +641,7 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 /// certificate (native v8 or functional v13) that `fa replay` re-executes.
 /// Only the plain stock, activity and as-of selections.
 pub(crate) fn tb(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    const TB: &str = "fa tb --period <code> --dimension <dimension>=<value> [--functional] [--activity] [--certify [--certificate-out <new-file>]] | fa tb --as-of YYYY-MM-DD --dimension <dimension>=<value> [--functional]";
-    if args.switch("--functional") && args.flag("--fiscal-year").is_some() {
-        return Err(usage(
-            "--functional selects one period or one --as-of date",
-            TB,
-        ));
-    }
+    const TB: &str = "fa tb ((--period <code>)... | --fiscal-year N) --dimension <dimension>=<value> [--functional] [--activity] [--certify [--certificate-out <new-file>]] | fa tb --as-of YYYY-MM-DD --dimension <dimension>=<value> [--functional]";
     for flag in [
         "--root",
         "--branch",

@@ -1054,6 +1054,230 @@ fn functional_trial_balance_certifies_each_scope_and_replays_after_backdates_and
 }
 
 #[test]
+fn functional_selected_periods_and_fiscal_year_preserve_activity_stock_and_replay() {
+    const SEED: u8 = 0xd2;
+    let fixture = Fixture::create(Some(SEED));
+    fixture.post("selected-january", "2026-01-05", "100.00", 11);
+    fixture.post("selected-february", "2026-02-05", "200.00", 12);
+    ok(&fixture.book, &["period", "open", "FY2026-P03"]);
+    fixture.post("selected-march", "2026-03-05", "50.00", 14);
+    let at = head(&fixture.book).to_string();
+    let mut retained = Vec::new();
+    for (name, selection, expected, entries) in [
+        (
+            "selected-activity",
+            vec![
+                "--activity",
+                "--period",
+                "FY2026-P03",
+                "--period",
+                "FY2026-P01",
+                "--period",
+                "FY2026-P03",
+            ],
+            "180.00 USD",
+            2,
+        ),
+        (
+            "selected-stock",
+            vec!["--period", "FY2026-P03", "--period", "FY2026-P01"],
+            "420.00 USD",
+            3,
+        ),
+        (
+            "annual-activity",
+            vec!["--activity", "--fiscal-year", "2026"],
+            "420.00 USD",
+            3,
+        ),
+        (
+            "annual-stock",
+            vec!["--fiscal-year", "2026"],
+            "420.00 USD",
+            3,
+        ),
+    ] {
+        let path = fixture.dir.join(format!("{name}.cert"));
+        let mut args = vec!["tb", "--functional"];
+        args.extend(selection);
+        args.extend(["--as-known-at", &at]);
+        let plain = ok(&fixture.book, &args);
+        assert_eq!(total_debits(&plain), expected);
+        assert_eq!(integer(data(&plain), "entries"), entries);
+        if name.ends_with("activity") {
+            assert_eq!(text(data(&plain), "scope"), "selected_period_activity");
+            let periods = rows(data(&plain), "periods");
+            assert!(periods.len() > 1);
+            if name.starts_with("selected") {
+                assert_eq!(
+                    periods,
+                    &[
+                        Json::Str("FY2026-P01".into()),
+                        Json::Str("FY2026-P03".into())
+                    ]
+                );
+            }
+        } else {
+            assert_eq!(
+                text(data(&plain), "effective_through"),
+                if name.starts_with("annual") {
+                    "2026-12-31"
+                } else {
+                    "2026-03-31"
+                }
+            );
+        }
+        args.extend(["--certificate-out", path.to_str().unwrap()]);
+        let certified = ok_many(&fixture.book, &args);
+        assert_eq!(data(&certified[0]), data(&plain));
+        let reference = format!("C:{}", text(data(&certified[1]), "oid"));
+        assert_eq!(
+            ok_many(&fixture.book, &["replay", &reference])[0],
+            certified[0]
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        let certificate = fa::ReportCertificate::decode(&bytes).unwrap();
+        assert_eq!(certificate.canonical_bytes().unwrap(), bytes);
+        retained.push((name, reference, certified[0].clone(), bytes));
+    }
+
+    // Reordered/repeated selectors name one canonical question. Their retry
+    // must return the same certificate, without adding another publication.
+    let before = head(&fixture.book);
+    let canonical_path = fixture.dir.join("canonical-selected-activity.cert");
+    ok_many(
+        &fixture.book,
+        &[
+            "tb",
+            "--functional",
+            "--activity",
+            "--period",
+            "FY2026-P01",
+            "--period",
+            "FY2026-P03",
+            "--as-known-at",
+            &at,
+            "--certificate-out",
+            canonical_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(std::fs::read(canonical_path).unwrap(), retained[0].3);
+    assert_eq!(head(&fixture.book), before);
+
+    // February is inside the stock cutoff and annual selection, but outside
+    // the two disjoint activity periods. Freshness must respect that gap.
+    fixture.post("selected-later-february", "2026-02-10", "10.00", 15);
+    fixture.compact(SEED);
+    for (name, reference, original, _) in &retained {
+        let status = ok(&fixture.book, &["certificate", "status", reference]);
+        assert_eq!(
+            text(data(&status), "status"),
+            if *name == "selected-activity" {
+                "Current"
+            } else {
+                "SupersededBy"
+            }
+        );
+        assert_eq!(ok_many(&fixture.book, &["replay", reference])[0], *original);
+    }
+    fixture.post("selected-later-january", "2026-01-10", "5.00", 16);
+    for (_, reference, original, _) in &retained {
+        let status = ok(&fixture.book, &["certificate", "status", reference]);
+        assert_eq!(text(data(&status), "status"), "SupersededBy");
+        assert_eq!(ok_many(&fixture.book, &["replay", reference])[0], *original);
+    }
+}
+
+#[test]
+fn functional_dimension_selectors_preserve_sparse_activity_stock_and_robot_schema() {
+    let fixture = Fixture::new();
+    ok(&fixture.book, &["period", "open", "FY2026-P03"]);
+    ok(
+        &fixture.book,
+        &[
+            "dimension",
+            "add",
+            "cost_center",
+            "CC",
+            "--name",
+            "Selected costs",
+        ],
+    );
+    for (key, date, amount, numerator) in [
+        ("dimension-january", "2026-01-05", "10.00", 11),
+        ("dimension-february", "2026-02-05", "20.00", 12),
+        ("dimension-march", "2026-03-05", "5.00", 14),
+    ] {
+        let rate = fixture.rate(key, date, numerator);
+        let intent = fixture.file(
+            &format!("{key}.json"),
+            &format!(r#"{{"effective_date":"{date}","idempotency_key":"{key}","legs":[{{"side":"debit","account":"1200","amount":"{amount} EUR","dimensions":{{"cost_center":"CC"}}}},{{"side":"credit","account":"4000","amount":"{amount} EUR"}}],"fx":{{"law":"SpotClose","rates":["D:{rate}"]}}}}"#),
+        );
+        ok(
+            &fixture.book,
+            &["post", "--intent", &intent, "--evidence", &fixture.evidence],
+        );
+    }
+    fixture.post("dimension-untagged", "2026-03-10", "100.00", 11);
+    let at = head(&fixture.book).to_string();
+    for (name, selector, expected, entries) in [
+        (
+            "one-activity",
+            vec!["--period", "FY2026-P01", "--activity"],
+            "11.00 USD",
+            1,
+        ),
+        ("one-stock", vec!["--period", "FY2026-P03"], "42.00 USD", 3),
+        (
+            "selected-activity",
+            vec![
+                "--period",
+                "FY2026-P03",
+                "--period",
+                "FY2026-P01",
+                "--activity",
+            ],
+            "18.00 USD",
+            2,
+        ),
+        (
+            "selected-stock",
+            vec!["--period", "FY2026-P03", "--period", "FY2026-P01"],
+            "42.00 USD",
+            3,
+        ),
+        (
+            "year-activity",
+            vec!["--fiscal-year", "2026", "--activity"],
+            "42.00 USD",
+            3,
+        ),
+        ("year-stock", vec!["--fiscal-year", "2026"], "42.00 USD", 3),
+        ("date-stock", vec!["--as-of", "2026-02-28"], "35.00 USD", 2),
+    ] {
+        let mut args = vec!["tb", "--functional", "--dimension", "cost_center=CC"];
+        args.extend(selector);
+        args.extend(["--as-known-at", &at, "--certify"]);
+        // ok_many validates every event against the exact registered schema,
+        // including null selector fields in single-period and date reports.
+        let events = ok_many(&fixture.book, &args);
+        assert_eq!(
+            text(&events[0], "event"),
+            "functional_dimension_trial_balance"
+        );
+        assert_eq!(total_debits(&events[0]), expected, "{name}");
+        assert_eq!(integer(data(&events[0]), "entries"), entries, "{name}");
+        assert_eq!(data(&events[0]).get("balanced"), Some(&Json::Bool(false)));
+        let reference = format!("C:{}", text(data(&events[1]), "oid"));
+        assert_eq!(
+            ok_many(&fixture.book, &["replay", &reference])[0],
+            events[0],
+            "{name}: retained historical output"
+        );
+    }
+}
+
+#[test]
 fn functional_trial_balance_certification_requires_produce_and_never_writes_a_denied_file() {
     let fixture = Fixture::new();
     fixture.post("tb-reader-only", "2026-01-05", "100.00", 11);

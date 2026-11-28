@@ -1283,8 +1283,8 @@ fn functional_activity_requires_its_explicit_scope_and_refuses_unvalued_foreign_
             "--activity",
             "--period",
             "FY2026-P03",
-            "--period",
-            "FY2026-P04",
+            "--fiscal-year",
+            "2026",
         ],
         vec![
             "--functional",
@@ -1301,9 +1301,9 @@ fn functional_activity_requires_its_explicit_scope_and_refuses_unvalued_foreign_
             "--as-of",
             "2026-03-05",
         ],
-        vec!["--functional", "--activity", "--fiscal-year", "2026"],
-        // The restatement views pin a native report's known-at; a functional
-        // report takes none of them, never silently ignoring one (fa-wrrw).
+        vec!["--functional", "--activity", "--fiscal-year", "not-a-year"],
+        // A restatement view fixes known-at, including for functional
+        // reports; it cannot silently ignore another coordinate selector.
         vec![
             "--functional",
             "--activity",
@@ -1318,13 +1318,14 @@ fn functional_activity_requires_its_explicit_scope_and_refuses_unvalued_foreign_
             "--period",
             "FY2026-P03",
             "--as-currently-stated",
+            "--as-originally-reported",
         ],
         vec![
             "--functional",
             "--period",
             "FY2026-P03",
             "--as-issued-to",
-            "board",
+            "unregistered-audience",
         ],
         vec![
             "--functional",
@@ -1332,7 +1333,7 @@ fn functional_activity_requires_its_explicit_scope_and_refuses_unvalued_foreign_
             "--period",
             "FY2026-P03",
             "--as-reported-in",
-            "C:0000000000000000000000000000000000000000000000000000000000000000",
+            "C:invalid",
         ],
     ] {
         let mut args = vec!["tb"];
@@ -1478,6 +1479,29 @@ fn a_known_at_bounded_token_reads_its_functional_prefix_but_never_head() {
     );
     assert_eq!(status, 7, "{}", denied.render());
     assert!(text(data(&denied), "message").contains("known_at"));
+    // Expanding a fiscal year enumerates the current calendar. A bounded
+    // token must be refused before it can distinguish a populated year from
+    // an absent one, even when the report itself requests its allowed prefix.
+    for year in ["2026", "2025"] {
+        for activity in [false, true] {
+            let mut args = vec![
+                "--token",
+                &token,
+                "tb",
+                "--functional",
+                "--fiscal-year",
+                year,
+                "--as-known-at",
+                &pin,
+            ];
+            if activity {
+                args.push("--activity");
+            }
+            let (status, denied) = run(&f.book, &args, None);
+            assert_eq!(status, 7, "{args:?}: {}", denied.render());
+            assert!(text(data(&denied), "message").contains("known_at"));
+        }
+    }
     assert_eq!(
         head(&f.book),
         before + access_events_since(&f.book, before),
