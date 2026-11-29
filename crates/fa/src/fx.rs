@@ -1625,6 +1625,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         self.query(cx, |db, book| {
             crate::certificate::context_at(db, book, selected)
         })?;
+        let spec = self.spec(cx)?;
         let rate = match recognition_rate_oid {
             Some(oid) => match self
                 .read_retained_fx_rate(cx, capability, draft, oid)
@@ -1635,7 +1636,31 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             },
             None => None,
         };
-        let spec = self.spec(cx)?;
+        if let Some(prepay) = &request.prepayment
+            && prepay.prepayment_rate_evidence.role == fa_journal::fx::RATE_EVIDENCE_ROLE
+            && prepay.prepayment_rate_evidence.document_oid != Oid([0u8; 32])
+        {
+            let prepay_rate = match self
+                .read_retained_fx_rate(
+                    cx,
+                    capability,
+                    draft,
+                    prepay.prepayment_rate_evidence.document_oid,
+                )
+                .await?
+            {
+                Ok(rate) => rate,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            if request.total_foreign_invoice.unit != spec.base_unit
+                && (prepay_rate.base_unit != spec.base_unit
+                    || prepay_rate.quote_unit != request.total_foreign_invoice.unit)
+            {
+                return Ok(Err(invalid(
+                    "prepayment Rate evidence does not match the book base_unit and invoice foreign currency",
+                )));
+            }
+        }
         let evaluation = cx.merge_eval();
         evaluation.checkpoint().map_err(BookError::Context)?;
         let result = evaluation.with_restriction(|| {

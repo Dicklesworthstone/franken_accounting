@@ -235,6 +235,13 @@ fn parse_value_spec(doc: &Json, what: &str) -> Result<LandedCostValueSpec, Fail>
     }
 }
 
+fn reject_non_null(doc: &Json, field: &str, what: &str, why: &str) -> Result<(), Fail> {
+    if doc.get(field).is_some_and(|v| !matches!(v, Json::Null)) {
+        return Err(usage(format!("{what}: {why}"), LANDED_COST));
+    }
+    Ok(())
+}
+
 fn parse_allocation_spec(doc: &Json, what: &str) -> Result<LandedCostAllocationSpec, Fail> {
     strict_object(
         doc,
@@ -243,13 +250,55 @@ fn parse_allocation_spec(doc: &Json, what: &str) -> Result<LandedCostAllocationS
         LANDED_COST,
     )?;
     match req_str(doc, "law", what)? {
-        "LargestRemainder" => Ok(LandedCostAllocationSpec::LargestRemainder),
+        "LargestRemainder" => {
+            reject_non_null(
+                doc,
+                "rounding",
+                what,
+                "LargestRemainder takes no rounding law",
+            )?;
+            reject_non_null(
+                doc,
+                "recipient_lot",
+                what,
+                "LargestRemainder takes no recipient_lot",
+            )?;
+            Ok(LandedCostAllocationSpec::LargestRemainder)
+        }
         "ProRataResidualToNamed" => Ok(LandedCostAllocationSpec::ProRataResidualToNamed {
             rounding: parse_rounding(doc, "rounding", what)?,
             recipient_lot: req_str(doc, "recipient_lot", what)?.to_string(),
         }),
-        "EqualSplitResidualFirst" => Ok(LandedCostAllocationSpec::EqualSplitResidualFirst),
-        "ByUnitsThenValue" => Ok(LandedCostAllocationSpec::ByUnitsThenValue),
+        "EqualSplitResidualFirst" => {
+            reject_non_null(
+                doc,
+                "rounding",
+                what,
+                "EqualSplitResidualFirst takes no rounding law",
+            )?;
+            reject_non_null(
+                doc,
+                "recipient_lot",
+                what,
+                "EqualSplitResidualFirst takes no recipient_lot",
+            )?;
+            Ok(LandedCostAllocationSpec::EqualSplitResidualFirst)
+        }
+        "ByUnitsThenValue" => {
+            reject_non_null(
+                doc,
+                "rounding",
+                what,
+                "ByUnitsThenValue takes no rounding law",
+            )?;
+            reject_non_null(
+                doc,
+                "recipient_lot",
+                what,
+                "ByUnitsThenValue takes no recipient_lot",
+            )?;
+            Ok(LandedCostAllocationSpec::ByUnitsThenValue)
+        }
         other => Err(usage(
             format!(
                 "{what}.law `{other}` must be LargestRemainder, ProRataResidualToNamed, EqualSplitResidualFirst, or ByUnitsThenValue"
@@ -587,18 +636,47 @@ fn parse_excise_inputs(
                     &format!("{twhat}.source_document"),
                 )?;
                 match req_str(tdoc, "kind", &twhat)? {
-                    "taxable" => Some(LotTaxability::Taxable {
-                        rate: ExciseRate::new(
-                            req_u128(tdoc, "rate_num", &twhat)?,
-                            req_u128(tdoc, "rate_den", &twhat)?,
-                        ),
-                        volume_basis: req_u128(tdoc, "volume_basis", &twhat)?,
-                        source_document,
-                    }),
-                    "explicit_zero_rate" => Some(LotTaxability::ExplicitZeroRate {
-                        source_document,
-                        declaration_note: req_str(tdoc, "declaration_note", &twhat)?.to_string(),
-                    }),
+                    "taxable" => {
+                        reject_non_null(
+                            tdoc,
+                            "declaration_note",
+                            &twhat,
+                            "taxable takes no declaration_note",
+                        )?;
+                        Some(LotTaxability::Taxable {
+                            rate: ExciseRate::new(
+                                req_u128(tdoc, "rate_num", &twhat)?,
+                                req_u128(tdoc, "rate_den", &twhat)?,
+                            ),
+                            volume_basis: req_u128(tdoc, "volume_basis", &twhat)?,
+                            source_document,
+                        })
+                    }
+                    "explicit_zero_rate" => {
+                        reject_non_null(
+                            tdoc,
+                            "rate_num",
+                            &twhat,
+                            "explicit_zero_rate takes no rate_num",
+                        )?;
+                        reject_non_null(
+                            tdoc,
+                            "rate_den",
+                            &twhat,
+                            "explicit_zero_rate takes no rate_den",
+                        )?;
+                        reject_non_null(
+                            tdoc,
+                            "volume_basis",
+                            &twhat,
+                            "explicit_zero_rate takes no volume_basis",
+                        )?;
+                        Some(LotTaxability::ExplicitZeroRate {
+                            source_document,
+                            declaration_note: req_str(tdoc, "declaration_note", &twhat)?
+                                .to_string(),
+                        })
+                    }
                     other => {
                         return Err(usage(
                             format!("{twhat}.kind `{other}` must be taxable or explicit_zero_rate"),
@@ -879,6 +957,7 @@ struct EvaluatedDerivations<'a> {
     landed: Option<&'a LandedCostDerivation>,
     excise: Option<&'a ExciseAtEntryDerivation>,
     combined: Option<&'a CombinedContainerDerivation>,
+    landed_rule: Option<&'a LandedCostRule>,
     excise_rule: Option<&'a ExciseAtEntryRule>,
 }
 
@@ -909,17 +988,42 @@ fn build_capitalized_proposal(
         LANDED_COST,
     )?;
     let lot_code = req_str(cap_doc, "lot_code", "capitalize")?;
-    if !container.lots.iter().any(|lot| lot.lot_code == lot_code) {
+    let lot = container
+        .lots
+        .iter()
+        .find(|lot| lot.lot_code == lot_code)
+        .ok_or_else(|| {
+            usage(
+                format!("capitalize.lot_code `{lot_code}` is not present in container.lots"),
+                LANDED_COST,
+            )
+        })?;
+    let cap_inventory_code = req_str(cap_doc, "inventory_account", "capitalize")?;
+    let expected_inventory_code = lot
+        .inventory_account
+        .as_deref()
+        .or_else(|| {
+            derivations
+                .landed_rule
+                .map(|r| r.spec().inventory_account.as_str())
+        })
+        .or_else(|| {
+            derivations
+                .excise_rule
+                .map(|r| r.spec().inventory_account.as_str())
+        });
+    if let Some(expected) = expected_inventory_code
+        && cap_inventory_code != expected
+    {
         return Err(usage(
-            format!("capitalize.lot_code `{lot_code}` is not present in container.lots"),
+            format!(
+                "capitalize.inventory_account `{cap_inventory_code}` does not match lot `{lot_code}` effective inventory account `{expected}`"
+            ),
             LANDED_COST,
         ));
     }
     let book_id = book.context().book_id;
-    let inventory_account = account_vid(
-        book_id,
-        req_str(cap_doc, "inventory_account", "capitalize")?,
-    );
+    let inventory_account = account_vid(book_id, cap_inventory_code);
     let quantity_offset_account = account_vid(
         book_id,
         req_str(cap_doc, "quantity_offset_account", "capitalize")?,
@@ -938,6 +1042,23 @@ fn build_capitalized_proposal(
         &book.context().units,
     )
     .map_err(|error| usage(format!("capitalize.purchase_cost: {error}"), LANDED_COST))?;
+    let derived_unit = derivations
+        .combined
+        .map(|c| c.unit)
+        .or_else(|| derivations.landed.map(|l| l.unit))
+        .or_else(|| derivations.excise.map(|e| e.unit));
+    if let Some(expected_unit) = derived_unit
+        && purchase_cost.unit != expected_unit
+    {
+        let got = registered_unit_code(purchase_cost.unit, &book.context().units)?;
+        let want = registered_unit_code(expected_unit, &book.context().units)?;
+        return Err(usage(
+            format!(
+                "capitalize.purchase_cost unit `{got}` does not match the landed-cost/excise rule currency `{want}`"
+            ),
+            LANDED_COST,
+        ));
+    }
     let effective_date = match cap_doc.get("date") {
         None | Some(Json::Null) => container.effective_date,
         Some(Json::Str(text)) if !text.is_empty() => DateDay::parse(text)
@@ -990,6 +1111,18 @@ fn build_capitalized_proposal(
             if credit_account == inventory_account {
                 return Err(usage(
                     "capitalize.inventory_account collides with excise.rule.credit_receivable_account",
+                    LANDED_COST,
+                ));
+            }
+            if liability_account == inventory_account {
+                return Err(usage(
+                    "capitalize.inventory_account collides with excise.rule.liability_account",
+                    LANDED_COST,
+                ));
+            }
+            if credit_account == liability_account {
+                return Err(usage(
+                    "excise.rule.credit_receivable_account collides with excise.rule.liability_account",
                     LANDED_COST,
                 ));
             }
@@ -1255,7 +1388,15 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let container = parse_container(container_doc, &units)?;
 
             let landed_pair = match doc.get("rule") {
-                None | Some(Json::Null) => None,
+                None | Some(Json::Null) => {
+                    reject_non_null(
+                        &doc,
+                        "inputs",
+                        "landed_cost(evaluate)",
+                        "inputs requires `rule`",
+                    )?;
+                    None
+                }
                 Some(rule_doc) => {
                     let rule = parse_landed_cost_rule(rule_doc, "rule", &units)?;
                     let inputs_doc = doc.get("inputs").ok_or_else(|| {
@@ -1327,6 +1468,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     landed: derived_landed.as_ref(),
                     excise: derived_excise.as_ref(),
                     combined: combined.as_ref(),
+                    landed_rule: landed_pair.as_ref().map(|(rule, _)| rule),
                     excise_rule: excise_pair.as_ref().map(|(rule, _)| rule),
                 };
                 let proposal = build_capitalized_proposal(

@@ -2150,6 +2150,9 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     fa_policy::Op::Post,
                     "recording a manual assertion",
                 )
+                .and_then(|()| {
+                    fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None)
+                })
                 .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
                 ctx.books.admit_current_before_input(args, &capability)?;
                 let review = restore_post_review(ctx, args)?;
@@ -2180,6 +2183,9 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 if let Some(authority) = ctx.authority().cloned() {
                     let cap = authority.capability();
                     fa_policy::require(cap, fa_policy::Op::Post, "recording a manual assertion")
+                        .and_then(|()| {
+                            fa_policy::reach(cap, &fa_policy::Reach::whole_book(true), None)
+                        })
                         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
                     ctx.books.admit_current_before_input(args, cap)?;
                 }

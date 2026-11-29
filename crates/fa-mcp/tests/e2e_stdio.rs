@@ -28,6 +28,8 @@ mod cash_flow_bundle;
 mod draft_review;
 #[path = "e2e_stdio/explanation_bundle.rs"]
 mod explanation_bundle;
+#[path = "e2e_stdio/importer.rs"]
+mod importer;
 #[path = "e2e_stdio/indirect_cash_flow_basis.rs"]
 mod indirect_cash_flow_basis;
 #[path = "e2e_stdio/intercompany.rs"]

@@ -259,7 +259,7 @@ pub(super) fn purchase(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 
     // Doctrine 8: admit authority BEFORE reading the caller's JSON file or stdin.
     let (capability, mut book) = if let Some(draft_name) = draft {
-        let capability = ctx.capability(args, &["post"])?;
+        let capability = ctx.capability(args, &["read", "post"])?;
         let book = ctx.books.open_admitted(args, |book| {
             fa_policy::admit_draft_container(
                 &capability,
