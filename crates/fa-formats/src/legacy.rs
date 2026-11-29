@@ -2232,22 +2232,22 @@ fn parse_tabular_csv_with_format(
                     });
                 }
             }
+            let sage_hint = match format {
+                LegacyFormat::SageIntacctCsv | LegacyFormat::Sage50Csv => {
+                    format!("; fix: {SAGE_UNKNOWN_LAYOUT_FIX_HINT}")
+                }
+                _ => String::new(),
+            };
             for req in [
                 &column_map.entry_id_column,
                 &column_map.effective_date_column,
                 &column_map.account_column,
             ] {
                 if !map.contains_key(req.as_str()) {
-                    let hint = match format {
-                        LegacyFormat::SageIntacctCsv | LegacyFormat::Sage50Csv => {
-                            format!("; fix: {SAGE_UNKNOWN_LAYOUT_FIX_HINT}")
-                        }
-                        _ => String::new(),
-                    };
                     return Err(FormatError::Parse {
                         format: fmt_name,
                         detail: format!(
-                            "missing required CSV header column {req:?} (found {:?}){hint}",
+                            "missing required CSV header column {req:?} (found {:?}){sage_hint}",
                             map.keys().collect::<Vec<_>>()
                         ),
                     });
@@ -2301,7 +2301,9 @@ fn parse_tabular_csv_with_format(
             {
                 return Err(FormatError::Parse {
                     format: fmt_name,
-                    detail: format!("line {line}: CSV amount column pairs must both be present"),
+                    detail: format!(
+                        "line {line}: CSV amount column pairs must both be present{sage_hint}"
+                    ),
                 });
             }
             if !has(&column_map.debit_column)
@@ -2311,7 +2313,7 @@ fn parse_tabular_csv_with_format(
                 return Err(FormatError::Parse {
                     format: fmt_name,
                     detail: format!(
-                        "line {line}: CSV header has no declared amount representation"
+                        "line {line}: CSV header has no declared amount representation{sage_hint}"
                     ),
                 });
             }
@@ -2498,7 +2500,22 @@ fn parse_tabular_csv_with_format(
 
         let desc = get_text(&column_map.description_column);
         let memo = get_text(&column_map.memo_column);
-        let ts_ns = timestamps.parse(fmt_name, get_opt(&column_map.recorded_at_column))?;
+        let recorded_raw = get_opt(&column_map.recorded_at_column);
+        if matches!(
+            format,
+            LegacyFormat::SageIntacctCsv | LegacyFormat::Sage50Csv
+        ) {
+            let trimmed_ts = recorded_raw.trim();
+            if !trimmed_ts.is_empty() && !trimmed_ts.chars().all(|c| c.is_ascii_digit()) {
+                let cleaned = trimmed_ts.strip_suffix('Z').unwrap_or(trimmed_ts);
+                let (date_part, _) = cleaned
+                    .split_once('T')
+                    .or_else(|| cleaned.split_once(' '))
+                    .unwrap_or((cleaned, "00:00:00"));
+                parse_date_four_digit_year(fmt_name, date_part)?;
+            }
+        }
+        let ts_ns = timestamps.parse(fmt_name, recorded_raw)?;
         let entered_by = {
             let v = get_text(&column_map.entered_by_column);
             (!v.is_empty()).then(|| v.to_owned())
@@ -5987,6 +6004,53 @@ SAP-501,12/11/2025,2025-11-12T20:00:00Z,0000800000,-1900.25,Year-end AR billing,
         assert!(matches!(
             parse_sage_trial_balance_csv(bad_row_tb, &units, &map, "USD"),
             Err(FormatError::Parse { .. })
+        ));
+
+        // 6. Direct parse_sage_intacct_csv missing amount columns emits the fix hint.
+        let missing_amount_cols = concat!(
+            "Journal Entry,Entry Date,Account Number,Memo\n",
+            "GJ-1,2025-12-20,1010,Missing debit and credit\n",
+        );
+        let err_missing_amt = parse_sage_intacct_csv(missing_amount_cols, &units, &map, "USD")
+            .expect_err("missing Debit/Credit columns must refuse");
+        assert!(
+            err_missing_amt.to_string().contains("LegacyColumnMap"),
+            "{err_missing_amt}"
+        );
+
+        // 7. Two-digit year in Sage Intacct Posted Date refuses rather than parsing year 0025.
+        let two_digit_posted = concat!(
+            "Journal Entry,Entry Date,Posted Date,Account Number,Debit Amount,Credit Amount\n",
+            "GJ-1,2025-12-20,12/20/25,1010,100.00,\n",
+            "GJ-1,2025-12-20,12/20/25,3100,,100.00\n",
+        );
+        let err_posted_yy = parse_sage_intacct_csv(two_digit_posted, &units, &map, "USD")
+            .expect_err("two-digit year in Posted Date must refuse");
+        assert!(
+            err_posted_yy.to_string().contains("four-digit years"),
+            "{err_posted_yy}"
+        );
+
+        // 8. Unbalanced Sage Trial Balance CSV refuses with UnbalancedEntry.
+        let unbalanced_tb = concat!(
+            "Account ID,Account Description,Debit Amt,Credit Amt,Currency\n",
+            "1010,Cash,100.00,,USD\n",
+            "3100,Equity,,99.99,USD\n",
+        );
+        assert!(matches!(
+            parse_sage_trial_balance_csv(unbalanced_tb, &units, &map, "USD"),
+            Err(FormatError::UnbalancedEntry { .. })
+        ));
+
+        // 9. Scientific notation in Sage Trial Balance CSV refuses with FloatForbidden.
+        let float_tb = concat!(
+            "Account ID,Account Description,Debit Amt,Credit Amt,Currency\n",
+            "1010,Cash,1e2,,USD\n",
+            "3100,Equity,,100.00,USD\n",
+        );
+        assert!(matches!(
+            parse_sage_trial_balance_csv(float_tb, &units, &map, "USD"),
+            Err(FormatError::FloatForbidden { .. })
         ));
     }
 }

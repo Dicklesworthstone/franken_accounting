@@ -856,6 +856,31 @@ fn encode_evaluation_inputs(
     Ok(writer.finish()?)
 }
 
+/// Compute `round(basis_magnitude * num / den)` using exact 256-bit unsigned
+/// arithmetic under a registered [`RoundingLaw`].
+pub(crate) fn compute_exact_rate_amount(
+    basis_magnitude: u128,
+    num: u128,
+    den: u128,
+    rounding: RoundingLaw,
+    unit: UnitId,
+) -> Result<Amount, &'static str> {
+    if den == 0 {
+        return Err("rate division");
+    }
+    let product = U256::from_product(basis_magnitude, num);
+    let (quotient, remainder) = product
+        .checked_div_rem(U256::from_u128(den))
+        .ok_or("rate division")?;
+    let q = quotient.to_u128().ok_or("rate quotient")?;
+    let r = remainder.to_u128().ok_or("rate remainder")?;
+    let rounded = rounding
+        .apply_magnitude(q, r, den, false)
+        .ok_or("rate rounding")?;
+    let mantissa = i128::try_from(rounded).map_err(|_| "rounded mantissa")?;
+    Ok(Amount::new(unit, mantissa))
+}
+
 fn resolve_component_amount(
     unit: UnitId,
     component: &LandedCostComponentSpec,
@@ -930,32 +955,16 @@ fn resolve_component_amount(
                     amount: basis_amount,
                 });
             }
-            let product = U256::from_product(basis_amount.mantissa.unsigned_abs(), num);
-            let (quotient, remainder) =
-                product
-                    .checked_div_rem(U256::from_u128(den))
-                    .ok_or_else(|| LandedCostError::Overflow {
-                        at: format!("component `{}` rate division", component.name),
-                    })?;
-            let q = quotient
-                .to_u128()
-                .ok_or_else(|| LandedCostError::Overflow {
-                    at: format!("component `{}` rate quotient", component.name),
-                })?;
-            let r = remainder
-                .to_u128()
-                .ok_or_else(|| LandedCostError::Overflow {
-                    at: format!("component `{}` rate remainder", component.name),
-                })?;
-            let rounded = rounding.apply_magnitude(q, r, den, false).ok_or_else(|| {
-                LandedCostError::Overflow {
-                    at: format!("component `{}` rate rounding", component.name),
-                }
+            let result = compute_exact_rate_amount(
+                basis_amount.mantissa.unsigned_abs(),
+                num,
+                den,
+                rounding,
+                unit,
+            )
+            .map_err(|stage| LandedCostError::Overflow {
+                at: format!("component `{}` {stage}", component.name),
             })?;
-            let mantissa = i128::try_from(rounded).map_err(|_| LandedCostError::Overflow {
-                at: format!("component `{}` rounded mantissa", component.name),
-            })?;
-            let result = Amount::new(unit, mantissa);
             if result.mantissa <= 0 {
                 return Err(LandedCostError::NonPositiveAmount {
                     at: format!("component `{}` rounded amount", component.name),
@@ -1306,20 +1315,34 @@ pub fn evaluate_landed_cost(
 }
 
 /// Replay one synthetic or historical container across an ordered list of rule
-/// versions, checking exact conservation and recording per-lot deltas against
-/// the first (baseline) version.
+/// versions using the same declared inputs, checking exact conservation and
+/// recording per-lot deltas against the first (baseline) version.
 pub fn backtest_container(
     rules: &[&LandedCostRule],
     container: &LandedCostContainer,
     inputs: &LandedCostInputs,
 ) -> Result<LandedCostBacktestReport, LandedCostError> {
-    let Some(first) = rules.first() else {
+    let pairs: Vec<(&LandedCostRule, &LandedCostInputs)> =
+        rules.iter().map(|rule| (*rule, inputs)).collect();
+    backtest_container_with_inputs(&pairs, container)
+}
+
+/// Replay one synthetic or historical container across an ordered list of
+/// `(rule_version, declared_inputs)` pairs — supporting backtests across rule
+/// upgrades that add or change declared components — checking exact per-lot
+/// delta conservation (`sum(delta_vs_baseline) == total_capitalized - baseline_total`)
+/// on every run.
+pub fn backtest_container_with_inputs(
+    runs_spec: &[(&LandedCostRule, &LandedCostInputs)],
+    container: &LandedCostContainer,
+) -> Result<LandedCostBacktestReport, LandedCostError> {
+    let Some((first_rule, _)) = runs_spec.first() else {
         return Err(LandedCostError::InvalidRule(
             "backtest requires at least one landed-cost rule version".into(),
         ));
     };
-    let unit = first.spec.unit;
-    for rule in rules {
+    let unit = first_rule.spec.unit;
+    for (rule, _) in runs_spec {
         if rule.spec.unit != unit {
             return Err(LandedCostError::WrongUnit {
                 at: format!("backtest rule `{}@v{}`", rule.spec.name, rule.spec.version),
@@ -1329,10 +1352,10 @@ pub fn backtest_container(
         }
     }
 
-    let mut runs = Vec::with_capacity(rules.len());
-    let mut baseline_totals: Option<BTreeMap<String, Amount>> = None;
+    let mut runs = Vec::with_capacity(runs_spec.len());
+    let mut baseline_totals: Option<(Amount, BTreeMap<String, Amount>)> = None;
 
-    for rule in rules {
+    for (rule, inputs) in runs_spec {
         let derivation = evaluate_landed_cost(rule, container, inputs)?;
         let mut delta_vs_baseline = BTreeMap::new();
         match &baseline_totals {
@@ -1340,9 +1363,10 @@ pub fn backtest_container(
                 for lot_code in derivation.lot_totals.keys() {
                     delta_vs_baseline.insert(lot_code.clone(), Amount::zero(unit));
                 }
-                baseline_totals = Some(derivation.lot_totals.clone());
+                baseline_totals =
+                    Some((derivation.total_capitalized, derivation.lot_totals.clone()));
             }
-            Some(base) => {
+            Some((baseline_total, base)) => {
                 let mut delta_sum = Amount::zero(unit);
                 for (lot_code, &amount) in &derivation.lot_totals {
                     let base_amount = base.get(lot_code).copied().unwrap_or(Amount::zero(unit));
@@ -1360,19 +1384,22 @@ pub fn backtest_container(
                             })?;
                     delta_vs_baseline.insert(lot_code.clone(), delta);
                 }
-                if derivation.total_capitalized
-                    == runs
-                        .first()
-                        .map(|r: &LandedCostVersionBacktest| r.derivation.total_capitalized)
-                        .unwrap_or(derivation.total_capitalized)
-                    && delta_sum != Amount::zero(unit)
-                {
+                let expected_delta_sum = derivation
+                    .total_capitalized
+                    .checked_sub(*baseline_total)
+                    .map_err(|_| LandedCostError::Overflow {
+                        at: format!(
+                            "backtest total capitalized delta for `{}@v{}`",
+                            rule.spec.name, rule.spec.version
+                        ),
+                    })?;
+                if delta_sum != expected_delta_sum {
                     return Err(LandedCostError::BalanceMismatch {
                         at: format!(
                             "backtest delta conservation for `{}@v{}`",
                             rule.spec.name, rule.spec.version
                         ),
-                        expected: Amount::zero(unit),
+                        expected: expected_delta_sum,
                         observed: delta_sum,
                     });
                 }
@@ -1871,4 +1898,113 @@ fn backtest_reproduces_a_synthetic_container_across_rule_versions() {
         report_a.runs[2].delta_vs_baseline["LOT-C"],
         Amount::new(usd, 1)
     );
+}
+
+#[test]
+fn landed_cost_rule_decode_and_edge_refusals() {
+    let usd = UnitId(1);
+    let rule = full_seven_component_rule(
+        1,
+        usd,
+        LandedCostAllocationSpec::LargestRemainder,
+        LandedCostAllocationSpec::LargestRemainder,
+    );
+    let canonical = rule.canonical_bytes().to_vec();
+
+    // 1. Truncated payload refuses.
+    assert!(LandedCostRule::decode(&canonical[..canonical.len() - 1]).is_err());
+    // 2. Trailing garbage byte refuses.
+    let mut with_trailing = canonical.clone();
+    with_trailing.push(0x00);
+    assert!(LandedCostRule::decode(&with_trailing).is_err());
+    // 3. Corrupted domain/magic refuses.
+    let mut bad_magic = canonical.clone();
+    bad_magic[0] ^= 0xFF;
+    assert!(LandedCostRule::decode(&bad_magic).is_err());
+
+    // 4. Zero basis total (all lots weight == 0) refuses cleanly.
+    let mut zero_weight = synthetic_container(usd);
+    for lot in &mut zero_weight.lots {
+        lot.weight = 0;
+    }
+    let inputs = full_seven_component_inputs(usd);
+    assert!(matches!(
+        evaluate_landed_cost(&rule, &zero_weight, &inputs),
+        Err(LandedCostError::Allocation { .. })
+    ));
+
+    // 5. ProRataResidualToNamed pointing to a lot absent from the container refuses.
+    let bad_recipient = full_seven_component_rule(
+        2,
+        usd,
+        LandedCostAllocationSpec::ProRataResidualToNamed {
+            rounding: RoundingLaw::HalfEven,
+            recipient_lot: "LOT-NONEXISTENT".into(),
+        },
+        LandedCostAllocationSpec::LargestRemainder,
+    );
+    let container = synthetic_container(usd);
+    assert!(matches!(
+        evaluate_landed_cost(&bad_recipient, &container, &inputs),
+        Err(LandedCostError::UnknownRecipientLot { .. })
+    ));
+
+    // 6. backtest_container_with_inputs supports additive rule upgrades where
+    //    total_capitalized changes and delta sums equal total_capitalized - baseline_total.
+    let v1_single = LandedCostRule::compile(LandedCostRuleSpec {
+        name: "evolving_rule".into(),
+        version: 1,
+        unit: usd,
+        inventory_account: "1400".into(),
+        lot_dimension: "lot".into(),
+        components: vec![LandedCostComponentSpec {
+            name: "ocean_freight".into(),
+            kind: LandedCostComponentKind::OceanFreight,
+            clearing_account: "2110".into(),
+            basis: LandedCostBasis::Weight,
+            value_spec: LandedCostValueSpec::DeclaredAmount,
+            allocation: LandedCostAllocationSpec::LargestRemainder,
+        }],
+    })
+    .unwrap();
+    let mut v1_inputs = LandedCostInputs::new();
+    v1_inputs.insert_amount("ocean_freight", Oid([0x11; 32]), Amount::new(usd, 100_000));
+
+    let v2_two = LandedCostRule::compile(LandedCostRuleSpec {
+        name: "evolving_rule".into(),
+        version: 2,
+        unit: usd,
+        inventory_account: "1400".into(),
+        lot_dimension: "lot".into(),
+        components: vec![
+            LandedCostComponentSpec {
+                name: "ocean_freight".into(),
+                kind: LandedCostComponentKind::OceanFreight,
+                clearing_account: "2110".into(),
+                basis: LandedCostBasis::Weight,
+                value_spec: LandedCostValueSpec::DeclaredAmount,
+                allocation: LandedCostAllocationSpec::LargestRemainder,
+            },
+            LandedCostComponentSpec {
+                name: "insurance".into(),
+                kind: LandedCostComponentKind::Insurance,
+                clearing_account: "2120".into(),
+                basis: LandedCostBasis::Value,
+                value_spec: LandedCostValueSpec::DeclaredAmount,
+                allocation: LandedCostAllocationSpec::LargestRemainder,
+            },
+        ],
+    })
+    .unwrap();
+    let mut v2_inputs = v1_inputs.clone();
+    v2_inputs.insert_amount("insurance", Oid([0x22; 32]), Amount::new(usd, 30_000));
+
+    let report = backtest_container_with_inputs(
+        &[(&v1_single, &v1_inputs), (&v2_two, &v2_inputs)],
+        &container,
+    )
+    .expect("additive backtest");
+    assert_eq!(report.runs.len(), 2);
+    let delta_sum = Amount::sum(usd, report.runs[1].delta_vs_baseline.values().copied()).unwrap();
+    assert_eq!(delta_sum, Amount::new(usd, 30_000));
 }

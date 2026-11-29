@@ -133,6 +133,35 @@ pub fn prepare_lot_disposal<V: Vfs + Clone>(
         request,
         None,
         template,
+        false,
+    )
+}
+
+/// Derive a sales invoice posting whose cost-of-goods and inventory relief legs
+/// are computed from capitalized lot cost under the account's retained lot
+/// policy and appended atomically to the invoice's balanced revenue legs
+/// (`fa-txgy.5`).
+///
+/// The template must carry non-empty, self-balanced revenue/receivable legs
+/// that touch no governed lot account and neither offset account in `request`,
+/// and carry no `settles` or `base_amount`.
+pub fn prepare_invoice_with_lot_relief<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    request: &LotDisposalRequest,
+    template: EntryPayload,
+) -> Outcome<PreparedLotDisposal> {
+    prepare_lot_disposal_with_admission(
+        db,
+        cx,
+        book,
+        DisposalAdmission::Read(capability),
+        request,
+        None,
+        template,
+        true,
     )
 }
 
@@ -146,9 +175,45 @@ pub fn admit_draft_request<V: Vfs + Clone>(
     request: &LotDisposalRequest,
     template: &EntryPayload,
 ) -> Outcome<()> {
+    admit_draft_request_with_companions(db, book, admission, request, template, false)
+}
+
+/// Admit an invoice-with-lot-relief request in a confined draft before its
+/// source lot history is observed. Both the declared invoice legs and the
+/// requested disposal quantity are admitted up front; the derived cost relief
+/// is admitted on the complete combined entry before it leaves this boundary.
+pub fn admit_draft_invoice_relief_request<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    admission: &crate::draft::DraftSourceAdmission,
+    request: &LotDisposalRequest,
+    template: &EntryPayload,
+) -> Outcome<()> {
+    admit_draft_request_with_companions(db, book, admission, request, template, true)
+}
+
+fn admit_draft_request_with_companions<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    admission: &crate::draft::DraftSourceAdmission,
+    request: &LotDisposalRequest,
+    template: &EntryPayload,
+    allow_companion_legs: bool,
+) -> Outcome<()> {
     if let Err(refusal) = admission.admit_proposal(db, book, template)? {
         return Ok(Err(refusal));
     }
+    let mut legs = Vec::with_capacity(if allow_companion_legs {
+        template.legs.len().saturating_add(1)
+    } else {
+        1
+    });
+    if allow_companion_legs {
+        for leg in &template.legs {
+            legs.push((leg.amount.unit, leg.amount.mantissa));
+        }
+    }
+    legs.push((request.quantity.unit, request.quantity.mantissa));
     Ok(fa_policy::admit_base_for_plan(
         admission.capability(),
         &fa_policy::Intent {
@@ -156,7 +221,7 @@ pub fn admit_draft_request<V: Vfs + Clone>(
             trunk: true,
             op: Op::Post,
             book: book.book_id,
-            legs: &[(request.quantity.unit, request.quantity.mantissa)],
+            legs: &legs,
         },
     )
     .map_err(|denial| crate::policy::refusal(&denial)))
@@ -181,6 +246,29 @@ pub fn prepare_lot_disposal_in_draft<V: Vfs + Clone>(
         request,
         None,
         template,
+        false,
+    )
+}
+
+/// Derive a reviewed sales invoice with atomic lot cost-of-goods relief inside
+/// the planner's confined draft (`fa-txgy.5`).
+pub fn prepare_invoice_with_lot_relief_in_draft<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    admission: &crate::draft::DraftSourceAdmission,
+    request: &LotDisposalRequest,
+    template: EntryPayload,
+) -> Outcome<PreparedLotDisposal> {
+    prepare_lot_disposal_with_admission(
+        db,
+        cx,
+        book,
+        DisposalAdmission::Draft(admission),
+        request,
+        None,
+        template,
+        true,
     )
 }
 
@@ -204,7 +292,133 @@ pub fn prepare_lot_disposal_targets_in_draft<V: Vfs + Clone>(
         request,
         Some(targets),
         template,
+        false,
     )
+}
+
+/// Resolve explicit `SpecificId` lot selectors for a sales invoice with atomic
+/// cost-of-goods relief inside the planner's confined draft (`fa-txgy.5`).
+pub fn prepare_invoice_with_lot_relief_targets_in_draft<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    admission: &crate::draft::DraftSourceAdmission,
+    request: &LotDisposalRequest,
+    targets: &[(VId, u16)],
+    template: EntryPayload,
+) -> Outcome<PreparedLotDisposal> {
+    prepare_lot_disposal_with_admission(
+        db,
+        cx,
+        book,
+        DisposalAdmission::Draft(admission),
+        request,
+        Some(targets),
+        template,
+        true,
+    )
+}
+
+/// Build the balanced acquisition legs for one governed inventory lot whose
+/// capitalized cost equals `purchase_cost + Σ landed_cost_credits`
+/// (`fa-txgy.1` / `fa-txgy.3` / `fa-txgy.5`).
+///
+/// Produces one native quantity debit + one total capitalized base-cost debit
+/// on `inventory_account` paired with `quantity_offset_account`, the vendor
+/// `purchase_cost_account`, and every landed-cost clearing credit so the lot
+/// enters `fa-journal::disposal` with its full capitalized cost basis.
+pub fn capitalized_lot_acquisition_legs(
+    inventory_account: VId,
+    quantity_offset_account: VId,
+    quantity: Amount,
+    purchase_cost_account: VId,
+    purchase_cost: Amount,
+    landed_cost_credits: &[(VId, Amount)],
+    dimensions: &[(u32, VId)],
+) -> Result<Vec<LegPayload>, Refusal> {
+    if quantity.mantissa <= 0 || purchase_cost.mantissa <= 0 {
+        return Err(invalid(
+            "lot acquisition quantity and purchase cost must both be strictly positive",
+        ));
+    }
+    if inventory_account == quantity_offset_account || inventory_account == purchase_cost_account {
+        return Err(invalid(
+            "lot acquisition offset accounts must differ from the inventory account",
+        ));
+    }
+    let mut total_capitalized = purchase_cost;
+    for &(clearing_account, amount) in landed_cost_credits {
+        if clearing_account == inventory_account {
+            return Err(invalid(
+                "landed-cost clearing account must differ from the inventory account",
+            ));
+        }
+        if amount.unit != purchase_cost.unit || amount.mantissa <= 0 {
+            return Err(invalid(
+                "each capitalized landed-cost component must be strictly positive in the lot's base cost unit",
+            ));
+        }
+        total_capitalized = total_capitalized
+            .checked_add(amount)
+            .map_err(|_| invalid("capitalized lot cost overflow"))?;
+    }
+    let mut legs = Vec::with_capacity(4 + landed_cost_credits.len());
+    legs.push(LegPayload::simple(Side::Debit, inventory_account, quantity));
+    legs.push(LegPayload::simple(
+        Side::Credit,
+        quantity_offset_account,
+        quantity,
+    ));
+    legs.push(LegPayload::simple(
+        Side::Debit,
+        inventory_account,
+        total_capitalized,
+    ));
+    legs.push(LegPayload::simple(
+        Side::Credit,
+        purchase_cost_account,
+        purchase_cost,
+    ));
+    for &(clearing_account, amount) in landed_cost_credits {
+        legs.push(LegPayload::simple(Side::Credit, clearing_account, amount));
+    }
+    for leg in &mut legs {
+        leg.dimension_set = dimensions.to_vec();
+    }
+    Ok(legs)
+}
+
+fn validate_companion_invoice_legs(
+    companion_legs: &[LegPayload],
+    lot_account: VId,
+    quantity_offset_account: VId,
+    cost_offset_account: VId,
+) -> Result<(), Refusal> {
+    if companion_legs.is_empty() {
+        return Ok(());
+    }
+    for leg in companion_legs {
+        if leg.account_ref == lot_account
+            || leg.account_ref == quantity_offset_account
+            || leg.account_ref == cost_offset_account
+        {
+            return Err(invalid(
+                "invoice companion legs must not touch the governed lot account or its quantity/cost relief offset accounts",
+            ));
+        }
+        if !leg.settles.is_empty() || leg.base_amount.is_some() {
+            return Err(invalid(
+                "invoice companion legs beside source-bound lot relief cannot carry settlements or foreign base valuations",
+            ));
+        }
+    }
+    let totals = EntryPayload::fold_unit_totals(companion_legs).map_err(invalid)?;
+    if totals.iter().any(|t| t.debits != t.credits) {
+        return Err(invalid(
+            "invoice companion legs beside source-bound lot relief must balance strictly per unit on their own",
+        ));
+    }
+    Ok(())
 }
 
 enum DisposalAdmission<'a> {
@@ -212,6 +426,7 @@ enum DisposalAdmission<'a> {
     Draft(&'a crate::draft::DraftSourceAdmission),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_lot_disposal_with_admission<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &PurposeContexts,
@@ -220,6 +435,7 @@ fn prepare_lot_disposal_with_admission<V: Vfs + Clone>(
     request: &LotDisposalRequest,
     targets: Option<&[(VId, u16)]>,
     mut template: EntryPayload,
+    allow_companion_legs: bool,
 ) -> Outcome<PreparedLotDisposal> {
     let (capability, draft) = match admission {
         DisposalAdmission::Read(capability) => (capability, None),
@@ -227,27 +443,56 @@ fn prepare_lot_disposal_with_admission<V: Vfs + Clone>(
     };
     cx.query().with_restriction(|| {
         let authorized = match draft {
-            Some(admission) => admit_draft_request(db, book, admission, request, &template)?,
+            Some(admission) => admit_draft_request_with_companions(
+                db,
+                book,
+                admission,
+                request,
+                &template,
+                allow_companion_legs,
+            )?,
             None => authorize(db, book, capability)?,
         };
         if let Err(refusal) = authorized {
             return Ok(Err(refusal));
         }
+        let legs_shape_ok = if allow_companion_legs {
+            if template.legs.is_empty() {
+                false
+            } else {
+                let folded = EntryPayload::fold_unit_totals(&template.legs).ok();
+                template.unit_totals.is_empty()
+                    || folded.as_deref() == Some(template.unit_totals.as_slice())
+            }
+        } else {
+            template.legs.is_empty() && template.unit_totals.is_empty()
+        };
         if template.book_id != book.book_id
             || template.branch_id != Id128::TRUNK
             || template.principal_ref != capability.holder()
             || template.class != EntryClass::ORIGINAL
-            || !template.legs.is_empty()
-            || !template.unit_totals.is_empty()
+            || !legs_shape_ok
             || template.base_totals.is_some()
             || template.control.is_some()
             || template.pending.is_some()
             || !template.supersession.is_empty()
             || !template.extensions.is_empty()
         {
-            return Ok(Err(invalid(
-                "lot disposal requires an empty Original template for the acting principal",
-            )));
+            return Ok(Err(invalid(if allow_companion_legs {
+                "invoice lot relief requires an Original template with balanced companion revenue legs for the acting principal"
+            } else {
+                "lot disposal requires an empty Original template for the acting principal"
+            })));
+        }
+        if allow_companion_legs
+            && let Err(refusal) = validate_companion_invoice_legs(
+                &template.legs,
+                request.account,
+                request.quantity_offset_account,
+                request.cost_offset_account,
+            )
+        {
+            return Ok(Err(refusal));
         }
         let head = db.frontier()?;
         let id = entry_vid(
@@ -271,6 +516,15 @@ fn prepare_lot_disposal_with_admission<V: Vfs + Clone>(
             }
             _ => head,
         };
+        if allow_companion_legs {
+            for leg in &template.legs {
+                if policy_at(db, book, leg.account_ref, at)?.is_some() {
+                    return Ok(Err(invalid(
+                        "invoice companion legs must not touch any governed lot account",
+                    )));
+                }
+            }
+        }
         let Some(policy) = policy_at(db, book, request.account, at)? else {
             return Ok(Err(invalid(
                 "the lot account has no journaled lot policy at this prefix",
@@ -304,7 +558,7 @@ fn prepare_lot_disposal_with_admission<V: Vfs + Clone>(
         if let Some(specific_ids) = derived.resolved_targets {
             basis.specific_ids = specific_ids;
         }
-        template.legs = derived.legs;
+        template.legs.extend(derived.legs);
         template.unit_totals = EntryPayload::fold_unit_totals(&template.legs)
             .map_err(|error| KernelError::Corrupt(error.to_string()))?;
         if let Err(error) = template
@@ -358,19 +612,28 @@ pub(crate) fn validate_post<V: Vfs + Clone>(
         .ok_or_else(|| KernelError::Corrupt("lot admission has no book".into()))?
         .base_unit;
     let mut selected = None;
+    let mut other_governed = false;
     for account in accounts {
         let Some(policy) = witness_policy(txn, db, book, account)? else {
             continue;
         };
         if basis.as_ref().is_some_and(|basis| basis.account == account) {
             selected = Some(policy);
-        } else if let Err(refusal) = acquisition_shape(book, proposal, account, base) {
-            return Ok(Err(refusal));
+        } else {
+            other_governed = true;
+            if let Err(refusal) = acquisition_shape(book, proposal, account, base) {
+                return Ok(Err(refusal));
+            }
         }
     }
     let Some(basis) = basis else {
         return Ok(Ok(()));
     };
+    if other_governed {
+        return Ok(Err(invalid(
+            "lot disposal or invoice relief cannot touch a second governed lot account in the same posting",
+        )));
+    }
     if proposal.class != EntryClass::ORIGINAL
         || proposal.base_totals.is_some()
         || proposal.control.is_some()
@@ -429,10 +692,24 @@ pub(crate) fn validate_post<V: Vfs + Clone>(
         Ok(value) => value,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    if proposal.legs != retained.legs {
+    let Some(prefix_len) = proposal.legs.len().checked_sub(retained.legs.len()) else {
         return Ok(Err(invalid(
             "the disposal legs, cost relief or application targets differ from the journal-derived lot law",
         )));
+    };
+    let (companion_legs, relief_legs) = proposal.legs.split_at(prefix_len);
+    if relief_legs != retained.legs.as_slice() {
+        return Ok(Err(invalid(
+            "the disposal legs, cost relief or application targets differ from the journal-derived lot law",
+        )));
+    }
+    if let Err(refusal) = validate_companion_invoice_legs(
+        companion_legs,
+        basis.account,
+        basis.quantity_offset_account,
+        basis.cost_offset_account,
+    ) {
+        return Ok(Err(refusal));
     }
     if draft && basis.known_at != txn.basis() {
         let mut current_basis = basis.clone();

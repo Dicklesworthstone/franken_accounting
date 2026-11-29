@@ -43,6 +43,7 @@ pub mod evidence;
 pub mod external_subledger;
 pub mod finding_history;
 pub mod fx;
+pub mod fx_purchase;
 pub mod genesis;
 pub mod import;
 mod intercompany;
@@ -117,7 +118,12 @@ pub use close_run::{
     execute_close_task, plan_close_task_transition,
 };
 pub use custody::{CustodyBody, CustodyEvent, CustodyMoved, custody_chain, transfer_custody};
-pub use disposal::{LotDisposalRequest, PreparedLotDisposal, prepare_lot_disposal};
+pub use disposal::{
+    LotDisposalRequest, PreparedLotDisposal, admit_draft_invoice_relief_request,
+    capitalized_lot_acquisition_legs, prepare_invoice_with_lot_relief,
+    prepare_invoice_with_lot_relief_in_draft, prepare_invoice_with_lot_relief_targets_in_draft,
+    prepare_lot_disposal,
+};
 pub use draft::{
     DraftBody, DraftClosure, DraftPlanned, DraftPreview, DraftPreviewMember, DraftPromoted,
     DraftRecorded, DraftRehearsal, DraftRehearsalRequest, DraftRehearsalSource, DraftRequest,
@@ -155,6 +161,11 @@ pub use fx::{
     FxConversionDrift, FxConversionVerification, FxLawId, FxRateDocument, FxRatePurpose,
     FxRateTerms, RATE_DOCUMENT_KIND, RATE_EVIDENCE_ROLE, fx_law_oid, is_registered_fx_law_oid,
     plan_realized_fx_settlement, plan_revaluation, value_proposal, verify_fx_conversions,
+};
+pub use fx_purchase::{
+    CustomsBasis, ForeignPrepaymentRequest, ForeignPurchaseRecognitionRequest,
+    PlannedForeignPrepayment, PlannedForeignPurchase, PrepaymentApplication, derive_customs_basis,
+    plan_foreign_prepayment, plan_foreign_purchase_recognition,
 };
 pub use genesis::{
     AccountSpec, BookContext, BookSpec, ChartInstalled, LegalEntitySpec, TimeZonePolicy,

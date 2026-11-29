@@ -29,6 +29,7 @@
 
 mod check;
 mod eval;
+pub mod excise_at_entry;
 mod intent;
 mod ir;
 pub mod landed_cost;
