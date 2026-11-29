@@ -617,6 +617,39 @@ fn post_only_agent_invoice_retries_preserve_reviewed_bytes_and_promotion_checks_
             &[7],
         );
         assert_eq!(frontier(&book), head);
+        // Confined post-only Agent passing a mismatched lot_law refuses without leaking the
+        // account's retained policy name, while a whole-book reader still receives full context.
+        let wrong_law_line = FIFO_THREE.replace("lot_law=FIFO", "lot_law=LIFO");
+        let whole_wrong_law = refused(
+            &book,
+            "whole-book reader sees retained lot policy on lot_law mismatch",
+            &invoice_args(&evidence, "whole-wrong-law", &[&wrong_law_line]),
+            &[2],
+        );
+        assert!(
+            whole_wrong_law.contains("differs from the retained account policy FIFO"),
+            "whole-book mismatch should name retained FIFO policy: {whole_wrong_law}"
+        );
+        let mut confined_wrong_law_args =
+            invoice_args(&evidence, "agent-wrong-law", &[&wrong_law_line]);
+        confined_wrong_law_args.extend([
+            "--token".into(),
+            token.clone(),
+            "--draft".into(),
+            name.into(),
+        ]);
+        let confined_wrong_law = refused(
+            &book,
+            "confined draft refuses mismatched lot_law without leaking retained policy",
+            &confined_wrong_law_args,
+            &[2],
+        );
+        assert!(
+            confined_wrong_law.contains("differs from the retained account policy")
+                && !confined_wrong_law.contains("FIFO"),
+            "confined draft mismatch must not leak retained FIFO policy: {confined_wrong_law}"
+        );
+        assert_eq!(frontier(&book), head);
         if stale {
             ok(
                 &book,

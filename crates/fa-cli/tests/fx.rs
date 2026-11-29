@@ -5222,10 +5222,157 @@ fn rule_landed_cost_and_excise_evaluate_backtest_and_capitalize_into_drafts() {
         &["rule", "landed-cost", "--from-json", &split_inv_cap],
         None,
     );
+    assert_eq!(status, 3, "{}", err.render());
+    assert_eq!(text(data(&err), "refusal_id"), "FA-REF-196");
+    assert!(
+        text(data(&err), "message").contains("differs from capitalizing excise inventory account"),
+        "{}",
+        err.render()
+    );
+
+    // Expensed excise + credit entitlement combined with `capitalize` emits exact expense,
+    // credit-receivable, and liability legs without capitalizing expensed excise onto inventory.
+    let exp_excise_cap = write_file(
+        "lc-exp-excise-cap.json",
+        &format!(
+            r#"{{
+              "mode": "evaluate",
+              "container": {{
+                "container_id": "CONT-EXP-EXCISE",
+                "effective_date": "2026-03-10",
+                "lots": [{{"lot_code": "LOT-A", "quantity": 10, "weight": 10, "fob_value": "100.00 USD"}}]
+              }},
+              "rule": {{
+                "name": "lc_exp_ex",
+                "version": 1,
+                "unit": "USD",
+                "inventory_account": "1400",
+                "lot_dimension": "lot",
+                "components": [{{
+                  "name": "freight",
+                  "kind": "ocean_freight",
+                  "clearing_account": "2050",
+                  "value_spec": {{"kind": "declared_amount"}},
+                  "basis": "weight",
+                  "allocation": {{"law": "LargestRemainder"}}
+                }}]
+              }},
+              "inputs": [{{"component": "freight", "source_document": "{bol_oid}", "amount": "10.00 USD"}}],
+              "excise": {{
+                "rule": {{
+                  "name": "importer_excise_exp",
+                  "version": 1,
+                  "unit": "USD",
+                  "inventory_account": "1400",
+                  "lot_dimension": "lot",
+                  "liability_account": "2070",
+                  "credit_receivable_account": "1150",
+                  "treatment": "expense",
+                  "expense_account": "5100",
+                  "rounding": "HalfEven"
+                }},
+                "inputs": [{{
+                  "lot_code": "LOT-A",
+                  "taxability": {{"kind": "taxable", "rate_num": "50", "rate_den": "1", "volume_basis": 10, "source_document": "{excise_oid}"}},
+                  "entitlement": {{"entitlement_document": "{credit_oid}", "eligible_quantity": 2, "rate_num": "50", "rate_den": "1"}}
+                }}]
+              }},
+              "capitalize": {{
+                "lot_code": "LOT-A",
+                "inventory_account": "1400",
+                "quantity_offset_account": "1490",
+                "quantity": "10.000000 SHARE",
+                "purchase_cost_account": "1410",
+                "purchase_cost": "100.00 USD",
+                "key": "exp-excise-cap-lot-a",
+                "description": "Capitalized freight plus expensed excise with credit",
+                "evidence": ["{bol_oid}", "{excise_oid}", "{credit_oid}"]
+              }}
+            }}"#
+        ),
+    );
+    let exp_eval = ok(
+        &book,
+        &["rule", "landed-cost", "--from-json", &exp_excise_cap],
+    );
+    assert_eq!(text(&exp_eval, "event"), "rule_landed_cost");
+    let cap_legs = data(&exp_eval)
+        .get("capitalized_legs")
+        .and_then(Json::as_arr)
+        .expect("capitalized_legs");
+    // 5 base/landed legs (qty Dr/Cr, inv Dr 110.00, purchase Cr 100.00, freight Cr 10.00)
+    // + 3 expensed excise legs (expense Dr 4.00, credit receivable Dr 1.00, liability Cr 5.00).
+    assert_eq!(cap_legs.len(), 8, "{}", exp_eval.render());
+    let has_leg = |side: &str, amount: &str| {
+        cap_legs
+            .iter()
+            .any(|leg| text(leg, "side") == side && text(leg, "amount") == amount)
+    };
+    assert!(has_leg("debit", "110.00 USD"), "{}", exp_eval.render());
+    assert!(has_leg("debit", "4.00 USD"), "{}", exp_eval.render());
+    assert!(has_leg("debit", "1.00 USD"), "{}", exp_eval.render());
+    assert!(has_leg("credit", "5.00 USD"), "{}", exp_eval.render());
+    let exp_plan = ok(
+        &book,
+        &[
+            "rule",
+            "landed-cost",
+            "--from-json",
+            &exp_excise_cap,
+            "--dry-run",
+        ],
+    );
+    assert_eq!(text(&exp_plan, "event"), "plan");
+
+    // Currency unit in `capitalize.quantity` refuses cleanly as a usage error.
+    let currency_qty_cap = write_file(
+        "lc-currency-qty-cap.json",
+        &format!(
+            r#"{{
+              "mode": "evaluate",
+              "container": {{
+                "container_id": "CONT-CUR-QTY",
+                "effective_date": "2026-03-10",
+                "lots": [{{"lot_code": "LOT-A", "quantity": 10, "weight": 10, "fob_value": "100.00 USD"}}]
+              }},
+              "rule": {{
+                "name": "lc_cur_qty",
+                "version": 1,
+                "unit": "USD",
+                "inventory_account": "1400",
+                "lot_dimension": "lot",
+                "components": [{{
+                  "name": "freight",
+                  "kind": "ocean_freight",
+                  "clearing_account": "2050",
+                  "value_spec": {{"kind": "declared_amount"}},
+                  "basis": "weight",
+                  "allocation": {{"law": "LargestRemainder"}}
+                }}]
+              }},
+              "inputs": [{{"component": "freight", "source_document": "{bol_oid}", "amount": "10.00 USD"}}],
+              "capitalize": {{
+                "lot_code": "LOT-A",
+                "inventory_account": "1400",
+                "quantity_offset_account": "1490",
+                "quantity": "10.00 EUR",
+                "purchase_cost_account": "1410",
+                "purchase_cost": "100.00 USD",
+                "key": "cur-qty-cap",
+                "description": "Currency quantity must refuse",
+                "evidence": ["{bol_oid}"]
+              }}
+            }}"#
+        ),
+    );
+    let (status, err) = run(
+        &book,
+        &["rule", "landed-cost", "--from-json", &currency_qty_cap],
+        None,
+    );
     assert_eq!(status, 2, "{}", err.render());
     assert!(
-        text(data(&err), "message")
-            .contains("does not match lot `LOT-A` effective excise inventory account `1405`"),
+        text(data(&err), "message").contains("balanced noncurrency unit"),
         "{}",
         err.render()
     );

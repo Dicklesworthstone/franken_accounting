@@ -447,12 +447,20 @@ pub(super) fn prepare(
             }
         };
         if prepared.basis().law != group.law {
-            return Err(usage(
+            let message = if confined_draft.is_some() {
+                format!(
+                    "invoice lot_law={} differs from the retained account policy",
+                    group.law.name(),
+                )
+            } else {
                 format!(
                     "invoice lot_law={} differs from the retained account policy {}",
                     group.law.name(),
-                    prepared.basis().law.name()
-                ),
+                    prepared.basis().law.name(),
+                )
+            };
+            return Err(usage(
+                message,
                 "select the account's retained lot law; changing its law requires the ordinary reviewed lot-policy transition",
             ));
         }

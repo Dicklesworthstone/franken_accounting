@@ -517,6 +517,9 @@ pub enum CombinedContainerError {
         landed_cost_unit: UnitId,
         excise_unit: UnitId,
     },
+    IncompatibleRules {
+        detail: String,
+    },
     Overflow {
         at: String,
     },
@@ -535,6 +538,9 @@ impl fmt::Display for CombinedContainerError {
                 "landed-cost rule unit UnitId({}) differs from excise rule unit UnitId({})",
                 landed_cost_unit.0, excise_unit.0
             ),
+            Self::IncompatibleRules { detail } => {
+                write!(f, "incompatible landed-cost and excise rules: {detail}")
+            }
             Self::Overflow { at } => write!(f, "checked integer overflow at {at}"),
         }
     }
@@ -1147,9 +1153,59 @@ pub fn evaluate_container_landed_cost_with_excise(
             excise_unit: excise_rule.spec().unit,
         });
     }
+    if landed_rule.spec().lot_dimension != excise_rule.spec().lot_dimension {
+        return Err(CombinedContainerError::IncompatibleRules {
+            detail: format!(
+                "landed-cost lot_dimension `{}` differs from excise lot_dimension `{}`",
+                landed_rule.spec().lot_dimension,
+                excise_rule.spec().lot_dimension,
+            ),
+        });
+    }
     let unit = landed_rule.spec().unit;
     let landed_cost = evaluate_landed_cost(landed_rule, container, landed_inputs)?;
     let excise = evaluate_excise_at_entry(excise_rule, container, excise_inputs)?;
+
+    let excise_spec = excise_rule.spec();
+    let landed_spec = landed_rule.spec();
+    for lot in &container.lots {
+        let lc_inv = lot
+            .inventory_account
+            .as_deref()
+            .unwrap_or(landed_spec.inventory_account.as_str());
+        let ex_inv = lot
+            .inventory_account
+            .as_deref()
+            .unwrap_or(excise_spec.inventory_account.as_str());
+        if matches!(excise_spec.treatment, ExciseTreatment::CapitalizeToLot) && lc_inv != ex_inv {
+            return Err(CombinedContainerError::IncompatibleRules {
+                detail: format!(
+                    "lot `{}` landed-cost inventory account `{lc_inv}` differs from capitalizing excise inventory account `{ex_inv}`",
+                    lot.lot_code
+                ),
+            });
+        }
+        if lc_inv == excise_spec.liability_account
+            || lc_inv == excise_spec.credit_receivable_account
+        {
+            return Err(CombinedContainerError::IncompatibleRules {
+                detail: format!(
+                    "lot `{}` landed-cost inventory account `{lc_inv}` collides with excise liability or credit receivable account",
+                    lot.lot_code
+                ),
+            });
+        }
+        if let ExciseTreatment::Expense { expense_account } = &excise_spec.treatment
+            && lc_inv == expense_account.as_str()
+        {
+            return Err(CombinedContainerError::IncompatibleRules {
+                detail: format!(
+                    "lot `{}` landed-cost inventory account `{lc_inv}` collides with excise expense_account",
+                    lot.lot_code
+                ),
+            });
+        }
+    }
 
     let mut combined_lot_capitalized = BTreeMap::new();
     let mut total_capitalized = Amount::zero(unit);
@@ -1844,4 +1900,117 @@ fn credit_and_expense_edge_cases_preserve_exact_balance() {
         evaluate_excise_at_entry(&cap_rule, &bad_container, &partial_credit_inputs),
         Err(ExciseAtEntryError::InvalidContainer(_))
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn combined_landed_cost_and_excise_refuses_incompatible_accounts_and_dimensions() {
+    use crate::landed_cost::{
+        LandedCostAllocationSpec, LandedCostBasis, LandedCostComponentKind,
+        LandedCostComponentSpec, LandedCostInputs, LandedCostRule, LandedCostRuleSpec,
+        LandedCostValueSpec,
+    };
+
+    let usd = UnitId(1);
+    let container = synthetic_excise_container(usd);
+    let mut lc_inputs = LandedCostInputs::new();
+    lc_inputs.insert_amount("ocean_freight", Oid([0xB1; 32]), Amount::new(usd, 270_000));
+    let mut ex_inputs = ExciseAtEntryInputs::new();
+    ex_inputs
+        .insert_taxable(
+            "LOT-SPIRITS",
+            ExciseRate::new(1_350, 1),
+            100,
+            Oid([0x71; 32]),
+            None,
+        )
+        .insert_explicit_zero_rate("LOT-WINE", Oid([0x72; 32]), "Zero-rated")
+        .insert_explicit_zero_rate("LOT-NONALC", Oid([0x73; 32]), "Non-excise");
+
+    let make_lc = |inv: &str, dim: &str, clearing: &str| {
+        LandedCostRule::compile(LandedCostRuleSpec {
+            name: "lc_cross_check".into(),
+            version: 1,
+            unit: usd,
+            inventory_account: inv.into(),
+            lot_dimension: dim.into(),
+            components: vec![LandedCostComponentSpec {
+                name: "ocean_freight".into(),
+                kind: LandedCostComponentKind::OceanFreight,
+                clearing_account: clearing.into(),
+                value_spec: LandedCostValueSpec::DeclaredAmount,
+                basis: LandedCostBasis::Weight,
+                allocation: LandedCostAllocationSpec::LargestRemainder,
+            }],
+        })
+        .unwrap()
+    };
+
+    // 1. Mismatched lot_dimension refuses.
+    let err = evaluate_container_landed_cost_with_excise(
+        &make_lc("1400", "sku", "2110"),
+        &lc_inputs,
+        &capitalize_rule(usd),
+        &ex_inputs,
+        &container,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, CombinedContainerError::IncompatibleRules { ref detail } if detail.contains("lot_dimension")),
+        "unexpected error: {err:?}"
+    );
+
+    // 2. Disagreeing inventory_account under CapitalizeToLot refuses even without capitalize block.
+    let err = evaluate_container_landed_cost_with_excise(
+        &make_lc("1405", "lot", "2110"),
+        &lc_inputs,
+        &capitalize_rule(usd),
+        &ex_inputs,
+        &container,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, CombinedContainerError::IncompatibleRules { ref detail } if detail.contains("differs from capitalizing excise inventory account")),
+        "unexpected error: {err:?}"
+    );
+
+    // 3. Landed-cost inventory_account colliding with excise liability or expense_account refuses.
+    let err = evaluate_container_landed_cost_with_excise(
+        &make_lc("2180", "lot", "2110"),
+        &lc_inputs,
+        &expense_rule(usd),
+        &ex_inputs,
+        &container,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, CombinedContainerError::IncompatibleRules { ref detail } if detail.contains("excise liability or credit receivable")),
+        "unexpected error: {err:?}"
+    );
+    let err = evaluate_container_landed_cost_with_excise(
+        &make_lc("5180", "lot", "2110"),
+        &lc_inputs,
+        &expense_rule(usd),
+        &ex_inputs,
+        &container,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, CombinedContainerError::IncompatibleRules { ref detail } if detail.contains("excise expense_account")),
+        "unexpected error: {err:?}"
+    );
+
+    // 4. Landed-cost inventory_account colliding with excise credit_receivable_account refuses.
+    let err = evaluate_container_landed_cost_with_excise(
+        &make_lc("1285", "lot", "2110"),
+        &lc_inputs,
+        &expense_rule(usd),
+        &ex_inputs,
+        &container,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, CombinedContainerError::IncompatibleRules { ref detail } if detail.contains("excise liability or credit receivable")),
+        "unexpected error: {err:?}"
+    );
 }

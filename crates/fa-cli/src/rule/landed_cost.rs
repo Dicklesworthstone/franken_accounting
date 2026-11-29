@@ -24,7 +24,7 @@ use fa::rule::{
 };
 use fa_journal::refusal::{Refusal, exit};
 use fa_model::{EntryClass, EntryOrigin, EntryPayload, Id128, Oid, account_vid};
-use fa_money::{Amount, RoundingLaw, Side, UnitId, UnitRegistry};
+use fa_money::{Amount, RoundingLaw, Side, UnitId, UnitKind, UnitRegistry};
 use fa_time::DateDay;
 
 use crate::args::Args;
@@ -1040,6 +1040,16 @@ fn build_capitalized_proposal(
         &book.context().units,
     )
     .map_err(|error| usage(format!("capitalize.quantity: {error}"), LANDED_COST))?;
+    if quantity.mantissa <= 0
+        || book.context().units.get(quantity.unit).is_none_or(|unit| {
+            matches!(unit.kind, UnitKind::Currency { .. }) || unit.allows_single_sided()
+        })
+    {
+        return Err(usage(
+            "capitalize.quantity must be strictly positive in a registered balanced noncurrency unit",
+            LANDED_COST,
+        ));
+    }
     let purchase_cost_account = account_vid(
         book_id,
         req_str(cap_doc, "purchase_cost_account", "capitalize")?,
@@ -1101,40 +1111,130 @@ fn build_capitalized_proposal(
         .combined
         .map(|c| &c.excise)
         .or(derivations.excise);
-    let mut excise_credit_pair: Option<(fgdb_types::VId, fgdb_types::VId, Amount)> = None;
-    if let (Some(excise), Some(erule)) = (excise_source, derivations.excise_rule)
-        && matches!(excise.treatment, ExciseTreatment::CapitalizeToLot)
-    {
+    let mut extra_excise_legs: Vec<(Side, fgdb_types::VId, Amount)> = Vec::new();
+    if let (Some(excise), Some(erule)) = (excise_source, derivations.excise_rule) {
         let liability_account = account_vid(book_id, &erule.spec().liability_account);
-        if let Some(excise_cap) = excise.lot_capitalized_totals.get(lot_code)
-            && excise_cap.mantissa > 0
-        {
-            credits.push((liability_account, *excise_cap));
+        if liability_account == inventory_account {
+            return Err(usage(
+                "capitalize.inventory_account collides with excise.rule.liability_account",
+                LANDED_COST,
+            ));
         }
-        if let Some(outcome) = excise.lots.iter().find(|o| o.lot_code == lot_code)
-            && outcome.credit_receivable.mantissa > 0
-        {
-            let credit_account = account_vid(book_id, &erule.spec().credit_receivable_account);
-            if credit_account == inventory_account {
-                return Err(usage(
-                    "capitalize.inventory_account collides with excise.rule.credit_receivable_account",
-                    LANDED_COST,
-                ));
+        if liability_account == quantity_offset_account {
+            return Err(usage(
+                "capitalize.quantity_offset_account collides with excise.rule.liability_account",
+                LANDED_COST,
+            ));
+        }
+        let outcome = excise.lots.iter().find(|o| o.lot_code == lot_code);
+        match &excise.treatment {
+            ExciseTreatment::CapitalizeToLot => {
+                if let Some(excise_cap) = excise.lot_capitalized_totals.get(lot_code)
+                    && excise_cap.mantissa > 0
+                {
+                    credits.push((liability_account, *excise_cap));
+                }
+                if let Some(outcome) = outcome
+                    && outcome.credit_receivable.mantissa > 0
+                {
+                    let credit_account =
+                        account_vid(book_id, &erule.spec().credit_receivable_account);
+                    if credit_account == inventory_account {
+                        return Err(usage(
+                            "capitalize.inventory_account collides with excise.rule.credit_receivable_account",
+                            LANDED_COST,
+                        ));
+                    }
+                    if credit_account == quantity_offset_account {
+                        return Err(usage(
+                            "capitalize.quantity_offset_account collides with excise.rule.credit_receivable_account",
+                            LANDED_COST,
+                        ));
+                    }
+                    if credit_account == liability_account {
+                        return Err(usage(
+                            "excise.rule.credit_receivable_account collides with excise.rule.liability_account",
+                            LANDED_COST,
+                        ));
+                    }
+                    extra_excise_legs.push((
+                        Side::Debit,
+                        credit_account,
+                        outcome.credit_receivable,
+                    ));
+                    extra_excise_legs.push((
+                        Side::Credit,
+                        liability_account,
+                        outcome.credit_receivable,
+                    ));
+                }
             }
-            if liability_account == inventory_account {
-                return Err(usage(
-                    "capitalize.inventory_account collides with excise.rule.liability_account",
-                    LANDED_COST,
-                ));
+            ExciseTreatment::Expense { expense_account } => {
+                let expense_account_vid = account_vid(book_id, expense_account);
+                if expense_account_vid == inventory_account {
+                    return Err(usage(
+                        "capitalize.inventory_account collides with excise.rule.expense_account",
+                        LANDED_COST,
+                    ));
+                }
+                if expense_account_vid == quantity_offset_account {
+                    return Err(usage(
+                        "capitalize.quantity_offset_account collides with excise.rule.expense_account",
+                        LANDED_COST,
+                    ));
+                }
+                if expense_account_vid == liability_account {
+                    return Err(usage(
+                        "excise.rule.expense_account collides with excise.rule.liability_account",
+                        LANDED_COST,
+                    ));
+                }
+                if let Some(outcome) = outcome
+                    && outcome.gross_excise.mantissa > 0
+                {
+                    if outcome.expensed_amount.mantissa > 0 {
+                        extra_excise_legs.push((
+                            Side::Debit,
+                            expense_account_vid,
+                            outcome.expensed_amount,
+                        ));
+                    }
+                    if outcome.credit_receivable.mantissa > 0 {
+                        let credit_account =
+                            account_vid(book_id, &erule.spec().credit_receivable_account);
+                        if credit_account == inventory_account {
+                            return Err(usage(
+                                "capitalize.inventory_account collides with excise.rule.credit_receivable_account",
+                                LANDED_COST,
+                            ));
+                        }
+                        if credit_account == quantity_offset_account {
+                            return Err(usage(
+                                "capitalize.quantity_offset_account collides with excise.rule.credit_receivable_account",
+                                LANDED_COST,
+                            ));
+                        }
+                        if credit_account == liability_account {
+                            return Err(usage(
+                                "excise.rule.credit_receivable_account collides with excise.rule.liability_account",
+                                LANDED_COST,
+                            ));
+                        }
+                        if credit_account == expense_account_vid {
+                            return Err(usage(
+                                "excise.rule.credit_receivable_account collides with excise.rule.expense_account",
+                                LANDED_COST,
+                            ));
+                        }
+                        extra_excise_legs.push((
+                            Side::Debit,
+                            credit_account,
+                            outcome.credit_receivable,
+                        ));
+                    }
+                    extra_excise_legs.push((Side::Credit, liability_account, outcome.gross_excise));
+                }
             }
-            if credit_account == liability_account {
-                return Err(usage(
-                    "excise.rule.credit_receivable_account collides with excise.rule.liability_account",
-                    LANDED_COST,
-                ));
-            }
-            excise_credit_pair =
-                Some((credit_account, liability_account, outcome.credit_receivable));
         }
     }
 
@@ -1147,15 +1247,10 @@ fn build_capitalized_proposal(
         &credits,
         &dimensions,
     )?;
-    if let Some((credit_account, liability_account, credit_amount)) = excise_credit_pair {
-        let mut debit_credit =
-            fa_model::LegPayload::simple(Side::Debit, credit_account, credit_amount);
-        debit_credit.dimension_set = dimensions.clone();
-        let mut credit_liability =
-            fa_model::LegPayload::simple(Side::Credit, liability_account, credit_amount);
-        credit_liability.dimension_set = dimensions;
-        legs.push(debit_credit);
-        legs.push(credit_liability);
+    for (side, account, amount) in extra_excise_legs {
+        let mut leg = fa_model::LegPayload::simple(side, account, amount);
+        leg.dimension_set = dimensions.clone();
+        legs.push(leg);
     }
 
     let unit_totals = EntryPayload::fold_unit_totals(&legs)
