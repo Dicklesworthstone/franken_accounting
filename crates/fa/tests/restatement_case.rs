@@ -828,7 +828,8 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         assert_eq!(denial.code, "FA-REF-011");
         assert_eq!(book.head().unwrap(), head);
         assert!(
-            book.scenario("adjusted")
+            book.scenario(&planner, "adjusted")
+                .unwrap()
                 .unwrap()
                 .unwrap()
                 .intents

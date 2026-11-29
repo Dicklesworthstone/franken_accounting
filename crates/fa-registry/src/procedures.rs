@@ -790,7 +790,9 @@ fn well_formed_evidence(e: &str) -> bool {
 
 impl Procedures {
     pub fn embedded() -> Result<Self, RegistryError> {
-        Self::from_text(PROCEDURES)
+        static CACHE: std::sync::OnceLock<Result<Procedures, RegistryError>> =
+            std::sync::OnceLock::new();
+        CACHE.get_or_init(|| Self::from_text(PROCEDURES)).clone()
     }
 
     pub fn from_text(text: &str) -> Result<Self, RegistryError> {

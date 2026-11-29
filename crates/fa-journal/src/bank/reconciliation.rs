@@ -130,6 +130,182 @@ struct CashFold {
     entries: BTreeSet<EntryRef>,
 }
 
+struct CachedEntry {
+    row: fgdb::VertexRow,
+    entry: fa_model::Entry,
+    fragmented: bool,
+}
+
+/// Authenticated Entry snapshot and BankMatchHistory at a single prefix `at`.
+///
+/// Because `verify_entry_history(0..=at)` proves every Entry birth in `0..=at`
+/// immutable and `lifecycle::history_at(0..=at)` proves every confirmation and
+/// unmatch birth in `0..=at` immutable, any earlier prefix `eval_at <= at`
+/// observes the exact chronological prefix of this same verified basis without
+/// repeating `O(R)` full delta-stream scans.
+struct VerifiedBasis {
+    at: CommitSeq,
+    entries: Vec<CachedEntry>,
+    matches: super::BankMatchHistory,
+}
+
+impl VerifiedBasis {
+    fn load<V: Vfs + Clone>(
+        db: &Database<V>,
+        cx: &PurposeContexts,
+        book: &BookContext,
+        at: CommitSeq,
+    ) -> Outcome<Self> {
+        if let Err(error) = crate::entry_history::verify_entry_history(db, cx, book, Some(at)) {
+            return match error {
+                KernelError::Corrupt(message) => Ok(Err(drift(message))),
+                error => Err(error),
+            };
+        }
+        let matches = match lifecycle::history_at(db, cx, book, at)? {
+            Ok(matches) => matches,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let mut rows = crate::op_witness::vertices_at(db, at)?;
+        rows.sort_by_key(|row| (row.created_at, row.vid));
+        let mut entries = Vec::new();
+        for row in rows {
+            checkpoint(cx)?;
+            if !row.labels.contains(&label::ENTRY) {
+                continue;
+            }
+            let fragmented = matches!(
+                crate::rows::prop(&row, property::FA_PAYLOAD),
+                Some(CanonicalScalar::Bytes(bytes))
+                    if crate::entry_storage::is_stored_entry_payload(bytes.as_slice())
+            );
+            let entry = crate::entry_storage::decode_at(db, &row, at)?;
+            entries.push(CachedEntry {
+                row,
+                entry,
+                fragmented,
+            });
+        }
+        Ok(Ok(Self {
+            at,
+            entries,
+            matches,
+        }))
+    }
+
+    fn active_matches_at(&self, eval_at: CommitSeq) -> Vec<BankMatchRecorded> {
+        if eval_at == self.at {
+            return self.matches.active.clone();
+        }
+        let unmatched: BTreeSet<VId> = self
+            .matches
+            .unmatches
+            .iter()
+            .filter(|u| u.recorded_at <= eval_at)
+            .map(|u| u.unmatch.target.vid)
+            .collect();
+        self.matches
+            .confirmations
+            .iter()
+            .filter(|c| c.recorded_at <= eval_at && !unmatched.contains(&c.match_vid))
+            .cloned()
+            .collect()
+    }
+}
+
+fn cash_fold_with_basis<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    manifest: &BankImportManifest,
+    at: CommitSeq,
+    basis: &VerifiedBasis,
+) -> Outcome<CashFold> {
+    let Some(account_row) = db.vertex_at(manifest.account, at)? else {
+        return Ok(Err(invalid(
+            "the statement cash account does not exist at the evaluated prefix",
+        )));
+    };
+    let account = AccountRow::decode(&account_row)?;
+    if !account_row.labels.contains(&label::ACCOUNT)
+        || !super::admits_statement_account(&account)
+        || !book
+            .units
+            .get(manifest.unit)
+            .is_some_and(|unit| matches!(unit.kind, UnitKind::Currency { .. }))
+        || matches!(account.unit_policy, UnitPolicy::Single(unit) if unit != manifest.unit)
+    {
+        return Ok(Err(invalid(
+            "exact bank closing requires a debit-normal Asset or credit-normal Liability leaf in the statement currency",
+        )));
+    }
+    let mut amount = 0_i128;
+    let mut digest = domain_digest(
+        CASH_FOLD_DOMAIN,
+        &[
+            &book.book_id.0,
+            &manifest.account.0.to_le_bytes(),
+            &manifest.unit.0.to_le_bytes(),
+            &manifest.statement_date.0.to_le_bytes(),
+        ],
+    );
+    let mut entries = BTreeSet::new();
+    let mut visibility = BTreeMap::new();
+    for item in &basis.entries {
+        checkpoint(cx)?;
+        if item.row.created_at > at {
+            break;
+        }
+        let decoded_holder;
+        let entry = if item.fragmented && at != basis.at {
+            decoded_holder = crate::entry_storage::decode_at(db, &item.row, at)?;
+            &decoded_holder
+        } else {
+            &item.entry
+        };
+        if entry.proposal.class == EntryClass::PENDING
+            || entry.proposal.effective_date > manifest.statement_date
+            || !crate::migration::visible_at(db, entry, at, &mut visibility)?
+        {
+            continue;
+        }
+        for (ordinal, leg) in entry.proposal.legs.iter().enumerate() {
+            if leg.account_ref != manifest.account || leg.amount.unit != manifest.unit {
+                continue;
+            }
+            amount = match leg.side {
+                Side::Debit => amount.checked_add(leg.amount.mantissa),
+                Side::Credit => amount.checked_sub(leg.amount.mantissa),
+            }
+            .ok_or_else(|| {
+                KernelError::Corrupt("cumulative reconciled cash overflows i128".into())
+            })?;
+            let mut contribution = Writer::new();
+            contribution
+                .fixed(&digest)
+                .u128(item.row.vid.0)
+                .fixed(&entry.entry_digest)
+                .u64(item.row.created_at.0)
+                .u16(u16::try_from(ordinal).map_err(|_| {
+                    KernelError::Corrupt("cash leg ordinal exceeds its native bound".into())
+                })?)
+                .i32(entry.proposal.effective_date.0)
+                .u8(match leg.side {
+                    Side::Debit => 0,
+                    Side::Credit => 1,
+                })
+                .i128(leg.amount.mantissa);
+            digest = domain_digest(CASH_FOLD_DOMAIN, &[&contribution.finish()?]);
+            entries.insert(entry.entry_ref(item.row.vid));
+        }
+    }
+    Ok(Ok(CashFold {
+        balance: amount,
+        digest,
+        entries,
+    }))
+}
+
 fn cash_fold<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &PurposeContexts,
@@ -237,6 +413,62 @@ fn selected_matches<V: Vfs + Clone>(
         Ok(active) => active,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    selected_matches_from_active(
+        db,
+        cx,
+        book,
+        manifest,
+        manifest_oid,
+        at,
+        require_complete,
+        &active,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn selected_matches_with_basis<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    manifest: &BankImportManifest,
+    manifest_oid: Oid,
+    at: CommitSeq,
+    require_complete: bool,
+    basis: &VerifiedBasis,
+) -> Outcome<Vec<BankDecisionRef>> {
+    let active = basis.active_matches_at(at);
+    let slice_history = super::BankMatchHistory {
+        known_at: at,
+        confirmations: Vec::new(),
+        unmatches: Vec::new(),
+        active,
+    };
+    if let Err(refusal) = verify::verify_active_entries(db, cx, book, &slice_history)? {
+        return Ok(Err(refusal));
+    }
+    selected_matches_from_active(
+        db,
+        cx,
+        book,
+        manifest,
+        manifest_oid,
+        at,
+        require_complete,
+        &slice_history.active,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn selected_matches_from_active<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    manifest: &BankImportManifest,
+    manifest_oid: Oid,
+    at: CommitSeq,
+    require_complete: bool,
+    active: &[BankMatchRecorded],
+) -> Outcome<Vec<BankDecisionRef>> {
     let selected: Vec<&BankMatchRecorded> = active
         .iter()
         .filter(|recorded| {
@@ -422,21 +654,24 @@ fn verify_import_at<V: Vfs + Clone>(
     Ok(Ok(()))
 }
 
+type ImportVerificationKey = (Oid, VId, [u8; 32], CommitSeq, CommitSeq);
+
 fn verify_sources<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &PurposeContexts,
     book: &BookContext,
     claim: &ReconciledClaim,
 ) -> Outcome<()> {
-    verify_sources_at(db, cx, book, claim, claim.evaluated_known_at)
+    verify_sources_at_cached(db, cx, book, claim, claim.evaluated_known_at, None)
 }
 
-fn verify_sources_at<V: Vfs + Clone>(
+fn verify_sources_at_cached<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &PurposeContexts,
     book: &BookContext,
     claim: &ReconciledClaim,
     at: CommitSeq,
+    mut verified_imports: Option<&mut BTreeSet<ImportVerificationKey>>,
 ) -> Outcome<()> {
     let mut manifest = &claim.manifest;
     let mut manifest_oid = claim.manifest_oid;
@@ -455,18 +690,32 @@ fn verify_sources_at<V: Vfs + Clone>(
                 "a reconciled predecessor chain repeats its source",
             )));
         }
-        if let Err(refusal) = verify_import_at(
-            db,
-            cx,
-            book,
-            manifest,
-            manifest_oid,
-            run,
-            receipt,
-            imported,
-            at,
-        )? {
-            return Ok(Err(refusal));
+        if manifest.book_id != book.book_id || manifest.document_oid()? != manifest_oid {
+            return Ok(Err(drift(
+                "a reconciled statement's source identity or publication coordinate differs",
+            )));
+        }
+        let cache_key = (manifest_oid, run, receipt, imported, at);
+        let already_verified = verified_imports
+            .as_deref()
+            .is_some_and(|cache| cache.contains(&cache_key));
+        if !already_verified {
+            if let Err(refusal) = verify_import_at(
+                db,
+                cx,
+                book,
+                manifest,
+                manifest_oid,
+                run,
+                receipt,
+                imported,
+                at,
+            )? {
+                return Ok(Err(refusal));
+            }
+            if let Some(cache) = verified_imports.as_deref_mut() {
+                cache.insert(cache_key);
+            }
         }
         match (previous, &manifest.predecessor) {
             (Some(old), Some(binding)) => {
@@ -570,6 +819,16 @@ fn history_at<V: Vfs + Clone>(
     book: &BookContext,
     at: CommitSeq,
 ) -> Outcome<Vec<BankReconciliationRecorded>> {
+    history_at_with_basis(db, cx, book, at, None)
+}
+
+fn history_at_with_basis<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    at: CommitSeq,
+    preverified: Option<&VerifiedBasis>,
+) -> Outcome<Vec<BankReconciliationRecorded>> {
     let mut births = BTreeMap::new();
     let mut through = 0_u64;
     for batch in db.delta_since(CommitSeq(0))? {
@@ -640,6 +899,13 @@ fn history_at<V: Vfs + Clone>(
     }
     let mut result = Vec::new();
     let mut protected_edges: BTreeMap<EId, CommitSeq> = BTreeMap::new();
+    let max_eval_at = births
+        .values()
+        .filter_map(|born| born.0.checked_sub(1))
+        .max()
+        .map(CommitSeq);
+    let mut owned_basis: Option<VerifiedBasis> = None;
+    let mut verified_imports: BTreeSet<ImportVerificationKey> = BTreeSet::new();
     for (vid, born) in births {
         let Some(row) = db.vertex_at(vid, at)?.map(|row| row.seen_at(at)) else {
             return Ok(Err(drift(
@@ -680,14 +946,43 @@ fn history_at<V: Vfs + Clone>(
                 "a reconciliation attestation has invalid book or evaluated coordinates",
             )));
         }
-        if let Err(refusal) = verify_sources(db, cx, book, &claim)? {
+        if let Err(refusal) = verify_sources_at_cached(
+            db,
+            cx,
+            book,
+            &claim,
+            claim.evaluated_known_at,
+            Some(&mut verified_imports),
+        )? {
             return Ok(Err(refusal));
         }
-        let cash = match cash_fold(db, cx, book, &claim.manifest, claim.evaluated_known_at)? {
+        let basis = match preverified {
+            Some(basis) => basis,
+            None => {
+                if owned_basis.is_none() {
+                    let load_at = max_eval_at.unwrap_or(claim.evaluated_known_at);
+                    owned_basis = match VerifiedBasis::load(db, cx, book, load_at)? {
+                        Ok(basis) => Some(basis),
+                        Err(refusal) => return Ok(Err(refusal)),
+                    };
+                }
+                owned_basis
+                    .as_ref()
+                    .expect("owned_basis initialized immediately above")
+            }
+        };
+        let cash = match cash_fold_with_basis(
+            db,
+            cx,
+            book,
+            &claim.manifest,
+            claim.evaluated_known_at,
+            basis,
+        )? {
             Ok(cash) => cash,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let matches = match selected_matches(
+        let matches = match selected_matches_with_basis(
             db,
             cx,
             book,
@@ -695,6 +990,7 @@ fn history_at<V: Vfs + Clone>(
             claim.manifest_oid,
             claim.evaluated_known_at,
             true,
+            basis,
         )? {
             Ok(matches) => matches,
             Err(refusal) => return Ok(Err(drift(refusal.message))),
@@ -1557,25 +1853,48 @@ pub(crate) fn states_at<V: Vfs + Clone>(
         Ok(history) => history,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let mut reconciliations = Vec::new();
-    for recorded in history
+    let selected: Vec<_> = history
         .into_iter()
         .filter(|recorded| manifest_oid.is_none_or(|oid| recorded.claim.manifest_oid == oid))
-    {
+        .collect();
+    if selected.is_empty() {
+        return Ok(Ok(Vec::new()));
+    }
+    let basis = match VerifiedBasis::load(db, cx, book, at)? {
+        Ok(basis) => basis,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let mut reconciliations = Vec::with_capacity(selected.len());
+    for recorded in selected {
         let claim = &recorded.claim;
-        let current = match cash_fold(db, cx, book, &claim.manifest, at)? {
+        let current = match cash_fold_with_basis(db, cx, book, &claim.manifest, at, &basis)? {
             Ok(cash) => cash,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let original = match cash_fold(db, cx, book, &claim.manifest, claim.evaluated_known_at)? {
+        let original = match cash_fold_with_basis(
+            db,
+            cx,
+            book,
+            &claim.manifest,
+            claim.evaluated_known_at,
+            &basis,
+        )? {
             Ok(cash) => cash,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let active_matches =
-            match selected_matches(db, cx, book, &claim.manifest, claim.manifest_oid, at, false)? {
-                Ok(matches) => matches,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
+        let active_matches = match selected_matches_with_basis(
+            db,
+            cx,
+            book,
+            &claim.manifest,
+            claim.manifest_oid,
+            at,
+            false,
+            &basis,
+        )? {
+            Ok(matches) => matches,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         let changed_entries = current
             .entries
             .symmetric_difference(&original.entries)
@@ -1652,21 +1971,24 @@ pub(crate) fn verify_history_at<V: Vfs + Clone>(
     book: &BookContext,
     at: CommitSeq,
 ) -> Outcome<()> {
-    if let Err(error) = crate::entry_history::verify_entry_history(db, cx, book, Some(at)) {
-        return match error {
-            KernelError::Corrupt(message) => Ok(Err(drift(message))),
-            error => Err(error),
-        };
-    }
-    if let Err(refusal) = lifecycle::history_at(db, cx, book, at)? {
-        return Ok(Err(refusal));
-    }
-    let history = match history_at(db, cx, book, at)? {
+    let basis = match VerifiedBasis::load(db, cx, book, at)? {
+        Ok(basis) => basis,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let history = match history_at_with_basis(db, cx, book, at, Some(&basis))? {
         Ok(history) => history,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    let mut verified_imports: BTreeSet<ImportVerificationKey> = BTreeSet::new();
     for recorded in history {
-        if let Err(refusal) = verify_sources_at(db, cx, book, &recorded.claim, at)? {
+        if let Err(refusal) = verify_sources_at_cached(
+            db,
+            cx,
+            book,
+            &recorded.claim,
+            at,
+            Some(&mut verified_imports),
+        )? {
             return Ok(Err(refusal));
         }
         if let Err(refusal) = citing_entries_at(db, cx, &recorded, at)? {

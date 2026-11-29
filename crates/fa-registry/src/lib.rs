@@ -42,6 +42,7 @@ pub use g0::{
 
 use core::fmt;
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use fa_time::{PeriodKind, PeriodState};
 
@@ -144,6 +145,11 @@ pub struct ExitCodes {
 
 impl ExitCodes {
     pub fn embedded() -> Result<Self, RegistryError> {
+        static CACHE: OnceLock<Result<ExitCodes, RegistryError>> = OnceLock::new();
+        CACHE.get_or_init(Self::parse_embedded).clone()
+    }
+
+    fn parse_embedded() -> Result<Self, RegistryError> {
         const R: &str = "exit_codes.toml";
         let doc = load(R, EXIT_CODES)?;
         let mut rows = Vec::new();
@@ -204,14 +210,22 @@ pub struct EntryClass {
     pub carries_open_items: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EntryClasses {
     pub rows: Vec<EntryClass>,
 }
 
 impl EntryClasses {
+    pub(crate) fn embedded_ref() -> Result<&'static Self, RegistryError> {
+        static CACHE: OnceLock<Result<EntryClasses, RegistryError>> = OnceLock::new();
+        CACHE
+            .get_or_init(|| Self::parse(ENTRY_CLASSES))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
     pub fn embedded() -> Result<Self, RegistryError> {
-        Self::parse(ENTRY_CLASSES)
+        Self::embedded_ref().cloned()
     }
 
     pub fn parse(text: &str) -> Result<Self, RegistryError> {
@@ -302,7 +316,10 @@ pub struct IntentDependencies {
 
 impl IntentDependencies {
     pub fn embedded() -> Result<Self, RegistryError> {
-        Self::parse(&EntryClasses::embedded()?, INTENTS)
+        static CACHE: OnceLock<Result<IntentDependencies, RegistryError>> = OnceLock::new();
+        CACHE
+            .get_or_init(|| Self::parse(EntryClasses::embedded_ref()?, INTENTS))
+            .clone()
     }
 
     pub fn parse(classes: &EntryClasses, text: &str) -> Result<Self, RegistryError> {
@@ -403,6 +420,12 @@ pub struct ControlKinds {
 
 impl ControlKinds {
     pub fn embedded(classes: &EntryClasses) -> Result<Self, RegistryError> {
+        if EntryClasses::embedded_ref().is_ok_and(|embedded| embedded == classes) {
+            static CACHE: OnceLock<Result<ControlKinds, RegistryError>> = OnceLock::new();
+            return CACHE
+                .get_or_init(|| Self::parse(EntryClasses::embedded_ref()?, ENTRY_CLASSES))
+                .clone();
+        }
         Self::parse(classes, ENTRY_CLASSES)
     }
 
@@ -617,7 +640,7 @@ fn is_refusal_code(code: &str) -> bool {
         .is_some_and(|n| n.len() == 3 && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Admissibility {
     cells: BTreeMap<(String, PeriodState), (Decision, Option<String>, Qualifier)>,
     /// Rules by period kind (`[[kind]]` rows).
@@ -632,7 +655,18 @@ pub struct Admissibility {
 }
 
 impl Admissibility {
+    pub(crate) fn embedded_ref() -> Result<&'static Self, RegistryError> {
+        static CACHE: OnceLock<Result<Admissibility, RegistryError>> = OnceLock::new();
+        CACHE
+            .get_or_init(|| Self::parse(EntryClasses::embedded_ref()?, ADMISSIBILITY))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
     pub fn embedded(classes: &EntryClasses) -> Result<Self, RegistryError> {
+        if EntryClasses::embedded_ref().is_ok_and(|embedded| embedded == classes) {
+            return Self::embedded_ref().cloned();
+        }
         Self::parse(classes, ADMISSIBILITY)
     }
 
@@ -1123,7 +1157,8 @@ pub struct UnitRow {
 }
 
 pub fn units_embedded() -> Result<Vec<UnitRow>, RegistryError> {
-    parse_units(UNITS)
+    static CACHE: OnceLock<Result<Vec<UnitRow>, RegistryError>> = OnceLock::new();
+    CACHE.get_or_init(|| parse_units(UNITS)).clone()
 }
 
 /// Parse explicit, append-only unit identities and their immutable defaults.
@@ -1217,6 +1252,11 @@ pub struct RoundingLawRow {
 }
 
 pub fn rounding_laws_embedded() -> Result<Vec<RoundingLawRow>, RegistryError> {
+    static CACHE: OnceLock<Result<Vec<RoundingLawRow>, RegistryError>> = OnceLock::new();
+    CACHE.get_or_init(parse_rounding_laws_embedded).clone()
+}
+
+fn parse_rounding_laws_embedded() -> Result<Vec<RoundingLawRow>, RegistryError> {
     const R: &str = "rounding_laws.toml";
     let doc = load(R, ROUNDING_LAWS)?;
     let mut rows = Vec::new();
@@ -1255,6 +1295,11 @@ pub struct Symbols {
 
 impl Symbols {
     pub fn embedded() -> Result<Self, RegistryError> {
+        static CACHE: OnceLock<Result<Symbols, RegistryError>> = OnceLock::new();
+        CACHE.get_or_init(Self::parse_embedded).clone()
+    }
+
+    fn parse_embedded() -> Result<Self, RegistryError> {
         const R: &str = "symbols.toml";
         let doc = load(R, SYMBOLS)?;
         let mut out = Self::default();
@@ -1333,7 +1378,7 @@ pub struct Registries {
 impl Registries {
     pub fn embedded() -> Result<Self, RegistryError> {
         let entry_classes = EntryClasses::embedded()?;
-        let intent_dependencies = IntentDependencies::parse(&entry_classes, INTENTS)?;
+        let intent_dependencies = IntentDependencies::embedded()?;
         let control_kinds = ControlKinds::embedded(&entry_classes)?;
         let admissibility = Admissibility::embedded(&entry_classes)?;
         Ok(Self {
@@ -2097,6 +2142,11 @@ const LIMITS: &str = include_str!("../../../registries/limits.toml");
 /// `registries/limits.toml` as `name → value`; fa-model's compiled constants
 /// are cross-checked against it.
 pub fn limits_embedded() -> Result<BTreeMap<String, u64>, RegistryError> {
+    static CACHE: OnceLock<Result<BTreeMap<String, u64>, RegistryError>> = OnceLock::new();
+    CACHE.get_or_init(parse_limits_embedded).clone()
+}
+
+fn parse_limits_embedded() -> Result<BTreeMap<String, u64>, RegistryError> {
     const R: &str = "limits.toml";
     let doc = load(R, LIMITS)?;
     let mut out = BTreeMap::new();
@@ -2120,7 +2170,10 @@ pub fn limits_embedded() -> Result<BTreeMap<String, u64>, RegistryError> {
 
 /// Representability ceiling of each registered gross register column.
 pub fn register_capacity_embedded() -> Result<i128, RegistryError> {
-    parse_register_capacity(LIMITS)
+    static CACHE: OnceLock<Result<i128, RegistryError>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| parse_register_capacity(LIMITS))
+        .clone()
 }
 
 fn parse_register_capacity(text: &str) -> Result<i128, RegistryError> {
@@ -2210,6 +2263,11 @@ pub struct AccountTypeRow {
 /// `registries/account_types.toml`; fa-model's `AccountType` constants are
 /// cross-checked against it.
 pub fn account_types_embedded() -> Result<Vec<AccountTypeRow>, RegistryError> {
+    static CACHE: OnceLock<Result<Vec<AccountTypeRow>, RegistryError>> = OnceLock::new();
+    CACHE.get_or_init(parse_account_types_embedded).clone()
+}
+
+fn parse_account_types_embedded() -> Result<Vec<AccountTypeRow>, RegistryError> {
     const R: &str = "account_types.toml";
     let doc = load(R, ACCOUNT_TYPES)?;
     let mut rows = Vec::new();

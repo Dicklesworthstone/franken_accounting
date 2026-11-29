@@ -76,6 +76,12 @@ pub struct Steward {
 impl Steward {
     /// Load and cross-check the embedded policy.
     pub fn embedded() -> Result<Self, RegistryError> {
+        static CACHE: std::sync::OnceLock<Result<Steward, RegistryError>> =
+            std::sync::OnceLock::new();
+        CACHE.get_or_init(Self::build_embedded).clone()
+    }
+
+    fn build_embedded() -> Result<Self, RegistryError> {
         let classes = EntryClasses::embedded()?;
         let matrix = Admissibility::embedded(&classes)?;
         let sod = SodPolicy::embedded(&classes, &matrix)?;

@@ -1438,7 +1438,9 @@ pub struct LotLaws {
 
 impl LotLaws {
     pub fn embedded() -> Result<Self, RegistryError> {
-        Self::parse(LOT_LAWS_TOML)
+        static CACHE: std::sync::OnceLock<Result<LotLaws, RegistryError>> =
+            std::sync::OnceLock::new();
+        CACHE.get_or_init(|| Self::parse(LOT_LAWS_TOML)).clone()
     }
 
     pub fn parse(text: &str) -> Result<Self, RegistryError> {
@@ -1621,7 +1623,11 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 
 impl ConversionLaws {
     pub fn embedded() -> Result<Self, RegistryError> {
-        Self::parse(CONVERSION_LAWS_TOML)
+        static CACHE: std::sync::OnceLock<Result<ConversionLaws, RegistryError>> =
+            std::sync::OnceLock::new();
+        CACHE
+            .get_or_init(|| Self::parse(CONVERSION_LAWS_TOML))
+            .clone()
     }
 
     pub fn parse(text: &str) -> Result<Self, RegistryError> {
@@ -1795,6 +1801,18 @@ const EXPECTED_SUPERSESSION_KINDS: &[(u8, &str)] = &[
 
 impl SupersessionKinds {
     pub fn embedded(classes: &crate::EntryClasses) -> Result<Self, RegistryError> {
+        if crate::EntryClasses::embedded_ref().is_ok_and(|embedded| embedded == classes) {
+            static CACHE: std::sync::OnceLock<Result<SupersessionKinds, RegistryError>> =
+                std::sync::OnceLock::new();
+            return CACHE
+                .get_or_init(|| {
+                    Self::parse(
+                        SUPERSESSION_KINDS_TOML,
+                        crate::EntryClasses::embedded_ref()?,
+                    )
+                })
+                .clone();
+        }
         Self::parse(SUPERSESSION_KINDS_TOML, classes)
     }
 
@@ -2304,6 +2322,13 @@ pub struct FxLaws {
 
 impl FxLaws {
     pub fn embedded(classes: &crate::EntryClasses) -> Result<Self, RegistryError> {
+        if crate::EntryClasses::embedded_ref().is_ok_and(|embedded| embedded == classes) {
+            static CACHE: std::sync::OnceLock<Result<FxLaws, RegistryError>> =
+                std::sync::OnceLock::new();
+            return CACHE
+                .get_or_init(|| Self::parse(FX_LAWS_TOML, crate::EntryClasses::embedded_ref()?))
+                .clone();
+        }
         Self::parse(FX_LAWS_TOML, classes)
     }
 
@@ -2710,7 +2735,9 @@ pub struct Formats {
 
 impl Formats {
     pub fn embedded() -> Result<Self, RegistryError> {
-        Self::parse(FORMATS_TOML)
+        static CACHE: std::sync::OnceLock<Result<Formats, RegistryError>> =
+            std::sync::OnceLock::new();
+        CACHE.get_or_init(|| Self::parse(FORMATS_TOML)).clone()
     }
 
     pub fn parse(src: &str) -> Result<Self, RegistryError> {

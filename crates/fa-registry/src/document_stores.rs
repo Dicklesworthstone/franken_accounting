@@ -28,7 +28,11 @@ pub struct DocumentStores {
 
 impl DocumentStores {
     pub fn embedded() -> Result<Self, RegistryError> {
-        Self::from_text(DOCUMENT_STORES)
+        static CACHE: std::sync::OnceLock<Result<DocumentStores, RegistryError>> =
+            std::sync::OnceLock::new();
+        CACHE
+            .get_or_init(|| Self::from_text(DOCUMENT_STORES))
+            .clone()
     }
 
     pub fn from_text(text: &str) -> Result<Self, RegistryError> {

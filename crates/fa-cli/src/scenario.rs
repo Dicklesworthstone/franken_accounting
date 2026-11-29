@@ -183,14 +183,16 @@ fn fork(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         date,
         description,
     )??;
-    let view = book.scenario(&name)?.ok_or_else(|| unknown(&name))?;
+    let fork_at = recorded.fork_at.ok_or_else(|| {
+        Fail::Internal("open_scenario did not return its recorded fork sequence".into())
+    })?;
     ctx.out.at_book(&book)?;
     let mut fields = recorded_fields(&name, &recorded);
-    fields.push(("fork_at", Json::Int(i128::from(view.body.fork_at.0))));
-    fields.push(("from", view.body.from.map_or(Json::Null, |d| s(d.render()))));
+    fields.push(("fork_at", Json::Int(i128::from(fork_at.0))));
+    fields.push(("from", recorded.from.map_or(Json::Null, |d| s(d.render()))));
     fields.push((
         "assumptions",
-        Json::Arr(view.assumptions.iter().map(|o| s(hex(&o.0))).collect()),
+        Json::Arr(recorded.assumptions.iter().map(|o| s(hex(&o.0))).collect()),
     ));
     ctx.out.event(
         "scenario_forked",
@@ -202,8 +204,8 @@ fn fork(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             } else {
                 "forked"
             },
-            view.body.fork_at.0,
-            view.body
+            fork_at.0,
+            recorded
                 .from
                 .map_or_else(String::new, |d| format!(", counterfactual from {d}")),
             recorded.recorded_at.0
@@ -436,7 +438,7 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let book = ctx
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let view = book.scenario(&name)?.ok_or_else(|| unknown(&name))?;
+    let view = book.scenario(&cap, &name)??.ok_or_else(|| unknown(&name))?;
     ctx.out.at_book(&book)?;
     let intents: Vec<Json> = view
         .intents

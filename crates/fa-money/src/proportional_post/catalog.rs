@@ -16,7 +16,9 @@ pub struct ProportionalPostCatalog {
 
 impl ProportionalPostCatalog {
     pub fn embedded() -> Result<Self, RegistryError> {
-        Self::parse(EMBEDDED)
+        static CACHE: std::sync::OnceLock<Result<ProportionalPostCatalog, RegistryError>> =
+            std::sync::OnceLock::new();
+        CACHE.get_or_init(|| Self::parse(EMBEDDED)).clone()
     }
 
     pub fn parse(text: &str) -> Result<Self, RegistryError> {

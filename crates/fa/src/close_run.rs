@@ -376,17 +376,21 @@ impl Book {
             )
             .at("run", name)));
         }
-        let reviewed =
-            match self.replay_close_run_rehearsal(capability.holder(), capability, rehearsal)? {
-                Ok(reviewed) => reviewed,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
+        let (reviewed, reviews) = match self.replay_close_run_rehearsal_with_reviews(
+            capability.holder(),
+            capability,
+            rehearsal,
+        )? {
+            Ok(replayed) => replayed,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         if require_current {
-            match self.close_rehearsal_is_current(
+            match self.close_rehearsal_is_current_with_reviews(
                 capability.holder(),
                 capability,
                 rehearsal,
                 &reviewed,
+                Some(&reviews),
             )? {
                 Ok(true) => {}
                 Ok(false) => {

@@ -62,7 +62,11 @@ fn req_text(t: &crate::toml::Table, key: &str, row: &str) -> Result<String, Regi
 
 impl RefusalCatalog {
     pub fn embedded() -> Result<Self, RegistryError> {
-        Self::from_text(REFUSAL_CATALOG, &ExitCodes::embedded()?)
+        static CACHE: std::sync::OnceLock<Result<RefusalCatalog, RegistryError>> =
+            std::sync::OnceLock::new();
+        CACHE
+            .get_or_init(|| Self::from_text(REFUSAL_CATALOG, &ExitCodes::embedded()?))
+            .clone()
     }
 
     pub fn from_text(text: &str, exits: &ExitCodes) -> Result<Self, RegistryError> {

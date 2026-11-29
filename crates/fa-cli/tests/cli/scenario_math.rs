@@ -245,9 +245,14 @@ fn large_scenario_plan_survives_reopen_retry_and_historical_certified_replay() -
         before.0 + 1,
         "root, fragments and claim publish together"
     );
+    let reader = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     let saved = {
         let reopened = open();
-        let view = reopened.scenario("large-plan").unwrap().unwrap();
+        let view = reopened
+            .scenario(&reader, "large-plan")
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(view.intents.len(), 1);
         assert!(view.intents[0].intent.canonical_bytes().unwrap().len() > 16_384);
         let (control, _) = reopened
@@ -270,7 +275,12 @@ fn large_scenario_plan_survives_reopen_retry_and_historical_certified_replay() -
     assert_eq!(retry.get("control_entry"), planned.get("control_entry"));
     assert_eq!(head(), recorded);
     assert_eq!(
-        open().scenario("large-plan").unwrap().unwrap().intents,
+        open()
+            .scenario(&reader, "large-plan")
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .intents,
         [saved]
     );
     let certificate_file = dir.join("large-scenario.cert").display().to_string();

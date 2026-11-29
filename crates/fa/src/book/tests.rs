@@ -10647,8 +10647,18 @@ fn the_receivership_fork_needs_its_authority_and_is_one_per_book() {
         vec![forked.hold.hold],
         "the pre-appointment document is held"
     );
+    let post_only = Capability::embedded(receiver, &["post"]).expect("post");
+    assert_eq!(
+        book.scenario(&post_only, fa_journal::RECEIVERSHIP)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        fa_journal::refusal::code::CAPABILITY,
+        "scenario read requires read authority"
+    );
     let branch = book
-        .scenario(fa_journal::RECEIVERSHIP)
+        .scenario(&reader, fa_journal::RECEIVERSHIP)
+        .unwrap()
         .unwrap()
         .expect("the receivership branch");
     assert_eq!(branch.body.fork_at, appointment);

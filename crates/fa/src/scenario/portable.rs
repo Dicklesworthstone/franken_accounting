@@ -129,7 +129,7 @@ impl Book {
                 "portable scenario mathematics requires the native v2 replay law",
             )));
         }
-        let Some(view) = self.scenario(source.name())? else {
+        let Some(view) = self.scenario_internal(source.name())? else {
             return Ok(Err(refused("the source scenario is absent")));
         };
         let through = source.intents().len();

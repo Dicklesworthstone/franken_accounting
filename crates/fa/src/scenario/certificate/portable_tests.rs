@@ -440,7 +440,7 @@ fn resealed_scenario_cannot_change_order_omit_a_plan_or_forge_output_and_documen
     let expected = question(&certified.report);
     let produced = f.produce(&certified.certificate);
     let key = f.book.checkpoint_public_key();
-    let intent = f.book.scenario(NAME).unwrap().unwrap().intents[0]
+    let intent = f.book.scenario_internal(NAME).unwrap().unwrap().intents[0]
         .intent
         .canonical_bytes()
         .unwrap();

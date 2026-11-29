@@ -154,7 +154,7 @@ impl Book {
     /// scratch book. The scratch book keeps this book's seal key (its sealed
     /// text stays readable) under fresh storage keys.
     pub fn materialize_scenario(&mut self, name: &str) -> Outcome<ScenarioBook> {
-        let Some(view) = self.scenario(name)? else {
+        let Some(view) = self.scenario_internal(name)? else {
             return Ok(Err(unknown(name)));
         };
         let through = view.intents.len();
@@ -242,7 +242,7 @@ impl Book {
             Ok(retry) => retry,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let Some(view) = self.scenario(name)? else {
+        let Some(view) = self.scenario_internal(name)? else {
             return Ok(Err(unknown(name)));
         };
         let position = |record: VId, view: &ScenarioView| {
@@ -299,7 +299,7 @@ impl Book {
         periods: &[String],
         activity: bool,
     ) -> Outcome<ScenarioDiff> {
-        let Some(view) = self.scenario(name)? else {
+        let Some(view) = self.scenario_internal(name)? else {
             return Ok(Err(unknown(name)));
         };
         let fork_at = view.body.fork_at;

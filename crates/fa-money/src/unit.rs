@@ -127,6 +127,12 @@ impl UnitRegistry {
     }
 
     pub fn embedded() -> Result<Self, fa_registry::RegistryError> {
+        static CACHE: std::sync::OnceLock<Result<UnitRegistry, fa_registry::RegistryError>> =
+            std::sync::OnceLock::new();
+        CACHE.get_or_init(Self::build_embedded).clone()
+    }
+
+    fn build_embedded() -> Result<Self, fa_registry::RegistryError> {
         crate::rounding::validate_registry(&fa_registry::rounding_laws_embedded()?)?;
         let invalid = |message| fa_registry::RegistryError::Invalid {
             registry: "units.toml",

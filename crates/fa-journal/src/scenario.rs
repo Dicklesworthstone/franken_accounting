@@ -275,6 +275,43 @@ pub struct ScenarioRecorded {
     pub recorded_at: CommitSeq,
     /// The same record was already journaled (FA-INV-09): nothing written.
     pub already_recorded: bool,
+    /// Recorded fork coordinate when this outcome comes from `open_scenario`.
+    pub fork_at: Option<CommitSeq>,
+    /// Recorded counterfactual start date when this outcome comes from `open_scenario`.
+    pub from: Option<DateDay>,
+    /// Canonical assumption document OIDs when this outcome comes from `open_scenario`.
+    pub assumptions: Vec<Oid>,
+}
+
+impl ScenarioRecorded {
+    fn new(
+        scenario: VId,
+        control_entry: VId,
+        recorded_at: CommitSeq,
+        already_recorded: bool,
+    ) -> Self {
+        Self {
+            scenario,
+            control_entry,
+            recorded_at,
+            already_recorded,
+            fork_at: None,
+            from: None,
+            assumptions: Vec::new(),
+        }
+    }
+
+    fn with_open_details(
+        mut self,
+        fork_at: CommitSeq,
+        from: Option<DateDay>,
+        assumptions: Vec<Oid>,
+    ) -> Self {
+        self.fork_at = Some(fork_at);
+        self.from = from;
+        self.assumptions = assumptions;
+        self
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -696,12 +733,12 @@ async fn finish<V: asupersync::fs::Vfs + Clone>(
     control_entry: VId,
 ) -> Outcome<ScenarioRecorded> {
     match txn.commit(db, &ctx.commit()).await {
-        Ok(seq) => Ok(Ok(ScenarioRecorded {
+        Ok(seq) => Ok(Ok(ScenarioRecorded::new(
             scenario,
             control_entry,
-            recorded_at: seq,
-            already_recorded: false,
-        })),
+            seq,
+            false,
+        ))),
         Err(WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { detail, .. })) => {
             Ok(Err(fcw(&detail)))
         }
@@ -710,12 +747,7 @@ async fn finish<V: asupersync::fs::Vfs + Clone>(
         )) => {
             match db.vertex(control_entry)? {
                 Some(row) => Ok(recorded_or_conflict(db, book, &row, proposal)?.map(
-                    |recorded_at| ScenarioRecorded {
-                        scenario,
-                        control_entry,
-                        recorded_at,
-                        already_recorded: true,
-                    },
+                    |recorded_at| ScenarioRecorded::new(scenario, control_entry, recorded_at, true),
                 )),
                 None => Ok(Err(fcw("the scenario record key was claimed concurrently"))),
             }
@@ -856,11 +888,12 @@ pub async fn open_scenario<V: asupersync::fs::Vfs + Clone>(
     if let Some(row) = recorded {
         txn.abort();
         return Ok(
-            recorded_or_conflict(db, book, &row, &proposal)?.map(|recorded_at| ScenarioRecorded {
-                scenario,
-                control_entry: evid,
-                recorded_at,
-                already_recorded: true,
+            recorded_or_conflict(db, book, &row, &proposal)?.map(|recorded_at| {
+                ScenarioRecorded::new(scenario, evid, recorded_at, true).with_open_details(
+                    fork_at,
+                    fork.from,
+                    assumptions,
+                )
             }),
         );
     }
@@ -916,7 +949,9 @@ pub async fn open_scenario<V: asupersync::fs::Vfs + Clone>(
         vec![],
     );
     txn.write(db, in_case)?;
-    finish(db, ctx, book, txn, &proposal, scenario, evid).await
+    Ok(finish(db, ctx, book, txn, &proposal, scenario, evid)
+        .await?
+        .map(|recorded| recorded.with_open_details(fork_at, fork.from, assumptions)))
 }
 
 /// Admit `capability` to run an intent in a scenario before anything is read
@@ -1058,12 +1093,12 @@ fn check_plan<V: asupersync::fs::Vfs + Clone>(
             })?;
             return Ok(Err(conflict_with(&row)));
         }
-        return Ok(Ok(Checked::Recorded(ScenarioRecorded {
-            scenario: view.vid,
-            control_entry: evid,
-            recorded_at: planned.recorded_at,
-            already_recorded: true,
-        })));
+        return Ok(Ok(Checked::Recorded(ScenarioRecorded::new(
+            view.vid,
+            evid,
+            planned.recorded_at,
+            true,
+        ))));
     }
     if view.state != ScenarioState::Open {
         // Running in a discarded scenario: the fix names a fresh scenario to
@@ -1302,14 +1337,8 @@ pub async fn plan_into_scenario<V: asupersync::fs::Vfs + Clone>(
     };
     if let Some(row) = recorded {
         txn.abort();
-        return Ok(
-            recorded_or_conflict(db, book, &row, &proposal)?.map(|recorded_at| ScenarioRecorded {
-                scenario,
-                control_entry: evid,
-                recorded_at,
-                already_recorded: true,
-            }),
-        );
+        return Ok(recorded_or_conflict(db, book, &row, &proposal)?
+            .map(|recorded_at| ScenarioRecorded::new(scenario, evid, recorded_at, true)));
     }
     if let Err(r) = witness_open(&txn, db, book, name)? {
         txn.abort();
@@ -1385,14 +1414,8 @@ pub async fn discard_scenario<V: asupersync::fs::Vfs + Clone>(
     };
     if let Some(row) = recorded {
         txn.abort();
-        return Ok(
-            recorded_or_conflict(db, book, &row, &proposal)?.map(|recorded_at| ScenarioRecorded {
-                scenario,
-                control_entry: evid,
-                recorded_at,
-                already_recorded: true,
-            }),
-        );
+        return Ok(recorded_or_conflict(db, book, &row, &proposal)?
+            .map(|recorded_at| ScenarioRecorded::new(scenario, evid, recorded_at, true)));
     }
     if view.state != ScenarioState::Open {
         txn.abort();

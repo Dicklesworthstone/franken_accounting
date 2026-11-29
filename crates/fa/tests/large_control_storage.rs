@@ -219,7 +219,7 @@ fn oversized_scenario_plan_reopens_and_replays_real_certified_accounting() {
             .unwrap(),
         retained_control
     );
-    let view = book.scenario("large").unwrap().unwrap();
+    let view = book.scenario(&producer, "large").unwrap().unwrap().unwrap();
     assert_eq!(view.intents.len(), 1);
     assert_eq!(view.intents[0].intent, intent);
     assert_eq!(

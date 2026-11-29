@@ -13,9 +13,9 @@ use asupersync::fs::Vfs;
 use fa_journal::fx::RATE_DOCUMENT_KIND;
 use fa_journal::refusal::{Refusal, code, exit};
 use fa_journal::{DocumentAdded, DocumentRead, UploadRequest};
-use fa_model::{EntryPayload, EntryRef, Oid};
+use fa_model::{EntryPayload, EntryRef, LegPayload, Oid};
 use fa_money::rate::ArithmeticBudget;
-use fa_money::{Amount, UnitKind, UnitRegistry};
+use fa_money::{Amount, Side, UnitKind, UnitRegistry};
 use fa_policy::{Capability, Observes, Op, Reach};
 use fa_registers::{FunctionalFold, FunctionalStockFold};
 use fa_time::{DateDay, FiscalCalendar};
@@ -1125,9 +1125,28 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         &mut self,
         cx: &PurposeContexts,
         capability: &Capability,
+        draft: Option<&fa_journal::draft::DraftSourceAdmission>,
         rate_oid: Oid,
     ) -> Outcome<FxRateDocument> {
-        let document = match self.read_document_for(cx, capability, &rate_oid).await? {
+        let source = match draft {
+            Some(admission) => {
+                let query = cx.query();
+                query.checkpoint().map_err(BookError::Context)?;
+                query
+                    .with_restriction_async(fa_journal::redaction::read_document_for_draft_source(
+                        &mut self.db,
+                        cx,
+                        &self.context,
+                        admission,
+                        &self.blobs,
+                        rate_oid,
+                        fa_journal::redaction::DraftSourceKind::FxRate,
+                    ))
+                    .await?
+            }
+            None => self.read_document_for(cx, capability, &rate_oid).await?,
+        };
+        let document = match source {
             Ok(DocumentRead::Full(document)) => document,
             Ok(DocumentRead::Redacted(_)) => {
                 return Ok(Err(Refusal::new(
@@ -1165,6 +1184,37 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         }
     }
 
+    fn admit_fx_plan_amounts(
+        &self,
+        capability: &Capability,
+        principal: VId,
+        trunk: bool,
+        legs: &[(fa_money::UnitId, i128)],
+    ) -> Result<(), Refusal> {
+        fa_policy::admit_base_for_plan(
+            capability,
+            &fa_policy::Intent {
+                principal,
+                trunk,
+                op: Op::Post,
+                book: self.context().book_id,
+                legs,
+            },
+        )
+        .map_err(|denial| fa_journal::policy::refusal(&denial))
+    }
+
+    fn precheck_leg(
+        account: VId,
+        side: Side,
+        amount: Amount,
+        dimensions: &[(u32, VId)],
+    ) -> LegPayload {
+        let mut leg = LegPayload::simple(side, account, amount);
+        leg.dimension_set = dimensions.to_vec();
+        leg
+    }
+
     /// Derive the duty-bearing customs valuation basis in `spec.base_unit`
     /// exclusively from a retained official [`FxRateDocument`] (`fa-txgy.4`).
     ///
@@ -1190,8 +1240,16 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         {
             return Ok(Err(refusal));
         }
+        let selected =
+            match self.authorize_fx_read(cx, capability, capability.holder(), false, None)? {
+                Ok(selected) => selected,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+        self.query(cx, |db, book| {
+            crate::certificate::context_at(db, book, selected)
+        })?;
         let rate = match self
-            .read_retained_fx_rate(cx, capability, customs_rate_oid)
+            .read_retained_fx_rate(cx, capability, None, customs_rate_oid)
             .await?
         {
             Ok(rate) => rate,
@@ -1222,7 +1280,9 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     /// date's retained `SpotClose` Rate document (`fa-txgy.4`).
     ///
     /// Writes nothing; feed the returned proposal to `plan` / `post`. Current
-    /// whole-book Read and Post authority precede observing the Rate document.
+    /// whole-book Read and Post authority and amount ceilings precede observing
+    /// the retained Rate document, and the derived base amount is checked
+    /// against ceilings before leaving this boundary.
     pub async fn plan_foreign_prepayment(
         &mut self,
         cx: &PurposeContexts,
@@ -1232,18 +1292,124 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         prepay_rate_oid: Oid,
         budget: &mut ArithmeticBudget<'_, impl Sized>,
     ) -> Outcome<PlannedForeignPrepayment> {
+        self.plan_foreign_prepayment_with_admission(
+            cx,
+            capability,
+            None,
+            template,
+            request,
+            prepay_rate_oid,
+            budget,
+        )
+        .await
+    }
+
+    /// Plan a foreign-currency purchase prepayment inside the holder's own
+    /// confined draft without requiring whole-book Read authority (`fa-txgy.4` /
+    /// `fa-txgy.7`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn plan_foreign_prepayment_in_draft(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        name: &str,
+        template: EntryPayload,
+        request: &ForeignPrepaymentRequest,
+        prepay_rate_oid: Oid,
+        budget: &mut ArithmeticBudget<'_, impl Sized>,
+    ) -> Outcome<PlannedForeignPrepayment> {
+        let admission = match self.query(cx, |db, book| {
+            Ok(fa_journal::draft::admit_sources(
+                db, book, capability, name,
+            )?)
+        })? {
+            Ok(admission) => admission,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        self.plan_foreign_prepayment_with_admission(
+            cx,
+            capability,
+            Some(&admission),
+            template,
+            request,
+            prepay_rate_oid,
+            budget,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn plan_foreign_prepayment_with_admission(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        draft: Option<&fa_journal::draft::DraftSourceAdmission>,
+        template: EntryPayload,
+        request: &ForeignPrepaymentRequest,
+        prepay_rate_oid: Oid,
+        budget: &mut ArithmeticBudget<'_, impl Sized>,
+    ) -> Outcome<PlannedForeignPrepayment> {
         let principal = template.principal_ref;
-        if let Err(refusal) = self.authorize_fx_read(cx, capability, principal, true, None)? {
+        if let Err(refusal) = self.authorize_fx_valuation(cx, capability, principal, draft)? {
             return Ok(Err(refusal));
         }
-        if let Err(refusal) = self
-            .prepare_report_history(cx, principal, capability, None)
-            .await?
-        {
+        if let Some(admission) = draft {
+            let mut precheck = template.clone();
+            precheck.legs.extend([
+                Self::precheck_leg(
+                    request.prepayment_account,
+                    Side::Debit,
+                    request.foreign_amount,
+                    &request.dimensions,
+                ),
+                Self::precheck_leg(
+                    request.conversion_account,
+                    Side::Debit,
+                    request.foreign_amount,
+                    &request.dimensions,
+                ),
+                Self::precheck_leg(
+                    request.foreign_cash_account,
+                    Side::Credit,
+                    request.foreign_amount,
+                    &request.dimensions,
+                ),
+            ]);
+            if let Err(refusal) = self.query(cx, |db, book| {
+                Ok(admission.admit_proposal(db, book, &precheck)?)
+            })? {
+                return Ok(Err(refusal));
+            }
+        } else {
+            let declared_legs = [(request.foreign_amount.unit, request.foreign_amount.mantissa)];
+            if let Err(refusal) =
+                self.admit_fx_plan_amounts(capability, principal, true, &declared_legs)
+            {
+                return Ok(Err(refusal));
+            }
+        }
+        if template.book_id != self.context().book_id {
+            return Ok(Err(invalid("the FX proposal names a different book")));
+        }
+        let history = match draft {
+            Some(_) => fa_journal::scratch::ensure_history(&mut self.db, cx).await?,
+            None => {
+                self.prepare_report_history(cx, principal, capability, None)
+                    .await?
+            }
+        };
+        if let Err(refusal) = history {
             return Ok(Err(refusal));
         }
+        let selected = match self.authorize_fx_valuation(cx, capability, principal, draft)? {
+            Ok(selected) => selected,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        self.query(cx, |db, book| {
+            crate::certificate::context_at(db, book, selected)
+        })?;
         let rate = match self
-            .read_retained_fx_rate(cx, capability, prepay_rate_oid)
+            .read_retained_fx_rate(cx, capability, draft, prepay_rate_oid)
             .await?
         {
             Ok(rate) => rate,
@@ -1263,8 +1429,29 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             )
         });
         evaluation.checkpoint().map_err(BookError::Context)?;
-        if let Err(refusal) = self.authorize_fx_read(cx, capability, principal, true, None)? {
+        if let Err(refusal) = self.authorize_fx_valuation(cx, capability, principal, draft)? {
             return Ok(Err(refusal));
+        }
+        if let Ok(planned) = &result {
+            if let Some(admission) = draft {
+                if let Err(refusal) = self.query(cx, |db, book| {
+                    Ok(admission.admit_derived_proposal(db, book, &planned.proposal)?)
+                })? {
+                    return Ok(Err(refusal));
+                }
+            } else {
+                let derived_legs: Vec<_> = planned
+                    .proposal
+                    .legs
+                    .iter()
+                    .map(|leg| (leg.amount.unit, leg.amount.mantissa))
+                    .collect();
+                if let Err(refusal) =
+                    self.admit_fx_plan_amounts(capability, principal, true, &derived_legs)
+                {
+                    return Ok(Err(refusal));
+                }
+            }
         }
         Ok(result)
     }
@@ -1275,6 +1462,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     /// Any unpaid foreign portion is valued from the retained `SpotClose` Rate
     /// document named by `recognition_rate_oid`; any prepaid portion carries
     /// its prepayment's historical functional basis with zero FX gain/loss.
+    /// Current authority and amount ceilings precede Rate observation and also
+    /// check all derived legs before leaving this boundary.
     pub async fn plan_foreign_purchase_recognition(
         &mut self,
         cx: &PurposeContexts,
@@ -1284,18 +1473,163 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         recognition_rate_oid: Option<Oid>,
         budget: &mut ArithmeticBudget<'_, impl Sized>,
     ) -> Outcome<PlannedForeignPurchase> {
+        self.plan_foreign_purchase_recognition_with_admission(
+            cx,
+            capability,
+            None,
+            template,
+            request,
+            recognition_rate_oid,
+            budget,
+        )
+        .await
+    }
+
+    /// Plan a foreign-currency purchase recognition entry inside the holder's
+    /// own confined draft without requiring whole-book Read authority
+    /// (`fa-txgy.4` / `fa-txgy.7`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn plan_foreign_purchase_recognition_in_draft(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        name: &str,
+        template: EntryPayload,
+        request: &ForeignPurchaseRecognitionRequest,
+        recognition_rate_oid: Option<Oid>,
+        budget: &mut ArithmeticBudget<'_, impl Sized>,
+    ) -> Outcome<PlannedForeignPurchase> {
+        let admission = match self.query(cx, |db, book| {
+            Ok(fa_journal::draft::admit_sources(
+                db, book, capability, name,
+            )?)
+        })? {
+            Ok(admission) => admission,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        self.plan_foreign_purchase_recognition_with_admission(
+            cx,
+            capability,
+            Some(&admission),
+            template,
+            request,
+            recognition_rate_oid,
+            budget,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn plan_foreign_purchase_recognition_with_admission(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        draft: Option<&fa_journal::draft::DraftSourceAdmission>,
+        template: EntryPayload,
+        request: &ForeignPurchaseRecognitionRequest,
+        recognition_rate_oid: Option<Oid>,
+        budget: &mut ArithmeticBudget<'_, impl Sized>,
+    ) -> Outcome<PlannedForeignPurchase> {
         let principal = template.principal_ref;
-        if let Err(refusal) = self.authorize_fx_read(cx, capability, principal, true, None)? {
+        if let Err(refusal) = self.authorize_fx_valuation(cx, capability, principal, draft)? {
             return Ok(Err(refusal));
         }
-        if let Err(refusal) = self
-            .prepare_report_history(cx, principal, capability, None)
-            .await?
-        {
+        let covered = request
+            .prepayment
+            .as_ref()
+            .filter(|p| p.foreign_covered.unit == request.total_foreign_invoice.unit)
+            .map_or(0, |p| p.foreign_covered.mantissa);
+        let unpaid = request
+            .total_foreign_invoice
+            .mantissa
+            .saturating_sub(covered);
+        let has_unpaid = request.prepayment.as_ref().is_none_or(|p| {
+            p.foreign_covered.unit != request.total_foreign_invoice.unit
+                || p.foreign_covered.mantissa < request.total_foreign_invoice.mantissa
+        });
+        if let Some(admission) = draft {
+            let mut precheck = template.clone();
+            if let Some(prepay) = &request.prepayment {
+                precheck.legs.push(Self::precheck_leg(
+                    request.lot_account,
+                    Side::Debit,
+                    prepay.historical_base,
+                    &request.dimensions,
+                ));
+                precheck.legs.push(Self::precheck_leg(
+                    prepay.prepayment_account,
+                    Side::Credit,
+                    prepay.historical_base,
+                    &request.dimensions,
+                ));
+            }
+            if has_unpaid {
+                let unpaid_amount = Amount::new(request.total_foreign_invoice.unit, unpaid);
+                if request.prepayment.is_none() {
+                    precheck.legs.push(Self::precheck_leg(
+                        request.lot_account,
+                        Side::Debit,
+                        unpaid_amount,
+                        &request.dimensions,
+                    ));
+                }
+                precheck.legs.push(Self::precheck_leg(
+                    request.conversion_account,
+                    Side::Debit,
+                    unpaid_amount,
+                    &request.dimensions,
+                ));
+                precheck.legs.push(Self::precheck_leg(
+                    request.payable_account,
+                    Side::Credit,
+                    unpaid_amount,
+                    &request.dimensions,
+                ));
+            }
+            if let Err(refusal) = self.query(cx, |db, book| {
+                Ok(admission.admit_proposal(db, book, &precheck)?)
+            })? {
+                return Ok(Err(refusal));
+            }
+        } else {
+            let mut declared_legs = Vec::new();
+            if let Some(prepay) = &request.prepayment {
+                declared_legs.push((prepay.historical_base.unit, prepay.historical_base.mantissa));
+            }
+            if has_unpaid {
+                declared_legs.push((request.total_foreign_invoice.unit, unpaid));
+            }
+            if let Err(refusal) =
+                self.admit_fx_plan_amounts(capability, principal, true, &declared_legs)
+            {
+                return Ok(Err(refusal));
+            }
+        }
+        if template.book_id != self.context().book_id {
+            return Ok(Err(invalid("the FX proposal names a different book")));
+        }
+        let history = match draft {
+            Some(_) => fa_journal::scratch::ensure_history(&mut self.db, cx).await?,
+            None => {
+                self.prepare_report_history(cx, principal, capability, None)
+                    .await?
+            }
+        };
+        if let Err(refusal) = history {
             return Ok(Err(refusal));
         }
+        let selected = match self.authorize_fx_valuation(cx, capability, principal, draft)? {
+            Ok(selected) => selected,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        self.query(cx, |db, book| {
+            crate::certificate::context_at(db, book, selected)
+        })?;
         let rate = match recognition_rate_oid {
-            Some(oid) => match self.read_retained_fx_rate(cx, capability, oid).await? {
+            Some(oid) => match self
+                .read_retained_fx_rate(cx, capability, draft, oid)
+                .await?
+            {
                 Ok(rate) => Some(rate),
                 Err(refusal) => return Ok(Err(refusal)),
             },
@@ -1315,8 +1649,29 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             )
         });
         evaluation.checkpoint().map_err(BookError::Context)?;
-        if let Err(refusal) = self.authorize_fx_read(cx, capability, principal, true, None)? {
+        if let Err(refusal) = self.authorize_fx_valuation(cx, capability, principal, draft)? {
             return Ok(Err(refusal));
+        }
+        if let Ok(planned) = &result {
+            if let Some(admission) = draft {
+                if let Err(refusal) = self.query(cx, |db, book| {
+                    Ok(admission.admit_derived_proposal(db, book, &planned.proposal)?)
+                })? {
+                    return Ok(Err(refusal));
+                }
+            } else {
+                let derived_legs: Vec<_> = planned
+                    .proposal
+                    .legs
+                    .iter()
+                    .map(|leg| (leg.amount.unit, leg.amount.mantissa))
+                    .collect();
+                if let Err(refusal) =
+                    self.admit_fx_plan_amounts(capability, principal, true, &derived_legs)
+                {
+                    return Ok(Err(refusal));
+                }
+            }
         }
         Ok(result)
     }

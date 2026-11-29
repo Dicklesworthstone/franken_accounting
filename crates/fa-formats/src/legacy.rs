@@ -5901,7 +5901,7 @@ SAP-501,12/11/2025,2025-11-12T20:00:00Z,0000800000,-1900.25,Year-end AR billing,
             "2010,Accounts Payable,0.00,0.00,480.25,-480.25,USD\n",
             "3100,Opening Equity,0.00,0.00,1250.75,-1250.75,USD\n",
         );
-        let parsed_intacct_tb =
+        let parsed_intacct_tb: SageTrialBalanceBatch =
             parse_sage_trial_balance_csv(intacct_tb, &units, &map, "USD").expect("intacct tb");
         assert_eq!(parsed_intacct_tb.edition, SageEdition::Intacct);
         assert_eq!(parsed_intacct_tb.lines, batch_intacct.trial_balance);

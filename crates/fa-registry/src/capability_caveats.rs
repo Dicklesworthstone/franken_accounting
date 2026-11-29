@@ -115,7 +115,11 @@ fn req_str_list(t: &Table, key: &str, what: &str) -> Result<Vec<String>, Registr
 
 impl CapabilityCaveats {
     pub fn embedded() -> Result<Self, RegistryError> {
-        Self::parse(CAPABILITY_CAVEATS)
+        static CACHE: std::sync::OnceLock<Result<CapabilityCaveats, RegistryError>> =
+            std::sync::OnceLock::new();
+        CACHE
+            .get_or_init(|| Self::parse(CAPABILITY_CAVEATS))
+            .clone()
     }
 
     pub fn parse(text: &str) -> Result<Self, RegistryError> {

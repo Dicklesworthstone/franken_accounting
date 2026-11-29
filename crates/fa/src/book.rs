@@ -3661,8 +3661,25 @@ impl Book {
         )))
     }
 
-    /// The scenario `name` as its records state it.
-    pub fn scenario(&self, name: &str) -> Result<Option<fa_journal::ScenarioView>, BookError> {
+    /// The scenario `name` as its records state it, under whole-book read authority.
+    pub fn scenario(
+        &self,
+        capability: &fa_policy::Capability,
+        name: &str,
+    ) -> Outcome<Option<fa_journal::ScenarioView>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.scenario(&scope.purposes, name))?,
+        ))
+    }
+
+    pub(crate) fn scenario_internal(
+        &self,
+        name: &str,
+    ) -> Result<Option<fa_journal::ScenarioView>, BookError> {
         with_store!(&self.store, core => core.scenario(&self.purposes(), name))
     }
 
@@ -4948,6 +4965,31 @@ impl Book {
         )))
     }
 
+    /// Plan a foreign-currency purchase prepayment inside the holder's own
+    /// confined draft without requiring whole-book Read authority (`fa-txgy.4` /
+    /// `fa-txgy.7`).
+    pub fn plan_foreign_prepayment_in_draft(
+        &mut self,
+        capability: &fa_journal::Capability,
+        name: &str,
+        template: fa_model::EntryPayload,
+        request: &crate::ForeignPrepaymentRequest,
+        prepay_rate_oid: fa_model::Oid,
+    ) -> Outcome<crate::PlannedForeignPrepayment> {
+        let purposes = self.purposes();
+        let arithmetic = self.root.restrict::<asupersync::cx::cap::None>();
+        let mut budget = fa_money::rate::ArithmeticBudget::new(
+            &arithmetic,
+            fa_money::rate::BudgetLimits::uniform(1_000_000, 0),
+            4096,
+        );
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.plan_foreign_prepayment_in_draft(
+                &purposes, capability, name, template, request, prepay_rate_oid, &mut budget,
+            )
+        ))
+    }
+
     /// Plan a foreign-currency purchase recognition entry (unpaid, partially
     /// prepaid, or fully prepaid) under ASC 830-20 (`fa-txgy.4`).
     pub fn plan_foreign_purchase_recognition(
@@ -4967,6 +5009,31 @@ impl Book {
         with_store!(&mut self.store, core => self.runtime.block_on(
             core.plan_foreign_purchase_recognition(
                 &purposes, capability, template, request, recognition_rate_oid, &mut budget,
+            )
+        ))
+    }
+
+    /// Plan a foreign-currency purchase recognition entry inside the holder's
+    /// own confined draft without requiring whole-book Read authority
+    /// (`fa-txgy.4` / `fa-txgy.7`).
+    pub fn plan_foreign_purchase_recognition_in_draft(
+        &mut self,
+        capability: &fa_journal::Capability,
+        name: &str,
+        template: fa_model::EntryPayload,
+        request: &crate::ForeignPurchaseRecognitionRequest,
+        recognition_rate_oid: Option<fa_model::Oid>,
+    ) -> Outcome<crate::PlannedForeignPurchase> {
+        let purposes = self.purposes();
+        let arithmetic = self.root.restrict::<asupersync::cx::cap::None>();
+        let mut budget = fa_money::rate::ArithmeticBudget::new(
+            &arithmetic,
+            fa_money::rate::BudgetLimits::uniform(1_000_000, 0),
+            4096,
+        );
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.plan_foreign_purchase_recognition_in_draft(
+                &purposes, capability, name, template, request, recognition_rate_oid, &mut budget,
             )
         ))
     }

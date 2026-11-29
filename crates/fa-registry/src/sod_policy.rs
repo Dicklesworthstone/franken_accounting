@@ -239,6 +239,21 @@ impl SodPolicy {
     /// matrix; a control rule names its transition and preparer op; keys are
     /// unique.
     pub fn embedded(classes: &EntryClasses, matrix: &Admissibility) -> Result<Self, RegistryError> {
+        if EntryClasses::embedded_ref().is_ok_and(|embedded| embedded == classes)
+            && Admissibility::embedded_ref().is_ok_and(|embedded| embedded == matrix)
+        {
+            static CACHE: std::sync::OnceLock<Result<SodPolicy, RegistryError>> =
+                std::sync::OnceLock::new();
+            return CACHE
+                .get_or_init(|| {
+                    Self::parse(
+                        SOD_POLICY,
+                        EntryClasses::embedded_ref()?,
+                        Admissibility::embedded_ref()?,
+                    )
+                })
+                .clone();
+        }
         Self::parse(SOD_POLICY, classes, matrix)
     }
 

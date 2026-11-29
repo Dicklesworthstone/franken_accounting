@@ -386,7 +386,7 @@ impl Book {
         if let Err(refusal) = authorize(self, principal, capability, true)? {
             return Ok(Err(refusal));
         }
-        let Some(view) = self.scenario(name)? else {
+        let Some(view) = self.scenario_internal(name)? else {
             return Ok(Err(super::unknown(name)));
         };
         let mut periods = periods.to_vec();
@@ -471,7 +471,7 @@ impl Book {
             }
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let Some(view) = self.scenario(&certificate.name)? else {
+        let Some(view) = self.scenario_internal(&certificate.name)? else {
             return Ok(Err(invalid(format!(
                 "this book has no scenario `{}`",
                 certificate.name
@@ -545,7 +545,7 @@ impl Book {
             return Ok(Err(refusal));
         }
         let checked_at = self.head()?;
-        let Some(view) = self.scenario(&certificate.name)? else {
+        let Some(view) = self.scenario_internal(&certificate.name)? else {
             return Ok(Err(invalid(format!(
                 "this book has no scenario `{}`",
                 certificate.name

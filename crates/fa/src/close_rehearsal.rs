@@ -1444,6 +1444,25 @@ impl Book {
         checking_freshness: bool,
         selections: &[StatementSelection],
     ) -> Outcome<CloseRunRehearsal> {
+        self.close_run_rehearsal_at_head_with_reviews(
+            principal,
+            capability,
+            name,
+            checking_freshness,
+            selections,
+            None,
+        )
+    }
+
+    fn close_run_rehearsal_at_head_with_reviews(
+        &mut self,
+        principal: VId,
+        capability: &Capability,
+        name: &str,
+        checking_freshness: bool,
+        selections: &[StatementSelection],
+        preverified_reviews: Option<(&CloseRunBody, &[(DraftDiffCertificate, DraftDiff)])>,
+    ) -> Outcome<CloseRunRehearsal> {
         if let Err(refusal) = authorize(self, principal, capability, false)? {
             return Ok(Err(refusal));
         }
@@ -1452,9 +1471,17 @@ impl Book {
             Err(refusal) => return Ok(Err(refusal)),
         };
         let known_at = self.head()?;
-        let reviews = match self.close_rehearsal_reviews(principal, capability, &view.body, None)? {
-            Ok(reviews) => reviews,
-            Err(refusal) => return Ok(Err(refusal)),
+        let owned_reviews;
+        let reviews = match preverified_reviews {
+            Some((expected_body, reviews)) if *expected_body == view.body => reviews,
+            _ => {
+                owned_reviews =
+                    match self.close_rehearsal_reviews(principal, capability, &view.body, None)? {
+                        Ok(reviews) => reviews,
+                        Err(refusal) => return Ok(Err(refusal)),
+                    };
+                &owned_reviews
+            }
         };
         let trunk = self
             .trial_balance_at_internal(std::slice::from_ref(&view.body.period), Some(known_at))?;
@@ -1463,7 +1490,7 @@ impl Book {
             capability,
             &view,
             &trunk,
-            &reviews,
+            reviews,
             checking_freshness,
             selections,
         )
@@ -1579,6 +1606,17 @@ impl Book {
         capability: &Capability,
         certificate: &CloseRunRehearsalCertificate,
     ) -> Outcome<CloseRunRehearsal> {
+        Ok(self
+            .replay_close_run_rehearsal_with_reviews(principal, capability, certificate)?
+            .map(|(report, _)| report))
+    }
+
+    pub(crate) fn replay_close_run_rehearsal_with_reviews(
+        &mut self,
+        principal: VId,
+        capability: &Capability,
+        certificate: &CloseRunRehearsalCertificate,
+    ) -> Outcome<(CloseRunRehearsal, Vec<(DraftDiffCertificate, DraftDiff)>)> {
         if let Err(refusal) = authorize(self, principal, capability, false)? {
             return Ok(Err(refusal));
         }
@@ -1639,7 +1677,7 @@ impl Book {
             Err(refusal) => return Ok(Err(refusal)),
         };
         match report.canonical_bytes() {
-            Ok(output) if output == certificate.output => Ok(Ok(report)),
+            Ok(output) if output == certificate.output => Ok(Ok((report, reviews))),
             Ok(_) => Ok(Err(invalid(
                 "the complete graph, receipts, source map or combined monetary output did not replay",
             ))),
@@ -1661,25 +1699,36 @@ impl Book {
         if let Err(refusal) = authorize(self, principal, capability, false)? {
             return Ok(Err(refusal));
         }
-        let reviewed = match self.replay_close_run_rehearsal(principal, capability, certificate)? {
-            Ok(reviewed) => reviewed,
+        let (reviewed, reviews) = match self.replay_close_run_rehearsal_with_reviews(
+            principal,
+            capability,
+            certificate,
+        )? {
+            Ok(replayed) => replayed,
             Err(refusal) => return Ok(Err(refusal)),
         };
         let checked_at = self.head()?;
         Ok(self
-            .close_rehearsal_is_current(principal, capability, certificate, &reviewed)?
+            .close_rehearsal_is_current_with_reviews(
+                principal,
+                capability,
+                certificate,
+                &reviewed,
+                Some(&reviews),
+            )?
             .map(|current| RehearsalCertificateStatus::at(checked_at, current)))
     }
 
     /// The caller must first replay the complete historical certificate. Both
     /// the public status surface and execution use this one current comparison;
     /// neither may substitute native trial-balance relevance for the graph.
-    pub(crate) fn close_rehearsal_is_current(
+    pub(crate) fn close_rehearsal_is_current_with_reviews(
         &mut self,
         principal: VId,
         capability: &Capability,
         certificate: &CloseRunRehearsalCertificate,
         reviewed: &CloseRunRehearsal,
+        replayed_reviews: Option<&[(DraftDiffCertificate, DraftDiff)]>,
     ) -> Outcome<bool> {
         if let Err(refusal) = authorize(self, principal, capability, false)? {
             return Ok(Err(refusal));
@@ -1723,12 +1772,13 @@ impl Book {
                 Err(refusal) => return Ok(Err(refusal)),
             }
         }
-        let current = match self.close_run_rehearsal_at_head(
+        let current = match self.close_run_rehearsal_at_head_with_reviews(
             principal,
             capability,
             certificate.name(),
             true,
             &selections,
+            replayed_reviews.map(|reviews| (&certificate.body, reviews)),
         )? {
             Ok(current) => current,
             Err(refusal) => {

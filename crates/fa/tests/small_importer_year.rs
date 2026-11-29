@@ -2082,6 +2082,7 @@ fn facade_invoice_relief_and_fx_purchase_enforce_authority_before_observation() 
             mk("1200", AccountType::ASSET, UnitPolicy::Single(usd)),
             mk("1350", AccountType::ASSET, UnitPolicy::Single(usd)),
             mk("1400", AccountType::ASSET, UnitPolicy::AnyUnit),
+            mk("1410", AccountType::ASSET, UnitPolicy::Single(usd)),
             mk("1490", AccountType::ASSET, UnitPolicy::Single(qty_unit)),
             mk("2010", AccountType::LIABILITY, UnitPolicy::Single(eur)),
             mk("2991", AccountType::LIABILITY, UnitPolicy::AnyUnit),
@@ -2167,7 +2168,7 @@ fn facade_invoice_relief_and_fx_purchase_enforce_authority_before_observation() 
         code::CAPABILITY
     );
     let recog_req = ForeignPurchaseRecognitionRequest {
-        lot_account: account_vid(book_id, "1400"),
+        lot_account: account_vid(book_id, "1410"),
         payable_account: account_vid(book_id, "2010"),
         conversion_account: account_vid(book_id, "2991"),
         total_foreign_invoice: Amount::new(eur, 10_000),
@@ -2260,4 +2261,198 @@ fn facade_invoice_relief_and_fx_purchase_enforce_authority_before_observation() 
         .unwrap()
         .unwrap();
     assert_eq!(prepared.outcome().total_relieved_cost, 20_000);
+
+    // 3. Amount ceilings on FX purchase planning:
+    //    (a) Declared EUR ceiling refuses BEFORE reading a nonexistent Rate OID.
+    let eur_capped = Capability::new(PREPARER, Profile::Human, &[Op::Read, Op::Post], ADMIN)
+        .unwrap()
+        .with_ceiling(eur, 5_000)
+        .unwrap();
+    let missing_rate_oid = Oid([0xEE; 32]);
+    let cap_tmpl = empty_original_template(
+        &book,
+        PREPARER,
+        day,
+        b"guard-eur-ceiling",
+        "EUR ceiling",
+        vec![doc],
+    );
+    assert_eq!(
+        book.plan_foreign_prepayment(&eur_capped, cap_tmpl.clone(), &prepay_req, missing_rate_oid)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        fa_policy::denial::code::CEILING
+    );
+    assert_eq!(
+        book.plan_foreign_purchase_recognition(
+            &eur_capped,
+            cap_tmpl.clone(),
+            &recog_req,
+            Some(missing_rate_oid),
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        fa_policy::denial::code::CEILING
+    );
+
+    //    (b) Derived USD ceiling refuses AFTER conversion (10_000 EUR @ 1.10 = 11_000 USD > 5_000 USD).
+    let (real_rate_oid, _) = upload_rate(
+        &mut book,
+        usd,
+        eur,
+        RationalRate::new(110, 100),
+        day,
+        FxRatePurpose::SpotClose,
+        "ecb-guard",
+        9001,
+    );
+    let usd_capped = Capability::new(PREPARER, Profile::Human, &[Op::Read, Op::Post], ADMIN)
+        .unwrap()
+        .with_ceiling(eur, 50_000)
+        .unwrap()
+        .with_ceiling(usd, 5_000)
+        .unwrap();
+    assert_eq!(
+        book.plan_foreign_prepayment(&usd_capped, cap_tmpl.clone(), &prepay_req, real_rate_oid)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        fa_policy::denial::code::CEILING
+    );
+    assert_eq!(
+        book.plan_foreign_purchase_recognition(
+            &usd_capped,
+            cap_tmpl,
+            &recog_req,
+            Some(real_rate_oid),
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        fa_policy::denial::code::CEILING
+    );
+
+    // 4. Confined post-only draft Agent capability (NO whole-book `read`) can plan
+    //    foreign prepayments and foreign purchase recognitions into its own draft,
+    //    while ceiling denials scrub derived values (no Rate oracle leakage).
+    let fx_draft = "agent-fx-purchase";
+    let confined_fx = Capability::new(PREPARER, Profile::Agent, &[Op::Post], ADMIN)
+        .unwrap()
+        .on_branch(fa_model::draft_branch(book_id, fx_draft))
+        .unwrap()
+        .with_ceiling(eur, 50_000)
+        .unwrap()
+        .with_ceiling(usd, 100_000)
+        .unwrap();
+    let confined_fx_usd_capped = Capability::new(PREPARER, Profile::Agent, &[Op::Post], ADMIN)
+        .unwrap()
+        .on_branch(fa_model::draft_branch(book_id, fx_draft))
+        .unwrap()
+        .with_ceiling(eur, 50_000)
+        .unwrap()
+        .with_ceiling(usd, 5_000)
+        .unwrap();
+    book.open_draft(
+        confined_fx.clone(),
+        fx_draft,
+        day,
+        "Agent FX purchase draft",
+    )
+    .unwrap()
+    .unwrap();
+    let draft_prepay_tmpl = empty_original_template(
+        &book,
+        PREPARER,
+        day,
+        b"guard-draft-fx-prepay",
+        "Draft FX Prepay",
+        vec![doc],
+    );
+    let scrubbed_ceiling = book
+        .plan_foreign_prepayment_in_draft(
+            &confined_fx_usd_capped,
+            fx_draft,
+            draft_prepay_tmpl.clone(),
+            &prepay_req,
+            real_rate_oid,
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(scrubbed_ceiling.code, fa_policy::denial::code::CEILING);
+    assert!(
+        !scrubbed_ceiling.message.contains("11000"),
+        "confined draft ceiling refusal must not leak derived USD value: {}",
+        scrubbed_ceiling.message
+    );
+    assert_eq!(
+        book.plan_foreign_prepayment(
+            &confined_fx,
+            draft_prepay_tmpl.clone(),
+            &prepay_req,
+            real_rate_oid,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        code::CAPABILITY
+    );
+    let draft_prepay = book
+        .plan_foreign_prepayment_in_draft(
+            &confined_fx,
+            fx_draft,
+            draft_prepay_tmpl,
+            &prepay_req,
+            real_rate_oid,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(draft_prepay.historical_base, Amount::new(usd, 11_000));
+    book.plan_into_draft(
+        confined_fx.clone(),
+        fx_draft,
+        PostIntent::new(draft_prepay.proposal, Vec::new()).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+
+    let draft_recog_tmpl = empty_original_template(
+        &book,
+        PREPARER,
+        day,
+        b"guard-draft-fx-recog",
+        "Draft FX Recog",
+        vec![doc],
+    );
+    assert_eq!(
+        book.plan_foreign_purchase_recognition(
+            &confined_fx,
+            draft_recog_tmpl.clone(),
+            &recog_req,
+            Some(real_rate_oid),
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        code::CAPABILITY
+    );
+    let draft_recog = book
+        .plan_foreign_purchase_recognition_in_draft(
+            &confined_fx,
+            fx_draft,
+            draft_recog_tmpl,
+            &recog_req,
+            Some(real_rate_oid),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(draft_recog.lot_carrying_base, Amount::new(usd, 11_000));
+    book.plan_into_draft(
+        confined_fx,
+        fx_draft,
+        PostIntent::new(draft_recog.proposal, Vec::new()).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
 }

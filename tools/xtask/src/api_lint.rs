@@ -119,7 +119,6 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "replay_report",
     "resolve_known_at_instant",
     "run_procedure",
-    "scenario",
     "search",
     "spec",
     "statement",

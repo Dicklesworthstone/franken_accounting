@@ -45,7 +45,11 @@ fn ints(t: &Table, key: &str, what: &str) -> Result<Vec<u64>, RegistryError> {
 
 impl RedactionContracts {
     pub fn embedded() -> Result<Self, RegistryError> {
-        Self::from_text(REDACTION_CONTRACTS, &EvidencePolicy::embedded()?)
+        static CACHE: std::sync::OnceLock<Result<RedactionContracts, RegistryError>> =
+            std::sync::OnceLock::new();
+        CACHE
+            .get_or_init(|| Self::from_text(REDACTION_CONTRACTS, &EvidencePolicy::embedded()?))
+            .clone()
     }
 
     pub fn from_text(text: &str, policy: &EvidencePolicy) -> Result<Self, RegistryError> {
