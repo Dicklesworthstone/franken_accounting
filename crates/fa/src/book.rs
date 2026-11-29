@@ -4594,6 +4594,54 @@ impl Book {
         ))
     }
 
+    /// Derive atomic COGS / inventory quantity and capitalized-cost relief onto
+    /// a sales-invoice template carrying revenue / receivable legs (`fa-txgy.5`).
+    pub fn prepare_invoice_with_lot_relief(
+        &mut self,
+        capability: &fa_policy::Capability,
+        request: &crate::LotDisposalPostRequest,
+        template: fa_model::EntryPayload,
+    ) -> Outcome<crate::PreparedLotDisposal> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.prepare_invoice_with_lot_relief(&purposes, capability, request, template)
+        ))
+    }
+
+    /// Derive atomic sales-invoice COGS relief for the holder's own open draft.
+    pub fn prepare_invoice_with_lot_relief_in_draft(
+        &mut self,
+        capability: &fa_policy::Capability,
+        name: &str,
+        request: &crate::LotDisposalPostRequest,
+        template: fa_model::EntryPayload,
+    ) -> Outcome<crate::PreparedLotDisposal> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.prepare_invoice_with_lot_relief_in_draft(
+                &purposes, capability, name, request, template
+            )
+        ))
+    }
+
+    /// Derive SpecificId sales-invoice COGS relief from explicit `(vid, ordinal)`
+    /// targets inside the holder's own open draft.
+    pub fn prepare_invoice_with_lot_relief_targets_in_draft(
+        &mut self,
+        capability: &fa_policy::Capability,
+        name: &str,
+        request: &crate::LotDisposalPostRequest,
+        targets: &[(VId, u16)],
+        template: fa_model::EntryPayload,
+    ) -> Outcome<crate::PreparedLotDisposal> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.prepare_invoice_with_lot_relief_targets_in_draft(
+                &purposes, capability, name, request, targets, template
+            )
+        ))
+    }
+
     /// Register immutable source-bound straight-line asset cost terms.
     pub fn create_asset_schedule(
         &mut self,
@@ -4856,6 +4904,71 @@ impl Book {
         with_store!(&mut self.store, core => self.runtime.block_on(core.prepare_fx_settlement_group_with_differences_in_draft(
             &purposes, capability, name, requests, template, &mut budget,
         )))
+    }
+
+    /// Derive the duty-bearing customs valuation basis in functional currency
+    /// from a retained official Rate document (`fa-txgy.4`). Never posts or
+    /// sets book carrying value.
+    pub fn derive_customs_basis(
+        &mut self,
+        capability: &fa_journal::Capability,
+        foreign_invoice: fa_money::Amount,
+        customs_rate_oid: fa_model::Oid,
+    ) -> Outcome<crate::CustomsBasis> {
+        let purposes = self.purposes();
+        let arithmetic = self.root.restrict::<asupersync::cx::cap::None>();
+        let mut budget = fa_money::rate::ArithmeticBudget::new(
+            &arithmetic,
+            fa_money::rate::BudgetLimits::uniform(1_000_000, 0),
+            4096,
+        );
+        with_store!(&mut self.store, core => self.runtime.block_on(core.derive_customs_basis(
+            &purposes, capability, foreign_invoice, customs_rate_oid, &mut budget,
+        )))
+    }
+
+    /// Plan an advance payment on a foreign-currency purchase from the payment
+    /// date's retained `SpotClose` Rate document (`fa-txgy.4`).
+    pub fn plan_foreign_prepayment(
+        &mut self,
+        capability: &fa_journal::Capability,
+        template: fa_model::EntryPayload,
+        request: &crate::ForeignPrepaymentRequest,
+        prepay_rate_oid: fa_model::Oid,
+    ) -> Outcome<crate::PlannedForeignPrepayment> {
+        let purposes = self.purposes();
+        let arithmetic = self.root.restrict::<asupersync::cx::cap::None>();
+        let mut budget = fa_money::rate::ArithmeticBudget::new(
+            &arithmetic,
+            fa_money::rate::BudgetLimits::uniform(1_000_000, 0),
+            4096,
+        );
+        with_store!(&mut self.store, core => self.runtime.block_on(core.plan_foreign_prepayment(
+            &purposes, capability, template, request, prepay_rate_oid, &mut budget,
+        )))
+    }
+
+    /// Plan a foreign-currency purchase recognition entry (unpaid, partially
+    /// prepaid, or fully prepaid) under ASC 830-20 (`fa-txgy.4`).
+    pub fn plan_foreign_purchase_recognition(
+        &mut self,
+        capability: &fa_journal::Capability,
+        template: fa_model::EntryPayload,
+        request: &crate::ForeignPurchaseRecognitionRequest,
+        recognition_rate_oid: Option<fa_model::Oid>,
+    ) -> Outcome<crate::PlannedForeignPurchase> {
+        let purposes = self.purposes();
+        let arithmetic = self.root.restrict::<asupersync::cx::cap::None>();
+        let mut budget = fa_money::rate::ArithmeticBudget::new(
+            &arithmetic,
+            fa_money::rate::BudgetLimits::uniform(1_000_000, 0),
+            4096,
+        );
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.plan_foreign_purchase_recognition(
+                &purposes, capability, template, request, recognition_rate_oid, &mut budget,
+            )
+        ))
     }
 
     /// Exact functional-currency period activity at a retained journal prefix.

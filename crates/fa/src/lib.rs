@@ -204,7 +204,7 @@ pub use custom_statement::{CustomStatementReport, CustomStatementSelection};
 pub use dimension::FunctionalDimensionTrialBalance;
 pub use disposal::{
     LotDisposalPostRequest, LotPolicy, LotPolicyRecorded, LotPolicyRequest, PreparedLotDisposal,
-    StoredLotPolicy,
+    StoredLotPolicy, capitalized_lot_acquisition_legs,
 };
 pub use document_disclosure::{DisclosureAccess, DocumentDisclosureArtifact};
 pub use draft_review::{
@@ -324,9 +324,11 @@ pub use fa_statements::{
 pub use findings::{RecordedFindings, finding_run_vid, finding_vid};
 pub use functional_trial_balance::{FunctionalTrialBalance, FunctionalTrialBalanceCell};
 pub use fx::{
-    FX_RATE_MIME, FxLawId, FxRateDocument, FxRatePurpose, FxRateTerms, FxSettlementDifference,
-    FxSettlementItem, FxSettlementRequest, FxSettlementWithDifferencesRequest,
-    MAX_FX_SETTLEMENT_ITEMS, PreparedFxSettlement, PreparedFxSettlementGroup,
+    CustomsBasis, FX_RATE_MIME, ForeignPrepaymentRequest, ForeignPurchaseRecognitionRequest,
+    FxLawId, FxRateDocument, FxRatePurpose, FxRateTerms, FxSettlementDifference, FxSettlementItem,
+    FxSettlementRequest, FxSettlementWithDifferencesRequest, MAX_FX_SETTLEMENT_ITEMS,
+    PlannedForeignPrepayment, PlannedForeignPurchase, PreparedFxSettlement,
+    PreparedFxSettlementGroup, PrepaymentApplication,
 };
 pub use fx_revaluation::{
     FxRevaluationRequest, FxRevaluationRoute, FxRevaluationRoutes, FxRevaluationRoutesRecorded,

@@ -15,7 +15,7 @@ use fa_journal::refusal::{Refusal, code, exit};
 use fa_journal::{DocumentAdded, DocumentRead, UploadRequest};
 use fa_model::{EntryPayload, EntryRef, Oid};
 use fa_money::rate::ArithmeticBudget;
-use fa_money::{UnitKind, UnitRegistry};
+use fa_money::{Amount, UnitKind, UnitRegistry};
 use fa_policy::{Capability, Observes, Op, Reach};
 use fa_registers::{FunctionalFold, FunctionalStockFold};
 use fa_time::{DateDay, FiscalCalendar};
@@ -32,6 +32,10 @@ pub use fa_journal::carrying::{
     PreparedFxSettlementGroup,
 };
 pub use fa_journal::fx::{FxLawId, FxRateDocument, FxRatePurpose, FxRateTerms};
+pub use fa_journal::fx_purchase::{
+    CustomsBasis, ForeignPrepaymentRequest, ForeignPurchaseRecognitionRequest,
+    PlannedForeignPrepayment, PlannedForeignPurchase, PrepaymentApplication,
+};
 
 /// The canonical Rate document's media type; its bytes use the native codec.
 pub const FX_RATE_MIME: &str = "application/vnd.franken.fx-rate.v1";
@@ -1115,5 +1119,205 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             return Ok(Err(refusal));
         }
         Ok(Ok(result))
+    }
+
+    async fn read_retained_fx_rate(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        rate_oid: Oid,
+    ) -> Outcome<FxRateDocument> {
+        let document = match self.read_document_for(cx, capability, &rate_oid).await? {
+            Ok(DocumentRead::Full(document)) => document,
+            Ok(DocumentRead::Redacted(_)) => {
+                return Ok(Err(Refusal::new(
+                    code::CAPABILITY,
+                    exit::SAFETY,
+                    "FX purchase valuation requires the complete retained Rate document",
+                    "plan §6.4 / §9.6 (governed source bytes, never a redacted-rate inference)",
+                    "use a capability permitted to read the complete Rate document under its governing redaction contract",
+                )));
+            }
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if document.book_id != self.context().book_id
+            || document.kind != RATE_DOCUMENT_KIND
+            || document.mime != FX_RATE_MIME
+            || document.oid() != rate_oid
+        {
+            return Ok(Err(invalid(
+                "the selected document is not this book's canonical Rate evidence",
+            )));
+        }
+        let rate = match FxRateDocument::decode(&document.bytes) {
+            Ok(rate) => rate,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Err(refusal) = currency_units(&rate, &self.context().units) {
+            return Ok(Err(refusal));
+        }
+        match rate.oid(self.context().book_id) {
+            Ok(expected) if expected == rate_oid => Ok(Ok(rate)),
+            Ok(_) => Ok(Err(invalid(
+                "Rate evidence has a different canonical identity",
+            ))),
+            Err(refusal) => Ok(Err(refusal)),
+        }
+    }
+
+    /// Derive the duty-bearing customs valuation basis in `spec.base_unit`
+    /// exclusively from a retained official [`FxRateDocument`] (`fa-txgy.4`).
+    ///
+    /// Never posts or sets book carrying value; intended as an explicit input
+    /// to landed-cost / duty rules. Current whole-book Read authority precedes
+    /// observation of the retained Rate document.
+    pub async fn derive_customs_basis(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        foreign_invoice: Amount,
+        customs_rate_oid: Oid,
+        budget: &mut ArithmeticBudget<'_, impl Sized>,
+    ) -> Outcome<CustomsBasis> {
+        if let Err(refusal) =
+            self.authorize_fx_read(cx, capability, capability.holder(), false, None)?
+        {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = self
+            .prepare_report_history(cx, capability.holder(), capability, None)
+            .await?
+        {
+            return Ok(Err(refusal));
+        }
+        let rate = match self
+            .read_retained_fx_rate(cx, capability, customs_rate_oid)
+            .await?
+        {
+            Ok(rate) => rate,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let spec = self.spec(cx)?;
+        let evaluation = cx.merge_eval();
+        evaluation.checkpoint().map_err(BookError::Context)?;
+        let result = evaluation.with_restriction(|| {
+            fa_journal::fx_purchase::derive_customs_basis(
+                budget,
+                foreign_invoice,
+                &rate,
+                &spec,
+                &self.context().units,
+            )
+        });
+        evaluation.checkpoint().map_err(BookError::Context)?;
+        if let Err(refusal) =
+            self.authorize_fx_read(cx, capability, capability.holder(), false, None)?
+        {
+            return Ok(Err(refusal));
+        }
+        Ok(result)
+    }
+
+    /// Plan an advance payment on a foreign-currency purchase at the payment
+    /// date's retained `SpotClose` Rate document (`fa-txgy.4`).
+    ///
+    /// Writes nothing; feed the returned proposal to `plan` / `post`. Current
+    /// whole-book Read and Post authority precede observing the Rate document.
+    pub async fn plan_foreign_prepayment(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        template: EntryPayload,
+        request: &ForeignPrepaymentRequest,
+        prepay_rate_oid: Oid,
+        budget: &mut ArithmeticBudget<'_, impl Sized>,
+    ) -> Outcome<PlannedForeignPrepayment> {
+        let principal = template.principal_ref;
+        if let Err(refusal) = self.authorize_fx_read(cx, capability, principal, true, None)? {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = self
+            .prepare_report_history(cx, principal, capability, None)
+            .await?
+        {
+            return Ok(Err(refusal));
+        }
+        let rate = match self
+            .read_retained_fx_rate(cx, capability, prepay_rate_oid)
+            .await?
+        {
+            Ok(rate) => rate,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let spec = self.spec(cx)?;
+        let evaluation = cx.merge_eval();
+        evaluation.checkpoint().map_err(BookError::Context)?;
+        let result = evaluation.with_restriction(|| {
+            fa_journal::fx_purchase::plan_foreign_prepayment(
+                budget,
+                template,
+                request,
+                &rate,
+                &spec,
+                &self.context().units,
+            )
+        });
+        evaluation.checkpoint().map_err(BookError::Context)?;
+        if let Err(refusal) = self.authorize_fx_read(cx, capability, principal, true, None)? {
+            return Ok(Err(refusal));
+        }
+        Ok(result)
+    }
+
+    /// Plan a foreign-currency inventory purchase recognition entry (unpaid,
+    /// partially prepaid, or fully prepaid) under ASC 830-20 (`fa-txgy.4`).
+    ///
+    /// Any unpaid foreign portion is valued from the retained `SpotClose` Rate
+    /// document named by `recognition_rate_oid`; any prepaid portion carries
+    /// its prepayment's historical functional basis with zero FX gain/loss.
+    pub async fn plan_foreign_purchase_recognition(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        template: EntryPayload,
+        request: &ForeignPurchaseRecognitionRequest,
+        recognition_rate_oid: Option<Oid>,
+        budget: &mut ArithmeticBudget<'_, impl Sized>,
+    ) -> Outcome<PlannedForeignPurchase> {
+        let principal = template.principal_ref;
+        if let Err(refusal) = self.authorize_fx_read(cx, capability, principal, true, None)? {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = self
+            .prepare_report_history(cx, principal, capability, None)
+            .await?
+        {
+            return Ok(Err(refusal));
+        }
+        let rate = match recognition_rate_oid {
+            Some(oid) => match self.read_retained_fx_rate(cx, capability, oid).await? {
+                Ok(rate) => Some(rate),
+                Err(refusal) => return Ok(Err(refusal)),
+            },
+            None => None,
+        };
+        let spec = self.spec(cx)?;
+        let evaluation = cx.merge_eval();
+        evaluation.checkpoint().map_err(BookError::Context)?;
+        let result = evaluation.with_restriction(|| {
+            fa_journal::fx_purchase::plan_foreign_purchase_recognition(
+                budget,
+                template,
+                request,
+                rate.as_ref(),
+                &spec,
+                &self.context().units,
+            )
+        });
+        evaluation.checkpoint().map_err(BookError::Context)?;
+        if let Err(refusal) = self.authorize_fx_read(cx, capability, principal, true, None)? {
+            return Ok(Err(refusal));
+        }
+        Ok(result)
     }
 }

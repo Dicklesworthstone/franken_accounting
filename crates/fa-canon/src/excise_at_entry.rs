@@ -630,16 +630,38 @@ fn encode_rule_spec(spec: &ExciseAtEntryRuleSpec) -> Result<Vec<u8>, EncodeError
 }
 
 fn encode_excise_inputs(
+    rule: &ExciseAtEntryRule,
     container: &LandedCostContainer,
     inputs: &ExciseAtEntryInputs,
 ) -> Result<Vec<u8>, ExciseAtEntryError> {
     let mut w = Writer::new();
+    let container_lot_count =
+        u32::try_from(container.lots.len()).map_err(|_| ExciseAtEntryError::Overflow {
+            at: "excise container lot count".into(),
+        })?;
     let lot_count = u32::try_from(inputs.lots.len()).map_err(|_| ExciseAtEntryError::Overflow {
         at: "excise inputs lot count".into(),
     })?;
-    w.str(&container.container_id)
+    w.fixed(&rule.rule_version_oid)
+        .str(&container.container_id)
         .i32(container.effective_date.0)
-        .u32(lot_count);
+        .u32(container_lot_count);
+    for lot in &container.lots {
+        w.str(&lot.lot_code)
+            .u128(lot.quantity)
+            .u128(lot.weight)
+            .u32(lot.fob_value.unit.0)
+            .i128(lot.fob_value.mantissa);
+        match &lot.inventory_account {
+            None => {
+                w.u8(0);
+            }
+            Some(acct) => {
+                w.u8(1).str(acct);
+            }
+        }
+    }
+    w.u32(lot_count);
     for (lot_code, decl) in &inputs.lots {
         w.str(lot_code);
         match &decl.taxability {
@@ -741,6 +763,12 @@ fn validate_container(
                 found: lot.fob_value.unit,
             });
         }
+        if lot.fob_value.mantissa < 0 {
+            return Err(ExciseAtEntryError::InvalidContainer(format!(
+                "lot `{}` fob_value must be non-negative",
+                lot.lot_code
+            )));
+        }
     }
     Ok(())
 }
@@ -768,7 +796,7 @@ pub fn evaluate_excise_at_entry(
         }
     }
 
-    let input_bytes = encode_excise_inputs(container, inputs)?;
+    let input_bytes = encode_excise_inputs(rule, container, inputs)?;
     let inputs_digest = domain_digest(CANON_EXCISE_INPUTS_DOMAIN, &[&input_bytes]);
 
     let mut outcomes = Vec::with_capacity(container.lots.len());
@@ -1720,4 +1748,100 @@ fn missing_taxability_declaration_refuses() {
     let mut bad_magic = canonical;
     bad_magic[0] ^= 0xFF;
     assert!(ExciseAtEntryRule::decode(&bad_magic).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn credit_and_expense_edge_cases_preserve_exact_balance() {
+    let usd = UnitId(1);
+    let container = synthetic_excise_container(usd);
+    let cap_rule = capitalize_rule(usd);
+    let exp_rule = expense_rule(usd);
+    let ent_doc = Oid([0x61; 32]);
+
+    // 1. 100%-credit entitlement (credit == gross_excise, net_cost == 0):
+    //    emits ONLY DR credit_receivable / CR liability (zero inventory/expense leg).
+    let mut full_credit_inputs = ExciseAtEntryInputs::new();
+    full_credit_inputs
+        .insert_taxable(
+            "LOT-SPIRITS",
+            ExciseRate::new(1_350, 1),
+            100,
+            Oid([0x62; 32]),
+            Some(ExciseCreditEntitlement {
+                entitlement_document: ent_doc,
+                eligible_quantity: 100,
+                credit: ExciseCreditBasis::Rate(ExciseRate::new(1_350, 1)),
+            }),
+        )
+        .insert_explicit_zero_rate("LOT-WINE", Oid([0x63; 32]), "Zero-rated")
+        .insert_explicit_zero_rate("LOT-NONALC", Oid([0x64; 32]), "Non-excise");
+
+    let full_out = evaluate_excise_at_entry(&cap_rule, &container, &full_credit_inputs)
+        .expect("100% credit entitlement");
+    assert_eq!(full_out.total_gross_excise, Amount::new(usd, 135_000));
+    assert_eq!(full_out.total_credit_receivable, Amount::new(usd, 135_000));
+    assert_eq!(full_out.total_capitalized, Amount::zero(usd));
+    assert_eq!(full_out.legs.len(), 2);
+    assert_eq!(full_out.legs[0].side, Side::Debit);
+    assert_eq!(full_out.legs[0].account, "1285");
+    assert_eq!(full_out.legs[0].amount, Amount::new(usd, 135_000));
+    assert_eq!(full_out.legs[1].side, Side::Credit);
+    assert_eq!(full_out.legs[1].account, "2180");
+    assert_eq!(full_out.legs[1].amount, Amount::new(usd, 135_000));
+
+    // 2. Expense treatment combined with a partial declared credit entitlement:
+    //    DR expense (net) + DR credit_receivable == CR liability; capitalized == 0.
+    let mut partial_credit_inputs = ExciseAtEntryInputs::new();
+    partial_credit_inputs
+        .insert_taxable(
+            "LOT-SPIRITS",
+            ExciseRate::new(1_350, 1),
+            100,
+            Oid([0x65; 32]),
+            Some(ExciseCreditEntitlement {
+                entitlement_document: ent_doc,
+                eligible_quantity: 40,
+                credit: ExciseCreditBasis::Rate(ExciseRate::new(1_080, 1)),
+            }),
+        )
+        .insert_explicit_zero_rate("LOT-WINE", Oid([0x66; 32]), "Zero-rated")
+        .insert_explicit_zero_rate("LOT-NONALC", Oid([0x67; 32]), "Non-excise");
+
+    let exp_out = evaluate_excise_at_entry(&exp_rule, &container, &partial_credit_inputs)
+        .expect("expense with credit entitlement");
+    assert_eq!(exp_out.total_gross_excise, Amount::new(usd, 135_000));
+    assert_eq!(exp_out.total_credit_receivable, Amount::new(usd, 43_200));
+    assert_eq!(exp_out.total_expensed, Amount::new(usd, 91_800));
+    assert_eq!(exp_out.total_capitalized, Amount::zero(usd));
+    assert_eq!(exp_out.legs.len(), 3);
+    assert!(
+        exp_out
+            .legs
+            .iter()
+            .any(|l| l.side == Side::Debit && l.account == "5180" && l.amount.mantissa == 91_800)
+    );
+    assert!(
+        exp_out
+            .legs
+            .iter()
+            .any(|l| l.side == Side::Debit && l.account == "1285" && l.amount.mantissa == 43_200)
+    );
+
+    // 3. inputs_digest cryptographically binds rule_version_oid and container metadata.
+    let cap_out = evaluate_excise_at_entry(&cap_rule, &container, &partial_credit_inputs).unwrap();
+    assert_ne!(cap_out.inputs_digest, exp_out.inputs_digest);
+    let mut changed_container = container.clone();
+    changed_container.lots[0].weight += 1;
+    let changed_out =
+        evaluate_excise_at_entry(&cap_rule, &changed_container, &partial_credit_inputs).unwrap();
+    assert_ne!(cap_out.inputs_digest, changed_out.inputs_digest);
+
+    // 4. Negative fob_value refuses consistently with landed_cost::validate_container.
+    let mut bad_container = container;
+    bad_container.lots[0].fob_value = Amount::new(usd, -1);
+    assert!(matches!(
+        evaluate_excise_at_entry(&cap_rule, &bad_container, &partial_credit_inputs),
+        Err(ExciseAtEntryError::InvalidContainer(_))
+    ));
 }

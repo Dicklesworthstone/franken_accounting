@@ -640,6 +640,16 @@ fn prepaid_purchase_takes_the_prepayment_rate() {
         partial_plan.lot_carrying_base,
         Amount::new(f.h.usd, 1_110_000)
     );
+    // Consolidated single functional cost leg on lot_account (`prepaid_base + unpaid_base`)
+    // so partially prepaid acquisitions remain compatible with single-cost-leg lot schedules.
+    let lot_legs: Vec<_> = partial_plan
+        .proposal
+        .legs
+        .iter()
+        .filter(|l| l.account_ref == f.inventory)
+        .collect();
+    assert_eq!(lot_legs.len(), 1);
+    assert_eq!(lot_legs[0].amount, Amount::new(f.h.usd, 1_110_000));
     f.post_original(partial_plan.proposal);
 
     assert_eq!(f.functional_net(f.inventory), 1_110_000);
@@ -704,6 +714,82 @@ fn prepaid_purchase_takes_the_prepayment_rate() {
     assert_eq!(f.functional_net(f.prepaid), 0);
     assert_eq!(f.native_net(f.payable, f.eur), -600_000);
     assert!(f.verify_fx(f.h.db.frontier().unwrap()).is_green());
+
+    // Negative controls: non-Rate prepayment evidence role and mismatched quote_unit on
+    // an optional recognition rate document both refuse cleanly.
+    let mut bad_role_ev = full_prepay_plan.rate_evidence;
+    bad_role_ev.role = 1; // Invoice, not Rate
+    let mut bad_tmpl =
+        f.h.proposal(vec![], b"fx-recog-bad-role", EntryClass::ORIGINAL);
+    bad_tmpl.effective_date = recognition_date;
+    assert!(
+        plan_foreign_purchase_recognition(
+            &mut budget,
+            bad_tmpl,
+            &ForeignPurchaseRecognitionRequest {
+                lot_account: f.inventory,
+                payable_account: f.payable,
+                conversion_account: f.conversion,
+                total_foreign_invoice: Amount::new(f.eur, 200_000),
+                prepayment: Some(PrepaymentApplication {
+                    prepayment_entry: full_prepay_ref,
+                    prepayment_ordinal: full_prepay_plan.prepayment_leg_ordinal,
+                    prepayment_account: f.prepaid,
+                    foreign_covered: Amount::new(f.eur, 200_000),
+                    historical_base: full_prepay_plan.historical_base,
+                    prepayment_rate_evidence: bad_role_ev,
+                }),
+                dimensions: vec![],
+            },
+            None,
+            &spec,
+            &f.h.book.units,
+        )
+        .is_err()
+    );
+
+    let gbp_rate = FxRateDocument::new(
+        FxRateTerms {
+            base_unit: f.h.usd,
+            quote_unit: f.gbp,
+            rate_num: 125,
+            rate_den: 100,
+            rounding: RoundingLaw::HalfEven,
+        },
+        recognition_date,
+        1_700_000_000_000_000_099,
+        FxRatePurpose::SpotClose,
+        "GBP rate mismatch",
+    )
+    .unwrap();
+    let mut bad_quote_tmpl =
+        f.h.proposal(vec![], b"fx-recog-bad-quote", EntryClass::ORIGINAL);
+    bad_quote_tmpl.effective_date = recognition_date;
+    assert!(
+        plan_foreign_purchase_recognition(
+            &mut budget,
+            bad_quote_tmpl,
+            &ForeignPurchaseRecognitionRequest {
+                lot_account: f.inventory,
+                payable_account: f.payable,
+                conversion_account: f.conversion,
+                total_foreign_invoice: Amount::new(f.eur, 200_000),
+                prepayment: Some(PrepaymentApplication {
+                    prepayment_entry: full_prepay_ref,
+                    prepayment_ordinal: full_prepay_plan.prepayment_leg_ordinal,
+                    prepayment_account: f.prepaid,
+                    foreign_covered: Amount::new(f.eur, 200_000),
+                    historical_base: full_prepay_plan.historical_base,
+                    prepayment_rate_evidence: full_prepay_plan.rate_evidence,
+                }),
+                dimensions: vec![],
+            },
+            Some(&gbp_rate),
+            &spec,
+            &f.h.book.units,
+        )
+        .is_err()
+    );
 }
 
 #[test]

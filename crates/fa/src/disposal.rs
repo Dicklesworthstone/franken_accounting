@@ -14,7 +14,10 @@ use crate::{AsyncBook, Outcome};
 pub use fa_journal::chart::lots::{
     LotPolicy, LotPolicyRecorded, LotPolicyRequest, StoredLotPolicy,
 };
-pub use fa_journal::disposal::{LotDisposalRequest as LotDisposalPostRequest, PreparedLotDisposal};
+pub use fa_journal::disposal::{
+    LotDisposalRequest as LotDisposalPostRequest, PreparedLotDisposal,
+    capitalized_lot_acquisition_legs,
+};
 
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     /// Install a journaled lot policy, or change it with the required independent
@@ -252,5 +255,145 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             request,
             template,
         )?)
+    }
+
+    /// Derive complete COGS / inventory quantity and capitalized-cost relief
+    /// atomically onto a sales-invoice template carrying revenue / receivable
+    /// legs (`fa-txgy.5`).
+    ///
+    /// Current Read/Post authority, ceilings on both the invoice legs and the
+    /// requested disposal quantity, and whole-book reach are enforced before
+    /// history hydration. The posting kernel independently rederives every
+    /// relief leg at commit and refuses hand-typed relief (`FA-REF-071`).
+    pub async fn prepare_invoice_with_lot_relief(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        request: &LotDisposalPostRequest,
+        template: EntryPayload,
+    ) -> Outcome<PreparedLotDisposal> {
+        let mut intent_legs = Vec::with_capacity(template.legs.len() + 1);
+        for leg in &template.legs {
+            intent_legs.push((leg.amount.unit, leg.amount.mantissa));
+        }
+        intent_legs.push((request.quantity.unit, request.quantity.mantissa));
+        if let Err(denial) =
+            fa_policy::admit_read(capability, template.principal_ref, self.context.book_id)
+                .and_then(|()| {
+                    fa_policy::admit_base_for_plan(
+                        capability,
+                        &fa_policy::Intent {
+                            principal: template.principal_ref,
+                            trunk: true,
+                            op: Op::Post,
+                            book: self.context.book_id,
+                            legs: &intent_legs,
+                        },
+                    )
+                })
+                .and_then(|()| {
+                    fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None)
+                })
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        if let Err(refusal) = self
+            .prepare_report_history(cx, template.principal_ref, capability, None)
+            .await?
+        {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = fa_journal::scratch::ensure_history(&mut self.db, cx).await? {
+            return Ok(Err(refusal));
+        }
+        Ok(fa_journal::disposal::prepare_invoice_with_lot_relief(
+            &self.db,
+            cx,
+            &self.context,
+            capability,
+            request,
+            template,
+        )?)
+    }
+
+    /// Derive atomic sales-invoice COGS relief for the holder's own open draft
+    /// without requiring whole-book read authority (`fa-txgy.5`).
+    pub async fn prepare_invoice_with_lot_relief_in_draft(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        name: &str,
+        request: &LotDisposalPostRequest,
+        template: EntryPayload,
+    ) -> Outcome<PreparedLotDisposal> {
+        self.prepare_draft_invoice_relief(cx, capability, name, request, None, template)
+            .await
+    }
+
+    /// Derive SpecificId sales-invoice COGS relief from explicit `(vid, ordinal)`
+    /// acquisition targets inside the holder's own open draft (`fa-txgy.5`).
+    pub async fn prepare_invoice_with_lot_relief_targets_in_draft(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        name: &str,
+        request: &LotDisposalPostRequest,
+        targets: &[(VId, u16)],
+        template: EntryPayload,
+    ) -> Outcome<PreparedLotDisposal> {
+        self.prepare_draft_invoice_relief(cx, capability, name, request, Some(targets), template)
+            .await
+    }
+
+    async fn prepare_draft_invoice_relief(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        name: &str,
+        request: &LotDisposalPostRequest,
+        targets: Option<&[(VId, u16)]>,
+        template: EntryPayload,
+    ) -> Outcome<PreparedLotDisposal> {
+        let admission = match self.query(cx, |db, book| {
+            let admission = match fa_journal::draft::admit_sources(db, book, capability, name)? {
+                Ok(admission) => admission,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            if let Err(refusal) = fa_journal::disposal::admit_draft_invoice_relief_request(
+                db, book, &admission, request, &template,
+            )? {
+                return Ok(Err(refusal));
+            }
+            Ok(Ok(admission))
+        })? {
+            Ok(admission) => admission,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Err(refusal) = fa_journal::scratch::ensure_history(&mut self.db, cx).await? {
+            return Ok(Err(refusal));
+        }
+        if let Some(targets) = targets {
+            return Ok(
+                fa_journal::disposal::prepare_invoice_with_lot_relief_targets_in_draft(
+                    &self.db,
+                    cx,
+                    &self.context,
+                    &admission,
+                    request,
+                    targets,
+                    template,
+                )?,
+            );
+        }
+        Ok(
+            fa_journal::disposal::prepare_invoice_with_lot_relief_in_draft(
+                &self.db,
+                cx,
+                &self.context,
+                &admission,
+                request,
+                template,
+            )?,
+        )
     }
 }

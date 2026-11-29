@@ -341,6 +341,11 @@ pub fn capitalized_lot_acquisition_legs(
             "lot acquisition quantity and purchase cost must both be strictly positive",
         ));
     }
+    if quantity.unit == purchase_cost.unit {
+        return Err(invalid(
+            "lot acquisition quantity unit must differ from purchase cost base unit",
+        ));
+    }
     if inventory_account == quantity_offset_account || inventory_account == purchase_cost_account {
         return Err(invalid(
             "lot acquisition offset accounts must differ from the inventory account",

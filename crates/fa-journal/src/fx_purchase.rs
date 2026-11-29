@@ -371,20 +371,13 @@ pub fn plan_foreign_purchase_recognition(
                 "prepayment_account must be distinct from lot, payable, and conversion accounts",
             ));
         }
-        let lot_prepay =
-            LegPayload::simple(Side::Debit, request.lot_account, prepay.historical_base);
-        let mut relieve_prepay = LegPayload::simple(
-            Side::Credit,
-            prepay.prepayment_account,
-            prepay.historical_base,
-        );
-        relieve_prepay.settles.push(Settlement {
-            target: prepay.prepayment_entry,
-            ordinal: prepay.prepayment_ordinal,
-            amount: prepay.historical_base,
-        });
-        legs.push(lot_prepay);
-        legs.push(relieve_prepay);
+        if prepay.prepayment_rate_evidence.role != crate::fx::RATE_EVIDENCE_ROLE
+            || prepay.prepayment_rate_evidence.document_oid == Oid([0u8; 32])
+        {
+            return Err(fx_purchase_refusal(
+                "prepayment_rate_evidence must cite a non-zero Rate document (role = Rate)",
+            ));
+        }
         if !template.evidence.contains(&prepay.prepayment_rate_evidence) {
             template.evidence.push(prepay.prepayment_rate_evidence);
         }
@@ -401,14 +394,38 @@ pub fn plan_foreign_purchase_recognition(
     let unpaid_foreign = Amount::new(foreign_unit, unpaid_mantissa);
 
     if unpaid_mantissa == 0 {
-        if let Some(rate_doc) = recognition_rate_doc
-            && rate_doc.base_unit != spec.base_unit
-        {
-            return Err(fx_purchase_refusal(format!(
-                "recognition rate document base_unit {} does not match book base_unit {}",
-                rate_doc.base_unit.0, spec.base_unit.0
-            )));
+        if let Some(rate_doc) = recognition_rate_doc {
+            if rate_doc.base_unit != spec.base_unit {
+                return Err(fx_purchase_refusal(format!(
+                    "recognition rate document base_unit {} does not match book base_unit {}",
+                    rate_doc.base_unit.0, spec.base_unit.0
+                )));
+            }
+            if rate_doc.quote_unit != foreign_unit {
+                return Err(fx_purchase_refusal(format!(
+                    "recognition rate document quote_unit {} does not match invoice unit {}",
+                    rate_doc.quote_unit.0, foreign_unit.0
+                )));
+            }
         }
+        let prepay = request
+            .prepayment
+            .as_ref()
+            .expect("unpaid_mantissa == 0 requires prepayment");
+        let lot_prepay =
+            LegPayload::simple(Side::Debit, request.lot_account, prepay.historical_base);
+        let mut relieve_prepay = LegPayload::simple(
+            Side::Credit,
+            prepay.prepayment_account,
+            prepay.historical_base,
+        );
+        relieve_prepay.settles.push(Settlement {
+            target: prepay.prepayment_entry,
+            ordinal: prepay.prepayment_ordinal,
+            amount: prepay.historical_base,
+        });
+        legs.push(lot_prepay);
+        legs.push(relieve_prepay);
         for leg in &mut legs {
             leg.dimension_set = request.dimensions.clone();
         }
@@ -453,11 +470,31 @@ pub fn plan_foreign_purchase_recognition(
         ));
     }
 
+    let lot_carrying_base = prepaid_base
+        .checked_add(unpaid_base)
+        .map_err(|e| fx_purchase_refusal(e.to_string()))?;
+
+    // Emit a single consolidated functional carrying debit onto `lot_account`
+    // (`prepaid_base + unpaid_base`) so the entry always carries one base-cost
+    // leg per lot partition and composes cleanly with single-cost-leg lot schedules.
     legs.push(LegPayload::simple(
         Side::Debit,
         request.lot_account,
-        unpaid_base,
+        lot_carrying_base,
     ));
+    if let Some(prepay) = &request.prepayment {
+        let mut relieve_prepay = LegPayload::simple(
+            Side::Credit,
+            prepay.prepayment_account,
+            prepay.historical_base,
+        );
+        relieve_prepay.settles.push(Settlement {
+            target: prepay.prepayment_entry,
+            ordinal: prepay.prepayment_ordinal,
+            amount: prepay.historical_base,
+        });
+        legs.push(relieve_prepay);
+    }
     legs.push(LegPayload::simple(
         Side::Credit,
         request.conversion_account,
@@ -489,9 +526,6 @@ pub fn plan_foreign_purchase_recognition(
         FxLawId::SpotClose,
         std::slice::from_ref(rate_doc),
     )?;
-    let lot_carrying_base = prepaid_base
-        .checked_add(unpaid_base)
-        .map_err(|e| fx_purchase_refusal(e.to_string()))?;
 
     Ok(PlannedForeignPurchase {
         proposal,

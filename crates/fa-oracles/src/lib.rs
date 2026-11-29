@@ -23,3 +23,4 @@
 pub mod cases;
 pub mod json;
 pub mod sha256;
+pub mod small_importer_year;

@@ -795,3 +795,75 @@ fn drafted_invoice_refuses_promotion_after_its_lots_change() {
         assert_eq!(f.h.draft(draft_name).state, DraftState::Open);
     }
 }
+
+#[test]
+fn invoice_relief_supports_idempotent_retry_reversal_and_unit_guard() {
+    let mut f = InvoiceReliefFixture::new(LotLaw::Fifo);
+    let lot1 = f.acquire_lot(
+        b"retry-lot-1",
+        DateDay::from_ymd(2026, 3, 2).unwrap(),
+        10,
+        10_000,
+        &[],
+    );
+    let sale_date = DateDay::from_ymd(2026, 3, 12).unwrap();
+
+    // Negative control: capitalized_lot_acquisition_legs refuses when quantity.unit == purchase_cost.unit.
+    let same_unit_err = capitalized_lot_acquisition_legs(
+        f.inventory,
+        f.quantity_offset,
+        Amount::new(f.h.usd, 10),
+        f.ap,
+        Amount::new(f.h.usd, 10_000),
+        &[],
+        &[],
+    )
+    .expect_err("quantity unit equal to cost unit must refuse");
+    assert_eq!(same_unit_err.code, code::SETTLE_SHAPE);
+
+    // 1. Prepare and commit an invoice relieving 4 units ($4,000 cost) from lot1.
+    let prepared = f
+        .prepare_invoice(b"retry-inv-1", sale_date, 15_000, 4, vec![])
+        .unwrap();
+    let proposal = prepared.into_proposal();
+    let committed = f.post_posting(proposal.clone()).unwrap();
+    assert_eq!(f.h.applied_to(lot1.vid, 0), 4);
+    assert_eq!(f.h.applied_to(lot1.vid, 2), 4_000);
+
+    // 2. Post another invoice relieving 3 more units so open lots change, then
+    //    replay the exact original invoice proposal -> exact idempotent retry returns the same receipt!
+    let second = f
+        .prepare_invoice(b"retry-inv-2", sale_date, 12_000, 3, vec![])
+        .unwrap();
+    f.post_posting(second.into_proposal()).unwrap();
+    assert_eq!(f.h.applied_to(lot1.vid, 0), 7);
+
+    let replayed = f.post_posting(proposal.clone()).unwrap();
+    assert_eq!(replayed.entry_ref(), committed.entry_ref());
+    assert_eq!(f.h.applied_to(lot1.vid, 0), 7);
+    assert_eq!(f.h.applied_to(lot1.vid, 2), 7_000);
+
+    // 3. Reverse the first invoice via exact side swap (preserving typed settlements &
+    //    lot-disposal extension) -> restores both revenue/AR and lot1 open qty/cost!
+    let mut reversal = proposal;
+    reversal.class = EntryClass::REVERSAL;
+    reversal.effective_date = DateDay::from_ymd(2026, 3, 15).unwrap();
+    reversal.idempotency_key = b"retry-inv-1-rev".to_vec();
+    reversal.supersession = vec![fa_model::Supersession {
+        kind: fa_model::SupersessionKind::Reverses,
+        target: committed.entry_ref(),
+        reason_code: 1,
+    }];
+    for leg in &mut reversal.legs {
+        leg.side = match leg.side {
+            Side::Debit => Side::Credit,
+            Side::Credit => Side::Debit,
+        };
+        leg.settles.clear();
+    }
+    reversal.unit_totals = EntryPayload::fold_unit_totals(&reversal.legs).unwrap();
+    f.post_posting(reversal).unwrap();
+    // Only retry-inv-2's 3 units / $3,000 remain relieved on lot1!
+    assert_eq!(f.h.applied_to(lot1.vid, 0), 3);
+    assert_eq!(f.h.applied_to(lot1.vid, 2), 3_000);
+}

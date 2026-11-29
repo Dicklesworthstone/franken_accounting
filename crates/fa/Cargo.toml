@@ -39,6 +39,7 @@ fgdb-types = { workspace = true }
 [dev-dependencies]
 fgdb-sim = { workspace = true }
 fgdb-bigint = { workspace = true }
+fa-oracles = { path = "../fa-oracles", version = "=0.0.1" }
 fa-reference = { path = "../fa-reference", version = "=0.0.1" }
 # The independent verifier judges what the facade produces (plan §13.3):
 # bundles and their receipts are checked as an outsider would check them.
@@ -126,6 +127,10 @@ path = "tests/restatement_case.rs"
 [[test]]
 name = "settlement_group_snapshot"
 path = "tests/settlement_group_snapshot.rs"
+
+[[test]]
+name = "small_importer_year"
+path = "tests/small_importer_year.rs"
 
 [[test]]
 name = "statements"
