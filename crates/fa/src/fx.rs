@@ -1652,6 +1652,27 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 Ok(rate) => rate,
                 Err(refusal) => return Ok(Err(refusal)),
             };
+            let expected_commit = match prepay_rate.doc_commit() {
+                Ok(commit) => commit,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            if prepay.prepayment_rate_evidence.doc_commit != expected_commit {
+                return Ok(Err(invalid(
+                    "prepayment Rate evidence doc_commit does not match the retained Rate document",
+                )));
+            }
+            if prepay_rate.purpose != FxRatePurpose::SpotClose {
+                return Ok(Err(invalid(
+                    "prepayment Rate evidence must be a SpotClose rate document",
+                )));
+            }
+            if prepay_rate.as_of > template.effective_date {
+                return Ok(Err(invalid(format!(
+                    "prepayment Rate evidence as_of {} cannot post-date purchase recognition effective_date {}",
+                    prepay_rate.as_of.render(),
+                    template.effective_date.render(),
+                ))));
+            }
             if request.total_foreign_invoice.unit != spec.base_unit
                 && (prepay_rate.base_unit != spec.base_unit
                     || prepay_rate.quote_unit != request.total_foreign_invoice.unit)

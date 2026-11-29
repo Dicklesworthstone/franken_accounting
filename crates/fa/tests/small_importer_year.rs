@@ -2455,4 +2455,46 @@ fn facade_invoice_relief_and_fx_purchase_enforce_authority_before_observation() 
     )
     .unwrap()
     .unwrap();
+
+    // 5. Tampered/zero prepayment_rate_evidence.doc_commit on a real retained SpotClose Rate
+    //    document is refused by Book::plan_foreign_purchase_recognition.
+    let human_cap = cap(PREPARER, &["read", "post"]);
+    let mut forged_evidence = draft_prepay.rate_evidence;
+    forged_evidence.doc_commit = [0u8; 32];
+    let forged_req = ForeignPurchaseRecognitionRequest {
+        lot_account: account_vid(book_id, "1410"),
+        payable_account: account_vid(book_id, "2010"),
+        conversion_account: account_vid(book_id, "2991"),
+        total_foreign_invoice: Amount::new(eur, 10_000),
+        prepayment: Some(PrepaymentApplication {
+            prepayment_entry: EntryRef {
+                vid: VId(0x9999),
+                entry_digest: [0x11; 32],
+            },
+            prepayment_ordinal: 0,
+            prepayment_account: account_vid(book_id, "1350"),
+            foreign_covered: Amount::new(eur, 10_000),
+            historical_base: Amount::new(usd, 11_000),
+            prepayment_rate_evidence: forged_evidence,
+        }),
+        dimensions: vec![],
+    };
+    let forged_tmpl = empty_original_template(
+        &book,
+        PREPARER,
+        day,
+        b"guard-forged-prepay-commit",
+        "Forged prepay rate doc_commit",
+        vec![doc],
+    );
+    let forged_err = book
+        .plan_foreign_purchase_recognition(&human_cap, forged_tmpl, &forged_req, None)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(forged_err.code, code::STRUCTURE);
+    assert!(
+        forged_err.message.contains("doc_commit"),
+        "expected doc_commit mismatch refusal, got: {}",
+        forged_err.message
+    );
 }

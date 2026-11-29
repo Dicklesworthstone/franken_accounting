@@ -55,7 +55,8 @@ impl ImporterFixture {
                 {"code":"2050","name":"Freight Clearing","type":"Liability","unit":"USD"},
                 {"code":"2060","name":"Duty Clearing","type":"Liability","unit":"USD"},
                 {"code":"2070","name":"Excise Liability","type":"Liability","unit":"USD"},
-                {"code":"2991","name":"FX Conversion Clearing","type":"Equity","unit":"any"}
+                {"code":"2991","name":"FX Conversion Clearing","type":"Equity","unit":"any"},
+                {"code":"5100","name":"Cost of Goods Sold","type":"Expense","unit":"USD"}
             ]}"#,
         )
         .unwrap();
@@ -463,7 +464,7 @@ fn importer_fx_and_landed_cost_tools_work_over_stdio_with_cli_parity_and_confine
 
     // 2. Post-only branch-confined Agent token (NO `read` op):
     //    - Refuses `fa_fx_customs_basis`, preview `fa_fx_purchase`, and preview `fa_rules_landed_cost`;
-    //    - Stages BOTH a foreign prepayment AND a capitalized lot acquisition into its owned draft.
+    //    - Stages foreign prepayment, foreign recognition, and capitalized lot acquisition into its owned draft.
     let draft_name = "agent-importer-draft";
     let branch_hex = fa::draft_branch(f.book_id, draft_name).to_hex();
     let agent_token = f.dir.join("agent-importer.token");
@@ -580,6 +581,14 @@ fn importer_fx_and_landed_cost_tools_work_over_stdio_with_cli_parity_and_confine
     assert_eq!(wire(&text)["name"], json!(draft_name));
     assert_eq!(wire(&text)["draft"].as_str().unwrap().len(), 32);
 
+    // Promotion is host-only and refused over MCP.
+    let (error, promote_err, _) = call_tool(
+        &mut agent,
+        "fa_draft_manage",
+        json!({"action": "promote", "name": draft_name}),
+    );
+    assert!(error, "promotion over MCP must refuse: {promote_err}");
+
     assert_eq!(agent.finish(), 0);
 
     // Owner verifies the draft holds exactly 3 planned intents and trunk remains untouched.
@@ -603,5 +612,110 @@ fn importer_fx_and_landed_cost_tools_work_over_stdio_with_cli_parity_and_confine
     assert!(
         tb["rows"].as_array().unwrap().is_empty(),
         "agent draft staging must never post to trunk: {tb}"
+    );
+
+    // The Agent's bound token cannot confirm `--yes` on the host CLI (launch-bound guard),
+    // and even on the host CLI the draft's owner cannot self-promote (SoD: exit 7).
+    let (agent_token_promote_exit, agent_token_promote_out) = cli(&[
+        "draft",
+        "promote",
+        draft_name,
+        "--yes",
+        "--token",
+        &agent_token_str,
+        "--book",
+        &f.book_arg,
+        "--json",
+    ]);
+    assert_eq!(
+        agent_token_promote_exit, 2,
+        "bound token must not supply --yes for promotion: {agent_token_promote_out}"
+    );
+    let (self_promote_exit, self_promote_out) = cli(&[
+        "draft",
+        "promote",
+        draft_name,
+        "--as",
+        "importer-mcp-agent",
+        "--yes",
+        "--book",
+        &f.book_arg,
+        "--json",
+    ]);
+    assert_eq!(
+        self_promote_exit, 7,
+        "draft owner must not self-promote (SoD): {self_promote_out}"
+    );
+
+    // 3. A distinct Human controller promotes the Agent's 3-intent draft onto trunk,
+    //    and every account balance + FIFO COGS relief ties to the exact penny.
+    let promoted = wire(&cli_data(&[
+        "draft",
+        "promote",
+        draft_name,
+        "--as",
+        "importer-controller",
+        "--yes",
+        "--book",
+        &f.book_arg,
+        "--json",
+    ]));
+    assert_eq!(promoted["name"], json!(draft_name), "{promoted}");
+
+    let post_tb = wire(&cli_data(&[
+        "tb",
+        "--period",
+        "FY2026-P03",
+        "--book",
+        &f.book_arg,
+        "--json",
+    ]));
+    assert_eq!(post_tb["balanced"], json!(true), "{post_tb}");
+    let rows = post_tb["rows"].as_array().expect("tb rows");
+    for (code, expected_net) in [
+        ("1010", "-4000.00 EUR"),
+        ("1150", "50.00 USD"),
+        ("1350", "4400.00 USD"),
+        ("1400", "7050.00 USD"),
+        ("1400", "100.000000 SHARE"),
+        ("1410", "6000.00 USD"),
+        ("1490", "-100.000000 SHARE"),
+        ("2010", "-10000.00 EUR"),
+        ("2050", "-600.00 USD"),
+        ("2060", "-300.00 USD"),
+        ("2070", "-200.00 USD"),
+    ] {
+        assert!(
+            rows.iter()
+                .any(|r| r["code"] == json!(code) && r["net"] == json!(expected_net)),
+            "expected promoted TB row {code} net {expected_net}: {rows:?}"
+        );
+    }
+
+    // Rehearse FIFO disposal of half the promoted capitalized lot (50/100 SHARE -> exact 3525.00 USD COGS).
+    let disposed = cli_data(&[
+        "dispose",
+        "--account",
+        "1400",
+        "--quantity",
+        "50.000000 SHARE",
+        "--quantity-offset",
+        "1490",
+        "--cost-offset",
+        "5100",
+        "--date",
+        "2026-03-15",
+        "--key",
+        "mcp-promoted-dispose-half",
+        "--evidence",
+        &f.bol_oid,
+        "--dry-run",
+        "--book",
+        &f.book_arg,
+        "--json",
+    ]);
+    assert!(
+        disposed.contains("3525.00 USD"),
+        "FIFO relief of 50/100 SHARE must relieve exact half of 7050.00 USD promoted basis: {disposed}"
     );
 }

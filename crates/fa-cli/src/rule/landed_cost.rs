@@ -999,28 +999,35 @@ fn build_capitalized_proposal(
             )
         })?;
     let cap_inventory_code = req_str(cap_doc, "inventory_account", "capitalize")?;
-    let expected_inventory_code = lot
-        .inventory_account
-        .as_deref()
-        .or_else(|| {
-            derivations
-                .landed_rule
-                .map(|r| r.spec().inventory_account.as_str())
-        })
-        .or_else(|| {
-            derivations
-                .excise_rule
-                .map(|r| r.spec().inventory_account.as_str())
-        });
-    if let Some(expected) = expected_inventory_code
-        && cap_inventory_code != expected
+    if let Some(lrule) = derivations.landed_rule {
+        let expected = lot
+            .inventory_account
+            .as_deref()
+            .unwrap_or(lrule.spec().inventory_account.as_str());
+        if cap_inventory_code != expected {
+            return Err(usage(
+                format!(
+                    "capitalize.inventory_account `{cap_inventory_code}` does not match lot `{lot_code}` effective inventory account `{expected}`"
+                ),
+                LANDED_COST,
+            ));
+        }
+    }
+    if let Some(erule) = derivations.excise_rule
+        && matches!(erule.spec().treatment, ExciseTreatment::CapitalizeToLot)
     {
-        return Err(usage(
-            format!(
-                "capitalize.inventory_account `{cap_inventory_code}` does not match lot `{lot_code}` effective inventory account `{expected}`"
-            ),
-            LANDED_COST,
-        ));
+        let expected = lot
+            .inventory_account
+            .as_deref()
+            .unwrap_or(erule.spec().inventory_account.as_str());
+        if cap_inventory_code != expected {
+            return Err(usage(
+                format!(
+                    "capitalize.inventory_account `{cap_inventory_code}` does not match lot `{lot_code}` effective excise inventory account `{expected}`"
+                ),
+                LANDED_COST,
+            ));
+        }
     }
     let book_id = book.context().book_id;
     let inventory_account = account_vid(book_id, cap_inventory_code);

@@ -3345,4 +3345,157 @@ mod tests {
             }) if account_code == "1000"
         ));
     }
+
+    #[test]
+    fn schedule_m1_fixture_reconciles_parent_and_tax_layer() {
+        let gaap_book = Id128([0x41; 16]);
+        let tax_book = Id128([0x42; 16]);
+        let meals_rule = Oid([0x51; 32]);
+        let macrs_rule = Oid([0x52; 32]);
+        let accounts = vec![
+            account(1000, "1000", "Cash", 1),
+            account(1600, "1600", "Accumulated Depreciation", 1),
+            account(3000, "3000", "Retained Earnings", 3),
+            account(5100, "5100", "Meals and Entertainment", 5),
+            account(5200, "5200", "Depreciation Expense", 5),
+        ];
+
+        let input = BookToBookInput {
+            parent_book_id: gaap_book,
+            parent_known_at: 20,
+            layered_book_id: tax_book,
+            layered_kind: BookKind::AdjustmentLayer {
+                parent_book_id: gaap_book,
+                parent_known_at: 20,
+            },
+            layered_known_at: 24,
+            accounts,
+            units: vec![1],
+            parent_balances: vec![
+                bal(1000, 1, 5_000, 0),
+                bal(1600, 1, 0, 400),
+                bal(3000, 1, 0, 5_400),
+                bal(5100, 1, 200, 0),
+                bal(5200, 1, 600, 0),
+            ],
+            // Schedule M-1 tax layer:
+            // - 50% Meals permanent disallowance: Cr 5100 (100), Dr 3000 (100)
+            // - Accelerated MACRS depreciation temporary excess: Dr 5200 (250), Cr 1600 (250)
+            layered_balances: vec![
+                bal(1000, 1, 5_000, 0),
+                bal(1600, 1, 0, 650),
+                bal(3000, 1, 0, 5_300),
+                bal(5100, 1, 100, 0),
+                bal(5200, 1, 850, 0),
+            ],
+            adjustments: vec![
+                AdjustmentLayerLeg {
+                    entry_id: 10,
+                    rule_version_oid: meals_rule,
+                    reason_code: BookToBookReasonCode::M1PermanentMealsEntertainment,
+                    account_id: 3000,
+                    unit_id: 1,
+                    debits: 100,
+                    credits: 0,
+                },
+                AdjustmentLayerLeg {
+                    entry_id: 10,
+                    rule_version_oid: meals_rule,
+                    reason_code: BookToBookReasonCode::M1PermanentMealsEntertainment,
+                    account_id: 5100,
+                    unit_id: 1,
+                    debits: 0,
+                    credits: 100,
+                },
+                AdjustmentLayerLeg {
+                    entry_id: 11,
+                    rule_version_oid: macrs_rule,
+                    reason_code: BookToBookReasonCode::M1TemporaryDepreciation,
+                    account_id: 5200,
+                    unit_id: 1,
+                    debits: 250,
+                    credits: 0,
+                },
+                AdjustmentLayerLeg {
+                    entry_id: 11,
+                    rule_version_oid: macrs_rule,
+                    reason_code: BookToBookReasonCode::M1TemporaryDepreciation,
+                    account_id: 1600,
+                    unit_id: 1,
+                    debits: 0,
+                    credits: 250,
+                },
+            ],
+        };
+
+        let bridge = reconcile_book_to_book(&input).expect("Schedule M-1 bridge reconciles");
+        assert_eq!(bridge.rows.len(), 5);
+        for row in &bridge.rows {
+            assert_eq!(
+                row.parent_net + row.adjustments_net,
+                row.layered_net,
+                "every Schedule M-1 account row must tie exactly: {row:?}"
+            );
+        }
+        let meals = bridge
+            .rows
+            .iter()
+            .find(|r| r.account_code == "5100")
+            .unwrap();
+        assert_eq!(meals.adjustments_net, -100);
+        assert!(meals.explanations[0].reason_code.is_permanent());
+        let depr = bridge
+            .rows
+            .iter()
+            .find(|r| r.account_code == "5200")
+            .unwrap();
+        assert_eq!(depr.adjustments_net, 250);
+        assert!(!depr.explanations[0].reason_code.is_permanent());
+
+        let bytes = bridge.canonical_bytes().unwrap();
+        let decoded = BookToBookBridge::decode(&bytes).unwrap();
+        assert_eq!(decoded, bridge);
+        assert_eq!(decoded.digest().unwrap(), bridge.digest().unwrap());
+    }
+
+    #[test]
+    fn planted_uncoded_difference_and_parent_restatement_are_refused() {
+        let gaap_book = Id128([0x43; 16]);
+        let tax_book = Id128([0x44; 16]);
+        let base = BookToBookInput {
+            parent_book_id: gaap_book,
+            parent_known_at: 30,
+            layered_book_id: tax_book,
+            layered_kind: BookKind::AdjustmentLayer {
+                parent_book_id: gaap_book,
+                parent_known_at: 30,
+            },
+            layered_known_at: 32,
+            accounts: vec![account(5100, "5100", "Meals and Entertainment", 5)],
+            units: vec![1],
+            parent_balances: vec![bal(5100, 1, 200, 0)],
+            layered_balances: vec![bal(5100, 1, 150, 0)],
+            adjustments: vec![], // Uncoded difference of -50 with no M-1/M-3 leg
+        };
+        assert!(matches!(
+            reconcile_book_to_book(&base),
+            Err(ConcordatError::UnexplainedBookDifference {
+                ref account_code,
+                residual: -50,
+                ..
+            }) if account_code == "5100"
+        ));
+
+        let mut restated = base;
+        restated.parent_known_at = 35; // Parent restated after layer anchor 30
+        restated.layered_balances = vec![bal(5100, 1, 200, 0)];
+        assert!(matches!(
+            reconcile_book_to_book(&restated),
+            Err(ConcordatError::ParentBookRestated {
+                layer_parent_known_at: 30,
+                current_parent_known_at: 35,
+                ..
+            })
+        ));
+    }
 }

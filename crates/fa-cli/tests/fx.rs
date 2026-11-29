@@ -4200,6 +4200,57 @@ fn fx_customs_basis_and_purchase_flow_enforce_authority_and_support_confined_dra
         err.render()
     );
 
+    // Non-SpotClose (PeriodAverage) or future-dated (post-recognition) prepayment Rate refuses.
+    let avg_rate = upload_rate(
+        "rate-period-avg.json",
+        "112",
+        "100",
+        "2026-03-05",
+        "period_average",
+    );
+    let avg_prepay_recog = write_file(
+        "recog-avg-prepay-rate.json",
+        &format!(
+            r#"{{"kind":"recognition","date":"2026-03-10","key":"fx-recog-avg-prepay","description":"PeriodAverage as prepay rate","evidence":["{doc_oid}"],"lot_account":"1410","payable_account":"2010","conversion_account":"2991","total_foreign_invoice":"4000.00 EUR","rate":null,"prepayment":{{"prepayment_entry":"E:{prepay_vid}","prepayment_entry_digest":"{prepay_digest}","prepayment_leg_ordinal":0,"prepayment_account":"1350","foreign_covered":"4000.00 EUR","historical_base":"4400.00 USD","prepayment_rate_oid":"{avg_rate}"}}}}"#
+        ),
+    );
+    let (status, err) = run(
+        &book,
+        &["fx", "purchase", "--from-json", &avg_prepay_recog],
+        None,
+    );
+    assert_eq!(status, 2, "{}", err.render());
+    assert!(
+        text(data(&err), "message").contains("SpotClose"),
+        "{}",
+        err.render()
+    );
+
+    let future_rate = upload_rate(
+        "rate-future-spot.json",
+        "125",
+        "100",
+        "2026-03-20",
+        "spot_close",
+    );
+    let future_prepay_recog = write_file(
+        "recog-future-prepay-rate.json",
+        &format!(
+            r#"{{"kind":"recognition","date":"2026-03-10","key":"fx-recog-future-prepay","description":"Future spot as prepay rate","evidence":["{doc_oid}"],"lot_account":"1410","payable_account":"2010","conversion_account":"2991","total_foreign_invoice":"4000.00 EUR","rate":null,"prepayment":{{"prepayment_entry":"E:{prepay_vid}","prepayment_entry_digest":"{prepay_digest}","prepayment_leg_ordinal":0,"prepayment_account":"1350","foreign_covered":"4000.00 EUR","historical_base":"4400.00 USD","prepayment_rate_oid":"{future_rate}"}}}}"#
+        ),
+    );
+    let (status, err) = run(
+        &book,
+        &["fx", "purchase", "--from-json", &future_prepay_recog],
+        None,
+    );
+    assert_eq!(status, 2, "{}", err.render());
+    assert!(
+        text(data(&err), "message").contains("cannot post-date"),
+        "{}",
+        err.render()
+    );
+
     // 7. Branch-confined post-only token calling `document attest manual` refuses BEFORE
     //    touching a nonexistent `--intent` file and never discloses `book_id`.
     let missing_intent = dir.join("must-never-be-read.json");
@@ -4914,7 +4965,7 @@ fn rule_landed_cost_and_excise_evaluate_backtest_and_capitalize_into_drafts() {
     assert_eq!(status, 2, "{}", err.render());
     assert!(
         text(data(&err), "message")
-            .contains("does not match lot `LOT-A` effective inventory account `1400`"),
+            .contains("does not match lot `LOT-A` effective excise inventory account `1400`"),
         "{}",
         err.render()
     );
@@ -4966,6 +5017,74 @@ fn rule_landed_cost_and_excise_evaluate_backtest_and_capitalize_into_drafts() {
     assert!(
         text(data(&err), "message")
             .contains("does not match the landed-cost/excise rule currency `USD`"),
+        "{}",
+        err.render()
+    );
+
+    // Combined landed-cost + capitalizing excise rule disagreeing on lot inventory_account refuses.
+    let split_inv_cap = write_file(
+        "lc-split-inv-cap.json",
+        &format!(
+            r#"{{
+              "mode": "evaluate",
+              "container": {{
+                "container_id": "CONT-CAP-SPLIT-INV",
+                "effective_date": "2026-03-10",
+                "lots": [{{"lot_code": "LOT-A", "quantity": 10, "weight": 10, "fob_value": "100.00 USD"}}]
+              }},
+              "rule": {{
+                "name": "lc_split",
+                "version": 1,
+                "unit": "USD",
+                "inventory_account": "1400",
+                "lot_dimension": "lot",
+                "components": [{{
+                  "name": "freight",
+                  "kind": "ocean_freight",
+                  "clearing_account": "2050",
+                  "value_spec": {{"kind": "declared_amount"}},
+                  "basis": "weight",
+                  "allocation": {{"law": "LargestRemainder"}}
+                }}]
+              }},
+              "inputs": [{{"component": "freight", "source_document": "{bol_oid}", "amount": "10.00 USD"}}],
+              "excise": {{
+                "rule": {{
+                  "name": "importer_excise",
+                  "version": 1,
+                  "unit": "USD",
+                  "inventory_account": "1405",
+                  "lot_dimension": "lot",
+                  "liability_account": "2070",
+                  "credit_receivable_account": "1150",
+                  "treatment": "capitalize",
+                  "rounding": "HalfEven"
+                }},
+                "inputs": [{{"lot_code": "LOT-A", "taxability": {{"kind": "taxable", "rate_num": "100", "rate_den": "1", "volume_basis": 10, "source_document": "{excise_oid}"}}}}]
+              }},
+              "capitalize": {{
+                "lot_code": "LOT-A",
+                "inventory_account": "1400",
+                "quantity_offset_account": "1490",
+                "quantity": "10.000000 SHARE",
+                "purchase_cost_account": "1410",
+                "purchase_cost": "100.00 USD",
+                "key": "split-inv-cap",
+                "description": "Disagreeing landed vs excise inventory accounts",
+                "evidence": ["{bol_oid}", "{excise_oid}"]
+              }}
+            }}"#
+        ),
+    );
+    let (status, err) = run(
+        &book,
+        &["rule", "landed-cost", "--from-json", &split_inv_cap],
+        None,
+    );
+    assert_eq!(status, 2, "{}", err.render());
+    assert!(
+        text(data(&err), "message")
+            .contains("does not match lot `LOT-A` effective excise inventory account `1405`"),
         "{}",
         err.render()
     );
