@@ -2554,3 +2554,455 @@ fn call_report_edits_select_by_registered_id() {
     let (exit, usage, _) = rc(&["--edit", "FFIEC041-RC-Q001", "--certify"]);
     assert_eq!(exit, 2, "{usage:?}");
 }
+
+#[test]
+fn pinned_and_scoped_reads_admit_at_pin_and_refuse_pre_stamp_without_access_or_cert_files() {
+    let f = Fixture::new();
+    ok(&f.book, &["period", "open", "FY2026-P04"]);
+    let post = |key: &str, date: &str, amount: &str| {
+        let intent = f.dir.join(format!("{key}.json"));
+        std::fs::write(
+            &intent,
+            format!(
+                r#"{{"idempotency_key":"{key}","effective_date":"{date}","legs":[{{"side":"debit","account":"1000","amount":"{amount} USD"}},{{"side":"credit","account":"4000","amount":"{amount} USD"}}]}}"#
+            ),
+        )
+        .unwrap();
+        let events = ok(
+            &f.book,
+            &[
+                "post",
+                "--intent",
+                intent.to_str().unwrap(),
+                "--evidence",
+                &f.evidence,
+            ],
+        );
+        events.into_iter().next().unwrap()
+    };
+    let int_field = |value: &Json, key: &str| match value.get(key) {
+        Some(Json::Int(n)) => *n,
+        other => panic!("missing int {key}: {other:?} in {value:?}"),
+    };
+    let head = || {
+        let info = ok(&f.book, &["book", "info"]).into_iter().next().unwrap();
+        int_field(info.get("coordinate").unwrap(), "known_at")
+    };
+    let issue = |holder: &str, ops: &[&str], scope: &[&str]| -> String {
+        let token = f.dir.join(format!("{holder}.token"));
+        let token_str = token.to_str().unwrap().to_string();
+        let mut args = vec![
+            "capability",
+            "issue",
+            "--holder",
+            holder,
+            "--profile",
+            "human",
+            "--out",
+            token_str.as_str(),
+            "--grant",
+            "issue_capability",
+        ];
+        for op in ops {
+            args.extend(["--op", *op, "--grant", *op]);
+        }
+        args.extend_from_slice(scope);
+        ok(&f.book, &args);
+        token_str
+    };
+    let run_in = |args: &[&str]| -> (i32, Vec<Json>, String) {
+        let output = Command::new(env!("CARGO_BIN_EXE_fa"))
+            .current_dir(&f.dir)
+            .args(["--book", "book"])
+            .args(args)
+            .arg("--json")
+            .env_remove("FA_BOOK")
+            .env_remove("FA_TOKEN")
+            .output()
+            .expect("run fa");
+        let text = String::from_utf8(output.stdout).expect("UTF-8 stdout");
+        let registry = fa_cli::verbs::registry().expect("verb registry");
+        let events = text
+            .lines()
+            .map(|line| {
+                registry
+                    .check_line(line)
+                    .unwrap_or_else(|error| panic!("args={args:?}: schema: {error:?}\n{line}"));
+                json::parse(line).expect("robot JSON")
+            })
+            .collect();
+        (
+            output.status.code().unwrap_or(-1),
+            events,
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let refused_unstamped = |args: &[&str], expected_msg: &str| {
+        let (exit, events, stderr) = run_in(args);
+        assert_eq!(exit, 7, "args={args:?}\n{events:?}\n{stderr}");
+        assert_eq!(events.len(), 1, "args={args:?}\n{events:?}");
+        let event = &events[0];
+        assert_eq!(text(event, "event"), "error", "{event:?}");
+        assert_eq!(text(data(event), "refusal_id"), "FA-REF-011", "{event:?}");
+        assert!(
+            text(data(event), "message").contains(expected_msg),
+            "args={args:?}: expected `{expected_msg}` in {event:?}"
+        );
+        assert_eq!(
+            event.get("book"),
+            Some(&Json::Null),
+            "pre-stamp refusal must not disclose book: args={args:?}\n{event:?}"
+        );
+        assert_eq!(
+            event.get("coordinate"),
+            Some(&Json::Null),
+            "pre-stamp refusal must not disclose HEAD coordinate: args={args:?}\n{event:?}"
+        );
+    };
+
+    let march = post("w23-march", "2026-03-10", "5.00");
+    let march_vid = text(data(&march), "vid").to_string();
+    let pin = int_field(data(&march), "recorded_at");
+    let pin_text = pin.to_string();
+    let past_pin = (pin + 1).to_string();
+    let zero_digest = "0000000000000000000000000000000000000000000000000000000000000000";
+    post("w23-april", "2026-04-10", "7.00");
+
+    let pinned = issue("w23-pinned", &["read"], &["--known-at-most", &pin_text]);
+    let pinned_producer = issue(
+        "w23-pinned-producer",
+        &["read", "produce"],
+        &["--known-at-most", &pin_text],
+    );
+    let march_only = issue(
+        "w23-march-only",
+        &["read", "produce"],
+        &["--period", "FY2026-P03"],
+    );
+    let through_march = issue(
+        "w23-through-march",
+        &["read"],
+        &["--effective-through", "2026-03-31"],
+    );
+    let cash_only = issue("w23-cash-only", &["read"], &["--account", "1000"]);
+    let readonly_whole = issue("w23-readonly-whole", &["read"], &[]);
+    assert!(head() > pin);
+
+    // 1. Positive proofs at `--as-known-at <pin>` with a `known_at_most`-pinned token:
+    //    every response matches the owner and pins `coordinate.known_at` to `pin`, never HEAD.
+    let roles = ok(
+        &f.book,
+        &[
+            "--token",
+            &pinned,
+            "chart",
+            "roles",
+            "--as-known-at",
+            &pin_text,
+        ],
+    );
+    assert_eq!(roles.len(), 1);
+    assert_eq!(
+        int_field(roles[0].get("coordinate").unwrap(), "known_at"),
+        pin,
+        "chart roles must stamp the pinned prefix, not HEAD"
+    );
+    assert_eq!(
+        data(&roles[0]),
+        data(&ok(&f.book, &["chart", "roles", "--as-known-at", &pin_text])[0])
+    );
+
+    let rules = ok(
+        &f.book,
+        &[
+            "--token",
+            &pinned,
+            "rule",
+            "list",
+            "--as-known-at",
+            &pin_text,
+        ],
+    );
+    assert_eq!(rules.len(), 1);
+    assert_eq!(
+        int_field(rules[0].get("coordinate").unwrap(), "known_at"),
+        pin
+    );
+    assert_eq!(
+        data(&rules[0]),
+        data(&ok(&f.book, &["rule", "list", "--as-known-at", &pin_text])[0])
+    );
+
+    // Even when `rule show` exits 2 for a missing digest at an admitted prefix,
+    // its envelope coordinate must keep `pin` rather than leaking HEAD.
+    let (exit, missing_rule, _) = run(
+        &f.book,
+        &[
+            "--token",
+            &pinned,
+            "rule",
+            "show",
+            zero_digest,
+            "--as-known-at",
+            &pin_text,
+        ],
+    );
+    assert_eq!(exit, 2, "{missing_rule:?}");
+    assert_eq!(missing_rule.len(), 1);
+    assert_eq!(
+        int_field(missing_rule[0].get("coordinate").unwrap(), "known_at"),
+        pin
+    );
+
+    let reg_args = [
+        "statement",
+        "regulatory",
+        "--form",
+        "041",
+        "--schedule",
+        "RC",
+        "--quarter",
+        "2026Q1",
+        "--for",
+        "FY2026-P03",
+        "--as-known-at",
+        pin_text.as_str(),
+    ];
+    let expected_reg = ok(&f.book, &reg_args);
+    let mut scoped_reg = vec!["--token", pinned.as_str()];
+    scoped_reg.extend_from_slice(&reg_args);
+    let actual_reg = ok(&f.book, &scoped_reg);
+    assert_eq!(actual_reg.len(), 2, "{actual_reg:?}");
+    for (actual, expected) in actual_reg.iter().zip(expected_reg.iter()) {
+        assert_eq!(
+            int_field(actual.get("coordinate").unwrap(), "known_at"),
+            pin
+        );
+        assert_eq!(data(actual), data(expected));
+    }
+
+    let feed_args = [
+        "subledger",
+        "reconcile-feed",
+        "payroll",
+        "--control",
+        "1000",
+        "--as-of",
+        "2026-03-31",
+        "--as-known-at",
+        pin_text.as_str(),
+    ];
+    let expected_feed = ok(&f.book, &feed_args);
+    let mut scoped_feed = vec!["--token", pinned.as_str()];
+    scoped_feed.extend_from_slice(&feed_args);
+    let actual_feed = ok(&f.book, &scoped_feed);
+    assert_eq!(actual_feed.len(), 1);
+    assert_eq!(
+        int_field(actual_feed[0].get("coordinate").unwrap(), "known_at"),
+        pin
+    );
+    assert_eq!(data(&actual_feed[0]), data(&expected_feed[0]));
+
+    // 2. Negative pre-stamp + zero-AccessEvent proofs across all six surfaces:
+    //    requesting HEAD or past-pin, or presenting period/effective/account caveats,
+    //    must refuse BEFORE `open_admitted` stamps book/HEAD or records an AccessEvent.
+    let settled = head();
+    let commands: Vec<Vec<&str>> = vec![
+        vec!["chart", "roles"],
+        vec!["rule", "list"],
+        vec!["rule", "show", zero_digest],
+        vec![
+            "statement",
+            "regulatory",
+            "--form",
+            "041",
+            "--schedule",
+            "RC",
+            "--quarter",
+            "2026Q1",
+            "--for",
+            "FY2026-P03",
+        ],
+        vec![
+            "subledger",
+            "reconcile-feed",
+            "payroll",
+            "--control",
+            "1000",
+            "--as-of",
+            "2026-03-31",
+        ],
+        vec!["subledger", "verify-feed", march_vid.as_str()],
+    ];
+
+    for cmd in &commands {
+        for suffix in [
+            vec![],
+            vec!["--as-known-at", "HEAD"],
+            vec!["--as-known-at", past_pin.as_str()],
+        ] {
+            let mut argv = vec!["--token", pinned.as_str()];
+            argv.extend_from_slice(cmd);
+            argv.extend_from_slice(&suffix);
+            refused_unstamped(&argv, "`known_at`");
+        }
+        let mut period_argv = vec!["--token", march_only.as_str()];
+        period_argv.extend_from_slice(cmd);
+        refused_unstamped(&period_argv, "`periods`");
+        let mut accounts_argv = vec!["--token", cash_only.as_str()];
+        accounts_argv.extend_from_slice(cmd);
+        refused_unstamped(&accounts_argv, "`accounts`");
+        if cmd[0] != "statement" {
+            let mut effective_argv = vec!["--token", through_march.as_str()];
+            effective_argv.extend_from_slice(cmd);
+            refused_unstamped(&effective_argv, "`effective`");
+        }
+    }
+    refused_unstamped(
+        &[
+            "--token",
+            through_march.as_str(),
+            "statement",
+            "regulatory",
+            "--form",
+            "041",
+            "--schedule",
+            "RC",
+            "--quarter",
+            "2026Q1",
+            "--for",
+            "FY2026-P04",
+        ],
+        "`effective`",
+    );
+    assert_eq!(
+        head(),
+        settled,
+        "pre-stamp scope refusals must publish no AccessEvent"
+    );
+
+    // 3. Certification retention guards: missing `produce` and `known_at`-pinned
+    //    producers must refuse pre-stamp, publish no AccessEvent, and never write
+    //    `--certificate-out` files to disk.
+    let cert_cases: Vec<(&str, &str, Vec<&str>, &str, &str)> = vec![
+        (
+            "readonly regulatory",
+            readonly_whole.as_str(),
+            vec![
+                "statement",
+                "regulatory",
+                "--form",
+                "041",
+                "--schedule",
+                "RC",
+                "--quarter",
+                "2026Q1",
+                "--for",
+                "FY2026-P03",
+                "--certify",
+                "--certificate-out",
+                "denied-readonly-rc.bin",
+            ],
+            "denied-readonly-rc.bin",
+            "produce",
+        ),
+        (
+            "readonly reconcile-feed",
+            readonly_whole.as_str(),
+            vec![
+                "subledger",
+                "reconcile-feed",
+                "payroll",
+                "--control",
+                "1000",
+                "--as-of",
+                "2026-03-31",
+                "--certify",
+                "--certificate-out",
+                "denied-readonly-feed.bin",
+            ],
+            "denied-readonly-feed.bin",
+            "produce",
+        ),
+        (
+            "pinned producer regulatory",
+            pinned_producer.as_str(),
+            vec![
+                "statement",
+                "regulatory",
+                "--form",
+                "041",
+                "--schedule",
+                "RC",
+                "--quarter",
+                "2026Q1",
+                "--for",
+                "FY2026-P03",
+                "--as-known-at",
+                pin_text.as_str(),
+                "--certify",
+                "--certificate-out",
+                "denied-pinned-rc.bin",
+            ],
+            "denied-pinned-rc.bin",
+            "`known_at`",
+        ),
+        (
+            "pinned producer reconcile-feed",
+            pinned_producer.as_str(),
+            vec![
+                "subledger",
+                "reconcile-feed",
+                "payroll",
+                "--control",
+                "1000",
+                "--as-of",
+                "2026-03-31",
+                "--as-known-at",
+                pin_text.as_str(),
+                "--certify",
+                "--certificate-out",
+                "denied-pinned-feed.bin",
+            ],
+            "denied-pinned-feed.bin",
+            "`known_at`",
+        ),
+    ];
+    for (label, token, cmd, out_name, expected_msg) in &cert_cases {
+        let mut argv = vec!["--token", *token];
+        argv.extend_from_slice(cmd);
+        refused_unstamped(&argv, expected_msg);
+        assert!(
+            !f.dir.join(out_name).exists(),
+            "{label}: refused certification must not create {out_name}"
+        );
+    }
+    assert_eq!(
+        head(),
+        settled,
+        "refused certifications must publish no AccessEvent"
+    );
+
+    // Native `retain_report_certificate` (exercised via `tb --certify`) must also
+    // check whole-book retention authority before creating `--certificate-out`.
+    let tb_out = "denied-pinned-tb.bin";
+    let (exit, events, stderr) = run_in(&[
+        "--token",
+        &pinned_producer,
+        "tb",
+        "--period",
+        "FY2026-P03",
+        "--as-known-at",
+        &pin_text,
+        "--certify",
+        "--certificate-out",
+        tb_out,
+    ]);
+    assert_eq!(exit, 7, "{events:?}\n{stderr}");
+    assert_eq!(text(data(&events[0]), "refusal_id"), "FA-REF-011");
+    assert!(text(data(&events[0]), "message").contains("`known_at`"));
+    assert!(
+        !f.dir.join(tb_out).exists(),
+        "retain_report_certificate must not write --certificate-out when retention is refused"
+    );
+}

@@ -1151,3 +1151,148 @@ fn confined_carrying_facade_derives_only_effects_and_keeps_rate_disclosure_typed
     assert_eq!(denied.code, "FA-REF-023");
     assert_eq!(f.book.head().unwrap(), revoked_at);
 }
+
+#[test]
+fn translate_fx_period_refuses_non_currency_rate_documents() {
+    let mut f = Fixture::new();
+    let share = UnitRegistry::embedded().unwrap().lookup("SHARE").unwrap();
+    let valid_closing = FxRateDocument::new(
+        FxRateTerms {
+            base_unit: f.usd,
+            quote_unit: f.eur,
+            rate_num: 90,
+            rate_den: 100,
+            rounding: RoundingLaw::HalfEven,
+        },
+        day(31),
+        1_769_817_600_000_000_000,
+        FxRatePurpose::PeriodClose,
+        "ECB closing rate",
+    )
+    .unwrap();
+    let valid_closing_oid = f.upload_rate(&valid_closing);
+    let valid_average = FxRateDocument::new(
+        FxRateTerms {
+            base_unit: f.usd,
+            quote_unit: f.eur,
+            rate_num: 90,
+            rate_den: 100,
+            rounding: RoundingLaw::HalfEven,
+        },
+        day(31),
+        1_769_817_600_000_000_000,
+        FxRatePurpose::PeriodAverage,
+        "ECB average rate",
+    )
+    .unwrap();
+    let valid_average_oid = f.upload_rate(&valid_average);
+
+    // Upload a syntactically valid Rate document whose base_unit is SHARE
+    // (a non-currency registered unit) directly through the document API.
+    let non_currency_rate = FxRateDocument::new(
+        FxRateTerms {
+            base_unit: share,
+            quote_unit: f.eur,
+            rate_num: 90,
+            rate_den: 100,
+            rounding: RoundingLaw::HalfEven,
+        },
+        day(31),
+        1_769_817_600_000_000_000,
+        FxRatePurpose::PeriodClose,
+        "Forged non-currency base rate",
+    )
+    .unwrap();
+    let forged = f
+        .book
+        .upload_document(
+            &cap(&["post"]),
+            UploadRequest {
+                kind: RATE_DOCUMENT_KIND,
+                mime: RATE_MIME.into(),
+                bytes: non_currency_rate.canonical_bytes().unwrap(),
+                asserted_grade: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+    // Also test a Rate document whose quote_unit is non-currency.
+    let non_currency_quote = FxRateDocument::new(
+        FxRateTerms {
+            base_unit: f.usd,
+            quote_unit: share,
+            rate_num: 90,
+            rate_den: 100,
+            rounding: RoundingLaw::HalfEven,
+        },
+        day(31),
+        1_769_817_600_000_000_000,
+        FxRatePurpose::PeriodAverage,
+        "Forged non-currency quote rate",
+    )
+    .unwrap();
+    let forged_quote = f
+        .book
+        .upload_document(
+            &cap(&["post"]),
+            UploadRequest {
+                kind: RATE_DOCUMENT_KIND,
+                mime: RATE_MIME.into(),
+                bytes: non_currency_quote.canonical_bytes().unwrap(),
+                asserted_grade: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+    let base_request = fa::fx_translation::FxTranslationRequest {
+        period: PERIOD.into(),
+        reporting_unit: f.eur,
+        closing_rate_document: valid_closing_oid,
+        average_rate_document: valid_average_oid,
+        historical_rate_documents: Vec::new(),
+        entity: None,
+        known_at: None,
+        prior_retained_earnings_functional: 0,
+        prior_retained_earnings_reporting: 0,
+        prior_cumulative_cta_credit: 0,
+        retained_earnings_accounts: std::collections::BTreeSet::new(),
+        equity_dates: std::collections::BTreeMap::new(),
+        dividend_dates: std::collections::BTreeMap::new(),
+        recycle_cta: None,
+    };
+
+    for (label, request, expected_field) in [
+        (
+            "non-currency closing base_unit",
+            fa::fx_translation::FxTranslationRequest {
+                closing_rate_document: forged.oid,
+                ..base_request.clone()
+            },
+            "base_unit",
+        ),
+        (
+            "non-currency average quote_unit",
+            fa::fx_translation::FxTranslationRequest {
+                average_rate_document: forged_quote.oid,
+                ..base_request
+            },
+            "quote_unit",
+        ),
+    ] {
+        let head = f.book.head().unwrap();
+        let denied = f
+            .book
+            .translate_fx_period(&request, &cap(&["read"]))
+            .unwrap()
+            .expect_err(label);
+        assert_eq!(denied.code, code::STRUCTURE, "{label}: {denied:?}");
+        assert!(
+            denied.message.contains(expected_field)
+                && denied.message.contains("registered currency unit"),
+            "{label}: {denied:?}"
+        );
+        assert_eq!(f.book.head().unwrap(), head, "{label}");
+    }
+}

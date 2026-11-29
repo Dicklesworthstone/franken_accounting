@@ -27,7 +27,7 @@ use fa_model::{
     PeriodRef, domain_digest, entity_value_vid, limits::MAX_IDEMPOTENCY_KEY_BYTES, period_vid,
 };
 use fa_money::rate::ArithmeticBudget;
-use fa_money::{Amount, Side, UnitId};
+use fa_money::{Amount, Side, UnitId, UnitKind};
 use fa_policy::{Capability, Observes, Reach};
 use fa_time::{DateDay, PeriodKind};
 use fgdb_types::context::PurposeContexts;
@@ -404,7 +404,39 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 "retain a canonical Rate document with `fa fx rate add` and select its D:oid",
             )));
         }
-        Ok(FxRateDocument::decode(&document.bytes))
+        let rate = match FxRateDocument::decode(&document.bytes) {
+            Ok(rate) => rate,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        for (field, unit_id) in [
+            ("base_unit", rate.base_unit),
+            ("quote_unit", rate.quote_unit),
+        ] {
+            if !self
+                .context()
+                .units
+                .get(unit_id)
+                .is_some_and(|unit| matches!(unit.kind, UnitKind::Currency { .. }))
+            {
+                return Ok(Err(structure_refusal(
+                    format!(
+                        "{label} FX rate {field} {} must name a registered currency unit",
+                        unit_id.0
+                    ),
+                    "upload a canonical Rate document over registered currency units",
+                )));
+            }
+        }
+        match rate.oid(self.context().book_id) {
+            Ok(expected) if expected == oid => Ok(Ok(rate)),
+            Ok(_) => Ok(Err(structure_refusal(
+                format!(
+                    "the selected {label} Rate document bytes do not hash to their retained OID"
+                ),
+                "retain a canonical Rate document with `fa fx rate add` and select its D:oid",
+            ))),
+            Err(refusal) => Ok(Err(refusal)),
+        }
     }
 
     /// Fold journal-derived balances at `(known_at, period)` and execute

@@ -196,11 +196,28 @@ pub(crate) fn roles(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let registry = registry()?;
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read"])?;
-    let book = ctx
-        .books
-        .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let (known_at, _) = known_at_read_flag(args, &book, &ctx.out, &cap)?;
-    let (at, roles) = book.account_roles(known_at, &cap)??;
+    let mut requested_at = None;
+    let out = &ctx.out;
+    let book = ctx.books.open_admitted(args, |book| {
+        let (known_at, _) = known_at_read_flag(args, book, out, &cap)?;
+        fa_policy::reach(
+            &cap,
+            &fa_policy::Reach {
+                observes: known_at.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
+                ..fa_policy::Reach::whole_book(true)
+            },
+            None,
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.read_scope(who, &cap)??.admit_whole_book(known_at)??;
+        requested_at = known_at;
+        Ok(())
+    })?;
+    if let Some(seq) = requested_at {
+        ctx.out.known_at(seq);
+    }
+    let (at, roles) = book.account_roles(requested_at, &cap)??;
+    ctx.out.known_at(at);
     let codes: BTreeMap<VId, String> = book
         .accounts_at(at, &cap)??
         .into_iter()
@@ -271,7 +288,7 @@ pub(crate) fn roles(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             row.map_or_else(String::new, |r| r.consumers.join(", ")),
         ));
     }
-    ctx.out.at_book(&book)?;
+    ctx.out.known_at(at);
     ctx.out.event(
         "account_roles",
         vec![

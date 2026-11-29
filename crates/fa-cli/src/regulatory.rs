@@ -123,18 +123,36 @@ pub(crate) fn statement_regulatory(ctx: &mut Ctx<'_>, args: &Args) -> Result<(),
             &["read"]
         },
     )?;
+    // Each column's reach is judged against the scope caveats before any
+    // column is read or any book coordinate is stamped (doctrine 8).
+    let reach = ReportSelection::RegulatorySchedule(Box::new(selection.clone()));
+    let mut parsed_known_at = None;
+    let mut parsed_utc_ns = None;
+    let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| {
-        prepare_native_certificate_history(book, &capability, None)?;
-        book.read_scope(who, &capability)??;
+        if certify {
+            fa_policy::admit_direct_write(&capability)
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            crate::cli::admit_whole_book_read(
+                book,
+                &capability,
+                &[fa_policy::Op::Produce],
+                "certifying a regulatory schedule",
+            )?;
+        }
+        let (known_at, requested_utc_ns) = known_at_read_flag(args, book, out, &capability)?;
+        book.read_scope(who, &capability)??
+            .admit_report(&reach, known_at)??;
+        prepare_native_certificate_history(book, &capability, known_at)?;
+        parsed_known_at = known_at;
+        parsed_utc_ns = requested_utc_ns;
         Ok(())
     })?;
-    let (known_at, requested_utc_ns) = known_at_read_flag(args, &book, &ctx.out, &capability)?;
-    // Each column's reach is judged against the scope caveats before any
-    // column is read (doctrine 8), as for a statement of the schedule's kind.
-    let reach = ReportSelection::RegulatorySchedule(Box::new(selection.clone()));
-    book.read_scope(who, &capability)??
-        .admit_report(&reach, known_at)??;
-    book.prepare_native_certificate_history(&capability, known_at)?;
+    let known_at = parsed_known_at;
+    let requested_utc_ns = parsed_utc_ns;
+    if let Some(seq) = known_at {
+        ctx.out.known_at(seq);
+    }
     let (statement, certificate) = if certify {
         let certified = match requested_utc_ns {
             Some(instant) => book.certify_report_at_instant(reach, instant)??,

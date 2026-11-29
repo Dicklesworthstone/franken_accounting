@@ -279,6 +279,8 @@ pub(crate) fn retain_report_certificate(
                 "retaining a report certificate",
             )
         })
+        .and_then(|()| fa_policy::admit_direct_write(capability))
+        .and_then(|()| fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None))
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
     book.admit_current(capability)??;
     let bytes = certificate

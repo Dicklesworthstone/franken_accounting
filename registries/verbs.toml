@@ -6525,8 +6525,14 @@ ops = ["read"]
 
 [[bound]]
 verbs = ["chart"]
-subcommands = ["show", "roles"]
+subcommands = ["show"]
 ops = ["read"]
+
+[[bound]]
+verbs = ["chart"]
+subcommands = ["roles"]
+ops = ["read"]
+reach = "judged"
 
 # Each judges what it reaches at its recorded frontier: a trial balance its
 # periods (a stock balance from inception), an explanation of a balance,
@@ -6666,8 +6672,14 @@ ops = ["read"]
 
 [[bound]]
 verbs = ["rule"]
-subcommands = ["check", "list", "show", "eval", "backtest"]
+subcommands = ["check", "eval", "backtest"]
 ops = ["read"]
+
+[[bound]]
+verbs = ["rule"]
+subcommands = ["list", "show"]
+ops = ["read"]
+reach = "judged"
 
 [[bound]]
 verbs = ["rule"]
@@ -7687,8 +7699,14 @@ ops = ["read"]
 
 [[bound]]
 verbs = ["subledger"]
-subcommands = ["detail", "verify-feed"]
+subcommands = ["detail"]
 ops = ["read"]
+
+[[bound]]
+verbs = ["subledger"]
+subcommands = ["verify-feed"]
+ops = ["read"]
+reach = "judged"
 
 [[bound]]
 verbs = ["subledger"]

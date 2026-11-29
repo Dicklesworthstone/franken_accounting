@@ -865,11 +865,27 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read"])?;
-    let book = ctx
-        .books
-        .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let (known_at, _) = known_at_read_flag(args, &book, &ctx.out, &cap)?;
-    let (at, versions) = book.rule_versions(known_at, &cap)??;
+    let mut requested_at = None;
+    let out = &ctx.out;
+    let book = ctx.books.open_admitted(args, |book| {
+        let (known_at, _) = known_at_read_flag(args, book, out, &cap)?;
+        fa_policy::reach(
+            &cap,
+            &fa_policy::Reach {
+                observes: known_at.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
+                ..fa_policy::Reach::whole_book(true)
+            },
+            None,
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.read_scope(who, &cap)??.admit_whole_book(known_at)??;
+        requested_at = known_at;
+        Ok(())
+    })?;
+    if let Some(seq) = requested_at {
+        ctx.out.known_at(seq);
+    }
+    let (at, versions) = book.rule_versions(requested_at, &cap)??;
     let (_, names) = book.rule_names(Some(at), &cap)??;
     ctx.out.known_at(at);
     let human: Vec<String> = versions
@@ -918,11 +934,27 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let digest = digest_arg(target, SHOW)?;
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read"])?;
-    let book = ctx
-        .books
-        .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let (known_at, _) = known_at_read_flag(args, &book, &ctx.out, &cap)?;
-    let (at, version) = book.rule_version(&digest, known_at, &cap)??;
+    let mut requested_at = None;
+    let out = &ctx.out;
+    let book = ctx.books.open_admitted(args, |book| {
+        let (known_at, _) = known_at_read_flag(args, book, out, &cap)?;
+        fa_policy::reach(
+            &cap,
+            &fa_policy::Reach {
+                observes: known_at.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
+                ..fa_policy::Reach::whole_book(true)
+            },
+            None,
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.read_scope(who, &cap)??.admit_whole_book(known_at)??;
+        requested_at = known_at;
+        Ok(())
+    })?;
+    if let Some(seq) = requested_at {
+        ctx.out.known_at(seq);
+    }
+    let (at, version) = book.rule_version(&digest, requested_at, &cap)??;
     ctx.out.known_at(at);
     let version = version.ok_or_else(|| {
         usage(

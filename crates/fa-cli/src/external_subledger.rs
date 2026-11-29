@@ -273,12 +273,18 @@ fn verify(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let vid = parse_vid(source.strip_prefix("E:").unwrap_or(source), "summary entry")?;
     let principal = ctx.principal(args);
     let capability = ctx.capability(args, &["read"])?;
-    let mut book = ctx.books.open_admitted(args, |book| {
-        book.read_scope(principal, &capability)??;
+    let mut parsed_known_at = None;
+    let out = &ctx.out;
+    let book = ctx.books.open_admitted(args, |book| {
+        let (known_at, _) = known_at_read_flag(args, book, out, &capability)?;
+        book.prepare_external_feed_history(principal, &capability, known_at)??;
+        parsed_known_at = known_at;
         Ok(())
     })?;
-    let (known_at, _) = known_at_read_flag(args, &book, &ctx.out, &capability)?;
-    book.prepare_external_feed_history(principal, &capability, known_at)??;
+    let known_at = parsed_known_at;
+    if let Some(at) = known_at {
+        ctx.out.known_at(at);
+    }
     let Some((entry, _)) = book
         .read_scope(principal, &capability)??
         .read_entry(vid, known_at)??
@@ -324,10 +330,6 @@ fn verify(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ]))
         })
         .collect::<Result<Vec<_>, Fail>>()?;
-    ctx.out.at_book(&book)?;
-    if let Some(at) = known_at {
-        ctx.out.known_at(at);
-    }
     ctx.out.event(
         "external_subledger_reconciled",
         vec![
@@ -390,12 +392,28 @@ fn reconcile_feed(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             &["read"]
         },
     )?;
+    let mut parsed_known_at = None;
+    let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| {
-        book.read_scope(principal, &capability)??;
+        if certify {
+            fa_policy::admit_direct_write(&capability)
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            crate::cli::admit_whole_book_read(
+                book,
+                &capability,
+                &[fa_policy::Op::Produce],
+                "certifying an external-feed reconciliation",
+            )?;
+        }
+        let (known_at, _) = known_at_read_flag(args, book, out, &capability)?;
+        book.prepare_external_feed_history(principal, &capability, known_at)??;
+        parsed_known_at = known_at;
         Ok(())
     })?;
-    let (known_at, _) = known_at_read_flag(args, &book, &ctx.out, &capability)?;
-    book.prepare_external_feed_history(principal, &capability, known_at)??;
+    let known_at = parsed_known_at;
+    if let Some(at) = known_at {
+        ctx.out.known_at(at);
+    }
     let mut request = fa::ExternalFeedRequest {
         feed: feed.clone(),
         control_account: account_vid(book.context().book_id, control),
@@ -426,7 +444,6 @@ fn reconcile_feed(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     } else {
         None
     };
-    ctx.out.at_book(&book)?;
     let digest = certificate
         .as_ref()
         .map(|certificate| hex(certificate.digest()));
