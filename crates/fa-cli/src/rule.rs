@@ -11,6 +11,8 @@
 //! commit. `backtest` reports the events whose entries a candidate version
 //! would change, and `test` runs a rule over its golden corpus.
 
+mod landed_cost;
+
 use fa::rule::{
     CompiledRule, Derivation, EvalError, InputType, InputValue, Inputs,
     RULE_ACTIVATION_PLAN_DOMAIN, RuleActivationPlan, RuleAuthority, RuleIntentKind, RuleNameRow,
@@ -43,19 +45,30 @@ pub(crate) fn rule_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     // The registry admits options for the whole verb. Reject unsupported
     // modes before any handler reads inputs or publishes a control/entry.
     let subcommand = args.positional.get(1).map(String::as_str);
-    if args.flag("--draft").is_some() && subcommand != Some("derive") {
-        return Err(usage("--draft is supported only by rule derive", DERIVE));
-    }
-    if args.switch("--dry-run") && !matches!(subcommand, Some("activate" | "derive")) {
+    if args.flag("--from-json").is_some() && subcommand != Some("landed-cost") {
         return Err(usage(
-            "--dry-run is supported only by rule activate and rule derive",
-            format!("{ACTIVATE} | {DERIVE}"),
+            "--from-json is supported only by rule landed-cost",
+            landed_cost::LANDED_COST,
         ));
     }
-    if args.flag("--plan-out").is_some() && subcommand != Some("derive") {
+    if args.flag("--draft").is_some() && !matches!(subcommand, Some("derive" | "landed-cost")) {
         return Err(usage(
-            "--plan-out is supported only by rule derive --dry-run",
-            DERIVE,
+            "--draft is supported only by rule derive and rule landed-cost",
+            format!("{DERIVE} | {}", landed_cost::LANDED_COST),
+        ));
+    }
+    if args.switch("--dry-run")
+        && !matches!(subcommand, Some("activate" | "derive" | "landed-cost"))
+    {
+        return Err(usage(
+            "--dry-run is supported only by rule activate, rule derive and rule landed-cost",
+            format!("{ACTIVATE} | {DERIVE} | {}", landed_cost::LANDED_COST),
+        ));
+    }
+    if args.flag("--plan-out").is_some() && !matches!(subcommand, Some("derive" | "landed-cost")) {
+        return Err(usage(
+            "--plan-out is supported only by rule derive --dry-run and rule landed-cost --dry-run",
+            format!("{DERIVE} | {}", landed_cost::LANDED_COST),
         ));
     }
     if (args.flag("--plan").is_some() || !args.flag_all("--approval").is_empty())
@@ -76,10 +89,12 @@ pub(crate) fn rule_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         Some("derive") => derive(ctx, args),
         Some("backtest") => backtest(ctx, args),
         Some("test") => test(ctx, args),
+        Some("landed-cost") => landed_cost::run(ctx, args),
         _ => Err(usage(
-            "rule has the subcommands check, propose, list, show, activate, eval, derive, backtest and test",
+            "rule has the subcommands check, propose, list, show, activate, eval, derive, backtest, test and landed-cost",
             format!(
-                "{CHECK} | {PROPOSE} | {LIST} | {SHOW} | {ACTIVATE} | {EVAL} | {DERIVE} | {BACKTEST} | {TEST}"
+                "{CHECK} | {PROPOSE} | {LIST} | {SHOW} | {ACTIVATE} | {EVAL} | {DERIVE} | {BACKTEST} | {TEST} | {}",
+                landed_cost::LANDED_COST
             ),
         )),
     }

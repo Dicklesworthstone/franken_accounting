@@ -221,6 +221,11 @@ fn cash_fold_with_basis<V: Vfs + Clone>(
     at: CommitSeq,
     basis: &VerifiedBasis,
 ) -> Outcome<CashFold> {
+    if at > basis.at {
+        return Err(KernelError::Corrupt(
+            "bank cash fold prefix exceeds its verified basis".into(),
+        ));
+    }
     let Some(account_row) = db.vertex_at(manifest.account, at)? else {
         return Ok(Err(invalid(
             "the statement cash account does not exist at the evaluated prefix",
@@ -436,6 +441,11 @@ fn selected_matches_with_basis<V: Vfs + Clone>(
     require_complete: bool,
     basis: &VerifiedBasis,
 ) -> Outcome<Vec<BankDecisionRef>> {
+    if at > basis.at {
+        return Err(KernelError::Corrupt(
+            "bank match selection prefix exceeds its verified basis".into(),
+        ));
+    }
     let active = basis.active_matches_at(at);
     let slice_history = super::BankMatchHistory {
         known_at: at,

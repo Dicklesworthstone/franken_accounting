@@ -3682,3 +3682,822 @@ fn head_nonce() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
+
+fn hex16(bytes: &[u8; 16]) -> String {
+    let mut out = String::with_capacity(32);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn parse_book_id(book: &Path) -> fa_model::Id128 {
+    let info = ok(book, &["book", "info"]);
+    let hex_id = text(&info, "book");
+    let mut raw = [0_u8; 16];
+    for (idx, slot) in raw.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex_id[idx * 2..idx * 2 + 2], 16).unwrap();
+    }
+    fa_model::Id128(raw)
+}
+
+#[test]
+fn fx_customs_basis_and_purchase_flow_enforce_authority_and_support_confined_drafts() {
+    let dir = std::env::temp_dir().join(format!(
+        "fa-cli-fx-purchase-{}-{}",
+        std::process::id(),
+        head_nonce()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let book = dir.join("book");
+    let write_file = |name: &str, body: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+
+    ok(&book, &["book", "create", "--name", "ImporterFX"]);
+    let chart_file = write_file(
+        "chart.json",
+        r#"{"accounts":[
+            {"code":"1000","name":"Cash USD","type":"Asset","unit":"USD"},
+            {"code":"1010","name":"Cash EUR","type":"Asset","unit":"EUR"},
+            {"code":"1350","name":"Supplier Prepayments","type":"Asset","unit":"USD"},
+            {"code":"1410","name":"Inventory In Transit","type":"Asset","unit":"USD"},
+            {"code":"2010","name":"Accounts Payable EUR","type":"Liability","unit":"EUR"},
+            {"code":"2991","name":"FX Conversion Clearing","type":"Equity","unit":"any-currency"}
+        ]}"#,
+    );
+    ok(&book, &["chart", "import", &chart_file]);
+    ok(&book, &["period", "create", "--fiscal-year", "2026"]);
+    ok(&book, &["period", "open", "FY2026-P03"]);
+
+    let inv_file = write_file("supplier-invoice.txt", "Commercial Invoice #INV-2026-01");
+    let doc_added = ok(
+        &book,
+        &[
+            "document",
+            "add",
+            &inv_file,
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let doc_oid = format!("D:{}", text(data(&doc_added), "oid"));
+
+    let upload_rate = |fname: &str, num: &str, den: &str, as_of: &str, purpose: &str| {
+        let p = write_file(
+            fname,
+            &format!(
+                r#"{{"base_unit":"USD","quote_unit":"EUR","rate_num":"{num}","rate_den":"{den}","rounding":"HalfEven","as_of":"{as_of}","retrieved_at_ns":1700000000000000000,"purpose":"{purpose}","source":"ecb-official"}}"#
+            ),
+        );
+        let ev = ok(&book, &["fx", "rate", "add", "--from-json", &p]);
+        format!("D:{}", text(data(&ev), "oid"))
+    };
+    let customs_rate = upload_rate(
+        "rate-customs.json",
+        "115",
+        "100",
+        "2026-03-10",
+        "spot_close",
+    );
+    let prepay_rate = upload_rate("rate-prepay.json", "110", "100", "2026-03-05", "spot_close");
+    let recog_rate = upload_rate("rate-recog.json", "120", "100", "2026-03-10", "spot_close");
+
+    // 1. Customs basis derives exact duty-bearing value and writes nothing.
+    let head_before = head(&book);
+    let customs_json = write_file(
+        "customs.json",
+        &format!(r#"{{"foreign_invoice":"10000.00 EUR","rate":"{customs_rate}"}}"#),
+    );
+    let cb = ok(
+        &book,
+        &["fx", "customs-basis", "--from-json", &customs_json],
+    );
+    assert_eq!(text(&cb, "event"), "fx_customs_basis");
+    let cbd = data(&cb);
+    assert_eq!(text(cbd, "customs_value"), "11500.00 USD");
+    assert_eq!(
+        cbd.get("sets_book_carrying_value"),
+        Some(&Json::Bool(false))
+    );
+    assert_eq!(head(&book), head_before);
+
+    // Planted negative: post-only token refuses customs-basis BEFORE reading a nonexistent file.
+    let post_only_token = dir.join("post-only.token");
+    ok(
+        &book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "post-only-bot",
+            "--profile",
+            "agent",
+            "--op",
+            "post",
+            "--out",
+            post_only_token.to_str().unwrap(),
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "post",
+        ],
+    );
+    let (status, err) = run(
+        &book,
+        &[
+            "fx",
+            "customs-basis",
+            "--from-json",
+            dir.join("does-not-exist.json").to_str().unwrap(),
+            "--token",
+            post_only_token.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(status, 7, "{}", err.render());
+    assert_eq!(text(data(&err), "refusal_id"), "FA-REF-011");
+
+    // 2. Foreign prepayment: preview -> --dry-run --plan-out -> fa commit --plan.
+    let prepay_json = write_file(
+        "prepay.json",
+        &format!(
+            r#"{{"kind":"prepayment","date":"2026-03-05","key":"fx-prepay-1","description":"Advance wire to supplier","evidence":["{doc_oid}"],"prepayment_account":"1350","foreign_cash_account":"1010","conversion_account":"2991","foreign_amount":"4000.00 EUR","rate":"{prepay_rate}"}}"#
+        ),
+    );
+    let preview = ok(&book, &["fx", "purchase", "--from-json", &prepay_json]);
+    assert_eq!(text(&preview, "event"), "fx_purchase_planned");
+    assert_eq!(text(data(&preview), "kind"), "prepayment");
+    assert_eq!(text(data(&preview), "carrying_base"), "4400.00 USD");
+    assert_eq!(integer(data(&preview), "prepayment_leg_ordinal"), 0);
+
+    let prepay_plan_path = dir.join("prepay.plan");
+    let planned = ok(
+        &book,
+        &[
+            "fx",
+            "purchase",
+            "--from-json",
+            &prepay_json,
+            "--dry-run",
+            "--plan-out",
+            prepay_plan_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(text(&planned, "event"), "plan");
+    let committed_prepay = ok(
+        &book,
+        &[
+            "commit",
+            "--plan",
+            prepay_plan_path.to_str().unwrap(),
+            "--grant",
+            "read",
+            "--grant",
+            "post",
+        ],
+    );
+    assert_eq!(text(&committed_prepay, "event"), "plan_committed");
+    let prepay_vid = text(data(&committed_prepay), "vid").to_string();
+    let prepay_digest = text(data(&committed_prepay), "entry_digest").to_string();
+
+    // 3. Partially prepaid foreign purchase recognition:
+    //    4,000 EUR prepaid @ 1.10 = 4,400 USD + 6,000 EUR unpaid @ 1.20 = 7,200 USD => 11,600 USD!
+    let recog_json = write_file(
+        "recog.json",
+        &format!(
+            r#"{{"kind":"recognition","date":"2026-03-10","key":"fx-recog-1","description":"Container recognition","evidence":["{doc_oid}"],"lot_account":"1410","payable_account":"2010","conversion_account":"2991","total_foreign_invoice":"10000.00 EUR","rate":"{recog_rate}","prepayment":{{"prepayment_entry":"E:{prepay_vid}","prepayment_entry_digest":"{prepay_digest}","prepayment_leg_ordinal":0,"prepayment_account":"1350","foreign_covered":"4000.00 EUR","historical_base":"4400.00 USD","prepayment_rate_oid":"{prepay_rate}"}}}}"#
+        ),
+    );
+    let r_preview = ok(&book, &["fx", "purchase", "--from-json", &recog_json]);
+    assert_eq!(text(&r_preview, "event"), "fx_purchase_planned");
+    let rd = data(&r_preview);
+    assert_eq!(text(rd, "kind"), "recognition");
+    assert_eq!(text(rd, "prepaid_base"), "4400.00 USD");
+    assert_eq!(text(rd, "unpaid_foreign"), "6000.00 EUR");
+    assert_eq!(text(rd, "unpaid_base"), "7200.00 USD");
+    assert_eq!(text(rd, "carrying_base"), "11600.00 USD");
+
+    let recog_plan_path = dir.join("recog.plan");
+    ok(
+        &book,
+        &[
+            "fx",
+            "purchase",
+            "--from-json",
+            &recog_json,
+            "--dry-run",
+            "--plan-out",
+            recog_plan_path.to_str().unwrap(),
+        ],
+    );
+    let committed_recog = ok(
+        &book,
+        &[
+            "commit",
+            "--plan",
+            recog_plan_path.to_str().unwrap(),
+            "--grant",
+            "read",
+            "--grant",
+            "post",
+        ],
+    );
+    assert_eq!(text(&committed_recog, "event"), "plan_committed");
+
+    // 4. Confined post-only Agent token (NO `read`) plans directly into its owned draft,
+    //    while whole-book preview refuses before file read, and USD ceiling refusal scrubs amount.
+    let book_id = parse_book_id(&book);
+    let draft_name = "agent-fx-draft";
+    let branch_hex = hex16(&fa_model::draft_branch(book_id, draft_name).0);
+    let agent_token = dir.join("agent-fx.token");
+    ok(
+        &book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "importer-agent",
+            "--profile",
+            "agent",
+            "--op",
+            "post",
+            "--branch",
+            &branch_hex,
+            "--ceiling",
+            "50000.00 EUR",
+            "--ceiling",
+            "100000.00 USD",
+            "--out",
+            agent_token.to_str().unwrap(),
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "post",
+        ],
+    );
+    let capped_token = dir.join("agent-fx-capped.token");
+    ok(
+        &book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "importer-agent",
+            "--profile",
+            "agent",
+            "--op",
+            "post",
+            "--branch",
+            &branch_hex,
+            "--ceiling",
+            "50000.00 EUR",
+            "--ceiling",
+            "1000.00 USD",
+            "--out",
+            capped_token.to_str().unwrap(),
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "post",
+        ],
+    );
+    ok(
+        &book,
+        &[
+            "draft",
+            "new",
+            draft_name,
+            "--description",
+            "Agent FX draft",
+            "--token",
+            agent_token.to_str().unwrap(),
+        ],
+    );
+    let draft_prepay_body = format!(
+        r#"{{"kind":"prepayment","date":"2026-03-05","key":"draft-fx-prepay-1","description":"Agent draft prepay","evidence":["{doc_oid}"],"prepayment_account":"1350","foreign_cash_account":"1010","conversion_account":"2991","foreign_amount":"4000.00 EUR","rate":"{prepay_rate}"}}"#
+    );
+    // Whole-book preview without --draft refuses BEFORE reading/parsing stdin JSON.
+    let (status, err) = run(
+        &book,
+        &[
+            "fx",
+            "purchase",
+            "--from-json",
+            "-",
+            "--token",
+            agent_token.to_str().unwrap(),
+        ],
+        Some("{invalid json that must never be parsed"),
+    );
+    assert_eq!(status, 7, "{}", err.render());
+    assert_eq!(text(data(&err), "refusal_id"), "FA-REF-011");
+
+    // USD ceiling refusal on confined draft scrubs the derived 4400.00 USD value (no Rate oracle).
+    let (status, err) = run(
+        &book,
+        &[
+            "fx",
+            "purchase",
+            "--from-json",
+            "-",
+            "--draft",
+            draft_name,
+            "--token",
+            capped_token.to_str().unwrap(),
+        ],
+        Some(&draft_prepay_body),
+    );
+    assert_eq!(status, 7, "{}", err.render());
+    assert_eq!(text(data(&err), "refusal_id"), "FA-REF-015");
+    assert!(
+        !err.render().contains("440000"),
+        "confined draft ceiling refusal must not leak derived base amount: {}",
+        err.render()
+    );
+
+    // Uncapped confined Agent plans prepayment into its owned draft without `read`.
+    let (status, draft_ev) = run(
+        &book,
+        &[
+            "fx",
+            "purchase",
+            "--from-json",
+            "-",
+            "--draft",
+            draft_name,
+            "--token",
+            agent_token.to_str().unwrap(),
+        ],
+        Some(&draft_prepay_body),
+    );
+    assert_eq!(status, 0, "{}", draft_ev.render());
+    assert_eq!(text(&draft_ev, "event"), "draft_planned");
+}
+
+#[test]
+fn rule_landed_cost_and_excise_evaluate_backtest_and_capitalize_into_drafts() {
+    let dir = std::env::temp_dir().join(format!(
+        "fa-cli-landed-cost-{}-{}",
+        std::process::id(),
+        head_nonce()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let book = dir.join("book");
+    let write_file = |name: &str, body: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+
+    ok(&book, &["book", "create", "--name", "ImporterLC"]);
+    let chart_file = write_file(
+        "chart.json",
+        r#"{"accounts":[
+            {"code":"1150","name":"Excise Credit Receivable","type":"Asset","unit":"USD"},
+            {"code":"1400","name":"Inventory Lots","type":"Asset","unit":"any"},
+            {"code":"1410","name":"Inventory In Transit","type":"Asset","unit":"USD"},
+            {"code":"1490","name":"Inventory Quantity Offset","type":"Equity","unit":"SHARE"},
+            {"code":"2050","name":"Freight Clearing","type":"Liability","unit":"USD"},
+            {"code":"2060","name":"Duty Clearing","type":"Liability","unit":"USD"},
+            {"code":"2070","name":"Excise Liability","type":"Liability","unit":"USD"},
+            {"code":"5100","name":"Cost of Goods Sold","type":"Expense","unit":"USD"}
+        ]}"#,
+    );
+    ok(&book, &["chart", "import", &chart_file]);
+    ok(&book, &["period", "create", "--fiscal-year", "2026"]);
+    ok(&book, &["period", "open", "FY2026-P03"]);
+    ok(
+        &book,
+        &[
+            "chart",
+            "lot-policy",
+            "set",
+            "--account",
+            "1400",
+            "--law",
+            "FIFO",
+            "--regime",
+            "US-GAAP",
+            "--date",
+            "2026-03-01",
+            "--key",
+            "inventory-policy",
+        ],
+    );
+
+    let add_doc = |fname: &str, body: &str| {
+        let p = write_file(fname, body);
+        let added = ok(
+            &book,
+            &[
+                "document",
+                "add",
+                &p,
+                "--kind",
+                "Invoice",
+                "--grade",
+                "HumanUpload",
+            ],
+        );
+        format!("D:{}", text(data(&added), "oid"))
+    };
+    let bol_oid = add_doc("bol.txt", "Bill of Lading BOL-100");
+    let duty_oid = add_doc("duty.txt", "Customs Entry Summary CBP-7501");
+    let excise_oid = add_doc("excise.txt", "Excise Filing EX-100");
+    let credit_oid = add_doc("credit.txt", "CBMA Credit Entitlement CR-100");
+
+    // 1. Combined landed-cost + excise evaluation with explicit zero-rate lot + declared credit.
+    let eval_json = write_file(
+        "lc-eval.json",
+        &format!(
+            r#"{{
+              "mode": "evaluate",
+              "container": {{
+                "container_id": "CONT-2026-01",
+                "effective_date": "2026-03-10",
+                "lots": [
+                  {{"lot_code": "LOT-A", "quantity": 100, "weight": 600, "fob_value": "6000.00 USD"}},
+                  {{"lot_code": "LOT-B", "quantity": 100, "weight": 400, "fob_value": "4000.00 USD"}}
+                ]
+              }},
+              "rule": {{
+                "name": "importer_lc",
+                "version": 1,
+                "unit": "USD",
+                "inventory_account": "1400",
+                "lot_dimension": "lot",
+                "components": [
+                  {{
+                    "name": "ocean_freight",
+                    "kind": "ocean_freight",
+                    "clearing_account": "2050",
+                    "value_spec": {{"kind": "declared_amount"}},
+                    "basis": "weight",
+                    "allocation": {{"law": "LargestRemainder"}}
+                  }},
+                  {{
+                    "name": "duty",
+                    "kind": "duty",
+                    "clearing_account": "2060",
+                    "value_spec": {{"kind": "declared_rate", "rounding": "HalfEven"}},
+                    "basis": "value",
+                    "allocation": {{"law": "LargestRemainder"}}
+                  }}
+                ]
+              }},
+              "inputs": [
+                {{"component": "ocean_freight", "source_document": "{bol_oid}", "amount": "1000.00 USD"}},
+                {{"component": "duty", "source_document": "{duty_oid}", "rate_num": "5", "rate_den": "100", "basis_amount": "10000.00 USD"}}
+              ],
+              "excise": {{
+                "rule": {{
+                  "name": "importer_excise",
+                  "version": 1,
+                  "unit": "USD",
+                  "inventory_account": "1400",
+                  "lot_dimension": "lot",
+                  "liability_account": "2070",
+                  "credit_receivable_account": "1150",
+                  "treatment": "capitalize",
+                  "rounding": "HalfEven"
+                }},
+                "inputs": [
+                  {{
+                    "lot_code": "LOT-A",
+                    "taxability": {{"kind": "taxable", "rate_num": "200", "rate_den": "1", "volume_basis": 100, "source_document": "{excise_oid}"}},
+                    "entitlement": {{"entitlement_document": "{credit_oid}", "eligible_quantity": 50, "amount": "50.00 USD"}}
+                  }},
+                  {{
+                    "lot_code": "LOT-B",
+                    "taxability": {{"kind": "explicit_zero_rate", "source_document": "{excise_oid}", "declaration_note": "Non-excisable accessory"}}
+                  }}
+                ]
+              }},
+              "capitalize": {{
+                "lot_code": "LOT-A",
+                "inventory_account": "1400",
+                "quantity_offset_account": "1490",
+                "quantity": "100.000000 SHARE",
+                "purchase_cost_account": "1410",
+                "purchase_cost": "6000.00 USD",
+                "key": "cap-lot-a-1",
+                "description": "Capitalize LOT-A acquisition",
+                "evidence": ["{bol_oid}", "{duty_oid}", "{excise_oid}"]
+              }}
+            }}"#
+        ),
+    );
+    let evaluated = ok(&book, &["rule", "landed-cost", "--from-json", &eval_json]);
+    assert_eq!(text(&evaluated, "event"), "rule_landed_cost");
+    let ed = data(&evaluated);
+    // Freight 1000 (600/400) + Duty 500 (300/200) + Excise LOT-A net 150 (200 gross - 50 credit) = 1650.00 USD!
+    assert_eq!(text(ed, "total_capitalized"), "1650.00 USD");
+    assert!(
+        ed.get("capitalized_proposal_digest")
+            .and_then(Json::as_str)
+            .is_some()
+    );
+    // Capitalized legs: Dr/Cr 100 SHARE + Dr 1400 7050 USD + Cr 1410 6000 + Cr 2050 600 + Cr 2060 300 + Cr 2070 150 + Dr 1150 50 + Cr 2070 50 = 9 legs!
+    let cap_legs = rows(ed, "capitalized_legs");
+    assert_eq!(cap_legs.len(), 9);
+    assert!(
+        cap_legs
+            .iter()
+            .any(|leg| text(leg, "side") == "debit" && text(leg, "amount") == "7050.00 USD")
+    );
+    assert!(
+        cap_legs
+            .iter()
+            .any(|leg| text(leg, "side") == "debit" && text(leg, "amount") == "50.00 USD")
+    );
+
+    // 2. Plan via --dry-run --plan-out, commit capitalized LOT-A onto governed lot account 1400,
+    //    then rehearse FIFO disposal of half (50 SHARE) -> exact relieved COGS = 3525.00 USD!
+    let lc_plan_path = dir.join("lc-lot-a.plan");
+    let lc_planned = ok(
+        &book,
+        &[
+            "rule",
+            "landed-cost",
+            "--from-json",
+            &eval_json,
+            "--dry-run",
+            "--plan-out",
+            lc_plan_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(text(&lc_planned, "event"), "plan");
+    let lc_committed = ok(
+        &book,
+        &[
+            "commit",
+            "--plan",
+            lc_plan_path.to_str().unwrap(),
+            "--grant",
+            "read",
+            "--grant",
+            "post",
+        ],
+    );
+    assert_eq!(text(&lc_committed, "event"), "plan_committed");
+
+    let disposed = ok(
+        &book,
+        &[
+            "dispose",
+            "--account",
+            "1400",
+            "--quantity",
+            "50.000000 SHARE",
+            "--quantity-offset",
+            "1490",
+            "--cost-offset",
+            "5100",
+            "--date",
+            "2026-03-15",
+            "--key",
+            "dispose-lot-a-half",
+            "--evidence",
+            &bol_oid,
+            "--dry-run",
+        ],
+    );
+    assert_eq!(text(&disposed, "event"), "plan");
+    assert!(
+        disposed.render().contains("3525.00 USD"),
+        "FIFO relief of 50/100 SHARE must relieve half of 7050.00 USD capitalized basis: {}",
+        disposed.render()
+    );
+
+    // 3. Planted negative: missing taxability declaration refuses with FA-REF-196 (exit 3).
+    let bad_excise_json = write_file(
+        "lc-missing-tax.json",
+        r#"{
+          "mode": "evaluate",
+          "container": {
+            "container_id": "CONT-BAD",
+            "effective_date": "2026-03-10",
+            "lots": [{"lot_code": "LOT-A", "quantity": 10, "weight": 10, "fob_value": "100.00 USD"}]
+          },
+          "excise": {
+            "rule": {
+              "name": "importer_excise",
+              "version": 1,
+              "unit": "USD",
+              "inventory_account": "1400",
+              "lot_dimension": "lot",
+              "liability_account": "2070",
+              "credit_receivable_account": "1150",
+              "treatment": "capitalize",
+              "rounding": "HalfEven"
+            },
+            "inputs": [{"lot_code": "LOT-A", "taxability": null}]
+          }
+        }"#,
+    );
+    let (status, err) = run(
+        &book,
+        &["rule", "landed-cost", "--from-json", &bad_excise_json],
+        None,
+    );
+    assert_eq!(status, 3, "{}", err.render());
+    assert_eq!(text(data(&err), "refusal_id"), "FA-REF-196");
+
+    // 4. Multi-version backtest (both shared `inputs` and per-version `version_inputs`).
+    let backtest_json = write_file(
+        "lc-backtest.json",
+        &format!(
+            r#"{{
+              "mode": "backtest",
+              "container": {{
+                "container_id": "CONT-BT",
+                "effective_date": "2026-03-10",
+                "lots": [
+                  {{"lot_code": "LOT-A", "quantity": 100, "weight": 700, "fob_value": "3000.00 USD"}},
+                  {{"lot_code": "LOT-B", "quantity": 100, "weight": 300, "fob_value": "7000.00 USD"}}
+                ]
+              }},
+              "rules": [
+                {{
+                  "name": "lc_cmp",
+                  "version": 1,
+                  "unit": "USD",
+                  "inventory_account": "1400",
+                  "lot_dimension": "lot",
+                  "components": [{{
+                    "name": "freight",
+                    "kind": "ocean_freight",
+                    "clearing_account": "2050",
+                    "value_spec": {{"kind": "declared_amount"}},
+                    "basis": "weight",
+                    "allocation": {{"law": "LargestRemainder"}}
+                  }}]
+                }},
+                {{
+                  "name": "lc_cmp",
+                  "version": 2,
+                  "unit": "USD",
+                  "inventory_account": "1400",
+                  "lot_dimension": "lot",
+                  "components": [{{
+                    "name": "freight",
+                    "kind": "ocean_freight",
+                    "clearing_account": "2050",
+                    "value_spec": {{"kind": "declared_amount"}},
+                    "basis": "value",
+                    "allocation": {{"law": "EqualSplitResidualFirst"}}
+                  }}]
+                }}
+              ],
+              "inputs": [
+                {{"component": "freight", "source_document": "{bol_oid}", "amount": "1000.00 USD"}}
+              ]
+            }}"#
+        ),
+    );
+    let bt = ok(
+        &book,
+        &["rule", "landed-cost", "--from-json", &backtest_json],
+    );
+    assert_eq!(text(&bt, "event"), "rule_landed_cost_backtest");
+    assert_eq!(integer(data(&bt), "versions_count"), 2);
+
+    let per_version_json = write_file(
+        "lc-backtest-per-version.json",
+        &format!(
+            r#"{{
+              "mode": "backtest",
+              "container": {{
+                "container_id": "CONT-BT-PV",
+                "effective_date": "2026-03-10",
+                "lots": [
+                  {{"lot_code": "LOT-A", "quantity": 100, "weight": 700, "fob_value": "3000.00 USD"}},
+                  {{"lot_code": "LOT-B", "quantity": 100, "weight": 300, "fob_value": "7000.00 USD"}}
+                ]
+              }},
+              "rules": [
+                {{
+                  "name": "lc_pv",
+                  "version": 1,
+                  "unit": "USD",
+                  "inventory_account": "1400",
+                  "lot_dimension": "lot",
+                  "components": [{{
+                    "name": "freight",
+                    "kind": "ocean_freight",
+                    "clearing_account": "2050",
+                    "value_spec": {{"kind": "declared_amount"}},
+                    "basis": "weight",
+                    "allocation": {{"law": "LargestRemainder"}}
+                  }}]
+                }},
+                {{
+                  "name": "lc_pv",
+                  "version": 2,
+                  "unit": "USD",
+                  "inventory_account": "1400",
+                  "lot_dimension": "lot",
+                  "components": [{{
+                    "name": "freight",
+                    "kind": "ocean_freight",
+                    "clearing_account": "2050",
+                    "value_spec": {{"kind": "declared_amount"}},
+                    "basis": "value",
+                    "allocation": {{"law": "LargestRemainder"}}
+                  }}]
+                }}
+              ],
+              "version_inputs": [
+                [{{"component": "freight", "source_document": "{bol_oid}", "amount": "1000.00 USD"}}],
+                [{{"component": "freight", "source_document": "{bol_oid}", "amount": "1200.00 USD"}}]
+              ]
+            }}"#
+        ),
+    );
+    let bt_pv = ok(
+        &book,
+        &["rule", "landed-cost", "--from-json", &per_version_json],
+    );
+    assert_eq!(text(&bt_pv, "event"), "rule_landed_cost_backtest");
+    assert_eq!(integer(data(&bt_pv), "versions_count"), 2);
+
+    // 5. Confined post-only Agent plans capitalized lot acquisition directly into --draft,
+    //    while pure evaluation without --draft refuses BEFORE reading a nonexistent file.
+    let book_id = parse_book_id(&book);
+    let draft_name = "agent-lc-draft";
+    let branch_hex = hex16(&fa_model::draft_branch(book_id, draft_name).0);
+    let agent_token = dir.join("agent-lc.token");
+    ok(
+        &book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "lc-agent",
+            "--profile",
+            "agent",
+            "--op",
+            "post",
+            "--branch",
+            &branch_hex,
+            "--out",
+            agent_token.to_str().unwrap(),
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "post",
+        ],
+    );
+    let (status, err) = run(
+        &book,
+        &[
+            "rule",
+            "landed-cost",
+            "--from-json",
+            "-",
+            "--token",
+            agent_token.to_str().unwrap(),
+        ],
+        Some("{invalid json that must never be parsed"),
+    );
+    assert_eq!(status, 7, "{}", err.render());
+    assert_eq!(text(data(&err), "refusal_id"), "FA-REF-011");
+
+    ok(
+        &book,
+        &[
+            "draft",
+            "new",
+            draft_name,
+            "--description",
+            "Agent landed-cost draft",
+            "--token",
+            agent_token.to_str().unwrap(),
+        ],
+    );
+    let draft_eval_body = std::fs::read_to_string(&eval_json)
+        .unwrap()
+        .replace("cap-lot-a-1", "cap-lot-a-draft");
+    let (status, draft_planned) = run(
+        &book,
+        &[
+            "rule",
+            "landed-cost",
+            "--from-json",
+            "-",
+            "--draft",
+            draft_name,
+            "--token",
+            agent_token.to_str().unwrap(),
+        ],
+        Some(&draft_eval_body),
+    );
+    assert_eq!(status, 0, "{}", draft_planned.render());
+    assert_eq!(text(&draft_planned, "event"), "draft_planned");
+}

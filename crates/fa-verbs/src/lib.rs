@@ -1611,6 +1611,7 @@ mod tests {
                 "dead event",
                 with(|s| {
                     s.replace("events = [\"approved\"]", "events = []")
+                        .replace("\"approved\", ", "")
                         .replace(", \"approved\"", "")
                 }),
             ),

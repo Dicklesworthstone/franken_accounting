@@ -2145,23 +2145,13 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let routed = ctx.routed_through_daemon();
             let (mut book, proposal, capability, key) = if review_mode {
                 let capability = ctx.capability(args, &["post"])?;
-                {
-                    let _ = ctx.books.open_admitted(args, |book| {
-                        fa_policy::admit(
-                            &capability,
-                            &fa_policy::Intent {
-                                principal: capability.holder(),
-                                trunk: true,
-                                op: fa_policy::Op::Post,
-                                book: book.context().book_id,
-                                legs: &[],
-                            },
-                        )
-                        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-                        book.admit_current(&capability)??;
-                        Ok(())
-                    })?;
-                }
+                fa_policy::require(
+                    &capability,
+                    fa_policy::Op::Post,
+                    "recording a manual assertion",
+                )
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+                ctx.books.admit_current_before_input(args, &capability)?;
                 let review = restore_post_review(ctx, args)?;
                 let book = ctx.books.open_admitted(args, |book| {
                     fa_policy::admit(
@@ -2189,21 +2179,9 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 let intent_path = intent_path.expect("non-review mode requires --intent");
                 if let Some(authority) = ctx.authority().cloned() {
                     let cap = authority.capability();
-                    let _ = ctx.books.open_admitted(args, |book| {
-                        fa_policy::admit(
-                            cap,
-                            &fa_policy::Intent {
-                                principal: cap.holder(),
-                                trunk: true,
-                                op: fa_policy::Op::Post,
-                                book: book.context().book_id,
-                                legs: &[],
-                            },
-                        )
+                    fa_policy::require(cap, fa_policy::Op::Post, "recording a manual assertion")
                         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-                        book.admit_current(cap)??;
-                        Ok(())
-                    })?;
+                    ctx.books.admit_current_before_input(args, cap)?;
                 }
                 let who = ctx.principal(args);
                 let text = ctx.files.read_text(intent_path)?;

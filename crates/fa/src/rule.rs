@@ -23,6 +23,21 @@ use fgdb_types::{CommitSeq, VId};
 
 use crate::{AsyncBook, Outcome};
 
+pub use fa_canon::excise_at_entry::{
+    CombinedContainerDerivation, CombinedContainerError, ExciseAtEntryDerivation,
+    ExciseAtEntryError, ExciseAtEntryInputs, ExciseAtEntryRule, ExciseAtEntryRuleSpec,
+    ExciseCreditBasis, ExciseCreditEntitlement, ExciseCreditStatus, ExciseRate, ExciseTreatment,
+    LotExciseDeclaration, LotExciseOutcome, LotTaxability,
+    evaluate_container_landed_cost_with_excise, evaluate_excise_at_entry,
+};
+pub use fa_canon::landed_cost::{
+    LandedCostAllocationSpec, LandedCostBacktestReport, LandedCostBasis,
+    LandedCostComponentAllocation, LandedCostComponentInput, LandedCostComponentKind,
+    LandedCostComponentSpec, LandedCostContainer, LandedCostDerivation, LandedCostError,
+    LandedCostInputs, LandedCostLot, LandedCostLotShare, LandedCostRule, LandedCostRuleSpec,
+    LandedCostValueInput, LandedCostValueSpec, LandedCostVersionBacktest, backtest_container,
+    backtest_container_with_inputs, evaluate_landed_cost,
+};
 pub use fa_canon::{
     AuthorityError, AuthorityGrant, CANON_INPUTS_DOMAIN, CanonError, CompiledRule, Dependencies,
     Derivation, DerivedLeg, EvalError, InputDecl, InputType, InputValue, Inputs, IrError,

@@ -4,6 +4,7 @@
 //! source and retrieval metadata do not authenticate a provider or a clock.
 //! Monetary proposals always use the ordinary independently verifying kernel.
 
+mod purchase;
 mod settlement_differences;
 
 pub(crate) use settlement_differences::review as settlement_difference_review;
@@ -121,10 +122,12 @@ pub(crate) fn fx_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ["fx", "revalue"] => return crate::fx_revaluation::revalue(ctx, args),
         ["fx", "translate"] => return crate::fx_translation::translate(ctx, args),
         ["fx", "remeasure"] => return crate::fx_translation::remeasure(ctx, args),
+        ["fx", "customs-basis"] => return purchase::customs_basis(ctx, args),
+        ["fx", "purchase"] => return purchase::purchase(ctx, args),
         ["fx", "rate", "add"] => {}
         _ => {
             return Err(usage(
-                "FX operations are rate add, routes set, routes show, revalue, translate and remeasure",
+                "FX operations are rate add, routes set, routes show, revalue, translate, remeasure, customs-basis and purchase",
                 RATE_USAGE,
             ));
         }

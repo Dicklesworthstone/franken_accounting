@@ -670,12 +670,140 @@ fn fx_routes_lower_repeated_typed_destinations_and_preserve_operation_authority(
             "fa_fx_revalue".to_string(),
             "fa_fx_translate".to_string(),
             "fa_fx_remeasure".to_string(),
+            "fa_fx_customs_basis".to_string(),
+            "fa_fx_purchase".to_string(),
         ])
     );
     assert!(mcp.exposed(&[]).all(|tool| tool.cluster != "fa.fx"));
     assert_eq!(
         mcp.exposed(&["fa.fx".into()]).count(),
-        mcp.exposed(&[]).count() + 5,
+        mcp.exposed(&[]).count() + 7,
+    );
+
+    // Verify fa_fx_customs_basis, fa_fx_purchase (direct + confined --draft), and
+    // fa_rules_landed_cost (direct + --dry-run + confined --draft) lower inline JSON
+    // and enforce exact bound ops.
+    let customs = mcp.tool_for("fx", Some("customs-basis")).unwrap();
+    let c_inv = customs
+        .invocation(
+            &mcp,
+            reg,
+            &json!({
+                "request": {
+                    "foreign_invoice": "10000.00 EUR",
+                    "rate": "D:00000000000000000000000000000001",
+                }
+            }),
+        )
+        .unwrap();
+    assert!(c_inv.stdin.is_some());
+    let c_parsed = fa_cli::args::parse(&c_inv.argv, &reg.value_flags(), &reg.switches()).unwrap();
+    assert_eq!(c_parsed.positional, vec!["fx", "customs-basis"]);
+    assert_eq!(c_parsed.flag("--from-json"), Some("-"));
+    assert_eq!(
+        fa_cli::cli::bound_command_ops("fx", &c_parsed)
+            .unwrap()
+            .iter()
+            .map(|op| op.name())
+            .collect::<Vec<_>>(),
+        vec!["read"]
+    );
+
+    let fx_purchase = mcp.tool_for("fx", Some("purchase")).unwrap();
+    let p_direct = fx_purchase
+        .invocation(
+            &mcp,
+            reg,
+            &json!({
+                "request": {"kind": "prepayment"},
+                "dry_run": true,
+            }),
+        )
+        .unwrap();
+    let p_direct_parsed =
+        fa_cli::args::parse(&p_direct.argv, &reg.value_flags(), &reg.switches()).unwrap();
+    assert_eq!(p_direct_parsed.positional, vec!["fx", "purchase"]);
+    assert!(p_direct_parsed.switch("--dry-run"));
+    assert_eq!(
+        fa_cli::cli::bound_command_ops("fx", &p_direct_parsed)
+            .unwrap()
+            .iter()
+            .map(|op| op.name())
+            .collect::<Vec<_>>(),
+        vec!["read", "post"]
+    );
+
+    let p_draft = fx_purchase
+        .invocation(
+            &mcp,
+            reg,
+            &json!({
+                "request": {"kind": "prepayment"},
+                "draft": "agent-fx",
+            }),
+        )
+        .unwrap();
+    let p_draft_parsed =
+        fa_cli::args::parse(&p_draft.argv, &reg.value_flags(), &reg.switches()).unwrap();
+    assert_eq!(p_draft_parsed.flag("--draft"), Some("agent-fx"));
+    assert_eq!(
+        fa_cli::cli::bound_command_ops("fx", &p_draft_parsed)
+            .unwrap()
+            .iter()
+            .map(|op| op.name())
+            .collect::<Vec<_>>(),
+        vec!["post"]
+    );
+
+    let landed = mcp.tool_for("rule", Some("landed-cost")).unwrap();
+    assert_eq!(landed.wire_name(), "fa_rules_landed_cost");
+    let lc_eval = landed
+        .invocation(&mcp, reg, &json!({"request": {"mode": "evaluate"}}))
+        .unwrap();
+    let lc_eval_parsed =
+        fa_cli::args::parse(&lc_eval.argv, &reg.value_flags(), &reg.switches()).unwrap();
+    assert_eq!(lc_eval_parsed.positional, vec!["rule", "landed-cost"]);
+    assert_eq!(
+        fa_cli::cli::bound_command_ops("rule", &lc_eval_parsed)
+            .unwrap()
+            .iter()
+            .map(|op| op.name())
+            .collect::<Vec<_>>(),
+        vec!["read"]
+    );
+    let lc_dry = landed
+        .invocation(
+            &mcp,
+            reg,
+            &json!({"request": {"mode": "evaluate"}, "dry_run": true}),
+        )
+        .unwrap();
+    let lc_dry_parsed =
+        fa_cli::args::parse(&lc_dry.argv, &reg.value_flags(), &reg.switches()).unwrap();
+    assert_eq!(
+        fa_cli::cli::bound_command_ops("rule", &lc_dry_parsed)
+            .unwrap()
+            .iter()
+            .map(|op| op.name())
+            .collect::<Vec<_>>(),
+        vec!["read", "post"]
+    );
+    let lc_draft = landed
+        .invocation(
+            &mcp,
+            reg,
+            &json!({"request": {"mode": "evaluate"}, "draft": "agent-lc"}),
+        )
+        .unwrap();
+    let lc_draft_parsed =
+        fa_cli::args::parse(&lc_draft.argv, &reg.value_flags(), &reg.switches()).unwrap();
+    assert_eq!(
+        fa_cli::cli::bound_command_ops("rule", &lc_draft_parsed)
+            .unwrap()
+            .iter()
+            .map(|op| op.name())
+            .collect::<Vec<_>>(),
+        vec!["post"]
     );
 
     // Verify fa_fx_translate and fa_fx_remeasure lower repeated flags and require read authority.
