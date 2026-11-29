@@ -4246,7 +4246,148 @@ fn fx_customs_basis_and_purchase_flow_enforce_authority_and_support_confined_dra
     );
     assert_eq!(status, 2, "{}", err.render());
     assert!(
-        text(data(&err), "message").contains("cannot post-date"),
+        text(data(&err), "message").contains("cannot post-date")
+            && text(data(&err), "message").contains("2026-03-20"),
+        "{}",
+        err.render()
+    );
+
+    // Distorted historical_base (5000.00 USD instead of 4000.00 EUR @ 1.10 = 4400.00 USD) refuses,
+    // and under a post-only branch-confined Agent draft, neither expected_base nor retained Rate
+    // metadata (as_of, purpose) leaks.
+    let distorted_prepay_recog = write_file(
+        "recog-distorted-base.json",
+        &format!(
+            r#"{{"kind":"recognition","date":"2026-03-10","key":"fx-recog-distorted-base","description":"Distorted historical base","evidence":["{doc_oid}"],"lot_account":"1410","payable_account":"2010","conversion_account":"2991","total_foreign_invoice":"4000.00 EUR","rate":null,"prepayment":{{"prepayment_entry":"E:{prepay2_vid}","prepayment_entry_digest":"{prepay2_digest}","prepayment_leg_ordinal":0,"prepayment_account":"1350","foreign_covered":"4000.00 EUR","historical_base":"5000.00 USD","prepayment_rate_oid":"{prepay_rate}"}}}}"#
+        ),
+    );
+    let (status, err) = run(
+        &book,
+        &["fx", "purchase", "--from-json", &distorted_prepay_recog],
+        None,
+    );
+    assert_eq!(status, 2, "{}", err.render());
+    assert!(
+        text(data(&err), "message").contains("does not match foreign_covered")
+            && text(data(&err), "message").contains("expected 440000"),
+        "{}",
+        err.render()
+    );
+
+    let distorted_body = std::fs::read_to_string(&distorted_prepay_recog).unwrap();
+    let (status, scrubbed_base_err) = run(
+        &book,
+        &[
+            "fx",
+            "purchase",
+            "--from-json",
+            "-",
+            "--draft",
+            draft_name,
+            "--token",
+            agent_token.to_str().unwrap(),
+        ],
+        Some(&distorted_body),
+    );
+    assert_eq!(status, 2, "{}", scrubbed_base_err.render());
+    assert!(
+        text(data(&scrubbed_base_err), "message").contains("does not match foreign_covered")
+            && !scrubbed_base_err.render().contains("4400"),
+        "confined draft historical_base mismatch must not leak retained Rate conversion: {}",
+        scrubbed_base_err.render()
+    );
+
+    let future_body = std::fs::read_to_string(&future_prepay_recog).unwrap();
+    let (status, scrubbed_date_err) = run(
+        &book,
+        &[
+            "fx",
+            "purchase",
+            "--from-json",
+            "-",
+            "--draft",
+            draft_name,
+            "--token",
+            agent_token.to_str().unwrap(),
+        ],
+        Some(&future_body),
+    );
+    assert_eq!(status, 2, "{}", scrubbed_date_err.render());
+    assert!(
+        text(data(&scrubbed_date_err), "message").contains("cannot post-date")
+            && !scrubbed_date_err.render().contains("2026-03-20"),
+        "confined draft post-dated prepayment Rate refusal must not leak Rate as_of: {}",
+        scrubbed_date_err.render()
+    );
+
+    // Confined draft prepayment & recognition SpotClose checks also scrub retained Rate as_of & purpose.
+    let draft_future_prepay_body = format!(
+        r#"{{"kind":"prepayment","date":"2026-03-05","key":"draft-prepay-wrong-date","description":"Wrong rate date in confined draft","evidence":["{doc_oid}"],"prepayment_account":"1350","foreign_cash_account":"1010","conversion_account":"2991","foreign_amount":"1000.00 EUR","rate":"{future_rate}"}}"#
+    );
+    let (status, scrubbed_prepay_date_err) = run(
+        &book,
+        &[
+            "fx",
+            "purchase",
+            "--from-json",
+            "-",
+            "--draft",
+            draft_name,
+            "--token",
+            agent_token.to_str().unwrap(),
+        ],
+        Some(&draft_future_prepay_body),
+    );
+    assert_eq!(status, 2, "{}", scrubbed_prepay_date_err.render());
+    assert!(
+        text(data(&scrubbed_prepay_date_err), "message")
+            .contains("does not match entry effective_date")
+            && !scrubbed_prepay_date_err.render().contains("2026-03-20"),
+        "confined draft prepayment SpotClose refusal must not leak Rate as_of: {}",
+        scrubbed_prepay_date_err.render()
+    );
+
+    let draft_avg_recog_body = format!(
+        r#"{{"kind":"recognition","date":"2026-03-10","key":"draft-recog-avg-rate","description":"PeriodAverage rate in confined draft","evidence":["{doc_oid}"],"lot_account":"1410","payable_account":"2010","conversion_account":"2991","total_foreign_invoice":"1000.00 EUR","rate":"{avg_rate}","prepayment":null}}"#
+    );
+    let (status, scrubbed_recog_purpose_err) = run(
+        &book,
+        &[
+            "fx",
+            "purchase",
+            "--from-json",
+            "-",
+            "--draft",
+            draft_name,
+            "--token",
+            agent_token.to_str().unwrap(),
+        ],
+        Some(&draft_avg_recog_body),
+    );
+    assert_eq!(status, 2, "{}", scrubbed_recog_purpose_err.render());
+    assert!(
+        text(data(&scrubbed_recog_purpose_err), "message").contains("purpose = SpotClose")
+            && !scrubbed_recog_purpose_err
+                .render()
+                .contains("period_average"),
+        "confined draft recognition SpotClose refusal must not leak Rate purpose: {}",
+        scrubbed_recog_purpose_err.render()
+    );
+
+    let zero_entry_recog = write_file(
+        "recog-zero-entry.json",
+        &format!(
+            r#"{{"kind":"recognition","date":"2026-03-10","key":"fx-recog-zero-entry","description":"Zero prepayment entry","evidence":["{doc_oid}"],"lot_account":"1410","payable_account":"2010","conversion_account":"2991","total_foreign_invoice":"4000.00 EUR","rate":null,"prepayment":{{"prepayment_entry":"E:00000000000000000000000000000000","prepayment_entry_digest":"{prepay2_digest}","prepayment_leg_ordinal":0,"prepayment_account":"1350","foreign_covered":"4000.00 EUR","historical_base":"4400.00 USD","prepayment_rate_oid":"{prepay_rate}"}}}}"#
+        ),
+    );
+    let (status, err) = run(
+        &book,
+        &["fx", "purchase", "--from-json", &zero_entry_recog],
+        None,
+    );
+    assert_eq!(status, 2, "{}", err.render());
+    assert!(
+        text(data(&err), "message").contains("non-zero"),
         "{}",
         err.render()
     );
@@ -5085,6 +5226,49 @@ fn rule_landed_cost_and_excise_evaluate_backtest_and_capitalize_into_drafts() {
     assert!(
         text(data(&err), "message")
             .contains("does not match lot `LOT-A` effective excise inventory account `1405`"),
+        "{}",
+        err.render()
+    );
+
+    // Lot-level inventory_account override colliding with component clearing_account refuses (FA-REF-196).
+    let lot_clearing_collide = write_file(
+        "lc-lot-clearing-collide.json",
+        &format!(
+            r#"{{
+              "mode": "evaluate",
+              "container": {{
+                "container_id": "CONT-LOT-CLEAR",
+                "effective_date": "2026-03-10",
+                "lots": [{{"lot_code": "LOT-A", "inventory_account": "2050", "quantity": 10, "weight": 10, "fob_value": "100.00 USD"}}]
+              }},
+              "rule": {{
+                "name": "lc_collide",
+                "version": 1,
+                "unit": "USD",
+                "inventory_account": "1400",
+                "lot_dimension": "lot",
+                "components": [{{
+                  "name": "freight",
+                  "kind": "ocean_freight",
+                  "clearing_account": "2050",
+                  "value_spec": {{"kind": "declared_amount"}},
+                  "basis": "weight",
+                  "allocation": {{"law": "LargestRemainder"}}
+                }}]
+              }},
+              "inputs": [{{"component": "freight", "source_document": "{bol_oid}", "amount": "10.00 USD"}}]
+            }}"#
+        ),
+    );
+    let (status, err) = run(
+        &book,
+        &["rule", "landed-cost", "--from-json", &lot_clearing_collide],
+        None,
+    );
+    assert_eq!(status, 3, "{}", err.render());
+    assert_eq!(text(data(&err), "refusal_id"), "FA-REF-196");
+    assert!(
+        text(data(&err), "message").contains("collides with component `freight` clearing_account"),
         "{}",
         err.render()
     );

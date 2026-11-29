@@ -371,6 +371,13 @@ pub fn plan_foreign_purchase_recognition(
                 "prepayment_account must be distinct from lot, payable, and conversion accounts",
             ));
         }
+        if prepay.prepayment_entry.vid == VId(0)
+            || prepay.prepayment_entry.entry_digest == [0u8; 32]
+        {
+            return Err(fx_purchase_refusal(
+                "prepayment_entry must cite a non-zero committed entry vid and entry_digest",
+            ));
+        }
         if prepay.prepayment_rate_evidence.role != crate::fx::RATE_EVIDENCE_ROLE
             || prepay.prepayment_rate_evidence.document_oid == Oid([0u8; 32])
         {

@@ -68,6 +68,37 @@ fn currency_units(rate: &FxRateDocument, units: &UnitRegistry) -> Result<(), Ref
     Ok(())
 }
 
+fn validate_draft_spot_rate(
+    rate: &FxRateDocument,
+    effective_date: DateDay,
+    foreign_unit: fa_money::UnitId,
+    base_unit: fa_money::UnitId,
+    require_spot_close_on_date: bool,
+    context: &str,
+) -> Result<(), Refusal> {
+    if foreign_unit == base_unit {
+        return Ok(());
+    }
+    if rate.base_unit != base_unit || rate.quote_unit != foreign_unit {
+        return Err(invalid(format!(
+            "{context} rate document currencies do not match the book base_unit and foreign currency",
+        )));
+    }
+    if require_spot_close_on_date {
+        if rate.purpose != FxRatePurpose::SpotClose {
+            return Err(invalid(format!(
+                "{context} requires an FxRateDocument with purpose = SpotClose",
+            )));
+        }
+        if rate.as_of != effective_date {
+            return Err(invalid(format!(
+                "{context} SpotClose rate document as_of does not match entry effective_date",
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn average_date(proposal: &EntryPayload, calendar: &FiscalCalendar) -> Result<DateDay, Refusal> {
     if proposal
         .effective_period
@@ -1416,6 +1447,18 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Err(refusal) => return Ok(Err(refusal)),
         };
         let spec = self.spec(cx)?;
+        if draft.is_some()
+            && let Err(refusal) = validate_draft_spot_rate(
+                &rate,
+                template.effective_date,
+                request.foreign_amount.unit,
+                spec.base_unit,
+                true,
+                "prepayment",
+            )
+        {
+            return Ok(Err(refusal));
+        }
         let evaluation = cx.merge_eval();
         evaluation.checkpoint().map_err(BookError::Context)?;
         let result = evaluation.with_restriction(|| {
@@ -1636,6 +1679,24 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             },
             None => None,
         };
+        if draft.is_some()
+            && let Some(recog_rate) = &rate
+            && request.prepayment.as_ref().is_none_or(|p| {
+                p.foreign_covered.unit == request.total_foreign_invoice.unit
+                    && p.foreign_covered.mantissa > 0
+                    && p.foreign_covered.mantissa <= request.total_foreign_invoice.mantissa
+            })
+            && let Err(refusal) = validate_draft_spot_rate(
+                recog_rate,
+                template.effective_date,
+                request.total_foreign_invoice.unit,
+                spec.base_unit,
+                has_unpaid,
+                "purchase recognition",
+            )
+        {
+            return Ok(Err(refusal));
+        }
         if let Some(prepay) = &request.prepayment
             && prepay.prepayment_rate_evidence.role == fa_journal::fx::RATE_EVIDENCE_ROLE
             && prepay.prepayment_rate_evidence.document_oid != Oid([0u8; 32])
@@ -1667,11 +1728,17 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 )));
             }
             if prepay_rate.as_of > template.effective_date {
-                return Ok(Err(invalid(format!(
-                    "prepayment Rate evidence as_of {} cannot post-date purchase recognition effective_date {}",
-                    prepay_rate.as_of.render(),
-                    template.effective_date.render(),
-                ))));
+                let message = if draft.is_some() {
+                    "prepayment Rate evidence cannot post-date purchase recognition effective_date"
+                        .to_string()
+                } else {
+                    format!(
+                        "prepayment Rate evidence as_of {} cannot post-date purchase recognition effective_date {}",
+                        prepay_rate.as_of.render(),
+                        template.effective_date.render(),
+                    )
+                };
+                return Ok(Err(invalid(message)));
             }
             if request.total_foreign_invoice.unit != spec.base_unit
                 && (prepay_rate.base_unit != spec.base_unit
@@ -1680,6 +1747,44 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 return Ok(Err(invalid(
                     "prepayment Rate evidence does not match the book base_unit and invoice foreign currency",
                 )));
+            }
+            if prepay.foreign_covered.unit == prepay_rate.quote_unit
+                && prepay.foreign_covered.mantissa > 0
+                && prepay.historical_base.unit == spec.base_unit
+                && prepay.historical_base.mantissa > 0
+            {
+                let eval = cx.merge_eval();
+                eval.checkpoint().map_err(BookError::Context)?;
+                let expected_base = eval.with_restriction(|| {
+                    let rate = prepay_rate.to_rate(budget)?;
+                    prepay
+                        .foreign_covered
+                        .convert(
+                            budget,
+                            spec.base_unit,
+                            &rate,
+                            prepay_rate.rounding,
+                            &self.context().units,
+                        )
+                        .map_err(|error| invalid(error.to_string()))
+                });
+                eval.checkpoint().map_err(BookError::Context)?;
+                let expected_base = match expected_base {
+                    Ok(amount) => amount,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                if prepay.historical_base != expected_base {
+                    let message = if draft.is_some() {
+                        "prepayment historical_base does not match foreign_covered at the cited prepayment Rate document"
+                            .to_string()
+                    } else {
+                        format!(
+                            "prepayment historical_base ({}) does not match foreign_covered converted at prepayment Rate (expected {})",
+                            prepay.historical_base.mantissa, expected_base.mantissa,
+                        )
+                    };
+                    return Ok(Err(invalid(message)));
+                }
             }
         }
         let evaluation = cx.merge_eval();

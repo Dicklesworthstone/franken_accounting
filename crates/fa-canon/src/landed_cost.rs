@@ -1009,13 +1009,24 @@ fn validate_container(
                 lot.lot_code, container.container_id
             )));
         }
-        if let Some(acct) = &lot.inventory_account
-            && (acct.trim().is_empty() || acct.trim() != acct || acct.len() > MAX_TEXT)
-        {
-            return Err(LandedCostError::InvalidContainer(format!(
-                "lot `{}` inventory_account override is blank or malformed",
-                lot.lot_code
-            )));
+        if let Some(acct) = &lot.inventory_account {
+            if acct.trim().is_empty() || acct.trim() != acct || acct.len() > MAX_TEXT {
+                return Err(LandedCostError::InvalidContainer(format!(
+                    "lot `{}` inventory_account override is blank or malformed",
+                    lot.lot_code
+                )));
+            }
+            if let Some(component) = rule
+                .spec
+                .components
+                .iter()
+                .find(|component| component.clearing_account == *acct)
+            {
+                return Err(LandedCostError::InvalidContainer(format!(
+                    "lot `{}` inventory_account `{acct}` collides with component `{}` clearing_account",
+                    lot.lot_code, component.name
+                )));
+            }
         }
         if lot.fob_value.unit != rule.spec.unit {
             return Err(LandedCostError::WrongUnit {
@@ -2007,4 +2018,43 @@ fn landed_cost_rule_decode_and_edge_refusals() {
     assert_eq!(report.runs.len(), 2);
     let delta_sum = Amount::sum(usd, report.runs[1].delta_vs_baseline.values().copied()).unwrap();
     assert_eq!(delta_sum, Amount::new(usd, 30_000));
+}
+
+#[test]
+fn lot_inventory_account_override_colliding_with_clearing_account_refuses() {
+    let usd = UnitId(1);
+    let rule = LandedCostRule::compile(LandedCostRuleSpec {
+        name: "lc_override_collision".into(),
+        version: 1,
+        unit: usd,
+        inventory_account: "1400".into(),
+        lot_dimension: "lot".into(),
+        components: vec![LandedCostComponentSpec {
+            name: "ocean_freight".into(),
+            kind: LandedCostComponentKind::OceanFreight,
+            clearing_account: "2110".into(),
+            basis: LandedCostBasis::Weight,
+            value_spec: LandedCostValueSpec::DeclaredAmount,
+            allocation: LandedCostAllocationSpec::LargestRemainder,
+        }],
+    })
+    .unwrap();
+    let container = LandedCostContainer {
+        container_id: "CONT-COLLIDE".into(),
+        effective_date: DateDay::parse("2026-03-10").unwrap(),
+        lots: vec![LandedCostLot {
+            lot_code: "LOT-A".into(),
+            inventory_account: Some("2110".into()),
+            quantity: 100,
+            weight: 100,
+            fob_value: Amount::new(usd, 100_000),
+        }],
+    };
+    let mut inputs = LandedCostInputs::new();
+    inputs.insert_amount("ocean_freight", Oid([0x11; 32]), Amount::new(usd, 10_000));
+    let err = evaluate_landed_cost(&rule, &container, &inputs).unwrap_err();
+    assert!(
+        matches!(err, LandedCostError::InvalidContainer(ref msg) if msg.contains("collides with component `ocean_freight` clearing_account")),
+        "unexpected error: {err:?}"
+    );
 }

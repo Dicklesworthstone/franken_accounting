@@ -790,6 +790,46 @@ fn prepaid_purchase_takes_the_prepayment_rate() {
         )
         .is_err()
     );
+
+    // Zero prepayment EntryRef (vid or entry_digest) must also refuse cleanly.
+    for bad_ref in [
+        EntryRef {
+            vid: VId(0),
+            entry_digest: full_prepay_ref.entry_digest,
+        },
+        EntryRef {
+            vid: full_prepay_ref.vid,
+            entry_digest: [0u8; 32],
+        },
+    ] {
+        let mut zero_ref_tmpl =
+            f.h.proposal(vec![], b"fx-recog-zero-ref", EntryClass::ORIGINAL);
+        zero_ref_tmpl.effective_date = recognition_date;
+        let err = plan_foreign_purchase_recognition(
+            &mut budget,
+            zero_ref_tmpl,
+            &ForeignPurchaseRecognitionRequest {
+                lot_account: f.inventory,
+                payable_account: f.payable,
+                conversion_account: f.conversion,
+                total_foreign_invoice: Amount::new(f.eur, 200_000),
+                prepayment: Some(PrepaymentApplication {
+                    prepayment_entry: bad_ref,
+                    prepayment_ordinal: full_prepay_plan.prepayment_leg_ordinal,
+                    prepayment_account: f.prepaid,
+                    foreign_covered: Amount::new(f.eur, 200_000),
+                    historical_base: full_prepay_plan.historical_base,
+                    prepayment_rate_evidence: full_prepay_plan.rate_evidence,
+                }),
+                dimensions: vec![],
+            },
+            None,
+            &spec,
+            &f.h.book.units,
+        )
+        .expect_err("zero prepayment EntryRef must refuse");
+        assert!(err.message.contains("non-zero"), "{}", err.message);
+    }
 }
 
 #[test]
