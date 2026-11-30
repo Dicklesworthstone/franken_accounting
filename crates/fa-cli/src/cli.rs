@@ -24732,19 +24732,30 @@ fn entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             })?;
             let who = ctx.principal(args);
             let capability = ctx.capability(args, &["read"])?;
+            let mut scoped_entry = None;
             let book = ctx.books.open_admitted(args, |book| {
-                book.read_scope(who, &capability)??;
+                if capability.is_scoped() {
+                    // Admit the complete entry from scalar scope metadata before
+                    // opening its protected payload or recording this delivery.
+                    scoped_entry =
+                        Some(book.read_entry_scoped_at_head(who, &capability, VId(vid))??);
+                } else {
+                    book.read_scope(who, &capability)??;
+                }
                 Ok(())
             })?;
             let units = &book.context().units;
             let seal_key = &book.context().seal_key;
-            // The entry's period is known only once it is read, so a
-            // `periods` or `effective` caveat refuses the read before it,
-            // and a known-at pin refuses the head (doctrine 8, fa-0x0).
-            match book
-                .read_scope(who, &capability)??
-                .read_entry(VId(vid), None)??
-            {
+            // `entry` accepts no historical or branch selectors. A scoped
+            // target is either wholly visible at HEAD or indistinguishable
+            // from absence; unrestricted reads retain their existing path.
+            let selected = match scoped_entry {
+                Some(entry) => entry,
+                None => book
+                    .read_scope(who, &capability)??
+                    .read_entry(VId(vid), None)??,
+            };
+            match selected {
                 None => {
                     // Every field is always present; absence is spelled null.
                     let mut fields = vec![("found", Json::Bool(false)), ("vid", s(vid_s))];

@@ -1,8 +1,8 @@
 //! fa-0x0: an issued token's scope caveats (periods, an effective-date
 //! bound, a known-at pin) are judged before a read's query is constructed
-//! (doctrine 8). An out-of-scope read is refused, FA-REF-011 exit 7, and
-//! never answered with a filtered result; an issuer can never mint a grant
-//! that drops one of its own caveats.
+//! (doctrine 8). Analytical reads refuse an out-of-scope reach, FA-REF-011
+//! exit 7; entry show admits a whole entry from scalar metadata or masks it
+//! as absent. An issuer can never mint a grant that drops its own caveats.
 
 #![forbid(unsafe_code)]
 
@@ -46,11 +46,34 @@ fn number(value: &Json, key: &str) -> i128 {
     }
 }
 
+fn assert_entry_absent(event: &Json, vid: &str) {
+    assert_eq!(text(event, "event"), "entry", "{event:?}");
+    let mut fields = vec![("found", Json::Bool(false)), ("vid", json::s(vid))];
+    for field in [
+        "class",
+        "effective_date",
+        "document_date",
+        "recorded_at",
+        "entry_digest",
+        "proposal_digest",
+        "description",
+        "approvals",
+        "legs",
+        "supersedes",
+        "application",
+        "fx_differences",
+    ] {
+        fields.push((field, Json::Null));
+    }
+    assert_eq!(data(event), &json::obj(fields), "{event:?}");
+}
+
 /// A book with Cash and Revenue, March and April open, one cited receipt,
 /// and one posting in each month.
 struct Fixture {
     dir: PathBuf,
     march: Json,
+    april: Json,
 }
 
 impl Fixture {
@@ -58,6 +81,7 @@ impl Fixture {
         let mut fixture = Self {
             dir: temporary(),
             march: Json::Null,
+            april: Json::Null,
         };
         fixture.ok(&["book", "create", "--name", "Scoped reads"]);
         std::fs::write(
@@ -85,7 +109,7 @@ impl Fixture {
         ]);
         let evidence = text(data(&document), "oid").to_string();
         fixture.march = fixture.post(&evidence, "march", "2026-03-10", "5.00");
-        fixture.post(&evidence, "april", "2026-04-10", "7.00");
+        fixture.april = fixture.post(&evidence, "april", "2026-04-10", "7.00");
         fixture
     }
 
@@ -239,11 +263,16 @@ fn scoped_tokens_read_inside_their_caveats_and_are_refused_outside_them() {
         scoped.extend(args);
         f.ok(&scoped);
     }
-    // Everything else is refused before its query, never filtered: a stock
-    // balance and an as-of balance reach every earlier period, April is
-    // outside the scope, open items reach the whole book, and an entry's
-    // period (for its display, explanation, lineage or evidence) is unknown
-    // until it is read.
+    // Entry show judges the complete entry's scope before opening its
+    // payload. Explanations still reach accounts, lineage or evidence beyond
+    // that single entry, and remain refused along with other broad reads.
+    let entry = f.ok(&["--token", &march, "entry", "show", &march_vid]);
+    assert_eq!(data(&entry), data(&f.ok(&["entry", "show", &march_vid])));
+    let april_vid = text(data(&f.april), "vid");
+    assert_entry_absent(
+        &f.ok(&["--token", &march, "entry", "show", april_vid]),
+        april_vid,
+    );
     for args in [
         vec!["tb", "--period", "FY2026-P03"],
         vec!["tb", "--period", "FY2026-P04", "--activity"],
@@ -253,7 +282,6 @@ fn scoped_tokens_read_inside_their_caveats_and_are_refused_outside_them() {
         vec!["explain", "period", "FY2026-P04"],
         vec!["explain", "register", "1000", "--period", "FY2026-P04"],
         vec!["open-items"],
-        vec!["entry", "show", &march_vid],
         vec!["explain", "entry", &march_vid],
         vec!["explain", "lineage", &march_vid],
         vec!["explain", "evidence", &march_vid],
@@ -276,6 +304,14 @@ fn scoped_tokens_read_inside_their_caveats_and_are_refused_outside_them() {
         "`effective`",
     );
     f.out_of_scope(&["--token", &through, "open-items"], "`effective`");
+    assert_eq!(
+        data(&f.ok(&["--token", &through, "entry", "show", &march_vid])),
+        data(&f.ok(&["entry", "show", &march_vid])),
+    );
+    assert_entry_absent(
+        &f.ok(&["--token", &through, "entry", "show", april_vid]),
+        april_vid,
+    );
 
     // A token pinned at the March posting reads that frontier and nothing
     // recorded after it: the April posting is invisible to it, and the head
@@ -349,6 +385,206 @@ fn scoped_tokens_read_inside_their_caveats_and_are_refused_outside_them() {
         scoped.extend(args);
         f.out_of_scope(&scoped, "`known_at`");
     }
+}
+
+#[test]
+fn entry_show_admits_whole_entries_and_never_discloses_partial_legs() {
+    let f = Fixture::new();
+    let march_vid = text(data(&f.march), "vid");
+    let april_vid = text(data(&f.april), "vid");
+    let missing = "ffffffffffffffffffffffffffffffff";
+    let owner = f.ok(&["entry", "show", march_vid]);
+    let (accounts, commitment) = f.issue(
+        "entry-accounts",
+        &["--account", "1000", "--account", "4000"],
+    );
+    let (original, _) = f.issue("entry-original", &["--class", "Original"]);
+    let (combined, _) = f.issue(
+        "entry-combined",
+        &[
+            "--account",
+            "1000",
+            "--account",
+            "4000",
+            "--period",
+            "FY2026-P03",
+            "--effective-through",
+            "2026-03-31",
+            "--class",
+            "Original",
+        ],
+    );
+    for token in [&accounts, &original, &combined] {
+        let shown = f.ok(&["--token", token, "entry", "show", march_vid]);
+        assert_eq!(data(&shown), data(&owner), "{shown:?}");
+        assert_entry_absent(
+            &f.ok(&["--token", token, "entry", "show", missing]),
+            missing,
+        );
+    }
+    assert_entry_absent(
+        &f.ok(&["--token", &combined, "entry", "show", april_vid]),
+        april_vid,
+    );
+
+    // Access to only one leg does not expose the other leg, description,
+    // evidence commitments, recording time, or even the entry's existence.
+    let (cash_only, _) = f.issue("entry-cash-only", &["--account", "1000"]);
+    let (adjusting, _) = f.issue("entry-adjusting", &["--class", "Adjusting"]);
+    for token in [&cash_only, &adjusting] {
+        for vid in [march_vid, april_vid, missing] {
+            assert_entry_absent(&f.ok(&["--token", token, "entry", "show", vid]), vid);
+        }
+    }
+    // An account restriction cannot vacuously admit a book control with no
+    // monetary legs, even when the holder knows its exact identifier.
+    let control = f.scope_of(&commitment);
+    let control_vid = text(&control, "control_entry");
+    assert_eq!(
+        data(&f.ok(&["entry", "show", control_vid])).get("found"),
+        Some(&Json::Bool(true)),
+    );
+    assert_entry_absent(
+        &f.ok(&["--token", &accounts, "entry", "show", control_vid]),
+        control_vid,
+    );
+    for command in [
+        vec!["explain", "entry", march_vid],
+        vec!["explain", "evidence", march_vid],
+        vec!["tb", "--period", "FY2026-P03", "--activity"],
+        vec!["query", "MATCH (a:Account) RETURN a.code"],
+    ] {
+        let mut args = vec!["--token", accounts.as_str()];
+        args.extend(command);
+        f.out_of_scope(&args, "`accounts`");
+    }
+}
+
+#[test]
+fn entry_show_rejects_historical_and_branch_selectors_before_opening_the_book() {
+    let f = Fixture::new();
+    let vid = text(data(&f.march), "vid");
+    let (token, _) = f.issue("entry-head-only", &["--period", "FY2026-P03"]);
+    let before = f.ok(&["book", "info"]);
+    for (flag, value) in [
+        ("--as-known-at", "1"),
+        ("--as-known-at", "HEAD"),
+        ("--as-known-at", "2026-03-15T12:00:00Z"),
+        ("--known-at", "1"),
+        ("--branch", "trunk"),
+        ("--branch", "scenario:missing"),
+        ("--branch", "draft:missing"),
+    ] {
+        let (exit, refused) = f.run(&["--token", &token, "entry", "show", vid, flag, value]);
+        assert_eq!(exit, 2, "{refused:?}");
+        assert_eq!(text(&refused, "event"), "error", "{refused:?}");
+        assert_eq!(refused.get("book"), Some(&Json::Null), "{refused:?}");
+        assert_eq!(refused.get("coordinate"), Some(&Json::Null), "{refused:?}");
+    }
+    assert_eq!(
+        before.get("coordinate"),
+        f.ok(&["book", "info"]).get("coordinate"),
+        "unsupported selectors cannot write an access receipt",
+    );
+}
+
+#[test]
+fn held_scoped_entry_reads_check_current_authority_before_delivery() {
+    use fa::{Book, BookKeys, Entropy};
+    use fa_cli::authority::LaunchAuthority;
+    use fa_cli::cli::{Books, Files, Stdin, run_with_authority};
+    use fa_model::principal_vid;
+    use fa_policy::{Capability, CapabilityToken};
+    use fa_time::DateDay;
+
+    let f = Fixture::new();
+    let march_vid = text(data(&f.march), "vid");
+    let april_vid = text(data(&f.april), "vid");
+    let missing = "ffffffffffffffffffffffffffffffff";
+    let expected = f.ok(&["entry", "show", march_vid]);
+    let (token_path, _) = f.issue(
+        "held-entry-reader",
+        &[
+            "--account",
+            "1000",
+            "--account",
+            "4000",
+            "--period",
+            "FY2026-P03",
+        ],
+    );
+    let token = CapabilityToken::decode(&std::fs::read(f.dir.join(token_path)).unwrap()).unwrap();
+    let book_dir = f.dir.join("book");
+    let authority = LaunchAuthority::from_token(book_dir.clone(), None, &token).unwrap();
+    let keys = BookKeys::load(&book_dir.join("book.keys")).unwrap();
+    let mut book = Book::open_dir(&book_dir, keys, Entropy::production()).unwrap();
+    let run = |book: &mut Book, vid: &str| {
+        let argv = ["entry", "show", vid, "--json"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let (exit, captured) = run_with_authority(
+            &argv,
+            Books::Held {
+                book,
+                dir: book_dir.clone(),
+            },
+            Files {
+                cwd: None,
+                stdin: Stdin::Missing,
+            },
+            &authority,
+            true,
+        );
+        let lines = captured.stdout.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 1, "{captured:?}");
+        fa_cli::verbs::registry()
+            .unwrap()
+            .check_line(lines[0])
+            .unwrap();
+        let event = json::parse(lines[0]).unwrap();
+        assert_eq!(event.get("authority"), Some(&authority.envelope_json()));
+        (exit, event)
+    };
+    // The shared held-book dispatcher is used by fad and the MCP session.
+    // Both a visible target and a masked one produce one audited delivery.
+    for vid in [march_vid, april_vid, missing] {
+        let before = book.head().unwrap();
+        let (exit, event) = run(&mut book, vid);
+        assert_eq!(exit, 0, "{event:?}");
+        if vid == march_vid {
+            assert_eq!(data(&event), data(&expected));
+        } else {
+            assert_entry_absent(&event, vid);
+        }
+        let access = book.access_log(before).unwrap();
+        assert_eq!(access.len(), 1);
+        assert_eq!(access[0].record.command, "entry show");
+        assert_eq!(access[0].record.principal_name, "held-entry-reader");
+        assert_eq!(access[0].observed_at, before);
+        assert_eq!(access[0].recorded_at.0, before.0 + 1);
+        assert_eq!(book.head().unwrap(), access[0].recorded_at);
+    }
+    let issuer = Capability::embedded(principal_vid("operator"), &["issue_capability"]).unwrap();
+    book.revoke_capability(
+        issuer,
+        token.capability().commitment().unwrap(),
+        DateDay::parse("2026-03-20").unwrap(),
+        b"revoke-held-entry-reader",
+        "Withdraw scoped entry access",
+    )
+    .unwrap()
+    .unwrap();
+    let revoked_head = book.head().unwrap();
+    for vid in [march_vid, april_vid, missing] {
+        let (exit, event) = run(&mut book, vid);
+        assert_eq!(exit, 7, "{event:?}");
+        assert_eq!(text(data(&event), "refusal_id"), "FA-REF-023", "{event:?}");
+        assert_eq!(event.get("book"), Some(&Json::Null), "{event:?}");
+        assert_eq!(event.get("coordinate"), Some(&Json::Null), "{event:?}");
+        assert_eq!(book.head().unwrap(), revoked_head);
+    }
+    assert!(book.access_log(revoked_head).unwrap().is_empty());
 }
 
 #[test]
