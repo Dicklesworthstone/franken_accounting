@@ -61,6 +61,9 @@ mod read_authority;
 #[path = "policy/rule_authority.rs"]
 mod rule_authority;
 
+#[path = "policy/scoped_entry_read.rs"]
+mod scoped_entry_read;
+
 struct Harness {
     runtime: Runtime,
     root: Cx,

@@ -5404,6 +5404,24 @@ impl Book {
         with_store!(&self.store, core => core.read_entry(&self.purposes(), vid))
     }
 
+    /// Read one complete entry at HEAD under `principal`'s current capability.
+    /// Each leg must lie within the admitted accounts, and the entry must
+    /// satisfy its class, period and effective-date caveats. An entry outside
+    /// that scope returns `None`, just like an absent entry. The read does not
+    /// change the journal or authorize access to related entries or documents.
+    /// Historical and draft-confined capabilities are refused before lookup.
+    pub fn read_entry_scoped_at_head(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        vid: VId,
+    ) -> Outcome<Option<(Entry, CommitSeq)>> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => core.read_entry_scoped_at_head(
+            &purposes, principal, capability, vid,
+        ))
+    }
+
     /// Every committed entry in this book that supersedes `vid`, in recorded order.
     pub fn superseded_by(&self, vid: VId) -> Result<Vec<fa_model::Supersession>, BookError> {
         with_store!(&self.store, core => core.superseded_by(&self.purposes(), vid))

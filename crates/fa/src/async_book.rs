@@ -5467,6 +5467,33 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         self.query(cx, |db, _| Ok(fa_journal::post::read_entry(db, vid)?))
     }
 
+    /// Read one complete entry at HEAD under current, holder-bound authority.
+    /// Account, period, effective-date and class caveats are checked against
+    /// its projected footprint before its payload is read. An entry outside
+    /// that footprint is indistinguishable from an absent entry. This grants
+    /// neither a wider report read nor access to a referenced document.
+    /// Historical and draft-confined capabilities cannot select this HEAD read.
+    pub fn read_entry_scoped_at_head(
+        &mut self,
+        cx: &PurposeContexts,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        vid: VId,
+    ) -> Outcome<Option<(Entry, CommitSeq)>> {
+        let query = cx.query();
+        query.checkpoint().map_err(BookError::Context)?;
+        query.with_restriction(|| {
+            Ok(fa_journal::policy::read_entry_scoped_at_head(
+                &mut self.db,
+                cx,
+                &self.context,
+                principal,
+                capability,
+                vid,
+            )?)
+        })
+    }
+
     pub fn superseded_by(
         &self,
         cx: &PurposeContexts,

@@ -598,7 +598,7 @@ fn legacy_proposal(h: &mut Harness, key: &[u8]) -> (VId, CompiledRule, CommitSeq
         ),
         (
             property::NAME,
-            CanonicalScalar::text(rule.name().to_string()).unwrap(),
+            CanonicalScalar::ucs_basic_text(rule.name()).unwrap(),
         ),
         (
             property::FA_PAYLOAD,

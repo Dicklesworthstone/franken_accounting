@@ -1711,7 +1711,7 @@ impl Book {
         // nothing and requires only the already-admitted reviewer's scope.
         for selection in &selections {
             let statement = match self.certify_report(
-                ReportSelection::Statement(selection.clone()),
+                ReportSelection::Statement(Box::new(selection.clone())),
                 Some(certificate.known_at()),
             )? {
                 Ok(statement) => statement,
