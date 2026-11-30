@@ -7,7 +7,7 @@
 //! caller can keep both stores on the same lab-controlled I/O plane.
 
 use core::fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use asupersync::fs::{Vfs, VfsFile};
@@ -7527,12 +7527,15 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         self.query(cx, |db, book| {
             let book_id = book.book_id;
             let mut entries = Vec::new();
-            for vid in db.in_neighbours_at(
-                fa_journal::rows::book_root(),
-                fa_model::symbols::relation::IN_BOOK,
-                fork_at,
-            )? {
-                let Some(row) = db.vertex_at(vid, fork_at)? else {
+            for vid in db
+                .in_neighbours_at(
+                    fa_journal::rows::book_root(),
+                    fa_model::symbols::relation::IN_BOOK,
+                    fork_at,
+                )
+                .map_err(KernelError::from)?
+            {
+                let Some(row) = db.vertex_at(vid, fork_at).map_err(KernelError::from)? else {
                     continue;
                 };
                 if !row.labels.contains(&fa_model::symbols::label::ENTRY) {

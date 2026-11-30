@@ -21,7 +21,7 @@ use fa_model::{
 };
 use fa_policy::{Capability, Intent, Op, Party, Profile, Reach};
 use fa_time::{DateDay, MonthEndPolicy, MonthlyRecurrence, PeriodKind};
-use fgdb::{Database, WriteBatch, WriteMismatchPolicy, WriteTxn, WriteTxnError};
+use fgdb::{Database, MemVfs, WriteBatch, WriteMismatchPolicy, WriteTxn, WriteTxnError};
 use fgdb_delta_types::{DeltaRow, ElementId};
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CanonicalScalar, CommitSeq, MarkerRef, VId};
@@ -162,6 +162,14 @@ pub struct RecurringCloseInputs {
     /// Original TimeEvidence corroborating the dates in `occurrences`.
     pub time_evidence: Option<EntryRef>,
     pub occurrences: Vec<RecurringCloseOccurrence>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecurringCloseRehearsal {
+    pub inputs: RecurringCloseInputs,
+    pub seq_map: crate::scratch::SeqMap,
+    /// Effects in `inputs.occurrences` order, committed only in scratch.
+    pub entries: Vec<EntryRef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -871,11 +879,12 @@ fn occurrence(plan: &RecurringPlan, index: u64, tick: Tick) -> Result<EntryPaylo
 }
 
 fn next_date(record: &Record) -> Result<Option<DateDay>, KernelError> {
-    next_date_through(record, None)
+    next_date_through(record, record.next_index, None)
 }
 
 fn next_date_through(
     record: &Record,
+    index: u64,
     through: Option<DateDay>,
 ) -> Result<Option<DateDay>, KernelError> {
     if record.cancelled_at.is_some() {
@@ -899,7 +908,7 @@ fn next_date_through(
             .checked_sub(month_number(spec.template.effective_date)?)
             .and_then(|months| u64::try_from(months).ok())
             .ok_or_else(|| corrupt("end month precedes the anchor"))?;
-        if record.next_index > last_month / u64::from(spec.every_months) {
+        if index > last_month / u64::from(spec.every_months) {
             return Ok(None);
         }
     }
@@ -909,7 +918,7 @@ fn next_date_through(
         spec.month_end,
     )
     .map_err(|e| corrupt(e.to_string()))?
-    .occurrence(record.next_index)
+    .occurrence(index)
     .map_err(|e| corrupt(e.to_string()))?
     .date;
     Ok((!end.is_some_and(|end| date > end)).then_some(date))
@@ -1290,11 +1299,28 @@ pub fn discover_recurring_close_inputs<V: Vfs + Clone>(
     known_at: CommitSeq,
     limit: NonZeroUsize,
 ) -> Outcome<RecurringCloseInputs> {
+    let at = match admit(db, ctx, book, capability, false, Some(known_at))? {
+        Ok(at) => at,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    Ok(read_close_inputs_at(db, ctx, book, period, at, limit)?.map(|plan| plan.inputs))
+}
+
+struct RecurringClosePlan {
+    inputs: RecurringCloseInputs,
+    records: BTreeMap<VId, Record>,
+    tick: Option<Tick>,
+}
+
+fn read_close_inputs_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    period: &str,
+    at: CommitSeq,
+    limit: NonZeroUsize,
+) -> Outcome<RecurringClosePlan> {
     ctx.query().with_restriction(|| {
-        let at = match admit(db, ctx, book, capability, false, Some(known_at))? {
-            Ok(at) => at,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
         let Some(period) = crate::period_creation::canonical_period_at(db, book, period, at)?
             .filter(|period| period.kind == PeriodKind::Normal)
         else {
@@ -1307,19 +1333,24 @@ pub fn discover_recurring_close_inputs<V: Vfs + Clone>(
             )));
         };
         let through = DateDay(period.end.0 - 1);
+        // A snapshot alone cannot prove population completeness if both a
+        // schedule control and its projection have disappeared. Check the
+        // immutable Entry births before folding the selected records.
+        crate::entry_history::verify_entry_history(db, ctx, book, Some(at))?;
         let fold = fold_recurring_history(db, ctx, book, at, &mut RecurringReadWork::default())?;
         let mut time = None;
         let mut occurrences = Vec::new();
-        for (schedule, mut record) in fold.records {
+        for (&schedule, record) in &fold.records {
+            let mut index = record.next_index;
             loop {
                 ctx.query().checkpoint().map_err(WriteTxnError::Interrupted)?;
-                let date = match next_date_through(&record, Some(through)) {
+                let date = match next_date_through(record, index, Some(through)) {
                     Ok(Some(date)) => date,
                     Ok(None) => break,
                     Err(error) => {
                         return Ok(Err(refusal(error.to_string())
                             .at("schedule", record.plan.spec.name.as_str())
-                            .at("occurrence_index", record.next_index)));
+                            .at("occurrence_index", index)));
                     }
                 };
                 if occurrences.len() == limit.get() {
@@ -1341,7 +1372,6 @@ pub fn discover_recurring_close_inputs<V: Vfs + Clone>(
                         Err(refusal) => return Ok(Err(refusal)),
                     },
                 };
-                let index = record.next_index;
                 occurrences.push(RecurringCloseOccurrence {
                     schedule,
                     schedule_name: record.plan.spec.name.clone(),
@@ -1351,17 +1381,126 @@ pub fn discover_recurring_close_inputs<V: Vfs + Clone>(
                     occurrence: recurring_occurrence_vid(schedule, index),
                     proposal_digest: occurrence(&record.plan, index, tick)?.proposal_digest()?,
                 });
-                record.next_index = index.checked_add(1).ok_or_else(|| corrupt("index overflow"))?;
+                index = index.checked_add(1).ok_or_else(|| corrupt("index overflow"))?;
             }
         }
-        Ok(Ok(RecurringCloseInputs {
-            known_at: at,
-            period: period.code,
-            through,
-            time_evidence: time.map(|(_, entry)| entry),
-            occurrences,
+        Ok(Ok(RecurringClosePlan {
+            inputs: RecurringCloseInputs {
+                known_at: at,
+                period: period.code,
+                through,
+                time_evidence: time.map(|(_, entry)| entry),
+                occurrences,
+            },
+            records: fold.records,
+            tick: time.map(|(tick, _)| tick),
         }))
     })
+}
+
+/// Rehearse only the occurrences due through the selected period, admitting
+/// current read authority on the source. The fresh memory target owns all
+/// hypothetical publications and is returned only after every posting passes.
+/// The sweeper remains the live execution path and requires System authority.
+pub async fn rehearse_recurring_close_into<V: Vfs + Clone>(
+    source: &mut Database<V>,
+    mut target: Database<MemVfs>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    reviewer: &Capability,
+    period: &str,
+    known_at: CommitSeq,
+) -> Outcome<(Database<MemVfs>, RecurringCloseRehearsal)> {
+    let at = match admit(source, ctx, book, reviewer, false, Some(known_at))? {
+        Ok(at) => at,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if target.frontier()? != CommitSeq(0)
+        || !crate::op_witness::vertices_at(&target, CommitSeq(0))?.is_empty()
+    {
+        return Ok(Err(refusal(
+            "a recurring close rehearsal requires a fresh memory book",
+        )));
+    }
+    if let Err(refusal) = crate::scratch::ensure_history(source, ctx).await? {
+        return Ok(Err(refusal));
+    }
+    const LIMIT: NonZeroUsize = match NonZeroUsize::new(fa_model::limits::MAX_BATCH_ENTRIES) {
+        Some(limit) => limit,
+        None => panic!("the registered native batch bound is zero"),
+    };
+    let original = match read_close_inputs_at(source, ctx, book, period, at, LIMIT)? {
+        Ok(plan) => plan.inputs,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let seq_map = match crate::scratch::replay_into_preserving_publications(
+        source,
+        &mut target,
+        ctx,
+        book,
+        at,
+    )
+    .await?
+    {
+        Ok(map) => map,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let copied =
+        read_close_inputs_at(&target, ctx, book, period, at, LIMIT)?.map_err(|refusal| {
+            corrupt(format!(
+                "scratch refused original close inputs: {}",
+                refusal.message
+            ))
+        })?;
+    if copied.inputs != original || target.frontier()? != at {
+        return Err(corrupt(
+            "scratch recurring inputs differ from their original prefix",
+        ));
+    }
+    let mut entries = Vec::with_capacity(original.occurrences.len());
+    for candidate in &original.occurrences {
+        let record = copied
+            .records
+            .get(&candidate.schedule)
+            .ok_or_else(|| corrupt("scratch recurring schedule is missing"))?;
+        let tick = copied
+            .tick
+            .ok_or_else(|| corrupt("scratch recurring tick is missing"))?;
+        let token = Executing {
+            schedule: candidate.schedule,
+            index: candidate.index,
+            tick,
+        };
+        let request = occurrence_request(&record.plan, token)?;
+        let preparation = crate::post::prepare_recurring(&mut target, ctx, book, request, token)?;
+        let result = match preparation {
+            Ok(PostPreparation::Ready(prepared)) => prepared.commit(&mut target, ctx).await?,
+            Ok(PostPreparation::AlreadyRecorded(_)) => {
+                return Err(corrupt("scratch occurrence was already recorded"));
+            }
+            Err(refusal) => Err(refusal),
+        };
+        let posted = match result {
+            Ok(posted) => posted,
+            Err(refusal) => {
+                return Ok(Err(refusal
+                    .at("schedule", candidate.schedule_name.as_str())
+                    .at("occurrence_index", candidate.index)));
+            }
+        };
+        if posted.entry_ref().vid != candidate.occurrence {
+            return Err(corrupt("scratch did not mint the reviewed occurrence"));
+        }
+        entries.push(posted.entry_ref());
+    }
+    Ok(Ok((
+        target,
+        RecurringCloseRehearsal {
+            inputs: original,
+            seq_map,
+            entries,
+        },
+    )))
 }
 
 fn close_time_evidence<V: Vfs + Clone>(
@@ -1764,12 +1903,7 @@ pub async fn sweep_recurring_batch_with_history<V: Vfs + Clone>(
                 index: record.next_index,
                 tick,
             };
-            let request = PostRequest {
-                proposal: occurrence(&record.plan, record.next_index, tick)?,
-                approvals: Vec::new(),
-                capability: record.plan.capability.clone(),
-                plan_certificate: None,
-            };
+            let request = occurrence_request(&record.plan, token)?;
             let preparation = crate::post::prepare_recurring(db, ctx, book, request, token)?;
             let result = match preparation {
                 Err(r) => Err(r),
@@ -1816,4 +1950,13 @@ pub async fn sweep_recurring_batch_with_history<V: Vfs + Clone>(
     } else {
         Ok(Ok(Some(batch)))
     }
+}
+
+fn occurrence_request(plan: &RecurringPlan, token: Executing) -> Result<PostRequest, KernelError> {
+    Ok(PostRequest {
+        proposal: occurrence(plan, token.index, token.tick)?,
+        approvals: Vec::new(),
+        capability: plan.capability.clone(),
+        plan_certificate: None,
+    })
 }

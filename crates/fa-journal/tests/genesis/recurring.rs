@@ -1,6 +1,9 @@
 use super::*;
 use fa_journal::recurring::*;
+use fa_journal::refusal::code;
 use fa_time::MonthEndPolicy;
+use fgdb_types::CommitSeq;
+use std::num::NonZeroUsize;
 
 fn capability() -> Capability {
     Capability::embedded(PRINCIPAL, &["post", "read"]).unwrap()
@@ -86,6 +89,294 @@ fn tick_on(h: &mut Harness, date: &str) {
         .checked_mul(86_400_000_000_000)
         .unwrap();
     h.tick(ns, date.as_bytes(), 91);
+}
+
+fn close_inputs(
+    h: &Harness,
+    cap: &Capability,
+    period: &str,
+    at: CommitSeq,
+    limit: usize,
+) -> Result<RecurringCloseInputs, Refusal> {
+    discover_recurring_close_inputs(
+        &h.db,
+        &h.ctx(),
+        &h.book,
+        cap,
+        period,
+        at,
+        NonZeroUsize::new(limit).unwrap(),
+    )
+    .expect("discovery kernel")
+}
+
+fn rehearse_close(
+    h: &mut Harness,
+    period: &str,
+    at: CommitSeq,
+) -> Result<(Database<MemVfs>, RecurringCloseRehearsal), Refusal> {
+    // The reviewer has read authority. Only the approved schedule's own
+    // creator has posting authority in the copied prefix.
+    let reviewer = Capability::embedded(VId(73), &["read"]).unwrap();
+    let ctx = h.ctx();
+    let keys = DatabaseKeys::new([62; 32], DatabaseSecurityNamespaceId([63; 32]), [64; 32]);
+    let target = h
+        .runtime
+        .block_on(Database::open_memory(&ctx.commit(), keys))
+        .unwrap();
+    h.runtime
+        .block_on(rehearse_recurring_close_into(
+            &mut h.db, target, &ctx, &h.book, &reviewer, period, at,
+        ))
+        .expect("rehearsal kernel")
+}
+
+#[test]
+fn recurring_close_inputs_match_native_mint_and_retain_the_pre_progress_prefix() {
+    let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+    let cap = capability();
+    h.transition(
+        &h.april.clone(),
+        PeriodTransition::Open,
+        b"close-input-april",
+    )
+    .unwrap();
+    let definition = spec(&h, "close-rent", "2026-03-31", "2026-05-31");
+    let created = approved(&mut h, definition, &cap);
+    tick_on(&mut h, "2026-04-30");
+    let head = h.db.frontier().unwrap();
+    let march = close_inputs(&h, &cap, &h.march, head, 1).unwrap();
+    assert_eq!(march.through, DateDay::parse("2026-03-31").unwrap());
+    assert_eq!(march.occurrences.len(), 1);
+    let april = close_inputs(&h, &cap, &h.april, head, 2).unwrap();
+    assert_eq!(april.known_at, head);
+    assert_eq!(april.period, h.april);
+    assert_eq!(april.through, DateDay::parse("2026-04-30").unwrap());
+    assert_eq!(april.occurrences[0], march.occurrences[0]);
+    assert_eq!(april.occurrences.len(), 2);
+    for (index, input) in april.occurrences.iter().enumerate() {
+        let i = u64::try_from(index).unwrap();
+        assert_eq!(input.schedule_name, "close-rent");
+        assert_eq!(input.creation, created.control_entry);
+        assert_eq!(input.index, i);
+        assert_eq!(
+            input.occurrence,
+            recurring_occurrence_vid(created.schedule, i)
+        );
+    }
+    assert_eq!(april.occurrences[1].date, april.through);
+    let limited = close_inputs(&h, &cap, &h.april, head, 1).unwrap_err();
+    assert_eq!(limited.code, code::STRUCTURE);
+    assert!(limited.message.contains("more than 1"));
+    assert_eq!(h.db.frontier().unwrap(), head);
+
+    let source_rows = h.db.vertices().unwrap();
+    let april_code = h.april.clone();
+    let (scratch, rehearse) = rehearse_close(&mut h, &april_code, head).unwrap();
+    assert_eq!(rehearse.inputs, april);
+    assert_eq!(rehearse.seq_map.translate(head), Some(head));
+    assert_eq!(scratch.frontier().unwrap(), CommitSeq(head.0 + 2));
+    assert_eq!(rehearse.entries.len(), 2);
+    for (entry_ref, input) in rehearse.entries.iter().zip(&april.occurrences) {
+        assert_eq!(entry_ref.vid, input.occurrence);
+        let (entry, _) = read_entry(&scratch, entry_ref.vid).unwrap().unwrap();
+        assert_eq!(
+            entry.proposal.proposal_digest().unwrap(),
+            input.proposal_digest
+        );
+        assert_eq!(entry.proposal.legs, h.rent_legs(12_345));
+        assert!(read_entry(&h.db, entry_ref.vid).unwrap().is_none());
+    }
+    assert_eq!(h.db.vertices().unwrap(), source_rows);
+    assert_eq!(h.db.frontier().unwrap(), head);
+
+    let posted = sweep(&mut h, 1).unwrap();
+    let first = &april.occurrences[0];
+    assert_eq!(posted.tick, april.time_evidence.unwrap().vid);
+    assert_eq!(posted.posted[0].vid, first.occurrence);
+    assert_eq!(posted.posted[0], rehearse.entries[0]);
+    let (entry, _) = read_entry(&h.db, posted.posted[0].vid).unwrap().unwrap();
+    assert_eq!(
+        entry.proposal.proposal_digest().unwrap(),
+        first.proposal_digest
+    );
+    let after_mint = h.db.frontier().unwrap();
+    let remaining = close_inputs(&h, &cap, &h.april, after_mint, 1).unwrap();
+    assert_eq!(remaining.occurrences, april.occurrences[1..]);
+
+    cancel(&mut h, "close-rent");
+    let after_cancel = h.db.frontier().unwrap();
+    let cancelled = close_inputs(&h, &cap, &h.april, after_cancel, 1).unwrap();
+    assert!(cancelled.occurrences.is_empty());
+    assert_eq!(cancelled.time_evidence, None);
+    assert_eq!(close_inputs(&h, &cap, &h.april, head, 2).unwrap(), april);
+    assert_eq!(h.db.frontier().unwrap(), after_cancel);
+}
+
+#[test]
+fn recurring_close_rehearsal_refuses_an_inadmissible_member_without_publishing_any_source_effect() {
+    let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+    let cap = capability();
+    let definition = spec(&h, "close-future-rent", "2026-03-31", "2026-04-30");
+    approved(&mut h, definition, &cap);
+    tick_on(&mut h, "2026-04-30");
+    let at = h.db.frontier().unwrap();
+    let rows = h.db.vertices().unwrap();
+    let april = h.april.clone();
+    let march = h.march.clone();
+    assert_eq!(h.period_state(&april), PeriodState::Future);
+    assert_eq!(
+        close_inputs(&h, &cap, &april, at, 2)
+            .unwrap()
+            .occurrences
+            .len(),
+        2
+    );
+    // The first member can run independently through the original period.
+    assert_eq!(
+        rehearse_close(&mut h, &march, at).unwrap().1.entries.len(),
+        1
+    );
+    let refused = rehearse_close(&mut h, &april, at)
+        .err()
+        .expect("the second period is not open");
+    assert!(
+        refused
+            .detail
+            .unwrap()
+            .at
+            .contains(&("occurrence_index", 1u64.into()))
+    );
+    assert_eq!(h.db.frontier().unwrap(), at);
+    assert_eq!(h.db.vertices().unwrap(), rows);
+}
+
+#[test]
+fn recurring_close_inputs_refuse_missing_stale_and_uncorroborated_time() {
+    let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+    let cap = capability();
+    let definition = spec(&h, "close-clock", "2026-03-15", "2026-04-15");
+    approved(&mut h, definition, &cap);
+    let before_tick = h.db.frontier().unwrap();
+    let missing = close_inputs(&h, &cap, &h.march, before_tick, 1).unwrap_err();
+    assert_eq!(missing.code, code::PLAN_INVALIDATED);
+    let future = close_inputs(&h, &cap, &h.march, CommitSeq(before_tick.0 + 1), 1).unwrap_err();
+    assert_eq!(future.code, code::STRUCTURE);
+    let no_read = Capability::embedded(PRINCIPAL, &["post"]).unwrap();
+    assert_eq!(
+        close_inputs(&h, &no_read, &h.march, before_tick, 1).unwrap_err(),
+        close_inputs(&h, &no_read, "absent", before_tick, 1).unwrap_err(),
+    );
+    let absent = close_inputs(&h, &cap, "absent", before_tick, 1).unwrap_err();
+    assert_eq!(absent.code, code::STRUCTURE);
+    assert!(absent.message.contains("not installed"));
+
+    tick_on(&mut h, "2026-03-30");
+    let before_cutoff = h.db.frontier().unwrap();
+    assert_eq!(
+        close_inputs(&h, &cap, &h.march, before_cutoff, 1)
+            .unwrap_err()
+            .code,
+        code::PLAN_INVALIDATED
+    );
+    tick_on(&mut h, "2026-03-31");
+    let admitted_at = h.db.frontier().unwrap();
+    let expected = close_inputs(&h, &cap, &h.march, admitted_at, 1).unwrap();
+    assert_eq!(expected.occurrences.len(), 1);
+
+    let original = fa_journal::sweep::latest_tick(&h.db).unwrap().unwrap();
+    let request = TickRequest {
+        observed_utc_ns: original.observed_utc_ns + 1,
+        source: fa_journal::sweep::SOURCE_DAEMON_CLOCK,
+        monotonic_ok: false,
+        principal_ref: PRINCIPAL,
+        capability: Capability::embedded(PRINCIPAL, &["witness"]).unwrap(),
+        idempotency_key: b"uncorroborated-close-clock".to_vec(),
+        description: h.statement("uncorroborated close tick", 96),
+    };
+    let ctx = h.ctx();
+    let uncorroborated = h
+        .runtime
+        .block_on(record_tick(&mut h.db, &ctx, &h.book, request))
+        .unwrap()
+        .unwrap();
+    let current = close_inputs(&h, &cap, &h.march, uncorroborated.recorded_at, 1).unwrap_err();
+    assert_eq!(current.code, code::TICK_UNCORROBORATED);
+    assert_eq!(
+        close_inputs(&h, &cap, &h.march, admitted_at, 1).unwrap(),
+        expected
+    );
+    assert_eq!(h.db.frontier().unwrap(), uncorroborated.recorded_at);
+}
+
+#[test]
+fn recurring_close_inputs_reject_a_latest_tick_projection_rolled_back_to_an_original_tick() {
+    let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+    let cap = capability();
+    let definition = spec(&h, "close-tick-root", "2026-03-31", "2026-03-31");
+    approved(&mut h, definition, &cap);
+    tick_on(&mut h, "2026-03-31");
+    let first = h.db.frontier().unwrap();
+    let root = h.db.vertex(book_root()).unwrap().unwrap();
+    let original = fa_journal::rows::prop(&root, property::LATEST_TICK)
+        .unwrap()
+        .clone();
+    tick_on(&mut h, "2026-04-01");
+    let clean = h.db.frontier().unwrap();
+    assert_ne!(
+        close_inputs(&h, &cap, &h.march, first, 1)
+            .unwrap()
+            .time_evidence,
+        close_inputs(&h, &cap, &h.march, clean, 1)
+            .unwrap()
+            .time_evidence,
+    );
+    let mut damage = fgdb::WriteBatch::new(relation::IN_BOOK);
+    damage.set_vertex_property(book_root(), property::LATEST_TICK, Some(original));
+    h.write_raw(damage);
+    let changed = h.db.frontier().unwrap();
+    let error = discover_recurring_close_inputs(
+        &h.db,
+        &h.ctx(),
+        &h.book,
+        &cap,
+        &h.march,
+        changed,
+        NonZeroUsize::MIN,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, KernelError::Corrupt(why) if why.contains("differs from its journal fold"))
+    );
+    assert_eq!(h.db.frontier().unwrap(), changed);
+}
+
+#[test]
+fn recurring_close_cutoff_keeps_an_invalid_future_month_out_of_the_population() {
+    let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+    let cap = capability();
+    let mut definition = spec(&h, "close-day-31", "2026-03-31", "2026-05-31");
+    definition.month_end = MonthEndPolicy::PreserveDay;
+    approved(&mut h, definition, &cap);
+    tick_on(&mut h, "2026-04-30");
+    let head = h.db.frontier().unwrap();
+    assert_eq!(
+        close_inputs(&h, &cap, &h.march, head, 1)
+            .unwrap()
+            .occurrences
+            .len(),
+        1
+    );
+    let refused = close_inputs(&h, &cap, &h.april, head, 2).unwrap_err();
+    assert_eq!(refused.code, code::STRUCTURE);
+    assert!(
+        refused
+            .detail
+            .unwrap()
+            .at
+            .contains(&("occurrence_index", 1u64.into()))
+    );
+    assert_eq!(h.db.frontier().unwrap(), head);
 }
 
 fn cancel(h: &mut Harness, name: &str) -> RecurringRecorded {

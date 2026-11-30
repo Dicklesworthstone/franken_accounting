@@ -1226,6 +1226,35 @@ impl Book {
         ))
     }
 
+    /// Find the exact unminted recurring effects through a normal close
+    /// period at a retained recorded prefix.
+    pub fn discover_recurring_close_inputs(
+        &mut self,
+        capability: &fa_policy::Capability,
+        period: &str,
+        known_at: CommitSeq,
+        limit: std::num::NonZeroUsize,
+    ) -> Outcome<crate::recurring::RecurringCloseInputs> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.discover_recurring_close_inputs(&purposes, capability, period, known_at, limit)
+        ))
+    }
+
+    /// Rehearse the period's due recurring effects through the native posting
+    /// kernel in a new memory book.
+    pub fn rehearse_recurring_close(
+        &mut self,
+        capability: &fa_policy::Capability,
+        period: &str,
+        known_at: CommitSeq,
+    ) -> Outcome<crate::recurring::RecurringCloseRehearsal> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.rehearse_recurring_close(&purposes, capability, period, known_at)
+        ))
+    }
+
     /// Stop future recurring effects with a journaled cancellation.
     pub fn cancel_recurring(
         &mut self,
