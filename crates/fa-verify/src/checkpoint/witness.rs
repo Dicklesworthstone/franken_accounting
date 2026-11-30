@@ -11,16 +11,23 @@
 //! verified pin while keeping its policy unchanged. It does not persist that pin.
 //! [`recorded::verify_recorded_checkpoint_advance`] additionally checks that
 //! a complete candidate prefix preserves the retained recorded-time boundary.
-//! Key validity intervals, rotation, witness capabilities, external collection,
-//! durable pin storage, freshness and ledger/index correctness are not checked.
+//! [`verify_checkpoint_rotation`] supports an explicit recipient-approved policy
+//! handoff with dual quorums, a sequence window and exact tree continuity. It does
+//! not authenticate journaled policy changes. Key validity intervals, witness
+//! capabilities, external collection, durable pin storage, freshness and
+//! ledger/index correctness are not checked.
 
 mod advance;
 pub mod bundle;
 pub mod recorded;
+mod rotation;
 
 pub use advance::{
     AdvanceError, AdvanceStatus, CheckpointAdvance, MAX_WITNESS_CONSISTENCY_BYTES,
     verify_checkpoint_advance,
+};
+pub use rotation::{
+    CheckpointRotation, RecipientRotationWindow, RotationError, verify_checkpoint_rotation,
 };
 
 use std::collections::BTreeSet;
@@ -211,6 +218,21 @@ pub fn verify_witnessed_checkpoint(
     if signed.witness_policy_oid != Some(policy.policy_oid) {
         return Err(WitnessError::PolicyIdentity);
     }
+    let witnesses = verified_witnesses(&signed, policy)?;
+    Ok(WitnessedCheckpoint {
+        signed,
+        policy: policy.clone(),
+        witnesses,
+    })
+}
+
+// The caller must have verified the raw checkpoint against this policy's exact
+// trusted keys. Keeping vote admission separate lets the explicit rotation path
+// check retiring signers on the incoming-policy body without forging a pin.
+fn verified_witnesses(
+    signed: &SignedCheckpoint,
+    policy: &RecipientWitnessPolicy,
+) -> Result<Vec<Digest>, WitnessError> {
     if !signed.signed_by.contains(&policy.publisher_id) {
         return Err(WitnessError::PublisherMissing);
     }
@@ -228,11 +250,7 @@ pub fn verify_witnessed_checkpoint(
             verified: witnesses.len(),
         });
     }
-    Ok(WitnessedCheckpoint {
-        signed,
-        policy: policy.clone(),
-        witnesses: witnesses.into_iter().collect(),
-    })
+    Ok(witnesses.into_iter().collect())
 }
 
 #[cfg(test)]
