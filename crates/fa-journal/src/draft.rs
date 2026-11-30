@@ -2400,25 +2400,35 @@ pub fn read_draft_admitted<V: asupersync::fs::Vfs + Clone>(
     if let Err(r) = crate::policy::current_at(db, book, capability)? {
         return Ok(Err(r));
     }
-    let Some(view) = read_draft(db, cx, book, name)? else {
+    let vid = draft_vid(book.book_id, name);
+    let Some(row) = db.vertex(vid)? else {
         return Ok(Ok(None));
     };
+    if !row.labels.contains(&label::DRAFT_SET) {
+        return Err(KernelError::Corrupt(format!(
+            "draft identity {:032x} holds a vertex that is not a DraftSet",
+            vid.0
+        )));
+    }
+    // Ownership is authorization metadata on the exact admitted container.
+    // Resolve it before traversing or decoding any private member history,
+    // including state and corruption diagnostics from an unowned draft.
+    let body = draft_row_body(&row)?;
     if capability.branch().is_some()
-        && view.body.owner != capability.holder()
+        && body.owner != capability.holder()
         && !capability.holds(Op::Approve)
     {
         return Ok(Err(Refusal::new(
             code::CAPABILITY,
             exit::SAFETY,
             format!(
-                "draft `{name}` belongs to principal {:032x}; a confined draft capability inspects only its owner's draft",
-                view.body.owner.0
+                "a confined draft capability inspects only its holder's draft `{name}` unless it also grants approve"
             ),
             "plan §15.2 (a draft is its owner's intent log)",
             "open or inspect your own draft",
         )));
     }
-    Ok(Ok(Some(view)))
+    Ok(Ok(Some(view_of(db, cx, &row)?)))
 }
 
 /// Admit and list drafts visible to `capability` (`FA-INV-10`, bead `fa-0hs4.24`).
@@ -2455,14 +2465,17 @@ pub fn list_drafts_admitted<V: asupersync::fs::Vfs + Clone>(
                 vid.0
             )));
         }
-        let view = view_of(db, cx, &row)?;
-        if view.body.book_id != book.book_id {
+        // A hidden draft's member records and state must remain unobserved,
+        // even when one of those records is corrupt. Container ownership is
+        // sufficient to decide whether the complete view may be loaded.
+        let body = draft_row_body(&row)?;
+        if body.book_id != book.book_id {
             return Ok(Ok(Vec::new()));
         }
-        if view.body.owner != capability.holder() && !capability.holds(Op::Approve) {
+        if body.owner != capability.holder() && !capability.holds(Op::Approve) {
             return Ok(Ok(Vec::new()));
         }
-        return Ok(Ok(vec![view]));
+        return Ok(Ok(vec![view_of(db, cx, &row)?]));
     }
     if let Err(d) = fa_policy::admit_read(capability, capability.holder(), book.book_id)
         .and_then(|()| fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None))
@@ -3423,6 +3436,179 @@ mod tests {
         assert_eq!(wrong_branch.code, code::CAPABILITY);
         assert!(wrong_branch.message.contains("branch"), "{wrong_branch}");
         assert_eq!(f.db.frontier().unwrap(), head);
+    }
+
+    fn confined_draft_read_checks_ownership_before_history(corrupt_state: bool) {
+        let mut f = ScopedDraftFixture::new();
+        let name = "private-draft";
+        let day = DateDay::from_ymd(2026, 3, 15).unwrap();
+        let branch = fa_model::draft_branch(f.book.book_id, name);
+        let owner = Capability::new(
+            ScopedDraftFixture::AGENT,
+            fa_policy::Profile::Agent,
+            &[Op::Read, Op::Post],
+            ScopedDraftFixture::OWNER,
+        )
+        .unwrap()
+        .on_branch(branch)
+        .unwrap()
+        .for_accounts(&["1000", "4000"])
+        .unwrap()
+        .for_periods(&["FY2026-P03"])
+        .unwrap()
+        .effective_through(day);
+        let other = Capability::new(
+            VId(73),
+            fa_policy::Profile::Agent,
+            &[Op::Read],
+            ScopedDraftFixture::OWNER,
+        )
+        .unwrap()
+        .on_branch(branch)
+        .unwrap()
+        .for_accounts(&["1000"])
+        .unwrap()
+        .for_periods(&["FY2026-P03"])
+        .unwrap()
+        .effective_through(day);
+        let approver = Capability::new(
+            ScopedDraftFixture::APPROVER,
+            fa_policy::Profile::Human,
+            &[Op::Read, Op::Approve],
+            ScopedDraftFixture::OWNER,
+        )
+        .unwrap()
+        .on_branch(branch)
+        .unwrap();
+        let unconfined = Capability::embedded(ScopedDraftFixture::APPROVER, &["read"]).unwrap();
+        let ctx = f.ctx();
+
+        // Admission of one exact branch does not manufacture a draft. Keep
+        // the existing absent/show and empty/list results for every reader.
+        for reader in [&owner, &other, &approver] {
+            assert!(
+                read_draft_admitted(&f.db, &ctx.query(), &f.book, reader, name)
+                    .unwrap()
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                list_drafts_admitted(&f.db, &ctx.query(), &f.book, reader)
+                    .unwrap()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let request = scoped_req(&f.book, owner.clone(), day, "private proposal");
+        let opened = f
+            .runtime
+            .block_on(open_draft(
+                &mut f.db,
+                &ctx,
+                &f.book,
+                name,
+                request.clone(),
+            ))
+            .unwrap()
+            .unwrap();
+        let intent = f.intent(
+            ScopedDraftFixture::AGENT,
+            "1000",
+            "4000",
+            day,
+            25_000,
+            b"private-sale",
+        );
+        let planned = f
+            .runtime
+            .block_on(plan_into_draft(
+                &mut f.db, &ctx, &f.book, name, intent, request,
+            ))
+            .unwrap()
+            .unwrap();
+
+        // Ownership and explicit approval authority still allow the complete
+        // view. Whole-book readers retain their existing access as well.
+        for reader in [&owner, &approver, &unconfined] {
+            let shown = read_draft_admitted(&f.db, &ctx.query(), &f.book, reader, name)
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(shown.body.owner, ScopedDraftFixture::AGENT);
+            assert_eq!(shown.intents.len(), 1);
+            assert_eq!(shown.intents[0].record, planned.recorded.control_entry);
+            let listed = list_drafts_admitted(&f.db, &ctx.query(), &f.book, reader)
+                .unwrap()
+                .unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].intents.len(), 1);
+        }
+        let hidden_before = read_draft_admitted(&f.db, &ctx.query(), &f.book, &other, name)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(hidden_before.code, code::CAPABILITY);
+        assert_eq!(hidden_before.exit, exit::SAFETY);
+        assert!(
+            !hidden_before
+                .message
+                .contains(&format!("{:032x}", ScopedDraftFixture::AGENT.0)),
+            "a denied read must not name the other principal"
+        );
+        assert!(
+            list_drafts_admitted(&f.db, &ctx.query(), &f.book, &other)
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut poison = WriteBatch::new(relation::IN_CASE);
+        if corrupt_state {
+            poison.set_vertex_property(
+                opened.draft,
+                property::STATE,
+                Some(CanonicalScalar::Int(-1)),
+            );
+        } else {
+            poison.set_vertex_property(
+                planned.recorded.control_entry,
+                property::FA_PAYLOAD,
+                Some(crate::rows::scalar_bytes("poison", vec![0xde, 0xad]).unwrap()),
+            );
+        }
+        f.runtime
+            .block_on(f.db.write(&ctx.commit(), poison))
+            .unwrap();
+        let head = f.db.frontier().unwrap();
+
+        let hidden_after = read_draft_admitted(&f.db, &ctx.query(), &f.book, &other, name)
+            .expect("unowned draft history must not be decoded")
+            .unwrap_err();
+        assert_eq!(hidden_after.code, hidden_before.code);
+        assert_eq!(hidden_after.exit, hidden_before.exit);
+        assert_eq!(hidden_after.message, hidden_before.message);
+        assert!(
+            list_drafts_admitted(&f.db, &ctx.query(), &f.book, &other)
+                .expect("hidden draft history must not be decoded while listing")
+                .unwrap()
+                .is_empty()
+        );
+        // The trap is real: admitted readers still diagnose corruption, so
+        // hiding private histories never turns corrupt accounting data green.
+        for reader in [&owner, &approver, &unconfined] {
+            assert!(read_draft_admitted(&f.db, &ctx.query(), &f.book, reader, name).is_err());
+            assert!(list_drafts_admitted(&f.db, &ctx.query(), &f.book, reader).is_err());
+        }
+        assert_eq!(f.db.frontier().unwrap(), head);
+    }
+
+    #[test]
+    fn confined_draft_reads_authorize_before_decoding_member_history() {
+        confined_draft_read_checks_ownership_before_history(false);
+    }
+
+    #[test]
+    fn confined_draft_reads_authorize_before_decoding_container_state() {
+        confined_draft_read_checks_ownership_before_history(true);
     }
 
     #[test]
