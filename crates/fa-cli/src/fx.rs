@@ -24,8 +24,8 @@ use crate::json::{Json, obj, s};
 use crate::notary;
 
 const RATE_USAGE: &str = "fa fx rate add --from-json rate.json (or - for stdin); rate_num and rate_den are positive decimal integer strings, base_unit is the book's functional currency, quote_unit is the foreign currency";
-const ACTIVITY_USAGE: &str = "fa tb --functional --activity ((--period <code>)... | --fiscal-year N) [--as-known-at HEAD|<seq>|<RFC3339> | --as-currently-stated] [--certify | --certificate-out <new-file>]; one --period also accepts --as-originally-reported, --as-issued-to <audience> or --as-reported-in C:<oid>";
-const STOCK_USAGE: &str = "fa tb --functional ((--period <code>)... | --fiscal-year N | --as-of YYYY-MM-DD) [--as-known-at HEAD|<seq>|<RFC3339>] [--certify | --certificate-out <new-file>]; one --period also accepts --as-originally-reported, --as-issued-to <audience> or --as-reported-in C:<oid>; add --activity for selected-period movement";
+const ACTIVITY_USAGE: &str = "fa tb --functional --activity ((--period <code>)... | --fiscal-year N) [--as-known-at HEAD|<seq>|<RFC3339> | --as-currently-stated] [--certify | --certificate-out <new-file>]; one --period also accepts --as-originally-reported, --as-issued-to <audience> or --as-reported-in C:<oid>; --branch draft:<name>|scenario:<name> supports non-certified head reads only";
+const STOCK_USAGE: &str = "fa tb --functional ((--period <code>)... | --fiscal-year N | --as-of YYYY-MM-DD) [--as-known-at HEAD|<seq>|<RFC3339>] [--certify | --certificate-out <new-file>]; one --period also accepts --as-originally-reported, --as-issued-to <audience> or --as-reported-in C:<oid>; add --activity for selected-period movement; --branch draft:<name>|scenario:<name> supports non-certified head reads only";
 const INTENT_USAGE: &str = r#""fx":{"law":"SpotClose","rates":["D:<retained Rate document oid>"]}; SpotClose, PeriodAverage and SettlementSpotCarrying require HalfEven. SpotClose and SettlementSpotCarrying as_of equal effective_date; PeriodAverage as_of is the posting period's last included day. SettlementSpotCarrying uses Settlement quotes, permits no absorbed residual, and requires exact agreement with each foreign application's remaining carrying relief. Base amounts are calculated from retained evidence"#;
 
 /// Embedded owners acquire the read operation needed to resolve retained source
@@ -635,13 +635,11 @@ pub(crate) fn functional_tb(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             usage_example,
         ));
     }
-    for flag in ["--root", "--branch"] {
-        if args.flag(flag).is_some() {
-            return Err(usage(
-                format!("{flag} is not supported by functional trial balances"),
-                usage_example,
-            ));
-        }
+    if args.flag("--root").is_some() {
+        return Err(usage(
+            "--root is not supported by functional trial balances",
+            usage_example,
+        ));
     }
     if args.switch("--summary") {
         return Err(usage(
@@ -722,7 +720,12 @@ fn functional_selected(
         Some(selection) => selection,
         None => {
             if args.flag("--fiscal-year").is_some() {
-                crate::rea::admit_read(&book, capability.holder(), &capability)?;
+                // Preserve the current source authority of a scenario whose
+                // reader was issued after its fork. Calendar expansion still
+                // reaches the complete replay, never a narrowed report scope.
+                book.read_scope(capability.holder(), &capability)??;
+                fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None)
+                    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
             }
             let periods = crate::cli::selected_periods(args, &book)?;
             if args.switch("--activity") {

@@ -122,6 +122,25 @@ fa gl cash-flow --account 1000 --from 2026-03-01 --to 2026-03-31 --policy cash-p
 
 Omitting `--as-known-at` selects the current head; the response records the resolved sequence. A later backdated entry appears at head but cannot change a report at an earlier sequence. `--as-known-at` also accepts an RFC 3339 instant when the book contains retained TimeEvidence ticks. It resolves the latest recorded sequence in the matching tick bucket, reports the original frontier and both brackets under `coordinate.time_evidence`, and refuses an instant before the first tick. Numeric UTC offsets and up to nine fractional digits are exact. `--as-of` remains a civil-date selector. These reports are exact payload folds; `tb` can retain a replay certificate as described below. The [persistent CLI tests](./crates/fa-cli/tests/cli.rs) exercise book creation, chart installation, posting, reporting, retained replay, refusals and recovery with the actual binary.
 
+Functional-currency trial balances also review existing drafts and scenarios:
+
+```bash
+# Rehearse the draft's entries together with current trunk history.
+fa tb --functional --period FY2026-P03 --branch draft:accruals-march --book ./books/acme --json
+# Read a scenario's fixed fork plus its hypothetical entries.
+fa tb --functional --activity --period FY2026-P03 --branch scenario:forecast --book ./books/acme --json
+```
+
+Both preserve each posting's original base amounts, including its recorded FX
+valuation, and keep posted and pending cells separate. Stock reads accept
+periods, a fiscal year or `--as-of`; `--activity` selects period movement.
+The reader needs current whole-book Read authority before the branch is looked
+up or replayed. A token issued after a scenario's fork can read it, while its
+current expiry and revocation still apply. The response identifies the branch's
+scratch coordinate; these head reads publish no hypothetical entries to trunk.
+Branch reads cannot combine with certification, a trunk known-at selector or a
+reported view. Functional summaries remain unsupported.
+
 Reports show posted and pending amounts separately. A hold reserves its original period; a later partial posting releases the entire hold and posts only the explicitly selected sub-vector in the resolution's period. A void releases the hold without posting. Earlier recorded snapshots still show the unresolved reservation. Limited accounts reserve pending outflows; pending inflows cannot fund spending. `fa verify availability` compares each limited account's expected cell, including its account binding, with a journal fold. Timed holds expire through the configured daemon's committed, corroborated ticks, as described below.
 
 Migration runs can stage opening balances for limited accounts without making those balances spendable. Finalize activates only the chunks counted by the run's migration policy, checks their combined effect against the live posted and pending limits, and updates availability atomically with the run's state. A limit breach leaves the run open and every availability cell unchanged. Abandoning a run creates no funds, and retrying a successful Finalize cannot activate its balances twice. The independent `fa verify availability` fold reconstructs those movements at the finalization sequence, including limits scoped to the chunks' original periods.

@@ -647,34 +647,39 @@ fn scenario_branch_reads_admit_the_complete_replay_before_looking_up_the_name() 
         (&writer, "`read`"),
     ] {
         for branch in ["scenario:read-scope", "scenario:does-not-exist"] {
-            let argv = [
-                "--token",
-                token,
-                "tb",
-                "--period",
-                "FY2026-P03",
-                "--activity",
-                "--branch",
-                branch,
-            ];
-            let (exit, refused) = f.run(&argv);
-            assert_eq!(exit, 7, "{argv:?}: {refused:?}");
-            assert_eq!(text(&refused, "event"), "error", "{refused:?}");
-            assert_eq!(
-                text(data(&refused), "refusal_id"),
-                "FA-REF-011",
-                "{refused:?}"
-            );
-            assert!(
-                text(data(&refused), "message").contains(caveat),
-                "{argv:?}: {refused:?}"
-            );
-            assert_eq!(refused.get("book"), Some(&Json::Null), "{refused:?}");
-            assert_eq!(
-                refused.get("coordinate"),
-                Some(&Json::Null),
-                "refused replay must disclose no scratch coordinate: {refused:?}"
-            );
+            for functional in [false, true] {
+                let mut argv = vec![
+                    "--token",
+                    token,
+                    "tb",
+                    "--period",
+                    "FY2026-P03",
+                    "--activity",
+                    "--branch",
+                    branch,
+                ];
+                if functional {
+                    argv.push("--functional");
+                }
+                let (exit, refused) = f.run(&argv);
+                assert_eq!(exit, 7, "{argv:?}: {refused:?}");
+                assert_eq!(text(&refused, "event"), "error", "{refused:?}");
+                assert_eq!(
+                    text(data(&refused), "refusal_id"),
+                    "FA-REF-011",
+                    "{refused:?}"
+                );
+                assert!(
+                    text(data(&refused), "message").contains(caveat),
+                    "{argv:?}: {refused:?}"
+                );
+                assert_eq!(refused.get("book"), Some(&Json::Null), "{refused:?}");
+                assert_eq!(
+                    refused.get("coordinate"),
+                    Some(&Json::Null),
+                    "refused replay must disclose no scratch coordinate: {refused:?}"
+                );
+            }
         }
     }
 
@@ -716,6 +721,10 @@ fn scenario_branch_reads_admit_the_complete_replay_before_looking_up_the_name() 
     // GL omits --unit so its default is resolved through the admitted source.
     for command in [
         vec!["tb", "--period", "FY2026-P03", "--summary"],
+        vec!["tb", "--period", "FY2026-P03", "--functional"],
+        vec!["tb", "--period", "FY2026-P03", "--activity", "--functional"],
+        vec!["tb", "--as-of", "2026-03-31", "--functional"],
+        vec!["tb", "--fiscal-year", "2026", "--functional"],
         vec!["statement", "balance-sheet", "--for", "FY2026-P03"],
         vec!["explain", "balance", "1000", "--period", "FY2026-P03"],
         vec!["open-items", "--account", "1000"],
@@ -806,23 +815,29 @@ fn scenario_branch_reads_admit_the_complete_replay_before_looking_up_the_name() 
         (&expired, "FA-REF-014", "expired"),
     ] {
         for branch in ["scenario:read-scope", "scenario:does-not-exist"] {
-            let (exit, refused) = f.run(&[
-                "--token",
-                token,
-                "tb",
-                "--period",
-                "FY2026-P03",
-                "--branch",
-                branch,
-            ]);
-            assert_eq!(exit, 7, "{refused:?}");
-            assert_eq!(text(data(&refused), "refusal_id"), code, "{refused:?}");
-            assert!(
-                text(data(&refused), "message").contains(reason),
-                "{refused:?}"
-            );
-            assert_eq!(refused.get("book"), Some(&Json::Null), "{refused:?}");
-            assert_eq!(refused.get("coordinate"), Some(&Json::Null), "{refused:?}");
+            for functional in [false, true] {
+                let mut argv = vec![
+                    "--token",
+                    token,
+                    "tb",
+                    "--period",
+                    "FY2026-P03",
+                    "--branch",
+                    branch,
+                ];
+                if functional {
+                    argv.push("--functional");
+                }
+                let (exit, refused) = f.run(&argv);
+                assert_eq!(exit, 7, "{argv:?}: {refused:?}");
+                assert_eq!(text(data(&refused), "refusal_id"), code, "{refused:?}");
+                assert!(
+                    text(data(&refused), "message").contains(reason),
+                    "{refused:?}"
+                );
+                assert_eq!(refused.get("book"), Some(&Json::Null), "{refused:?}");
+                assert_eq!(refused.get("coordinate"), Some(&Json::Null), "{refused:?}");
+            }
         }
     }
     assert_eq!(

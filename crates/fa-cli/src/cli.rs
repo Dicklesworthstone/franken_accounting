@@ -803,6 +803,21 @@ impl BookRef<'_> {
         prepare_native_certificate_history(self, capability, known_at)
     }
 
+    pub(crate) fn functional_trial_balance(
+        &mut self,
+        capability: &Capability,
+        selection: TrialBalanceSelection,
+        known_at: Option<CommitSeq>,
+    ) -> fa::Outcome<fa::FunctionalTrialBalance> {
+        if matches!(self, Self::Scenario { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.functional_trial_balance(&selection, known_at),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::functional_trial_balance(self, capability, selection, known_at)
+    }
+
     fn summary_trial_balance(
         &self,
         principal: VId,

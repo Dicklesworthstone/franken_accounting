@@ -361,6 +361,154 @@ fn retained_spot_rate_values_native_entry_and_functional_activity_after_reopen()
     }
 }
 
+#[test]
+fn functional_branch_reads_preserve_reviewed_fx_and_their_distinct_source_prefixes() {
+    let f = Fixture::new();
+    let rate = f.rate(
+        "branch-spot",
+        "spot_close",
+        "2026-03-05",
+        "11",
+        "10",
+        "HalfEven",
+    );
+    let rate_oid = text(data(&rate), "oid");
+    let original = f.post(&f.intent("branch-original", rate_oid, "SpotClose"));
+    let original_vid = text(data(&original), "vid");
+    let original_entry = f.entry(original_vid);
+    ok(&f.book, &["draft", "new", "fx-review", "--as", "preparer"]);
+    let drafted = ok(
+        &f.book,
+        &[
+            "post",
+            "--intent",
+            &f.intent("branch-draft", rate_oid, "SpotClose"),
+            "--evidence",
+            &f.evidence,
+            "--draft",
+            "fx-review",
+            "--as",
+            "preparer",
+        ],
+    );
+    assert_eq!(text(&drafted, "event"), "draft_planned");
+    let draft_entry = text(data(&drafted), "entry");
+    ok(
+        &f.book,
+        &["scenario", "fork", "fx-case", "--date", "2026-03-05"],
+    );
+    ok(
+        &f.book,
+        &[
+            "post",
+            "--intent",
+            &f.intent("branch-scenario", rate_oid, "SpotClose"),
+            "--evidence",
+            &f.evidence,
+            "--scenario",
+            "fx-case",
+        ],
+    );
+
+    // The draft rehearses against current trunk; the scenario retains its
+    // fork. Neither may revalue its original EUR legs using this later quote.
+    let later_rate = f.rate(
+        "branch-later",
+        "spot_close",
+        "2026-03-05",
+        "9",
+        "1",
+        "HalfEven",
+    );
+    f.post(&f.intent(
+        "branch-later-sale",
+        text(data(&later_rate), "oid"),
+        "SpotClose",
+    ));
+    let before = head(&f.book);
+    for (branch, expected) in [
+        ("draft:fx-review", "1120.00 USD"),
+        ("scenario:fx-case", "220.00 USD"),
+    ] {
+        for selection in [
+            vec!["--period", "FY2026-P03"],
+            vec!["--activity", "--period", "FY2026-P03"],
+            vec!["--as-of", "2026-03-05"],
+            vec!["--fiscal-year", "2026"],
+        ] {
+            let mut args = vec!["tb", "--functional", "--branch", branch];
+            args.extend(selection);
+            let report = ok(&f.book, &args);
+            assert_eq!(text(report.get("coordinate").unwrap(), "branch"), branch);
+            assert_eq!(report.get("certificate"), Some(&Json::Null));
+            assert_eq!(text(data(&report), "base_unit"), "USD");
+            assert_eq!(
+                text(data(&report).get("totals").unwrap(), "debits"),
+                expected
+            );
+            assert_eq!(
+                text(data(&report).get("totals").unwrap(), "credits"),
+                expected
+            );
+            assert_eq!(data(&report).get("balanced"), Some(&Json::Bool(true)));
+            assert_eq!(functional_nets(&report).get("1000"), Some(&expected));
+            assert_eq!(ok(&f.book, &args), report, "fixed review is deterministic");
+            assert_eq!(head(&f.book), before, "review never publishes to trunk");
+        }
+    }
+    let trunk = f.activity();
+    assert_eq!(
+        text(data(&trunk).get("totals").unwrap(), "debits"),
+        "1010.00 USD"
+    );
+    let explicit_trunk = ok(
+        &f.book,
+        &[
+            "tb",
+            "--functional",
+            "--activity",
+            "--period",
+            "FY2026-P03",
+            "--branch",
+            "trunk",
+        ],
+    );
+    assert_eq!(explicit_trunk, trunk);
+    assert_eq!(f.entry(original_vid), original_entry);
+    let absent = ok(&f.book, &["entry", "show", draft_entry]);
+    assert_eq!(data(&absent).get("found"), Some(&Json::Bool(false)));
+    assert_eq!(head(&f.book), before);
+
+    // A scratch coordinate is neither a trunk sequence nor a portable report
+    // certificate. Enabling the fold must retain every branch boundary.
+    let output = f.dir.join("branch-must-not-certify.cert");
+    for branch in ["draft:fx-review", "scenario:fx-case"] {
+        for extra in [
+            vec!["--certify"],
+            vec!["--certificate-out", output.to_str().unwrap()],
+            vec!["--as-known-at", "HEAD"],
+            vec!["--known-at", "1"],
+            vec!["--as-currently-stated"],
+            vec!["--as-originally-reported"],
+        ] {
+            let mut args = vec![
+                "tb",
+                "--functional",
+                "--period",
+                "FY2026-P03",
+                "--branch",
+                branch,
+            ];
+            args.extend(extra);
+            let (status, denied) = run(&f.book, &args, None);
+            assert_eq!(status, 2, "{args:?}: {}", denied.render());
+            assert_eq!(text(&denied, "event"), "error");
+            assert_eq!(head(&f.book), before);
+            assert!(!output.exists());
+        }
+    }
+}
+
 fn settlement_fixture() -> (Fixture, String, String) {
     let f = Fixture::new();
     let chart = f.file(

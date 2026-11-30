@@ -9594,6 +9594,33 @@ impl ReadScope<'_> {
         }))
     }
 
+    /// A functional trial balance over resident, authenticated target history.
+    /// Current authority belongs to this scope's source, including when the
+    /// target is a scenario fork made before the reader's token was issued.
+    /// Like an ordinary functional read, this folds retained base amounts;
+    /// it neither certifies the replay nor supplies new valuation inputs.
+    pub fn functional_trial_balance(
+        &self,
+        selection: &crate::TrialBalanceSelection,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::FunctionalTrialBalance> {
+        if let Err(refusal) = self.admit_current_source()? {
+            return Ok(Err(refusal));
+        }
+        let at = match self.admit_whole_book(known_at)? {
+            Ok(at) => at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let purposes = self.book.purposes();
+        with_store!(&self.book.store, core => core.query(&purposes, |db, book| {
+            crate::certificate::context_at(db, book, at)?;
+            fa_journal::entry_history::verify_entry_history(db, &purposes, book, Some(at))?;
+            crate::functional_trial_balance::report_at_with_context(
+                db, &purposes.query(), book, selection, at,
+            )
+        }))
+    }
+
     /// A complete summary trial balance under this scope's current source
     /// authority. The fold uses only the query target's historical chart and
     /// entries, at the admitted target sequence.
