@@ -818,6 +818,69 @@ impl BookRef<'_> {
         Book::functional_trial_balance(self, capability, selection, known_at)
     }
 
+    fn functional_statement(
+        &mut self,
+        principal: VId,
+        capability: &Capability,
+        selection: StatementSelection,
+        known_at: Option<CommitSeq>,
+    ) -> fa::Outcome<Statement> {
+        if matches!(self, Self::Scenario { .. }) {
+            return match self.read_scope(principal, capability)? {
+                Ok(scope) => scope.functional_statement(&selection, known_at),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::functional_statement(self, principal, capability, selection, known_at)
+    }
+
+    pub(crate) fn active_statement_definition(
+        &self,
+        capability: &Capability,
+        name: &str,
+        day: DateDay,
+        known_at: CommitSeq,
+    ) -> fa::Outcome<Option<fa::statement_definition::ActivatedStatementDefinition>> {
+        if matches!(self, Self::Scenario { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.active_statement_definition(name, day, known_at),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::active_statement_definition(self, capability, name, day, known_at)
+    }
+
+    pub(crate) fn custom_statement(
+        &self,
+        capability: &Capability,
+        selection: fa::CustomStatementSelection,
+        known_at: Option<CommitSeq>,
+    ) -> fa::Outcome<fa::CustomStatementReport> {
+        if matches!(self, Self::Scenario { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.custom_statement(&selection, known_at),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::custom_statement(self, capability, selection, known_at)
+    }
+
+    pub(crate) fn functional_custom_statement(
+        &mut self,
+        capability: &Capability,
+        mut selection: fa::CustomStatementSelection,
+        known_at: Option<CommitSeq>,
+    ) -> fa::Outcome<fa::CustomStatementReport> {
+        if matches!(self, Self::Scenario { .. }) {
+            selection.functional = true;
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.custom_statement(&selection, known_at),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::functional_custom_statement(self, capability, selection, known_at)
+    }
+
     fn summary_trial_balance(
         &self,
         principal: VId,

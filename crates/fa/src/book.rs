@@ -9662,6 +9662,74 @@ impl ReadScope<'_> {
         }))
     }
 
+    /// A built-in functional statement over resident target history. The
+    /// original capability is admitted on its current source, even when the
+    /// target is a scenario that predates the reader's token.
+    pub fn functional_statement(
+        &self,
+        selection: &crate::StatementSelection,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::Statement> {
+        let selection = selection.clone().normalize();
+        if !selection.is_canonical() {
+            return Ok(Err(crate::statements::invalid(
+                "select nonempty, bounded statement periods",
+            )));
+        }
+        let selection = crate::CloseStatementSelection::Functional(selection);
+        match self.close_statement(&selection, known_at)? {
+            Ok(crate::ReportOutput::FunctionalStatement(statement)) => Ok(Ok(*statement)),
+            Ok(_) => Err(KernelError::Corrupt(
+                "a scoped functional statement returned another report family".into(),
+            )
+            .into()),
+            Err(refusal) => Ok(Err(refusal)),
+        }
+    }
+
+    /// An approved native or functional company statement over resident
+    /// target history, under the current source's whole-book read authority.
+    /// This preserves the selected activation and retained valuation evidence;
+    /// it neither certifies the replay nor installs authority in it.
+    pub fn custom_statement(
+        &self,
+        selection: &crate::CustomStatementSelection,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::CustomStatementReport> {
+        let selection = crate::CloseStatementSelection::Custom(selection.clone().normalize());
+        match self.close_statement(&selection, known_at)? {
+            Ok(crate::ReportOutput::CustomStatement(statement)) => Ok(Ok(*statement)),
+            Ok(_) => Err(KernelError::Corrupt(
+                "a scoped company statement returned another report family".into(),
+            )
+            .into()),
+            Err(refusal) => Ok(Err(refusal)),
+        }
+    }
+
+    /// Resolve the target history's approved layout after current-source
+    /// admission. A token issued after a scenario fork does not have to occur
+    /// in that fork's historical authority rows.
+    pub fn active_statement_definition(
+        &self,
+        name: &str,
+        day: DateDay,
+        known_at: CommitSeq,
+    ) -> Outcome<Option<crate::statement_definition::ActivatedStatementDefinition>> {
+        if let Err(refusal) = self.admit_current_source()? {
+            return Ok(Err(refusal));
+        }
+        let at = match self.admit_whole_book(Some(known_at))? {
+            Ok(at) => at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let purposes = self.book.purposes();
+        with_store!(&self.book.store, core => core.query(&purposes, |db, book| {
+            crate::certificate::context_at(db, book, at)?;
+            crate::statement_definition::resolve_at(db, &purposes.query(), book, name, day, at)
+        }))
+    }
+
     /// Evaluate one close-preview question over resident target history.
     /// Current authority always belongs to the source; the selected target
     /// supplies original activation, chart, entry and valuation evidence only.

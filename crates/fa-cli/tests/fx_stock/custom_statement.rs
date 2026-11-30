@@ -234,6 +234,216 @@ fn company_branch_statements_keep_the_fork_layout_and_exact_functional_comparati
 }
 
 #[test]
+fn scenario_statements_use_current_issued_authority_without_changing_the_fork() {
+    let fixture = Fixture::new();
+    fixture.post("reader-january", "2026-01-05", "100.00", 11);
+    fixture.post("reader-february", "2026-02-05", "50.00", 12);
+    for (builtin, name) in [
+        ("balance-sheet", "reader-balance"),
+        ("income-statement", "reader-income"),
+    ] {
+        activate_layout(&fixture, builtin, name, 1, "2026-01-01");
+    }
+    let rate = fixture.rate("reader-scenario", "2026-02-05", 12);
+    ok(
+        &fixture.book,
+        &["scenario", "fork", "issued-reader", "--date", "2026-02-05"],
+    );
+    let intent = fixture.file(
+        "reader-scenario.json",
+        &format!(r#"{{"effective_date":"2026-02-05","idempotency_key":"reader-scenario","legs":[{{"side":"debit","account":"1200","amount":"20.00 EUR"}},{{"side":"credit","account":"4000","amount":"20.00 EUR"}}],"fx":{{"law":"SpotClose","rates":["D:{rate}"]}}}}"#),
+    );
+    ok(
+        &fixture.book,
+        &[
+            "post",
+            "--intent",
+            &intent,
+            "--evidence",
+            &fixture.evidence,
+            "--scenario",
+            "issued-reader",
+        ],
+    );
+    // Trunk advances independently: neither these amounts nor the newer
+    // approved layouts belong to the scenario's financial question.
+    fixture.post("reader-later", "2026-02-05", "30.00", 90);
+    for (builtin, name) in [
+        ("balance-sheet", "reader-balance"),
+        ("income-statement", "reader-income"),
+    ] {
+        activate_layout(&fixture, builtin, name, 2, "2026-01-01");
+    }
+    let mut questions = Vec::new();
+    let mut original_reports = Vec::new();
+    for (builtin, company, line, native, functional_amount) in [
+        (
+            "balance-sheet",
+            "reader-balance",
+            "assets",
+            "170.00 EUR",
+            "194.00 USD",
+        ),
+        (
+            "income-statement",
+            "reader-income",
+            "net_income",
+            "70.00 EUR",
+            "84.00 USD",
+        ),
+    ] {
+        for custom in [false, true] {
+            for functional in [false, true] {
+                let mut args = vec!["statement"];
+                if custom {
+                    args.extend(["custom", "--definition", company]);
+                } else {
+                    args.push(builtin);
+                }
+                args.extend([
+                    "--for",
+                    "FY2026-P02",
+                    "--compare",
+                    "FY2026-P01",
+                    "--branch",
+                    "scenario:issued-reader",
+                ]);
+                if functional {
+                    args.push("--functional");
+                }
+                let reports = ok_many(&fixture.book, &args);
+                let exact = event(&reports, "statement");
+                let (unit, current, prior) = if functional {
+                    ("USD", functional_amount, "110.00 USD")
+                } else {
+                    ("EUR", native, "100.00 EUR")
+                };
+                assert_eq!(
+                    statement_amounts(exact, line, unit),
+                    &[Json::Str(current.into()), Json::Str(prior.into())],
+                );
+                assert_eq!(integer(exact, "definition_version"), 1);
+                questions.push(args);
+                original_reports.push(reports);
+            }
+        }
+    }
+    // This issuance cannot occur in the already fixed scenario prefix.
+    // Keep Produce so a rejected branch certificate cannot be attributed
+    // merely to a missing operation on an otherwise valid reader.
+    let token = fixture.dir.join("scenario-reader.token").display().to_string();
+    let issued = ok(
+        &fixture.book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "scenario-statement-reader",
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--op",
+            "produce",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+            "--grant",
+            "produce",
+            "--book-scope",
+            "--out",
+            &token,
+        ],
+    );
+    let before = head(&fixture.book);
+    for (question, original) in questions.iter().zip(&original_reports) {
+        let mut args = vec!["--token", token.as_str()];
+        args.extend(question.iter().copied());
+        let reports = ok_many(&fixture.book, &args);
+        assert_eq!(reports.len(), original.len());
+        for (report, original) in reports.iter().zip(original) {
+            assert_eq!(data(report), data(original), "{args:?}");
+            assert_eq!(report.get("coordinate"), original.get("coordinate"));
+            assert_eq!(report.get("certificate"), Some(&Json::Null));
+            assert_eq!(
+                text(report.get("coordinate").unwrap(), "branch"),
+                "scenario:issued-reader",
+            );
+        }
+    }
+    assert_eq!(
+        head(&fixture.book),
+        before + access_events_since(&fixture.book, before),
+        "only the source's access log may advance during branch reads",
+    );
+    let certificate = fixture.dir.join("scenario-reader.cert").display().to_string();
+    for extra in [
+        vec!["--certify"],
+        vec!["--certificate-out", certificate.as_str()],
+    ] {
+        let mut args = vec!["--token", token.as_str()];
+        args.extend(questions.last().unwrap().iter().copied());
+        args.extend(extra);
+        let (status, refused) = run(&fixture.book, &args);
+        assert_eq!(status, 2, "{args:?}: {}", refused.render());
+        assert_eq!(text(&refused, "event"), "error");
+        assert!(!Path::new(&certificate).exists());
+    }
+
+    let scoped = fixture.dir.join("scenario-scoped.token").display().to_string();
+    ok(
+        &fixture.book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "scenario-scoped-reader",
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+            "--account",
+            "1200",
+            "--out",
+            &scoped,
+        ],
+    );
+    for question in &questions {
+        let mut args = vec!["--token", scoped.as_str()];
+        args.extend(question.iter().copied());
+        let (status, refused) = run(&fixture.book, &args);
+        assert_eq!(status, 7, "{args:?}: {}", refused.render());
+        assert_eq!(refused.get("book"), Some(&Json::Null));
+        assert_eq!(refused.get("coordinate"), Some(&Json::Null));
+    }
+    ok(
+        &fixture.book,
+        &[
+            "capability",
+            "revoke",
+            "--commitment",
+            text(data(&issued), "commitment"),
+            "--grant",
+            "issue_capability",
+        ],
+    );
+    // Historical replay never resurrects a reader revoked on current trunk.
+    for question in &questions {
+        let mut args = vec!["--token", token.as_str()];
+        args.extend(question.iter().copied());
+        let (status, refused) = run(&fixture.book, &args);
+        assert_eq!(status, 7, "{args:?}: {}", refused.render());
+        assert_eq!(refused.get("book"), Some(&Json::Null));
+        assert_eq!(refused.get("coordinate"), Some(&Json::Null));
+    }
+}
+
+#[test]
 fn functional_company_statements_keep_carrying_values_rounding_and_cold_replay() {
     let seed = 0xb7;
     let fixture = Fixture::create(Some(seed));

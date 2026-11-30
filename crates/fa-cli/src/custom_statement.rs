@@ -10,7 +10,7 @@ use fa_time::DateDay;
 use fgdb_types::{CommitSeq, VId};
 
 use crate::args::Args;
-use crate::cli::{Ctx, Fail, hex, known_at_read_flag, parse_vid, usage};
+use crate::cli::{BookRef, Ctx, Fail, hex, known_at_read_flag, parse_vid, usage};
 use crate::json::{Json, obj, s};
 
 const DEFINE: &str = "fa statement define --file layout.toml --from 2026-01-01 --key layout-v1 --plan-out layout.plan";
@@ -250,7 +250,7 @@ fn activate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 /// Report, trace and comparative columns share this exact selection; later
 /// activations cannot silently change the question midway through a trace.
 fn active_selection(
-    book: &Book,
+    book: &BookRef<'_>,
     who: VId,
     capability: &Capability,
     args: &Args,
@@ -468,7 +468,7 @@ fn report(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if let Some(source) = &source {
         known_at = Some(source.known_at);
     }
-    crate::cli::prepare_native_certificate_history(&mut book, &cap, known_at)?;
+    book.prepare_native_certificate_history(&cap, known_at)?;
     let at = known_at.unwrap_or(book.head()?);
     book.read_scope(who, &cap)??.admit_whole_book(Some(at))??;
     let selection = if let Some(source) = &source {
