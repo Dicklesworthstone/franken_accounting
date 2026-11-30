@@ -12,6 +12,9 @@ use fa_journal::issuance::IssuanceRecord;
 use fa_journal::refusal::code;
 use fa_journal::{IssuedTo, PostRequest};
 
+#[path = "issued_statement_package.rs"]
+mod package;
+
 fn post(f: &mut Fixture, key: &[u8], debit: &str, credit: &str, amount: i128) {
     let book_id = f.book.context().book_id;
     let legs = vec![

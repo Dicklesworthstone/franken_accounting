@@ -799,6 +799,24 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    /// Every approved company layout active at one recorded/effective
+    /// coordinate, after current whole-book read admission. The returned
+    /// versions are fully authenticated, just like an explicitly named layout.
+    pub fn active_statement_definitions(
+        &self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        day: DateDay,
+        at: CommitSeq,
+    ) -> Outcome<Vec<ActivatedStatementDefinition>> {
+        self.query(cx, |db, book| {
+            if let Err(refusal) = admit_read(db, book, capability, at)? {
+                return Ok(Err(refusal));
+            }
+            all_active_at(db, &cx.query(), book, day, at)
+        })
+    }
+
     pub fn plan_statement_definition(
         &self,
         cx: &PurposeContexts,

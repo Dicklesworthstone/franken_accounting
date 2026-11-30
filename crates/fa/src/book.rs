@@ -5840,6 +5840,19 @@ impl Book {
         ))
     }
 
+    /// Enumerate every approved company layout at an admitted historical
+    /// coordinate, ordered by name and bound to its immutable activation.
+    pub fn active_statement_definitions(
+        &self,
+        capability: &fa_policy::Capability,
+        day: DateDay,
+        known_at: CommitSeq,
+    ) -> Outcome<Vec<crate::statement_definition::ActivatedStatementDefinition>> {
+        with_store!(&self.store, core => core.active_statement_definitions(
+            &self.purposes(), capability, day, known_at,
+        ))
+    }
+
     /// Admit cash-policy input reads or publication under the same native
     /// authority law as preparation and activation.
     pub fn admit_cash_flow_policy(

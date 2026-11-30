@@ -508,6 +508,58 @@ impl Book {
         transition: PeriodTransition,
         description: &str,
     ) -> Outcome<CloseRunView> {
+        self.start_selected_statement_package_close(
+            capability,
+            name,
+            period,
+            audience,
+            transition,
+            description,
+            false,
+        )
+    }
+
+    /// Require the built-in balance sheet and income statement together with
+    /// every approved company layout active on the period's final day. Every
+    /// selected layout needs a current issued certificate for this audience,
+    /// with the same primary period, comparative columns and valuation basis.
+    /// Missing or stale statements refuse before any close run is created.
+    ///
+    /// A retry resolves the active inventory at the run's original opening;
+    /// later activations and issuances never replace its immutable task graph.
+    /// Those later changes still undergo the ordinary source-currentness checks
+    /// before a task or the terminal period transition can execute.
+    pub fn start_statement_package_close_with_active_definitions(
+        &mut self,
+        capability: Capability,
+        name: &str,
+        period: &str,
+        audience: fa_journal::IssuedTo,
+        transition: PeriodTransition,
+        description: &str,
+    ) -> Outcome<CloseRunView> {
+        self.start_selected_statement_package_close(
+            capability,
+            name,
+            period,
+            audience,
+            transition,
+            description,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_selected_statement_package_close(
+        &mut self,
+        capability: Capability,
+        name: &str,
+        period: &str,
+        audience: fa_journal::IssuedTo,
+        transition: PeriodTransition,
+        description: &str,
+        include_active_definitions: bool,
+    ) -> Outcome<CloseRunView> {
         if let Err(refusal) = admit_execution(self, &capability)? {
             return Ok(Err(refusal));
         }
@@ -515,16 +567,74 @@ impl Book {
             Ok(view) => view.map(|view| view.opened_at),
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let issuances = self.statement_issuances(Some(period))?;
-        let mut columns = None;
-        let mut tasks = Vec::with_capacity(3);
-        let mut prerequisites = Vec::with_capacity(2);
+        let mut definitions = Vec::new();
         for id in ["balance-sheet", "income-statement"] {
             let definition = crate::StatementDefinition::embedded(id)
                 .map_err(|error| corrupt(&error.to_string()))?;
             let digest = definition
                 .digest()
                 .map_err(|error| corrupt(&error.to_string()))?;
+            definitions.push((id.to_string(), id.to_string(), digest, None));
+        }
+        if include_active_definitions {
+            let at = match original {
+                Some(opened_at) => fgdb_types::CommitSeq(
+                    opened_at
+                        .0
+                        .checked_sub(1)
+                        .ok_or_else(|| corrupt("close opening has no preceding prefix"))?,
+                ),
+                None => self.head()?,
+            };
+            let selected_period = {
+                let scope = match self.read_scope(capability.holder(), &capability)? {
+                    Ok(scope) => scope,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                match scope.period_at(period, Some(at))? {
+                    Ok(Some(period)) => period,
+                    Ok(None) => {
+                        return Ok(Err(invalid(
+                            "the statement package selects no declared period at its original prefix",
+                        )));
+                    }
+                    Err(refusal) => return Ok(Err(refusal)),
+                }
+            };
+            let last_day = selected_period
+                .end
+                .pred()
+                .map_err(|error| corrupt(&error.to_string()))?;
+            let active = match self.active_statement_definitions(&capability, last_day, at)? {
+                Ok(active) => active,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            if active.len() > fa_journal::close_run::MAX_TASKS.saturating_sub(3) {
+                return Ok(Err(invalid(format!(
+                    "the complete statement package needs {} tasks, exceeding max_close_run_tasks={}; no active definition was omitted",
+                    active.len().saturating_add(3),
+                    fa_journal::close_run::MAX_TASKS,
+                ))));
+            }
+            for active in active {
+                let digest = active
+                    .definition
+                    .digest()
+                    .map_err(|error| corrupt(&error.to_string()))?
+                    .0;
+                definitions.push((
+                    format!("definition:{}", active.definition.name),
+                    active.definition.name,
+                    digest,
+                    Some((active.activation, active.recorded_at)),
+                ));
+            }
+        }
+        let issuances = self.statement_issuances(Some(period))?;
+        let mut columns = None;
+        let mut tasks = Vec::with_capacity(definitions.len() + 1);
+        let mut prerequisites = Vec::with_capacity(definitions.len());
+        for (task_id, id, digest, activation) in definitions {
             let Some(record) = issuances.iter().rev().find(|record| {
                 original.is_none_or(|at| record.recorded_at < at)
                     && record.issuance.issued_to == audience
@@ -537,8 +647,8 @@ impl Book {
                         "the {period} statement package lacks an issued {id} for {}",
                         audience.name()
                     ),
-                    "plan §7.5 / §12.5 (a close package requires both issued statements for the selected audience)",
-                    "certify and issue each missing statement for this period and audience, then start the close",
+                    "plan §7.5 / §12.1 / §12.5 (a close package requires each selected definition's issued statement for the selected audience)",
+                    "certify and issue each missing statement's selected active version for this period and audience, then start the close",
                 )));
             };
             let certificate =
@@ -546,18 +656,31 @@ impl Book {
                     Ok(certificate) => certificate,
                     Err(refusal) => return Ok(Err(refusal)),
                 };
-            let (selection, functional) = match certificate.selection {
-                crate::ReportSelection::Statement(selection) => (selection, false),
-                crate::ReportSelection::FunctionalStatement(selection) => (selection, true),
+            let (periods, comparative, functional) = match (certificate.selection, activation) {
+                (crate::ReportSelection::Statement(selection), None) => {
+                    (selection.periods, selection.comparative, false)
+                }
+                (crate::ReportSelection::FunctionalStatement(selection), None) => {
+                    (selection.periods, selection.comparative, true)
+                }
+                (crate::ReportSelection::CustomStatement(selection), Some((vid, at)))
+                    if selection.activation == vid && selection.activated_at == at =>
+                {
+                    (
+                        selection.periods,
+                        selection.comparative,
+                        selection.functional,
+                    )
+                }
                 _ => {
                     return Err(corrupt(
-                        "built-in statement issuance has a different retained report family",
+                        "statement package issuance has a different retained family or approved activation",
                     ));
                 }
             };
-            let current_columns = (functional, selection.comparative);
-            if selection.periods.len() != 1
-                || selection.periods[0] != period
+            let current_columns = (functional, comparative);
+            if periods.len() != 1
+                || periods[0] != period
                 || columns
                     .as_ref()
                     .is_some_and(|previous| previous != &current_columns)
@@ -567,13 +690,13 @@ impl Book {
                     fa_journal::exit::REFUSAL,
                     "the issued close statements have incompatible primary periods, comparative periods or valuation bases",
                     "plan §7.5 / §12.5 (the close package reports one common period on a consistent basis)",
-                    "issue the balance sheet and income statement for the same single period, audience, comparative periods and valuation basis",
+                    "issue every selected statement for the same single period, audience, comparative periods and valuation basis",
                 )));
             }
             columns = Some(current_columns);
-            prerequisites.push(id.to_string());
+            prerequisites.push(task_id.clone());
             tasks.push(ReviewedCloseTask {
-                id: id.to_string(),
+                id: task_id,
                 depends_on: Vec::new(),
                 action: ReviewedCloseAction::RequireCurrentStatementIssuance {
                     ordinal: record.issuance.ordinal,

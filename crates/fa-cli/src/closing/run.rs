@@ -52,7 +52,11 @@ fn task_input(files: &Files, input: &str) -> Result<String, Fail> {
 
 enum CloseChecklist {
     Explicit(Vec<ReviewedCloseTask>),
-    StatementPackage(fa_journal::IssuedTo, PeriodTransition),
+    StatementPackage {
+        audience: fa_journal::IssuedTo,
+        transition: PeriodTransition,
+        include_active_definitions: bool,
+    },
 }
 
 fn parse_transition(value: &str) -> Result<PeriodTransition, Fail> {
@@ -74,9 +78,14 @@ fn checklist(text: &str) -> Result<CloseChecklist, Fail> {
     let value = crate::json::parse(text)
         .map_err(|error| usage(format!("invalid close task JSON: {error}"), EXAMPLE))?;
     if let Json::Obj(fields) = &value {
-        if fields.len() != 2 {
+        if fields.iter().any(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "statement_package" | "transition" | "include_active_definitions"
+            )
+        }) {
             return Err(usage(
-                "a statement package requires exactly statement_package and transition",
+                "a statement package accepts statement_package, transition and optional include_active_definitions",
                 EXAMPLE,
             ));
         }
@@ -99,10 +108,21 @@ fn checklist(text: &str) -> Result<CloseChecklist, Fail> {
                     EXAMPLE,
                 )
             })?;
-        return Ok(CloseChecklist::StatementPackage(
+        let include_active_definitions = match value.get("include_active_definitions") {
+            None => false,
+            Some(Json::Bool(include)) => *include,
+            Some(_) => {
+                return Err(usage(
+                    "include_active_definitions must be true or false",
+                    EXAMPLE,
+                ));
+            }
+        };
+        return Ok(CloseChecklist::StatementPackage {
             audience,
-            parse_transition(transition)?,
-        ));
+            transition: parse_transition(transition)?,
+            include_active_definitions,
+        });
     }
     let rows = value
         .as_arr()
@@ -483,15 +503,31 @@ pub(super) fn start(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         CloseChecklist::Explicit(tasks) => {
             book.start_close_run(capability, name, period, tasks, description)??
         }
-        CloseChecklist::StatementPackage(audience, transition) => book
-            .start_statement_package_close(
-                capability,
-                name,
-                period,
-                audience,
-                transition,
-                description,
-            )??,
+        CloseChecklist::StatementPackage {
+            audience,
+            transition,
+            include_active_definitions,
+        } => {
+            if include_active_definitions {
+                book.start_statement_package_close_with_active_definitions(
+                    capability,
+                    name,
+                    period,
+                    audience,
+                    transition,
+                    description,
+                )??
+            } else {
+                book.start_statement_package_close(
+                    capability,
+                    name,
+                    period,
+                    audience,
+                    transition,
+                    description,
+                )??
+            }
+        }
     };
     ctx.out.at_book(&book)?;
     ctx.out.effective(format!("period:{}", view.body.period));
@@ -983,16 +1019,30 @@ mod tests {
     fn statement_package_requires_an_audience_and_one_terminal_transition() {
         assert!(matches!(
             checklist(r#"{"statement_package":"auditor","transition":"lock"}"#),
-            Ok(CloseChecklist::StatementPackage(
-                fa_journal::IssuedTo::Auditor,
-                PeriodTransition::Lock
-            ))
+            Ok(CloseChecklist::StatementPackage {
+                audience: fa_journal::IssuedTo::Auditor,
+                transition: PeriodTransition::Lock,
+                include_active_definitions: false,
+            })
+        ));
+        assert!(matches!(
+            checklist(
+                r#"{"statement_package":"auditor","transition":"lock","include_active_definitions":true}"#
+            ),
+            Ok(CloseChecklist::StatementPackage {
+                audience: fa_journal::IssuedTo::Auditor,
+                transition: PeriodTransition::Lock,
+                include_active_definitions: true,
+            })
         ));
         for text in [
             r#"{"statement_package":"auditor"}"#,
             r#"{"statement_package":"unknown","transition":"close"}"#,
             r#"{"statement_package":"auditor","transition":"open"}"#,
             r#"{"statement_package":"auditor","transition":"close","skip":"income-statement"}"#,
+            r#"{"statement_package":"auditor","transition":"close","include_active_definitions":"true"}"#,
+            r#"{"statement_package":"auditor","transition":"close","include_active_definitions":null}"#,
+            r#"{"statement_package":"auditor","transition":"close","include_active_definitions":1}"#,
         ] {
             assert!(checklist(text).is_err());
         }

@@ -98,6 +98,172 @@ fn close_start_resolves_an_inline_statement_package_against_the_book() {
 }
 
 #[test]
+fn close_statement_package_includes_approved_company_layouts_through_the_binary() {
+    let f = Fixture::new(false);
+    let mut definition = fa::CustomStatementDefinition::from_builtin(
+        &fa::StatementDefinition::embedded("income-statement").unwrap(),
+    );
+    definition.name = "company-income".into();
+    definition.title = "Company income package".into();
+    let source = write(
+        &f.dir,
+        "company-income.toml",
+        &definition.to_toml().unwrap(),
+    );
+    let definition_plan = f.dir.join("company-definition.plan").display().to_string();
+    let plan = ok(
+        &f.book,
+        &[
+            "statement",
+            "define",
+            "--file",
+            &source,
+            "--from",
+            "2026-01-01",
+            "--key",
+            "company-definition",
+            "--plan-out",
+            &definition_plan,
+        ],
+    );
+    let approve = |who: &str, digest: &str| {
+        let approved = ok(&f.book, &["approve", "--proposal", digest, "--as", who]);
+        text(&approved, "approval_vid").to_string()
+    };
+    let digest = text(&plan, "proposal_digest");
+    let first = approve("package-layout-controller-a", digest);
+    let second = approve("package-layout-controller-b", digest);
+    ok(
+        &f.book,
+        &[
+            "statement",
+            "activate",
+            "--plan",
+            &definition_plan,
+            "--approval",
+            &first,
+            "--approval",
+            &second,
+        ],
+    );
+    f.post("company-package-sale", "1000", "4000", "123.45");
+
+    let issue = |name: &str| {
+        let mut args = vec!["statement"];
+        if name == "company-income" {
+            args.extend(["custom", "--definition", name]);
+        } else {
+            args.push(name);
+        }
+        args.extend(["--for", PERIOD, "--certify"]);
+        let events = close_events(&f, &args);
+        let certificate = events
+            .iter()
+            .find(|event| text(event, "event") == "report_certificate")
+            .unwrap();
+        let digest = text(certificate, "oid");
+        let plan = ok(
+            &f.book,
+            &[
+                "statement",
+                "issue",
+                "--certificate",
+                digest,
+                "--issued-to",
+                "auditor",
+                "--dry-run",
+                "--as",
+                CONTROLLER,
+            ],
+        );
+        let plan_file = write(&f.dir, &format!("issue-{name}.plan"), text(&plan, "bytes"));
+        let approval = approve(
+            "package-issuance-controller",
+            text(&plan, "proposal_digest"),
+        );
+        ok(
+            &f.book,
+            &[
+                "statement",
+                "issue",
+                "--plan",
+                &plan_file,
+                "--approval",
+                &approval,
+                "--as",
+                CONTROLLER,
+            ],
+        );
+    };
+    issue("balance-sheet");
+    issue("income-statement");
+    let start = [
+        "close",
+        "start",
+        "--run",
+        "company-package",
+        "--period",
+        PERIOD,
+        "--tasks",
+        r#"{"statement_package":"auditor","transition":"close","include_active_definitions":true}"#,
+        "--as",
+        CONTROLLER,
+    ];
+    let before = head(&f.book);
+    let (exit, refusal) = run(&f.book, &start);
+    assert_eq!(exit, 3, "{}", refusal.render());
+    assert!(refusal.render().contains("FA-REF-173"));
+    assert!(refusal.render().contains("company-income"));
+    assert_eq!(head(&f.book), before);
+
+    issue("company-income");
+    let opened = ok(&f.book, &start);
+    let original = get(&opened, "run").clone();
+    assert_eq!(get(&original, "tasks").as_arr().unwrap().len(), 4);
+    let selected = task(&original, "definition:company-income");
+    assert_eq!(text(selected, "kind"), "require-current-statement-issuance");
+    assert_eq!(integer(selected, "issuance_ordinal"), 3);
+    assert_eq!(
+        get(task(&original, "finish"), "depends_on"),
+        &Json::Arr(
+            [
+                "balance-sheet",
+                "definition:company-income",
+                "income-statement"
+            ]
+            .into_iter()
+            .map(|s| Json::Str(s.into()))
+            .collect()
+        ),
+    );
+    let review = combined_certificate(&f, "company-package");
+    close_events(
+        &f,
+        &[
+            "close",
+            "run",
+            "--run",
+            "company-package",
+            "--rehearsal",
+            &review,
+            "--as",
+            CONTROLLER,
+            "--yes",
+        ],
+    );
+    let progress = status(&f, "company-package");
+    assert_ne!(
+        get(task(&progress, "definition:company-income"), "completion"),
+        &Json::Null
+    );
+    assert_eq!(get(task(&progress, "finish"), "completion"), &Json::Null);
+    let before = head(&f.book);
+    let retried = ok(&f.book, &start);
+    assert_eq!(get(get(&retried, "run"), "tasks"), get(&progress, "tasks"));
+    assert_eq!(head(&f.book), before);
+}
+
+#[test]
 fn close_run_resumes_real_draft_tasks_then_closes_and_independently_locks_the_period() {
     let f = Fixture::new(false);
     f.post("source-sale", "1000", "4000", "100.00");
