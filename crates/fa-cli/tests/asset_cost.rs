@@ -1589,6 +1589,20 @@ fn close_stages_shared_acquisition_schedules_in_separate_drafts() {
     let before = head(&f.book);
     let absent = stage("press", "00000000000000000000000000000000", "", 2);
     assert!(absent.render().contains("has no due charge at that prefix"));
+    let unused = call(
+        &f.book,
+        "refuse the staging selector on the discovery command",
+        &[
+            "close",
+            "dry-run",
+            "--period",
+            FIRST,
+            "--schedule-entry",
+            text(&charges[0], "schedule_entry"),
+        ],
+        2,
+    );
+    assert!(text(data(&unused), "message").contains("--schedule-entry is not used"));
     assert_eq!(head(&f.book), before);
     let mut expected = Vec::new();
     for (name, amount) in [("press", "33.33 USD"), ("mill", "30.00 USD")] {

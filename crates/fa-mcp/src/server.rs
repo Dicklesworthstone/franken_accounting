@@ -1262,12 +1262,8 @@ impl VerbTool {
     #[must_use]
     pub fn new(adapter: Arc<Adapter>, spec: ToolSpec) -> Self {
         let reg = adapter.reg;
-        // The close verb also owns mutations, but its routes tool only reads.
-        // Keep the exception exact so a mixed or future closing tool cannot
-        // inherit read-only annotations for a write operation.
-        let reads_closing_routes =
-            spec.verb == "close" && matches!(spec.subcommands.as_slice(), [sub] if sub == "routes");
-        let writes = reg.verb(&spec.verb).is_some_and(|v| v.writes) && !reads_closing_routes;
+        let writes = reg.verb(&spec.verb).is_some_and(|v| v.writes)
+            && !crate::detect::reads_close_metadata(&spec);
         let mut description = spec.description(&adapter.mcp, reg);
         description.push_str(&spec.launch_admission_note(reg, &adapter.authority));
         let definition = Tool {

@@ -678,15 +678,15 @@ fn read_scoped_row<V: Vfs + Clone>(
     Ok(Ok(cert))
 }
 
-/// Read a retained [`crate::ScopedPeriodActivityCertificate`] by digest.
+/// Read a retained [`crate::ScopedPeriodActivityCertificate`] by digest at `at`.
 pub(crate) fn read_scoped_period_activity<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &QueryCx,
     book: &BookContext,
     digest: &[u8; 32],
+    at: CommitSeq,
 ) -> Outcome<crate::ScopedPeriodActivityCertificate> {
     cx.checkpoint().map_err(BookError::Context)?;
-    let at = db.frontier().map_err(KernelError::from)?;
     let vid = certificate_vid(book.book_id, digest);
     let Some(row) = db
         .vertex_at(vid, at)

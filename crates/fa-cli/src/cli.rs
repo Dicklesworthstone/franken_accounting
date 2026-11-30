@@ -2148,7 +2148,12 @@ fn access_record(
                 && matches!(
                     args.positional.get(1).map(String::as_str),
                     Some("match" | "status" | "history" | "reconciliation")
-                )));
+                ))
+            || (verb == "close"
+                && args
+                    .positional
+                    .get(1)
+                    .is_some_and(|sub| sub == "bank-coverage")));
     let plan_delivery = period_plan_only(verb, args) || post_plan_only(verb, args);
     if !(read_only || ordinary_read || protected_read || reconciliation_read || plan_delivery) {
         return Ok(None);
@@ -14019,6 +14024,21 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let is_scenario_branch = args
         .flag("--branch")
         .is_some_and(|branch| branch != "trunk");
+    // Account-subtree capabilities serve certified and uncertified period
+    // activity over their projected account reach without loading unrelated
+    // entries (plan §14.2, FA-INV-10.whole-entry, bead fa-0x0.1). Stock reads,
+    // summaries, branches, restatement views, and document renders keep their
+    // existing whole-book fail-closed gates.
+    if read_cap.accounts().is_some()
+        && args.switch("--activity")
+        && !args.switch("--summary")
+        && !is_scenario_branch
+        && view.is_none()
+        && render.is_none()
+        && as_of_day.is_none()
+    {
+        return tb_scoped_activity_cmd(ctx, args, who, &read_cap, certify_cap.as_ref());
+    }
     let mut resolved_coordinate = None;
     // A trial balance stamps its admitted report prefix. Opening at HEAD
     // would expose that frontier in refusals and discard resolved TimeEvidence.
@@ -14297,6 +14317,158 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     if let (Some(request), Some(rendering)) = (render.as_ref(), rendering) {
         emit_rendering(out, request, rendering);
+    }
+    Ok(())
+}
+
+fn tb_scoped_activity_cmd(
+    ctx: &mut Ctx<'_>,
+    args: &Args,
+    who: VId,
+    read_cap: &Capability,
+    certify_cap: Option<&Capability>,
+) -> Result<(), Fail> {
+    let flag = if args.flag("--known-at").is_some() {
+        "--known-at"
+    } else {
+        "--as-known-at"
+    };
+    if args.flag_all("--as-known-at").len() + args.flag_all("--known-at").len() > 1 {
+        return Err(usage(
+            format!("{flag} may be supplied only once; --known-at and --as-known-at are aliases"),
+            format!("{flag} HEAD or <u64 commit sequence>"),
+        ));
+    }
+    let (known_at, requested_instant) = match args.flag(flag) {
+        None | Some("HEAD") => (None, false),
+        Some(value) if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {
+            let sequence = value.parse::<u64>().map_err(|_| {
+                usage(
+                    format!("{flag} commit sequence exceeds u64"),
+                    format!("{flag} HEAD or an existing unsigned commit sequence"),
+                )
+            })?;
+            (Some(CommitSeq(sequence)), false)
+        }
+        Some(value) => {
+            fa_time::UtcInstant::parse(value).map_err(|error| {
+                usage(
+                    format!("invalid {flag} selector: {error}"),
+                    format!("{flag} HEAD or <u64 commit sequence>"),
+                )
+            })?;
+            (None, true)
+        }
+    };
+    let files = &ctx.files;
+    let mut computed: Option<(
+        fa_registers::ScopedPeriodActivity,
+        Option<fa::ScopedPeriodActivityCertificate>,
+    )> = None;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        if requested_instant {
+            let active_cap = certify_cap.unwrap_or(read_cap);
+            fa_policy::admit_read(active_cap, who, book.context().book_id)
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            book.admit_current(active_cap)??;
+            let denial = fa_policy::reach(active_cap, &fa_policy::Reach::whole_book(true), None)
+                .err()
+                .unwrap_or_else(|| fa_policy::denial::Denial::OutOfScope {
+                    caveat: "accounts",
+                    value: "resolving a known-at instant requires whole-book authority".into(),
+                });
+            return Err(Fail::Refusal(fa_journal::policy::refusal(&denial)));
+        }
+        let periods = if let Some(fy) = args.flag("--fiscal-year") {
+            let year: i32 = fy
+                .parse()
+                .map_err(|_| usage("--fiscal-year must be a year", "--fiscal-year 2026"))?;
+            book.context()
+                .calendar
+                .periods_for_year(year)
+                .map_err(|error| {
+                    usage(
+                        format!("cannot resolve fiscal year {year}: {error}"),
+                        "select a valid fiscal year",
+                    )
+                })?
+                .into_iter()
+                .map(|p| p.code)
+                .collect()
+        } else {
+            let mut periods: Vec<String> = args
+                .flag_all("--period")
+                .iter()
+                .map(|p| (*p).to_string())
+                .collect();
+            periods.sort();
+            periods.dedup();
+            periods
+        };
+        if let Some(cap) = certify_cap {
+            let certified = book.certify_scoped_period_activity(who, cap, &periods, known_at)??;
+            if let Some(path) = args.flag("--certificate-out") {
+                if path.is_empty() || path == "-" {
+                    return Err(usage(
+                        "--certificate-out names a new file; - is not an output file",
+                        "use --certify to receive the complete certificate as hex on stdout",
+                    ));
+                }
+                let target = files.resolve(path);
+                if std::fs::symlink_metadata(&target).is_ok() {
+                    return Err(usage(
+                        format!("certificate output {path} already exists"),
+                        "choose a new --certificate-out path; an existing file is never overwritten",
+                    ));
+                }
+                if !target
+                    .parent()
+                    .is_some_and(|dir| dir.as_os_str().is_empty() || dir.is_dir())
+                {
+                    return Err(usage(
+                        format!("the directory of certificate output {path} does not exist"),
+                        "create the directory first, or choose a --certificate-out path in an existing one",
+                    ));
+                }
+            }
+            computed = Some((certified.report, Some(certified.certificate)));
+        } else {
+            let report = book.scoped_period_activity(who, read_cap, &periods, known_at)??;
+            computed = Some((report, None));
+        }
+        Ok(())
+    })?;
+    let Some((report, certificate)) = computed else {
+        return Err(Fail::Internal(
+            "admitted scoped period-activity read produced no report".into(),
+        ));
+    };
+    ctx.out.at_prefix(&book, report.subtree.known_at);
+    if let (Some(cert), Some(cap)) = (certificate, certify_cap) {
+        let (bytes, retained) = notary::retain_scoped_period_activity_certificate(
+            &mut book, &ctx.files, args, &cert, cap,
+        )?;
+        let digest = hex(&cert.digest);
+        render_scoped_trial_balance(
+            &ctx.out,
+            &book,
+            &report,
+            &cert.scope_commitment,
+            Some(&digest),
+        )?;
+        notary::emit_scoped_period_activity_certificate(&ctx.out, args, &cert, &bytes, &retained);
+    } else {
+        let visible_accounts = report.subtree.account_vids();
+        let scope_commitment = fa::scoped_activity::compute_scope_commitment(
+            book.context().book_id,
+            report.subtree.known_at,
+            report.subtree.chart_epoch,
+            &report.trial_balance.periods,
+            &report.subtree.roots,
+            &visible_accounts,
+            &report.subtree.subtree_digest,
+        )?;
+        render_scoped_trial_balance(&ctx.out, &book, &report, &scope_commitment, None)?;
     }
     Ok(())
 }
@@ -16519,6 +16691,35 @@ pub(crate) fn render_trial_balance(
     )
 }
 
+/// Render an account-subtree period-activity fold (bead fa-0x0.1), explicitly
+/// distinguishing it from a whole-book trial balance in both robot and human
+/// output while exposing zero mixed-scope entry identities or sibling accounts.
+pub(crate) fn render_scoped_trial_balance(
+    out: &Out,
+    book: &Book,
+    report: &fa_registers::ScopedPeriodActivity,
+    scope_commitment: &[u8; 32],
+    certificate: Option<&str>,
+) -> Result<(), Fail> {
+    let selection = TrialBalanceSelection::Activity(report.trial_balance.periods.clone());
+    let served = fa_registers::Served::Literal(format!(
+        "account-subtree scoped period activity (not whole-book); roots: {}; chart_epoch: {}; scope_commitment: {}",
+        report.subtree.roots.join(","),
+        report.subtree.chart_epoch.0,
+        hex(scope_commitment),
+    ));
+    render_trial_balance_inner(
+        out,
+        &book.context().units,
+        &report.trial_balance,
+        &selection,
+        certificate,
+        Some(&served),
+        None,
+        Some((&report.subtree, scope_commitment)),
+    )
+}
+
 /// How a selected-prefix read was answered (`tb_served`, plan §17): maintained cells
 /// at their cursors plus the exact tail, or the literal journal fold and why.
 fn served_json(served: &fa_registers::Served) -> Json {
@@ -16604,6 +16805,29 @@ fn render_trial_balance_filtered(
     served: Option<&fa_registers::Served>,
     dimension: Option<&TbDimension<'_>>,
 ) -> Result<(), Fail> {
+    render_trial_balance_inner(
+        out,
+        units,
+        tb,
+        selection,
+        certificate,
+        served,
+        dimension,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_trial_balance_inner(
+    out: &Out,
+    units: &fa_money::UnitRegistry,
+    tb: &fa_registers::TrialBalance,
+    selection: &TrialBalanceSelection,
+    certificate: Option<&str>,
+    served: Option<&fa_registers::Served>,
+    dimension: Option<&TbDimension<'_>>,
+    scoped: Option<(&fa_registers::ResolvedAccountSubtree, &[u8; 32])>,
+) -> Result<(), Fail> {
     validate_trial_balance_units(tb, units)?;
     let periods: &[String] = match selection {
         TrialBalanceSelection::Periods(periods) | TrialBalanceSelection::Activity(periods) => {
@@ -16675,7 +16899,16 @@ fn render_trial_balance_filtered(
                     tb.effective_through.map_or(Json::Null, |d| s(d.render())),
                 ),
                 ("activity", Json::Bool(tb.activity)),
-                ("mode", s(if tb.activity { "activity" } else { "stock" })),
+                (
+                    "mode",
+                    s(if scoped.is_some() {
+                        "scoped_activity"
+                    } else if tb.activity {
+                        "activity"
+                    } else {
+                        "stock"
+                    }),
+                ),
                 ("rows", Json::Arr(rows)),
                 ("unit_totals", Json::Arr(totals)),
                 ("pending_unit_totals", Json::Arr(pending_totals)),
@@ -16699,7 +16932,16 @@ fn render_trial_balance_filtered(
             certificate,
         );
     } else {
-        if let Some(day) = tb.effective_through {
+        if let Some((subtree, scope_commitment)) = scoped {
+            out.line(format!(
+                "scoped period activity (not whole-book) · roots: {} · chart epoch {} · {} · known at {} · scope {}",
+                subtree.roots.join(", "),
+                subtree.chart_epoch.0,
+                periods.join(", "),
+                tb.known_at.0,
+                hex(scope_commitment),
+            ));
+        } else if let Some(day) = tb.effective_through {
             out.line(format!(
                 "trial balance through {day} · known at {}",
                 tb.known_at.0

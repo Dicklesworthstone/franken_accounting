@@ -2853,19 +2853,23 @@ fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_le
         )
     };
 
-    // Issue a dry-run-only producer, an Agent producer, a period-scoped reader,
-    // a pinned reader, and a read-only verifier-less token (plus a pinned verifier).
+    // Issue a dry-run-only Human producer, a dry-run-only Agent producer, a
+    // read-only Agent token, a period-scoped reader, a pinned reader, and a
+    // pinned verifier. (An Agent with explicit `read, produce` and WITHOUT
+    // `--requires-dry-run` is allowed to retain metadata-only certificates per
+    // `AsyncBook::retain_certificate`, while `--requires-dry-run` or missing
+    // `produce` must refuse pre-stamp with FA-REF-011 and zero host writes.)
     let (dry_run_producer, _) = f.issue_ops(
         "w27-dry-run-producer",
         &["read", "produce"],
         &["--requires-dry-run"],
     );
-    let agent_token = "w27-agent-producer.token".to_string();
+    let agent_dry_run_token = "w27-agent-dry-run.token".to_string();
     f.ok(&[
         "capability",
         "issue",
         "--holder",
-        "w27-agent-producer",
+        "w27-agent-dry-run",
         "--profile",
         "agent",
         "--op",
@@ -2878,8 +2882,26 @@ fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_le
         "produce",
         "--grant",
         "issue_capability",
+        "--requires-dry-run",
         "--out",
-        &agent_token,
+        &agent_dry_run_token,
+    ]);
+    let agent_read_only_token = "w27-agent-read-only.token".to_string();
+    f.ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "w27-agent-read-only",
+        "--profile",
+        "agent",
+        "--op",
+        "read",
+        "--grant",
+        "read",
+        "--grant",
+        "issue_capability",
+        "--out",
+        &agent_read_only_token,
     ]);
     let (march_only, _) = f.issue("w27-march-only", &["--period", "FY2026-P03"]);
     let (pinned_reader, _) = f.issue("w27-pinned-reader", &["--known-at-most", &pin_text]);
@@ -2896,8 +2918,8 @@ fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_le
         "fixture head ({settled}) must exceed pin ({pin}) to test HEAD leak"
     );
 
-    // 1. Direct-write certification gates: both `--requires-dry-run` Human and
-    // Agent capabilities with `read, produce` must refuse pre-stamp (exit 7,
+    // 1. Direct-write certification gates: `--requires-dry-run` (Human or
+    // Agent) and read-only Agent capabilities must refuse pre-stamp (exit 7,
     // `book: null`, `coordinate: null`, zero AccessEvents) and never write
     // `--render --out`, `--csv-out`, or `--certificate-out`.
     let certify_cases: Vec<(&str, &str, Vec<&str>, Option<&str>, &str)> = vec![
@@ -2918,8 +2940,8 @@ fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_le
             "FA-REF-011",
         ),
         (
-            "tb --render --certify agent",
-            &agent_token,
+            "tb --render --certify agent dry-run",
+            &agent_dry_run_token,
             vec![
                 "tb",
                 "--period",
@@ -2931,7 +2953,7 @@ fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_le
                 "--certify",
             ],
             Some("w27-denied-tb-agent.md"),
-            "FA-REF-013",
+            "FA-REF-011",
         ),
         (
             "tb --summary --certify dry-run",
@@ -2941,8 +2963,8 @@ fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_le
             "FA-REF-011",
         ),
         (
-            "statement balance-sheet --render --certify agent",
-            &agent_token,
+            "statement balance-sheet --render --certify agent read-only",
+            &agent_read_only_token,
             vec![
                 "statement",
                 "balance-sheet",
@@ -2955,7 +2977,7 @@ fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_le
                 "--certify",
             ],
             Some("w27-denied-bs.md"),
-            "FA-REF-013",
+            "FA-REF-011",
         ),
         (
             "statement balance-sheet --functional --certify dry-run",
@@ -2972,8 +2994,8 @@ fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_le
             "FA-REF-011",
         ),
         (
-            "statement diff --certify agent",
-            &agent_token,
+            "statement diff --certify agent dry-run",
+            &agent_dry_run_token,
             vec![
                 "statement",
                 "diff",
@@ -2986,7 +3008,7 @@ fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_le
                 "--certify",
             ],
             None,
-            "FA-REF-013",
+            "FA-REF-011",
         ),
         (
             "statement equity-roll-forward --certify dry-run",
@@ -3002,8 +3024,8 @@ fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_le
             "FA-REF-011",
         ),
         (
-            "open-items --csv-out --certify agent",
-            &agent_token,
+            "open-items --csv-out --certify agent dry-run",
+            &agent_dry_run_token,
             vec![
                 "open-items",
                 "--account",
@@ -3013,7 +3035,7 @@ fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_le
                 "--certify",
             ],
             Some("w27-denied-oi.csv"),
-            "FA-REF-013",
+            "FA-REF-011",
         ),
         (
             "explain balance --certify dry-run",
@@ -3030,8 +3052,8 @@ fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_le
             "FA-REF-011",
         ),
         (
-            "gl detail --certify agent",
-            &agent_token,
+            "gl detail --certify agent dry-run",
+            &agent_dry_run_token,
             vec![
                 "gl",
                 "detail",
@@ -3044,14 +3066,14 @@ fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_le
                 "--certify",
             ],
             None,
-            "FA-REF-013",
+            "FA-REF-011",
         ),
         (
-            "procedure run --certify agent",
-            &agent_token,
+            "procedure run --certify agent dry-run",
+            &agent_dry_run_token,
             vec!["procedure", "run", "jet.round_amounts", "--certify"],
             None,
-            "FA-REF-013",
+            "FA-REF-011",
         ),
     ];
     for (label, token, cmd, out_file, expected_refusal) in &certify_cases {
@@ -3298,4 +3320,443 @@ fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_le
             "{label} must stamp pinned coordinate: {ok:?}"
         );
     }
+}
+
+/// fa-0x0.1: an account-subtree capability serves certified period activity
+/// through the CLI and resident daemon dispatch (`run_for_daemon_bound`),
+/// folds only visible legs without disclosing mixed-scope entry identities or
+/// sibling accounts, emits schema-valid non-whole-book events, and refuses
+/// stock reads, HEAD probes, out-of-scope periods, dry-run direct writes, and
+/// replay against any different reach.
+#[test]
+fn account_subtree_token_serves_certified_period_activity_and_replays_cli_and_resident() {
+    let dir = temporary();
+    let book_dir = dir.join("book");
+    let run_events = |args: &[&str]| -> (i32, Vec<Json>) {
+        let mut argv = args.to_vec();
+        argv.push("--book");
+        let b = book_dir.to_str().unwrap();
+        argv.push(b);
+        argv.push("--json");
+        let output = Command::new(env!("CARGO_BIN_EXE_fa"))
+            .args(&argv)
+            .current_dir(&dir)
+            .env_remove("FA_BOOK")
+            .env_remove("FA_KEYS")
+            .env_remove("FA_PRINCIPAL")
+            .output()
+            .expect("run fa");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert!(!lines.is_empty(), "args={args:?}\n{stdout}\n{stderr}");
+        let registry = fa_cli::verbs::registry().unwrap();
+        let mut events = Vec::with_capacity(lines.len());
+        for line in lines {
+            registry
+                .check_line(line)
+                .unwrap_or_else(|error| panic!("robot schema: {error}\n{stdout}\n{stderr}"));
+            events.push(json::parse(line).unwrap());
+        }
+        (output.status.code().unwrap_or(-1), events)
+    };
+    let ok = |args: &[&str]| -> Json {
+        let (exit, mut events) = run_events(args);
+        assert_eq!(exit, 0, "args={args:?}\n{events:?}");
+        assert_eq!(events.len(), 1, "args={args:?}\n{events:?}");
+        events.pop().unwrap()
+    };
+
+    ok(&["book", "create", "--name", "Scoped Subtree CLI"]);
+    // Real summary subtree: 1000 -> {1010, 1020}; unrelated accounts 2000, 4000, 5000.
+    std::fs::write(
+        dir.join("chart.json"),
+        r#"{"accounts":[
+            {"code":"1000","name":"Cash","type":"Asset","leaf":false,"unit":"USD"},
+            {"code":"1010","name":"Operating Cash","type":"Asset","leaf":true,"parent":"1000","unit":"USD"},
+            {"code":"1020","name":"Petty Cash","type":"Asset","leaf":true,"parent":"1000","unit":"USD"},
+            {"code":"2000","name":"Accounts Payable","type":"Liability","leaf":true,"unit":"USD"},
+            {"code":"4000","name":"Revenue","type":"Revenue","leaf":true,"unit":"USD"},
+            {"code":"5000","name":"Operating Expense","type":"Expense","leaf":true,"unit":"USD"}
+        ]}"#,
+    )
+    .unwrap();
+    ok(&["chart", "import", "chart.json"]);
+    ok(&["period", "create", "--fiscal-year", "2026"]);
+    ok(&["period", "open", "FY2026-P03"]);
+    ok(&["period", "open", "FY2026-P04"]);
+    std::fs::write(dir.join("support.txt"), "Scoped activity support").unwrap();
+    let evidence = text(
+        data(&ok(&["evidence", "add", "support.txt", "--grade", "3"])),
+        "oid",
+    )
+    .to_string();
+
+    let post = |key: &str, date: &str, legs_json: &str| -> (String, String) {
+        let name = format!("{key}.json");
+        std::fs::write(
+            dir.join(&name),
+            format!(
+                r#"{{"idempotency_key":"{key}","effective_date":"{date}","legs":{legs_json}}}"#
+            ),
+        )
+        .unwrap();
+        let ev = ok(&["post", "--intent", &name, "--evidence", &evidence]);
+        (
+            text(data(&ev), "vid").to_string(),
+            text(data(&ev), "entry_digest").to_string(),
+        )
+    };
+
+    // 1. Purely in-scope transfer inside 1000 (1010 <-> 1020, 50.00 USD)
+    let _inside = post(
+        "s-inside",
+        "2026-03-05",
+        r#"[{"side":"debit","account":"1010","amount":"50.00 USD"},{"side":"credit","account":"1020","amount":"50.00 USD"}]"#,
+    );
+    // 2. Mixed-scope sale (1010 inside 1000, 4000 outside 1000, 70.00 USD)
+    let (mixed_vid, mixed_digest) = post(
+        "s-mixed",
+        "2026-03-12",
+        r#"[{"side":"debit","account":"1010","amount":"70.00 USD"},{"side":"credit","account":"4000","amount":"70.00 USD"}]"#,
+    );
+    // 3. Purely out-of-scope expense (5000 <-> 2000, 100.00 USD)
+    let _outside = post(
+        "s-outside",
+        "2026-03-18",
+        r#"[{"side":"debit","account":"5000","amount":"100.00 USD"},{"side":"credit","account":"2000","amount":"100.00 USD"}]"#,
+    );
+    // 4. Out-of-period April sale touching 1010 (888.00 USD)
+    let _april = post(
+        "s-april",
+        "2026-04-05",
+        r#"[{"side":"debit","account":"1010","amount":"888.00 USD"},{"side":"credit","account":"4000","amount":"888.00 USD"}]"#,
+    );
+
+    let settled = number(ok(&["book", "info"]).get("coordinate").unwrap(), "known_at");
+    let settled_text = settled.to_string();
+
+    let issue_token = |holder: &str, ops: &[&str], extra: &[&str]| -> String {
+        let out_file = format!("{holder}.token");
+        let mut argv = vec!["capability", "issue", "--holder", holder];
+        for op in ops {
+            argv.extend(["--op", *op, "--grant", *op]);
+        }
+        argv.extend(["--grant", "issue_capability", "--out", &out_file]);
+        argv.extend_from_slice(extra);
+        ok(&argv);
+        out_file
+    };
+
+    let cash_producer = issue_token(
+        "cash-subtree-producer",
+        &["read", "produce"],
+        &[
+            "--account",
+            "1000",
+            "--period",
+            "FY2026-P03",
+            "--known-at-most",
+            &settled_text,
+        ],
+    );
+    let rev_reader = issue_token(
+        "rev-subtree-reader",
+        &["read"],
+        &["--account", "4000", "--period", "FY2026-P03"],
+    );
+    let narrow_reader = issue_token(
+        "narrow-1010-reader",
+        &["read"],
+        &["--account", "1010", "--period", "FY2026-P03"],
+    );
+    let dry_run_cash = issue_token(
+        "cash-dry-run-producer",
+        &["read", "produce"],
+        &[
+            "--account",
+            "1000",
+            "--period",
+            "FY2026-P03",
+            "--requires-dry-run",
+        ],
+    );
+    let cash_read_only = issue_token(
+        "cash-read-only",
+        &["read"],
+        &["--account", "1000", "--period", "FY2026-P03"],
+    );
+
+    // 1. Plain uncertified scoped period activity succeeds via CLI.
+    let plain = ok(&[
+        "--token",
+        &cash_producer,
+        "tb",
+        "--period",
+        "FY2026-P03",
+        "--activity",
+        "--as-known-at",
+        &settled_text,
+    ]);
+    assert_eq!(text(&plain, "event"), "trial_balance");
+    assert_eq!(text(data(&plain), "mode"), "scoped_activity");
+    assert_eq!(data(&plain).get("balanced"), Some(&Json::Bool(false)));
+    assert!(
+        text(data(&plain).get("served").unwrap(), "reason").contains("not whole-book"),
+        "scoped tb must declare non-whole-book scope: {plain:?}"
+    );
+    let Json::Arr(rows) = data(&plain).get("rows").unwrap() else {
+        panic!("rows array: {plain:?}");
+    };
+    let codes: Vec<&str> = rows.iter().map(|r| text(r, "code")).collect();
+    assert_eq!(codes, vec!["1010", "1020"]);
+    assert_eq!(text(&rows[0], "debits"), "120.00 USD");
+    assert_eq!(text(&rows[0], "credits"), "0.00 USD");
+    assert_eq!(text(&rows[1], "debits"), "0.00 USD");
+    assert_eq!(text(&rows[1], "credits"), "50.00 USD");
+    let plain_rendered = plain.render();
+    assert!(!plain_rendered.contains(&mixed_vid));
+    assert!(!plain_rendered.contains(&mixed_digest));
+    assert!(!plain_rendered.contains("4000"));
+    assert!(!plain_rendered.contains("Revenue"));
+
+    // 2. Certified scoped period activity retains scope-bound certificate and writes --certificate-out.
+    let (cert_exit, cert_events) = run_events(&[
+        "--token",
+        &cash_producer,
+        "tb",
+        "--period",
+        "FY2026-P03",
+        "--activity",
+        "--as-known-at",
+        &settled_text,
+        "--certify",
+        "--certificate-out",
+        "scoped.cert",
+    ]);
+    assert_eq!(cert_exit, 0, "{cert_events:?}");
+    assert_eq!(cert_events.len(), 2, "{cert_events:?}");
+    assert_eq!(text(&cert_events[0], "event"), "trial_balance");
+    assert_eq!(text(&cert_events[1], "event"), "report_certificate");
+    assert_eq!(
+        text(data(&cert_events[1]), "replay_scope"),
+        "fa-scoped-period-activity-over-prefix"
+    );
+    assert_eq!(
+        text(data(&cert_events[1]), "output_format"),
+        "fa:scoped-period-activity:v1"
+    );
+    assert_eq!(number(data(&cert_events[1]), "journal_leaves"), 0);
+    let cert_oid = text(data(&cert_events[1]), "oid").to_string();
+    let cert_bytes = std::fs::read(dir.join("scoped.cert")).expect("scoped.cert written");
+    assert!(!cert_bytes.windows(4).any(|w| w == b"4000"));
+    assert!(!cert_bytes.windows(7).any(|w| w == b"Revenue"));
+
+    // 3. Matching account-subtree token replays C:<oid> via CLI.
+    let cid = format!("C:{cert_oid}");
+    let (rep_exit, rep_events) = run_events(&["--token", &cash_producer, "replay", &cid]);
+    assert_eq!(rep_exit, 0, "{rep_events:?}");
+    assert_eq!(rep_events.len(), 2, "{rep_events:?}");
+    assert_eq!(text(&rep_events[0], "event"), "trial_balance");
+    assert_eq!(text(data(&rep_events[0]), "mode"), "scoped_activity");
+    assert_eq!(text(&rep_events[1], "event"), "report_replayed");
+    assert_eq!(
+        text(data(&rep_events[1]), "family"),
+        "scoped-period-activity"
+    );
+
+    // 4. Whole-book auditor replays C:<oid> and scoped.cert with matching --expect,
+    //    and refuses mismatched --expect (different account_roots or periods).
+    let good_expect =
+        r#"{"kind":"scoped-period-activity","periods":["FY2026-P03"],"account_roots":["1000"]}"#;
+    let (wb_exit, wb_events) = run_events(&["replay", &cid, "--expect", good_expect]);
+    assert_eq!(wb_exit, 0, "{wb_events:?}");
+    assert_eq!(text(&wb_events[1], "event"), "report_replayed");
+
+    let (file_exit, file_events) = run_events(&["replay", "scoped.cert", "--expect", good_expect]);
+    assert_eq!(file_exit, 0, "{file_events:?}");
+    assert_eq!(text(&file_events[1], "event"), "report_replayed");
+
+    let bad_expect =
+        r#"{"kind":"scoped-period-activity","periods":["FY2026-P03"],"account_roots":["4000"]}"#;
+    let (bad_exit, bad_events) = run_events(&["replay", &cid, "--expect", bad_expect]);
+    assert_eq!(bad_exit, 8, "{bad_events:?}");
+
+    // 5. Pre-stamp refusals: zero AccessEvents, zero host files, book/coordinate null.
+    let before_refusals = number(ok(&["book", "info"]).get("coordinate").unwrap(), "known_at");
+    for (label, argv, expected_exit, expected_code) in [
+        (
+            "stock tb without --activity",
+            vec![
+                "--token",
+                cash_producer.as_str(),
+                "tb",
+                "--period",
+                "FY2026-P03",
+                "--as-known-at",
+                settled_text.as_str(),
+            ],
+            7,
+            "FA-REF-011",
+        ),
+        (
+            "pinned scoped token asking HEAD",
+            vec![
+                "--token",
+                cash_producer.as_str(),
+                "tb",
+                "--period",
+                "FY2026-P03",
+                "--activity",
+            ],
+            7,
+            "FA-REF-011",
+        ),
+        (
+            "out-of-scope period P04",
+            vec![
+                "--token",
+                cash_producer.as_str(),
+                "tb",
+                "--period",
+                "FY2026-P04",
+                "--activity",
+                "--as-known-at",
+                settled_text.as_str(),
+            ],
+            7,
+            "FA-REF-011",
+        ),
+        (
+            "dry-run scoped certify",
+            vec![
+                "--token",
+                dry_run_cash.as_str(),
+                "tb",
+                "--period",
+                "FY2026-P03",
+                "--activity",
+                "--certify",
+                "--certificate-out",
+                "denied-scoped.cert",
+            ],
+            7,
+            "FA-REF-011",
+        ),
+        (
+            "read-only scoped certify",
+            vec![
+                "--token",
+                cash_read_only.as_str(),
+                "tb",
+                "--period",
+                "FY2026-P03",
+                "--activity",
+                "--certify",
+            ],
+            7,
+            "FA-REF-011",
+        ),
+        (
+            "sibling 4000 token replay C:<oid>",
+            vec!["--token", rev_reader.as_str(), "replay", cid.as_str()],
+            8,
+            fa::certificate::code::CERTIFICATE_INVALID,
+        ),
+        (
+            "narrow 1010 token replay scoped.cert",
+            vec!["--token", narrow_reader.as_str(), "replay", "scoped.cert"],
+            8,
+            fa::certificate::code::CERTIFICATE_INVALID,
+        ),
+    ] {
+        let (exit, mut events) = run_events(&argv);
+        assert_eq!(exit, expected_exit, "{label}: {events:?}");
+        assert_eq!(events.len(), 1, "{label}: {events:?}");
+        let ev = events.pop().unwrap();
+        assert_eq!(
+            text(data(&ev), "refusal_id"),
+            expected_code,
+            "{label}: {ev:?}"
+        );
+        assert_eq!(ev.get("book"), Some(&Json::Null), "{label}: {ev:?}");
+        assert_eq!(ev.get("coordinate"), Some(&Json::Null), "{label}: {ev:?}");
+    }
+    assert!(
+        !dir.join("denied-scoped.cert").exists(),
+        "refused scoped certify must never write --certificate-out"
+    );
+    assert_eq!(
+        number(ok(&["book", "info"]).get("coordinate").unwrap(), "known_at"),
+        before_refusals,
+        "pre-stamp scoped refusals must record zero AccessEvents"
+    );
+
+    // 6. Resident dispatch (`fa_cli::cli::run_for_daemon_bound`, exact `fad` path
+    //    over a held `Book`): certifies, replays matching reach, refuses sibling reach.
+    let keys = fa::BookKeys::load(&book_dir.join("book.keys")).unwrap();
+    let mut held = fa::Book::open_dir(&book_dir, keys, fa::Entropy::production()).unwrap();
+    let load_auth = |token_file: &str| {
+        let bytes = std::fs::read(dir.join(token_file)).unwrap();
+        let token = fa_cli::authority::CapabilityToken::decode(&bytes).unwrap();
+        fa_cli::authority::LaunchAuthority::from_operator_token(book_dir.clone(), None, &token)
+            .unwrap()
+            .with_files(Some(dir.clone()))
+            .unwrap()
+    };
+    let cash_auth = load_auth(&cash_producer);
+    let rev_auth = load_auth(&rev_reader);
+    let registry = fa_cli::verbs::registry().unwrap();
+    let resident_call =
+        |held: &mut fa::Book, auth: &fa_cli::authority::LaunchAuthority, args: &[&str]| {
+            let argv: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            let (exit, captured) = fa_cli::cli::run_for_daemon_bound(
+                &argv,
+                held,
+                book_dir.clone(),
+                Some(dir.clone()),
+                Some(dir.clone()),
+                fa_cli::cli::Stdin::Missing,
+                auth,
+                true,
+            );
+            let mut events = Vec::new();
+            for line in captured.stdout.lines() {
+                registry
+                    .check_line(line)
+                    .unwrap_or_else(|e| panic!("resident schema: {e}\n{}", captured.stdout));
+                events.push(json::parse(line).unwrap());
+            }
+            (exit, events)
+        };
+
+    let (r_exit, r_events) = resident_call(
+        &mut held,
+        &cash_auth,
+        &[
+            "tb",
+            "--period",
+            "FY2026-P03",
+            "--activity",
+            "--as-known-at",
+            &settled_text,
+            "--certify",
+            "--json",
+        ],
+    );
+    assert_eq!(r_exit, 0, "{r_events:?}");
+    assert_eq!(r_events.len(), 2, "{r_events:?}");
+    assert_eq!(text(data(&r_events[0]), "mode"), "scoped_activity");
+    assert_eq!(text(data(&r_events[1]), "oid"), cert_oid);
+
+    let (rr_exit, rr_events) = resident_call(&mut held, &cash_auth, &["replay", &cid, "--json"]);
+    assert_eq!(rr_exit, 0, "{rr_events:?}");
+    assert_eq!(
+        text(data(&rr_events[1]), "family"),
+        "scoped-period-activity"
+    );
+
+    let (rb_exit, rb_events) = resident_call(&mut held, &rev_auth, &["replay", &cid, "--json"]);
+    assert_eq!(rb_exit, 8, "{rb_events:?}");
+    assert_eq!(rb_events[0].get("book"), Some(&Json::Null));
 }

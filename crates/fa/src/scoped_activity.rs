@@ -37,7 +37,7 @@ const OUTPUT_DIGEST_DOMAIN: &[u8] = b"fa:report-output:v1";
 pub const MAX_SCOPED_CERTIFICATE_BYTES: usize = crate::certificate::MAX_CERTIFICATE_BYTES;
 const MAX_PERIODS: usize = 65_536;
 const MAX_ROOTS: usize = 256;
-const MAX_LEAVES: usize = 65_536;
+const MAX_ACCOUNTS: usize = 65_536;
 
 /// Independently supplied expected reach for verifying a delivered
 /// [`ScopedPeriodActivityCertificate`].
@@ -57,7 +57,7 @@ pub struct CertifiedScopedPeriodActivity {
 
 /// Retained-history replay certificate for an account-subtree period-activity
 /// fold. Explicitly non-whole-book: binds the authorized account roots,
-/// resolved leaf accounts at the admitted chart epoch, selected periods,
+/// resolved accounts at the admitted chart epoch, selected periods,
 /// capability commitment, and exact scope commitment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScopedPeriodActivityCertificate {
@@ -67,7 +67,7 @@ pub struct ScopedPeriodActivityCertificate {
     pub chart_epoch: CommitSeq,
     pub periods: Vec<String>,
     pub account_roots: Vec<String>,
-    pub visible_leaves: Vec<VId>,
+    pub visible_accounts: Vec<VId>,
     pub subtree_digest: [u8; 32],
     pub scope_commitment: [u8; 32],
     pub producer: VId,
@@ -99,14 +99,14 @@ fn canonical_sorted(mut values: Vec<String>) -> Vec<String> {
 
 /// Canonical domain-separated commitment to the authorized period-activity
 /// reach (`book_id`, `known_at`, `chart_epoch`, `periods`, `account_roots`,
-/// `visible_leaves`, `subtree_digest`).
+/// `visible_accounts`, `subtree_digest`).
 pub fn compute_scope_commitment(
     book_id: Id128,
     known_at: CommitSeq,
     chart_epoch: CommitSeq,
     periods: &[String],
     account_roots: &[String],
-    visible_leaves: &[VId],
+    visible_accounts: &[VId],
     subtree_digest: &[u8; 32],
 ) -> Result<[u8; 32], Refusal> {
     let mut w = Writer::new();
@@ -119,7 +119,7 @@ pub fn compute_scope_commitment(
         .list(account_roots, |w, r| {
             w.str(r);
         })
-        .list(visible_leaves, |w, v| {
+        .list(visible_accounts, |w, v| {
             w.u128(v.0);
         })
         .fixed(subtree_digest);
@@ -156,7 +156,7 @@ pub fn encode_scoped_output(
             w.u128(row.account.0)
                 .str(&row.code)
                 .str(&row.name)
-                .u16(row.account_type.0)
+                .u8(row.account_type.0)
                 .u32(row.unit_id)
                 .i128(row.debits)
                 .i128(row.credits)
@@ -194,7 +194,7 @@ impl ScopedPeriodActivityCertificate {
             .list(&self.account_roots, |w, r| {
                 w.str(r);
             })
-            .list(&self.visible_leaves, |w, v| {
+            .list(&self.visible_accounts, |w, v| {
                 w.u128(v.0);
             })
             .fixed(&self.subtree_digest)
@@ -219,8 +219,8 @@ impl ScopedPeriodActivityCertificate {
                 .iter()
                 .any(|r| r.is_empty() || r.len() > 128)
             || !self.account_roots.windows(2).all(|w| w[0] < w[1])
-            || self.visible_leaves.len() > MAX_LEAVES
-            || !self.visible_leaves.windows(2).all(|w| w[0] < w[1])
+            || self.visible_accounts.len() > MAX_ACCOUNTS
+            || !self.visible_accounts.windows(2).all(|w| w[0] < w[1])
         {
             return Err(invalid(
                 "scoped period-activity certificate has invalid branch, periods, or account scope",
@@ -232,7 +232,7 @@ impl ScopedPeriodActivityCertificate {
             self.chart_epoch,
             &self.periods,
             &self.account_roots,
-            &self.visible_leaves,
+            &self.visible_accounts,
             &self.subtree_digest,
         )?;
         if expected_scope != self.scope_commitment {
@@ -301,12 +301,12 @@ impl ScopedPeriodActivityCertificate {
                     .into(),
             );
         }
-        let leaf_count = r
-            .count(MAX_LEAVES, "scoped visible leaves")
+        let account_count = r
+            .count(MAX_ACCOUNTS, "scoped visible accounts")
             .map_err(encode_err)?;
-        let mut visible_leaves = Vec::with_capacity(leaf_count);
-        for _ in 0..leaf_count {
-            visible_leaves.push(VId(r.u128("scoped leaf vid").map_err(encode_err)?));
+        let mut visible_accounts = Vec::with_capacity(account_count);
+        for _ in 0..account_count {
+            visible_accounts.push(VId(r.u128("scoped account vid").map_err(encode_err)?));
         }
         let subtree_digest = r.fixed("scoped subtree digest").map_err(encode_err)?;
         let scope_commitment = r.fixed("scoped scope commitment").map_err(encode_err)?;
@@ -329,7 +329,7 @@ impl ScopedPeriodActivityCertificate {
             chart_epoch,
             periods,
             account_roots,
-            visible_leaves,
+            visible_accounts,
             subtree_digest,
             scope_commitment,
             producer,
@@ -395,6 +395,13 @@ fn admit_and_resolve<V: Vfs + Clone>(
         )
         .into());
     }
+    let observes = match known_at {
+        Some(seq) => fa_policy::Observes::At(seq),
+        None => fa_policy::Observes::Head,
+    };
+    if let Err(denial) = fa_policy::admit::reach_recorded(capability, observes) {
+        return Ok(Err(fa_journal::policy::refusal(&denial)));
+    }
     let head = db.frontier().map_err(KernelError::from)?;
     let at = known_at.unwrap_or(head);
     if at > head {
@@ -410,11 +417,14 @@ fn admit_and_resolve<V: Vfs + Clone>(
     // (`known_at_most`, `periods`, `effective_through`, `accounts`) BEFORE
     // reading any leg or entry payload.
     let mut work = ScopedReadWork::default();
-    let subtree = resolve_account_subtree_at(db, Some(&query), book, roots, at, &mut work)?;
+    let roots: Vec<_> = roots.iter().cloned().collect();
+    let subtree = resolve_account_subtree_at(db, Some(&query), book, &roots, at, &mut work)?;
     let scope = AccountScope::compiled(subtree.members.clone());
     let period_refs: Vec<&str> = canonical_periods.iter().map(String::as_str).collect();
-    let leaves = subtree.leaf_vids();
-    if let Err(refusal) = authority.scoped_periods(book, at, &period_refs, &scope, &leaves) {
+    let visible_accounts = subtree.account_vids();
+    if let Err(refusal) =
+        authority.scoped_periods(book, at, &period_refs, &scope, &visible_accounts)
+    {
         return Ok(Err(refusal));
     }
     Ok(Ok((subtree, canonical_periods)))
@@ -426,14 +436,14 @@ fn build_certificate(
     capability: &Capability,
     report: &ScopedPeriodActivity,
 ) -> Result<ScopedPeriodActivityCertificate, Refusal> {
-    let visible_leaves = report.subtree.leaf_vids();
+    let visible_accounts = report.subtree.account_vids();
     let scope_commitment = compute_scope_commitment(
         book_id,
         report.subtree.known_at,
         report.subtree.chart_epoch,
         &report.trial_balance.periods,
         &report.subtree.roots,
-        &visible_leaves,
+        &visible_accounts,
         &report.subtree.subtree_digest,
     )?;
     let output = encode_scoped_output(
@@ -453,7 +463,7 @@ fn build_certificate(
         chart_epoch: report.subtree.chart_epoch,
         periods: report.trial_balance.periods.clone(),
         account_roots: report.subtree.roots.clone(),
-        visible_leaves,
+        visible_accounts,
         subtree_digest: report.subtree.subtree_digest,
         scope_commitment,
         producer: principal,
@@ -562,14 +572,6 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     ) -> Outcome<ScopedPeriodActivity> {
         let query = cx.query();
         query.checkpoint().map_err(BookError::Context)?;
-        if let Err(refusal) = certificate.validate() {
-            return Ok(Err(refusal));
-        }
-        if certificate.book_id != self.context.book_id {
-            return Ok(Err(invalid(
-                "scoped period-activity certificate belongs to another book",
-            )));
-        }
         let authority = match fa_journal::policy::admit_account_scoped_reads(
             &self.db,
             &self.context,
@@ -579,6 +581,14 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(authority) => authority,
             Err(refusal) => return Ok(Err(refusal)),
         };
+        if let Err(refusal) = certificate.validate() {
+            return Ok(Err(refusal));
+        }
+        if certificate.book_id != self.context.book_id {
+            return Ok(Err(invalid(
+                "scoped period-activity certificate belongs to another book",
+            )));
+        }
         let head = self.db.frontier().map_err(KernelError::from)?;
         if certificate.known_at > head {
             return Ok(Err(invalid(format!(
@@ -604,13 +614,12 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         // If the verifying caller carries an `accounts` caveat, its own
         // authorized reach MUST match the certificate's bound roots (never
         // verify a certificate produced for a different subtree).
-        if let Some(caller_roots) = capability.accounts() {
-            let canonical_caller_roots = canonical_sorted(caller_roots.to_vec());
-            if canonical_caller_roots != certificate.account_roots {
-                return Ok(Err(invalid(
-                    "caller account-subtree reach differs from the certificate's bound scope",
-                )));
-            }
+        if let Some(caller_roots) = capability.accounts()
+            && caller_roots.iter().ne(&certificate.account_roots)
+        {
+            return Ok(Err(invalid(
+                "caller account-subtree reach differs from the certificate's bound scope",
+            )));
         }
 
         // Resolve the certificate's bound roots at its bound recorded prefix
@@ -626,13 +635,13 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         )?;
         let scope = AccountScope::compiled(subtree.members.clone());
         let period_refs: Vec<&str> = certificate.periods.iter().map(String::as_str).collect();
-        let leaves = subtree.leaf_vids();
+        let visible_accounts = subtree.account_vids();
         if let Err(refusal) = authority.scoped_periods(
             &self.context,
             certificate.known_at,
             &period_refs,
             &scope,
-            &leaves,
+            &visible_accounts,
         ) {
             return Ok(Err(refusal));
         }
@@ -645,14 +654,14 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             subtree.chart_epoch,
             &certificate.periods,
             &subtree.roots,
-            &leaves,
+            &visible_accounts,
             &subtree.subtree_digest,
         ) {
             Ok(commitment) => commitment,
             Err(refusal) => return Ok(Err(refusal)),
         };
         if subtree.chart_epoch != certificate.chart_epoch
-            || leaves != certificate.visible_leaves
+            || visible_accounts != certificate.visible_accounts
             || subtree.subtree_digest != certificate.subtree_digest
             || recomputed_scope != certificate.scope_commitment
         {
@@ -697,6 +706,14 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         capability: &Capability,
         certificate: &ScopedPeriodActivityCertificate,
     ) -> Outcome<RetainedCertificate> {
+        if let Err(refusal) = fa_journal::policy::admit_account_scoped_reads(
+            &self.db,
+            &self.context,
+            principal,
+            capability,
+        )? {
+            return Ok(Err(refusal));
+        }
         if let Err(denial) = fa_policy::require(
             capability,
             Op::Produce,
@@ -724,8 +741,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     }
 
     /// Read a retained [`ScopedPeriodActivityCertificate`] by digest under
-    /// current read authority, refusing if an account-scoped caller's reach
-    /// differs from the retained certificate's bound roots.
+    /// current read authority, refusing if the caller's temporal, period, or
+    /// account-subtree reach excludes the retained certificate.
     pub fn read_scoped_period_activity(
         &self,
         cx: &PurposeContexts,
@@ -733,29 +750,43 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         capability: &Capability,
         digest: &[u8; 32],
     ) -> Outcome<ScopedPeriodActivityCertificate> {
-        if let Err(refusal) = fa_journal::policy::admit_account_scoped_reads(
+        let authority = match fa_journal::policy::admit_account_scoped_reads(
             &self.db,
             &self.context,
             principal,
             capability,
         )? {
-            return Ok(Err(refusal));
-        }
+            Ok(authority) => authority,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let head = self.db.frontier().map_err(KernelError::from)?;
         let cert = match crate::certificate_store::read_scoped_period_activity(
             &self.db,
             &cx.query(),
             &self.context,
             digest,
+            head,
         )? {
             Ok(cert) => cert,
             Err(refusal) => return Ok(Err(refusal)),
         };
         if let Some(caller_roots) = capability.accounts()
-            && canonical_sorted(caller_roots.to_vec()) != cert.account_roots
+            && caller_roots.iter().ne(&cert.account_roots)
         {
             return Ok(Err(invalid(
                 "caller account-subtree reach differs from the retained certificate's bound scope",
             )));
+        }
+        let scope = AccountScope::compiled(cert.visible_accounts.iter().copied().collect());
+        let period_refs: Vec<&str> = cert.periods.iter().map(String::as_str).collect();
+        if let Err(refusal) = authority.scoped_periods(
+            &self.context,
+            cert.known_at,
+            &period_refs,
+            &scope,
+            &cert.visible_accounts,
+        ) {
+            return Ok(Err(refusal));
         }
         Ok(Ok(cert))
     }

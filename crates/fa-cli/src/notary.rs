@@ -35,7 +35,7 @@ use fgdb_types::VId;
 use crate::args::Args;
 use crate::cli::{
     Ctx, Fail, Files, Out, Stdin, hex, periods_selector, render_balance_explanation,
-    render_open_items, render_trial_balance, unhandled, usage,
+    render_open_items, render_scoped_trial_balance, render_trial_balance, unhandled, usage,
 };
 
 fn certificate_invalid(message: impl Into<String>) -> Fail {
@@ -136,21 +136,16 @@ fn certificate_digest(text: &str) -> Result<Option<[u8; 32]>, Fail> {
     Ok(Some(digest))
 }
 
-/// Resolve a retained digest, or a file/stdin containing canonical binary or hex.
-/// A bare 64-hex argument is a digest; prefix a filename with ./ if it has
-/// that shape. Bound file/stdin reads before allocating for them.
-pub(crate) fn read_certificate_bytes(
-    book: &Book,
-    files: &Files,
-    path: &str,
-    principal: VId,
-    capability: &Capability,
-) -> Result<Vec<u8>, Fail> {
+enum CertificateTransport {
+    Digest([u8; 32]),
+    Bytes(Vec<u8>),
+}
+
+/// Parse a `C:<oid>`/64-hex digest or load canonical binary/hex bytes from a
+/// file or stdin without reading any retained object from the book yet.
+fn read_certificate_transport(files: &Files, path: &str) -> Result<CertificateTransport, Fail> {
     if let Some(digest) = certificate_digest(path)? {
-        return book
-            .read_report_artifact(principal, capability, &digest)??
-            .canonical_bytes()
-            .map_err(Into::into);
+        return Ok(CertificateTransport::Digest(digest));
     }
     let limit = MAX_CERTIFICATE_BYTES * 2 + 2; // hex plus a final CRLF
     let read = |reader: &mut dyn Read| -> Result<Vec<u8>, Fail> {
@@ -203,16 +198,13 @@ pub(crate) fn read_certificate_bytes(
     if bytes.starts_with(b"fa:report-certificate:")
         || bytes.get(4..).is_some_and(|body| body.starts_with(b"fa:"))
     {
-        return Ok(bytes);
+        return Ok(CertificateTransport::Bytes(bytes));
     }
     let text = std::str::from_utf8(&bytes).ok().map(str::trim);
     if let Some(text) = text
         && let Some(digest) = certificate_digest(text)?
     {
-        return book
-            .read_report_artifact(principal, capability, &digest)??
-            .canonical_bytes()
-            .map_err(Into::into);
+        return Ok(CertificateTransport::Digest(digest));
     }
     let Some(text) = text.filter(|text| {
         !text.is_empty() && text.len() % 2 == 0 && text.bytes().all(|b| b.is_ascii_hexdigit())
@@ -238,7 +230,49 @@ pub(crate) fn read_certificate_bytes(
                 .map_err(|_| certificate_invalid("invalid certificate hex"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(decoded)
+    Ok(CertificateTransport::Bytes(decoded))
+}
+
+/// Resolve a retained digest, or a file/stdin containing canonical binary or hex.
+/// A bare 64-hex argument is a digest; prefix a filename with ./ if it has
+/// that shape. Bound file/stdin reads before allocating for them.
+pub(crate) fn read_certificate_bytes(
+    book: &Book,
+    files: &Files,
+    path: &str,
+    principal: VId,
+    capability: &Capability,
+) -> Result<Vec<u8>, Fail> {
+    match read_certificate_transport(files, path)? {
+        CertificateTransport::Digest(digest) => book
+            .read_report_artifact(principal, capability, &digest)??
+            .canonical_bytes()
+            .map_err(Into::into),
+        CertificateTransport::Bytes(bytes) => Ok(bytes),
+    }
+}
+
+fn read_scoped_certificate(
+    book: &Book,
+    files: &Files,
+    path: &str,
+    principal: VId,
+    capability: &Capability,
+) -> Result<fa::ScopedPeriodActivityCertificate, Fail> {
+    match read_certificate_transport(files, path)? {
+        CertificateTransport::Digest(digest) => {
+            Ok(book.read_scoped_period_activity(principal, capability, &digest)??)
+        }
+        CertificateTransport::Bytes(bytes) => {
+            let cert = fa::ScopedPeriodActivityCertificate::decode(&bytes)?;
+            if cert.book_id != book.context().book_id {
+                return Err(certificate_invalid(
+                    "scoped period-activity certificate belongs to another book",
+                ));
+            }
+            Ok(cert)
+        }
+    }
 }
 
 /// One certificate a command names in `flag` (a retained `C:<oid>`, a
@@ -372,6 +406,219 @@ pub(crate) fn retain_report_artifact_for(
         expected,
     )??;
     Ok((bytes, retained))
+}
+
+/// Retain a verified [`fa::ScopedPeriodActivityCertificate`] under current
+/// account-subtree `Read + Produce` direct-write authority (bead fa-0x0.1),
+/// checking `--certificate-out` before retention and writing only after
+/// retention succeeds.
+pub(crate) fn retain_scoped_period_activity_certificate(
+    book: &mut Book,
+    files: &Files,
+    args: &Args,
+    certificate: &fa::ScopedPeriodActivityCertificate,
+    capability: &Capability,
+) -> Result<(Vec<u8>, RetainedCertificate), Fail> {
+    fa_policy::admit_read(capability, capability.holder(), book.context().book_id)
+        .and_then(|()| {
+            fa_policy::require(
+                capability,
+                Op::Produce,
+                "retaining a scoped period-activity certificate",
+            )
+        })
+        .and_then(|()| fa_policy::admit_direct_write(capability))
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    book.admit_current(capability)??;
+    let bytes = certificate.canonical_bytes()?;
+    if let Some(path) = args.flag("--certificate-out") {
+        if path.is_empty() || path == "-" {
+            return Err(usage(
+                "--certificate-out names a new file; - is not an output file",
+                "use --certify to receive the complete certificate as hex on stdout",
+            ));
+        }
+        let target = files.resolve(path);
+        if std::fs::symlink_metadata(&target).is_ok() {
+            return Err(usage(
+                format!("certificate output {path} already exists"),
+                "choose a new --certificate-out path; an existing file is never overwritten",
+            ));
+        }
+        if !target
+            .parent()
+            .is_some_and(|dir| dir.as_os_str().is_empty() || dir.is_dir())
+        {
+            return Err(usage(
+                format!("the directory of certificate output {path} does not exist"),
+                "create the directory first, or choose a --certificate-out path in an existing one",
+            ));
+        }
+    }
+    let retained =
+        book.retain_scoped_period_activity(capability.holder(), capability, certificate)??;
+    if let Some(path) = args.flag("--certificate-out") {
+        crate::cli::write_new_output_file(files, path, &bytes, "certificate", "--certificate-out")?;
+    }
+    Ok((bytes, retained))
+}
+
+/// Emit a `report_certificate` event for a retained
+/// [`fa::ScopedPeriodActivityCertificate`], explicitly marked non-whole-book
+/// via `replay_scope`, `output_format`, `authority`, and `replay_command`.
+pub(crate) fn emit_scoped_period_activity_certificate(
+    out: &Out,
+    args: &Args,
+    certificate: &fa::ScopedPeriodActivityCertificate,
+    bytes: &[u8],
+    retained: &RetainedCertificate,
+) {
+    let digest = hex(&certificate.digest);
+    let encoded = hex(bytes);
+    let file = args.flag("--certificate-out");
+    let environment: String = ["--book", "--keys"]
+        .iter()
+        .filter_map(|flag| {
+            args.flag(flag)
+                .map(|path| format!(" {flag} {}", quoted_word(path)))
+        })
+        .collect();
+    let expected = expectations::scoped_period_activity_expectation_json(
+        &certificate.periods,
+        &certificate.account_roots,
+    )
+    .render();
+    let command = format!(
+        "fa replay C:{digest} --expect {}{environment} --json",
+        quoted_word(&expected)
+    );
+    let replay_scope = "fa-scoped-period-activity-over-prefix";
+    let authority = format!(
+        "capability:{}:scope:{}",
+        hex(&certificate.capability_commitment),
+        hex(&certificate.scope_commitment),
+    );
+    let human = match file {
+        Some(path) => format!(
+            "Retained scoped period-activity certificate {digest} (not whole-book; roots: {}; chart epoch {}) in the book at sequence {} and in {path}\n{command}",
+            certificate.account_roots.join(", "),
+            certificate.chart_epoch.0,
+            retained.recorded_at.0,
+        ),
+        None => format!(
+            "Retained scoped period-activity certificate {digest} (not whole-book; roots: {}; chart epoch {}) in the book at sequence {} ({replay_scope}, {authority})\n{command}\nCertificate bytes (hex): {encoded}",
+            certificate.account_roots.join(", "),
+            certificate.chart_epoch.0,
+            retained.recorded_at.0,
+        ),
+    };
+    out.event_with_certificate(
+        "report_certificate",
+        vec![
+            ("oid", s(&digest)),
+            ("known_at", Json::Int(i128::from(certificate.known_at.0))),
+            ("recorded_at", Json::Int(i128::from(retained.recorded_at.0))),
+            ("bytes", s(encoded)),
+            ("file", file.map_or(Json::Null, s)),
+            ("replay_command", s(command)),
+            ("replay_scope", s(replay_scope)),
+            ("authority", s(authority)),
+            ("output_format", s(fa::SCOPED_PERIOD_ACTIVITY_OUTPUT_FORMAT)),
+            ("output_digest", s(hex(&certificate.output_digest))),
+            (
+                "native_inputs",
+                Json::Int(certificate.visible_accounts.len() as i128),
+            ),
+            ("journal_root", s(hex(&certificate.scope_commitment))),
+            ("journal_leaves", Json::Int(0)),
+        ],
+        &human,
+        Some(&digest),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replay_scoped_certificate(
+    out: &Out,
+    files: &Files,
+    args: &Args,
+    book: &Book,
+    principal: VId,
+    capability: &Capability,
+    certificate: &fa::ScopedPeriodActivityCertificate,
+    expected: &expectations::Expected,
+    workpaper_requested: bool,
+    view_requested: bool,
+) -> Result<(), Fail> {
+    if workpaper_requested {
+        return Err(usage(
+            "scoped period-activity certificates do not export a workpaper",
+            "fa replay C:<oid> --json",
+        ));
+    }
+    if view_requested {
+        return Err(certificate_invalid(
+            "--view requires a roll-forward source certificate",
+        ));
+    }
+    let expected_scoped = match expected {
+        expectations::Expected::AsSupplied => None,
+        expectations::Expected::ScopedPeriodActivity(exp) => Some(exp),
+        _ => {
+            return Err(certificate_invalid(
+                "a scoped period-activity certificate accepts only a scoped-period-activity expectation",
+            ));
+        }
+    };
+    let replayed =
+        book.replay_scoped_period_activity(principal, capability, certificate, expected_scoped)??;
+    emit_scoped_period_activity_replay(out, files, args, book, certificate, &replayed)
+}
+
+fn emit_scoped_period_activity_replay(
+    out: &Out,
+    files: &Files,
+    args: &Args,
+    book: &Book,
+    certificate: &fa::ScopedPeriodActivityCertificate,
+    replayed: &fa_registers::ScopedPeriodActivity,
+) -> Result<(), Fail> {
+    if let Some(path) = args.flag("--output") {
+        crate::cli::write_new_output_file(
+            files,
+            path,
+            &certificate.output,
+            "replayed report",
+            "--output",
+        )?;
+    }
+    let digest = hex(&certificate.digest);
+    render_scoped_trial_balance(
+        out,
+        book,
+        replayed,
+        &certificate.scope_commitment,
+        Some(&digest),
+    )?;
+    out.event_with_certificate(
+        "report_replayed",
+        vec![
+            ("family", s("scoped-period-activity")),
+            ("known_at", Json::Int(i128::from(certificate.known_at.0))),
+            ("output_bytes", Json::Int(certificate.output.len() as i128)),
+            ("output_digest", s(hex(&certificate.output_digest))),
+            ("file", args.flag("--output").map_or(Json::Null, s)),
+        ],
+        &format!(
+            "Replayed scoped period-activity certificate {digest} (not whole-book; roots: {}; chart epoch {}) at sequence {} ({} canonical output bytes)",
+            certificate.account_roots.join(", "),
+            certificate.chart_epoch.0,
+            certificate.known_at.0,
+            certificate.output.len(),
+        ),
+        Some(&digest),
+    );
+    Ok(())
 }
 
 fn quoted_word(text: &str) -> String {
@@ -876,6 +1123,61 @@ pub(crate) fn replay_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             &["read"]
         },
     )?;
+    // Account-subtree capabilities replay ONLY scoped period-activity
+    // certificates matching their authorized reach, admitted pre-stamp before
+    // any AccessEvent or HEAD exposure (plan §14.2, bead fa-0x0.1).
+    if capability.accounts().is_some() {
+        if workpaper_requested {
+            return Err(usage(
+                "scoped period-activity certificates do not export a workpaper",
+                "fa replay C:<oid> --json",
+            ));
+        }
+        if view.is_some() {
+            return Err(certificate_invalid(
+                "--view requires a whole-book roll-forward source certificate",
+            ));
+        }
+        let files = &ctx.files;
+        let mut verified: Option<(
+            fa::ScopedPeriodActivityCertificate,
+            fa_registers::ScopedPeriodActivity,
+        )> = None;
+        let book = ctx.books.open_admitted_unstamped(args, |book| {
+            fa_policy::admit_read(&capability, principal, book.context().book_id)
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            book.admit_current(&capability)??;
+            let expected = expectations::parse(args, book, principal, &capability)?;
+            let expected_scoped = match expected {
+                expectations::Expected::AsSupplied => None,
+                expectations::Expected::ScopedPeriodActivity(exp) => Some(exp),
+                _ => {
+                    return Err(certificate_invalid(
+                        "account-subtree replay accepts only a scoped-period-activity expectation",
+                    ));
+                }
+            };
+            let cert =
+                read_scoped_certificate(book, files, &args.positional[1], principal, &capability)?;
+            let replayed = book.replay_scoped_period_activity(
+                principal,
+                &capability,
+                &cert,
+                expected_scoped.as_ref(),
+            )??;
+            verified = Some((cert, replayed));
+            Ok(())
+        })?;
+        let Some((cert, replayed)) = verified else {
+            return Err(Fail::Internal(
+                "admitted scoped period-activity replay produced no verdict".into(),
+            ));
+        };
+        ctx.out.at_prefix(&book, cert.known_at);
+        return emit_scoped_period_activity_replay(
+            &ctx.out, &ctx.files, args, &book, &cert, &replayed,
+        );
+    }
     // Saved provenance grants no current authority. Admission precedes
     // stamping book metadata, fetching retained bytes or reading a file.
     let mut book = ctx.books.open_admitted(args, |book| {
@@ -943,14 +1245,67 @@ pub(crate) fn replay_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )?),
         None => None,
     };
-    let bytes = read_certificate_bytes(
-        &book,
-        &ctx.files,
-        &args.positional[1],
-        principal,
-        &capability,
-    )?;
+    let transport = read_certificate_transport(&ctx.files, &args.positional[1])?;
+    let bytes = match transport {
+        CertificateTransport::Digest(digest) => {
+            match book.read_report_artifact(principal, &capability, &digest)? {
+                Ok(artifact) => artifact.canonical_bytes()?,
+                Err(refusal) if refusal.code == fa::certificate::code::CERTIFICATE_INVALID => {
+                    if let Ok(cert) =
+                        book.read_scoped_period_activity(principal, &capability, &digest)?
+                    {
+                        return replay_scoped_certificate(
+                            &ctx.out,
+                            &ctx.files,
+                            args,
+                            &book,
+                            principal,
+                            &capability,
+                            &cert,
+                            &expected,
+                            workpaper_requested,
+                            view.is_some(),
+                        );
+                    }
+                    return Err(Fail::Refusal(refusal));
+                }
+                Err(refusal) => return Err(Fail::Refusal(refusal)),
+            }
+        }
+        CertificateTransport::Bytes(bytes) => {
+            if bytes
+                .get(4..)
+                .is_some_and(|body| body.starts_with(fa::SCOPED_PERIOD_ACTIVITY_CERTIFICATE_FORMAT))
+            {
+                let cert = fa::ScopedPeriodActivityCertificate::decode(&bytes)?;
+                if cert.book_id != book.context().book_id {
+                    return Err(certificate_invalid(
+                        "scoped period-activity certificate belongs to another book",
+                    ));
+                }
+                return replay_scoped_certificate(
+                    &ctx.out,
+                    &ctx.files,
+                    args,
+                    &book,
+                    principal,
+                    &capability,
+                    &cert,
+                    &expected,
+                    workpaper_requested,
+                    view.is_some(),
+                );
+            }
+            bytes
+        }
+    };
     let artifact = decode_book_artifact(&book, &bytes)?;
+    if matches!(expected, expectations::Expected::ScopedPeriodActivity(_)) {
+        return Err(certificate_invalid(format!(
+            "a scoped-period-activity expectation names a scoped period-activity certificate, not {}",
+            artifact.family().name()
+        )));
+    }
     if matches!(
         artifact.family(),
         ReportArtifactFamily::CloseRunRehearsal

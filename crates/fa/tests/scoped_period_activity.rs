@@ -855,22 +855,41 @@ fn scoped_period_activity_folds_visible_legs_without_disclosing_full_entry() {
         "tampered scope_commitment must be refused"
     );
 
-    // (e) Agent and requires_dry_run capabilities cannot certify/retain directly.
-    let agent_cap = h.issue_subtree_token(
+    // (e) Capabilities lacking `produce` or carrying `requires_dry_run` (Human
+    // or Agent) cannot certify/retain directly; an Agent with explicit `read`
+    // and `produce` (without `requires_dry_run`) MAY certify/retain metadata
+    // certificates (matching `AsyncBook::retain_certificate`).
+    let agent_read_only = h.issue_subtree_token(
         VId(46),
         Profile::Agent,
-        &["read", "produce"],
+        &["read"],
         &["1000"],
         Some(&["FY2026-P03"]),
         None,
         false,
     );
-    let agent_err = h
+    let agent_ro_err = h
         .book
-        .certify_scoped_period_activity(&h.cx(), VId(46), &agent_cap, &periods, None)
+        .certify_scoped_period_activity(&h.cx(), VId(46), &agent_read_only, &periods, None)
         .unwrap()
         .unwrap_err();
-    assert_eq!(agent_err.code, "FA-REF-013");
+    assert_eq!(agent_ro_err.code, "FA-REF-011");
+
+    let agent_dry_run = h.issue_subtree_token(
+        VId(50),
+        Profile::Agent,
+        &["read", "produce"],
+        &["1000"],
+        Some(&["FY2026-P03"]),
+        None,
+        true,
+    );
+    let agent_dry_err = h
+        .book
+        .certify_scoped_period_activity(&h.cx(), VId(50), &agent_dry_run, &periods, None)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(agent_dry_err.code, "FA-REF-011");
 
     let dry_run_cap = h.issue_subtree_token(
         VId(47),
@@ -888,6 +907,31 @@ fn scoped_period_activity_folds_visible_legs_without_disclosing_full_entry() {
         .unwrap_err();
     assert_eq!(dry_err.code, "FA-REF-011");
 
+    let agent_producer = h.issue_subtree_token(
+        VId(51),
+        Profile::Agent,
+        &["read", "produce"],
+        &["1000"],
+        Some(&["FY2026-P03"]),
+        Some(settled_at),
+        false,
+    );
+    let agent_certified = h
+        .book
+        .certify_scoped_period_activity(
+            &h.cx(),
+            VId(51),
+            &agent_producer,
+            &periods,
+            Some(settled_at),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        agent_certified.report.trial_balance,
+        certified.report.trial_balance
+    );
+
     // (f) Out-of-scope period request refuses BEFORE loading any leg or entry.
     let out_period_err = h
         .book
@@ -902,4 +946,163 @@ fn scoped_period_activity_folds_visible_legs_without_disclosing_full_entry() {
         .unwrap_err();
     assert_eq!(out_period_err.code, "FA-REF-011");
     assert!(out_period_err.message.contains("`periods`"));
+
+    // (g) A `known_at_most`-pinned token refuses HEAD (`known_at: None`) before
+    // resolving HEAD to a sequence (no HEAD oracle).
+    let head_err = h
+        .book
+        .scoped_period_activity(&h.cx(), AUDITOR, &ordinary_cap, &periods, None)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(head_err.code, "FA-REF-011");
+    assert!(head_err.message.contains("`known_at`"));
+
+    // (h) `read_scoped_period_activity` enforces account-subtree, period, and
+    // temporal caveats against the retained certificate's bound scope.
+    assert!(
+        h.book
+            .read_scoped_period_activity(&h.cx(), VId(44), &rev_cap, &retained_1.digest)
+            .unwrap()
+            .is_err(),
+        "different-subtree token must not read retained scoped certificate"
+    );
+    let p04_cap = h.issue_subtree_token(
+        VId(48),
+        Profile::Human,
+        &["read"],
+        &["1000"],
+        Some(&["FY2026-P04"]),
+        None,
+        false,
+    );
+    let p04_read_err = h
+        .book
+        .read_scoped_period_activity(&h.cx(), VId(48), &p04_cap, &retained_1.digest)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(p04_read_err.code, "FA-REF-011");
+    let earlier_pin_cap = h.issue_subtree_token(
+        VId(49),
+        Profile::Human,
+        &["read"],
+        &["1000"],
+        Some(&["FY2026-P03"]),
+        Some(CommitSeq(settled_at.0 - 1)),
+        false,
+    );
+    let earlier_read_err = h
+        .book
+        .read_scoped_period_activity(&h.cx(), VId(49), &earlier_pin_cap, &retained_1.digest)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(earlier_read_err.code, "FA-REF-011");
+}
+
+#[test]
+fn scoped_period_activity_preserves_promoted_summary_historical_postings() {
+    let mut h = ScopedHarness::new();
+    let usd = h.usd;
+
+    // Post historical activity to leaf `1010` before it is promoted to summary.
+    h.post(
+        ymd(3, 5),
+        b"e-before-promote",
+        &[
+            ("1010", Side::Debit, usd, 30_000),
+            ("4000", Side::Credit, usd, 30_000),
+        ],
+    );
+    // Promote `1010` from leaf to summary on 2026-03-10, then open child leaf `1011`.
+    let cx = h.cx();
+    h.runtime
+        .block_on(h.book.promote_to_summary(
+            &cx,
+            "1010",
+            ymd(3, 10),
+            OWNER,
+            ymd(3, 10),
+            b"promote-1010",
+            &owner_cap(&["schema_change"]),
+        ))
+        .unwrap()
+        .unwrap();
+    h.runtime
+        .block_on(h.book.open_account(
+            &cx,
+            &AccountSpec {
+                code: "1011".into(),
+                name: "Operating Cash Checking".into(),
+                account_type: AccountType::ASSET.0,
+                normal_balance: 0,
+                is_leaf: true,
+                unit_policy: UnitPolicy::AnyCurrency,
+                parent_code: Some("1010".into()),
+                limit: None,
+            },
+            ymd(3, 11),
+            None,
+            OWNER,
+            ymd(3, 11),
+            b"open-1011",
+            &owner_cap(&["schema_change"]),
+        ))
+        .unwrap()
+        .unwrap();
+    // Post to the new child leaf `1011` and an unrelated account outside `1010`.
+    h.post(
+        ymd(3, 15),
+        b"e-child-leaf",
+        &[
+            ("1011", Side::Debit, usd, 45_000),
+            ("4000", Side::Credit, usd, 45_000),
+        ],
+    );
+    h.post(
+        ymd(3, 16),
+        b"e-outside",
+        &[
+            ("5000", Side::Debit, usd, 12_000),
+            ("2000", Side::Credit, usd, 12_000),
+        ],
+    );
+
+    let head = h.book.head(&h.cx()).unwrap();
+    let cap = h.issue_subtree_token(
+        AUDITOR,
+        Profile::Human,
+        &["read", "produce"],
+        &["1010"],
+        Some(&["FY2026-P03"]),
+        Some(head),
+        false,
+    );
+    let periods = vec!["FY2026-P03".to_string()];
+    let certified = h
+        .book
+        .certify_scoped_period_activity(&h.cx(), AUDITOR, &cap, &periods, Some(head))
+        .unwrap()
+        .unwrap();
+
+    // Must decode ONLY the 2 entries touching `1010` / `1011`, never `e-outside`!
+    assert_eq!(certified.report.work.entries_decoded, 2);
+    // Both historical postings on promoted summary `1010` and new postings on `1011` must appear.
+    let rows: Vec<(&str, i128, i128)> = certified
+        .report
+        .trial_balance
+        .rows
+        .iter()
+        .map(|r| (r.code.as_str(), r.debits, r.credits))
+        .collect();
+    assert_eq!(rows, vec![("1010", 30_000, 0), ("1011", 45_000, 0)]);
+    assert_eq!(
+        certified.report.trial_balance.unit_totals.get(&usd.0),
+        Some(&(75_000, 0))
+    );
+    // Replays cleanly at the bound chart epoch.
+    let replayed = h
+        .book
+        .replay_scoped_period_activity(&h.cx(), AUDITOR, &cap, &certified.certificate, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(replayed.trial_balance, certified.report.trial_balance);
 }

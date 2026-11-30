@@ -38,7 +38,7 @@ mod bank_coverage;
 use bank_coverage::bank_instrument_coverage_checkpoint_at;
 pub use bank_coverage::{
     BankInstrumentCoverageCheckpoint, BankInstrumentCoverageItem,
-    verify_bank_instrument_coverage_checkpoint,
+    discover_bank_instrument_coverage, verify_bank_instrument_coverage_checkpoint,
 };
 mod statement_checkpoint;
 use statement_checkpoint::statement_issuance_checkpoint_at;

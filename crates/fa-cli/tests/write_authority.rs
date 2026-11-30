@@ -1423,6 +1423,11 @@ fn rows(document: &str, entry: &str) -> Vec<Row> {
             Succeeds,
         ),
         row(
+            &["close", "bank-coverage", "--period", "FY2026-P03"],
+            &[Op::Read, Op::Reconcile],
+            Reaches,
+        ),
+        row(
             &[
                 "close",
                 "map",

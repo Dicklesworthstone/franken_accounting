@@ -61,6 +61,7 @@ const FLAGS: &[&str] = &[
     "--rehearsal",
     "--statement",
     "--comparative",
+    "--schedule-entry",
 ];
 const SWITCHES: &[&str] = &[
     "--dry-run",
@@ -86,15 +87,71 @@ pub(crate) fn close_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         "dry-run" => draft_review::discover_assets(ctx, args),
         "stage-assets" => draft_review::stage_assets(ctx, args),
         "stage-fx" => crate::fx_revaluation::stage(ctx, args),
+        "bank-coverage" => bank_coverage(ctx, args),
         "start" => run::start(ctx, args),
         "status" => run::status(ctx, args),
         "step" => run::step(ctx, args),
         "run" => run::execute(ctx, args),
         _ => Err(usage(
-            "close has map, routes, year-end, dry-run, stage-assets, stage-fx, start, status, step and run subcommands",
+            "close has map, routes, year-end, dry-run, stage-assets, stage-fx, bank-coverage, start, status, step and run subcommands",
             EXAMPLE,
         )),
     }
+}
+
+fn bank_coverage(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    options(args, &["--period", "--as-known-at"], &[])?;
+    let period = required(args, "--period")?;
+    let requested = known_at(args)?;
+    let capability = ctx.capability(args, &["read", "reconcile"])?;
+    let mut admitted = None;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        let at = book.admit_bank_match_history(&capability, requested)??;
+        if at.0 == 0 {
+            return Err(usage(
+                "bank coverage needs a recorded sequence greater than zero",
+                "fa close bank-coverage --period FY2026-P03 --as-known-at <seq> --json",
+            ));
+        }
+        admitted = Some(at);
+        Ok(())
+    })?;
+    let at = admitted.ok_or_else(|| Fail::Internal("admitted bank prefix is absent".into()))?;
+    let coverage = book.discover_bank_instrument_coverage(period, Some(at), &capability)??;
+    ctx.out.at_prefix(&book, at);
+    ctx.out.effective(format!("period:{period}"));
+    let manifest_oids: Vec<_> = coverage
+        .manifest_oids()
+        .iter()
+        .map(|oid| s(hex(&oid.0)))
+        .collect();
+    let mut human = format!(
+        "{} bank instruments covered for {period} at sequence {}",
+        coverage.instruments().len(),
+        at.0
+    );
+    for item in coverage.instruments() {
+        use std::fmt::Write;
+        let _ = write!(human, "\n{}  D:{}", item.code, hex(&item.manifest_oid.0));
+    }
+    ctx.out.event(
+        "close_bank_coverage",
+        vec![
+            ("period", s(coverage.period())),
+            ("manifest_oids", Json::Arr(manifest_oids)),
+            (
+                "coverage",
+                rehearsal::bank_coverage_json(
+                    coverage.known_at(),
+                    coverage.inventory_digest(),
+                    coverage.source_digest(),
+                    coverage.instruments(),
+                ),
+            ),
+        ],
+        &human,
+    );
+    Ok(())
 }
 
 fn options(args: &Args, flags: &[&str], switches: &[&str]) -> Result<(), Fail> {

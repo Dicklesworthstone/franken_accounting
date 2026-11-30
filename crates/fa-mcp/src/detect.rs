@@ -454,6 +454,9 @@ fn is_write_call(
     if !verb.writes {
         return false;
     }
+    if reads_close_metadata(tool) {
+        return false;
+    }
     // A verb that can write may not write on this call: a report writes only
     // when it certifies. The call's own command decides, through the
     // [[bound]] rule a token session is admitted by: it writes when its ops go
@@ -464,9 +467,6 @@ fn is_write_call(
         && let Some(ops) = fa_cli::cli::bound_command_ops(&tool.verb, &parsed)
     {
         return ops.iter().any(|op| op.name() != "read");
-    }
-    if tool.verb == "close" && matches!(tool.subcommands.as_slice(), [sub] if sub == "routes") {
-        return false;
     }
     if let Some(sel) = &tool.selector
         && let Some(sub) = arguments.get(sel).and_then(JsonValue::as_str)
@@ -488,6 +488,12 @@ fn is_write_call(
         return false;
     }
     true
+}
+
+/// These close tools read journal metadata under the caller's current authority.
+pub(crate) fn reads_close_metadata(tool: &ToolSpec) -> bool {
+    tool.verb == "close"
+        && matches!(tool.subcommands.as_slice(), [sub] if matches!(sub.as_str(), "routes" | "bank-coverage"))
 }
 
 /// A write call naming a wildcard or broadcast scope (`*`, `all`, `everything`,

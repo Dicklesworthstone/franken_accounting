@@ -320,9 +320,15 @@ fn register_bank(f: &Fixture, code: &str, account: &str) -> String {
 }
 
 fn payroll_statement(f: &Fixture) -> String {
+    payroll_statement_with_reference(f, "PAYROLL-CLOSE")
+}
+
+fn payroll_statement_with_reference(f: &Fixture, reference: &str) -> String {
     let source = f.file(
-        "payroll.mt940",
-        ":20:PAYROLL-CLOSE\n:25:PAYROLL-ACCOUNT\n:28C:1\n:60F:C260301USD0,\n:62F:C260331USD0,\n",
+        &format!("{reference}.mt940"),
+        &format!(
+            ":20:{reference}\n:25:PAYROLL-ACCOUNT\n:28C:1\n:60F:C260301USD0,\n:62F:C260331USD0,\n"
+        ),
     );
     let imported = ok(
         &f.book,
@@ -435,7 +441,29 @@ fn close_bank_portfolio_requires_every_registered_instrument_and_renders_complet
         Some(&Json::Null)
     );
 
-    let opened = start_portfolio(&f, "march-cash", &[&payroll, &operating]);
+    let discovery_at = head(&f.book);
+    let selected = ok(
+        &f.book,
+        &[
+            "close",
+            "bank-coverage",
+            "--period",
+            PERIOD,
+            "--as-known-at",
+            &discovery_at.to_string(),
+        ],
+    );
+    assert_eq!(text(&selected, "event"), "close_bank_coverage");
+    assert_eq!(
+        head(&f.book),
+        discovery_at,
+        "discovery publishes no journal entry"
+    );
+    let manifests: Vec<_> = rows(data(&selected), "manifest_oids")
+        .iter()
+        .map(|oid| oid.as_str().unwrap())
+        .collect();
+    let opened = start_portfolio(&f, "march-cash", &manifests);
     let bank = bank_task(data(&opened).get("run").unwrap());
     assert_eq!(text(bank, "kind"), "verify-bank-instrument-coverage");
     let mut expected = vec![Json::Str(payroll.clone()), Json::Str(operating.clone())];
@@ -464,6 +492,13 @@ fn close_bank_portfolio_requires_every_registered_instrument_and_renders_complet
     assert_eq!(integer(coverage, "verified_at"), before);
     assert_eq!(text(coverage, "inventory_digest").len(), 64);
     assert_eq!(text(coverage, "source_digest").len(), 64);
+    assert_eq!(
+        coverage.get("source_digest"),
+        data(&selected)
+            .get("coverage")
+            .unwrap()
+            .get("source_digest")
+    );
     let instruments = rows(coverage, "instruments");
     assert_eq!(instruments.len(), 2);
     for (code, vid, manifest, attestation) in [
@@ -544,6 +579,54 @@ fn close_bank_portfolio_requires_every_registered_instrument_and_renders_complet
         Some(&Json::Bool(true))
     );
     assert_eq!(head(&f.book), before + 2);
+}
+
+#[test]
+fn close_bank_discovery_preserves_the_prefix_and_refuses_ambiguous_coverage() {
+    let f = portfolio_fixture();
+    let discover = |at: i128| {
+        run(
+            &f.book,
+            &[
+                "close",
+                "bank-coverage",
+                "--period",
+                PERIOD,
+                "--as-known-at",
+                &at.to_string(),
+            ],
+        )
+    };
+    let genesis = head(&f.book);
+    let (exit, empty) = discover(genesis);
+    assert_eq!(exit, 0, "{empty:?}");
+    assert!(rows(data(&empty), "manifest_oids").is_empty());
+    assert_eq!(head(&f.book), genesis);
+    register_bank(&f, "PAYROLL", "1001");
+    let missing_at = head(&f.book);
+    let (exit, missing) = discover(missing_at);
+    assert_eq!(exit, 6, "{missing:?}");
+    assert!(text(data(&missing), "message").contains("PAYROLL"));
+    assert_eq!(head(&f.book), missing_at);
+
+    let first = payroll_statement(&f);
+    reconcile(&f, &first);
+    let discovered_at = head(&f.book);
+    let (exit, original) = discover(discovered_at);
+    assert_eq!(exit, 0, "{original:?}");
+    assert_eq!(
+        rows(data(&original), "manifest_oids"),
+        [Json::Str(first.clone())]
+    );
+    let second = payroll_statement_with_reference(&f, "PAYROLL-COPY");
+    assert_ne!(second, first);
+    reconcile(&f, &second);
+    let current = head(&f.book);
+    let (exit, ambiguous) = discover(current);
+    assert_eq!(exit, 6, "{ambiguous:?}");
+    assert!(text(data(&ambiguous), "message").contains("competing reconciliation manifests"));
+    assert_eq!(discover(discovered_at), (0, original));
+    assert_eq!(head(&f.book), current);
 }
 
 #[test]

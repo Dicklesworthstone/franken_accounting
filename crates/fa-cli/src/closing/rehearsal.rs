@@ -2,8 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use fa::{CloseRunRehearsal, CloseTaskRehearsalOutcome, StatementDefinition, StatementSelection};
+use fa::{
+    BankInstrumentCoverageItem, CloseRunRehearsal, CloseTaskRehearsalOutcome, StatementDefinition,
+    StatementSelection,
+};
 use fa_money::{Amount, UnitId};
+use fgdb_types::CommitSeq;
 
 use super::{options, required};
 use crate::args::Args;
@@ -11,6 +15,45 @@ use crate::cli::{Ctx, Fail, Out, hex, render_amount, usage};
 use crate::json::{Json, obj, s};
 
 const EXAMPLE: &str = "fa close dry-run --run december [--statement balance-sheet --statement income-statement --comparative FY2025-P12] [--certify | --certificate-out <new-file>] --json";
+
+pub(super) fn bank_coverage_json(
+    verified_at: CommitSeq,
+    inventory_digest: &[u8; 32],
+    source_digest: &[u8; 32],
+    instruments: &[BankInstrumentCoverageItem],
+) -> Json {
+    obj(vec![
+        ("verified_at", Json::Int(i128::from(verified_at.0))),
+        ("inventory_digest", s(hex(inventory_digest))),
+        ("source_digest", s(hex(source_digest))),
+        (
+            "instruments",
+            Json::Arr(
+                instruments
+                    .iter()
+                    .map(|item| {
+                        obj(vec![
+                            ("instrument", s(format!("{:032x}", item.instrument.0))),
+                            ("code", s(&item.code)),
+                            ("account", s(format!("{:032x}", item.account.0))),
+                            ("unit_id", Json::Int(i128::from(item.unit.0))),
+                            ("manifest_oid", s(hex(&item.manifest_oid.0))),
+                            (
+                                "attestation",
+                                obj(vec![
+                                    ("vid", s(format!("{:032x}", item.attestation.vid.0))),
+                                    ("digest", s(hex(&item.attestation.digest))),
+                                ]),
+                            ),
+                            ("statement_date", s(item.statement_date.render())),
+                            ("checkpoint_digest", s(hex(&item.checkpoint_digest))),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ])
+}
 
 pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     options(
@@ -350,52 +393,12 @@ pub(crate) fn render(
                             inventory_digest,
                             source_digest,
                             instruments,
-                        } => obj(vec![
-                            ("verified_at", Json::Int(i128::from(verified_at.0))),
-                            ("inventory_digest", s(hex(inventory_digest))),
-                            ("source_digest", s(hex(source_digest))),
-                            (
-                                "instruments",
-                                Json::Arr(
-                                    instruments
-                                        .iter()
-                                        .map(|item| {
-                                            obj(vec![
-                                                (
-                                                    "instrument",
-                                                    s(format!("{:032x}", item.instrument.0)),
-                                                ),
-                                                ("code", s(&item.code)),
-                                                ("account", s(format!("{:032x}", item.account.0))),
-                                                ("unit_id", Json::Int(i128::from(item.unit.0))),
-                                                ("manifest_oid", s(hex(&item.manifest_oid.0))),
-                                                (
-                                                    "attestation",
-                                                    obj(vec![
-                                                        (
-                                                            "vid",
-                                                            s(format!(
-                                                                "{:032x}",
-                                                                item.attestation.vid.0
-                                                            )),
-                                                        ),
-                                                        (
-                                                            "digest",
-                                                            s(hex(&item.attestation.digest)),
-                                                        ),
-                                                    ]),
-                                                ),
-                                                ("statement_date", s(item.statement_date.render())),
-                                                (
-                                                    "checkpoint_digest",
-                                                    s(hex(&item.checkpoint_digest)),
-                                                ),
-                                            ])
-                                        })
-                                        .collect(),
-                                ),
-                            ),
-                        ]),
+                        } => bank_coverage_json(
+                            *verified_at,
+                            inventory_digest,
+                            source_digest,
+                            instruments,
+                        ),
                         _ => Json::Null,
                     },
                 ),

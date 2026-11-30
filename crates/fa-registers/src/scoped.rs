@@ -28,7 +28,7 @@ use fa_model::{AccountType, EntryClass, Id128, Writer, account_vid, domain_diges
 use fa_money::Side;
 use fa_time::DateDay;
 use fgdb::Database;
-use fgdb_types::{CanonicalScalar, CommitSeq, QueryCx, VId};
+use fgdb_types::{CanonicalDecimal, CanonicalScalar, CommitSeq, QueryCx, VId};
 
 use crate::{
     RegisterCapacity, RegisterError, TbRow, TrialBalance, capacity_add, entry_from_row,
@@ -58,28 +58,38 @@ pub struct ScopedReadWork {
 pub struct ResolvedAccountSubtree {
     pub book_id: Id128,
     pub known_at: CommitSeq,
-    /// Latest creation/lifecycle sequence among the resolved subtree accounts
-    /// at `known_at` (`CommitSeq(0)` when the subtree has no accounts yet).
+    /// Latest creation sequence among the resolved subtree accounts at
+    /// `known_at` (`CommitSeq(0)` when the subtree has no accounts yet).
     pub chart_epoch: CommitSeq,
     /// Sorted, deduplicated account root codes from the capability's caveat.
     pub roots: Vec<String>,
-    /// All account VIDs in the subtree (both summary and leaf accounts).
+    /// All resolved account VIDs in the subtree (both summary and leaf accounts).
     pub members: BTreeSet<VId>,
+    /// All resolved accounts in the subtree at `known_at` (including summary
+    /// accounts promoted from leaves that may retain historical postings).
+    pub accounts: BTreeMap<VId, AccountRow>,
     /// Posting leaf accounts (`is_leaf == true`) in the subtree at `known_at`.
     pub leaves: BTreeMap<VId, AccountRow>,
     /// Canonical commitment binding `book_id`, `known_at`, `chart_epoch`,
-    /// `roots`, and every resolved leaf `(vid, code, name, type, created_at)`.
+    /// `roots`, and every resolved account `(vid, code, name, type, is_leaf, created_at)`.
     pub subtree_digest: [u8; 32],
 }
 
 impl ResolvedAccountSubtree {
-    /// Sorted list of visible leaf account VIDs.
+    /// Sorted list of all resolved account VIDs in the subtree (including
+    /// summary accounts promoted from leaves).
+    #[must_use]
+    pub fn account_vids(&self) -> Vec<VId> {
+        self.accounts.keys().copied().collect()
+    }
+
+    /// Sorted list of currently posting leaf account VIDs.
     #[must_use]
     pub fn leaf_vids(&self) -> Vec<VId> {
         self.leaves.keys().copied().collect()
     }
 
-    /// Sorted set of visible leaf account codes.
+    /// Sorted set of currently posting leaf account codes.
     #[must_use]
     pub fn leaf_codes(&self) -> BTreeSet<String> {
         self.leaves.values().map(|a| a.code.clone()).collect()
@@ -150,7 +160,9 @@ pub fn resolve_account_subtree_at<V: asupersync::fs::Vfs + Clone>(
         ));
     }
 
+    let mut visited = BTreeSet::new();
     let mut members = BTreeSet::new();
+    let mut accounts = BTreeMap::new();
     let mut pending: Vec<VId> = canonical_roots
         .iter()
         .map(|code| account_vid(book.book_id, code))
@@ -160,7 +172,7 @@ pub fn resolve_account_subtree_at<V: asupersync::fs::Vfs + Clone>(
 
     while let Some(vid) = pending.pop() {
         report_checkpoint(cx)?;
-        if !members.insert(vid) {
+        if !visited.insert(vid) {
             continue;
         }
         let Some(row) = db.vertex_at(vid, known_at)? else {
@@ -171,12 +183,14 @@ pub fn resolve_account_subtree_at<V: asupersync::fs::Vfs + Clone>(
             continue;
         }
         let account = AccountRow::decode(&row)?;
+        members.insert(vid);
         if row.created_at > chart_epoch {
             chart_epoch = row.created_at;
         }
         if account.is_leaf {
-            leaves.insert(vid, account);
+            leaves.insert(vid, account.clone());
         }
+        accounts.insert(vid, account);
         let children = db.in_neighbours_at(vid, relation::CHILD_OF, known_at)?;
         pending.extend(children);
     }
@@ -186,7 +200,7 @@ pub fn resolve_account_subtree_at<V: asupersync::fs::Vfs + Clone>(
         known_at,
         chart_epoch,
         &canonical_roots,
-        &leaves,
+        &accounts,
     )?;
 
     Ok(ResolvedAccountSubtree {
@@ -195,6 +209,7 @@ pub fn resolve_account_subtree_at<V: asupersync::fs::Vfs + Clone>(
         chart_epoch,
         roots: canonical_roots,
         members,
+        accounts,
         leaves,
         subtree_digest,
     })
@@ -205,7 +220,7 @@ fn compute_subtree_digest(
     known_at: CommitSeq,
     chart_epoch: CommitSeq,
     roots: &[String],
-    leaves: &BTreeMap<VId, AccountRow>,
+    accounts: &BTreeMap<VId, AccountRow>,
 ) -> Result<[u8; 32], RegisterError> {
     let mut w = Writer::new();
     w.fixed(&book_id.0)
@@ -214,12 +229,13 @@ fn compute_subtree_digest(
         .list(roots, |w, code| {
             w.str(code);
         });
-    let leaf_list: Vec<(&VId, &AccountRow)> = leaves.iter().collect();
-    w.list(&leaf_list, |w, (vid, row)| {
+    let account_list: Vec<(&VId, &AccountRow)> = accounts.iter().collect();
+    w.list(&account_list, |w, (vid, row)| {
         w.u128(vid.0)
             .str(&row.code)
             .str(&row.name)
-            .u16(row.account_type)
+            .u8(row.account_type)
+            .bool(row.is_leaf)
             .u64(row.created_at.0);
     });
     let bytes = w
@@ -235,29 +251,30 @@ fn leg_mirror_mantissa(
     unit_id: u32,
     book: &BookContext,
 ) -> Result<i128, KernelError> {
-    if let Some(CanonicalScalar::Bytes(raw)) = prop(row, property::AMOUNT_BYTES) {
-        let exact: [u8; 16] = raw
-            .as_slice()
-            .try_into()
-            .map_err(|_| KernelError::Corrupt("leg amount_bytes is not 16 bytes".into()))?;
-        return Ok(i128::from_le_bytes(exact));
-    }
-    let unit = book
-        .units
-        .get(fa_money::UnitId(unit_id))
-        .ok_or_else(|| KernelError::Corrupt(format!("leg references unknown unit {unit_id}")))?;
-    match prop(row, property::AMOUNT) {
-        Some(CanonicalScalar::Decimal(decimal)) => {
-            if unit.scale > 18 {
-                return Err(KernelError::Corrupt(
-                    "high-scale leg missing amount_bytes mirror".into(),
-                ));
-            }
-            let shift = 18_u32.saturating_sub(u32::from(unit.scale));
+    match (
+        prop(row, property::AMOUNT),
+        prop(row, property::AMOUNT_BYTES),
+    ) {
+        (None | Some(CanonicalScalar::Null), Some(CanonicalScalar::Bytes(raw))) => {
+            let exact: [u8; 16] = raw
+                .as_slice()
+                .try_into()
+                .map_err(|_| KernelError::Corrupt("leg amount_bytes is not 16 bytes".into()))?;
+            Ok(i128::from_le_bytes(exact))
+        }
+        (Some(CanonicalScalar::Decimal(decimal)), None | Some(CanonicalScalar::Null)) => {
+            let unit = book.units.get(fa_money::UnitId(unit_id)).ok_or_else(|| {
+                KernelError::Corrupt(format!("leg references unknown unit {unit_id}"))
+            })?;
+            let shift = CanonicalDecimal::scale()
+                .checked_sub(u32::from(unit.scale))
+                .ok_or_else(|| {
+                    KernelError::Corrupt("high-scale leg missing amount_bytes mirror".into())
+                })?;
             let divisor = 10_i128
                 .checked_pow(shift)
                 .ok_or_else(|| KernelError::Corrupt("unit scale divisor overflow".into()))?;
-            let scaled = decimal.scaled_mantissa();
+            let scaled = decimal.coefficient();
             if scaled.checked_rem(divisor) != Some(0) {
                 return Err(KernelError::Corrupt(
                     "leg amount mirror has sub-unit fractional residue".into(),
@@ -267,8 +284,8 @@ fn leg_mirror_mantissa(
                 .checked_div(divisor)
                 .ok_or_else(|| KernelError::Corrupt("leg amount mirror division overflow".into()))
         }
-        other => Err(KernelError::Corrupt(format!(
-            "leg amount mirror expected Decimal or amount_bytes, got {other:?}"
+        (amount, bytes) => Err(KernelError::Corrupt(format!(
+            "leg amount mirror invalid: amount={amount:?}, amount_bytes={bytes:?}"
         ))),
     }
 }
@@ -293,28 +310,22 @@ pub fn scoped_period_activity<V: asupersync::fs::Vfs + Clone>(
     let known_at = subtree.known_at;
     let unique_periods: BTreeSet<String> = periods.iter().cloned().collect();
     let mut selected_periods = Vec::with_capacity(unique_periods.len());
-    let mut min_start: Option<DateDay> = None;
-    let mut max_end: Option<DateDay> = None;
+    let mut period_ranges = Vec::with_capacity(unique_periods.len());
     for code in unique_periods {
         let row = period_at(db, book, &code, known_at)?;
-        min_start = Some(min_start.map_or(row.start, |seen| seen.min(row.start)));
-        max_end = Some(max_end.map_or(row.end, |seen| seen.max(row.end)));
+        period_ranges.push((row.start, row.end));
         selected_periods.push(code);
     }
-    let (Some(min_start), Some(max_end)) = (min_start, max_end) else {
-        return Err(RegisterError::InvalidSelection(
-            "select at least one period".into(),
-        ));
-    };
 
     let mut work = ScopedReadWork {
-        subtree_accounts_read: subtree.members.len(),
+        subtree_accounts_read: subtree.accounts.len(),
         ..ScopedReadWork::default()
     };
 
-    // Discover ONLY legs that post to visible subtree leaves, pre-filtering
-    // by the selected periods' civil date envelope before touching any Entry.
-    // Maps entry_vid -> discovered (lvid, ordinal, leaf_vid, side, unit_id, mantissa, effective_day).
+    // Discover ONLY legs that post to visible subtree accounts (including
+    // summary accounts promoted from leaves that retain historical postings),
+    // pre-filtering by the selected periods' civil date ranges before touching
+    // any Entry.
     #[derive(Clone, Copy)]
     struct DiscoveredLeg {
         ordinal: u16,
@@ -326,9 +337,9 @@ pub fn scoped_period_activity<V: asupersync::fs::Vfs + Clone>(
     }
     let mut candidates: BTreeMap<VId, Vec<DiscoveredLeg>> = BTreeMap::new();
 
-    for &leaf_vid in subtree.leaves.keys() {
+    for &account_vid in subtree.accounts.keys() {
         report_checkpoint(cx)?;
-        let leg_vids = db.in_neighbours_at(leaf_vid, relation::POSTS_TO, known_at)?;
+        let leg_vids = db.in_neighbours_at(account_vid, relation::POSTS_TO, known_at)?;
         for lvid in leg_vids {
             report_checkpoint(cx)?;
             let Some(leg_row) = db.vertex_at(lvid, known_at)? else {
@@ -351,7 +362,10 @@ pub fn scoped_period_activity<V: asupersync::fs::Vfs + Clone>(
                 DateDay(i32::try_from(day_raw).map_err(|_| {
                     KernelError::Corrupt("leg effective day out of i32 range".into())
                 })?);
-            if effective_day < min_start || effective_day >= max_end {
+            if !period_ranges
+                .iter()
+                .any(|&(start, end)| effective_day >= start && effective_day < end)
+            {
                 continue;
             }
             let raw_acc = bytes(&leg_row, property::ACCOUNT_REF, "leg account_ref")?;
@@ -360,10 +374,10 @@ pub fn scoped_period_activity<V: asupersync::fs::Vfs + Clone>(
                 .try_into()
                 .map_err(|_| KernelError::Corrupt("leg account_ref is not 16 bytes".into()))?;
             let account = VId(u128::from_le_bytes(acc_bytes));
-            if account != leaf_vid {
+            if account != account_vid {
                 return Err(KernelError::Corrupt(format!(
                     "leg {:032x} POSTS_TO {:032x} disagrees with account_ref {:032x}",
-                    lvid.0, leaf_vid.0, account.0
+                    lvid.0, account_vid.0, account.0
                 ))
                 .into());
             }
@@ -431,6 +445,13 @@ pub fn scoped_period_activity<V: asupersync::fs::Vfs + Clone>(
         if !fa_journal::migration::visible_at(db, &entry, known_at, &mut migration_runs)? {
             continue;
         }
+        if entry.proposal.class == EntryClass::RESOLUTION || entry.proposal.legs.is_empty() {
+            return Err(KernelError::Corrupt(format!(
+                "POSTS_TO leg points to non-posting entry {:032x}",
+                entry_vid.0
+            ))
+            .into());
+        }
         let pending = entry.proposal.class == EntryClass::PENDING;
         if pending {
             let res_vid = resolution_vid(entry_vid);
@@ -441,24 +462,32 @@ pub fn scoped_period_activity<V: asupersync::fs::Vfs + Clone>(
                     )
                     .into());
                 };
-                let target = resolution
-                    .proposal
-                    .pending
-                    .as_ref()
-                    .and_then(|p| p.resolution_of)
-                    .ok_or_else(|| {
-                        KernelError::Corrupt("resolution has no pending target".into())
-                    })?;
-                if resolution.proposal.class != EntryClass::RESOLUTION
-                    || target.vid != entry_vid
-                    || target.entry_digest != entry.entry_digest
-                    || row.created_at > res_row.created_at
-                {
-                    return Err(
-                        KernelError::Corrupt("invalid pending resolution target".into()).into(),
-                    );
+                if fa_journal::migration::visible_at(
+                    db,
+                    &resolution,
+                    known_at,
+                    &mut migration_runs,
+                )? {
+                    let target = resolution
+                        .proposal
+                        .pending
+                        .as_ref()
+                        .and_then(|p| p.resolution_of)
+                        .ok_or_else(|| {
+                            KernelError::Corrupt("resolution has no pending target".into())
+                        })?;
+                    if resolution.proposal.class != EntryClass::RESOLUTION
+                        || target.vid != entry_vid
+                        || target.entry_digest != entry.entry_digest
+                        || row.created_at > res_row.created_at
+                    {
+                        return Err(KernelError::Corrupt(
+                            "invalid pending resolution target".into(),
+                        )
+                        .into());
+                    }
+                    continue;
                 }
-                continue;
             }
         }
         if selected_periods
@@ -486,7 +515,7 @@ pub fn scoped_period_activity<V: asupersync::fs::Vfs + Clone>(
         for (idx, leg) in entry.proposal.legs.iter().enumerate() {
             let ordinal = u16::try_from(idx)
                 .map_err(|_| KernelError::Corrupt("entry leg ordinal exceeds u16".into()))?;
-            let Some(account_row) = subtree.leaves.get(&leg.account_ref) else {
+            let Some(account_row) = subtree.accounts.get(&leg.account_ref) else {
                 has_hidden_leg = true;
                 continue;
             };
@@ -583,13 +612,13 @@ pub fn scoped_period_activity<V: asupersync::fs::Vfs + Clone>(
 
     observable_entries.sort_by_key(|obs| (obs.recorded_at, obs.entry.0));
 
-    // Materialize `TrialBalance` directly from the resolved subtree leaves —
+    // Materialize `TrialBalance` directly from the resolved subtree accounts —
     // zero extra account lookups and guaranteed zero out-of-scope accounts.
     let mut rows = Vec::with_capacity(sums.len());
     let mut unit_totals: BTreeMap<u32, (i128, i128)> = BTreeMap::new();
     let mut pending_unit_totals: BTreeMap<u32, (i128, i128)> = BTreeMap::new();
     for ((account, unit_id), [debits, credits, debits_pending, credits_pending]) in sums {
-        let a = subtree.leaves.get(&account).ok_or_else(|| {
+        let a = subtree.accounts.get(&account).ok_or_else(|| {
             KernelError::Corrupt(format!(
                 "scoped fold accumulated account {:032x} outside resolved subtree",
                 account.0

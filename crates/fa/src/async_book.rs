@@ -2369,6 +2369,26 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    /// Discover the one-to-one period-end manifest set from retained bank
+    /// reconciliation history at the admitted recorded prefix.
+    pub async fn discover_bank_instrument_coverage(
+        &mut self,
+        cx: &PurposeContexts,
+        period: &str,
+        known_at: Option<CommitSeq>,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<fa_journal::close_run::BankInstrumentCoverageCheckpoint> {
+        Ok(fa_journal::close_run::discover_bank_instrument_coverage(
+            &mut self.db,
+            cx,
+            &self.context,
+            capability,
+            period,
+            known_at,
+        )
+        .await?)
+    }
+
     /// Prepare a ready period task's native proposal for independent review.
     #[allow(clippy::too_many_arguments)]
     pub async fn plan_close_task_transition(

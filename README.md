@@ -978,6 +978,12 @@ Once the drafts are staged, a controller can use their names directly in
 ]
 ```
 
+Use `fa close bank-coverage --period FY2026-P03 --as-known-at <seq> --json`
+to discover the retained period-end bank reconciliations at the same source
+prefix. It requires Read and Reconcile. Copy `manifest_oids` into a task's
+`verify_bank_instrument_coverage` action. Discovery refuses missing, competing,
+or drifted reconciliations. The MCP tool is `fa_bank_close_coverage`.
+
 Run `fa close start --run march --period FY2026-P03 --tasks close-tasks.json`
 with `--as-known-at <seq>` set to a recorded sequence after the drafts were
 staged. This requires Read, Close, and Produce. It derives every named draft

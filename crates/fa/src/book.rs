@@ -2322,6 +2322,20 @@ impl Book {
         )))
     }
 
+    /// Discover the exact retained manifest set for a period close. Every
+    /// registered bank must have one unambiguous reconciliation at the cutoff.
+    pub fn discover_bank_instrument_coverage(
+        &mut self,
+        period: &str,
+        known_at: Option<CommitSeq>,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<fa_journal::close_run::BankInstrumentCoverageCheckpoint> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.discover_bank_instrument_coverage(&purposes, period, known_at, capability)
+        ))
+    }
+
     /// Prepare the exact period-transition proposal for a ready close task.
     #[allow(clippy::too_many_arguments)]
     pub fn plan_close_task_transition(

@@ -34,12 +34,17 @@ pub(crate) enum Expected {
     /// workpaper needs it.
     Aging(fa::AgingRequest),
     DueDateAging(fa::AgingRequest),
+    /// Independent reach expectation for an account-subtree period-activity
+    /// certificate (`kind: "scoped-period-activity"`, bead fa-0x0.1).
+    ScopedPeriodActivity(fa::ScopedPeriodActivityExpectation),
 }
 
 impl Expected {
     pub(crate) fn borrowed(&self) -> fa::ReportArtifactExpectation<'_> {
         match self {
-            Self::AsSupplied => fa::ReportArtifactExpectation::AsSupplied,
+            Self::AsSupplied | Self::ScopedPeriodActivity(_) => {
+                fa::ReportArtifactExpectation::AsSupplied
+            }
             Self::Lots(request) => fa::ReportArtifactExpectation::Lots(request),
             Self::DueDateAging(request) => fa::ReportArtifactExpectation::DueDateAging(request),
             Self::CashFlow(request, definition) => fa::ReportArtifactExpectation::CashFlow {
@@ -689,6 +694,38 @@ pub(crate) fn parse(
                 buckets: aging_buckets(&doc)?,
             }))
         }
+        "scoped-period-activity" => {
+            exact_fields(&doc, &["kind", "periods", "account_roots"])?;
+            let periods = array(&doc, "periods")?
+                .iter()
+                .map(|item| match item {
+                    Json::Str(code) if !code.is_empty() => Ok(code.clone()),
+                    _ => Err(invalid(
+                        "expected periods must contain nonempty period codes",
+                    )),
+                })
+                .collect::<Result<Vec<_>, Fail>>()?;
+            let account_roots = array(&doc, "account_roots")?
+                .iter()
+                .map(|item| match item {
+                    Json::Str(code) if !code.is_empty() => Ok(code.clone()),
+                    _ => Err(invalid(
+                        "expected account_roots must contain nonempty account codes",
+                    )),
+                })
+                .collect::<Result<Vec<_>, Fail>>()?;
+            if periods.is_empty() || account_roots.is_empty() {
+                return Err(invalid(
+                    "expected periods and account_roots must both be nonempty",
+                ));
+            }
+            Ok(Expected::ScopedPeriodActivity(
+                fa::ScopedPeriodActivityExpectation {
+                    periods,
+                    account_roots,
+                },
+            ))
+        }
         other => Err(invalid(format!(
             "unsupported replay expectation kind '{other}'"
         ))),
@@ -727,6 +764,20 @@ fn scope_fields(request: &RollForwardRequest) -> Vec<(&'static str, Json)> {
                 .map_or(Json::Null, |seq| Json::Int(i128::from(seq.0))),
         ),
     ]
+}
+
+pub(crate) fn scoped_period_activity_expectation_json(
+    periods: &[String],
+    account_roots: &[String],
+) -> Json {
+    obj(vec![
+        ("kind", s("scoped-period-activity")),
+        ("periods", Json::Arr(periods.iter().map(s).collect())),
+        (
+            "account_roots",
+            Json::Arr(account_roots.iter().map(s).collect()),
+        ),
+    ])
 }
 
 pub(crate) fn lots_expectation_json(request: &fa::LotsRequest) -> Json {

@@ -105,6 +105,30 @@ pub fn verify_bank_instrument_coverage_checkpoint<V: Vfs + Clone>(
     bank_instrument_coverage_checkpoint_at(db, cx, book, manifest_oids, period, at)
 }
 
+/// Discover the manifest set only when each registered bank has one distinct
+/// attested statement ending on the close date. Verify the selected set with
+/// the same native checks used by close execution.
+pub async fn discover_bank_instrument_coverage<V: Vfs + Clone>(
+    db: &mut Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    period: &str,
+    known_at: Option<CommitSeq>,
+) -> Outcome<BankInstrumentCoverageCheckpoint> {
+    let at = match admit_bank_match_history(db, book, capability, known_at)? {
+        Ok(at) => at,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if let Err(refusal) = crate::scratch::ensure_history(db, cx).await? {
+        return Ok(Err(refusal));
+    }
+    if let Err(refusal) = admit_bank_match_history(db, book, capability, Some(at))? {
+        return Ok(Err(refusal));
+    }
+    bank_coverage_at(db, cx, book, None, period, at)
+}
+
 /// The caller already admitted source access, or is authenticating an
 /// original receipt at its recorded prefix. Both paths reproduce native
 /// history; a caller-supplied count is never evidence of completeness.
@@ -116,12 +140,24 @@ pub(super) fn bank_instrument_coverage_checkpoint_at<V: Vfs + Clone>(
     period_code: &str,
     at: CommitSeq,
 ) -> Outcome<BankInstrumentCoverageCheckpoint> {
-    if manifest_oids.len() > MAX_BANK_INSTRUMENT_COVERAGE {
+    bank_coverage_at(db, cx, book, Some(manifest_oids), period_code, at)
+}
+
+fn bank_coverage_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    manifest_oids: Option<&[Oid]>,
+    period_code: &str,
+    at: CommitSeq,
+) -> Outcome<BankInstrumentCoverageCheckpoint> {
+    let requested = manifest_oids.unwrap_or_default();
+    if requested.len() > MAX_BANK_INSTRUMENT_COVERAGE {
         return Ok(Err(incomplete(format!(
             "bank coverage exceeds the {MAX_BANK_INSTRUMENT_COVERAGE}-manifest close-graph bound",
         ))));
     }
-    let mut selected = manifest_oids.to_vec();
+    let mut selected = requested.to_vec();
     selected.sort_by_key(|oid| oid.0);
     if selected.windows(2).any(|pair| pair[0] == pair[1]) {
         return Ok(Err(incomplete(
@@ -158,7 +194,7 @@ pub(super) fn bank_instrument_coverage_checkpoint_at<V: Vfs + Clone>(
             ))));
         }
     }
-    if selected.len() != banks.len() {
+    if manifest_oids.is_some() && selected.len() != banks.len() {
         return Ok(Err(incomplete(format!(
             "bank coverage selects {} manifests for {} registered bank instruments; every instrument requires one distinct manifest",
             selected.len(),
@@ -196,7 +232,7 @@ pub(super) fn bank_instrument_coverage_checkpoint_at<V: Vfs + Clone>(
         b"fa:close-bank-instrument-inventory:v1",
         &[&inventory.finish().map_err(super::encode)?],
     );
-    let states = if selected.is_empty() {
+    let states = if banks.is_empty() {
         Vec::new()
     } else {
         match reconciliation_states_at(db, cx, book, None, at)? {
@@ -204,6 +240,33 @@ pub(super) fn bank_instrument_coverage_checkpoint_at<V: Vfs + Clone>(
             Err(refusal) => return Ok(Err(refusal)),
         }
     };
+    if manifest_oids.is_none() {
+        for instrument in &banks {
+            let mut candidates = states
+                .iter()
+                .filter(|state| {
+                    let manifest = &state.recorded.claim.manifest;
+                    manifest.account == instrument.mirrors_account
+                        && manifest.unit == instrument.unit
+                        && manifest.statement_date.0 == period.end.0 - 1
+                })
+                .map(|state| state.recorded.claim.manifest_oid);
+            let Some(oid) = candidates.next() else {
+                return Ok(Err(incomplete(format!(
+                    "registered bank instrument `{}` has no reconciled statement on the final day of {} at this prefix",
+                    instrument.code, period.code,
+                ))));
+            };
+            if candidates.any(|other| other != oid) {
+                return Ok(Err(incomplete(format!(
+                    "registered bank instrument `{}` has competing reconciliation manifests on the final day of {}; select the exact manifest explicitly",
+                    instrument.code, period.code,
+                ))));
+            }
+            selected.push(oid);
+        }
+        selected.sort_by_key(|oid| oid.0);
+    }
     let mut instruments = Vec::with_capacity(banks.len());
     let mut attestations = BTreeSet::new();
     for manifest_oid in &selected {

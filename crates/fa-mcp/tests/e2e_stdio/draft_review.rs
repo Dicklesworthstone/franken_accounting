@@ -174,6 +174,45 @@ fn period_only_close_discovery_preserves_read_only_stdio_authority() {
 }
 
 #[test]
+fn close_bank_coverage_reuses_the_admitted_historical_prefix_over_stdio() {
+    let fixture = Fixture::new();
+    let before = head(&fixture.book_arg);
+    let mut reader = Mcp::start_with(
+        &fixture.book,
+        &[
+            "--cluster",
+            "fa.bank",
+            "--principal",
+            "bank-coverage-reader",
+            "--grant",
+            "read",
+            "--grant",
+            "reconcile",
+        ],
+    );
+    reader.discover();
+    let (error, body, result) = call_tool(
+        &mut reader,
+        "fa_bank_close_coverage",
+        json!({"period": PERIOD, "as_known_at": before.to_string()}),
+    );
+    assert!(!error, "{body}");
+    let data = wire(&body);
+    assert_eq!(data["period"], json!(PERIOD));
+    assert_eq!(data["manifest_oids"], json!([]));
+    assert_eq!(data["coverage"]["verified_at"], json!(before));
+    assert_eq!(data["coverage"]["instruments"], json!([]));
+    let metadata = envelope(&result);
+    assert_eq!(metadata["events"], json!(["close_bank_coverage"]));
+    assert_eq!(metadata["authority"]["ops"], json!(["read", "reconcile"]));
+    assert_eq!(reader.finish(), 0);
+    assert_eq!(
+        access_receipts_since(&fixture.book_arg, before, "bank-coverage-reader"),
+        ["close bank-coverage"]
+    );
+}
+
+#[test]
 fn prepare_close_macro_discovers_due_asset_charges_at_trial_balance_snapshot() {
     let fixture = Fixture::with_chart(
         r#"{"accounts":[
