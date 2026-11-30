@@ -2202,6 +2202,31 @@ pub fn account_scope<V: asupersync::fs::Vfs + Clone>(
     Ok(Some(AccountScope::compiled(members)))
 }
 
+/// Compile the capability's `accounts` caveat for this book at recorded prefix
+/// `at` (plan §14.2, bead fa-0x0.1): walks `CHILD_OF` strictly downward from
+/// the caveat's own roots at `at`, observing no account outside the scope.
+pub fn account_scope_at<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    current: &Current<'_>,
+    at: CommitSeq,
+) -> Result<Option<AccountScope>, KernelError> {
+    let Some(roots) = current.capability.accounts() else {
+        return Ok(None);
+    };
+    let mut members = BTreeSet::new();
+    let mut pending: Vec<VId> = roots
+        .iter()
+        .map(|code| account_vid(book.book_id, code))
+        .collect();
+    while let Some(vid) = pending.pop() {
+        if members.insert(vid) {
+            pending.extend(db.in_neighbours_at(vid, relation::CHILD_OF, at)?);
+        }
+    }
+    Ok(Some(AccountScope::compiled(members)))
+}
+
 /// The period `code` names in this book's calendar, computed from the
 /// calendar alone (codes are `FY{year}-…`, plan §7.3), so a `periods` or
 /// `effective` caveat is judged before the period row is read. `None` when
@@ -2496,6 +2521,30 @@ pub fn admit_reads<V: asupersync::fs::Vfs + Clone>(
     }))
 }
 
+/// Admit `principal`'s account-subtree read of this book under `capability`
+/// (plan §14.2, bead fa-0x0.1): checks holder, `read`, `books`, expiry and
+/// revocation at current head without refusing an `accounts` caveat. Only
+/// operations that project the authorized account reach before loading
+/// payloads (such as scoped period activity) may use this admission; every
+/// whole-book and unscoped read keeps [`admit_reads`].
+pub fn admit_account_scoped_reads<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    principal: VId,
+    capability: &Capability,
+) -> Outcome<ReadAuthority> {
+    if let Err(d) = fa_policy::admit_read(capability, principal, book.book_id) {
+        return Ok(Err(refusal(&d)));
+    }
+    if let Err(r) = current_read(db, book.book_id, capability)? {
+        return Ok(Err(r));
+    }
+    Ok(Ok(ReadAuthority {
+        book: book.book_id,
+        capability: capability.clone(),
+    }))
+}
+
 impl ReadAuthority {
     /// The capability these reads are admitted under.
     #[must_use]
@@ -2560,6 +2609,32 @@ impl ReadAuthority {
     /// such as open items): a `periods` or `effective` caveat refuses it.
     pub fn whole_book(&self, seq: CommitSeq) -> Result<(), Refusal> {
         self.reach(seq, None, None)
+    }
+
+    /// A scoped period-activity read of `codes` at `seq` over an explicitly
+    /// projected `accounts` reach (bead fa-0x0.1): verifies `known_at_most`,
+    /// `periods`, `effective_through`, and `accounts` together before any leg
+    /// or entry payload is loaded.
+    pub fn scoped_periods(
+        &self,
+        book: &BookContext,
+        seq: CommitSeq,
+        codes: &[&str],
+        scope: &AccountScope,
+        accounts: &[VId],
+    ) -> Result<(), Refusal> {
+        fa_policy::reach(
+            &self.capability,
+            &Reach {
+                branch: Some(Id128::TRUNK),
+                observes: fa_policy::Observes::At(seq),
+                periods: Some(codes),
+                through: last_day(book, codes),
+                accounts: Some(accounts),
+            },
+            Some(scope),
+        )
+        .map_err(|d| refusal(&d))
     }
 
     fn reach(

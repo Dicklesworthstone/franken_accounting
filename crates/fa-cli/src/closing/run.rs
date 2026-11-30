@@ -570,14 +570,22 @@ pub(super) fn start(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             action,
         });
     }
-    // Resolve every named draft before retaining any review. Native close
-    // creation then replays the retained artifacts and checks the complete graph.
-    for certificate in certificates {
-        book.retain_draft_diff(principal, &capability, &certificate)??;
-    }
     let description = args
         .flag("--description")
         .unwrap_or("start reviewed close run");
+    if !certificates.is_empty() {
+        book.preflight_close_run(
+            &capability,
+            name,
+            period,
+            tasks.clone(),
+            description,
+            &certificates,
+        )??;
+        for certificate in certificates {
+            book.retain_draft_diff(principal, &capability, &certificate)??;
+        }
+    }
     let view = book.start_close_run(capability, name, period, tasks, description)??;
     ctx.out.at_book(&book)?;
     ctx.out.effective(format!("period:{}", view.body.period));

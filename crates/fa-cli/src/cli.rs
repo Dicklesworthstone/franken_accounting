@@ -20526,6 +20526,53 @@ fn plain_gl_prefix_read(args: &Args) -> bool {
             || sub == Some("aging") && !args.switch("--reconcile"))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn open_gl_book<'a>(
+    books: &'a mut BookSource<'_>,
+    args: &Args,
+    files: &Files,
+    out: &Out,
+    who: VId,
+    capability: &Capability,
+    certify: bool,
+    prefix_read: bool,
+) -> Result<BookRef<'a>, Fail> {
+    let mut admitted_prefix = None;
+    let admit_report = |book: &mut Book| -> Result<(), Fail> {
+        if certify {
+            gl_certificate_preflight(book, files, args, capability)?;
+        } else if prefix_read {
+            // These plain reports read one complete recorded prefix before
+            // projecting their account/date selection. Admit that prefix,
+            // never the selected output rows, and keep all non-temporal
+            // scopes fail-closed. Instant resolution still needs head access.
+            let scope = book.read_scope(who, capability)??;
+            let (known_at, _) = known_at_read_flag(args, book, out, capability)?;
+            let at = scope.admit_whole_book(known_at)??;
+            book.prepare_report_history(who, capability, known_at)??;
+            admitted_prefix = Some(at);
+            return Ok(());
+        } else {
+            book.read_scope(who, capability)??;
+            fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None)
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        }
+        book.prepare_report_history(who, capability, None)??;
+        Ok(())
+    };
+    if prefix_read {
+        let book = books.open_admitted_unstamped(args, admit_report)?;
+        if let Some(at) = admitted_prefix {
+            out.at_prefix(&book, at);
+        } else {
+            out.at_book(&book)?;
+        }
+        Ok(book)
+    } else {
+        books.open_admitted(args, admit_report)
+    }
+}
+
 fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if args.flag_all("--certificate-out").len() > 1 {
         return Err(usage(
@@ -20586,42 +20633,6 @@ fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let out = &ctx.out;
     let files = &ctx.files;
     let prefix_read = plain_gl_prefix_read(args);
-    let open_gl = |books: &mut BookSource<'_>| -> Result<BookRef<'_>, Fail> {
-        let mut admitted_prefix = None;
-        let admit_report = |book: &mut Book| -> Result<(), Fail> {
-            if certify {
-                gl_certificate_preflight(book, files, args, &capability)?;
-            } else if prefix_read {
-                // These plain reports read one complete recorded prefix before
-                // projecting their account/date selection. Admit that prefix,
-                // never the selected output rows, and keep all non-temporal
-                // scopes fail-closed. Instant resolution still needs head access.
-                let scope = book.read_scope(who, &capability)??;
-                let (known_at, _) = known_at_read_flag(args, book, out, &capability)?;
-                let at = scope.admit_whole_book(known_at)??;
-                book.prepare_report_history(who, &capability, known_at)??;
-                admitted_prefix = Some(at);
-                return Ok(());
-            } else {
-                book.read_scope(who, &capability)??;
-                fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None)
-                    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-            }
-            book.prepare_report_history(who, &capability, None)??;
-            Ok(())
-        };
-        if prefix_read {
-            let book = books.open_admitted_unstamped(args, admit_report)?;
-            if let Some(at) = admitted_prefix {
-                out.at_prefix(&book, at);
-            } else {
-                out.at_book(&book)?;
-            }
-            Ok(book)
-        } else {
-            books.open_admitted(args, admit_report)
-        }
-    };
     match sub {
         Some("detail") => {
             if args.positional.len() != 2 {
@@ -20630,7 +20641,16 @@ fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "fa gl detail --account <code> --from YYYY-MM-DD --to YYYY-MM-DD --book <dir>",
                 ));
             }
-            let mut book = open_gl(&mut ctx.books)?;
+            let mut book = open_gl_book(
+                &mut ctx.books,
+                args,
+                files,
+                out,
+                who,
+                &capability,
+                certify,
+                prefix_read,
+            )?;
             let req = parse_gl_scope(
                 args,
                 &book,
@@ -20684,7 +20704,16 @@ fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "fa gl roll-forward --account <code> --from YYYY-MM-DD --to YYYY-MM-DD --book <dir>",
                 ));
             }
-            let mut book = open_gl(&mut ctx.books)?;
+            let mut book = open_gl_book(
+                &mut ctx.books,
+                args,
+                files,
+                out,
+                who,
+                &capability,
+                certify,
+                prefix_read,
+            )?;
             let req = parse_gl_scope(
                 args,
                 &book,
@@ -20826,7 +20855,16 @@ fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "fa aging ar --as-of YYYY-MM-DD, or fa gl aging --account <code> --as-of YYYY-MM-DD",
                 ));
             }
-            let mut book = open_gl(&mut ctx.books)?;
+            let mut book = open_gl_book(
+                &mut ctx.books,
+                args,
+                files,
+                out,
+                who,
+                &capability,
+                certify,
+                prefix_read,
+            )?;
             let as_of = args.require("--as-of", "YYYY-MM-DD")?;
             let day = DateDay::parse(as_of).map_err(|e| {
                 usage(
@@ -21435,7 +21473,16 @@ fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "fa gl cash-flow --account <code> --from YYYY-MM-DD --to YYYY-MM-DD --policy <file.json|-> --book <dir>",
                 ));
             }
-            let mut book = open_gl(&mut ctx.books)?;
+            let mut book = open_gl_book(
+                &mut ctx.books,
+                args,
+                files,
+                out,
+                who,
+                &capability,
+                certify,
+                prefix_read,
+            )?;
             for flag in ["--policy", "--policy-name"] {
                 if args.flag_all(flag).len() > 1 {
                     return Err(usage(
@@ -21873,7 +21920,16 @@ fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 "--account",
                 "<code> (an AnyUnit lot-tracked account such as 1400)",
             )?;
-            let mut book = open_gl(&mut ctx.books)?;
+            let mut book = open_gl_book(
+                &mut ctx.books,
+                args,
+                files,
+                out,
+                who,
+                &capability,
+                certify,
+                prefix_read,
+            )?;
             let account = account_vid(book.context().book_id, account_code);
             let effective_through = match args.flag("--as-of") {
                 Some(as_of) => {

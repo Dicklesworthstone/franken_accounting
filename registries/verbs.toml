@@ -169,10 +169,10 @@ example = "fa calendar periods --fiscal-year 2026 --book ./books/myco --json"
 
 [[verb]]
 name = "close"
-summary = "Discover due asset charges with close dry-run --period PERIOD. Stage asset or FX drafts from the same prefix with close stage-assets and close stage-fx. Rehearse reviewed drafts and close runs, then execute reviewed tasks with durable dependency readiness and atomic completion. Prepare year-end closes and inspect routes."
+summary = "Discover due asset charges with close dry-run --period PERIOD. Stage asset or FX drafts from the same prefix with close stage-assets and close stage-fx. Use stage-assets --schedule-entry to select one due charge. Rehearse reviewed drafts and close runs, then execute reviewed tasks with durable dependency readiness and atomic completion. Prepare year-end closes and inspect routes."
 writes = true
 subcommands = ["map","routes","year-end","dry-run","stage-assets","stage-fx","start","status","step","run"]
-flags = ["--route","--effective-from","--as-of","--as-known-at","--fiscal-year","--period","--account","--rate","--entity","--key","--description","--evidence","--approval","--review","--review-out","--digest","--plan-out","--grant","--draft","--scenario","--certificate-out","--run","--tasks","--task","--plan","--reason","--rehearsal","--statement","--comparative"]
+flags = ["--route","--effective-from","--as-of","--as-known-at","--fiscal-year","--period","--account","--rate","--entity","--key","--description","--evidence","--schedule-entry","--approval","--review","--review-out","--digest","--plan-out","--grant","--draft","--scenario","--certificate-out","--run","--tasks","--task","--plan","--reason","--rehearsal","--statement","--comparative"]
 switches = ["--dry-run","--review-only","--case-review","--certify","--allocate-open-items"]
 events = ["closing_routes_recorded","closing_routes","closing_reviewed","closing_noop","fx_revaluation_noop","draft_planned","scenario_run","posted","recorded","plan","draft_diff","report_certificate","close_asset_charges","close_run","close_task_recorded","close_task_planned","close_run_progress","close_run_rehearsal"]
 exits = [0,2,3,4,5,6,7,8]
@@ -5679,10 +5679,10 @@ name = "stage_assets"
 verb = "close"
 subcommands = ["stage-assets"]
 positionals = []
-flags = ["--period", "--as-known-at", "--draft", "--key", "--evidence"]
+flags = ["--period", "--as-known-at", "--draft", "--key", "--evidence", "--schedule-entry"]
 switches = []
 required = ["--period", "--as-known-at", "--draft", "--key"]
-dont = ["Run fa_close_dry_run with period first. Use its known_at and bind every due schedule_entry with evidence values of the form <schedule-entry>=D:<oid>. Evidence documents must exist at that same sequence. The owned draft receives one atomic Plan and no monetary entry posts. Exact retries use the same draft, key, prefix and evidence.", "Rehearse and review the draft with fa_close_dry_run before independent promotion. Native posting and evidence laws still apply."]
+dont = ["Run fa_close_dry_run with period first. Use its known_at and bind every due schedule_entry with evidence values of the form <schedule-entry>=D:<oid>. If schedules share an acquisition, stage each in its own draft by setting schedule_entry and supplying evidence for that selected charge. Evidence documents must exist at that same sequence. The owned draft receives one atomic Plan and no monetary entry posts. Exact retries use the same draft, key, prefix, schedule selection and evidence.", "Rehearse and review the draft with fa_close_dry_run before independent promotion. Native posting and evidence laws still apply."]
 mistakes = ["Providing a schedule name instead of its immutable schedule_entry, omitting a due schedule, or using evidence imported after the checklist. Re-run discovery after importing new evidence."]
 
 [[mcp.tool]]

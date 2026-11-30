@@ -568,6 +568,139 @@ async fn retain_inner<V: Vfs + Clone, W: Vfs + Clone>(
     }
 }
 
+/// Retain a verified [`crate::ScopedPeriodActivityCertificate`] directly under
+/// its own content digest without constructing a whole-book `ReportCertificate`.
+pub(crate) async fn retain_scoped_period_activity<V: Vfs + Clone>(
+    db: &mut Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    certificate: &crate::ScopedPeriodActivityCertificate,
+    verified_at: CommitSeq,
+) -> Outcome<RetainedCertificate> {
+    let query_cx = cx.query();
+    query_cx.checkpoint().map_err(BookError::Context)?;
+    if certificate.book_id != book.book_id {
+        return Ok(Err(invalid("the certificate belongs to a different book")));
+    }
+    let payload = match certificate.canonical_bytes() {
+        Ok(payload) => payload,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let digest = &certificate.digest;
+    let vid = certificate_vid(book.book_id, digest);
+    let txn_cx = cx.txn();
+    let mut txn = db.begin(&txn_cx).map_err(KernelError::from)?;
+    if verified_at != txn.basis() {
+        txn.abort();
+        return Ok(Err(Refusal::new(
+            fa_journal::refusal::code::CONFLICT,
+            exit::CONFLICT,
+            "the book changed after scoped certificate replay and authority validation",
+            "FA-INV-10 / FA-INV-11 (retention binds the current authorization and replay basis)",
+            "retry retention with the same certificate and scope",
+        )));
+    }
+    if let Some(row) = txn.vertex(db, vid).map_err(KernelError::from)? {
+        let stored = read_scoped_row(db, &query_cx, book, digest, &row, txn.basis());
+        txn.abort();
+        let stored = match stored? {
+            Ok(stored) => stored,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let stored_bytes = match stored.canonical_bytes() {
+            Ok(bytes) => bytes,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if stored != *certificate || stored_bytes != payload {
+            return Ok(Err(invalid(
+                "the retained scoped certificate locator contains different canonical bytes",
+            )));
+        }
+        return Ok(Ok(RetainedCertificate {
+            digest: *digest,
+            recorded_at: row.created_at,
+        }));
+    }
+    query_cx.checkpoint().map_err(BookError::Context)?;
+    let batch = match chunks::stage(&query_cx, book, digest, vid, payload)? {
+        Ok(batch) => batch,
+        Err(refusal) => {
+            txn.abort();
+            return Ok(Err(refusal));
+        }
+    };
+    if let Err(error) = txn.write(db, batch) {
+        txn.abort();
+        return refused_write(error);
+    }
+    cx.commit().checkpoint().map_err(BookError::Context)?;
+    match txn.commit(db, &cx.commit()).await {
+        Ok(recorded_at) => Ok(Ok(RetainedCertificate {
+            digest: *digest,
+            recorded_at,
+        })),
+        Err(error) => refused_write(error),
+    }
+}
+
+fn read_scoped_row<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &QueryCx,
+    book: &BookContext,
+    digest: &[u8; 32],
+    row: &VertexRow,
+    at: CommitSeq,
+) -> Outcome<crate::ScopedPeriodActivityCertificate> {
+    let payload = match record_payload(row, book, digest, certificate_vid(book.book_id, digest)) {
+        Ok(payload) => payload,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if let Err(refusal) = original_record(db, cx, row)? {
+        return Ok(Err(refusal));
+    }
+    let raw = match chunks::Manifest::decode(payload) {
+        Ok(Some(manifest)) => match chunks::read(db, cx, book, digest, row, at, manifest)? {
+            Ok(bytes) => bytes,
+            Err(refusal) => return Ok(Err(refusal)),
+        },
+        Ok(None) => payload.to_vec(),
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let cert = match crate::ScopedPeriodActivityCertificate::decode(&raw) {
+        Ok(cert) => cert,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if cert.book_id != book.book_id || &cert.digest != digest {
+        return Ok(Err(invalid(
+            "retained scoped certificate bytes disagree with their locator",
+        )));
+    }
+    Ok(Ok(cert))
+}
+
+/// Read a retained [`crate::ScopedPeriodActivityCertificate`] by digest.
+pub(crate) fn read_scoped_period_activity<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &QueryCx,
+    book: &BookContext,
+    digest: &[u8; 32],
+) -> Outcome<crate::ScopedPeriodActivityCertificate> {
+    cx.checkpoint().map_err(BookError::Context)?;
+    let at = db.frontier().map_err(KernelError::from)?;
+    let vid = certificate_vid(book.book_id, digest);
+    let Some(row) = db
+        .vertex_at(vid, at)
+        .map_err(KernelError::from)?
+        .map(|row| row.seen_at(at))
+    else {
+        return Ok(Err(invalid(format!(
+            "scoped period-activity certificate {:032x} is not retained in this book",
+            vid.0
+        ))));
+    };
+    read_scoped_row(db, cx, book, digest, &row, at)
+}
+
 #[cfg(test)]
 mod external_record_codec {
     use super::*;

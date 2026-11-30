@@ -112,6 +112,12 @@ pub mod report_artifact;
 pub mod roll_forward;
 pub mod rule;
 pub mod scenario;
+pub mod scoped_activity;
+pub use scoped_activity::{
+    CertifiedScopedPeriodActivity, SCOPED_PERIOD_ACTIVITY_CERTIFICATE_FORMAT,
+    SCOPED_PERIOD_ACTIVITY_OUTPUT_FORMAT, SCOPED_PERIOD_ACTIVITY_SCOPE_DOMAIN,
+    ScopedPeriodActivityCertificate, ScopedPeriodActivityExpectation,
+};
 pub mod search;
 pub mod settlement;
 pub mod settlement_group;

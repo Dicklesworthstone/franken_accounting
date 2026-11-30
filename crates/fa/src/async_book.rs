@@ -1857,7 +1857,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         digest: &[u8; 32],
         period: &str,
     ) -> Outcome<(fa_journal::DraftRehearsalSource, Vec<fa_model::EntryRef>)> {
-        use crate::draft_review::{check_replay, invalid};
+        use crate::draft_review::invalid;
         let artifact = match self
             .read_report_artifact(cx, capability.holder(), capability, digest)
             .await?
@@ -1878,12 +1878,25 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(certificate) => certificate,
             Err(refusal) => return Ok(Err(refusal)),
         };
+        self.replay_close_certificate(cx, capability, &certificate, digest, period)
+            .await
+    }
+
+    async fn replay_close_certificate(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &fa_journal::Capability,
+        certificate: &crate::DraftDiffCertificate,
+        digest: &[u8; 32],
+        period: &str,
+    ) -> Outcome<(fa_journal::DraftRehearsalSource, Vec<fa_model::EntryRef>)> {
+        use crate::draft_review::{check_replay, invalid};
         if certificate.digest() != digest
             || certificate.period() != period
             || certificate.source().body.book_id != self.context.book_id
         {
             return Ok(Err(invalid(
-                "the retained draft review does not select this exact book, certificate and close period",
+                "the draft review does not select this exact book, certificate and close period",
             )));
         }
         let keys = BookKeys::generate(&self.entropy)?;
@@ -1919,7 +1932,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Err(refusal) => return Ok(Err(refusal)),
         };
         let draft = scratch.trial_balance_at(cx, &[period.to_string()], None)?;
-        let report = match check_replay(&certificate, &rehearsal, &trunk, &draft) {
+        let report = match check_replay(certificate, &rehearsal, &trunk, &draft) {
             Ok(report) => report,
             Err(refusal) => return Ok(Err(refusal)),
         };
@@ -1938,6 +1951,66 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         tasks: Vec<crate::ReviewedCloseTask>,
         description: &str,
     ) -> Outcome<fa_journal::close_run::CloseRunView> {
+        let definition = match self
+            .reviewed_close_definition(cx, &capability, name, period, tasks, &[])
+            .await?
+        {
+            Ok(definition) => definition,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let description = self.seal_text(cx, description)?;
+        Ok(fa_journal::create_close_run(
+            &mut self.db,
+            cx,
+            &self.context,
+            &definition,
+            &capability,
+            description,
+        )
+        .await?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn preflight_close_run(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &fa_journal::Capability,
+        name: &str,
+        period: &str,
+        tasks: Vec<crate::ReviewedCloseTask>,
+        description: &str,
+        reviews: &[crate::DraftDiffCertificate],
+    ) -> Outcome<()> {
+        let definition = match self
+            .reviewed_close_definition(cx, capability, name, period, tasks, reviews)
+            .await?
+        {
+            Ok(definition) => definition,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let digests: Vec<_> = reviews.iter().map(|review| *review.digest()).collect();
+        let description = self.seal_text(cx, description)?;
+        Ok(fa_journal::close_run::preflight_close_run(
+            &mut self.db,
+            cx,
+            &self.context,
+            &definition,
+            capability,
+            description,
+            &digests,
+        )
+        .await?)
+    }
+
+    async fn reviewed_close_definition(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &fa_journal::Capability,
+        name: &str,
+        period: &str,
+        tasks: Vec<crate::ReviewedCloseTask>,
+        reviews: &[crate::DraftDiffCertificate],
+    ) -> Outcome<fa_journal::CloseRunDefinition> {
         if tasks.iter().any(|task| {
             matches!(
                 task.action,
@@ -1945,13 +2018,13 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     | crate::ReviewedCloseAction::VerifyBankInstrumentCoverage { .. }
             )
         }) && let Err(denial) = fa_policy::require(
-            &capability,
+            capability,
             fa_policy::Op::Reconcile,
             "declaring a bank reconciliation close checkpoint",
         ) {
             return Ok(Err(fa_journal::policy::refusal(&denial)));
         }
-        if let Err(refusal) = self.prepare_close_history(cx, &capability, true).await? {
+        if let Err(refusal) = self.prepare_close_history(cx, capability, true).await? {
             return Ok(Err(refusal));
         }
         if tasks.is_empty() || tasks.len() > fa_model::limits::MAX_CLOSE_RUN_TASKS {
@@ -1968,13 +2041,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             let action = match task.action {
                 crate::ReviewedCloseAction::RequireCurrentStatementIssuance { ordinal } => {
                     if let Err(refusal) = self
-                        .verify_statement_issuance_checkpoint(
-                            cx,
-                            period,
-                            ordinal,
-                            None,
-                            &capability,
-                        )
+                        .verify_statement_issuance_checkpoint(cx, period, ordinal, None, capability)
                         .await?
                     {
                         return Ok(Err(refusal));
@@ -1994,10 +2061,17 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     fa_journal::CloseTaskAction::PeriodTransition(transition)
                 }
                 crate::ReviewedCloseAction::DraftCertificate(digest) => {
-                    let (source, expected_entries) = match self
-                        .replay_close_draft(cx, &capability, &digest, period)
-                        .await?
-                    {
+                    let reviewed = match reviews.iter().find(|review| review.digest() == &digest) {
+                        Some(review) => {
+                            self.replay_close_certificate(cx, capability, review, &digest, period)
+                                .await?
+                        }
+                        None => {
+                            self.replay_close_draft(cx, capability, &digest, period)
+                                .await?
+                        }
+                    };
+                    let (source, expected_entries) = match reviewed {
                         Ok(reviewed) => reviewed,
                         Err(refusal) => return Ok(Err(refusal)),
                     };
@@ -2014,16 +2088,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 action,
             });
         }
-        let description = self.seal_text(cx, description)?;
-        Ok(fa_journal::create_close_run(
-            &mut self.db,
-            cx,
-            &self.context,
-            &definition,
-            &capability,
-            description,
-        )
-        .await?)
+        Ok(Ok(definition))
     }
 
     /// Journal an immutable close graph only after every supplied source and

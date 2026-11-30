@@ -17,7 +17,7 @@ use crate::json::{Json, obj, s};
 
 const EXAMPLE: &str = "fa close dry-run --period FY2026-P12 --draft close-12 [--as-known-at <seq>] [--certify] --json";
 const ASSET_EXAMPLE: &str = "fa close dry-run --period FY2026-P12 [--as-known-at <seq>] --json";
-const STAGE_EXAMPLE: &str = "fa close stage-assets --period FY2026-P12 --as-known-at <seq> --draft <name> --key <batch-key> --evidence <schedule-entry>=D:<oid>";
+const STAGE_EXAMPLE: &str = "fa close stage-assets --period FY2026-P12 --as-known-at <seq> --draft <name> --key <batch-key> [--schedule-entry <vid>] --evidence <schedule-entry>=D:<oid>";
 
 pub(super) fn discover_assets(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     options(args, &["--period", "--as-known-at"], &[])?;
@@ -69,6 +69,7 @@ pub(super) fn stage_assets(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "--as-known-at",
             "--draft",
             "--key",
+            "--schedule-entry",
             "--evidence",
         ],
         &[],
@@ -76,6 +77,16 @@ pub(super) fn stage_assets(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let period = required(args, "--period")?;
     let name = required(args, "--draft")?;
     let key = required(args, "--key")?.as_bytes();
+    let selected = match args.flag_all("--schedule-entry").as_slice() {
+        [] => None,
+        [schedule] => Some(parse_vid(schedule, "asset schedule entry")?),
+        _ => {
+            return Err(usage(
+                "select only one --schedule-entry per draft batch",
+                STAGE_EXAMPLE,
+            ));
+        }
+    };
     let at = known_at(args)?.ok_or_else(|| {
         usage(
             "--as-known-at must select the asset checklist's recorded sequence",
@@ -93,7 +104,21 @@ pub(super) fn stage_assets(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         require_recorded_prefix(book, at, STAGE_EXAMPLE)
     })?;
 
-    let report = book.period_asset_charges(period, at, &capability)??;
+    let mut report = book.period_asset_charges(period, at, &capability)??;
+    if let Some(schedule) = selected {
+        report
+            .charges
+            .retain(|charge| charge.schedule().entry.vid == schedule);
+        if report.charges.is_empty() {
+            return Err(usage(
+                format!(
+                    "schedule {:032x} has no due charge at that prefix",
+                    schedule.0
+                ),
+                STAGE_EXAMPLE,
+            ));
+        }
+    }
     let mut bindings = BTreeMap::new();
     for binding in args.flag_all("--evidence") {
         let (schedule, document) = binding.split_once("=D:").ok_or_else(|| {

@@ -275,6 +275,16 @@ impl Fixture {
     }
 
     fn schedule_args<'a>(&'a self, name: &'a str, kind: &'a str, salvage: &'a str) -> Vec<&'a str> {
+        self.schedule_args_for_leg(name, kind, salvage, "0")
+    }
+
+    fn schedule_args_for_leg<'a>(
+        &'a self,
+        name: &'a str,
+        kind: &'a str,
+        salvage: &'a str,
+        leg: &'a str,
+    ) -> Vec<&'a str> {
         vec![
             "schedule",
             "asset",
@@ -285,7 +295,7 @@ impl Fixture {
             "--acquisition",
             &self.acquisition,
             "--leg",
-            "0",
+            leg,
             "--first-period",
             &self.first_period,
             "--periods",
@@ -1513,6 +1523,138 @@ fn close_stages_due_assets_atomically_with_evidence_at_the_checklist_prefix() {
             f.evidence
         );
     }
+}
+
+#[test]
+fn close_stages_shared_acquisition_schedules_in_separate_drafts() {
+    let mut f = Fixture::new();
+    let path = f.path("one-invoice-two-assets.json");
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{"effective_date":"{}","idempotency_key":"one-invoice-two-assets","legs":[
+                {{"side":"debit","account":"1500","amount":"100.00 USD"}},
+                {{"side":"debit","account":"1500","amount":"90.00 USD"}},
+                {{"side":"credit","account":"1000","amount":"190.00 USD"}}
+            ]}}"#,
+            f.acquisition_date,
+        ),
+    )
+    .unwrap();
+    let acquisition = ok(
+        &f.book,
+        "post two assets on one invoice",
+        &["post", "--intent", &path, "--evidence", &f.evidence],
+    );
+    f.acquisition = text(data(&acquisition), "vid").into();
+    for (name, leg) in [("press", "0"), ("mill", "1")] {
+        ok(
+            &f.book,
+            "register one acquisition leg",
+            &f.schedule_args_for_leg(name, "depreciation", "0.00 USD", leg),
+        );
+        ok(&f.book, "open charge draft", &["draft", "new", name]);
+    }
+    let checklist = ok(
+        &f.book,
+        "discover both charges",
+        &["close", "dry-run", "--period", FIRST],
+    );
+    let charges = rows(data(&checklist), "charges");
+    assert_eq!(charges.len(), 2);
+    let at = integer(data(&checklist), "known_at").to_string();
+    let stage = |draft: &str, schedule: &str, binding: &str, status| {
+        call(
+            &f.book,
+            "stage selected schedule",
+            &[
+                "close",
+                "stage-assets",
+                "--period",
+                FIRST,
+                "--draft",
+                draft,
+                "--as-known-at",
+                &at,
+                "--key",
+                draft,
+                "--schedule-entry",
+                schedule,
+                "--evidence",
+                binding,
+            ],
+            status,
+        )
+    };
+    let before = head(&f.book);
+    let absent = stage("press", "00000000000000000000000000000000", "", 2);
+    assert!(absent.render().contains("has no due charge at that prefix"));
+    assert_eq!(head(&f.book), before);
+    let mut expected = Vec::new();
+    for (name, amount) in [("press", "33.33 USD"), ("mill", "30.00 USD")] {
+        let charge = charges
+            .iter()
+            .find(|row| text(row, "schedule") == name)
+            .unwrap();
+        assert_eq!(text(charge, "amount"), amount);
+        let selection = text(charge, "schedule_entry");
+        let evidence = format!("{selection}={}", f.evidence);
+        let planned = stage(name, selection, &evidence, 0);
+        assert_eq!(text(&planned, "event"), "draft_planned");
+        expected.push(text(data(&planned), "entry").to_owned());
+        let staged_at = head(&f.book);
+        let retry = stage(name, selection, &evidence, 0);
+        assert_eq!(
+            text(data(&retry), "entry"),
+            expected.last().unwrap().as_str()
+        );
+        assert_eq!(
+            data(&retry).get("already_recorded"),
+            Some(&Json::Bool(true))
+        );
+        assert_eq!(head(&f.book), staged_at);
+    }
+    let tasks = r#"[{"id":"press","draft":"press"},
+        {"id":"mill","depends_on":["press"],"draft":"mill"}]"#;
+    ok(
+        &f.book,
+        "open both reviews at the post-staging prefix",
+        &[
+            "close",
+            "start",
+            "--run",
+            "two-assets",
+            "--period",
+            FIRST,
+            "--as-known-at",
+            &head(&f.book).to_string(),
+            "--as",
+            "close-controller",
+            "--tasks",
+            tasks,
+        ],
+    );
+    let before = head(&f.book);
+    let rehearsal = ok(
+        &f.book,
+        "rehearse both parts of the invoice in order",
+        &["close", "dry-run", "--run", "two-assets"],
+    );
+    let tasks = rows(data(&rehearsal), "tasks");
+    assert_eq!(tasks.len(), 2);
+    for ((task, name), entry) in tasks.iter().zip(["press", "mill"]).zip(expected) {
+        assert_eq!(text(task, "id"), name);
+        assert_eq!(text(task, "state"), "rehearsed");
+        let entries = rows(task, "entries");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(text(&entries[0], "vid"), entry);
+    }
+    let expense = rows(data(&rehearsal), "rows")
+        .iter()
+        .find(|row| text(row, "code") == "6100")
+        .unwrap();
+    assert_eq!(text(expense, "delta"), "63.33 USD");
+    assert_eq!(head(&f.book), before);
 }
 
 #[test]

@@ -951,10 +951,12 @@ and an explicit `--evidence <schedule-entry>=D:<oid>` binding for every due
 schedule. Use the `schedule_entry` value from the checklist. Every cited
 document must already exist at that sequence. `fa close stage-assets`
 rehearses and retains the charges in one atomic draft update under native
-posting and evidence rules. The batch requires distinct acquisition entries.
-Schedules that share an acquisition need separate reviewed drafts. Repeat
-the same draft, key, sequence and bindings under the original planner
-capability to recover the original result. Use `fa_close_stage_assets` over MCP.
+posting and evidence rules. When schedules share an acquisition, stage each
+in a separate draft with `--schedule-entry <vid>` and the selected schedule's
+evidence binding. Use the same checklist sequence for both. Repeat the same
+draft, key, sequence, selection and bindings under the original planner
+capability to recover the original result. Use `fa_close_stage_assets` with
+`schedule_entry` over MCP.
 
 For a foreign-currency source with a registered revaluation route, use
 `fa close stage-fx` with `--period`, `--account`, `--rate D:<oid>`, a `--key`,

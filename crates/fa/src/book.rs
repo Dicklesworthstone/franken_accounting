@@ -2195,6 +2195,23 @@ impl Book {
         )))
     }
 
+    /// Validate a close declaration and its pending reviews before those
+    /// reviews are retained. Opening the run still requires retained reviews.
+    pub fn preflight_close_run(
+        &mut self,
+        capability: &fa_journal::Capability,
+        name: &str,
+        period: &str,
+        tasks: Vec<crate::ReviewedCloseTask>,
+        description: &str,
+        reviews: &[crate::DraftDiffCertificate],
+    ) -> Outcome<()> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.preflight_close_run(
+            &purposes, capability, name, period, tasks, description, reviews,
+        )))
+    }
+
     /// Journal an immutable close graph. Applications selecting retained
     /// review certificates should use [`Book::start_close_run`].
     pub fn create_close_run(
@@ -11447,6 +11464,83 @@ impl ReadScope<'_> {
 impl fmt::Debug for ReadScope<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "ReadScope({:?}, {:?})", self.book, self.authority)
+    }
+}
+
+impl Book {
+    /// Fold period activity strictly for an account-subtree capability at
+    /// `known_at` (`None` = HEAD) without loading unrelated entry payloads
+    /// (plan §14.2, FA-INV-10.whole-entry, bead fa-0x0.1).
+    pub fn scoped_period_activity(
+        &self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        periods: &[String],
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<fa_registers::ScopedPeriodActivity> {
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.scoped_period_activity(
+            &purposes, principal, capability, periods, known_at,
+        ))
+    }
+
+    /// Certify period activity for an account-subtree capability, binding its
+    /// exact resolved subtree, chart epoch, periods, and scope commitment
+    /// (bead fa-0x0.1).
+    pub fn certify_scoped_period_activity(
+        &self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        periods: &[String],
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::CertifiedScopedPeriodActivity> {
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.certify_scoped_period_activity(
+            &purposes, principal, capability, periods, known_at,
+        ))
+    }
+
+    /// Verify and replay a [`crate::ScopedPeriodActivityCertificate`], refusing
+    /// if the caller's reach or expected reach disagrees with the bound scope.
+    pub fn replay_scoped_period_activity(
+        &self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        certificate: &crate::ScopedPeriodActivityCertificate,
+        expected: Option<&crate::ScopedPeriodActivityExpectation>,
+    ) -> Outcome<fa_registers::ScopedPeriodActivity> {
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.replay_scoped_period_activity(
+            &purposes, principal, capability, certificate, expected,
+        ))
+    }
+
+    /// Retain a verified [`crate::ScopedPeriodActivityCertificate`] in the
+    /// book's certificate store under current `Read + Produce` direct-write
+    /// authority.
+    pub fn retain_scoped_period_activity(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        certificate: &crate::ScopedPeriodActivityCertificate,
+    ) -> Outcome<crate::RetainedCertificate> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.retain_scoped_period_activity(&purposes, principal, capability, certificate)
+        ))
+    }
+
+    /// Read a retained [`crate::ScopedPeriodActivityCertificate`] by digest.
+    pub fn read_scoped_period_activity(
+        &self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        digest: &[u8; 32],
+    ) -> Outcome<crate::ScopedPeriodActivityCertificate> {
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.read_scoped_period_activity(
+            &purposes, principal, capability, digest,
+        ))
     }
 }
 

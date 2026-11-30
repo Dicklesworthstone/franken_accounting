@@ -580,6 +580,7 @@ fn validate_draft<V: Vfs + Clone>(
     book: &BookContext,
     period: &str,
     task: &CloseTaskBody,
+    pending_reviews: &[[u8; 32]],
 ) -> Outcome<()> {
     let CloseTaskBodyAction::PromoteDraft {
         draft,
@@ -595,10 +596,10 @@ fn validate_draft<V: Vfs + Clone>(
         return Ok(Ok(()));
     };
     let retained = db.vertex(report_certificate_vid(book.book_id, certificate_digest))?;
-    if retained
-        .as_ref()
-        .is_none_or(|row| !certificate_row(row, book, certificate_digest))
-    {
+    if !match retained {
+        Some(row) => certificate_row(&row, book, certificate_digest),
+        None => pending_reviews.contains(certificate_digest),
+    } {
         return Ok(Err(invalid(
             "the exact reviewed draft certificate is not retained in this book",
         )));
@@ -946,6 +947,48 @@ pub async fn create_close_run<V: Vfs + Clone>(
     capability: &Capability,
     description: Erasable<String>,
 ) -> Outcome<CloseRunView> {
+    match open_close_run(db, cx, book, definition, capability, description, None).await? {
+        Ok(view) => Ok(Ok(view.ok_or_else(|| corrupt("published run is absent"))?)),
+        Err(refusal) => Ok(Err(refusal)),
+    }
+}
+
+/// Check an opening before retaining its already replayed draft reviews. The
+/// transaction is aborted and a later creation must validate all retained
+/// reviews and native witnesses again.
+#[allow(clippy::too_many_arguments)]
+pub async fn preflight_close_run<V: Vfs + Clone>(
+    db: &mut Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    definition: &CloseRunDefinition,
+    capability: &Capability,
+    description: Erasable<String>,
+    pending_reviews: &[[u8; 32]],
+) -> Outcome<()> {
+    Ok(open_close_run(
+        db,
+        cx,
+        book,
+        definition,
+        capability,
+        description,
+        Some(pending_reviews),
+    )
+    .await?
+    .map(|_| ()))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_close_run<V: Vfs + Clone>(
+    db: &mut Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    definition: &CloseRunDefinition,
+    capability: &Capability,
+    description: Erasable<String>,
+    pending_reviews: Option<&[[u8; 32]]>,
+) -> Outcome<Option<CloseRunView>> {
     if let Err(refusal) = admit(db, book, capability, Some("Open"))? {
         return Ok(Err(refusal));
     }
@@ -1015,7 +1058,7 @@ pub async fn create_close_run<V: Vfs + Clone>(
         if !same {
             return Ok(Err(crate::outcome::key_conflict()));
         }
-        return Ok(Ok(view));
+        return Ok(Ok(Some(view)));
     }
     if let Err(refusal) = require_fresh_record(&txn, db, book, &opening)? {
         txn.abort();
@@ -1031,7 +1074,14 @@ pub async fn create_close_run<V: Vfs + Clone>(
         )));
     }
     for task in &body.tasks {
-        if let Err(refusal) = validate_draft(db, cx, book, &body.period, task)? {
+        if let Err(refusal) = validate_draft(
+            db,
+            cx,
+            book,
+            &body.period,
+            task,
+            pending_reviews.unwrap_or_default(),
+        )? {
             txn.abort();
             return Ok(Err(refusal));
         }
@@ -1103,6 +1153,10 @@ pub async fn create_close_run<V: Vfs + Clone>(
     if !dependencies.is_empty() {
         batches.push(dependencies);
     }
+    if pending_reviews.is_some() {
+        txn.abort();
+        return Ok(Ok(None));
+    }
     txn.write_ordered(db, batches)?;
     if let Err(denial) = fa_policy::current(capability, db.frontier()?) {
         txn.abort();
@@ -1115,9 +1169,9 @@ pub async fn create_close_run<V: Vfs + Clone>(
         }
         Err(error) => return Err(error.into()),
     }
-    Ok(Ok(
-        read_view(db, cx, book, &body.name)?.ok_or_else(|| corrupt("published run is absent"))?
-    ))
+    Ok(Ok(Some(
+        read_view(db, cx, book, &body.name)?.ok_or_else(|| corrupt("published run is absent"))?,
+    )))
 }
 
 /// Reconstruct completion from immutable CloseControl entries and same-commit
@@ -2639,7 +2693,7 @@ pub async fn execute_close_task<V: Vfs + Clone>(
         CloseTaskBodyAction::PromoteDraft {
             name: draft_name, ..
         } => {
-            if let Err(refusal) = validate_draft(db, cx, book, &view.body.period, body)? {
+            if let Err(refusal) = validate_draft(db, cx, book, &view.body.period, body, &[])? {
                 return Ok(Err(refusal));
             }
             let req = DraftRequest {

@@ -31,6 +31,7 @@ pub mod reconciliation;
 pub mod replay;
 mod report;
 mod report_history;
+pub mod scoped;
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet, btree_map};
@@ -95,6 +96,11 @@ pub use reconciliation::{
     verify_reconciliation_register,
 };
 pub use report_history::{ReportHistoryMemo, ReportHistoryWork};
+pub use scoped::{
+    ResolvedAccountSubtree, SUBTREE_COMMITMENT_DOMAIN, ScopedEntryObservation,
+    ScopedPeriodActivity, ScopedReadWork, ScopedVisibleLeg, resolve_account_subtree_at,
+    scoped_period_activity,
+};
 
 pub const FOLD_DIGEST_DOMAIN: &[u8] = b"fa:register-fold:v2";
 

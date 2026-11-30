@@ -22,7 +22,7 @@
 //! `effective` caveat refuses it; a `periods` caveat refuses it unless it
 //! names it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fa_time::DateDay;
 
@@ -90,6 +90,145 @@ pub fn judge(
     Ok(())
 }
 
+/// One plain leg input for the reference scoped period-activity fold
+/// (plan §14.2, FA-INV-10.whole-entry, bead fa-0x0.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopedLeg {
+    pub account: String,
+    pub unit_id: u32,
+    pub debit: bool,
+    pub amount: i128,
+}
+
+/// One plain entry input for the reference scoped period-activity fold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopedEntry {
+    pub id: String,
+    pub period: String,
+    pub pending: bool,
+    pub resolved: bool,
+    pub legs: Vec<ScopedLeg>,
+}
+
+/// One folded `(account, unit_id)` row in the reference scoped period-activity
+/// output. Contains only accounts inside the authorized subtree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopedActivityRow {
+    pub account: String,
+    pub unit_id: u32,
+    pub debits: i128,
+    pub credits: i128,
+    pub debits_pending: i128,
+    pub credits_pending: i128,
+}
+
+/// One observable entry under whole-entry visibility (plan §14.2).
+/// Mixed-scope entries appear here ONLY when `allow_partial_view` is true, and
+/// even then carry only their in-scope legs (never sibling accounts).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopedEntryObservation {
+    pub id: String,
+    pub partially_visible: bool,
+    pub visible_legs: Vec<ScopedLeg>,
+}
+
+/// Complete output of the reference scoped period-activity fold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopedActivityOracle {
+    pub rows: Vec<ScopedActivityRow>,
+    pub unit_totals: BTreeMap<u32, (i128, i128)>,
+    pub pending_unit_totals: BTreeMap<u32, (i128, i128)>,
+    pub observable_entries: Vec<ScopedEntryObservation>,
+}
+
+/// Reference scoped period-activity fold (plan §14.2, FA-INV-10.whole-entry):
+/// - folds ONLY legs whose account is in `allowed_accounts` for entries in
+///   `selected_periods` (skipping resolved pending holds);
+/// - includes in-scope legs of mixed-scope entries in account totals (a balance
+///   cannot exclude legs that exist);
+/// - keeps mixed-scope entries unobservable under ordinary `Read`
+///   (`allow_partial_view = false`), exposing neither their identity nor any
+///   sibling account; under `allow_partial_view = true`, exposes only the
+///   in-scope legs marked `partially_visible = true`.
+#[must_use]
+pub fn fold_scoped_period_activity(
+    entries: &[ScopedEntry],
+    selected_periods: &BTreeSet<String>,
+    allowed_accounts: &BTreeSet<String>,
+    allow_partial_view: bool,
+) -> ScopedActivityOracle {
+    let mut sums: BTreeMap<(String, u32), [i128; 4]> = BTreeMap::new();
+    let mut observable_entries = Vec::new();
+    for entry in entries {
+        if entry.legs.is_empty()
+            || (entry.pending && entry.resolved)
+            || !selected_periods.contains(&entry.period)
+        {
+            continue;
+        }
+        let visible_legs: Vec<ScopedLeg> = entry
+            .legs
+            .iter()
+            .filter(|leg| allowed_accounts.contains(&leg.account))
+            .cloned()
+            .collect();
+        if visible_legs.is_empty() {
+            continue;
+        }
+        let partially_visible = visible_legs.len() < entry.legs.len();
+        for leg in &visible_legs {
+            let cell = sums
+                .entry((leg.account.clone(), leg.unit_id))
+                .or_insert([0; 4]);
+            let slot = match (entry.pending, leg.debit) {
+                (false, true) => 0,
+                (false, false) => 1,
+                (true, true) => 2,
+                (true, false) => 3,
+            };
+            cell[slot] = cell[slot]
+                .checked_add(leg.amount)
+                .expect("reference scoped activity mantissa overflow");
+        }
+        if !partially_visible || allow_partial_view {
+            observable_entries.push(ScopedEntryObservation {
+                id: entry.id.clone(),
+                partially_visible,
+                visible_legs,
+            });
+        }
+    }
+    let mut rows = Vec::with_capacity(sums.len());
+    let mut unit_totals: BTreeMap<u32, (i128, i128)> = BTreeMap::new();
+    let mut pending_unit_totals: BTreeMap<u32, (i128, i128)> = BTreeMap::new();
+    for ((account, unit_id), [debits, credits, debits_pending, credits_pending]) in sums {
+        let t = unit_totals.entry(unit_id).or_insert((0, 0));
+        t.0 = t.0.checked_add(debits).expect("reference debit total");
+        t.1 = t.1.checked_add(credits).expect("reference credit total");
+        let p = pending_unit_totals.entry(unit_id).or_insert((0, 0));
+        p.0 =
+            p.0.checked_add(debits_pending)
+                .expect("reference pending debit total");
+        p.1 =
+            p.1.checked_add(credits_pending)
+                .expect("reference pending credit total");
+        rows.push(ScopedActivityRow {
+            account,
+            unit_id,
+            debits,
+            credits,
+            debits_pending,
+            credits_pending,
+        });
+    }
+    ScopedActivityOracle {
+        rows,
+        unit_totals,
+        pending_unit_totals,
+        observable_entries,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,5 +292,95 @@ mod tests {
                 "{scope:?} {read:?}"
             );
         }
+    }
+
+    #[test]
+    fn reference_scoped_fold_includes_visible_legs_and_hides_mixed_entry_identity_without_partial_view()
+     {
+        let entries = vec![
+            ScopedEntry {
+                id: "e-inside".into(),
+                period: "P03".into(),
+                pending: false,
+                resolved: false,
+                legs: vec![
+                    ScopedLeg {
+                        account: "1010".into(),
+                        unit_id: 1,
+                        debit: true,
+                        amount: 500,
+                    },
+                    ScopedLeg {
+                        account: "1020".into(),
+                        unit_id: 1,
+                        debit: false,
+                        amount: 500,
+                    },
+                ],
+            },
+            ScopedEntry {
+                id: "e-mixed".into(),
+                period: "P03".into(),
+                pending: false,
+                resolved: false,
+                legs: vec![
+                    ScopedLeg {
+                        account: "1010".into(),
+                        unit_id: 1,
+                        debit: true,
+                        amount: 700,
+                    },
+                    ScopedLeg {
+                        account: "4000".into(),
+                        unit_id: 1,
+                        debit: false,
+                        amount: 700,
+                    },
+                ],
+            },
+            ScopedEntry {
+                id: "e-outside".into(),
+                period: "P03".into(),
+                pending: false,
+                resolved: false,
+                legs: vec![
+                    ScopedLeg {
+                        account: "2000".into(),
+                        unit_id: 1,
+                        debit: true,
+                        amount: 900,
+                    },
+                    ScopedLeg {
+                        account: "5000".into(),
+                        unit_id: 1,
+                        debit: false,
+                        amount: 900,
+                    },
+                ],
+            },
+        ];
+        let periods = BTreeSet::from(["P03".to_string()]);
+        let allowed = BTreeSet::from(["1010".to_string(), "1020".to_string()]);
+
+        let ordinary = fold_scoped_period_activity(&entries, &periods, &allowed, false);
+        assert_eq!(ordinary.rows.len(), 2);
+        assert_eq!(ordinary.rows[0].account, "1010");
+        assert_eq!(ordinary.rows[0].debits, 1200);
+        assert_eq!(ordinary.rows[1].account, "1020");
+        assert_eq!(ordinary.rows[1].credits, 500);
+        assert_eq!(ordinary.observable_entries.len(), 1);
+        assert_eq!(ordinary.observable_entries[0].id, "e-inside");
+        assert!(!ordinary.observable_entries[0].partially_visible);
+
+        let partial = fold_scoped_period_activity(&entries, &periods, &allowed, true);
+        assert_eq!(partial.rows, ordinary.rows);
+        assert_eq!(partial.observable_entries.len(), 2);
+        assert_eq!(partial.observable_entries[1].id, "e-mixed");
+        assert!(partial.observable_entries[1].partially_visible);
+        assert_eq!(partial.observable_entries[1].visible_legs.len(), 1);
+        assert_eq!(
+            partial.observable_entries[1].visible_legs[0].account,
+            "1010"
+        );
     }
 }

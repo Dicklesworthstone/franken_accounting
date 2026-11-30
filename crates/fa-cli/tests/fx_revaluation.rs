@@ -114,6 +114,15 @@ fn head(book: &Path) -> i128 {
 }
 
 fn fx_agent(f: &Fixture, grants: &[&str], args: &[&str]) -> (u8, Json) {
+    fx_agent_with_input(f, grants, args, None)
+}
+
+fn fx_agent_with_input(
+    f: &Fixture,
+    grants: &[&str],
+    args: &[&str],
+    input: Option<&str>,
+) -> (u8, Json) {
     let authority = fa_cli::authority::LaunchAuthority::new(
         f.book.clone(),
         None,
@@ -128,7 +137,9 @@ fn fx_agent(f: &Fixture, grants: &[&str], args: &[&str]) -> (u8, Json) {
         &argv,
         fa_cli::cli::Files {
             cwd: None,
-            stdin: fa_cli::cli::Stdin::Missing,
+            stdin: input.map_or(fa_cli::cli::Stdin::Missing, |text| {
+                fa_cli::cli::Stdin::Forwarded(text.as_bytes().to_vec())
+            }),
         },
         &authority,
         true,
@@ -522,6 +533,32 @@ fn reviewed_asset_and_fx_drafts_rehearse_at_one_recorded_prefix() {
     );
     let asset_entry = text(data(&asset), "entry");
     let fx_entry = text(data(&fx), "entry");
+    agent_ok(&f, &["draft", "new", "changed-close"]);
+    let plan_adjustment = |key: &str| {
+        let adjustment = format!(
+            r#"{{"effective_date":"2026-01-06","idempotency_key":"{key}","legs":[
+                {{"side":"debit","account":"1500","amount":"1.00 USD"}},
+                {{"side":"credit","account":"3000","amount":"1.00 USD"}}
+            ]}}"#
+        );
+        let (status, event) = fx_agent_with_input(
+            &f,
+            &["read", "post"],
+            &[
+                "post",
+                "--intent",
+                "-",
+                "--evidence",
+                &f.evidence,
+                "--draft",
+                "changed-close",
+            ],
+            Some(&adjustment),
+        );
+        assert_eq!(status, 0, "{event:?}");
+        assert_eq!(text(&event, "event"), "draft_planned");
+    };
+    plan_adjustment("before-close-review");
     let review_at = head(&f.book);
     let selected = review_at.to_string();
     let tasks = r#"[
@@ -555,6 +592,30 @@ fn reviewed_asset_and_fx_drafts_rehearse_at_one_recorded_prefix() {
     assert_eq!(code, 2, "{refused:?}");
     assert!(refused.render().contains("already recorded sequence"));
     assert_eq!(head(&f.book), review_at);
+    let cycle = tasks.replace(
+        r#""id":"fx","draft":"fx-close""#,
+        r#""id":"fx","depends_on":["asset"],"draft":"fx-close""#,
+    );
+    let (code, refused) = start(&cycle, &selected);
+    assert_ne!(code, 0, "{refused:?}");
+    assert!(refused.render().contains("close_run.cycle"), "{refused:?}");
+    assert_eq!(head(&f.book), review_at, "a cycle retains no reviews");
+
+    plan_adjustment("after-close-review");
+    let changed = head(&f.book);
+    let stale = tasks.replace("fx-close", "changed-close");
+    let (code, refused) = start(&stale, &selected);
+    assert_ne!(code, 0, "{refused:?}");
+    assert!(
+        refused.render().contains("membership changed"),
+        "{refused:?}"
+    );
+    assert_eq!(
+        head(&f.book),
+        changed,
+        "stale membership retains no reviews"
+    );
+
     let (code, started) = start(tasks, &selected);
     assert_eq!(code, 0, "{started:?}");
     let run_view = data(&started).get("run").unwrap();

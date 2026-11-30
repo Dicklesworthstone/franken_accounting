@@ -312,6 +312,7 @@ fn prepare_close_macro_discovers_due_asset_charges_at_trial_balance_snapshot() {
             "as_known_at": assets["data"]["known_at"].as_u64().unwrap().to_string(),
             "draft": "asset-close",
             "key": "stage-press-march",
+            "schedule_entry": charge["schedule_entry"].as_str().unwrap(),
             "evidence": [format!("{}=D:{oid}", charge["schedule_entry"].as_str().unwrap())],
         }),
     );

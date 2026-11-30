@@ -125,6 +125,10 @@ name = "restatement_case"
 path = "tests/restatement_case.rs"
 
 [[test]]
+name = "scoped_period_activity"
+path = "tests/scoped_period_activity.rs"
+
+[[test]]
 name = "settlement_group_snapshot"
 path = "tests/settlement_group_snapshot.rs"
 

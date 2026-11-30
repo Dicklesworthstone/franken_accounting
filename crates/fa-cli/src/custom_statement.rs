@@ -127,7 +127,7 @@ fn lint(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let who = ctx.principal(args);
     let mut admitted_at = None;
     let out = &ctx.out;
-    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+    let book = ctx.books.open_admitted_unstamped(args, |book| {
         let scope = book.read_scope(who, &cap)??;
         let (known_at, _) = known_at_read_flag(args, book, out, &cap)?;
         let at = scope.admit_whole_book(known_at)??;
