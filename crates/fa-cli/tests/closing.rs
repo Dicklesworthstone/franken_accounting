@@ -1168,3 +1168,416 @@ fn closing_binary_closes_cost_center_tagged_nominal_legs_with_their_account() {
     assert_eq!(code, 3, "{}", refused.render());
     assert_eq!(head(&g.book), before);
 }
+
+#[test]
+fn pre_stamp_certify_and_scoped_tb_gates_refuse_without_access_or_head_leak() {
+    let f = Fixture::new(false);
+    ok(
+        &f.book,
+        &["dimension", "add", "cost_center", "CC10", "--name", "Ops"],
+    );
+    f.post("sale-1", "1000", "4000", "100.00");
+    ok(&f.book, &["draft", "new", "d1"]);
+    ok(&f.book, &["scenario", "fork", "s1"]);
+    let pin = head(&f.book);
+    let pin_str = pin.to_string();
+    // Advance HEAD beyond `pin` so coordinate leaks to HEAD are distinguishable.
+    f.post("sale-2", "1000", "4000", "50.00");
+    assert!(head(&f.book) > pin);
+
+    let access_since = |since: i128| -> i128 {
+        let log = ok(&f.book, &["access", "log", "--since", &since.to_string()]);
+        integer(&log, "count")
+    };
+    let issue = |name: &str, extra: &[&str]| -> String {
+        let path = f.dir.join(format!("{name}.token"));
+        let path_str = path.to_str().unwrap().to_string();
+        let mut args = vec![
+            "capability",
+            "issue",
+            "--holder",
+            name,
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--grant",
+            "read",
+            "--grant",
+            "issue_capability",
+            "--out",
+            &path_str,
+        ];
+        args.extend_from_slice(extra);
+        ok(&f.book, &args);
+        path_str
+    };
+    let read_only = issue("w26-reader", &[]);
+    let dry_run_producer = issue(
+        "w26-dry-producer",
+        &[
+            "--op",
+            "produce",
+            "--grant",
+            "produce",
+            "--requires-dry-run",
+        ],
+    );
+    let pinned_token = issue(
+        "w26-pinned",
+        &[
+            "--op",
+            "produce",
+            "--grant",
+            "produce",
+            "--known-at-most",
+            &pin_str,
+        ],
+    );
+    let periods_token = issue("w26-periods", &["--period", "FY2026-P12"]);
+    let accounts_token = issue("w26-accounts", &["--account", "1000"]);
+
+    let run_in_dir = |args: &[&str]| -> (i32, Json) {
+        let result = Command::new(env!("CARGO_BIN_EXE_fa"))
+            .current_dir(&f.dir)
+            .arg("--book")
+            .arg(&f.book)
+            .args(args)
+            .arg("--json")
+            .env_remove("FA_BOOK")
+            .env_remove("FA_TOKEN")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run fa");
+        let stdout = String::from_utf8(result.stdout).expect("UTF-8 stdout");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let lines: Vec<_> = stdout.lines().collect();
+        assert_eq!(lines.len(), 1, "args={args:?}\n{stdout}\n{stderr}");
+        fa_cli::verbs::registry()
+            .expect("registry")
+            .check_line(lines[0])
+            .unwrap_or_else(|error| panic!("args={args:?}: {error}\n{stdout}\n{stderr}"));
+        (
+            result.status.code().unwrap_or(-1),
+            json::parse(lines[0]).expect("robot line"),
+        )
+    };
+
+    // 1. Pre-stamp refusal on scenario diff --request-out (missing produce),
+    // dry-run producer across scenario diff / close dry-run (--draft & --run) /
+    // case diff --statements / functional tb / dimensioned tb.
+    let pre_stamp_cases: &[(&str, Vec<&str>, Option<&str>)] = &[
+        (
+            "scenario diff --request-out without produce",
+            vec![
+                "--token",
+                read_only.as_str(),
+                "scenario",
+                "diff",
+                "s1",
+                "--period",
+                "FY2026-P12",
+                "--request-out",
+                "req-no-produce.bin",
+            ],
+            Some("req-no-produce.bin"),
+        ),
+        (
+            "scenario diff --certify dry-run",
+            vec![
+                "--token",
+                dry_run_producer.as_str(),
+                "scenario",
+                "diff",
+                "s1",
+                "--period",
+                "FY2026-P12",
+                "--certify",
+                "--certificate-out",
+                "cert-scenario-dry.bin",
+            ],
+            Some("cert-scenario-dry.bin"),
+        ),
+        (
+            "scenario diff --request-out dry-run",
+            vec![
+                "--token",
+                dry_run_producer.as_str(),
+                "scenario",
+                "diff",
+                "s1",
+                "--period",
+                "FY2026-P12",
+                "--request-out",
+                "req-scenario-dry.bin",
+            ],
+            Some("req-scenario-dry.bin"),
+        ),
+        (
+            "close dry-run --draft --certify dry-run",
+            vec![
+                "--token",
+                dry_run_producer.as_str(),
+                "close",
+                "dry-run",
+                "--draft",
+                "d1",
+                "--period",
+                "FY2026-P12",
+                "--certify",
+                "--certificate-out",
+                "cert-draft-dry.bin",
+            ],
+            Some("cert-draft-dry.bin"),
+        ),
+        (
+            "close dry-run --run --certify dry-run",
+            vec![
+                "--token",
+                dry_run_producer.as_str(),
+                "close",
+                "dry-run",
+                "--run",
+                "missing-run",
+                "--certify",
+                "--certificate-out",
+                "cert-run-dry.bin",
+            ],
+            Some("cert-run-dry.bin"),
+        ),
+        (
+            "case diff --statements --certify dry-run",
+            vec![
+                "--token",
+                dry_run_producer.as_str(),
+                "case",
+                "diff",
+                "1",
+                "--statements",
+                "--certify",
+            ],
+            None,
+        ),
+        (
+            "tb --functional --certify dry-run",
+            vec![
+                "--token",
+                dry_run_producer.as_str(),
+                "tb",
+                "--period",
+                "FY2026-P12",
+                "--functional",
+                "--certify",
+                "--certificate-out",
+                "cert-func-dry.bin",
+            ],
+            Some("cert-func-dry.bin"),
+        ),
+        (
+            "tb --dimension --certify dry-run",
+            vec![
+                "--token",
+                dry_run_producer.as_str(),
+                "tb",
+                "--period",
+                "FY2026-P12",
+                "--dimension",
+                "cost_center=CC10",
+                "--certify",
+                "--certificate-out",
+                "cert-dim-dry.bin",
+            ],
+            Some("cert-dim-dry.bin"),
+        ),
+        (
+            "tb --functional pinned HEAD",
+            vec![
+                "--token",
+                pinned_token.as_str(),
+                "tb",
+                "--period",
+                "FY2026-P12",
+                "--functional",
+            ],
+            None,
+        ),
+        (
+            "tb --functional periods caveat",
+            vec![
+                "--token",
+                periods_token.as_str(),
+                "tb",
+                "--period",
+                "FY2026-P12",
+                "--functional",
+            ],
+            None,
+        ),
+        (
+            "tb --functional accounts caveat",
+            vec![
+                "--token",
+                accounts_token.as_str(),
+                "tb",
+                "--period",
+                "FY2026-P12",
+                "--functional",
+            ],
+            None,
+        ),
+        (
+            "tb --functional pinned --certify",
+            vec![
+                "--token",
+                pinned_token.as_str(),
+                "tb",
+                "--period",
+                "FY2026-P12",
+                "--functional",
+                "--as-known-at",
+                pin_str.as_str(),
+                "--certify",
+            ],
+            None,
+        ),
+        (
+            "tb --dimension pinned HEAD",
+            vec![
+                "--token",
+                pinned_token.as_str(),
+                "tb",
+                "--period",
+                "FY2026-P12",
+                "--dimension",
+                "cost_center=CC10",
+            ],
+            None,
+        ),
+        (
+            "tb --dimension periods caveat",
+            vec![
+                "--token",
+                periods_token.as_str(),
+                "tb",
+                "--period",
+                "FY2026-P12",
+                "--dimension",
+                "cost_center=CC10",
+            ],
+            None,
+        ),
+        (
+            "tb --dimension accounts caveat",
+            vec![
+                "--token",
+                accounts_token.as_str(),
+                "tb",
+                "--period",
+                "FY2026-P12",
+                "--dimension",
+                "cost_center=CC10",
+            ],
+            None,
+        ),
+        (
+            "tb --dimension pinned --certify",
+            vec![
+                "--token",
+                pinned_token.as_str(),
+                "tb",
+                "--period",
+                "FY2026-P12",
+                "--dimension",
+                "cost_center=CC10",
+                "--as-known-at",
+                pin_str.as_str(),
+                "--certify",
+            ],
+            None,
+        ),
+    ];
+    for (label, argv, out_file) in pre_stamp_cases {
+        let before = head(&f.book);
+        let (code, err) = run_in_dir(argv);
+        assert_eq!(code, 7, "{label}: {}", err.render());
+        assert_eq!(
+            err.get("coordinate"),
+            Some(&Json::Null),
+            "{label} leaked coordinate: {}",
+            err.render()
+        );
+        assert_eq!(
+            access_since(before),
+            0,
+            "{label} committed spurious AccessEvent"
+        );
+        if let Some(name) = out_file {
+            assert!(
+                !f.dir.join(name).exists(),
+                "{label} created output file {name} on refusal"
+            );
+        }
+    }
+
+    // 2. Pinned `close dry-run --draft MISSING --as-known-at <pin>` keeps coordinate pinned.
+    let (code, missing_draft) = run_in_dir(&[
+        "--token",
+        &pinned_token,
+        "close",
+        "dry-run",
+        "--draft",
+        "missing-draft",
+        "--period",
+        "FY2026-P12",
+        "--as-known-at",
+        &pin_str,
+    ]);
+    assert_ne!(code, 0, "{}", missing_draft.render());
+    assert_eq!(
+        integer(missing_draft.get("coordinate").unwrap(), "known_at"),
+        pin,
+        "pinned missing-draft error leaked HEAD: {}",
+        missing_draft.render()
+    );
+
+    // 3. Pinned plain `tb --functional --as-known-at <pin>` and
+    // `tb --dimension cost_center=CC10 --as-known-at <pin>` succeed with pinned coordinate.
+    for (label, argv) in [
+        (
+            "pinned functional tb",
+            vec![
+                "--token",
+                pinned_token.as_str(),
+                "tb",
+                "--period",
+                "FY2026-P12",
+                "--functional",
+                "--as-known-at",
+                pin_str.as_str(),
+            ],
+        ),
+        (
+            "pinned dimensioned tb",
+            vec![
+                "--token",
+                pinned_token.as_str(),
+                "tb",
+                "--period",
+                "FY2026-P12",
+                "--dimension",
+                "cost_center=CC10",
+                "--as-known-at",
+                pin_str.as_str(),
+            ],
+        ),
+    ] {
+        let (code, ok_res) = run_in_dir(&argv);
+        assert_eq!(code, 0, "{label}: {}", ok_res.render());
+        assert_eq!(
+            integer(ok_res.get("coordinate").unwrap(), "known_at"),
+            pin,
+            "{label} coordinate must stay pinned: {}",
+            ok_res.render()
+        );
+    }
+}

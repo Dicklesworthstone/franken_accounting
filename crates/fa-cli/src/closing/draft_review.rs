@@ -259,19 +259,54 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         &["read"]
     };
     let capability = ctx.capability(args, ops)?;
-    let mut book = ctx.books.open_admitted(args, |book| {
-        if let Some(seq) = known_at {
-            book.read_scope(principal, &capability)??
-                .admit_whole_book(Some(seq))??;
-            require_recorded_prefix(book, seq, EXAMPLE)
-        } else {
-            crate::rea::admit_read(book, principal, &capability)
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        if certify {
+            fa_policy::admit_direct_write(&capability)
+                .and_then(|()| {
+                    fa_policy::require(
+                        &capability,
+                        Op::Produce,
+                        "certifying or retaining a draft diff",
+                    )
+                })
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         }
+        fa_policy::reach(
+            &capability,
+            &fa_policy::Reach {
+                observes: known_at.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
+                ..fa_policy::Reach::whole_book(true)
+            },
+            None,
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        let seq = book
+            .read_scope(principal, &capability)??
+            .admit_whole_book(known_at)??;
+        if known_at.is_some() {
+            require_recorded_prefix(book, seq, EXAMPLE)?;
+        }
+        Ok(())
     })?;
+    if let Some(seq) = known_at {
+        ctx.out.at_prefix(&book, seq);
+    } else {
+        ctx.out.at_book(&book)?;
+    }
     if !certify {
         let diff = book.draft_diff_at(principal, &capability, name, period, known_at)??;
-        ctx.out.at_book(&book)?;
+        ctx.out.at_prefix(&book, diff.source_known_at);
         return render_draft_diff(&ctx.out, &book, &diff, None);
+    }
+    if let Some(path) = args.flag("--certificate-out")
+        && ctx.files.resolve(path).exists()
+    {
+        return Err(usage(
+            format!(
+                "certificate file {path} already exists; an existing path is never overwritten"
+            ),
+            "choose a new --certificate-out path",
+        ));
     }
     let certified =
         book.certify_draft_diff_at(principal, &capability, name, period, known_at)??;
@@ -287,7 +322,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "--certificate-out",
         )?;
     }
-    ctx.out.at_book(&book)?;
+    ctx.out.at_prefix(&book, certified.report.source_known_at);
     let digest = hex(artifact.digest());
     render_draft_diff(&ctx.out, &book, &certified.report, Some(&digest))?;
     crate::notary::emit_report_artifact(

@@ -66,6 +66,17 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     let capability = ctx.capability(args, ops)?;
     let mut book = ctx.books.open_admitted(args, |book| {
+        if certify {
+            fa_policy::admit_direct_write(&capability)
+                .and_then(|()| {
+                    fa_policy::require(
+                        &capability,
+                        fa_policy::Op::Produce,
+                        "certifying or retaining a close run rehearsal",
+                    )
+                })
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        }
         crate::rea::admit_read(book, principal, &capability)
     })?;
     let mut selections = Vec::new();
@@ -99,6 +110,16 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             book.close_run_rehearsal_with_statements(principal, &capability, name, selections)??;
         ctx.out.at_book(&book)?;
         return render(&ctx.out, &book, &report, None);
+    }
+    if let Some(path) = args.flag("--certificate-out")
+        && ctx.files.resolve(path).exists()
+    {
+        return Err(usage(
+            format!(
+                "certificate file {path} already exists; an existing path is never overwritten"
+            ),
+            "choose a new --certificate-out path",
+        ));
     }
     let certified = book.certify_close_run_rehearsal_with_statements(
         principal,

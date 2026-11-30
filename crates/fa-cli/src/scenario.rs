@@ -487,6 +487,14 @@ fn diff(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             DIFF_EXAMPLE,
         ));
     }
+    if let Some(path) = args.flag("--certificate-out")
+        && (path.is_empty() || path == "-")
+    {
+        return Err(usage(
+            "--certificate-out names a new file; - is not an output file",
+            "use --certify to receive the complete certificate as hex on stdout",
+        ));
+    }
     let certify = args.switch("--certify")
         || args.flag("--certificate-out").is_some()
         || request_output.is_some();
@@ -496,21 +504,45 @@ fn diff(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         &["read"]
     };
     let cap = ctx.capability(args, ops)?;
-    let mut book = ctx
-        .books
-        .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        if certify {
+            fa_policy::admit_direct_write(&cap)
+                .and_then(|()| {
+                    fa_policy::require(
+                        &cap,
+                        fa_policy::Op::Produce,
+                        "certifying or retaining a scenario diff",
+                    )
+                })
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        }
+        crate::rea::admit_read(book, who, &cap)
+    })?;
     if !certify {
         let diff = book.scenario_diff(&cap, &name, &periods, activity)??;
         ctx.out.at_book(&book)?;
         return render_scenario_diff(&ctx.out, &book, &diff, None);
     }
-    if let Some(path) = args.flag("--certificate-out")
-        && (path.is_empty() || path == "-")
-    {
-        return Err(usage(
-            "--certificate-out names a new file; - is not an output file",
-            "use --certify to receive the complete certificate as hex on stdout",
-        ));
+    for (flag, kind, path) in [
+        (
+            "--request-out",
+            "scenario verification request",
+            request_output,
+        ),
+        (
+            "--certificate-out",
+            "certificate",
+            args.flag("--certificate-out"),
+        ),
+    ] {
+        if let Some(path) = path
+            && ctx.files.resolve(path).exists()
+        {
+            return Err(usage(
+                format!("{kind} file {path} already exists; an existing path is never overwritten"),
+                format!("choose a new {flag} path"),
+            ));
+        }
     }
     let certified = book.certify_scenario_diff(who, &cap, &name, &periods, activity)??;
     let retained = book.retain_scenario_diff(who, &cap, &certified.certificate)??;

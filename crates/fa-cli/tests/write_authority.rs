@@ -1392,6 +1392,11 @@ fn rows(document: &str, entry: &str) -> Vec<Row> {
             Reaches,
         ),
         row(
+            &["fx", "purchase", "--from-json", "junk.json"],
+            &[Op::Read, Op::Post],
+            Reaches,
+        ),
+        row(
             &["registers", "materialize", "--period", "FY2026-P03"],
             &[Op::Read, Op::Verify, Op::Maintain],
             Succeeds,
@@ -1444,6 +1449,22 @@ fn rows(document: &str, entry: &str) -> Vec<Row> {
                 "matrix-close-year",
             ],
             &[Op::Read, Op::Post, Op::Close],
+            Reaches,
+        ),
+        row(
+            &[
+                "close",
+                "stage-assets",
+                "--period",
+                "FY2026-P03",
+                "--as-known-at",
+                "1",
+                "--draft",
+                "missing",
+                "--key",
+                "matrix-stage",
+            ],
+            &[Op::Read, Op::Post],
             Reaches,
         ),
         // Lots and asset schedules (083e1ccde, 23bd97ee1): each restores a

@@ -6439,7 +6439,7 @@ ops = ["read", "produce"]
 [[bound]]
 verbs = ["scenario"]
 subcommands = ["diff"]
-when_any = ["--certify", "--certificate-out"]
+when_any = ["--certify", "--certificate-out", "--request-out"]
 ops = ["read", "produce"]
 
 [[bound]]

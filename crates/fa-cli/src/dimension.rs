@@ -705,16 +705,44 @@ pub(crate) fn tb(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             &["read"]
         },
     )?;
+    let mut requested = None;
+    let out = &ctx.out;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         if certify {
+            fa_policy::admit_direct_write(&cap)
+                .and_then(|()| {
+                    fa_policy::require(
+                        &cap,
+                        fa_policy::Op::Produce,
+                        "certifying a dimensioned trial balance",
+                    )
+                })
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
             crate::rea::admit_read(book, who, &cap)?;
-        } else {
-            book.read_scope(who, &cap)??;
         }
+        let scope = book.read_scope(who, &cap)??;
+        let resolved = known_at_read_flag(args, book, out, &cap)?;
+        let reach = fa_policy::Reach {
+            observes: if certify {
+                fa_policy::Observes::Head
+            } else {
+                resolved
+                    .0
+                    .map_or(fa_policy::Observes::Head, fa_policy::Observes::At)
+            },
+            ..fa_policy::Reach::whole_book(true)
+        };
+        fa_policy::reach(&cap, &reach, None)
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        scope.admit_whole_book(if certify { None } else { resolved.0 })??;
+        requested = Some(resolved);
         Ok(())
     })?;
-    let (known_at, requested_utc_ns) = known_at_read_flag(args, &book, &ctx.out, &cap)?;
-    book.read_scope(who, &cap)??.admit_whole_book(known_at)??;
+    let (known_at, requested_utc_ns) =
+        requested.ok_or_else(|| Fail::Internal("dimension known-at selector is missing".into()))?;
+    if let Some(seq) = known_at {
+        ctx.out.at_prefix(&book, seq);
+    }
     let selection = if let Some(date) = args.flag("--as-of") {
         if args.flag("--period").is_some()
             || args.flag("--fiscal-year").is_some()
