@@ -143,13 +143,8 @@ pub fn verify_recorded_checkpoint_advance(
     let advance = verify_checkpoint_advance(previous, candidate_bytes, consistency_proof)
         .map_err(RecordedAdvanceError::Advance)?;
     let candidate = &advance.checkpoint().signed_checkpoint().checkpoint;
-    let prefix = verify_prefix_with_records(complete_prefix, candidate)
-        .map_err(RecordedAdvanceError::Prefix)?;
     let old = &previous.signed_checkpoint().checkpoint;
-    check_recorded_boundary(&prefix.envelopes, old)?;
-    // Monotonic sizes were checked by the shared advance verifier. This
-    // subtraction cannot underflow, and no allocation depends on the result.
-    let appended_records = candidate.leaf_count - old.leaf_count;
+    let appended_records = verify_recorded_prefix(complete_prefix, candidate, old)?;
     Ok(RecordedCheckpointAdvance {
         advance,
         previous: *old,
@@ -157,7 +152,7 @@ pub fn verify_recorded_checkpoint_advance(
     })
 }
 
-fn check_input_size(
+pub(super) fn check_input_size(
     candidate: usize,
     consistency: usize,
     prefix: usize,
@@ -170,6 +165,25 @@ fn check_input_size(
     } else {
         Ok(())
     }
+}
+
+// Both fixed-policy advancement and an explicit policy handoff must derive
+// their recorded boundary from the same complete, authenticated payloads.
+// Callers first authenticate the checkpoints and their exact tree extension.
+pub(super) fn verify_recorded_prefix(
+    complete_prefix: &[u8],
+    candidate: &Checkpoint,
+    old: &Checkpoint,
+) -> Result<u64, RecordedAdvanceError> {
+    let prefix = verify_prefix_with_records(complete_prefix, candidate)
+        .map_err(RecordedAdvanceError::Prefix)?;
+    check_recorded_boundary(&prefix.envelopes, old)?;
+    // The upstream continuity verifier already refuses regressions. Retain a
+    // checked subtraction here so a future caller cannot introduce underflow.
+    candidate
+        .leaf_count
+        .checked_sub(old.leaf_count)
+        .ok_or(RecordedAdvanceError::Advance(AdvanceError::Regression))
 }
 
 /// Only called with the complete ordered prefix returned by the existing

@@ -12,6 +12,13 @@
 //! or persist a pin. The recipient must independently approve the new policy and
 //! protect its retained state from rollback.
 
+mod recorded;
+
+pub use recorded::{
+    MAX_RECORDED_ROTATION_BYTES, RecordedCheckpointRotation, RecordedRotationError,
+    verify_recorded_checkpoint_rotation,
+};
+
 use std::fmt;
 
 use super::{

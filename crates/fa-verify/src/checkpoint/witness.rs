@@ -12,8 +12,10 @@
 //! [`recorded::verify_recorded_checkpoint_advance`] additionally checks that
 //! a complete candidate prefix preserves the retained recorded-time boundary.
 //! [`verify_checkpoint_rotation`] supports an explicit recipient-approved policy
-//! handoff with dual quorums, a sequence window and exact tree continuity. It does
-//! not authenticate journaled policy changes. Key validity intervals, witness
+//! handoff with dual quorums, a sequence window and exact tree continuity.
+//! [`verify_recorded_checkpoint_rotation`] additionally preserves the retained
+//! recorded boundary with a complete, payload-derived candidate prefix. Neither
+//! handoff authenticates journaled policy changes. Key validity intervals, witness
 //! capabilities, external collection, durable pin storage, freshness and
 //! ledger/index correctness are not checked.
 
@@ -27,7 +29,9 @@ pub use advance::{
     verify_checkpoint_advance,
 };
 pub use rotation::{
-    CheckpointRotation, RecipientRotationWindow, RotationError, verify_checkpoint_rotation,
+    CheckpointRotation, MAX_RECORDED_ROTATION_BYTES, RecipientRotationWindow,
+    RecordedCheckpointRotation, RecordedRotationError, RotationError, verify_checkpoint_rotation,
+    verify_recorded_checkpoint_rotation,
 };
 
 use std::collections::BTreeSet;
