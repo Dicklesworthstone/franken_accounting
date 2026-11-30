@@ -14462,14 +14462,14 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
     }
     let functional = args.switch("--functional");
     if functional
-        && (matches!(
+        && matches!(
             args.positional[1].as_str(),
             "issue" | "issuances" | "lint" | "regulatory" | "equity-roll-forward"
-        ) || args.flag("--branch").is_some())
+        )
     {
         return Err(usage(
-            "--functional selects a trunk balance sheet, income statement, statement diff or publication trace; issue a retained functional certificate with statement issue --certificate, and read branch workflows without --functional",
-            "fa statement balance-sheet --functional --for <period> [--as-originally-reported | --as-issued-to <audience> | --as-reported-in C:<oid>]",
+            "--functional selects a balance sheet, income statement, statement diff or publication trace; issue a retained functional certificate with statement issue --certificate, and use --branch draft:<name>|scenario:<name> for an uncertified statement review",
+            "fa statement balance-sheet --functional --for <period> [--branch draft:<name>|scenario:<name>]",
         ));
     }
     // Statement issuance (plan §12.5, bead fa-wrrw).

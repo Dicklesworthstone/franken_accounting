@@ -15,7 +15,7 @@ use crate::json::{Json, obj, s};
 
 const DEFINE: &str = "fa statement define --file layout.toml --from 2026-01-01 --key layout-v1 --plan-out layout.plan";
 const ACTIVATE: &str = "fa statement activate --plan layout.plan --approval <vid> --approval <vid>";
-const REPORT: &str = "fa statement custom --definition <name> --for FY2026-P03 [--compare FY2025-P03] [--functional] [--certify]";
+const REPORT: &str = "fa statement custom --definition <name> --for FY2026-P03 [--compare FY2025-P03] [--functional] [--certify | --branch draft:<name>|scenario:<name>]";
 const TRACE: &str = "fa statement trace --definition <company-layout> --for FY2026-P03 --before <seq> [--after HEAD|<seq>] [--functional] [--certify]";
 
 pub(crate) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
@@ -403,6 +403,7 @@ fn report(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "--as-known-at",
             "--as-issued-to",
             "--as-reported-in",
+            "--branch",
             "--certificate-out",
             "--scale-digits",
             "--rounding",

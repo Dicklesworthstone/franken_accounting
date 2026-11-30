@@ -13,7 +13,7 @@ use fa::{Book, BookKeys, Entropy};
 use fa_cli::authority::{LaunchAuthority, LaunchProfile};
 use fa_cli::cli::{Files, Stdin};
 use fa_cli::entry::fa_with_authority;
-use fa_cli::json::{self, Json};
+use fa_cli::json::{self, Json, s};
 use fa_model::Entry;
 use fgdb_types::VId;
 
@@ -455,6 +455,48 @@ fn functional_branch_reads_preserve_reviewed_fx_and_their_distinct_source_prefix
             assert_eq!(ok(&f.book, &args), report, "fixed review is deterministic");
             assert_eq!(head(&f.book), before, "review never publishes to trunk");
         }
+        for (definition, line) in [
+            ("balance-sheet", "assets"),
+            ("income-statement", "net_income"),
+        ] {
+            let args = [
+                "statement",
+                definition,
+                "--functional",
+                "--for",
+                "FY2026-P03",
+                "--compare",
+                "FY2026-P02",
+                "--branch",
+                branch,
+            ];
+            let report = ok(&f.book, &args);
+            assert_eq!(text(report.get("coordinate").unwrap(), "branch"), branch);
+            assert_eq!(report.get("certificate"), Some(&Json::Null));
+            assert_eq!(data(&report).get("functional"), Some(&Json::Bool(true)));
+            assert_eq!(text(data(&report), "base_unit"), "USD");
+            assert_eq!(
+                text(data(&report), "valuation_basis"),
+                "retained-base-amounts"
+            );
+            let lines = rows(data(&report), "lines");
+            assert!(lines.iter().all(|row| text(row, "unit") == "USD"));
+            let selected = lines.iter().find(|row| text(row, "code") == line).unwrap();
+            assert_eq!(
+                rows(selected, "amounts"),
+                &[s(expected), s("0.00 USD")],
+                "{branch}: {definition} preserves original rates and comparative scope",
+            );
+            if definition == "balance-sheet" {
+                let check = lines
+                    .iter()
+                    .find(|row| text(row, "code") == "balance_check")
+                    .unwrap();
+                assert_eq!(rows(check, "amounts"), &[s("0.00 USD"), s("0.00 USD")]);
+            }
+            assert_eq!(ok(&f.book, &args), report, "fixed review is deterministic");
+            assert_eq!(head(&f.book), before, "statements never publish to trunk");
+        }
     }
     let trunk = f.activity();
     assert_eq!(
@@ -474,6 +516,18 @@ fn functional_branch_reads_preserve_reviewed_fx_and_their_distinct_source_prefix
         ],
     );
     assert_eq!(explicit_trunk, trunk);
+    for definition in ["balance-sheet", "income-statement"] {
+        let mut args = vec![
+            "statement",
+            definition,
+            "--functional",
+            "--for",
+            "FY2026-P03",
+        ];
+        let implicit = ok(&f.book, &args);
+        args.extend(["--branch", "trunk"]);
+        assert_eq!(ok(&f.book, &args), implicit);
+    }
     assert_eq!(f.entry(original_vid), original_entry);
     let absent = ok(&f.book, &["entry", "show", draft_entry]);
     assert_eq!(data(&absent).get("found"), Some(&Json::Bool(false)));
@@ -491,21 +545,61 @@ fn functional_branch_reads_preserve_reviewed_fx_and_their_distinct_source_prefix
             vec!["--as-currently-stated"],
             vec!["--as-originally-reported"],
         ] {
-            let mut args = vec![
-                "tb",
+            for mut args in [
+                vec!["tb", "--functional", "--period", "FY2026-P03"],
+                vec![
+                    "statement",
+                    "balance-sheet",
+                    "--functional",
+                    "--for",
+                    "FY2026-P03",
+                ],
+                vec![
+                    "statement",
+                    "income-statement",
+                    "--functional",
+                    "--for",
+                    "FY2026-P03",
+                ],
+            ] {
+                args.extend(["--branch", branch]);
+                args.extend(extra.iter().copied());
+                let (status, denied) = run(&f.book, &args, None);
+                assert_eq!(status, 2, "{args:?}: {}", denied.render());
+                assert_eq!(text(&denied, "event"), "error");
+                assert_eq!(head(&f.book), before);
+                assert!(!output.exists());
+            }
+        }
+    }
+    // A branch selector does not grant read authority, including when it
+    // names a nonexistent branch. Admission precedes any branch lookup.
+    let poster = LaunchAuthority::new(
+        f.book.clone(),
+        None,
+        "branch-post-only",
+        LaunchProfile::Preparer,
+        &["post"],
+    )
+    .unwrap();
+    for branch in ["draft:fx-review", "scenario:fx-case", "scenario:absent"] {
+        let (status, denied) = bound(
+            &poster,
+            &[
+                "statement",
+                "balance-sheet",
                 "--functional",
-                "--period",
+                "--for",
                 "FY2026-P03",
                 "--branch",
                 branch,
-            ];
-            args.extend(extra);
-            let (status, denied) = run(&f.book, &args, None);
-            assert_eq!(status, 2, "{args:?}: {}", denied.render());
-            assert_eq!(text(&denied, "event"), "error");
-            assert_eq!(head(&f.book), before);
-            assert!(!output.exists());
-        }
+            ],
+            None,
+        );
+        assert_eq!(status, 7, "{branch}: {}", denied.render());
+        assert_eq!(denied.get("book"), Some(&Json::Null));
+        assert_eq!(denied.get("coordinate"), Some(&Json::Null));
+        assert_eq!(head(&f.book), before);
     }
 }
 

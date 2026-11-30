@@ -74,6 +74,166 @@ fn native_sale(fixture: &Fixture, key: &str, date: &str, amount: &str) {
 }
 
 #[test]
+fn company_branch_statements_keep_the_fork_layout_and_exact_functional_comparatives() {
+    let fixture = Fixture::new();
+    fixture.post("branch-january", "2026-01-05", "100.00", 11);
+    fixture.post("branch-february", "2026-02-05", "200.00", 12);
+    for (builtin, name) in [
+        ("balance-sheet", "branch-balance"),
+        ("income-statement", "branch-income"),
+    ] {
+        activate_layout(&fixture, builtin, name, 1, "2026-01-01");
+    }
+    let rate = fixture.rate("branch-review", "2026-02-05", 12);
+    ok(
+        &fixture.book,
+        &["draft", "new", "company-review", "--as", "preparer"],
+    );
+    ok(
+        &fixture.book,
+        &[
+            "scenario",
+            "fork",
+            "company-case",
+            "--date",
+            "2026-02-05",
+            "--as",
+            "preparer",
+        ],
+    );
+    for (flag, branch) in [
+        ("--draft", "company-review"),
+        ("--scenario", "company-case"),
+    ] {
+        let intent = fixture.file(
+            &format!("{branch}.json"),
+            &format!(r#"{{"effective_date":"2026-02-05","idempotency_key":"{branch}","legs":[{{"side":"debit","account":"1200","amount":"50.00 EUR"}},{{"side":"credit","account":"4000","amount":"50.00 EUR"}}],"fx":{{"law":"SpotClose","rates":["D:{rate}"]}}}}"#),
+        );
+        ok(
+            &fixture.book,
+            &[
+                "post",
+                "--intent",
+                &intent,
+                "--evidence",
+                &fixture.evidence,
+                flag,
+                branch,
+                "--as",
+                "preparer",
+            ],
+        );
+    }
+    // Later activity and an approved layout version belong to a draft's
+    // current-trunk review, while the scenario preserves its original fork.
+    fixture.post("branch-later", "2026-02-05", "10.00", 90);
+    for (builtin, name) in [
+        ("balance-sheet", "branch-balance"),
+        ("income-statement", "branch-income"),
+    ] {
+        activate_layout(&fixture, builtin, name, 2, "2026-01-01");
+    }
+    let before = head(&fixture.book);
+    for (branch, version, assets, income, native_assets, native_income) in [
+        (
+            "draft:company-review",
+            2,
+            "500.00 USD",
+            "390.00 USD",
+            "360.00 EUR",
+            "260.00 EUR",
+        ),
+        (
+            "scenario:company-case",
+            1,
+            "410.00 USD",
+            "300.00 USD",
+            "350.00 EUR",
+            "250.00 EUR",
+        ),
+    ] {
+        for (name, line, expected, native) in [
+            ("branch-balance", "assets", assets, native_assets),
+            ("branch-income", "net_income", income, native_income),
+        ] {
+            let mut args = vec![
+                "statement",
+                "custom",
+                "--definition",
+                name,
+                "--for",
+                "FY2026-P02",
+                "--compare",
+                "FY2026-P01",
+                "--branch",
+                branch,
+            ];
+            let native_report = ok_many(&fixture.book, &args);
+            assert_eq!(
+                statement_amounts(event(&native_report, "statement"), line, "EUR"),
+                &[Json::Str(native.into()), Json::Str("100.00 EUR".into())],
+            );
+            args.push("--functional");
+            let report = ok_many(&fixture.book, &args);
+            let exact = event(&report, "statement");
+            assert_eq!(text(exact, "valuation_basis"), "retained-base-amounts");
+            assert_eq!(integer(exact, "definition_version"), version);
+            assert_eq!(
+                statement_amounts(exact, line, "USD"),
+                &[Json::Str(expected.into()), Json::Str("110.00 USD".into())],
+            );
+            for row in &report {
+                assert_eq!(text(row.get("coordinate").unwrap(), "branch"), branch);
+                assert_eq!(row.get("certificate"), Some(&Json::Null));
+            }
+            assert_eq!(ok_many(&fixture.book, &args), report);
+            assert_eq!(head(&fixture.book), before);
+        }
+        let output = fixture.dir.join("branch-custom-must-not-certify.cert");
+        for extra in [
+            vec!["--certify"],
+            vec!["--certificate-out", output.to_str().unwrap()],
+            vec!["--as-known-at", "HEAD"],
+            vec!["--known-at", "1"],
+            vec!["--as-currently-stated"],
+            vec!["--as-originally-reported"],
+            vec!["--as-issued-to", "Auditor"],
+        ] {
+            let mut args = vec![
+                "statement",
+                "custom",
+                "--definition",
+                "branch-balance",
+                "--functional",
+                "--for",
+                "FY2026-P02",
+                "--branch",
+                branch,
+            ];
+            args.extend(extra);
+            let (status, refused) = run(&fixture.book, &args);
+            assert_eq!(status, 2, "{args:?}: {}", refused.render());
+            assert_eq!(text(&refused, "event"), "error");
+            assert!(!output.exists());
+            assert_eq!(head(&fixture.book), before);
+        }
+    }
+    let mut args = vec![
+        "statement",
+        "custom",
+        "--definition",
+        "branch-balance",
+        "--functional",
+        "--for",
+        "FY2026-P02",
+    ];
+    let implicit = ok_many(&fixture.book, &args);
+    args.extend(["--branch", "trunk"]);
+    assert_eq!(ok_many(&fixture.book, &args), implicit);
+    assert_eq!(head(&fixture.book), before);
+}
+
+#[test]
 fn functional_company_statements_keep_carrying_values_rounding_and_cold_replay() {
     let seed = 0xb7;
     let fixture = Fixture::create(Some(seed));
