@@ -1,5 +1,6 @@
-//! Whole-entry visibility at HEAD: scope exclusions observe only scalar
-//! metadata, authority is current, and every transaction is discharged.
+//! Whole-entry visibility at HEAD: scalar admission precedes canonical
+//! validation, damaged or excluded targets stay absent, and current authority
+//! is rechecked without changing the journal or leaking transaction obligations.
 
 use super::*;
 use fa_journal::policy::read_entry_scoped_at_head;
@@ -92,15 +93,15 @@ fn scoped_head_read_returns_the_complete_entry_only_when_every_leg_is_visible() 
     let head = h.db.frontier().unwrap();
     let rows = h.db.vertices().unwrap();
     assert_eq!(
-        read_scoped(&mut h, &capability, inside.vid).unwrap().unwrap(),
+        read_scoped(&mut h, &capability, inside.vid)
+            .unwrap()
+            .unwrap(),
         expected
     );
     assert_eq!(h.db.frontier().unwrap(), head);
     assert_eq!(h.db.vertices().unwrap(), rows);
     assert_invisible(&mut h, &capability, crossing.vid);
-    let unknown = human(PREPARER, &["read"])
-        .for_accounts(&["9999"])
-        .unwrap();
+    let unknown = human(PREPARER, &["read"]).for_accounts(&["9999"]).unwrap();
     assert_invisible(&mut h, &unknown, inside.vid);
     assert!(
         admit_reads(&h.db, &h.book, PREPARER, &capability)
@@ -111,14 +112,12 @@ fn scoped_head_read_returns_the_complete_entry_only_when_every_leg_is_visible() 
 }
 
 #[test]
-fn exclusions_never_decode_poisoned_payloads_and_errors_abort_the_transaction() {
+fn scoped_payload_corruption_is_absent_and_transactions_are_discharged() {
     let mut h = harness();
     let target = original(&mut h, b"scoped-poisoned");
     poison_payload(&mut h, target.vid);
     let excluded = [
-        human(PREPARER, &["read"])
-            .for_accounts(&["6000"])
-            .unwrap(),
+        human(PREPARER, &["read"]).for_accounts(&["6000"]).unwrap(),
         human(PREPARER, &["read"])
             .for_periods(&["FY2026-P04"])
             .unwrap(),
@@ -132,16 +131,28 @@ fn exclusions_never_decode_poisoned_payloads_and_errors_abort_the_transaction() 
     }
     let head = h.db.frontier().unwrap();
     let rows = h.db.vertices().unwrap();
+    // Once an admitted decoder's failures are masked, the result alone
+    // cannot prove whether bytes were decoded. It does prove that malformed
+    // bytes cannot distinguish an admitted footprint from absence.
+    assert_invisible(&mut h, &both_accounts(), target.vid);
     assert!(
-        read_scoped(&mut h, &both_accounts(), target.vid).is_err(),
-        "a wholly admitted footprint reaches the armed decoder"
+        read_entry(&h.db, target.vid).is_err(),
+        "the unrestricted read retains corruption diagnostics"
     );
     assert_eq!(h.db.frontier().unwrap(), head);
     assert_eq!(h.db.vertices().unwrap(), rows);
+
+    // Missing canonical bytes take the integrity-error path rather than
+    // the malformed codec path, with the same scoped answer.
+    let mut missing = WriteBatch::new(relation::IN_BOOK);
+    missing.set_vertex_property(target.vid, property::FA_PAYLOAD, None);
+    write(&mut h, missing);
+    assert_invisible(&mut h, &both_accounts(), target.vid);
+    assert!(read_entry(&h.db, target.vid).is_err());
 }
 
 #[test]
-fn malformed_selection_metadata_is_invisible_before_payload_decode() {
+fn malformed_selection_metadata_is_invisible_even_with_a_poisoned_payload() {
     let mut h = harness();
     let target = original(&mut h, b"scoped-malformed");
     poison_payload(&mut h, target.vid);
@@ -151,9 +162,7 @@ fn malformed_selection_metadata_is_invisible_before_payload_decode() {
         (
             target.vid,
             property::BOOK_ID,
-            Some(
-                fa_journal::rows::scalar_bytes("foreign book", vec![0x71; 16]).unwrap(),
-            ),
+            Some(fa_journal::rows::scalar_bytes("foreign book", vec![0x71; 16]).unwrap()),
         ),
         (
             target.vid,
@@ -178,16 +187,18 @@ fn malformed_selection_metadata_is_invisible_before_payload_decode() {
         restore.set_vertex_property(vid, key, original);
         write(&mut h, restore);
     }
-    assert!(read_scoped(&mut h, &both_accounts(), target.vid).is_err());
+    assert_invisible(&mut h, &both_accounts(), target.vid);
+    assert!(
+        read_entry(&h.db, target.vid).is_err(),
+        "restoring metadata does not repair the poisoned payload"
+    );
 }
 
 #[test]
 fn forged_account_mirrors_and_missing_trailing_links_cannot_release_a_partial_entry() {
     let mut h = harness();
     let target = original(&mut h, b"scoped-forged-footprint");
-    let rent_only = human(PREPARER, &["read"])
-        .for_accounts(&["6000"])
-        .unwrap();
+    let rent_only = human(PREPARER, &["read"]).for_accounts(&["6000"]).unwrap();
     assert_invisible(&mut h, &rent_only, target.vid);
     let last = fa_journal::rows::leg_vid(target.vid, 1);
     let mut forge = WriteBatch::new(relation::IN_BOOK);
@@ -195,15 +206,31 @@ fn forged_account_mirrors_and_missing_trailing_links_cannot_release_a_partial_en
         last,
         property::ACCOUNT_REF,
         Some(
-            fa_journal::rows::scalar_bytes(
-                "forged account",
-                h.rent.0.to_le_bytes().to_vec(),
-            )
-            .unwrap(),
+            fa_journal::rows::scalar_bytes("forged account", h.rent.0.to_le_bytes().to_vec())
+                .unwrap(),
         ),
     );
     write(&mut h, forge);
     assert_invisible(&mut h, &rent_only, target.vid);
+
+    // The forged scalar footprint admits decoding. Poisoning the canonical
+    // payload must still look absent, not reveal an excluded target through
+    // a codec error. Keep all HAS_LEG edges intact for this regression.
+    let original_payload =
+        h.db.vertex(target.vid)
+            .unwrap()
+            .unwrap()
+            .props
+            .into_iter()
+            .find(|(key, _)| *key == property::FA_PAYLOAD)
+            .unwrap()
+            .1;
+    poison_payload(&mut h, target.vid);
+    assert_invisible(&mut h, &rent_only, target.vid);
+    let mut restore = WriteBatch::new(relation::IN_BOOK);
+    restore.set_vertex_property(target.vid, property::FA_PAYLOAD, Some(original_payload));
+    write(&mut h, restore);
+
     let mut truncate = WriteBatch::new(relation::IN_BOOK);
     truncate.delete_edge(fa_journal::rows::edge_id(
         relation::HAS_LEG,
@@ -252,7 +279,9 @@ fn scoped_reads_support_correction_and_resolution_identities() {
     for target in [reversal, resolution] {
         let expected = read_entry(&h.db, target.vid).unwrap();
         assert_eq!(
-            read_scoped(&mut h, &capability, target.vid).unwrap().unwrap(),
+            read_scoped(&mut h, &capability, target.vid)
+                .unwrap()
+                .unwrap(),
             expected
         );
     }
@@ -262,20 +291,19 @@ fn scoped_reads_support_correction_and_resolution_identities() {
 #[test]
 fn undated_book_controls_require_book_scope_but_can_be_read_by_class() {
     let mut h = harness();
-    let control = h
-        .db
-        .vertices()
-        .unwrap()
-        .into_iter()
-        .find(|row| {
-            row.labels.contains(&label::ENTRY)
-                && !row
-                    .props
-                    .iter()
-                    .any(|(key, _)| *key == property::FA_EFFECTIVE_DAY)
-        })
-        .expect("period creation is an undated book control")
-        .vid;
+    let control =
+        h.db.vertices()
+            .unwrap()
+            .into_iter()
+            .find(|row| {
+                row.labels.contains(&label::ENTRY)
+                    && !row
+                        .props
+                        .iter()
+                        .any(|(key, _)| *key == property::FA_EFFECTIVE_DAY)
+            })
+            .expect("period creation is an undated book control")
+            .vid;
     let expected = read_entry(&h.db, control).unwrap();
     let capability = human(PREPARER, &["read"])
         .on_branch(Id128::TRUNK)
@@ -395,12 +423,7 @@ fn canonical_calendar_prevents_context_forgery_and_ambiguous_period_dates_stay_h
     );
 }
 
-fn assert_authority_refusal(
-    h: &mut Harness,
-    capability: &Capability,
-    targets: &[VId],
-    code: &str,
-) {
+fn assert_authority_refusal(h: &mut Harness, capability: &Capability, targets: &[VId], code: &str) {
     let head = h.db.frontier().unwrap();
     let rows = h.db.vertices().unwrap();
     let expected = read_scoped(h, capability, ABSENT).unwrap().unwrap_err();
@@ -479,12 +502,7 @@ fn issued_scoped_reader_loses_access_when_its_issuer_is_revoked() {
         b"scoped-revoke-issuer",
     )
     .unwrap();
-    assert_authority_refusal(
-        &mut h,
-        &capability,
-        &[valid.vid, corrupt.vid],
-        "FA-REF-023",
-    );
+    assert_authority_refusal(&mut h, &capability, &[valid.vid, corrupt.vid], "FA-REF-023");
 }
 
 #[test]
@@ -495,9 +513,7 @@ fn head_reader_rejects_pins_foreign_branches_and_misidentified_books_before_payl
     let head = h.db.frontier().unwrap();
     let pinned = both_accounts().known_at_most(head);
     let branched = both_accounts().on_branch(Id128([0x77; 16])).unwrap();
-    let foreign = both_accounts()
-        .for_books(&[Id128([0x78; 16])])
-        .unwrap();
+    let foreign = both_accounts().for_books(&[Id128([0x78; 16])]).unwrap();
     for capability in [pinned, branched, foreign] {
         assert_authority_refusal(&mut h, &capability, &[target.vid], "FA-REF-011");
     }
@@ -505,26 +521,13 @@ fn head_reader_rejects_pins_foreign_branches_and_misidentified_books_before_payl
     forged.book_id = Id128([0x79; 16]);
     let ctx = h.ctx();
     let capability = both_accounts();
-    let absent = read_entry_scoped_at_head(
-        &mut h.db,
-        &ctx,
-        &forged,
-        PREPARER,
-        &capability,
-        ABSENT,
-    )
-    .unwrap()
-    .unwrap_err();
-    let planted = read_entry_scoped_at_head(
-        &mut h.db,
-        &ctx,
-        &forged,
-        PREPARER,
-        &capability,
-        target.vid,
-    )
-    .unwrap()
-    .unwrap_err();
+    let absent = read_entry_scoped_at_head(&mut h.db, &ctx, &forged, PREPARER, &capability, ABSENT)
+        .unwrap()
+        .unwrap_err();
+    let planted =
+        read_entry_scoped_at_head(&mut h.db, &ctx, &forged, PREPARER, &capability, target.vid)
+            .unwrap()
+            .unwrap_err();
     assert_eq!((absent.code, absent.exit), ("FA-REF-011", exit::SAFETY));
     assert_eq!(planted, absent);
     assert_eq!(ctx.outstanding_obligations(), 0);

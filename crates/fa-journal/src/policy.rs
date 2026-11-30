@@ -2467,16 +2467,18 @@ fn current_read<V: asupersync::fs::Vfs + Clone>(
 }
 
 /// Read one whole entry at the current trunk head under a scoped capability
-/// (plan §14.2). An absent or excluded entry has the same answer, `None`;
-/// entries are never returned with individual legs removed. Holder, operation,
-/// book, current issuance ancestry, revocation and expiry are checked before
-/// observing the target. Account descendants are compiled only after that
-/// admission, and period membership uses the journaled calendar.
+/// (plan §14.2). An absent, excluded or canonically corrupt entry has the same
+/// answer, `None`; entries are never returned with individual legs removed.
+/// Holder, operation, book, current issuance ancestry, revocation and expiry
+/// are checked before observing the target. Account descendants are compiled
+/// only after that admission, and period membership uses the journaled calendar.
 ///
 /// The current substrate's scalar-only projections belong to a transaction
 /// at HEAD. Consequently a `known_at` pin or a non-trunk branch refuses this
 /// operation; historical scoped reads must not silently fall back to HEAD.
 /// The transaction stages nothing and is explicitly aborted on every result.
+/// Storage failures and interruption remain errors; canonical target failures
+/// never disclose existence, even when damaged mirrors permitted decoding.
 /// Whole-book reads continue to require [`admit_reads`].
 pub fn read_entry_scoped_at_head<V: asupersync::fs::Vfs + Clone>(
     db: &mut Database<V>,
@@ -2489,7 +2491,10 @@ pub fn read_entry_scoped_at_head<V: asupersync::fs::Vfs + Clone>(
     if let Err(d) = fa_policy::admit_read(capability, principal, book.book_id) {
         return Ok(Err(refusal(&d)));
     }
-    if capability.branch().is_some_and(|branch| branch != Id128::TRUNK) {
+    if capability
+        .branch()
+        .is_some_and(|branch| branch != Id128::TRUNK)
+    {
         return Ok(Err(refusal(&Denial::OutOfScope {
             caveat: "branch",
             value: "a scoped entry read at the trunk head".into(),
@@ -2498,7 +2503,9 @@ pub fn read_entry_scoped_at_head<V: asupersync::fs::Vfs + Clone>(
     if capability.known_at_pin().is_some() {
         return Ok(Err(refusal(&Denial::OutOfScope {
             caveat: "known_at",
-            value: "a scoped entry read at HEAD (historical scalar-only visibility is not available)".into(),
+            value:
+                "a scoped entry read at HEAD (historical scalar-only visibility is not available)"
+                    .into(),
         })));
     }
     let query = ctx.query();
@@ -2532,7 +2539,8 @@ pub fn read_entry_scoped_at_head<V: asupersync::fs::Vfs + Clone>(
     let txn = db.begin(&txn_cx)?;
     let result = query.with_restriction(|| -> Result<_, KernelError> {
         query.checkpoint().map_err(WriteTxnError::Interrupted)?;
-        let Some(footprint) = scoped_entry_metadata(&txn, db, &query, &book, capability, vid)? else {
+        let Some(footprint) = scoped_entry_metadata(&txn, db, &query, &book, capability, vid)?
+        else {
             return Ok(None);
         };
         if capability.accounts().is_some() && footprint.legs.is_empty() {
@@ -2564,17 +2572,23 @@ pub fn read_entry_scoped_at_head<V: asupersync::fs::Vfs + Clone>(
         let Some(row) = txn.vertex(db, vid)? else {
             return Ok(None);
         };
-        let entry = crate::entry_storage::decode_at(db, &row, txn.basis())?;
+        let Some(entry) =
+            scoped_entry_or_absent(crate::entry_storage::decode_at(db, &row, txn.basis()))?
+        else {
+            return Ok(None);
+        };
         let p = &entry.proposal;
         if p.book_id != book.book_id
             || p.branch_id != Id128::TRUNK
             || p.class != footprint.class
             || p.legs.len() != footprint.legs.len()
-            || !p.legs
+            || !p
+                .legs
                 .iter()
                 .zip(&footprint.legs)
                 .all(|(leg, account)| leg.account_ref == *account)
-            || !crate::entry_storage::mirrors_match(&row, &entry)?
+            || scoped_entry_or_absent(crate::entry_storage::mirrors_match(&row, &entry))?
+                != Some(true)
         {
             return Ok(None);
         }
@@ -2609,6 +2623,23 @@ pub fn read_entry_scoped_at_head<V: asupersync::fs::Vfs + Clone>(
     });
     txn.abort();
     Ok(Ok(result?))
+}
+
+/// Scalar mirrors may be forged to look permissive, so a scoped reader
+/// must not distinguish canonical target corruption from absence. Keep this
+/// classification local to target decoding and mirror validation: authority,
+/// storage and cancellation failures must retain their ordinary errors.
+fn scoped_entry_or_absent<T>(result: Result<T, KernelError>) -> Result<Option<T>, KernelError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(
+            KernelError::Corrupt(_)
+            | KernelError::Model(_)
+            | KernelError::Mirror(_)
+            | KernelError::Scalar(_),
+        ) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 struct ScopedEntryMetadata {
@@ -2656,7 +2687,13 @@ fn scoped_entry_metadata<V: asupersync::fs::Vfs + Clone>(
         // These are the only classes with registered undated book controls.
         // The canonical mirror check distinguishes PeriodCreation from
         // other SchemaControl records whose date mirror was damaged.
-        None if matches!(class, EntryClass::CLOSE_CONTROL | EntryClass::SCHEMA_CONTROL) => None,
+        None if matches!(
+            class,
+            EntryClass::CLOSE_CONTROL | EntryClass::SCHEMA_CONTROL
+        ) =>
+        {
+            None
+        }
         _ => return Ok(None),
     };
     let linked = txn.neighbours(db, vid, relation::HAS_LEG)?;
@@ -2704,7 +2741,9 @@ fn scoped_entry_metadata<V: asupersync::fs::Vfs + Clone>(
     };
     let next = crate::rows::leg_vid(vid, next_ordinal);
     if txn.vertex_has_label(db, next, label::LEG)? == Some(true)
-        || txn.vertex_property(db, next, property::ACCOUNT_REF)?.is_some()
+        || txn
+            .vertex_property(db, next, property::ACCOUNT_REF)?
+            .is_some()
     {
         return Ok(None);
     }
