@@ -19,7 +19,9 @@
 //! Inventory aging v3 uses authenticated inventory roles and credit relief
 //! within the selected effective window. Balance-sheet solvency v3 preserves
 //! signed contra-account balances and applies a declared haircut per native
-//! unit; documented valuation inputs are outside this book-basis profile.
+//! unit, or independently replays documented account valuation schedules with
+//! explicit dates, supersession and entity scope. Instrument subjects require
+//! authenticated REA metadata and remain outside the portable profile.
 //! Cash-flow solvency v6 independently chooses the unscheduled as-of screen
 //! or the complete live inline maturity schedule. It preserves entity/unit
 //! partitions, installment settlement relief and recorded evidence intake;
@@ -86,6 +88,7 @@ mod round_trips;
 mod structuring;
 mod temporal_graph;
 mod unusual_accounts;
+pub(super) mod valuation;
 pub(super) use post_closing::period_transitions;
 
 const FORMAT: &[u8] = b"fa:procedure-certificate:v1";
@@ -664,6 +667,7 @@ impl VerifiedProcedureParameters {
                     | Self::GraphRoundTrips { .. }
                     | Self::PonziNetInvestment { .. }
                     | Self::CashFlowSolvency { .. }
+                    | Self::BalanceSheetSolvency { .. }
             )
     }
 
@@ -908,6 +912,17 @@ pub enum VerifiedProcedureStatistic {
         accounts: Vec<u128>,
         entries: Vec<u128>,
     },
+    /// An independently replayed account-valuation deficit. Evidence binds
+    /// recorded intake, not the economic truth of the appraisal.
+    ValuedInsolvencyDeficit {
+        unit: u32,
+        entity: Option<u128>,
+        amount: i128,
+        scale: u8,
+        accounts: Vec<u128>,
+        entries: Vec<u128>,
+        documents: Vec<[u8; 32]>,
+    },
     /// An as-of book-liability screen, never a contractual maturity conclusion.
     CashFlowShortfall {
         unit: u32,
@@ -1112,7 +1127,7 @@ impl VerifiedProcedureStatistic {
             Self::SuspenseAge { .. } => "age_days",
             Self::CapitalizedExpense { .. } => "capitalized_expense_amount",
             Self::StaleInventory { .. } => "stale_inventory_balance",
-            Self::InsolvencyDeficit { .. } => "insolvency_deficit",
+            Self::InsolvencyDeficit { .. } | Self::ValuedInsolvencyDeficit { .. } => "insolvency_deficit",
             Self::CashFlowShortfall { .. } | Self::ScheduledCashFlowShortfall { .. } => {
                 "cash_flow_shortfall"
             }
@@ -1142,6 +1157,7 @@ impl VerifiedProcedureStatistic {
             | Self::UnresolvedInvestorCash { amount, .. }
             | Self::StaleInventory { amount, .. }
             | Self::InsolvencyDeficit { amount, .. }
+            | Self::ValuedInsolvencyDeficit { amount, .. }
             | Self::CashFlowShortfall { amount, .. }
             | Self::ScheduledCashFlowShortfall { amount, .. } => *amount,
             Self::AgedOpenAmount { totals, .. } => totals[3],
@@ -1191,6 +1207,7 @@ impl VerifiedProcedureStatistic {
             | Self::IntercompanyUndeclared { scale, .. }
             | Self::StaleInventory { scale, .. }
             | Self::InsolvencyDeficit { scale, .. }
+            | Self::ValuedInsolvencyDeficit { scale, .. }
             | Self::CashFlowShortfall { scale, .. }
             | Self::ScheduledCashFlowShortfall { scale, .. }
             | Self::SubsequentEventAmount { scale, .. }
@@ -1246,6 +1263,11 @@ impl VerifiedProcedureFinding {
     /// distinct first citation; its tag and little-endian identity suffice.
     fn citation_order(&self) -> Vec<Vec<u8>> {
         if let VerifiedProcedureStatistic::ScheduledCashFlowShortfall {
+            accounts,
+            entries,
+            documents,
+            ..
+        } | VerifiedProcedureStatistic::ValuedInsolvencyDeficit {
             accounts,
             entries,
             documents,
@@ -1539,6 +1561,8 @@ pub(super) struct TraceContext {
     pub paid: Option<party_graph::Context>,
     /// Original inline maturity bytes, application legs and recorded intake.
     pub cash_flow: Option<cash_flow_solvency::Context>,
+    /// Dated account valuations and their authenticated evidence intake.
+    pub valuations: Option<valuation::Context>,
 }
 
 #[derive(Clone, Default)]
@@ -1682,7 +1706,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> {
         _ => {
             return Err(failed(
                 "procedure_profile",
-                "supported statistical profiles are JET round-amount/period-end v1/v2, post-closing, weekend and preparer/manual-origin/round-reversal v1, suspense aging v3, inventory aging and book-basis balance-sheet solvency v3, expense capitalization v2, authenticated-period cutoff v1, unrecorded-liability and unusual-accounts v2, reversal patterns v2, subsequent events v3, open-item aging v1, exact duplicates and density/relative-size/threshold-splitting v1, graph structuring and two-through-eight-hop round trips v2, account and party circular flows v2 and layering v3, Benford digit profiles v2, posted-principal net investment v5, and one-account LIBR/FIFO/LIFO/pro-rata v2",
+                "supported statistical profiles are JET round-amount/period-end v1/v2, post-closing, weekend and preparer/manual-origin/round-reversal v1, suspense aging v3, inventory aging and signed book-basis or account-valued balance-sheet solvency v3, expense capitalization v2, authenticated-period cutoff v1, unrecorded-liability and unusual-accounts v2, reversal patterns v2, subsequent events v3, open-item aging v1, exact duplicates and density/relative-size/threshold-splitting v1, graph structuring and two-through-eight-hop round trips v2, account and party circular flows v2 and layering v3, Benford digit profiles v2, posted-principal net investment v5, and one-account LIBR/FIFO/LIFO/pro-rata v2",
             ));
         }
     };
@@ -2053,6 +2077,11 @@ fn finding(
             }
         }
         VerifiedProcedureStatistic::ScheduledCashFlowShortfall {
+            accounts,
+            entries,
+            documents,
+            ..
+        } | VerifiedProcedureStatistic::ValuedInsolvencyDeficit {
             accounts,
             entries,
             documents,

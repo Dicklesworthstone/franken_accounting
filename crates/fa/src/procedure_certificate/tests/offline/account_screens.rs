@@ -7,6 +7,8 @@ use fa_verify::report::{VerifiedProcedureParameters, VerifiedProcedureStatistic}
 
 #[path = "cash_flow_scheduled.rs"]
 mod scheduled;
+#[path = "valuation.rs"]
+mod valuation;
 
 fn request(f: &Fixture, procedure: &str, through: Option<u8>) -> ProcedureRequest {
     let mut request = ProcedureRequest::new(procedure, catalog::Inputs::default()).unwrap();
@@ -724,7 +726,7 @@ fn balance_sheet_solvency_portably_replays_signed_bases_exact_haircuts_and_effec
 }
 
 #[test]
-fn portable_solvency_refuses_inline_valuations_even_outside_its_effective_window() {
+fn portable_solvency_refuses_instrument_valuations_even_outside_its_effective_window() {
     use fa_model::valuation::{
         InlineValuationTerms, ValuationApplicabilityLaw, ValuationBasisLaw, ValuationSubject,
     };
@@ -737,7 +739,10 @@ fn portable_solvency_refuses_inline_valuations_even_outside_its_effective_window
     later_valuation.extensions.push(
         InlineValuationTerms::to_extension(&[InlineValuationTerms {
             valuation_id: "future-independent-valuation".into(),
-            subject: ValuationSubject::Account(f.id("1000")),
+            subject: ValuationSubject::Instrument {
+                instrument: VId(999),
+                carrying_account: f.id("1000"),
+            },
             entity: None,
             unit: f.unit,
             basis_law: ValuationBasisLaw::SignedDelta,
@@ -755,7 +760,7 @@ fn portable_solvency_refuses_inline_valuations_even_outside_its_effective_window
 
     // A supported carrier transports the same authenticated prefix. Replacing
     // only its certificate bypasses the producer guard; the recipient must
-    // independently reject the valuation-bearing solvency source profile.
+    // independently reject the instrument-bearing solvency source profile.
     let carrier = f.certify(&round_request(&f, 2, Some(day(30))));
     let produced = produce(&mut f, &carrier.certificate);
     let key = f.book.checkpoint_public_key();
@@ -784,7 +789,7 @@ fn portable_solvency_refuses_inline_valuations_even_outside_its_effective_window
         .unwrap()
         .unwrap_err();
     assert_eq!(refused.code, fa_notary::code::SCOPE_UNSUPPORTED);
-    assert!(refused.message.contains("inline valuation"));
+    assert!(refused.message.contains("inline instrument valuation"));
     assert_eq!(f.head(), before);
 
     // A later checkpoint covers an older certificate without importing later

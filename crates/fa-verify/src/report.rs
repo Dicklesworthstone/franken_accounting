@@ -2438,25 +2438,6 @@ fn verify_report_with_subledger_inputs(
             ));
         }
         let (verified_procedure, output) = if let Some(request) = &procedure {
-            if matches!(
-                request.parameters,
-                procedure::VerifiedProcedureParameters::BalanceSheetSolvency { .. }
-            ) {
-                // Inspect the complete original known-at population, before
-                // migration visibility, effective cutoff or liveness pruning.
-                // Later checkpoint records are deliberately absent from infos.
-                for &index in infos.keys() {
-                    let (length, payload) = records[index];
-                    if metadata::entry_source_shape(&payload[..length], &envelopes[index])?
-                        .valuation_adjustment
-                    {
-                        return Err(failed(
-                            "procedure_profile",
-                            "portable balance-sheet solvency supports signed book basis only; inline valuation adjustments are not authenticated by this profile",
-                        ));
-                    }
-                }
-            }
             let period_transitions = if matches!(
                 request.parameters,
                 procedure::VerifiedProcedureParameters::PostClosing
@@ -2483,6 +2464,27 @@ fn verify_report_with_subledger_inputs(
             } else {
                 None
             };
+            let valuations = if matches!(
+                request.parameters,
+                procedure::VerifiedProcedureParameters::BalanceSheetSolvency { .. }
+            ) {
+                let mut context = procedure::valuation::Context::from_source(
+                    cert.book,
+                    cert.known_at,
+                    &schema,
+                    envelopes,
+                    &records,
+                )?;
+                // Decode the complete original recorded prefix, before
+                // migration visibility, effective cutoffs or liveness pruning.
+                // A later checkpoint declaration cannot change this frontier.
+                for info in infos.values() {
+                    context.capture(info.identity, info.principal, info.valuation_terms, &info.evidence)?;
+                }
+                Some(context)
+            } else {
+                None
+            };
             let mut tracing =
                 request
                     .parameters
@@ -2503,6 +2505,7 @@ fn verify_report_with_subledger_inputs(
                             .is_party_graph()
                             .then(procedure::party_graph::Context::default),
                         cash_flow,
+                        valuations,
                     });
             if let Some(investors) = tracing
                 .as_mut()

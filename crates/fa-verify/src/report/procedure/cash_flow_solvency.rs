@@ -53,7 +53,7 @@ fn document_oid(book: &[u8; 16], commitment: &[u8; 32]) -> [u8; 32] {
 
 /// Read fields from an ImportReceipt whose complete canonical body and digest
 /// have already passed the independent envelope decoder.
-fn receipt(payload: &[u8]) -> Result<([u8; 32], [u8; 32]), ReportError> {
+pub(super) fn receipt(payload: &[u8]) -> Result<([u8; 32], [u8; 32]), ReportError> {
     let mut r = Reader::new(payload);
     r.u16("receipt.version")?;
     r.fixed::<16>("receipt.book")?;

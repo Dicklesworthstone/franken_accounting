@@ -1086,10 +1086,10 @@ fn decode_run(bytes: &[u8]) -> Result<ProcedureRun, Refusal> {
 }
 
 impl ProcedureCertificate {
-    /// The balance-sheet profile proves signed book balances. Inline valuations
-    /// still require their own authenticated closure, even when an effective
-    /// cutoff excludes them. Inspect only the original recorded prefix so later
-    /// declarations cannot change a historical selection's eligibility.
+    /// The balance-sheet profile accepts independently replayable account
+    /// valuations. Instrument targets still need authenticated REA metadata,
+    /// even when an effective cutoff excludes them. Inspect only the original
+    /// recorded prefix so later declarations cannot change its eligibility.
     /// Cash-flow maturity schedules have an independent receipt-backed replay.
     pub(crate) fn check_offline_source_profile(
         &self,
@@ -1098,7 +1098,7 @@ impl ProcedureCertificate {
         let (unsupported_extension, message) = match self.report.procedure.as_str() {
             "solvency.balance_sheet_test" => (
                 fa_model::entry::VALUATION_ADJUSTMENT_EXTENSION,
-                "portable balance-sheet solvency supports signed book balances only; the original recorded prefix contains inline valuation inputs requiring a separate authenticated valuation closure",
+                "portable balance-sheet solvency supports account valuation inputs; inline instrument valuation inputs require a separate authenticated REA closure",
             ),
             _ => return Ok(Ok(())),
         };
@@ -1110,13 +1110,17 @@ impl ProcedureCertificate {
             let fa_notary::Record::Entry(entry) = leaf.record()? else {
                 continue;
             };
-            if entry
+            for (_, bytes) in entry
                 .proposal
                 .extensions
                 .iter()
-                .any(|(tag, _)| *tag == unsupported_extension)
+                .filter(|(tag, _)| *tag == unsupported_extension)
             {
-                return Ok(Err(offline_unsupported(message)));
+                let terms = fa_model::valuation::InlineValuationTerms::decode_list(bytes)
+                    .map_err(|error| fa_journal::KernelError::Model(error.into()))?;
+                if terms.iter().any(|term| !matches!(term.subject, fa_model::valuation::ValuationSubject::Account(_))) {
+                    return Ok(Err(offline_unsupported(message)));
+                }
             }
         }
         Ok(Ok(()))
@@ -1178,7 +1182,7 @@ impl ProcedureCertificate {
             || evidence != Some(self.report.evidence.as_str())
         {
             return Err(offline_unsupported(
-                "portable profiles are JET round-amount/period-end v1/v2, post-closing, weekend and preparer/manual-origin/round-reversal v1, suspense and inventory aging v3, book-basis balance-sheet solvency and declared native intercompany coverage v3, expense capitalization v2, period-boundary cutoff v1 and unrecorded-liability v2 with declared document periods, unusual-accounts v2, reversal patterns v2, subsequent events v3, open-item aging v1, exact duplicates and density/relative-size/threshold-splitting v1, graph structuring and two-through-eight-hop round trips v2, account and party circular flows v2 and layering v3, Benford digit profiles v2, posted-principal net investment v5, and LIBR/FIFO/LIFO/pro-rata v2 with their complete parameter inventories; round-amount/period-end v2, suspense and inventory aging v3, book-basis balance-sheet solvency and intercompany coverage v3 and net investment v5 permit an optional cutoff, aging v1 requires a cutoff, and tracing v2 requires a claim date and canonical account/source handles",
+                "portable profiles are JET round-amount/period-end v1/v2, post-closing, weekend and preparer/manual-origin/round-reversal v1, suspense and inventory aging v3, signed book-basis or account-valued balance-sheet solvency and declared native intercompany coverage v3, expense capitalization v2, period-boundary cutoff v1 and unrecorded-liability v2 with declared document periods, unusual-accounts v2, reversal patterns v2, subsequent events v3, open-item aging v1, exact duplicates and density/relative-size/threshold-splitting v1, graph structuring and two-through-eight-hop round trips v2, account and party circular flows v2 and layering v3, Benford digit profiles v2, posted-principal net investment v5, and LIBR/FIFO/LIFO/pro-rata v2 with their complete parameter inventories; round-amount/period-end v2, suspense and inventory aging v3, signed book-basis or account-valued balance-sheet solvency and intercompany coverage v3 and net investment v5 permit an optional cutoff, aging v1 requires a cutoff, and tracing v2 requires a claim date and canonical account/source handles",
             ));
         }
         let jet = matches!(

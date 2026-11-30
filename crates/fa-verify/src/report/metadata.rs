@@ -49,6 +49,8 @@ pub(super) struct EntryInfo<'a> {
     /// Immutable extension 33 bytes. Due-date reports independently decode
     /// and validate these against the authenticated monetary legs.
     pub obligation_maturity: Option<&'a [u8]>,
+    /// Immutable extension 34, independently replayed by valuation solvency.
+    pub valuation_terms: Option<&'a [u8]>,
     /// Immutable case-membership (23) and prior-period-adjustment (36)
     /// extensions, independently decoded by the equity report verifier.
     pub case_member: Option<&'a [u8]>,
@@ -372,6 +374,7 @@ fn entry_info_with_shape<'a>(
     let mut base_application_terms = false;
     let mut year_end_close_basis = None;
     let mut obligation_maturity = None;
+    let mut valuation_terms = None;
     let mut case_member = None;
     let mut prior_period_adjustment = None;
     let mut external_subledger = None;
@@ -455,6 +458,9 @@ fn entry_info_with_shape<'a>(
             }
             if tag == 33 {
                 obligation_maturity = Some(bytes);
+            }
+            if tag == 34 {
+                valuation_terms = Some(bytes);
             }
             if tag == 23 {
                 case_member = Some(bytes);
@@ -615,6 +621,7 @@ fn entry_info_with_shape<'a>(
         intercompany_pairs,
         year_end_close_basis,
         obligation_maturity,
+        valuation_terms,
         case_member,
         prior_period_adjustment,
         external_subledger,

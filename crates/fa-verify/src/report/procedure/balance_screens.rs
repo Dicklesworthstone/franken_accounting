@@ -67,7 +67,15 @@ pub(super) fn replay(
     match profile {
         VerifiedProcedureParameters::BalanceSheetSolvency {
             fair_value_haircut_bps,
-        } => solvency(live, fair_value_haircut_bps, registry),
+        } => match super::valuation::replay_if_declared(
+            live,
+            effective_through,
+            fair_value_haircut_bps,
+            registry,
+        )? {
+            Some(replay) => Ok(replay),
+            None => solvency(live, fair_value_haircut_bps, registry),
+        },
         VerifiedProcedureParameters::InventoryAging { stale_days } => {
             inventory(live, effective_through, stale_days, registry)
         }
@@ -276,7 +284,7 @@ fn cash_flow(
 /// Compute floor(positive_amount * retained_bps / 10000) without a wide
 /// multiplication or the producer's arithmetic implementation. The quotient
 /// term cannot exceed amount, and the remainder product is below 100 million.
-fn retained_assets(amount: i128, haircut_bps: u32) -> Result<i128, ReportError> {
+pub(super) fn retained_assets(amount: i128, haircut_bps: u32) -> Result<i128, ReportError> {
     if haircut_bps > 10_000 {
         return Err(failed(
             "procedure_parameters",
