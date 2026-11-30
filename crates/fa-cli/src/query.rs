@@ -209,6 +209,8 @@ pub(crate) fn query_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             // CLI certification retains an artifact at HEAD. The library's
             // read-only certification can honor a historical pin, but a
             // historical query does not grant this separate current write.
+            fa_policy::admit_direct_write(&capability)
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
             admit_whole_book_read(
                 book,
                 &capability,

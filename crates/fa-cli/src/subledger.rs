@@ -177,12 +177,29 @@ fn list_or_show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read"])?;
-    let book = ctx
-        .books
-        .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let (known_at, _) = known_at_read_flag(args, &book, &ctx.out, &cap)?;
-    let subledgers = book.native_subledgers(known_at, &cap)??;
-    let known_at = known_at.unwrap_or(book.head()?);
+    let mut requested_at = None;
+    let out = &ctx.out;
+    let book = ctx.books.open_admitted(args, |book| {
+        let (known_at, _) = known_at_read_flag(args, book, out, &cap)?;
+        fa_policy::reach(
+            &cap,
+            &fa_policy::Reach {
+                observes: known_at.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
+                ..fa_policy::Reach::whole_book(true)
+            },
+            None,
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.read_scope(who, &cap)??.admit_whole_book(known_at)??;
+        requested_at = known_at;
+        Ok(())
+    })?;
+    if let Some(seq) = requested_at {
+        ctx.out.known_at(seq);
+    }
+    let subledgers = book.native_subledgers(requested_at, &cap)??;
+    let known_at = requested_at.unwrap_or(book.head()?);
+    ctx.out.known_at(known_at);
     let accounts = book.accounts_at(known_at, &cap)??;
     let selected_rows: Vec<_> = subledgers
         .iter()
@@ -222,7 +239,6 @@ fn list_or_show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    ctx.out.at_book(&book)?;
     ctx.out.known_at(known_at);
     ctx.out.event(
         "subledgers",
@@ -283,21 +299,39 @@ fn verify(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             &["read"]
         },
     )?;
+    let mut requested_at = None;
+    let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| {
-        if certify
-            && let Err(denial) = fa_policy::require(
+        if certify {
+            fa_policy::admit_direct_write(&cap)
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            crate::cli::admit_whole_book_read(
+                book,
                 &cap,
-                fa_policy::Op::Produce,
+                &[fa_policy::Op::Produce],
                 "certifying a native subledger",
-            )
-        {
-            return Err(fa_journal::policy::refusal(&denial).into());
+            )?;
         }
-        crate::rea::admit_read(book, who, &cap)
+        let (known_at, _) = known_at_read_flag(args, book, out, &cap)?;
+        fa_policy::reach(
+            &cap,
+            &fa_policy::Reach {
+                observes: known_at.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
+                ..fa_policy::Reach::whole_book(true)
+            },
+            None,
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.read_scope(who, &cap)??.admit_whole_book(known_at)??;
+        book.prepare_report_history(who, &cap, known_at)??;
+        requested_at = known_at;
+        Ok(())
     })?;
-    let (known_at, _) = known_at_read_flag(args, &book, &ctx.out, &cap)?;
-    book.prepare_report_history(who, &cap, known_at)??;
-    let at = known_at.unwrap_or(book.head()?);
+    if let Some(seq) = requested_at {
+        ctx.out.known_at(seq);
+    }
+    let at = requested_at.unwrap_or(book.head()?);
+    ctx.out.known_at(at);
     let (report, certificate) = if certify {
         let definitions = book.native_subledgers(Some(at), &cap)??;
         let definition = definitions
@@ -344,7 +378,6 @@ fn verify(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     } else {
         None
     };
-    ctx.out.at_book(&book)?;
     let digest = certificate
         .as_ref()
         .map(|certificate| hex(certificate.digest()));

@@ -588,3 +588,258 @@ fn company_statement_template_and_explicit_rounding_options_are_reachable() {
     );
     assert_eq!(exit, 2, "{errors:?}");
 }
+
+#[test]
+fn pinned_custom_statement_reads_at_prefix_and_refuses_head_scope_and_certify_pre_stamp() {
+    let fixture = Fixture::new();
+    ok(&fixture.book, &["period", "open", "FY2026-P04"]);
+    let source = layout(&fixture, 1);
+    let (plan, a, b) = approved_review(&fixture, &source, "2026-01-01", "w24-custom-layout");
+    activate(&fixture, &plan, &a, &b);
+
+    let post_sale = |key: &str, date: &str, amount: &str| {
+        let path = fixture.dir.join(format!("{key}.json"));
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"idempotency_key":"{key}","effective_date":"{date}","legs":[{{"side":"debit","account":"1000","amount":"{amount} USD"}},{{"side":"credit","account":"4000","amount":"{amount} USD"}}]}}"#
+            ),
+        )
+        .unwrap();
+        ok(
+            &fixture.book,
+            &[
+                "post",
+                "--intent",
+                path.to_str().unwrap(),
+                "--evidence",
+                &fixture.evidence,
+            ],
+        )
+        .into_iter()
+        .next()
+        .unwrap()
+    };
+    let int_field = |value: &Json, key: &str| match value.get(key) {
+        Some(Json::Int(n)) => *n,
+        other => panic!("missing int {key}: {other:?} in {value:?}"),
+    };
+    let run_in = |args: &[&str]| -> (i32, Vec<Json>, String) {
+        let output = Command::new(env!("CARGO_BIN_EXE_fa"))
+            .current_dir(&fixture.dir)
+            .args(["--book", "book"])
+            .args(args)
+            .arg("--json")
+            .env_remove("FA_BOOK")
+            .env_remove("FA_TOKEN")
+            .output()
+            .expect("run fa");
+        let text_out = String::from_utf8(output.stdout).expect("UTF-8 stdout");
+        let reg = fa_cli::verbs::registry().expect("verb registry");
+        let events = text_out
+            .lines()
+            .map(|line| {
+                reg.check_line(line)
+                    .unwrap_or_else(|error| panic!("args={args:?}: {error:?}\n{line}"));
+                json::parse(line).expect("robot JSON")
+            })
+            .collect();
+        (
+            output.status.code().unwrap_or(-1),
+            events,
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let head = || {
+        let (_, events, _) = run_in(&["book", "info"]);
+        int_field(events[0].get("coordinate").unwrap(), "known_at")
+    };
+    let issue = |holder: &str, ops: &[&str], scope: &[&str]| -> String {
+        let token = format!("{holder}.token");
+        let mut args = vec![
+            "capability",
+            "issue",
+            "--holder",
+            holder,
+            "--profile",
+            "human",
+            "--out",
+            token.as_str(),
+            "--grant",
+            "issue_capability",
+        ];
+        for op in ops {
+            args.extend(["--op", *op, "--grant", *op]);
+        }
+        args.extend_from_slice(scope);
+        let (exit, events, stderr) = run_in(&args);
+        assert_eq!(exit, 0, "issue {holder}: {events:?}\n{stderr}");
+        token
+    };
+    let refused_unstamped = |args: &[&str], expected_msg: &str| {
+        let (exit, events, stderr) = run_in(args);
+        assert_eq!(exit, 7, "args={args:?}\n{events:?}\n{stderr}");
+        assert_eq!(events.len(), 1, "args={args:?}\n{events:?}");
+        let event = &events[0];
+        assert_eq!(text(event, "event"), "error");
+        assert_eq!(text(data(event), "refusal_id"), "FA-REF-011");
+        assert!(
+            text(data(event), "message").contains(expected_msg),
+            "args={args:?}: expected `{expected_msg}` in {event:?}"
+        );
+        assert_eq!(
+            event.get("book"),
+            Some(&Json::Null),
+            "args={args:?}\n{event:?}"
+        );
+        assert_eq!(
+            event.get("coordinate"),
+            Some(&Json::Null),
+            "args={args:?}\n{event:?}"
+        );
+    };
+
+    let march = post_sale("w24-custom-mar", "2026-03-10", "50.00");
+    let pin = int_field(data(&march), "recorded_at");
+    let pin_text = pin.to_string();
+    let past_pin = (pin + 1).to_string();
+    post_sale("w24-custom-apr", "2026-04-10", "75.00");
+
+    let pinned = issue(
+        "w24-custom-pinned",
+        &["read"],
+        &["--known-at-most", &pin_text],
+    );
+    let pinned_producer = issue(
+        "w24-custom-pinned-producer",
+        &["read", "produce"],
+        &["--known-at-most", &pin_text],
+    );
+    let march_only = issue(
+        "w24-custom-march-only",
+        &["read", "produce"],
+        &["--period", "FY2026-P03"],
+    );
+    let through_march = issue(
+        "w24-custom-through",
+        &["read"],
+        &["--effective-through", "2026-03-31"],
+    );
+    let cash_only = issue("w24-custom-cash", &["read"], &["--account", "1000"]);
+    let readonly_whole = issue("w24-custom-readonly", &["read"], &[]);
+
+    // 1. Positive proof: a `known_at_most`-pinned reader evaluates the approved custom statement
+    //    at `--as-known-at <pin>` with exact owner parity and `coordinate.known_at == pin`
+    //    on both emitted events (`statement` and `custom_statement`).
+    let custom_at_pin = [
+        "statement",
+        "custom",
+        "--definition",
+        "company-income",
+        "--for",
+        "FY2026-P03",
+        "--as-known-at",
+        pin_text.as_str(),
+    ];
+    let (exit_owner, expected, stderr_owner) = run_in(&custom_at_pin);
+    assert_eq!(exit_owner, 0, "{expected:?}\n{stderr_owner}");
+    let mut scoped = vec!["--token", pinned.as_str()];
+    scoped.extend_from_slice(&custom_at_pin);
+    let (exit_scoped, actual, stderr_scoped) = run_in(&scoped);
+    assert_eq!(exit_scoped, 0, "{actual:?}\n{stderr_scoped}");
+    assert_eq!(actual.len(), 2, "{actual:?}");
+    for (got, want) in actual.iter().zip(expected.iter()) {
+        assert_eq!(int_field(got.get("coordinate").unwrap(), "known_at"), pin);
+        assert_eq!(data(got), data(want));
+    }
+
+    // Even when a definition is unknown at an admitted prefix, exit-2 keeps `pin`, not HEAD.
+    let (exit_missing, missing_events, _) = run_in(&[
+        "--token",
+        &pinned,
+        "statement",
+        "custom",
+        "--definition",
+        "no-such-layout",
+        "--for",
+        "FY2026-P03",
+        "--as-known-at",
+        &pin_text,
+    ]);
+    assert_eq!(exit_missing, 2, "{missing_events:?}");
+    assert_eq!(
+        int_field(missing_events[0].get("coordinate").unwrap(), "known_at"),
+        pin
+    );
+
+    // 2. Negative pre-stamp + zero-AccessEvent proofs for HEAD, past-pin, and scope caveats.
+    let settled = head();
+    let base = [
+        "statement",
+        "custom",
+        "--definition",
+        "company-income",
+        "--for",
+        "FY2026-P03",
+    ];
+    for suffix in [
+        vec![],
+        vec!["--as-known-at", "HEAD"],
+        vec!["--as-known-at", past_pin.as_str()],
+    ] {
+        let mut argv = vec!["--token", pinned.as_str()];
+        argv.extend_from_slice(&base);
+        argv.extend_from_slice(&suffix);
+        refused_unstamped(&argv, "`known_at`");
+    }
+    for (token, caveat) in [
+        (march_only.as_str(), "`periods`"),
+        (through_march.as_str(), "`effective`"),
+        (cash_only.as_str(), "`accounts`"),
+    ] {
+        let mut argv = vec!["--token", token];
+        argv.extend_from_slice(&base);
+        refused_unstamped(&argv, caveat);
+    }
+
+    // 3. Certification retention guards: pinned producer and readonly token refuse pre-stamp,
+    //    publish no AccessEvent, and create no `--certificate-out` file.
+    for (token, extra, out_name, expected_msg) in [
+        (
+            readonly_whole.as_str(),
+            vec![
+                "--certify",
+                "--certificate-out",
+                "denied-custom-readonly.bin",
+            ],
+            "denied-custom-readonly.bin",
+            "produce",
+        ),
+        (
+            pinned_producer.as_str(),
+            vec![
+                "--as-known-at",
+                pin_text.as_str(),
+                "--certify",
+                "--certificate-out",
+                "denied-custom-pinned.bin",
+            ],
+            "denied-custom-pinned.bin",
+            "`known_at`",
+        ),
+    ] {
+        let mut argv = vec!["--token", token];
+        argv.extend_from_slice(&base);
+        argv.extend_from_slice(&extra);
+        refused_unstamped(&argv, expected_msg);
+        assert!(
+            !fixture.dir.join(out_name).exists(),
+            "refused custom statement certification must not create {out_name}"
+        );
+    }
+    assert_eq!(
+        head(),
+        settled,
+        "refused custom statement reads and certifications must publish no AccessEvent"
+    );
+}

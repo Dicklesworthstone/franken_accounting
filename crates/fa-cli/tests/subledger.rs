@@ -1080,3 +1080,385 @@ fn declared_tax_on_inventory_invoices_preserves_line_ordinals_and_native_cost_re
         assert_eq!(text(row, "net"), net, "account {code}");
     }
 }
+
+#[test]
+fn pinned_and_scoped_subledger_asset_and_certify_gates_refuse_pre_stamp_without_access_or_files() {
+    let f = Fixture::new();
+    f.register("AR", "1200", "receivables");
+    let march_out = f.invoice("C-1", "W24-MAR", "25.00 USD");
+    let pin = match data(&march_out).get("recorded_at") {
+        Some(Json::Int(seq)) => *seq,
+        other => panic!("recorded_at: {other:?}"),
+    };
+    let pin_text = pin.to_string();
+    let past_pin = (pin + 1).to_string();
+    f.invoice("C-2", "W24-APR", "40.00 USD");
+
+    let run_in = |args: &[&str]| -> (i32, Vec<Json>, String) {
+        let output = Command::new(env!("CARGO_BIN_EXE_fa"))
+            .current_dir(&f.dir)
+            .args(["--book", "book"])
+            .args(args)
+            .arg("--json")
+            .env_remove("FA_BOOK")
+            .env_remove("FA_TOKEN")
+            .output()
+            .expect("run fa");
+        let stdout = String::from_utf8(output.stdout).expect("UTF-8");
+        let mut events = Vec::new();
+        for line in stdout.lines() {
+            registry()
+                .unwrap()
+                .check_line(line)
+                .unwrap_or_else(|error| panic!("args={args:?}\n{error}\n{stdout}"));
+            events.push(json::parse(line).unwrap());
+        }
+        (
+            output.status.code().unwrap_or(-1),
+            events,
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let ok_in = |args: &[&str]| -> Json {
+        let (exit, mut events, stderr) = run_in(args);
+        assert_eq!(exit, 0, "args={args:?}\n{events:?}\n{stderr}");
+        assert_eq!(events.len(), 1, "args={args:?}\n{events:?}");
+        events.pop().unwrap()
+    };
+    let int_field = |value: &Json, key: &str| match value.get(key) {
+        Some(Json::Int(n)) => *n,
+        other => panic!("missing int {key}: {other:?} in {value:?}"),
+    };
+    let issue = |holder: &str, ops: &[&str], scope: &[&str]| -> String {
+        let token = format!("{holder}.token");
+        let mut args = vec![
+            "capability",
+            "issue",
+            "--holder",
+            holder,
+            "--profile",
+            "human",
+            "--out",
+            token.as_str(),
+            "--grant",
+            "issue_capability",
+        ];
+        for op in ops {
+            args.extend(["--op", *op, "--grant", *op]);
+        }
+        args.extend_from_slice(scope);
+        ok_in(&args);
+        token
+    };
+    let refused_unstamped = |args: &[&str], expected_msg: &str| {
+        let (exit, events, stderr) = run_in(args);
+        assert_eq!(exit, 7, "args={args:?}\n{events:?}\n{stderr}");
+        assert_eq!(events.len(), 1, "args={args:?}\n{events:?}");
+        let event = &events[0];
+        assert_eq!(text(event, "event"), "error");
+        let payload = event.get("data").unwrap();
+        assert_eq!(text(payload, "refusal_id"), "FA-REF-011");
+        assert!(
+            text(payload, "message").contains(expected_msg),
+            "args={args:?}: expected `{expected_msg}` in {event:?}"
+        );
+        assert_eq!(
+            event.get("book"),
+            Some(&Json::Null),
+            "pre-stamp refusal must not disclose book: args={args:?}\n{event:?}"
+        );
+        assert_eq!(
+            event.get("coordinate"),
+            Some(&Json::Null),
+            "pre-stamp refusal must not disclose HEAD: args={args:?}\n{event:?}"
+        );
+    };
+
+    let pinned = issue("w24-pinned", &["read"], &["--known-at-most", &pin_text]);
+    let pinned_producer = issue(
+        "w24-pinned-producer",
+        &["read", "produce"],
+        &["--known-at-most", &pin_text],
+    );
+    let march_only = issue(
+        "w24-march-only",
+        &["read", "produce"],
+        &["--period", "FY2026-P03"],
+    );
+    let through_march = issue(
+        "w24-through-march",
+        &["read"],
+        &["--effective-through", "2026-03-31"],
+    );
+    let cash_only = issue("w24-cash-only", &["read"], &["--account", "1000"]);
+    let readonly_whole = issue("w24-readonly-whole", &["read"], &[]);
+
+    // 1. Positive proofs at `--as-known-at <pin>` across asset schedules, asset register,
+    //    subledger list, subledger show, and subledger verify: exact owner parity and
+    //    envelope coordinate pinned to `pin` (never HEAD).
+    for cmd in [
+        vec!["schedule", "asset", "list", "--as-known-at", &pin_text],
+        vec!["schedule", "asset", "register", "--as-known-at", &pin_text],
+        vec!["subledger", "list", "--as-known-at", &pin_text],
+        vec!["subledger", "show", "AR", "--as-known-at", &pin_text],
+        vec![
+            "subledger",
+            "verify",
+            "AR",
+            "--as-of",
+            "2026-03-31",
+            "--as-known-at",
+            &pin_text,
+        ],
+    ] {
+        let expected = ok_in(&cmd);
+        let mut scoped = vec!["--token", pinned.as_str()];
+        scoped.extend_from_slice(&cmd);
+        let actual = ok_in(&scoped);
+        assert_eq!(
+            int_field(actual.get("coordinate").unwrap(), "known_at"),
+            pin,
+            "cmd={cmd:?}"
+        );
+        assert_eq!(actual.get("data"), expected.get("data"), "cmd={cmd:?}");
+    }
+
+    // `subledger show MISSING --as-known-at <pin>` exits 2 with `coordinate.known_at == pin`,
+    // never leaking HEAD.
+    let (exit, missing_events, _) = run_in(&[
+        "--token",
+        &pinned,
+        "subledger",
+        "show",
+        "MISSING",
+        "--as-known-at",
+        &pin_text,
+    ]);
+    assert_eq!(exit, 2, "{missing_events:?}");
+    assert_eq!(missing_events.len(), 1);
+    assert_eq!(
+        int_field(missing_events[0].get("coordinate").unwrap(), "known_at"),
+        pin
+    );
+
+    // 2. Negative pre-stamp + zero-AccessEvent proofs across all six surfaces and all four caveats.
+    let settled = f.head();
+    let commands: Vec<Vec<&str>> = vec![
+        vec!["schedule", "asset", "list"],
+        vec!["schedule", "asset", "show", "nope"],
+        vec!["schedule", "asset", "register"],
+        vec!["subledger", "list"],
+        vec!["subledger", "show", "AR"],
+        vec!["subledger", "verify", "AR", "--as-of", "2026-03-31"],
+    ];
+    for cmd in &commands {
+        for suffix in [
+            vec![],
+            vec!["--as-known-at", "HEAD"],
+            vec!["--as-known-at", past_pin.as_str()],
+        ] {
+            let mut argv = vec!["--token", pinned.as_str()];
+            argv.extend_from_slice(cmd);
+            argv.extend_from_slice(&suffix);
+            refused_unstamped(&argv, "`known_at`");
+        }
+        for (token, caveat) in [
+            (march_only.as_str(), "`periods`"),
+            (through_march.as_str(), "`effective`"),
+            (cash_only.as_str(), "`accounts`"),
+        ] {
+            let mut argv = vec!["--token", token];
+            argv.extend_from_slice(cmd);
+            refused_unstamped(&argv, caveat);
+        }
+    }
+    assert_eq!(
+        f.head(),
+        settled,
+        "pre-stamp scope refusals across asset and subledger commands must publish no AccessEvent"
+    );
+
+    // 3. Certification retention & verbs.toml `[[bound]]` guards: missing `produce` and
+    //    `known_at`-pinned producers refuse pre-stamp (before path checks on consolidate/query),
+    //    publish zero AccessEvents, and never create `--certificate-out` files.
+    let pinned_query = format!("MATCH (a:Account) RETURN a.code AS KNOWN AT {pin}");
+    let cert_cases = [
+        (
+            "readonly subledger verify",
+            readonly_whole.as_str(),
+            vec![
+                "subledger",
+                "verify",
+                "AR",
+                "--as-of",
+                "2026-03-31",
+                "--certify",
+                "--certificate-out",
+                "denied-readonly-subledger.bin",
+            ],
+            Some("denied-readonly-subledger.bin"),
+            "produce",
+        ),
+        (
+            "readonly consolidate front door before path check",
+            readonly_whole.as_str(),
+            vec![
+                "consolidate",
+                "--period",
+                "FY2026-P03",
+                "--certify",
+                "--certificate-out",
+                "../leaked-consolidate.bin",
+            ],
+            None,
+            "produce",
+        ),
+        (
+            "readonly query front door before path check",
+            readonly_whole.as_str(),
+            vec![
+                "query",
+                "MATCH (a:Account) RETURN a.code",
+                "--certify",
+                "--certificate-out",
+                "../leaked-query.bin",
+            ],
+            None,
+            "produce",
+        ),
+        (
+            "pinned producer subledger verify",
+            pinned_producer.as_str(),
+            vec![
+                "subledger",
+                "verify",
+                "AR",
+                "--as-of",
+                "2026-03-31",
+                "--as-known-at",
+                pin_text.as_str(),
+                "--certify",
+                "--certificate-out",
+                "denied-pinned-subledger.bin",
+            ],
+            Some("denied-pinned-subledger.bin"),
+            "`known_at`",
+        ),
+        (
+            "pinned producer access log",
+            pinned_producer.as_str(),
+            vec![
+                "access",
+                "log",
+                "--through",
+                pin_text.as_str(),
+                "--certify",
+                "--certificate-out",
+                "denied-pinned-access.bin",
+            ],
+            Some("denied-pinned-access.bin"),
+            "`known_at`",
+        ),
+        (
+            "pinned producer query",
+            pinned_producer.as_str(),
+            vec![
+                "query",
+                pinned_query.as_str(),
+                "--certify",
+                "--certificate-out",
+                "denied-pinned-query.bin",
+            ],
+            Some("denied-pinned-query.bin"),
+            "`known_at`",
+        ),
+    ];
+    for (label, token, cmd, out_name, expected_msg) in &cert_cases {
+        let mut argv = vec!["--token", *token];
+        argv.extend_from_slice(cmd);
+        refused_unstamped(&argv, expected_msg);
+        if let Some(name) = out_name {
+            assert!(
+                !f.dir.join(name).exists(),
+                "{label}: refused certification must not create {name}"
+            );
+        }
+    }
+    assert_eq!(
+        f.head(),
+        settled,
+        "refused certifications must publish no AccessEvent"
+    );
+
+    // 4. A `--requires-dry-run` token holding `read + produce` must be refused pre-stamp by
+    //    `admit_direct_write` before publishing any AccessEvent or creating `--certificate-out`.
+    let dry_run_producer = issue(
+        "w24-dry-run-producer",
+        &["read", "produce"],
+        &["--requires-dry-run"],
+    );
+    let settled = f.head();
+    for (label, cmd, out_name) in [
+        (
+            "dry-run subledger verify",
+            vec![
+                "subledger",
+                "verify",
+                "AR",
+                "--as-of",
+                "2026-03-31",
+                "--certify",
+                "--certificate-out",
+                "denied-dry-run-subledger.bin",
+            ],
+            "denied-dry-run-subledger.bin",
+        ),
+        (
+            "dry-run consolidate",
+            vec![
+                "consolidate",
+                "--period",
+                "FY2026-P03",
+                "--certify",
+                "--certificate-out",
+                "denied-dry-run-consolidate.bin",
+            ],
+            "denied-dry-run-consolidate.bin",
+        ),
+        (
+            "dry-run query",
+            vec![
+                "query",
+                "MATCH (a:Account) RETURN a.code",
+                "--certify",
+                "--certificate-out",
+                "denied-dry-run-query.bin",
+            ],
+            "denied-dry-run-query.bin",
+        ),
+        (
+            "dry-run access log",
+            vec![
+                "access",
+                "log",
+                "--certify",
+                "--certificate-out",
+                "denied-dry-run-access.bin",
+            ],
+            "denied-dry-run-access.bin",
+        ),
+    ] {
+        let mut argv = vec!["--token", dry_run_producer.as_str()];
+        argv.extend_from_slice(&cmd);
+        refused_unstamped(&argv, "requires_dry_run");
+        assert!(
+            !f.dir.join(out_name).exists(),
+            "{label}: requires_dry_run refusal must not create {out_name}"
+        );
+    }
+    assert_eq!(
+        f.head(),
+        settled,
+        "requires_dry_run certification refusals must publish no AccessEvent"
+    );
+}

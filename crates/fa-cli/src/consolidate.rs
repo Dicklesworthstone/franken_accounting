@@ -54,6 +54,10 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
         },
     )?;
     let mut book = ctx.books.open_admitted(args, |book| {
+        if certify {
+            fa_policy::admit_direct_write(&capability)
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        }
         admit_whole_book_read(
             book,
             &capability,

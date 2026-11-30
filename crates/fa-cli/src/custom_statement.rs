@@ -460,15 +460,50 @@ fn report(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         },
     )?;
     let who = ctx.principal(args);
-    let mut book = ctx
-        .books
-        .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let (mut known_at, instant) = known_at_read_flag(args, &book, &ctx.out, &cap)?;
-    if instant.is_some() {
-        return Err(usage(
-            "custom statement reports currently select an explicit recorded sequence or HEAD",
-            "--as-known-at HEAD|<seq>",
-        ));
+    let mut parsed_known_at = None;
+    let out = &ctx.out;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        if certify {
+            fa_policy::admit_direct_write(&cap)
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            crate::cli::admit_whole_book_read(
+                book,
+                &cap,
+                &[fa_policy::Op::Produce],
+                "certifying a company statement",
+            )?;
+        } else if view.is_some() {
+            crate::cli::admit_whole_book_read(
+                book,
+                &cap,
+                &[],
+                "reading a reported company statement",
+            )?;
+        }
+        let (known_at, instant) = known_at_read_flag(args, book, out, &cap)?;
+        if instant.is_some() {
+            return Err(usage(
+                "custom statement reports currently select an explicit recorded sequence or HEAD",
+                "--as-known-at HEAD|<seq>",
+            ));
+        }
+        fa_policy::reach(
+            &cap,
+            &fa_policy::Reach {
+                observes: known_at.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
+                ..fa_policy::Reach::whole_book(true)
+            },
+            None,
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.read_scope(who, &cap)??.admit_whole_book(known_at)??;
+        crate::cli::prepare_native_certificate_history(book, &cap, known_at)?;
+        parsed_known_at = known_at;
+        Ok(())
+    })?;
+    let mut known_at = parsed_known_at;
+    if let Some(seq) = known_at {
+        ctx.out.known_at(seq);
     }
     // Issuance views select the complete saved question, not just its
     // frontier. A later layout can already have been active at that same
@@ -496,8 +531,11 @@ fn report(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if let Some(source) = &source {
         known_at = Some(source.known_at);
     }
-    crate::cli::prepare_native_certificate_history(&mut book, &cap, known_at)?;
+    if view.is_some() {
+        crate::cli::prepare_native_certificate_history(&mut book, &cap, known_at)?;
+    }
     let at = known_at.unwrap_or(book.head()?);
+    ctx.out.known_at(at);
     book.read_scope(who, &cap)??.admit_whole_book(Some(at))??;
     let selection = if let Some(source) = &source {
         let fa::ReportSelection::CustomStatement(selection) = &source.selection else {
@@ -524,7 +562,6 @@ fn report(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         active_selection(&book, who, &cap, args, at, rounding_spec)?
     };
     let functional = selection.functional;
-    ctx.out.at_book(&book)?;
     ctx.out.known_at(at);
     ctx.out.effective(format!("period:{period}"));
     let (report, certificate) = if let Some(source) = source {

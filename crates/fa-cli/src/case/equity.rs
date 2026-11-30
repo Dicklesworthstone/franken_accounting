@@ -255,6 +255,10 @@ pub(super) fn diff(ctx: &mut Ctx<'_>, args: &Args, ordinal: u32) -> Result<(), F
         },
     )?;
     let mut book = ctx.books.open_admitted(args, |book| {
+        if certify {
+            fa_policy::admit_direct_write(&capability)
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        }
         crate::cli::admit_whole_book_read(
             book,
             &capability,
@@ -308,8 +312,16 @@ pub(super) fn diff(ctx: &mut Ctx<'_>, args: &Args, ordinal: u32) -> Result<(), F
             &request_bytes,
             args.flag("--request-out"),
         )?;
-        write_request(&request_bytes)?;
         let artifact = fa::ReportArtifact::try_from(&certified.certificate)?;
+        let artifact_bytes = artifact.canonical_bytes()?;
+        book.replay_report_artifact_for_with_history(
+            who,
+            &capability,
+            &artifact_bytes,
+            Some(artifact.digest()),
+            fa::ReportArtifactExpectation::EquityRollForwardDiff(&expected),
+        )??;
+        write_request(&request_bytes)?;
         let (bytes, retained) = crate::notary::retain_report_artifact_for(
             &mut book,
             &ctx.files,

@@ -6663,9 +6663,19 @@ ops = ["read"]
 # A consolidation folds every entity's stock: the whole book.
 [[bound]]
 verbs = ["consolidate"]
+when_any = ["--certify", "--certificate-out"]
+ops = ["read", "produce"]
+
+[[bound]]
+verbs = ["consolidate"]
 ops = ["read"]
 
 # A query reads the whole graph.
+[[bound]]
+verbs = ["query"]
+when_any = ["--certify", "--certificate-out"]
+ops = ["read", "produce"]
+
 [[bound]]
 verbs = ["query"]
 ops = ["read"]
@@ -7568,6 +7578,7 @@ reach = "judged"
 verbs = ["subledger"]
 subcommands = ["list", "show", "verify"]
 ops = ["read"]
+reach = "judged"
 
 [[verb]]
 name = "schedule"

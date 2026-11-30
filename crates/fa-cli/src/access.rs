@@ -88,6 +88,14 @@ fn log(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let (_audit, check): (fa::access_log::AccessAuditRecord, _) =
             fa::access_log::audit_access_log_read(book.context().book_id, &capability);
         check.map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        if certify {
+            crate::cli::admit_whole_book_read(
+                book,
+                &capability,
+                &[fa_policy::Op::Produce],
+                "certifying the access log",
+            )?;
+        }
         fa_policy::reach(
             &capability,
             &fa_policy::Reach {

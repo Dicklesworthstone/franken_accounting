@@ -281,16 +281,35 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     options(args, &["--as-known-at"], &[])?;
     let capability = ctx.capability(args, &["read"])?;
+    let mut requested_at = None;
+    let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| {
         fa_policy::admit_read(&capability, capability.holder(), book.context().book_id)
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-        book.read_scope(capability.holder(), &capability)??;
+        let (requested, _) = known_at_read_flag(args, book, out, &capability)?;
+        fa_policy::reach(
+            &capability,
+            &fa_policy::Reach {
+                observes: requested.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
+                ..fa_policy::Reach::whole_book(true)
+            },
+            None,
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.read_scope(capability.holder(), &capability)??
+            .admit_whole_book(requested)??;
+        requested_at = requested;
         Ok(())
     })?;
-    let (requested, _) = known_at_read_flag(args, &book, &ctx.out, &capability)?;
-    let at = book
-        .read_scope(capability.holder(), &capability)??
-        .admit_whole_book(requested)??;
+    let at = match requested_at {
+        Some(seq) => {
+            ctx.out.known_at(seq);
+            seq
+        }
+        None => book
+            .read_scope(capability.holder(), &capability)??
+            .admit_whole_book(None)??,
+    };
     let schedules = book.asset_schedules(Some(at), &capability)??;
     let mut rows = Vec::new();
     let mut human = Vec::new();
@@ -328,16 +347,35 @@ fn register(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     options(args, &["--as-known-at"], &[])?;
     let capability = ctx.capability(args, &["read"])?;
+    let mut requested_at = None;
+    let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| {
         fa_policy::admit_read(&capability, capability.holder(), book.context().book_id)
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-        book.read_scope(capability.holder(), &capability)??;
+        let (requested, _) = known_at_read_flag(args, book, out, &capability)?;
+        fa_policy::reach(
+            &capability,
+            &fa_policy::Reach {
+                observes: requested.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
+                ..fa_policy::Reach::whole_book(true)
+            },
+            None,
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.read_scope(capability.holder(), &capability)??
+            .admit_whole_book(requested)??;
+        requested_at = requested;
         Ok(())
     })?;
-    let (requested, _) = known_at_read_flag(args, &book, &ctx.out, &capability)?;
-    let at = book
-        .read_scope(capability.holder(), &capability)??
-        .admit_whole_book(requested)??;
+    let at = match requested_at {
+        Some(seq) => {
+            ctx.out.known_at(seq);
+            seq
+        }
+        None => book
+            .read_scope(capability.holder(), &capability)??
+            .admit_whole_book(None)??,
+    };
     let register = book.asset_register(Some(at), &capability)??;
     let mut rows = Vec::with_capacity(register.rows.len());
     let mut human = vec![format!(
