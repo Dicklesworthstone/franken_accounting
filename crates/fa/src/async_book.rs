@@ -7,7 +7,7 @@
 //! caller can keep both stores on the same lab-controlled I/O plane.
 
 use core::fmt;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use asupersync::fs::{Vfs, VfsFile};
@@ -7523,6 +7523,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         fork_at: CommitSeq,
         selected_plans: &[fa_journal::PlannedIntent],
     ) -> Outcome<fa_notary::scenario::ScenarioDimensionHistory> {
+        use std::collections::BTreeSet;
+
         cx.query().checkpoint().map_err(BookError::Context)?;
         self.query(cx, |db, book| {
             let book_id = book.book_id;
