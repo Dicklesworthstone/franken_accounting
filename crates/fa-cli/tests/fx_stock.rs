@@ -1388,9 +1388,7 @@ fn functional_trial_balance_certificate_keeps_original_instant_brackets_on_repla
     let selected_time = certificate.time_selection.as_ref().unwrap();
     assert!(selected_time.resolution.frontier > certificate.known_at.0);
     assert!(integer(data(&earlier), "through_seq") >= expected_prefix);
-    assert!(
-        integer(data(&earlier), "through_seq") < i128::from(selected_time.resolution.frontier)
-    );
+    assert!(integer(data(&earlier), "through_seq") < i128::from(selected_time.resolution.frontier));
     // Covering the monetary prefix and both ticks is still insufficient
     // when the retained observation frontier extends beyond the checkpoint.
     let before = head(&fixture.book);

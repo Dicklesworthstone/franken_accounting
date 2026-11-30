@@ -78,10 +78,7 @@ fn write_observation(w: &mut Writer, tick: TimeObservation) {
 
 /// Populate the optional time field of an existing functional certificate.
 /// All certificate bytes, including its original version, remain committed.
-pub(super) fn with_time(
-    bundle: &[u8],
-    time: &VerifiedInstantSelection,
-) -> (Vec<u8>, [u8; 32]) {
+pub(super) fn with_time(bundle: &[u8], time: &VerifiedInstantSelection) -> (Vec<u8>, [u8; 32]) {
     let mut r = Reader::new(bundle);
     let format = r.bytes(64, "format").unwrap();
     let major = r.u16("major").unwrap();
@@ -242,16 +239,10 @@ fn functional_instant_stock_and_activity_retain_open_closed_and_exact_tick_bucke
         for (selected, amount) in [
             (Selection::AsOf(58), stock),
             (Selection::Periods(vec!["P2".into()]), stock),
-            (
-                Selection::Periods(vec!["P1".into(), "P2".into()]),
-                stock,
-            ),
+            (Selection::Periods(vec!["P1".into(), "P2".into()]), stock),
             (Selection::Activity(vec!["P1".into()]), first),
             (Selection::Activity(vec!["P2".into()]), second),
-            (
-                Selection::Activity(vec!["P1".into(), "P2".into()]),
-                stock,
-            ),
+            (Selection::Activity(vec!["P1".into(), "P2".into()]), stock),
         ] {
             let (expected, output) = replay_fixture(
                 &records,
@@ -329,8 +320,7 @@ fn functional_instant_resealed_cutoffs_require_the_exact_authenticated_brackets(
 
     let (_, later_output) =
         replay_fixture(&records, selected.clone(), 9, &book(&[]), &rates).unwrap();
-    let (later_bundle, signed, _) =
-        pack(&records, &selected, 9, &book(&[]), &rates, &later_output);
+    let (later_bundle, signed, _) = pack(&records, &selected, 9, &book(&[]), &rates, &later_output);
     let (forged, pin) = with_time(&later_bundle, &time);
     assert_eq!(
         verify(&forged, &signed, &pin).unwrap_err().predicate,
@@ -350,8 +340,7 @@ fn functional_instant_cannot_omit_either_clock_bracket_from_a_freshly_sealed_pre
             .filter(|record| record.envelope.commit_seq != missing)
             .cloned()
             .collect();
-        let (bundle, signed, _) =
-            pack(&incomplete, &selected, 7, &book(&[]), &rates, &output);
+        let (bundle, signed, _) = pack(&incomplete, &selected, 7, &book(&[]), &rates, &output);
         let (bundle, pin) = with_time(&bundle, &time);
         assert_eq!(
             verify(&bundle, &signed, &pin).unwrap_err().predicate,
@@ -406,8 +395,7 @@ fn functional_instants_refuse_unproved_opening_date_even_with_resealed_amounts()
     ] {
         let (expected, output) =
             replay_fixture(&records, selected.clone(), 7, &spec.buf, &rates).unwrap();
-        let (bundle, signed, pin) =
-            pack(&records, &selected, 7, &spec.buf, &rates, &output);
+        let (bundle, signed, pin) = pack(&records, &selected, 7, &spec.buf, &rates, &output);
         assert_eq!(
             verify(&bundle, &signed, &pin)
                 .unwrap()
@@ -417,7 +405,9 @@ fn functional_instants_refuse_unproved_opening_date_even_with_resealed_amounts()
         );
         let (instant_bundle, pin) = with_time(&bundle, &time);
         assert_eq!(
-            verify(&instant_bundle, &signed, &pin).unwrap_err().predicate,
+            verify(&instant_bundle, &signed, &pin)
+                .unwrap_err()
+                .predicate,
             "time_genesis_policy"
         );
     }

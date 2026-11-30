@@ -52,7 +52,10 @@ fn assert_time(certificate: &ReportCertificate, verified: &fa_verify::report::Ve
     assert_eq!(portable.frontier, native.resolution.frontier);
     assert_eq!(portable.resolved_seq, certificate.known_at.0);
     assert_eq!(portable.lower_entry, native.lower_entry.0);
-    assert_eq!(portable.upper_entry, native.upper_entry.map(|entry| entry.0));
+    assert_eq!(
+        portable.upper_entry,
+        native.upper_entry.map(|entry| entry.0)
+    );
     assert_eq!(portable.source_grade(), "uncorroborated_daemon_clock");
     assert_eq!(verified.known_at, certificate.known_at.0);
     assert_eq!(verified.certificate_digest, certificate.digest);
@@ -107,7 +110,11 @@ fn functional_instant_bundles_keep_original_values_rates_and_tick_frontiers() {
     }
     assert_eq!(fixture.book.head().unwrap(), head);
 
-    fixture.rate(day(1, 5), 99, "Unused quote after both instant certificates");
+    fixture.rate(
+        day(1, 5),
+        99,
+        "Unused quote after both instant certificates",
+    );
     let state = checkpoint(&mut fixture.book);
     let head = fixture.book.head().unwrap();
     for certificate in open.iter().chain(&closed) {
@@ -135,7 +142,11 @@ fn functional_instant_bundles_keep_original_values_rates_and_tick_frontiers() {
         } else {
             let report = verified.functional_statement.unwrap();
             assert_eq!(report.base_unit, fixture.usd.0);
-            let stock = report.statement.lines.iter().find(|row| row.code == "assets");
+            let stock = report
+                .statement
+                .lines
+                .iter()
+                .find(|row| row.code == "assets");
             let (row, expected) = match stock {
                 Some(row) => (row, vec![17_000, 11_000]),
                 None => (
@@ -188,11 +199,7 @@ fn tagged_post(
     // incorrectly include its revenue leg.
     proposal.legs[0].dimension_set = vec![(
         fa_model::dimension_kind("cost_center").unwrap().id,
-        fa_model::dimension_value_vid(
-            fixture.book.context().book_id,
-            "cost_center",
-            dimension,
-        ),
+        fa_model::dimension_value_vid(fixture.book.context().book_id, "cost_center", dimension),
     )];
     let proposal = fixture
         .book

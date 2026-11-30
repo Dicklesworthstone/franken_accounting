@@ -87,7 +87,10 @@ fn a_dual_quorum_handoff_changes_publisher_and_witnesses_without_replacing_the_o
     let result =
         verify_checkpoint_rotation(&previous, &candidate, &proof, &incoming(), window()).unwrap();
 
-    assert_eq!(result.retiring_witnesses(), ids(&["witness_a", "witness_b"]));
+    assert_eq!(
+        result.retiring_witnesses(),
+        ids(&["witness_a", "witness_b"])
+    );
     assert_eq!(
         result.checkpoint().witnesses(),
         ids(&["witness_b", "witness_c"])
@@ -101,10 +104,7 @@ fn a_dual_quorum_handoff_changes_publisher_and_witnesses_without_replacing_the_o
         signed.checkpoint.root,
         previous.signed_checkpoint().checkpoint.root
     );
-    assert_ne!(
-        signed.body_digest,
-        previous.signed_checkpoint().body_digest
-    );
+    assert_ne!(signed.body_digest, previous.signed_checkpoint().body_digest);
     assert_eq!(previous, retained);
     let installed = result.clone().into_checkpoint();
     assert_eq!(&installed, result.checkpoint());
@@ -125,10 +125,7 @@ fn subsequent_advancement_uses_only_the_new_policy_and_exact_retained_endpoint()
     )
     .unwrap()
     .into_checkpoint();
-    let new_only = retain_signers(
-        &vector("extended"),
-        &["outsider", "witness_b", "witness_c"],
-    );
+    let new_only = retain_signers(&vector("extended"), &["outsider", "witness_b", "witness_c"]);
     let old_only = retain_signers(
         &vector("extended"),
         &["publisher", "witness_a", "witness_b"],
@@ -208,8 +205,7 @@ fn corrupt_configured_signatures_refuse_even_when_both_thresholds_are_already_me
         &["witness_a", "witness_b", "witness_c"],
         1,
     );
-    let previous =
-        verify_witnessed_checkpoint(&fixture("other_policy"), &old_policy).unwrap();
+    let previous = verify_witnessed_checkpoint(&fixture("other_policy"), &old_policy).unwrap();
     let new_policy = configured(0x55, "outsider", &["witness_b"], 1);
     let mut candidate = vector("later_same_tree");
     corrupt_signature(&mut candidate, "witness_c");
@@ -225,8 +221,7 @@ fn corrupt_configured_signatures_refuse_even_when_both_thresholds_are_already_me
     ));
 
     let old_policy = configured(0x56, "publisher", &["witness_a"], 1);
-    let previous =
-        verify_witnessed_checkpoint(&fixture("other_policy"), &old_policy).unwrap();
+    let previous = verify_witnessed_checkpoint(&fixture("other_policy"), &old_policy).unwrap();
     let new_policy = configured(0x55, "outsider", &["witness_b", "witness_c"], 1);
     assert!(matches!(
         verify_checkpoint_rotation(
@@ -244,8 +239,7 @@ fn corrupt_configured_signatures_refuse_even_when_both_thresholds_are_already_me
 fn unknown_signers_are_never_votes_and_are_reported_after_both_policies_are_checked() {
     let old_policy = configured(0x56, "publisher", &["witness_a"], 1);
     let new_policy = configured(0x55, "outsider", &["witness_b"], 1);
-    let previous =
-        verify_witnessed_checkpoint(&fixture("other_policy"), &old_policy).unwrap();
+    let previous = verify_witnessed_checkpoint(&fixture("other_policy"), &old_policy).unwrap();
     let mut candidate = vector("later_same_tree");
     corrupt_signature(&mut candidate, "witness_c");
     let result = verify_checkpoint_rotation(
@@ -265,14 +259,16 @@ fn unknown_signers_are_never_votes_and_are_reported_after_both_policies_are_chec
         &vector("later_same_tree"),
         &["publisher", "outsider", "witness_a", "witness_c"],
     );
-    assert!(verify_checkpoint_rotation(
-        &previous,
-        &missing,
-        &vector("later_same_tree_proof"),
-        &new_policy,
-        window(),
-    )
-    .is_err());
+    assert!(
+        verify_checkpoint_rotation(
+            &previous,
+            &missing,
+            &vector("later_same_tree_proof"),
+            &new_policy,
+            window(),
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -305,15 +301,16 @@ fn a_policy_identity_cannot_be_rebound_and_new_coordinates_are_not_learned_from_
             Err(RotationError::Coordinate)
         );
     }
-    for name in ["foreign_book", "foreign_branch", "missing_policy", "other_policy"] {
-        assert!(verify_checkpoint_rotation(
-            &previous,
-            &fixture(name),
-            &proof,
-            &incoming(),
-            window(),
-        )
-        .is_err());
+    for name in [
+        "foreign_book",
+        "foreign_branch",
+        "missing_policy",
+        "other_policy",
+    ] {
+        assert!(
+            verify_checkpoint_rotation(&previous, &fixture(name), &proof, &incoming(), window(),)
+                .is_err()
+        );
     }
 }
 
@@ -369,14 +366,9 @@ fn rotation_cannot_erase_history_or_reinterpret_a_body_at_the_same_sequence() {
         (vector("fork"), vector("fork_proof")),
     ] {
         assert!(verify_witnessed_checkpoint(&candidate, &incoming()).is_ok());
-        assert!(verify_checkpoint_rotation(
-            &previous,
-            &candidate,
-            &proof,
-            &incoming(),
-            wide,
-        )
-        .is_err());
+        assert!(
+            verify_checkpoint_rotation(&previous, &candidate, &proof, &incoming(), wide,).is_err()
+        );
         assert_eq!(previous, retained);
     }
 }
@@ -386,14 +378,9 @@ fn a_valid_dual_quorum_never_substitutes_for_the_exact_bounded_consistency_proof
     let previous = previous();
     let candidate = vector("extended");
     let proof = vector("extend_proof");
-    assert!(verify_checkpoint_rotation(
-        &previous,
-        &candidate,
-        &proof,
-        &incoming(),
-        window(),
-    )
-    .is_ok());
+    assert!(
+        verify_checkpoint_rotation(&previous, &candidate, &proof, &incoming(), window(),).is_ok()
+    );
     let mut corrupted = proof.clone();
     *corrupted.last_mut().unwrap() ^= 1;
     let mut trailing = proof.clone();
@@ -408,14 +395,10 @@ fn a_valid_dual_quorum_never_substitutes_for_the_exact_bounded_consistency_proof
         trailing,
         vec![0; MAX_WITNESS_CONSISTENCY_BYTES + 1],
     ] {
-        assert!(verify_checkpoint_rotation(
-            &previous,
-            &candidate,
-            &invalid,
-            &incoming(),
-            window(),
-        )
-        .is_err());
+        assert!(
+            verify_checkpoint_rotation(&previous, &candidate, &invalid, &incoming(), window(),)
+                .is_err()
+        );
     }
 }
 
@@ -437,26 +420,18 @@ fn malformed_or_tampered_candidate_frames_cannot_become_the_next_trust_pin() {
     for offset in [4, 20, 36, 44, 52, 84, 116, 148, 181] {
         let mut tampered = candidate.clone();
         tampered[offset] ^= 1;
-        assert!(verify_checkpoint_rotation(
-            &previous,
-            &tampered,
-            &proof,
-            &incoming(),
-            window(),
-        )
-        .is_err());
+        assert!(
+            verify_checkpoint_rotation(&previous, &tampered, &proof, &incoming(), window(),)
+                .is_err()
+        );
     }
     let mut trailing = candidate;
     trailing.push(0);
     for invalid in [trailing, vec![0; MAX_WITNESSED_CHECKPOINT_BYTES + 1]] {
-        assert!(verify_checkpoint_rotation(
-            &previous,
-            &invalid,
-            &proof,
-            &incoming(),
-            window(),
-        )
-        .is_err());
+        assert!(
+            verify_checkpoint_rotation(&previous, &invalid, &proof, &incoming(), window(),)
+                .is_err()
+        );
     }
 }
 
@@ -479,12 +454,14 @@ fn repeated_signatures_cannot_replace_distinct_policy_witnesses() {
     for row in rows {
         repeated.extend_from_slice(&row);
     }
-    assert!(verify_checkpoint_rotation(
-        &previous,
-        &repeated,
-        &vector("later_same_tree_proof"),
-        &incoming(),
-        window(),
-    )
-    .is_err());
+    assert!(
+        verify_checkpoint_rotation(
+            &previous,
+            &repeated,
+            &vector("later_same_tree_proof"),
+            &incoming(),
+            window(),
+        )
+        .is_err()
+    );
 }

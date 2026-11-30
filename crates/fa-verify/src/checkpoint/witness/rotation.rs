@@ -106,18 +106,16 @@ pub enum RotationError {
 impl fmt::Display for RotationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidWindow => write!(
-                f,
-                "recipient rotation window requires from_seq < until_seq"
-            ),
+            Self::InvalidWindow => {
+                write!(f, "recipient rotation window requires from_seq < until_seq")
+            }
             Self::Coordinate => write!(
                 f,
                 "recipient policy handoff must preserve the expected book and branch"
             ),
-            Self::PolicyIdentity => write!(
-                f,
-                "recipient policy handoff requires a different policy ID"
-            ),
+            Self::PolicyIdentity => {
+                write!(f, "recipient policy handoff requires a different policy ID")
+            }
             Self::IncomingPolicy(error) => write!(f, "incoming witness policy: {error}"),
             Self::RetiringPolicy(error) => write!(f, "retiring witness policy: {error}"),
             Self::OutsideWindow => write!(
