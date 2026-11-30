@@ -4,9 +4,12 @@
 //! immutable entries. This facade adds current authorization, cold-history
 //! loading and full governed Rate access before native preparation.
 
+use std::collections::BTreeMap;
+
 use asupersync::fs::Vfs;
 use fa_journal::DocumentRead;
 use fa_journal::refusal::{Refusal, code, exit};
+use fa_model::Oid;
 use fa_money::rate::ArithmeticBudget;
 use fa_policy::{Capability, Observes, Op, Reach};
 use fa_time::DateDay;
@@ -19,7 +22,27 @@ pub use fa_journal::chart::{
     FxRevaluationRoute, FxRevaluationRoutes, FxRevaluationRoutesRecorded,
     FxRevaluationRoutesRequest,
 };
-pub use fa_journal::revaluation::{FxRevaluationRequest, PreparedFxRevaluation};
+pub use fa_journal::revaluation::{
+    FxCloseInventory, FxCloseScope, FxRevaluationRequest, PreparedFxRevaluation,
+};
+
+/// Caller-selected retained rate and revaluation treatment for one scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FxCloseRateBinding {
+    pub scope: FxCloseScope,
+    pub rate_document: Oid,
+    pub item_allocation: bool,
+}
+
+fn close_rate_coverage(detail: String) -> Refusal {
+    Refusal::new(
+        code::STRUCTURE,
+        exit::USAGE,
+        detail,
+        "plan §6.4 / §7.5 (explicit closing Rate coverage)",
+        "select exactly one retained closing Rate for each account and entity in the inventory at this recorded sequence",
+    )
+}
 
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     fn authorize_revaluation_source(
@@ -136,6 +159,111 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             return Ok(Err(refusal));
         }
         Ok(Ok(result))
+    }
+
+    /// List the complete routed closing-rate scopes at a recorded prefix.
+    pub async fn fx_close_inventory_at(
+        &mut self,
+        cx: &PurposeContexts,
+        period: &str,
+        known_at: CommitSeq,
+        capability: &Capability,
+    ) -> Outcome<FxCloseInventory> {
+        let head = match self.authorize_revaluation_source(
+            cx,
+            capability.holder(),
+            capability,
+            Some(Op::Post),
+            Some(known_at),
+        )? {
+            Ok(head) => head,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if known_at.0 == 0 || known_at > head {
+            return Ok(Err(close_rate_coverage(
+                "FX close requires an existing recorded sequence".into(),
+            )));
+        }
+        if let Err(refusal) = fa_journal::scratch::ensure_history(&mut self.db, cx).await? {
+            return Ok(Err(refusal));
+        }
+        self.query(cx, |db, book| {
+            Ok(fa_journal::revaluation::fx_close_inventory_at(
+                db, cx, book, capability, period, known_at,
+            )?)
+        })
+    }
+
+    /// Require exact coverage before reading any selected Rate. Each member
+    /// retains the native basis used by ordinary draft admission. The result
+    /// includes no-ops in stable account/entity order and posts no entries.
+    pub async fn prepare_fx_close_at(
+        &mut self,
+        cx: &PurposeContexts,
+        period: &str,
+        known_at: CommitSeq,
+        bindings: &[FxCloseRateBinding],
+        capability: &Capability,
+        budget: &mut ArithmeticBudget<'_, impl Sized>,
+    ) -> Outcome<Vec<PreparedFxRevaluation>> {
+        let inventory = match self
+            .fx_close_inventory_at(cx, period, known_at, capability)
+            .await?
+        {
+            Ok(inventory) => inventory,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let describe = |scope: FxCloseScope| {
+            let entity = scope.entity.map(|vid| format!("{:032x}", vid.0));
+            format!(
+                "account {:032x}, entity {}",
+                scope.source_account.0,
+                entity.as_deref().unwrap_or("unscoped")
+            )
+        };
+        let mut selected = BTreeMap::new();
+        for binding in bindings {
+            if !inventory.scopes.contains_key(&binding.scope) {
+                return Ok(Err(close_rate_coverage(format!(
+                    "a rate was supplied outside the FX close inventory ({})",
+                    describe(binding.scope)
+                ))));
+            }
+            if selected.insert(binding.scope, binding).is_some() {
+                return Ok(Err(close_rate_coverage(format!(
+                    "multiple rates were supplied for one FX closing scope ({})",
+                    describe(binding.scope)
+                ))));
+            }
+        }
+        if let Some(scope) = inventory
+            .scopes
+            .keys()
+            .find(|scope| !selected.contains_key(scope))
+        {
+            return Ok(Err(close_rate_coverage(format!(
+                "the FX close needs a retained rate for {}",
+                describe(*scope)
+            ))));
+        }
+        let mut prepared = Vec::with_capacity(selected.len());
+        for binding in selected.into_values() {
+            let request = FxRevaluationRequest {
+                period: period.into(),
+                source_account: binding.scope.source_account,
+                rate_document: binding.rate_document,
+                entity: binding.scope.entity,
+                item_allocation: binding.item_allocation,
+            };
+            match self
+                .prepare_fx_revaluation_at(cx, &request, Some(known_at), capability, budget)
+                .await?
+            {
+                Ok(item) => prepared.push(item),
+                Err(refusal) => return Ok(Err(refusal)),
+            }
+        }
+        Ok(Ok(prepared))
     }
 
     /// Derive a delta-only revaluation from cumulative foreign exposure and

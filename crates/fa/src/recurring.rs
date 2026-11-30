@@ -3,6 +3,7 @@
 use asupersync::fs::Vfs;
 use fa_model::ApprovalRef;
 use fa_policy::Capability;
+use fgdb_types::CommitSeq;
 use fgdb_types::context::PurposeContexts;
 
 use crate::{AsyncBook, Outcome};
@@ -91,6 +92,30 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         self.query(cx, |db, book| {
             Ok(fa_journal::recurring::recurring_schedules(
                 db, cx, book, capability,
+            )?)
+        })
+    }
+
+    /// Inspect schedules and their verified progress at one retained journal
+    /// prefix. The audit checks original publications even for a HEAD request.
+    pub async fn recurring_schedules_at(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<(CommitSeq, Vec<RecurringView>)> {
+        if let Err(refusal) = self
+            .prepare_report_history(cx, capability.holder(), capability, known_at)
+            .await?
+        {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = fa_journal::scratch::ensure_history(&mut self.db, cx).await? {
+            return Ok(Err(refusal));
+        }
+        self.query(cx, |db, book| {
+            Ok(fa_journal::recurring::recurring_schedules_at(
+                db, cx, book, capability, known_at,
             )?)
         })
     }

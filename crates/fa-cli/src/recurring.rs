@@ -3,6 +3,7 @@
 use fa::{RecurringPlan, RecurringRecorded, RecurringSpec};
 use fa_model::{ApprovalRef, EntryClass};
 use fa_time::{DateDay, MonthEndPolicy};
+use fgdb_types::CommitSeq;
 
 use crate::args::Args;
 use crate::cli::{
@@ -10,7 +11,7 @@ use crate::cli::{
 };
 use crate::json::{Json, obj, s};
 
-const HELP: &str = "fa schedule recurring create <name> --template <entry.json|-> --every-months N --month-end PreserveDay|ClampToMonthEnd|LastDayStaysLast [--end YYYY-MM-DD] --dry-run [--plan-out <new-file>]; then create <name> --plan <file|hex|-> --approval <vid>; or list; or cancel <name> --reason <text>";
+const HELP: &str = "fa schedule recurring create <name> --template <entry.json|-> --every-months N --month-end PreserveDay|ClampToMonthEnd|LastDayStaysLast [--end YYYY-MM-DD] --dry-run [--plan-out <new-file>]; then create <name> --plan <file|hex|-> --approval <vid>; or list [--as-known-at HEAD|<seq>]; or cancel <name> --reason <text>";
 const FLAGS: &[&str] = &[
     "--template",
     "--every-months",
@@ -20,6 +21,8 @@ const FLAGS: &[&str] = &[
     "--plan-out",
     "--approval",
     "--reason",
+    "--as-known-at",
+    "--known-at",
 ];
 
 fn options(args: &Args, allowed: &[&str], dry_run: bool) -> Result<(), Fail> {
@@ -373,14 +376,60 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if args.positional.len() != 3 {
         return Err(usage("recurring list takes no schedule name", HELP));
     }
-    options(args, &[], false)?;
+    options(args, &["--as-known-at", "--known-at"], false)?;
+    if args
+        .flag("--branch")
+        .is_some_and(|branch| branch != "trunk")
+    {
+        return Err(usage(
+            "recurring schedules are governed by the trunk journal",
+            HELP,
+        ));
+    }
+    let selector = args.flag("--as-known-at");
+    let alias = args.flag("--known-at");
+    if selector.is_some() && alias.is_some() {
+        return Err(usage(
+            "--as-known-at and --known-at select the same prefix",
+            HELP,
+        ));
+    }
+    let known_at = match selector.or(alias) {
+        None | Some("HEAD") => None,
+        Some(value) => Some(CommitSeq(value.parse::<u64>().map_err(|_| {
+            usage(
+                "recurring schedule history requires HEAD or a recorded sequence",
+                HELP,
+            )
+        })?)),
+    };
     let principal = ctx.principal(args);
     let capability = ctx.capability(args, &["read"])?;
-    let book = ctx.books.open_admitted(args, |book| {
+    let reach = fa_policy::Reach {
+        observes: known_at.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
+        ..fa_policy::Reach::whole_book(true)
+    };
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        fa_policy::reach(&capability, &reach, None)
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         book.read_scope(principal, &capability)??;
+        // Check the requested prefix before a bound read can append its
+        // receipt and make a previously future sequence exist.
+        if let Some(at) = known_at {
+            let head = book.head()?;
+            if at > head {
+                return Err(usage(
+                    format!(
+                        "recurring schedule prefix {} exceeds the current head {}",
+                        at.0, head.0
+                    ),
+                    HELP,
+                ));
+            }
+        }
         Ok(())
     })?;
-    let schedules = book.recurring_schedules(&capability)??;
+    let (at, schedules) = book.recurring_schedules_at(&capability, known_at)??;
     let calendar = fa::recurring::weekday_business_calendar(Vec::new())
         .map_err(|e| Fail::Internal(e.to_string()))?;
     let mut rows = Vec::with_capacity(schedules.len());
@@ -432,7 +481,7 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    ctx.out.at_book(&book)?;
+    ctx.out.at_prefix(&book, at);
     ctx.out.event(
         "recurring_schedules",
         vec![("schedules", Json::Arr(rows))],

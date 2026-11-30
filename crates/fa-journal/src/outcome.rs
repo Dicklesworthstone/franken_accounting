@@ -1120,10 +1120,19 @@ pub(crate) fn verify_recurring_recorded<V: Vfs + Clone>(
     row: &VertexRow,
     entry: &Entry,
 ) -> Result<bool, KernelError> {
+    verify_recurring_recorded_at(db, row, entry, db.frontier()?)
+}
+
+pub(crate) fn verify_recurring_recorded_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    row: &VertexRow,
+    entry: &Entry,
+    at: CommitSeq,
+) -> Result<bool, KernelError> {
     if !crate::recurring::is_lifecycle_control(entry, row.vid) {
         return Ok(false);
     }
-    verify_control_claim(db, row, entry)
+    verify_control_claim_at(db, row, entry, at)
 }
 
 /// Check the atomic claim after authenticating a capability event's target.

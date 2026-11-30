@@ -6,7 +6,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fa::{Book, FxRevaluationRequest, PostIntent, PreparedFxRevaluation};
+use fa::{
+    Book, FxCloseRateBinding, FxCloseScope, FxRevaluationRequest, PostIntent, PreparedFxRevaluation,
+};
 use fa_model::entry::FX_REVALUATION_EXTENSION;
 use fa_model::{
     ApprovalRef, EntryClass, EntryOrigin, EntryPayload, EvidenceRef, FxRevaluationBasis, Id128,
@@ -27,6 +29,7 @@ use crate::json::{Json, obj, s};
 
 const EXAMPLE: &str = "fa fx revalue --period FY2026-P03 --account 1200 --rate D:<oid> --key revalue-2026-03 --review-only";
 const STAGE_EXAMPLE: &str = "fa close stage-fx --period FY2026-P03 --account 1200 --rate D:<oid> --as-known-at <seq> --key revalue-2026-03 --draft <owned-draft>";
+const CLOSE_RATES_EXAMPLE: &str = "fa close fx-rates --period FY2026-P03 --as-known-at <seq> [--rate-binding <account-vid>[/<entity-vid>]=D:<oid>]...";
 const GLOBAL_FLAGS: &[&str] = &[
     "--book", "--keys", "--as", "--via", "--format", "--token", "--grant",
 ];
@@ -45,7 +48,7 @@ pub(crate) fn options(args: &Args, flags: &[&str], switches: &[&str]) -> Result<
         if values.len() > 1
             && !matches!(
                 flag.as_str(),
-                "--route" | "--evidence" | "--approval" | "--grant"
+                "--route" | "--evidence" | "--approval" | "--grant" | "--rate-binding"
             )
         {
             return Err(usage(format!("{flag} must be supplied only once"), EXAMPLE));
@@ -189,6 +192,152 @@ pub(crate) fn set_routes(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ("already_recorded", Json::Bool(recorded.already_recorded)),
         ],
         &format!("FX routes: {count} exposure accounts, effective {effective_from}"),
+    );
+    Ok(())
+}
+
+pub(crate) fn closing_rates(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    options(
+        args,
+        &["--period", "--as-known-at", "--rate-binding"],
+        &["--allocate-open-items"],
+    )?;
+    let period = required(args, "--period")?;
+    let at = required(args, "--as-known-at")?
+        .parse::<u64>()
+        .ok()
+        .filter(|value| *value > 0)
+        .map(CommitSeq)
+        .ok_or_else(|| {
+            usage(
+                "--as-known-at requires a positive recorded sequence",
+                CLOSE_RATES_EXAMPLE,
+            )
+        })?;
+    let item_allocation = args.switch("--allocate-open-items");
+    let mut bindings = Vec::new();
+    for binding in args.flag_all("--rate-binding") {
+        let (coordinate, rate) = binding
+            .split_once("=D:")
+            .ok_or_else(|| usage("invalid --rate-binding", CLOSE_RATES_EXAMPLE))?;
+        let (account, entity) = coordinate
+            .split_once('/')
+            .map_or((coordinate, None), |(account, entity)| {
+                (account, Some(entity))
+            });
+        bindings.push(FxCloseRateBinding {
+            scope: FxCloseScope {
+                source_account: parse_vid(account, "FX closing account")?,
+                entity: entity
+                    .map(|vid| parse_vid(vid, "FX closing entity"))
+                    .transpose()?,
+            },
+            rate_document: Oid(parse_digest(rate, "FX closing Rate")?),
+            item_allocation,
+        });
+    }
+    if bindings.is_empty() && item_allocation {
+        return Err(usage(
+            "--allocate-open-items requires rate bindings",
+            CLOSE_RATES_EXAMPLE,
+        ));
+    }
+    let capability = ctx.capability(args, &["read", "post"])?;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        require_ops(&capability, &[Op::Read, Op::Post])?;
+        book.read_scope(capability.holder(), &capability)??
+            .admit_whole_book(Some(at))??;
+        if at > book.head()? {
+            return Err(usage(
+                "FX close needs an existing recorded sequence",
+                CLOSE_RATES_EXAMPLE,
+            ));
+        }
+        Ok(())
+    })?;
+    let (date, rows) = if bindings.is_empty() {
+        let inventory = book.fx_close_inventory_at(period, at, &capability)??;
+        let rows = inventory
+            .scopes
+            .into_iter()
+            .map(|(scope, unit)| (scope, unit, None))
+            .collect::<Vec<_>>();
+        (Some(inventory.closing_date), rows)
+    } else {
+        let prepared = book.prepare_fx_close_at(period, at, &bindings, &capability)??;
+        let date = prepared.first().map(PreparedFxRevaluation::closing_date);
+        let rows = prepared
+            .into_iter()
+            .map(|item| {
+                let scope = FxCloseScope {
+                    source_account: item.request().source_account,
+                    entity: item.request().entity,
+                };
+                (scope, item.native_unit(), Some(item))
+            })
+            .collect();
+        (date, rows)
+    };
+    let date = date.ok_or_else(|| Fail::Internal("FX close omitted its period-end date".into()))?;
+    let accounts: BTreeMap<_, _> = book
+        .accounts_at(at, &capability)??
+        .into_iter()
+        .map(|account| (account.vid, account.code))
+        .collect();
+    let mut rendered = Vec::new();
+    let mut human = format!("FX closing rates for {period} at sequence {}", at.0);
+    for (scope, unit, prepared) in rows {
+        let account = accounts
+            .get(&scope.source_account)
+            .ok_or_else(|| Fail::Internal("FX close scope has no account".into()))?;
+        let unit = book
+            .context()
+            .units
+            .get(unit)
+            .ok_or_else(|| Fail::Internal("FX close scope has no registered unit".into()))?;
+        let account_vid = format!("{:032x}", scope.source_account.0);
+        let entity = scope.entity.map(|vid| format!("{:032x}", vid.0));
+        let coordinate = entity.as_ref().map_or_else(
+            || account_vid.clone(),
+            |entity| format!("{account_vid}/{entity}"),
+        );
+        let (rate, digest, delta, noop) = if let Some(item) = prepared {
+            let rate = hex(&item.request().rate_document.0);
+            let delta = render_amount(item.delta(), &book.context().units)?;
+            human.push_str(&format!("\n{account}  {coordinate}=D:{rate}  {delta}"));
+            (
+                s(rate),
+                s(hex(&item.source_digest())),
+                s(delta),
+                Json::Bool(item.is_noop()),
+            )
+        } else {
+            human.push_str(&format!("\n{account}  {coordinate}=D:<oid>  {}", unit.code));
+            (Json::Null, Json::Null, Json::Null, Json::Null)
+        };
+        rendered.push(obj(vec![
+            ("account", s(account)),
+            ("account_vid", s(account_vid)),
+            ("entity", entity.map_or(Json::Null, s)),
+            ("unit", s(&unit.code)),
+            ("rate_document", rate),
+            ("source_digest", digest),
+            ("delta", delta),
+            ("noop", noop),
+        ]));
+    }
+    ctx.out.at_prefix(&book, at);
+    ctx.out.effective(format!("period:{period}"));
+    ctx.out.event(
+        "close_fx_rates",
+        vec![
+            ("period", s(period)),
+            ("known_at", Json::Int(i128::from(at.0))),
+            ("closing_date", s(date.to_string())),
+            ("prepared", Json::Bool(!bindings.is_empty())),
+            ("scopes", Json::Arr(rendered)),
+        ],
+        &human,
     );
     Ok(())
 }

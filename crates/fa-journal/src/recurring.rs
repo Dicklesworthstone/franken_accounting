@@ -502,11 +502,16 @@ fn admit<V: Vfs + Clone>(
     book: &BookContext,
     capability: &Capability,
     write: bool,
-) -> Outcome<()> {
+    known_at: Option<CommitSeq>,
+) -> Outcome<CommitSeq> {
     ctx.query().with_restriction(|| {
         // Whole-book scope is decided before reading any schedule or its template.
+        let reach = Reach {
+            observes: known_at.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
+            ..Reach::whole_book(true)
+        };
         if let Err(d) = fa_policy::admit_read(capability, capability.holder(), book.book_id)
-            .and_then(|()| fa_policy::reach(capability, &Reach::whole_book(true), None))
+            .and_then(|()| fa_policy::reach(capability, &reach, None))
         {
             return Ok(Err(policy::refusal(&d)));
         }
@@ -524,7 +529,24 @@ fn admit<V: Vfs + Clone>(
         {
             return Ok(Err(policy::refusal(&d)));
         }
-        policy::current_at(db, book, capability).map(|r| r.map(|_| ()))
+        let head = match policy::current_at(db, book, capability)? {
+            Ok(current) => current.at(),
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let at = known_at.unwrap_or(head);
+        if at > head {
+            return Ok(Err(Refusal::new(
+                code::STRUCTURE,
+                exit::USAGE,
+                format!(
+                    "recurring schedule prefix {} exceeds the current head {}",
+                    at.0, head.0
+                ),
+                "plan §7.1 / §7.6 (schedule history uses the recorded journal prefix)",
+                format!("select a recorded sequence at or before {}", head.0),
+            )));
+        }
+        Ok(Ok(at))
     })
 }
 
@@ -536,7 +558,7 @@ pub fn plan_recurring<V: Vfs + Clone>(
     spec: RecurringSpec,
 ) -> Outcome<RecurringPlan> {
     ctx.query().with_restriction(|| {
-        if let Err(r) = admit(db, ctx, book, capability, true)? {
+        if let Err(r) = admit(db, ctx, book, capability, true, None)? {
             return Ok(Err(r));
         }
         if let Err(r) = checked_spec(&spec, capability) {
@@ -628,7 +650,7 @@ pub async fn create_recurring<V: Vfs + Clone>(
     plan: RecurringPlan,
     approvals: Vec<ApprovalRef>,
 ) -> Outcome<RecurringRecorded> {
-    if let Err(r) = admit(db, ctx, book, capability, true)? {
+    if let Err(r) = admit(db, ctx, book, capability, true, None)? {
         return Ok(Err(r));
     }
     if plan.capability != *capability || plan.spec.template.book_id != book.book_id {
@@ -863,13 +885,20 @@ fn records<V: Vfs + Clone>(
     ctx: &PurposeContexts,
     book: &BookContext,
 ) -> Result<BTreeMap<VId, Record>, KernelError> {
-    records_with_work(db, ctx, book, &mut RecurringReadWork::default())
+    records_with_work(
+        db,
+        ctx,
+        book,
+        db.frontier()?,
+        &mut RecurringReadWork::default(),
+    )
 }
 
 fn records_with_work<V: Vfs + Clone>(
     db: &Database<V>,
     ctx: &PurposeContexts,
     book: &BookContext,
+    at: CommitSeq,
     work: &mut RecurringReadWork,
 ) -> Result<BTreeMap<VId, Record>, KernelError> {
     ctx.query().with_restriction(|| {
@@ -877,7 +906,6 @@ fn records_with_work<V: Vfs + Clone>(
         let mut roots = BTreeMap::new();
         let mut cancels = Vec::new();
         let mut occurrences = Vec::new();
-        let at = db.frontier()?;
         work.snapshot_scans = work.snapshot_scans.saturating_add(1);
         let rows = crate::op_witness::vertices_at(db, at)?;
         work.snapshot_rows = work.snapshot_rows.saturating_add(rows.len() as u64);
@@ -896,7 +924,7 @@ fn records_with_work<V: Vfs + Clone>(
             if !matches!(entry.proposal.origin, EntryOrigin::Control { control_kind: ControlKind::RECURRING_SCHEDULE, .. }) { continue; }
             if entry.proposal.book_id != book.book_id || entry.proposal.branch_id != Id128::TRUNK
                 || entry.proposal.class != EntryClass::SCHEDULE_CONTROL || entry_mirrors(&entry)? != row.props
-                || !crate::outcome::verify_recurring_recorded(db, &row, &entry)? {
+                || !crate::outcome::verify_recurring_recorded_at(db, &row, &entry, at)? {
                 return Err(corrupt("lifecycle record coordinate, mirrors or immutable outcome differ"));
             }
             match &entry.proposal.control {
@@ -940,7 +968,9 @@ fn records_with_work<V: Vfs + Clone>(
                 || entry.proposal != occurrence(&record.plan, index, tick)? {
                 return Err(corrupt("occurrence identity, order, timing or effects differ from the approved schedule"));
             }
-            let time_policy = crate::schedule::book_policy(db)?.ok_or_else(|| corrupt("schedule book has no time-zone policy"))?;
+            let time_policy = crate::genesis::read_book_spec_at(db, at)?
+                .and_then(|spec| spec.time_zone_policy)
+                .ok_or_else(|| corrupt("schedule book has no time-zone policy"))?;
             if entry.proposal.effective_date > time_policy.civil_date(observed_utc_ns)
                 || record.plan.spec.end.is_some_and(|end| entry.proposal.effective_date > end) {
                 return Err(corrupt("occurrence falls outside its tick or scheduled end"));
@@ -1108,7 +1138,7 @@ async fn refresh_history<V: Vfs + Clone>(
     if let Err(refusal) = crate::scratch::ensure_history(db, ctx).await? {
         return Ok(Err(refusal));
     }
-    let records = records_with_work(db, ctx, book, &mut work)?;
+    let records = records_with_work(db, ctx, book, at, &mut work)?;
     *history = Some(RecurringHistory {
         book_id: book.book_id,
         at,
@@ -1145,11 +1175,26 @@ pub fn recurring_schedules<V: Vfs + Clone>(
     book: &BookContext,
     capability: &Capability,
 ) -> Outcome<Vec<RecurringView>> {
-    if let Err(r) = admit(db, ctx, book, capability, false)? {
-        return Ok(Err(r));
-    }
+    Ok(recurring_schedules_at(db, ctx, book, capability, None)?.map(|(_, schedules)| schedules))
+}
+
+/// Verify the schedule projection and its lifecycle claims at one recorded
+/// prefix. Current read authority still governs access to historical records.
+pub fn recurring_schedules_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    known_at: Option<CommitSeq>,
+) -> Outcome<(CommitSeq, Vec<RecurringView>)> {
+    let at = match admit(db, ctx, book, capability, false, known_at)? {
+        Ok(at) => at,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     let mut out = Vec::new();
-    for (schedule, record) in records(db, ctx, book)? {
+    for (schedule, record) in
+        records_with_work(db, ctx, book, at, &mut RecurringReadWork::default())?
+    {
         let spec = &record.plan.spec;
         let (next_date, blocked) = match next_date(&record) {
             Ok(date) => (date, None),
@@ -1171,7 +1216,7 @@ pub fn recurring_schedules<V: Vfs + Clone>(
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(Ok(out))
+    Ok(Ok((at, out)))
 }
 
 pub async fn cancel_recurring<V: Vfs + Clone>(
@@ -1182,7 +1227,7 @@ pub async fn cancel_recurring<V: Vfs + Clone>(
     name: &str,
     description: Erasable<String>,
 ) -> Outcome<RecurringRecorded> {
-    if let Err(r) = admit(db, ctx, book, capability, true)? {
+    if let Err(r) = admit(db, ctx, book, capability, true, None)? {
         return Ok(Err(r));
     }
     if let Err(r) = crate::scratch::ensure_history(db, ctx).await? {

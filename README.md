@@ -958,6 +958,14 @@ draft, key, sequence, selection and bindings under the original planner
 capability to recover the original result. Use `fa_close_stage_assets` with
 `schedule_entry` over MCP.
 
+Run `fa close fx-rates --period FY2026-P03 --as-known-at <seq> --json` to
+list the routed accounts and legal entities with accounting activity at that
+prefix. Use each row's account and entity IDs to supply one
+`--rate-binding <account-vid>[/<entity-vid>]=D:<oid>` per row on a second
+call. The command verifies the entire selection and returns each native source
+digest, delta and no-op status. It also runs over MCP as
+`fa_draft_close_fx_rates`.
+
 For a foreign-currency source with a registered revaluation route, use
 `fa close stage-fx` with `--period`, `--account`, `--rate D:<oid>`, a `--key`,
 the same `--as-known-at` sequence, and an owned `--draft` for the FX adjustment.
@@ -981,8 +989,10 @@ Once the drafts are staged, a controller can use their names directly in
 Use `fa close bank-coverage --period FY2026-P03 --as-known-at <seq> --json`
 to discover the retained period-end bank reconciliations at the same source
 prefix. It requires Read and Reconcile. Copy `manifest_oids` into a task's
-`verify_bank_instrument_coverage` action. Discovery refuses missing, competing,
-or drifted reconciliations. The MCP tool is `fa_bank_close_coverage`.
+`verify_bank_instrument_coverage` action, or set that action to `true` and
+give `close start` the source sequence through `--as-known-at`. The run
+retains the exact selected OIDs. Discovery refuses missing, competing, or
+drifted reconciliations. The MCP tool is `fa_bank_close_coverage`.
 
 Run `fa close start --run march --period FY2026-P03 --tasks close-tasks.json`
 with `--as-known-at <seq>` set to a recorded sequence after the drafts were

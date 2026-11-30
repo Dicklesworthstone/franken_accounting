@@ -324,6 +324,18 @@ fn recurring_lifecycle_refuses_rewritten_restored_and_missing_outcome_records() 
                     .is_green(),
                 "{cancelled}/{damage}"
             );
+            let (prefix, historical) =
+                recurring_schedules_at(&h.db, &h.ctx(), &h.book, &cap, Some(recorded.recorded_at))
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(prefix, recorded.recorded_at);
+            assert_eq!(historical.len(), 1);
+            assert_eq!(historical[0].name, name);
+            assert_eq!(
+                historical[0].cancelled_at,
+                cancelled.then_some(recorded.recorded_at),
+                "{cancelled}/{damage}"
+            );
             let retry = if cancelled {
                 let reason = h.statement("stop future rent", 93);
                 cancel_request(&mut h, name, &cap, reason)

@@ -1214,6 +1214,18 @@ impl Book {
         with_store!(&self.store, core => core.recurring_schedules(&self.purposes(), capability))
     }
 
+    /// Verified schedule progress and its exact recorded journal prefix.
+    pub fn recurring_schedules_at(
+        &mut self,
+        capability: &fa_policy::Capability,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<(CommitSeq, Vec<crate::RecurringView>)> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.recurring_schedules_at(&purposes, capability, known_at)
+        ))
+    }
+
     /// Stop future recurring effects with a journaled cancellation.
     pub fn cancel_recurring(
         &mut self,
@@ -10110,6 +10122,39 @@ impl Book {
         let purposes = self.purposes();
         with_store!(&mut self.store, core => self.runtime.block_on(
             core.fx_revaluation_routes_at(&purposes, effective_date, known_at, capability)
+        ))
+    }
+
+    /// List the routed account/entity scopes requiring closing-rate selection.
+    pub fn fx_close_inventory_at(
+        &mut self,
+        period: &str,
+        known_at: CommitSeq,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<crate::FxCloseInventory> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.fx_close_inventory_at(&purposes, period, known_at, capability)
+        ))
+    }
+
+    /// Prepare one native revaluation per required scope at the same prefix.
+    pub fn prepare_fx_close_at(
+        &mut self,
+        period: &str,
+        known_at: CommitSeq,
+        bindings: &[crate::FxCloseRateBinding],
+        capability: &fa_policy::Capability,
+    ) -> Outcome<Vec<crate::PreparedFxRevaluation>> {
+        let purposes = self.purposes();
+        let arithmetic = self.root.restrict::<asupersync::cx::cap::None>();
+        let mut budget = fa_money::rate::ArithmeticBudget::new(
+            &arithmetic,
+            fa_money::rate::BudgetLimits::uniform(1_000_000, 0),
+            4096,
+        );
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.prepare_fx_close_at(&purposes, period, known_at, bindings, capability, &mut budget)
         ))
     }
 

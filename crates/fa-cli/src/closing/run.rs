@@ -27,9 +27,11 @@ const ACTION_FIELDS: &[&str] = &[
     "require_current_statement_issuance",
 ];
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 enum TaskAction {
     Reviewed(ReviewedCloseAction),
     Draft(String),
+    DiscoverBankCoverage,
 }
 
 struct TaskInput {
@@ -182,6 +184,14 @@ fn task_definition(text: &str) -> Result<Vec<TaskInput>, Fail> {
                     )?),
                 }
             }
+            ("verify_bank_instrument_coverage", Json::Bool(true)) => {
+                tasks.push(TaskInput {
+                    id,
+                    depends_on,
+                    action: TaskAction::DiscoverBankCoverage,
+                });
+                continue;
+            }
             ("verify_bank_instrument_coverage", Json::Arr(values)) => {
                 if values.len() > fa_model::close_run::MAX_BANK_INSTRUMENT_COVERAGE {
                     return Err(usage(
@@ -216,7 +226,7 @@ fn task_definition(text: &str) -> Result<Vec<TaskInput>, Fail> {
             }
             ("verify_bank_instrument_coverage", _) => {
                 return Err(usage(
-                    "verify_bank_instrument_coverage must be an array of document OIDs",
+                    "verify_bank_instrument_coverage needs true for discovery or an array of document OIDs",
                     EXAMPLE,
                 ));
             }
@@ -505,7 +515,7 @@ pub(super) fn start(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             fa_policy::require(
                 &capability,
                 fa_policy::Op::Produce,
-                "retaining named draft reviews",
+                "preparing close tasks at a selected recorded prefix",
             )
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
             book.read_scope(principal, &capability)??
@@ -525,31 +535,52 @@ pub(super) fn start(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let text = task_input(&ctx.files, input)?;
     let inputs = task_definition(&text)?;
     let mut drafts = BTreeSet::new();
+    let mut discover_banks = false;
     for task in &inputs {
-        if let TaskAction::Draft(draft) = &task.action
-            && !drafts.insert(draft.as_str())
-        {
-            return Err(usage(
-                format!("close tasks name draft {draft} more than once"),
-                EXAMPLE,
-            ));
+        match &task.action {
+            TaskAction::Draft(draft) if !drafts.insert(draft.as_str()) => {
+                return Err(usage(
+                    format!("close tasks name draft {draft} more than once"),
+                    EXAMPLE,
+                ));
+            }
+            TaskAction::DiscoverBankCoverage => {
+                if discover_banks {
+                    return Err(usage("select automatic bank coverage only once", EXAMPLE));
+                }
+                discover_banks = true;
+            }
+            _ => {}
         }
     }
-    let has_named_drafts = !drafts.is_empty();
-    if at.is_some() != has_named_drafts {
+    let reads_prefix = !drafts.is_empty() || discover_banks;
+    if at.is_some() != reads_prefix {
         return Err(usage(
-            "use --as-known-at with named draft tasks, at a recorded sequence after staging them",
+            "use --as-known-at for named draft tasks or automatic bank coverage; select a sequence after staging any named drafts",
             EXAMPLE,
         ));
     }
-    if has_named_drafts && inputs.len() > fa_model::limits::MAX_CLOSE_RUN_TASKS {
+    if inputs.len() > fa_model::limits::MAX_CLOSE_RUN_TASKS {
         return Err(usage("a close run accepts at most 16 tasks", EXAMPLE));
     }
+    // Resolve the one complete inventory before rehearsing or retaining any
+    // draft review. Store only the exact selected OIDs in the native graph.
+    let mut bank_coverage = if discover_banks {
+        let coverage = book.discover_bank_instrument_coverage(period, at, &capability)??;
+        Some(ReviewedCloseAction::VerifyBankInstrumentCoverage {
+            manifest_oids: coverage.manifest_oids().to_vec(),
+        })
+    } else {
+        None
+    };
     let mut tasks = Vec::with_capacity(inputs.len());
     let mut certificates = Vec::new();
     for input in inputs {
         let action = match input.action {
             TaskAction::Reviewed(action) => action,
+            TaskAction::DiscoverBankCoverage => bank_coverage.take().ok_or_else(|| {
+                Fail::Internal("resolved automatic bank coverage is missing".into())
+            })?,
             TaskAction::Draft(draft) => {
                 let certified =
                     book.certify_draft_diff_at(principal, &capability, &draft, period, at)??;
@@ -1081,6 +1112,7 @@ mod tests {
             r#"[{"id":"x","verify_bank_reconciliation":"D:00","transition":"close"}]"#,
             r#"[{"id":"x","verify_bank_reconciliation":"D:00","verify_year_end_close":2026}]"#,
             r#"[{"id":"x","verify_bank_instrument_coverage":null}]"#,
+            r#"[{"id":"x","verify_bank_instrument_coverage":false}]"#,
             r#"[{"id":"x","verify_bank_instrument_coverage":"D:00"}]"#,
             r#"[{"id":"x","verify_bank_instrument_coverage":[false]}]"#,
             r#"[{"id":"x","verify_bank_instrument_coverage":["D:00"]}]"#,
@@ -1098,7 +1130,9 @@ mod tests {
         assert_eq!(tasks[0].depends_on, ["accruals"]);
         assert_eq!(
             tasks[0].action,
-            ReviewedCloseAction::PeriodTransition(PeriodTransition::Lock)
+            TaskAction::Reviewed(ReviewedCloseAction::PeriodTransition(
+                PeriodTransition::Lock
+            ))
         );
     }
 
@@ -1113,9 +1147,9 @@ mod tests {
             assert_eq!(tasks[0].depends_on, ["adjustments"]);
             assert_eq!(
                 tasks[0].action,
-                ReviewedCloseAction::VerifyBankReconciliation {
+                TaskAction::Reviewed(ReviewedCloseAction::VerifyBankReconciliation {
                     manifest_oid: fa_model::Oid([0xab; 32]),
-                }
+                })
             );
         }
         for locator in [format!("C:{digest}"), "ab".repeat(31), "ab".repeat(33)] {
@@ -1150,7 +1184,9 @@ mod tests {
             assert_eq!(tasks[0].depends_on, ["adjustments"]);
             assert_eq!(
                 tasks[0].action,
-                ReviewedCloseAction::RequireCurrentStatementIssuance { ordinal }
+                TaskAction::Reviewed(ReviewedCloseAction::RequireCurrentStatementIssuance {
+                    ordinal
+                })
             );
         }
     }
@@ -1167,18 +1203,22 @@ mod tests {
         assert_eq!(tasks[0].depends_on, ["adjustments"]);
         assert_eq!(
             tasks[0].action,
-            ReviewedCloseAction::VerifyBankInstrumentCoverage {
+            TaskAction::Reviewed(ReviewedCloseAction::VerifyBankInstrumentCoverage {
                 manifest_oids: vec![fa_model::Oid([0xab; 32]), fa_model::Oid([0xcd; 32])],
-            }
+            })
         );
         let empty = task_definition(r#"[{"id":"banks","verify_bank_instrument_coverage":[]}]"#)
             .unwrap_or_else(|_| panic!("empty inventory can be proven"));
         assert_eq!(
             empty[0].action,
-            ReviewedCloseAction::VerifyBankInstrumentCoverage {
+            TaskAction::Reviewed(ReviewedCloseAction::VerifyBankInstrumentCoverage {
                 manifest_oids: vec![],
-            }
+            })
         );
+        let discovered =
+            task_definition(r#"[{"id":"banks","verify_bank_instrument_coverage":true}]"#)
+                .unwrap_or_else(|_| panic!("automatic bank coverage should parse"));
+        assert_eq!(discovered[0].action, TaskAction::DiscoverBankCoverage);
         let duplicated = format!(
             r#"[{{"id":"banks","verify_bank_instrument_coverage":["D:{lower}","{lower}"]}}]"#
         );

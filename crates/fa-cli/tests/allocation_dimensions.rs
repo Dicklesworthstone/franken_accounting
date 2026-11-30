@@ -471,6 +471,56 @@ fn malformed_tiered_schedules_refuse_before_publishing_a_driver_or_entry() {
 }
 
 #[test]
+fn refused_allocation_restore_does_not_retain_an_unreviewed_driver() {
+    let f = Fixture::new();
+    for (kind, source) in [
+        ("explicit", r#""total":"100.00 USD","source_side":"credit""#),
+        ("balance", r#""source_period":"FY2026-P03","unit":"USD""#),
+    ] {
+        let intent = f.allocation(kind, source, r#""method":"largest_remainder""#, TARGETS);
+        let (review, path) = f.review(kind, &intent);
+        let before = f.head();
+        let wrong_digest = "a1".repeat(32);
+        let (exit, refused) = run(
+            &f.book,
+            &[
+                "allocate",
+                "--review",
+                &path,
+                "--digest",
+                &wrong_digest,
+                "--dry-run",
+            ],
+        );
+        assert_eq!(exit, 6, "{}", refused.render());
+        assert_eq!(
+            f.head(),
+            before,
+            "a different digest must not publish the driver"
+        );
+        let (exit, refused) = run(
+            &f.book,
+            &[
+                "allocate",
+                "--review",
+                &path,
+                "--digest",
+                text(&review, "review_digest"),
+                "--dry-run",
+                "--as",
+                "other-preparer",
+            ],
+        );
+        assert_eq!(exit, 7, "{}", refused.render());
+        assert_eq!(
+            f.head(),
+            before,
+            "a different planner must not publish the driver"
+        );
+    }
+}
+
+#[test]
 fn dimensional_allocation_review_approval_plan_and_exact_retry_preserve_destination_cells() {
     let f = Fixture::new();
     let intent = f.allocation(

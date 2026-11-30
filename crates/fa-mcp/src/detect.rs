@@ -493,7 +493,7 @@ fn is_write_call(
 /// These close tools read journal metadata under the caller's current authority.
 pub(crate) fn reads_close_metadata(tool: &ToolSpec) -> bool {
     tool.verb == "close"
-        && matches!(tool.subcommands.as_slice(), [sub] if matches!(sub.as_str(), "routes" | "bank-coverage"))
+        && matches!(tool.subcommands.as_slice(), [sub] if matches!(sub.as_str(), "routes" | "bank-coverage" | "fx-rates"))
 }
 
 /// A write call naming a wildcard or broadcast scope (`*`, `all`, `everything`,

@@ -2153,7 +2153,7 @@ fn access_record(
                 && args
                     .positional
                     .get(1)
-                    .is_some_and(|sub| sub == "bank-coverage")));
+                    .is_some_and(|sub| matches!(sub.as_str(), "bank-coverage" | "fx-rates"))));
     let plan_delivery = period_plan_only(verb, args) || post_plan_only(verb, args);
     if !(read_only || ordinary_read || protected_read || reconciliation_read || plan_delivery) {
         return Ok(None);
@@ -12083,6 +12083,47 @@ fn admit_allocation(book: &Book, who: VId, capability: &Capability) -> Result<()
     Ok(())
 }
 
+/// A saved handoff must match its original authority and independent digest
+/// before restoring its driver can observe or publish a document.
+fn admit_allocation_restore(
+    book: &Book,
+    capability: &Capability,
+    proposal: &fa_model::EntryPayload,
+    verify: impl FnOnce() -> Result<(), fa::AllocationReviewError>,
+) -> Result<(), Fail> {
+    let legs: Vec<_> = proposal
+        .legs
+        .iter()
+        .map(|leg| (leg.amount.unit, leg.amount.mantissa))
+        .collect();
+    fa_policy::admit_for_post(
+        capability,
+        &fa_policy::Intent {
+            principal: proposal.principal_ref,
+            trunk: true,
+            op: fa_policy::Op::Post,
+            book: book.context().book_id,
+            legs: &legs,
+        },
+    )
+    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    if proposal.book_id != book.context().book_id || proposal.branch_id != Id128::TRUNK {
+        return Err(usage(
+            "the saved allocation review belongs to a different book or branch",
+            "restore the original review in its source book",
+        ));
+    }
+    verify().map_err(|error| {
+        Fail::Refusal(fa_journal::Refusal::new(
+            fa_journal::refusal::code::PLAN_INVALIDATED,
+            fa_journal::refusal::exit::CONFLICT,
+            error.to_string(),
+            "plan §6.3 / §10.4 (exact allocation review)",
+            "use the unchanged saved review and its independently retained digest",
+        ))
+    })
+}
+
 /// Adds the allocation's driver evidence to the caller's, keeping the list
 /// strictly ascending as the entry codec requires (`EntryPayload::validate`,
 /// fa-model). The driver's oid depends on the book id, so appending it
@@ -12815,7 +12856,9 @@ fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "supply the unchanged review exported by `fa allocate --review-out`",
                 )
             })?;
-            ensure_allocation_driver_imported(&mut book, review.review().posting(), &capability)?;
+            admit_allocation_restore(&book, &capability, review.review().proposal(), || {
+                review.verify_for(&digest)
+            })?;
             let prop_digest = review.review().proposal_digest().map_err(|e| {
                 usage(
                     format!("invalid allocation review proposal: {e}"),
@@ -12832,6 +12875,7 @@ fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     })
                 })
                 .collect::<Result<Vec<_>, Fail>>()?;
+            ensure_allocation_driver_imported(&mut book, review.review().posting(), &capability)?;
             book.plan_balance_allocation(&review, digest, approvals, &capability)??
         } else {
             let review = AllocationReview::decode(&bytes).map_err(|e| {
@@ -12840,7 +12884,9 @@ fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "supply the unchanged review exported by `fa allocate --review-out`",
                 )
             })?;
-            ensure_allocation_driver_imported(&mut book, review.posting(), &capability)?;
+            admit_allocation_restore(&book, &capability, review.proposal(), || {
+                review.verify_for(&digest)
+            })?;
             let prop_digest = review.proposal_digest().map_err(|e| {
                 usage(
                     format!("invalid allocation review proposal: {e}"),
@@ -12857,6 +12903,7 @@ fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     })
                 })
                 .collect::<Result<Vec<_>, Fail>>()?;
+            ensure_allocation_driver_imported(&mut book, review.posting(), &capability)?;
             book.plan_allocation_review(&review, digest, approvals, &capability)??
         };
         if args.switch("--dry-run") {

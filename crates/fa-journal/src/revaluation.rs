@@ -14,7 +14,7 @@ mod history;
 mod items;
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use history::RevaluationHistoryWork;
 
@@ -55,6 +55,125 @@ pub struct FxRevaluationRequest {
     /// registered LargestRemainder allocation law. Legacy aggregate
     /// adjustments never acquire an inferred item allocation.
     pub item_allocation: bool,
+}
+
+/// Independent accounting scope for one closing-rate selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FxCloseScope {
+    pub source_account: VId,
+    pub entity: Option<VId>,
+}
+
+/// All routed scopes with visible accounting activity through period end.
+/// A flat scope can still have offsetting open items. Its selected rate is
+/// checked before the native kernel determines whether any effects are due.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FxCloseInventory {
+    pub known_at: CommitSeq,
+    pub closing_date: DateDay,
+    pub base_unit: UnitId,
+    pub scopes: BTreeMap<FxCloseScope, UnitId>,
+}
+
+/// Discover closing-rate scopes from the authenticated journal. The route
+/// register identifies the accounts subject to this revaluation law.
+pub fn fx_close_inventory_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    period: &str,
+    at: CommitSeq,
+) -> Outcome<FxCloseInventory> {
+    let query = cx.query();
+    query
+        .checkpoint()
+        .map_err(fgdb::WriteTxnError::Interrupted)?;
+    query.with_restriction(|| {
+        if let Err(refusal) = authorize_source(db, book, capability, fa_policy::Observes::At(at))? {
+            return Ok(Err(refusal));
+        }
+        if at.0 == 0 || at > db.frontier()? {
+            return Ok(Err(changed(
+                "the FX close inventory lies outside the book's recorded history",
+            )));
+        }
+        history::verify_prefix(db, cx, book, at)?;
+        crate::migration::verify_run_visibility_at(db, book, at)?;
+        let (period, spec) = match period_and_book_at(db, book, period, at)? {
+            Ok(source) => source,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let closing_date = period.end.pred()?;
+        let mut inventory = FxCloseInventory {
+            known_at: at,
+            closing_date,
+            base_unit: spec.base_unit,
+            scopes: BTreeMap::new(),
+        };
+        let Some(routes) = fx_revaluation_routes_at(db, book, closing_date, at)? else {
+            return Ok(Ok(inventory));
+        };
+        let mut accounts = BTreeMap::new();
+        for (source, route) in &routes.routes {
+            accounts.insert(*source, *source);
+            accounts.insert(route.valuation_account, *source);
+        }
+        let mut scopes = BTreeSet::new();
+        let mut runs = BTreeMap::new();
+        for row in vertices_at(db, at)? {
+            query
+                .checkpoint()
+                .map_err(fgdb::WriteTxnError::Interrupted)?;
+            if !row.labels.contains(&label::ENTRY) {
+                continue;
+            }
+            let entry = crate::entry_storage::decode_at(db, &row, at)?;
+            if entry.proposal.book_id != book.book_id || entry.proposal.branch_id != Id128::TRUNK {
+                return Err(KernelError::Corrupt(
+                    "revaluation source belongs to another book or branch".into(),
+                ));
+            }
+            if entry.proposal.class == EntryClass::PENDING
+                || entry.proposal.class.is_control()
+                || entry.proposal.effective_date > closing_date
+                || !crate::migration::visible_at(db, &entry, at, &mut runs)?
+            {
+                continue;
+            }
+            for leg in &entry.proposal.legs {
+                if let Some(source_account) = accounts.get(&leg.account_ref) {
+                    let entity = match item_entity(&spec, leg) {
+                        Ok(entity) => entity,
+                        Err(refusal) => return Ok(Err(refusal)),
+                    };
+                    scopes.insert(FxCloseScope {
+                        source_account: *source_account,
+                        entity,
+                    });
+                }
+            }
+        }
+        let chart = crate::chart::read_at(db, book, at)?;
+        for scope in scopes {
+            let route = &routes.routes[&scope.source_account];
+            let accounts = match route_accounts(
+                &chart,
+                scope.source_account,
+                route,
+                spec.base_unit,
+                closing_date,
+            ) {
+                Ok(accounts) => accounts,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let UnitPolicy::Single(native_unit) = accounts[0].unit_policy else {
+                return Ok(Err(invalid("the source does not hold one currency")));
+            };
+            inventory.scopes.insert(scope, native_unit);
+        }
+        Ok(Ok(inventory))
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -234,8 +353,21 @@ pub(crate) fn authorize<V: Vfs + Clone>(
     book: &BookContext,
     capability: &Capability,
 ) -> Outcome<()> {
+    authorize_source(db, book, capability, fa_policy::Observes::Head)
+}
+
+fn authorize_source<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    capability: &Capability,
+    observes: fa_policy::Observes,
+) -> Outcome<()> {
+    let reach = Reach {
+        observes,
+        ..Reach::whole_book(true)
+    };
     if let Err(denial) = fa_policy::admit_read(capability, capability.holder(), book.book_id)
-        .and_then(|()| fa_policy::reach(capability, &Reach::whole_book(true), None))
+        .and_then(|()| fa_policy::reach(capability, &reach, None))
         .and_then(|()| {
             fa_policy::require(
                 capability,
@@ -355,6 +487,33 @@ fn selected_entity(spec: &BookSpec, entity: Option<VId>) -> Result<Option<VId>, 
             .first()
             .map(|entity| entity_value_vid(spec.book_id, &entity.code))),
     }
+}
+
+fn period_and_book_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    code: &str,
+    at: CommitSeq,
+) -> Outcome<(PeriodRow, BookSpec)> {
+    if !crate::period::verify_periods(db, book, Some(at))?.is_green() {
+        return Err(KernelError::Corrupt(
+            "revaluation requires period projections that reproduce their retained creation and transition history".into(),
+        ));
+    }
+    let period = match selected_period(db, book, code, at)? {
+        Ok(period) => period,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let root = db
+        .vertex_at(book_root(), at)?
+        .ok_or_else(|| KernelError::Corrupt("revaluation has no book root".into()))?;
+    let spec = BookSpec::decode(&bytes(&root, property::FA_PAYLOAD, "revaluation book")?)?;
+    if spec.book_id != book.book_id || spec.calendar != book.calendar {
+        return Err(KernelError::Corrupt(
+            "revaluation book context disagrees with the selected root".into(),
+        ));
+    }
+    Ok(Ok((period, spec)))
 }
 
 pub(crate) fn item_entity(spec: &BookSpec, leg: &LegPayload) -> Result<Option<VId>, Refusal> {
@@ -664,25 +823,11 @@ fn observe_using<V: Vfs + Clone>(
         None => history::verify_prefix(db, cx, book, at)?,
     };
     crate::migration::verify_run_visibility_at(db, book, at)?;
-    if !crate::period::verify_periods(db, book, Some(at))?.is_green() {
-        return Err(KernelError::Corrupt(
-            "revaluation requires period projections that reproduce their retained creation and transition history".into(),
-        ));
-    }
-    let period = match selected_period(db, book, &request.period, at)? {
-        Ok(period) => period,
+    let (period, spec) = match period_and_book_at(db, book, &request.period, at)? {
+        Ok(source) => source,
         Err(refusal) => return Ok(Err(refusal)),
     };
     let date = period.end.pred()?;
-    let root = db
-        .vertex_at(book_root(), at)?
-        .ok_or_else(|| KernelError::Corrupt("revaluation has no book root".into()))?;
-    let spec = BookSpec::decode(&bytes(&root, property::FA_PAYLOAD, "revaluation book")?)?;
-    if spec.book_id != book.book_id || spec.calendar != book.calendar {
-        return Err(KernelError::Corrupt(
-            "revaluation book context disagrees with the selected root".into(),
-        ));
-    }
     let entity = match selected_entity(&spec, request.entity) {
         Ok(entity) => entity,
         Err(refusal) => return Ok(Err(refusal)),

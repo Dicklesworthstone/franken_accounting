@@ -266,6 +266,27 @@ fn a_saved_recurring_plan_requires_independent_approval_then_lists_and_cancels_a
     assert_ne!(status, 0);
     assert_eq!(text(&unauthorized, "event"), "error");
     assert_eq!(head(&book), created_at);
+
+    ok(&book, &["period", "create", "--fiscal-year", "2026"]);
+    ok(&book, &["period", "open", "FY2026-P01"]);
+    let keys = fa::BookKeys::load(&book.join("book.keys")).unwrap();
+    let open = || fa::Book::open_dir(&book, keys.clone(), fa::Entropy::production()).unwrap();
+    {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
+        let witness = fa_policy::Capability::embedded(fgdb_types::VId(7), &["witness"]).unwrap();
+        let tick = fa_time::UtcInstant::parse("2026-01-31T12:00:00Z").unwrap();
+        runtime
+            .block_on(open().record_tick(&cx, tick.unix_ns(), true, &witness))
+            .unwrap()
+            .unwrap();
+    }
+    let swept = ok(&book, &["sweep", "now"]);
+    assert_eq!(integer(&swept, "recurring_posted"), 1);
+    let executed_at = head(&book);
+
     let cancelled = ok(
         &book,
         &[
@@ -298,6 +319,62 @@ fn a_saved_recurring_plan_requires_independent_approval_then_lists_and_cancels_a
     let schedules = get(&listed, "schedules").as_arr().unwrap();
     assert_eq!(integer(&schedules[0], "cancelled_at"), cancelled_at);
     assert_eq!(get(&schedules[0], "next_date"), &Json::Null);
-    assert_eq!(integer(&schedules[0], "next_index"), 0);
+    assert_eq!(integer(&schedules[0], "next_index"), 1);
     assert_eq!(std::fs::read(&plan_file).unwrap(), bytes);
+
+    open().compact_storage().unwrap();
+    let before_reads = head(&book);
+    let at = |prefix: i128| {
+        let answer = ok(
+            &book,
+            &[
+                "schedule",
+                "recurring",
+                "list",
+                "--as-known-at",
+                &prefix.to_string(),
+            ],
+        );
+        assert_eq!(integer(get(&answer, "coordinate"), "known_at"), prefix);
+        answer
+    };
+    assert!(
+        get(&at(before_create), "schedules")
+            .as_arr()
+            .unwrap()
+            .is_empty()
+    );
+    let original = at(created_at);
+    let row = &get(&original, "schedules").as_arr().unwrap()[0];
+    assert_eq!(integer(row, "next_index"), 0);
+    assert_eq!(text(row, "next_date"), "2026-01-31");
+    assert_eq!(get(row, "cancelled_at"), &Json::Null);
+    let executed = at(executed_at);
+    let row = &get(&executed, "schedules").as_arr().unwrap()[0];
+    assert_eq!(integer(row, "next_index"), 1);
+    assert_eq!(text(row, "next_date"), "2026-02-28");
+    assert_eq!(get(row, "cancelled_at"), &Json::Null);
+    let after = at(cancelled_at);
+    let row = &get(&after, "schedules").as_arr().unwrap()[0];
+    assert_eq!(integer(row, "cancelled_at"), cancelled_at);
+    assert_eq!(get(row, "next_date"), &Json::Null);
+    assert_eq!(
+        get(&ok(&book, &["schedule", "recurring", "list"]), "schedules"),
+        get(&after, "schedules")
+    );
+    assert_eq!(
+        run(
+            &book,
+            &[
+                "schedule",
+                "recurring",
+                "list",
+                "--as-known-at",
+                &(before_reads + 1).to_string(),
+            ]
+        )
+        .0,
+        2
+    );
+    assert_eq!(head(&book), before_reads, "direct reads publish nothing");
 }

@@ -377,6 +377,28 @@ fn start_portfolio(f: &Fixture, name: &str, manifests: &[&str]) -> Json {
     )
 }
 
+fn discover_portfolio(f: &Fixture, name: &str, at: i128) -> (i32, Json) {
+    run(
+        &f.book,
+        &[
+            "close",
+            "start",
+            "--run",
+            name,
+            "--period",
+            PERIOD,
+            "--as-known-at",
+            &at.to_string(),
+            "--tasks",
+            r#"[{"id":"bank","verify_bank_instrument_coverage":true},{"id":"finish","depends_on":["bank"],"transition":"close"}]"#,
+            "--as",
+            CONTROLLER,
+            "--grant",
+            "reconcile",
+        ],
+    )
+}
+
 fn portfolio_final_plan(f: &Fixture, key: &str) -> String {
     let plan = f.dir.join(format!("{key}.plan")).display().to_string();
     ok(
@@ -463,13 +485,17 @@ fn close_bank_portfolio_requires_every_registered_instrument_and_renders_complet
         .iter()
         .map(|oid| oid.as_str().unwrap())
         .collect();
-    let opened = start_portfolio(&f, "march-cash", &manifests);
+    let (exit, opened) = discover_portfolio(&f, "march-cash", discovery_at);
+    assert_eq!(exit, 0, "{}", opened.render());
     let bank = bank_task(data(&opened).get("run").unwrap());
     assert_eq!(text(bank, "kind"), "verify-bank-instrument-coverage");
     let mut expected = vec![Json::Str(payroll.clone()), Json::Str(operating.clone())];
     expected.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
     assert_eq!(rows(bank, "bank_manifest_oids"), expected);
     let before = head(&f.book);
+    let explicit_retry = start_portfolio(&f, "march-cash", &manifests);
+    assert_eq!(data(&explicit_retry), data(&opened));
+    assert_eq!(head(&f.book), before);
     let (denied, _) = run(&f.book, &["close", "dry-run", "--run", "march-cash"]);
     assert_eq!(
         denied, 7,
@@ -625,6 +651,12 @@ fn close_bank_discovery_preserves_the_prefix_and_refuses_ambiguous_coverage() {
     let (exit, ambiguous) = discover(current);
     assert_eq!(exit, 6, "{ambiguous:?}");
     assert!(text(data(&ambiguous), "message").contains("competing reconciliation manifests"));
+    let (exit, graph_refusal) = discover_portfolio(&f, "ambiguous-bank-graph", current);
+    assert_eq!(exit, 6, "{}", graph_refusal.render());
+    assert_eq!(
+        text(data(&graph_refusal), "message"),
+        text(data(&ambiguous), "message")
+    );
     assert_eq!(discover(discovered_at), (0, original));
     assert_eq!(head(&f.book), current);
 }

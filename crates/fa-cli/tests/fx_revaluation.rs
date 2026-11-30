@@ -194,6 +194,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_entities(&[])
+    }
+
+    fn with_entities(entities: &[&str]) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = loop {
             let dir = std::env::temp_dir().join(format!(
@@ -208,7 +212,11 @@ impl Fixture {
             }
         };
         let book = dir.join("book");
-        ok(&book, &["book", "create", "--name", "Retained FX closing"]);
+        let mut create = vec!["book", "create", "--name", "Retained FX closing"];
+        for entity in entities {
+            create.extend(["--entity", entity]);
+        }
+        ok(&book, &create);
         let chart = dir.join("chart.json");
         std::fs::write(&chart, r#"{"accounts":[
             {"code":"1200","name":"EUR Receivable","type":"Asset","unit":"EUR"},
@@ -300,6 +308,16 @@ impl Fixture {
     }
 
     fn post_source(&self, key: &str, liability: bool, amount: &str) -> Json {
+        self.post_source_for(key, liability, amount, None)
+    }
+
+    fn post_source_for(
+        &self,
+        key: &str,
+        liability: bool,
+        amount: &str,
+        entity: Option<&str>,
+    ) -> Json {
         let rate = self.rate(key, "spot_close", "2026-01-05", 11, "HalfEven");
         let oid = text(data(&rate), "oid");
         let (debit, credit) = if liability {
@@ -307,9 +325,10 @@ impl Fixture {
         } else {
             ("1200", "4000")
         };
+        let entity = entity.map_or(String::new(), |entity| format!(",\"entity\":\"{entity}\""));
         let path = self.file(
             &format!("{key}.json"),
-            &format!(r#"{{"effective_date":"2026-01-05","idempotency_key":"{key}","legs":[{{"side":"debit","account":"{debit}","amount":"{amount} EUR"}},{{"side":"credit","account":"{credit}","amount":"{amount} EUR"}}],"fx":{{"law":"SpotClose","rates":["D:{oid}"]}}}}"#),
+            &format!(r#"{{"effective_date":"2026-01-05","idempotency_key":"{key}","legs":[{{"side":"debit","account":"{debit}","amount":"{amount} EUR"{entity}}},{{"side":"credit","account":"{credit}","amount":"{amount} EUR"{entity}}}],"fx":{{"law":"SpotClose","rates":["D:{oid}"]}}}}"#),
         );
         ok(
             &self.book,
@@ -400,6 +419,109 @@ impl Fixture {
             .unwrap()
             .0
     }
+}
+
+#[test]
+fn close_fx_rates_require_every_account_and_entity_at_one_recorded_prefix() {
+    let f = Fixture::with_entities(&["A:Alpha", "B:Beta"]);
+    f.post_source_for("asset-a", false, "100.00", Some("A"));
+    f.post_source_for("asset-b", false, "75.00", Some("B"));
+    f.post_source_for("liability-a", true, "50.00", Some("A"));
+    let spot = f.rate("wrong-purpose", "spot_close", "2026-01-31", 12, "HalfEven");
+    let rate_unchanged = f.closing_rate(11);
+    let rate_changed = f.closing_rate(12);
+    let at = head(&f.book).to_string();
+    let request = [
+        "close",
+        "fx-rates",
+        "--period",
+        PERIOD,
+        "--as-known-at",
+        &at,
+    ];
+    let inventory = ok(&f.book, &request);
+    assert_eq!(text(&inventory, "event"), "close_fx_rates");
+    assert_eq!(data(&inventory).get("prepared"), Some(&Json::Bool(false)));
+    assert_eq!(text(data(&inventory), "closing_date"), "2026-01-31");
+    let scopes = rows(data(&inventory), "scopes");
+    assert_eq!(scopes.len(), 3);
+    let assets: Vec<_> = scopes
+        .iter()
+        .filter(|row| text(row, "account") == "1200")
+        .collect();
+    assert_eq!(assets.len(), 2);
+    assert_ne!(text(assets[0], "entity"), text(assets[1], "entity"));
+    assert!(scopes.iter().all(|row| {
+        text(row, "unit") == "EUR" && row.get("rate_document") == Some(&Json::Null)
+    }));
+    let rate_binding = |row: &Json, rate: &Json| {
+        format!(
+            "{}/{}=D:{}",
+            text(row, "account_vid"),
+            text(row, "entity"),
+            text(data(rate), "oid")
+        )
+    };
+    let selections: Vec<_> = scopes
+        .iter()
+        .map(|row| {
+            let rate = if row == assets[0] {
+                &rate_unchanged
+            } else {
+                &rate_changed
+            };
+            rate_binding(row, rate)
+        })
+        .collect();
+    let prepare = |bindings: &[&str]| {
+        let mut args = request.to_vec();
+        for binding in bindings {
+            args.extend(["--rate-binding", binding]);
+        }
+        run(&f.book, &args, None)
+    };
+    let sorted: Vec<_> = selections.iter().map(String::as_str).collect();
+    let (status, prepared) = prepare(&sorted);
+    assert_eq!(status, 0, "{}", prepared.render());
+    assert_eq!(data(&prepared).get("prepared"), Some(&Json::Bool(true)));
+    let results = rows(data(&prepared), "scopes");
+    assert_eq!(results.len(), scopes.len());
+    for (row, expected) in results.iter().zip(scopes) {
+        assert_eq!(text(row, "account_vid"), text(expected, "account_vid"));
+        assert_eq!(text(row, "entity"), text(expected, "entity"));
+        assert_eq!(text(row, "source_digest").len(), 64);
+    }
+    assert_eq!(
+        results
+            .iter()
+            .filter(|row| row.get("noop") == Some(&Json::Bool(true)))
+            .count(),
+        1
+    );
+    let payable = results
+        .iter()
+        .find(|row| text(row, "account") == "2200")
+        .unwrap();
+    assert_eq!(text(payable, "delta"), "-5.00 USD");
+    assert_eq!(prepare(&[sorted[0], sorted[1]]).0, 2);
+    assert_eq!(prepare(&[sorted[0], sorted[0], sorted[2]]).0, 2);
+    let surplus = format!("{:032x}=D:{}", 1, text(data(&rate_changed), "oid"));
+    assert_eq!(prepare(&[sorted[0], sorted[1], sorted[2], &surplus]).0, 2);
+    assert_eq!(
+        prepare(&[&rate_binding(&scopes[0], &spot), sorted[1], sorted[2]]).0,
+        2
+    );
+
+    let late_rate = f.closing_rate(13);
+    f.post_source_for("late-asset-b", false, "1.00", Some("B"));
+    let before = head(&f.book);
+    let (status, refused) = prepare(&[&rate_binding(&scopes[0], &late_rate), sorted[1], sorted[2]]);
+    assert_eq!(status, 3, "{}", refused.render());
+    assert_eq!(text(data(&refused), "refusal_id"), code::EVIDENCE_UNKNOWN);
+    let (status, replayed) = prepare(&[sorted[2], sorted[1], sorted[0]]);
+    assert_eq!(status, 0, "{}", replayed.render());
+    assert_eq!(data(&replayed), data(&prepared));
+    assert_eq!(head(&f.book), before);
 }
 
 #[test]

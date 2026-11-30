@@ -337,8 +337,9 @@ pub use fx::{
     PreparedFxSettlementGroup, PrepaymentApplication,
 };
 pub use fx_revaluation::{
-    FxRevaluationRequest, FxRevaluationRoute, FxRevaluationRoutes, FxRevaluationRoutesRecorded,
-    FxRevaluationRoutesRequest, PreparedFxRevaluation,
+    FxCloseInventory, FxCloseRateBinding, FxCloseScope, FxRevaluationRequest, FxRevaluationRoute,
+    FxRevaluationRoutes, FxRevaluationRoutesRecorded, FxRevaluationRoutesRequest,
+    PreparedFxRevaluation,
 };
 pub use fx_translation::{
     CtaRecyclingPlanSpec, CtaRollForwardSchedule, EquityLayerSpec, FxRemeasurementOutcome,

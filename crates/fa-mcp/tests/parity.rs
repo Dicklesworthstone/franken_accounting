@@ -1268,6 +1268,73 @@ fn every_advertised_tool_is_named_by_a_bound_rule() {
 }
 
 #[test]
+fn close_fx_rate_bindings_lower_typed_scopes_under_read_and_post() {
+    let (mcp, reg) = embedded();
+    let tool = mcp.tool_for("close", Some("fx-rates")).unwrap();
+    let left = format!("{:032x}/{:032x}=D:{}", 1, 2, "ab".repeat(32));
+    let right = format!("{:032x}/{:032x}=D:{}", 1, 3, "cd".repeat(32));
+    let invocation = tool
+        .invocation(
+            &mcp,
+            reg,
+            &json!({
+                "period": "FY2026-P03",
+                "as_known_at": "17",
+                "rate_binding": [&left, &right],
+            }),
+        )
+        .unwrap();
+    assert_eq!(tool.wire_name(), "fa_draft_close_fx_rates");
+    assert!(invocation.stdin.is_none());
+    let parsed =
+        fa_cli::args::parse(&invocation.argv, &reg.value_flags(), &reg.switches()).unwrap();
+    assert_eq!(parsed.positional, ["close", "fx-rates"]);
+    assert_eq!(parsed.flag("--as-known-at"), Some("17"));
+    assert_eq!(
+        parsed.flag_all("--rate-binding"),
+        [left.as_str(), right.as_str()]
+    );
+    assert_eq!(
+        fa_cli::cli::bound_command_ops("close", &parsed)
+            .unwrap()
+            .iter()
+            .map(|op| op.name())
+            .collect::<Vec<_>>(),
+        ["read", "post"]
+    );
+}
+
+#[test]
+fn recurring_list_lowers_the_recorded_selector_with_read_authority() {
+    let (mcp, reg) = embedded();
+    let tool = mcp.tool_for("schedule", Some("recurring")).unwrap();
+    let arguments = json!({"action": "list", "as_known_at": "17"});
+    let invocation = tool.invocation(&mcp, reg, &arguments).unwrap();
+    assert_eq!(
+        invocation.argv,
+        [
+            "schedule",
+            "recurring",
+            "list",
+            "--as-known-at",
+            "17",
+            "--json"
+        ]
+    );
+    assert!(invocation.stdin.is_none());
+    let parsed =
+        fa_cli::args::parse(&invocation.argv, &reg.value_flags(), &reg.switches()).unwrap();
+    assert_eq!(
+        fa_cli::cli::bound_command_ops("schedule", &parsed)
+            .unwrap()
+            .iter()
+            .map(|op| op.name())
+            .collect::<Vec<_>>(),
+        ["read"]
+    );
+}
+
+#[test]
 fn functional_statement_mcp_preserves_basis_comparatives_and_certificate_authority() {
     let (mcp, reg) = embedded();
     let tool = mcp.tool_for("statement", None).unwrap();

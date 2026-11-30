@@ -87,13 +87,14 @@ pub(crate) fn close_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         "dry-run" => draft_review::discover_assets(ctx, args),
         "stage-assets" => draft_review::stage_assets(ctx, args),
         "stage-fx" => crate::fx_revaluation::stage(ctx, args),
+        "fx-rates" => crate::fx_revaluation::closing_rates(ctx, args),
         "bank-coverage" => bank_coverage(ctx, args),
         "start" => run::start(ctx, args),
         "status" => run::status(ctx, args),
         "step" => run::step(ctx, args),
         "run" => run::execute(ctx, args),
         _ => Err(usage(
-            "close has map, routes, year-end, dry-run, stage-assets, stage-fx, bank-coverage, start, status, step and run subcommands",
+            "close has map, routes, year-end, dry-run, stage-assets, stage-fx, fx-rates, bank-coverage, start, status, step and run subcommands",
             EXAMPLE,
         )),
     }
