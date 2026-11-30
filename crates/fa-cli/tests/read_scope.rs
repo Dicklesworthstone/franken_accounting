@@ -2853,39 +2853,18 @@ fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_le
         )
     };
 
-    // Issue a dry-run-only Human producer, a dry-run-only Agent producer, a
-    // read-only Agent token, a period-scoped reader, a pinned reader, and a
-    // pinned verifier. (An Agent with explicit `read, produce` and WITHOUT
-    // `--requires-dry-run` is allowed to retain metadata-only certificates per
-    // `AsyncBook::retain_certificate`, while `--requires-dry-run` or missing
-    // `produce` must refuse pre-stamp with FA-REF-011 and zero host writes.)
+    // Issue a dry-run-only Human producer, a read-only Agent token, a
+    // period-scoped reader, a pinned reader, and a pinned verifier. (An Agent
+    // with explicit `read, produce` is allowed to retain metadata-only
+    // certificates per `AsyncBook::retain_certificate`, and the capability
+    // codec forbids an explicit `--requires-dry-run` on the Agent profile;
+    // Human `--requires-dry-run` and Agent missing `produce` must both refuse
+    // pre-stamp with FA-REF-011 and zero host writes.)
     let (dry_run_producer, _) = f.issue_ops(
         "w27-dry-run-producer",
         &["read", "produce"],
         &["--requires-dry-run"],
     );
-    let agent_dry_run_token = "w27-agent-dry-run.token".to_string();
-    f.ok(&[
-        "capability",
-        "issue",
-        "--holder",
-        "w27-agent-dry-run",
-        "--profile",
-        "agent",
-        "--op",
-        "read",
-        "--grant",
-        "read",
-        "--op",
-        "produce",
-        "--grant",
-        "produce",
-        "--grant",
-        "issue_capability",
-        "--requires-dry-run",
-        "--out",
-        &agent_dry_run_token,
-    ]);
     let agent_read_only_token = "w27-agent-read-only.token".to_string();
     f.ok(&[
         "capability",
@@ -2918,10 +2897,10 @@ fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_le
         "fixture head ({settled}) must exceed pin ({pin}) to test HEAD leak"
     );
 
-    // 1. Direct-write certification gates: `--requires-dry-run` (Human or
-    // Agent) and read-only Agent capabilities must refuse pre-stamp (exit 7,
-    // `book: null`, `coordinate: null`, zero AccessEvents) and never write
-    // `--render --out`, `--csv-out`, or `--certificate-out`.
+    // 1. Direct-write certification gates: Human `--requires-dry-run` and
+    // read-only Agent capabilities must refuse pre-stamp (exit 7, `book: null`,
+    // `coordinate: null`, zero AccessEvents) and never write `--render --out`,
+    // `--csv-out`, or `--certificate-out`.
     let certify_cases: Vec<(&str, &str, Vec<&str>, Option<&str>, &str)> = vec![
         (
             "tb --render --certify dry-run",
@@ -2940,8 +2919,8 @@ fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_le
             "FA-REF-011",
         ),
         (
-            "tb --render --certify agent dry-run",
-            &agent_dry_run_token,
+            "tb --render --certify agent read-only",
+            &agent_read_only_token,
             vec![
                 "tb",
                 "--period",
@@ -2994,8 +2973,8 @@ fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_le
             "FA-REF-011",
         ),
         (
-            "statement diff --certify agent dry-run",
-            &agent_dry_run_token,
+            "statement diff --certify dry-run",
+            &dry_run_producer,
             vec![
                 "statement",
                 "diff",
@@ -3024,8 +3003,8 @@ fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_le
             "FA-REF-011",
         ),
         (
-            "open-items --csv-out --certify agent dry-run",
-            &agent_dry_run_token,
+            "open-items --csv-out --certify dry-run",
+            &dry_run_producer,
             vec![
                 "open-items",
                 "--account",
@@ -3052,8 +3031,8 @@ fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_le
             "FA-REF-011",
         ),
         (
-            "gl detail --certify agent dry-run",
-            &agent_dry_run_token,
+            "gl detail --certify dry-run",
+            &dry_run_producer,
             vec![
                 "gl",
                 "detail",
@@ -3069,8 +3048,8 @@ fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_le
             "FA-REF-011",
         ),
         (
-            "procedure run --certify agent dry-run",
-            &agent_dry_run_token,
+            "procedure run --certify dry-run",
+            &dry_run_producer,
             vec!["procedure", "run", "jet.round_amounts", "--certify"],
             None,
             "FA-REF-011",

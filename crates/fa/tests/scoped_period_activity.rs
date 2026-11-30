@@ -26,11 +26,11 @@ use fa::{
 };
 use fa_journal::{AccountSpec, BookSpec, Document, PostRequest, UnitPolicy};
 use fa_model::{
-    AccountType, EntryClass, EntryOrigin, EntryPayload, EvidenceRef, Id128, LegPayload, Oid,
-    PendingKind, PendingSpec, account_vid,
+    AccountType, ControlPayload, Disposition, EntryClass, EntryOrigin, EntryPayload, EvidenceRef,
+    Id128, LegPayload, Oid, Pending, account_vid,
 };
 use fa_money::{Amount, Side, UnitId, UnitRegistry};
-use fa_policy::{Profile, ResolutionKind};
+use fa_policy::{CapabilityError, Op, Profile, possession_digest};
 use fa_reference::read_scope::{ScopedEntry, ScopedLeg, fold_scoped_period_activity};
 use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fgdb::MemVfs;
@@ -275,7 +275,8 @@ impl ScopedHarness {
             ))
             .unwrap()
             .unwrap();
-        (committed.vid, committed.entry_digest)
+        let entry = committed.entry_ref();
+        (entry.vid, entry.entry_digest)
     }
 
     fn post_pending(
@@ -313,11 +314,10 @@ impl ScopedHarness {
             session_ref: None,
             evidence: self.evidence.clone(),
             supersession: Vec::new(),
-            pending: Some(PendingSpec {
-                kind: PendingKind::HOLD,
-                expires_at: None,
+            pending: Some(Pending {
+                timeout_ns: None,
                 resolution_of: None,
-                resolution_kind: None,
+                disposition: None,
             }),
             external_ids: Vec::new(),
             tags: Vec::new(),
@@ -336,7 +336,8 @@ impl ScopedHarness {
             ))
             .unwrap()
             .unwrap();
-        (committed.vid, committed.entry_digest)
+        let entry = committed.entry_ref();
+        (entry.vid, entry.entry_digest)
     }
 
     fn resolve_pending(&mut self, date: DateDay, key: &[u8], pending: (VId, [u8; 32])) {
@@ -352,7 +353,7 @@ impl ScopedHarness {
             effective_period: None,
             unit_totals: Vec::new(),
             legs: Vec::new(),
-            control: None,
+            control: Some(ControlPayload::ReservationRelease),
             base_totals: None,
             idempotency_key: key.to_vec(),
             origin: EntryOrigin::Intent {
@@ -363,14 +364,13 @@ impl ScopedHarness {
             session_ref: None,
             evidence: self.evidence.clone(),
             supersession: Vec::new(),
-            pending: Some(PendingSpec {
-                kind: PendingKind::HOLD,
-                expires_at: None,
+            pending: Some(Pending {
+                timeout_ns: None,
                 resolution_of: Some(fa_model::EntryRef {
                     vid: pending.0,
                     entry_digest: pending.1,
                 }),
-                resolution_kind: Some(ResolutionKind::VOID),
+                disposition: Some(Disposition::Voids),
             }),
             external_ids: Vec::new(),
             tags: Vec::new(),
@@ -401,12 +401,19 @@ impl ScopedHarness {
         requires_dry_run: bool,
     ) -> Capability {
         let cx = self.cx();
-        let mut cap = Capability::for_profile(holder, profile, ops)
+        let granted: Vec<_> = ops
+            .iter()
+            .map(|name| Op::from_name(name).unwrap())
+            .collect();
+        let mut secret = [0; 32];
+        secret[..16].copy_from_slice(&holder.0.to_le_bytes());
+        let mut cap = Capability::new(holder, profile, &granted, OWNER)
             .unwrap()
             .for_books(&[self.book.context().book_id])
             .unwrap()
             .for_accounts(roots)
-            .unwrap();
+            .unwrap()
+            .holder_bound(possession_digest(&secret));
         if let Some(periods) = periods {
             cap = cap.for_periods(periods).unwrap();
         }
@@ -414,15 +421,20 @@ impl ScopedHarness {
             cap = cap.known_at_most(pin);
         }
         if requires_dry_run {
-            cap = cap.require_dry_run();
+            cap = cap.with_requires_dry_run();
         }
         let mut grant_ops: Vec<&str> = ops.to_vec();
         grant_ops.push("issue_capability");
+        let key = cap.commitment().unwrap();
         self.runtime
-            .block_on(
-                self.book
-                    .issue_capability(&cx, OWNER, &owner_cap(&grant_ops), &cap),
-            )
+            .block_on(self.book.issue_capability(
+                &cx,
+                owner_cap(&grant_ops),
+                cap.clone(),
+                ymd(3, 1),
+                &key,
+                "Issue scoped period-activity capability",
+            ))
             .unwrap()
             .unwrap();
         cap
@@ -855,10 +867,8 @@ fn scoped_period_activity_folds_visible_legs_without_disclosing_full_entry() {
         "tampered scope_commitment must be refused"
     );
 
-    // (e) Capabilities lacking `produce` or carrying `requires_dry_run` (Human
-    // or Agent) cannot certify/retain directly; an Agent with explicit `read`
-    // and `produce` (without `requires_dry_run`) MAY certify/retain metadata
-    // certificates (matching `AsyncBook::retain_certificate`).
+    // (e) Certification requires Produce and refuses an explicit dry-run
+    // caveat. Agent metadata production uses the canonical Agent profile.
     let agent_read_only = h.issue_subtree_token(
         VId(46),
         Profile::Agent,
@@ -875,22 +885,6 @@ fn scoped_period_activity_folds_visible_legs_without_disclosing_full_entry() {
         .unwrap_err();
     assert_eq!(agent_ro_err.code, "FA-REF-011");
 
-    let agent_dry_run = h.issue_subtree_token(
-        VId(50),
-        Profile::Agent,
-        &["read", "produce"],
-        &["1000"],
-        Some(&["FY2026-P03"]),
-        None,
-        true,
-    );
-    let agent_dry_err = h
-        .book
-        .certify_scoped_period_activity(&h.cx(), VId(50), &agent_dry_run, &periods, None)
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(agent_dry_err.code, "FA-REF-011");
-
     let dry_run_cap = h.issue_subtree_token(
         VId(47),
         Profile::Human,
@@ -906,6 +900,17 @@ fn scoped_period_activity_folds_visible_legs_without_disclosing_full_entry() {
         .unwrap()
         .unwrap_err();
     assert_eq!(dry_err.code, "FA-REF-011");
+
+    // The capability codec rejects an explicit dry-run tag on the Agent
+    // profile before such a capability can reach the scoped read path.
+    let mut redundant_agent_caveat = dry_run_cap.canonical_bytes().unwrap();
+    let profile_offset = size_of::<u16>() + size_of::<u128>();
+    assert_eq!(redundant_agent_caveat[profile_offset], Profile::Human.tag());
+    redundant_agent_caveat[profile_offset] = Profile::Agent.tag();
+    assert!(matches!(
+        Capability::decode(&redundant_agent_caveat),
+        Err(CapabilityError::BadRequiresDryRun)
+    ));
 
     let agent_producer = h.issue_subtree_token(
         VId(51),
