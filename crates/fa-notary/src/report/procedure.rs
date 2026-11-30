@@ -30,6 +30,7 @@ const PREPARERS: &[(&str, i128, i128)] = &[
 const SUSPENSE: &[(&str, i128, i128)] = &[("max_age_days", 0, u32::MAX as i128)];
 const INVENTORY: &[(&str, i128, i128)] = &[("stale_days", 1, u32::MAX as i128)];
 const BALANCE_SHEET: &[(&str, i128, i128)] = &[("fair_value_haircut_bps", 0, 10_000)];
+const CASH_FLOW: &[(&str, i128, i128)] = &[("horizon_days", 1, i32::MAX as i128)];
 const INVESTOR_COHORT: &[(&str, i128, i128)] = &[("cohort_window_days", 1, u32::MAX as i128)];
 const MANUAL_RULE: &[(&str, i128, i128)] = &[
     ("min_account_entries", 0, u32::MAX as i128),
@@ -91,6 +92,7 @@ const BENFORD: &[(&str, i128, i128)] = &[
 /// Parameters must be explicit, unique and lexically ordered. JET
 /// round-amount/period-end v2, suspense/inventory-aging and balance-sheet solvency
 /// v3, declared intercompany v3, and net-investment v5 accept an optional cutoff;
+/// unscheduled cash-flow solvency v6 does as well.
 /// expense-capitalization v2
 /// uses its complete all-date population.
 /// Tracing v2 requires a claim date and canonical account/source handles. This
@@ -112,6 +114,7 @@ pub fn profile(
         ("jet.suspense_aging", 3) => ("FA-EVID-L28", SUSPENSE),
         ("aging.inventory", 3) => ("FA-EVID-L49", INVENTORY),
         ("solvency.balance_sheet_test", 3) => ("FA-EVID-L52", BALANCE_SHEET),
+        ("solvency.cash_flow_test", 6) => ("FA-EVID-L53", CASH_FLOW),
         ("expense.capitalization", 2) => ("FA-EVID-L48", &[][..]),
         ("recon.intercompany", 3) => ("FA-EVID-L41", &[][..]),
         ("ponzi.net_investment", 5) => ("FA-EVID-L56", INVESTOR_COHORT),
@@ -157,6 +160,7 @@ pub fn profile(
             && !(id == "recon.intercompany" && version == 3)
             && !(version == 3 && matches!(id, "aging.inventory" | "solvency.balance_sheet_test"))
             && !(id == "ponzi.net_investment" && version == 5)
+            && !(id == "solvency.cash_flow_test" && version == 6)
             && !(version == 2 && matches!(id, "jet.round_amounts" | "jet.period_end_timing")))
         || parameters.len() != bounds.len()
         || !parameters
@@ -203,6 +207,51 @@ mod tests {
     use super::*;
 
     type ProfileCase<'a> = (&'a str, u16, &'a [(&'a str, i128)], &'a str);
+
+    #[test]
+    fn cash_flow_profile_requires_v6_and_its_exact_positive_horizon() {
+        for cutoff in [None, Some(i32::MIN), Some(i32::MAX)] {
+            assert_eq!(
+                profile(
+                    "solvency.cash_flow_test",
+                    6,
+                    cutoff,
+                    &[("horizon_days", 30)],
+                    &[]
+                ),
+                Some("FA-EVID-L53")
+            );
+        }
+        for (version, days) in [
+            (5, 30),
+            (7, 30),
+            (6, 0),
+            (6, -1),
+            (6, i128::from(i32::MAX) + 1),
+        ] {
+            assert_eq!(
+                profile(
+                    "solvency.cash_flow_test",
+                    version,
+                    None,
+                    &[("horizon_days", days)],
+                    &[]
+                ),
+                None
+            );
+        }
+        assert_eq!(profile("solvency.cash_flow_test", 6, None, &[], &[]), None);
+        assert_eq!(
+            profile(
+                "solvency.cash_flow_test",
+                6,
+                None,
+                &[("horizon_days", 30)],
+                &[("account", "00000000000000000000000000000001")]
+            ),
+            None
+        );
+    }
 
     #[test]
     fn declared_intercompany_transport_requires_exact_v3_and_whole_book_scope() {

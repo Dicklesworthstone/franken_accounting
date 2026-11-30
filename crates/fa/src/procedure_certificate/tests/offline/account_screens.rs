@@ -309,6 +309,190 @@ fn solvency_request(f: &Fixture, through: Option<u8>, haircut: u32) -> Procedure
 }
 
 #[test]
+fn cash_flow_solvency_portably_replays_overdrafts_liability_cells_and_effective_history() {
+    let mut f = Fixture::new(245);
+    f.assign_role("1000", "cash");
+    f.assign_role("1010", "cash");
+    liability_account(&mut f, "2000");
+    liability_account(&mut f, "2010");
+    let empty = f.certify(&request(&f, "solvency.cash_flow_test", None));
+    assert!(empty.report.findings.is_empty());
+    f.post(1, "3000", "1000", 10_000, false);
+    f.post(2, "1010", "6000", 8_000, false);
+    let (debt, _) = f.post(3, "2000", "6000", 40_000, false);
+    f.post(4, "3000", "2010", 50_000, false);
+    let before = f.certify(&request(&f, "solvency.cash_flow_test", Some(30)));
+    assert_eq!(before.report.findings.len(), 1);
+    assert_eq!(before.report.findings[0].statistic.value, 38_000);
+    assert_eq!(before.report.findings[0].statistic.population, 4);
+    assert!(
+        before.report.findings[0]
+            .narrative
+            .contains("liquid_cash=2000, book_liabilities=40000")
+    );
+    reverse(&mut f, debt, b"liquidity-future-reversal", 31);
+    let unchanged = f.certify(&request(&f, "solvency.cash_flow_test", Some(30)));
+    assert_eq!(unchanged.report.findings, before.report.findings);
+    let after = f.certify(&request(&f, "solvency.cash_flow_test", Some(31)));
+    assert!(after.report.findings.is_empty());
+    let latest = f.certify(&request(&f, "solvency.cash_flow_test", None));
+    assert!(latest.report.findings.is_empty());
+    unassign_role(&mut f, "1000", "cash");
+    unassign_role(&mut f, "1010", "cash");
+    let key = f.book.checkpoint_public_key();
+    let artifacts: Vec<_> = [empty, before, unchanged, after, latest]
+        .into_iter()
+        .map(|certified| {
+            let produced = produce(&mut f, &certified.certificate);
+            (certified, produced)
+        })
+        .collect();
+    drop(f);
+    for (certified, produced) in artifacts {
+        let verified = verify(&produced, &certified.certificate, key);
+        let procedure = verified.procedure.unwrap();
+        assert_eq!(procedure.version, 6);
+        assert_eq!(
+            procedure.parameters,
+            VerifiedProcedureParameters::CashFlowSolvency { horizon_days: 30 }
+        );
+        assert_eq!(decode_run(&verified.output).unwrap(), certified.report);
+        for finding in procedure.findings {
+            assert!(matches!(
+                finding.statistic,
+                VerifiedProcedureStatistic::CashFlowShortfall {
+                    amount: 38_000,
+                    entity: None,
+                    ..
+                }
+            ));
+        }
+    }
+}
+
+#[test]
+fn portable_cash_flow_keeps_each_legal_entitys_liquidity_and_citations_separate() {
+    let usd = UnitRegistry::embedded().unwrap().lookup("USD").unwrap();
+    let mut f = Fixture::with_entities(
+        246,
+        ["ALPHA", "BETA"]
+            .map(|code| fa_journal::genesis::LegalEntitySpec {
+                code: code.into(),
+                name: code.into(),
+                functional_unit: usd,
+            })
+            .to_vec(),
+    );
+    f.assign_role("1000", "cash");
+    liability_account(&mut f, "2000");
+    let (source, _) = f.post(1, "3000", "1000", 1, false);
+    reverse(&mut f, source, b"retire-template-amount", 1);
+    let mut ids = Vec::new();
+    for (key, entity, from, to, amount) in [
+        ("a-cash", "ALPHA", "3000", "1000", 10_000),
+        ("a-debt", "ALPHA", "2000", "6000", 40_000),
+        ("b-cash", "BETA", "3000", "1000", 50_000),
+        ("b-debit-liability", "BETA", "3000", "2000", 50_000),
+    ] {
+        let mut proposal = template(&f, source, key.as_bytes(), 2);
+        let entity = fa_model::entity_value_vid(f.book.context().book_id, entity);
+        proposal.legs = vec![
+            LegPayload::simple(Side::Credit, f.id(from), Amount::new(usd, amount)),
+            LegPayload::simple(Side::Debit, f.id(to), Amount::new(usd, amount)),
+        ];
+        for leg in &mut proposal.legs {
+            leg.dimension_set
+                .push((fa_model::LEGAL_ENTITY_DIMENSION, entity));
+        }
+        proposal.unit_totals = EntryPayload::fold_unit_totals(&proposal.legs).unwrap();
+        ids.push(post(&mut f, proposal));
+    }
+    let certified = f.certify(&request(&f, "solvency.cash_flow_test", Some(30)));
+    assert_eq!(certified.report.findings.len(), 1);
+    assert_eq!(certified.report.findings[0].statistic.value, 30_000);
+    let alpha = fa_model::entity_value_vid(f.book.context().book_id, "ALPHA");
+    let key = f.book.checkpoint_public_key();
+    let produced = produce(&mut f, &certified.certificate);
+    drop(f);
+    let verified = verify(&produced, &certified.certificate, key);
+    let procedure = verified.procedure.unwrap();
+    assert_eq!(procedure.findings.len(), 1);
+    let VerifiedProcedureStatistic::CashFlowShortfall {
+        entity,
+        amount,
+        entries,
+        ..
+    } = &procedure.findings[0].statistic
+    else {
+        panic!("liquidity statistic")
+    };
+    assert_eq!((*entity, *amount), (Some(alpha.0), 30_000));
+    assert_eq!(
+        entries.iter().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from([ids[0].0, ids[1].0])
+    );
+}
+
+#[test]
+fn portable_cash_flow_refuses_maturity_terms_without_silently_changing_the_method() {
+    use fa_model::obligation::{InlineObligationTerms, ObligationInstallment, ObligationStatus};
+    let mut f = Fixture::new(247);
+    f.assign_role("1000", "cash");
+    liability_account(&mut f, "2000");
+    let (source, _) = f.post(1, "2000", "6000", 10_000, false);
+    let original = f.certify(&request(&f, "solvency.cash_flow_test", Some(30)));
+    let mut future = template(&f, source, b"future-contractual-maturity", 31);
+    future.extensions.push((
+        fa_model::entry::OBLIGATION_MATURITY_EXTENSION,
+        InlineObligationTerms::encode_list(&[InlineObligationTerms {
+            ordinal: 0,
+            status: ObligationStatus::Contractual,
+            installments: vec![ObligationInstallment {
+                due_date: day(31),
+                amount: 10_000,
+            }],
+        }])
+        .unwrap(),
+    ));
+    post(&mut f, future);
+    let selected = f.certify(&request(&f, "solvency.cash_flow_test", Some(30)));
+    assert_eq!(selected.report.findings, original.report.findings);
+    let carrier = f.certify(&round_request(&f, 2, Some(day(30))));
+    let produced = produce(&mut f, &carrier.certificate);
+    let key = f.book.checkpoint_public_key();
+    let forged = replace_certificate(&produced.bundle.bytes, &selected.certificate);
+    let error = verify_report_expected(
+        &forged,
+        &[key],
+        None,
+        None,
+        Some(selected.certificate.digest()),
+    )
+    .unwrap_err();
+    assert_eq!(error.predicate, "procedure_profile");
+    assert!(error.detail.contains("contractual maturity"));
+    let before = f.head();
+    let cx = f.cx();
+    let refusal = f
+        .runtime
+        .block_on(f.book.produce_procedure_report_bundle(
+            &cx,
+            PRINCIPAL,
+            &cap(&["read", "produce"]),
+            None,
+            &selected.certificate,
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refusal.code, fa_notary::code::SCOPE_UNSUPPORTED);
+    assert!(refusal.message.contains("maturity"));
+    assert_eq!(f.head(), before);
+    let historical = produce(&mut f, &original.certificate);
+    drop(f);
+    verify(&historical, &original.certificate, key);
+}
+
+#[test]
 fn inventory_aging_portably_replays_relief_dates_cutoffs_reversals_and_historical_roles() {
     let mut f = Fixture::new(229);
     f.assign_role("1000", "inventory");
@@ -625,6 +809,7 @@ fn portable_solvency_refuses_inline_valuations_even_outside_its_effective_window
 #[test]
 fn account_screens_refuse_rehashed_omissions_amounts_roles_citations_and_work() {
     let mut f = Fixture::new(228);
+    f.assign_role("1000", "cash");
     f.assign_role("1000", "suspense");
     f.assign_role("1000", "inventory");
     f.assign_role("1020", "fixed_asset");
@@ -637,11 +822,13 @@ fn account_screens_refuse_rehashed_omissions_amounts_roles_citations_and_work() 
         "expense.capitalization",
         "aging.inventory",
         "solvency.balance_sheet_test",
+        "solvency.cash_flow_test",
     ] {
         let selected = match procedure {
             "aging.inventory" => inventory_request(&f, Some(30)),
             "solvency.balance_sheet_test" => solvency_request(&f, Some(30), 0),
             "jet.suspense_aging" => request(&f, procedure, Some(30)),
+            "solvency.cash_flow_test" => request(&f, procedure, Some(30)),
             _ => request(&f, procedure, None),
         };
         let certified = f.certify(&selected);

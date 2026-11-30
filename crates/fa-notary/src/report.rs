@@ -593,6 +593,7 @@ fn procedure_certificate(certificate: &[u8]) -> bool {
                     | "jet.suspense_aging"
                     | "aging.inventory"
                     | "solvency.balance_sheet_test"
+                    | "solvency.cash_flow_test"
                     | "recon.intercompany"
                     | "expense.capitalization"
                     | "jet.unusual_preparers"

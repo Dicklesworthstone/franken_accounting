@@ -113,6 +113,11 @@
 //! cutoff before grouping accounts with the historically assigned suspense
 //! role. Capitalization v2 uses historical fixed-asset and accrued-expense
 //! roles and account types to identify matching debit/credit postings.
+//! Cash-flow solvency v6 additionally reconstructs the unscheduled as-of
+//! liquidity screen per unit and legal entity from authenticated cash roles,
+//! original dimensions and signed account balances. The complete selected
+//! prefix must contain no contractual maturity extension; this profile proves
+//! no contractual due date or economic insolvency conclusion.
 //! Relative-size factor and threshold splitting v1 additionally reconstruct
 //! native-unit debit subsets, original per-leg party grouping, exact wide ratios
 //! and complete inclusive date windows. Their thresholds retain full i128
@@ -2433,6 +2438,18 @@ fn verify_report_with_subledger_inputs(
             ));
         }
         let (verified_procedure, output) = if let Some(request) = &procedure {
+            if matches!(
+                request.parameters,
+                procedure::VerifiedProcedureParameters::CashFlowSolvency { .. }
+            ) && infos
+                .values()
+                .any(|info| info.obligation_maturity.is_some())
+            {
+                return Err(failed(
+                    "procedure_profile",
+                    "portable cash-flow solvency supports the unscheduled book-liability screen only; contractual maturity terms require a separate authenticated schedule replay",
+                ));
+            }
             if matches!(
                 request.parameters,
                 procedure::VerifiedProcedureParameters::BalanceSheetSolvency { .. }

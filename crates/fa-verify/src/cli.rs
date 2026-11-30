@@ -2615,6 +2615,7 @@ fn procedure_checks(report: &crate::report::VerifiedProcedure) -> Vec<Check> {
                 | crate::report::VerifiedProcedureStatistic::IntercompanyUndeclared { .. }
                 | crate::report::VerifiedProcedureStatistic::StaleInventory { .. }
                 | crate::report::VerifiedProcedureStatistic::InsolvencyDeficit { .. }
+                | crate::report::VerifiedProcedureStatistic::CashFlowShortfall { .. }
                 | crate::report::VerifiedProcedureStatistic::InvestorPrincipal { .. }
                 | crate::report::VerifiedProcedureStatistic::UnresolvedInvestorCash { .. }
         ) {
@@ -2648,6 +2649,30 @@ fn procedure_checks(report: &crate::report::VerifiedProcedure) -> Vec<Check> {
             ("population", n(finding.population)),
         ];
         match &finding.statistic {
+            crate::report::VerifiedProcedureStatistic::CashFlowShortfall {
+                unit,
+                entity,
+                accounts,
+                entries,
+                ..
+            } => {
+                details.extend([
+                    ("unit", n(u64::from(*unit))),
+                    (
+                        "legal_entity",
+                        entity.map_or(Json::Null, |id| s(format!("{id:032x}"))),
+                    ),
+                    (
+                        "accounts",
+                        Json::List(accounts.iter().map(|id| s(format!("{id:032x}"))).collect()),
+                    ),
+                    (
+                        "entries",
+                        Json::List(entries.iter().map(|id| s(format!("{id:032x}"))).collect()),
+                    ),
+                    ("maturity_basis", s("unscheduled_book_liability_screen")),
+                ]);
+            }
             crate::report::VerifiedProcedureStatistic::IntercompanyUndeclared {
                 account,
                 ordinal,

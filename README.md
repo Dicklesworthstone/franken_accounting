@@ -1619,6 +1619,33 @@ fa procedure run expense.capitalization@2 --certificate-out capitalization.cert 
   --book acme.fabook --json
 ```
 
+`solvency.cash_flow_test` v6 exports its unscheduled as-of liquidity screen for
+independent replay. The verifier rebuilds each currency and legal entity's cash
+and liabilities from authenticated postings and historical account roles. Cash
+overdrafts reduce that entity's liquid cash; another entity's cash cannot cover
+its shortfall, and debit balances in other liability accounts cannot cancel
+its obligations. The optional inclusive cutoff applies before reversal and
+replacement netting. Findings preserve exact amounts, populations, account and
+entry citations, and deterministic work counts.
+
+```bash
+fa procedure run solvency.cash_flow_test@6 --param horizon_days=30 \
+  --effective-through 2026-03-31 --certificate-out liquidity.cert \
+  --book acme.fabook --json
+fa checkpoint create --grant witness --book acme.fabook --json
+fa bundle produce --certificate liquidity.cert --book acme.fabook \
+  --out liquidity.fab --receipt-out liquidity.receipt --json
+fa-verify report liquidity.fab --key <trusted-checkpoint-public-key> \
+  --receipt liquidity.receipt --json
+```
+
+This portable profile requires a historical `cash` role and a positive checked
+`horizon_days` value. It reports a book-balance liquidity screen, without a
+contractual maturity or insolvency conclusion. A selected recorded prefix that
+contains obligation maturity terms refuses export and independent verification;
+authenticated maturity-schedule replay remains outside this profile. A later
+maturity record does not invalidate an earlier certificate's original prefix.
+
 `jet.unusual_accounts` v2 also exports for standalone replay. The verifier
 reconstructs rare debit/credit account pairs from the authenticated chart and
 live postings, counting a pair once per entry even when legs are split or the
