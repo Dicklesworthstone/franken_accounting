@@ -7529,21 +7529,14 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         self.query(cx, |db, book| {
             let book_id = book.book_id;
             let mut entries = Vec::new();
-            for vid in db
-                .in_neighbours_at(
-                    fa_journal::rows::book_root(),
-                    fa_model::symbols::relation::IN_BOOK,
-                    fork_at,
-                )
-                .map_err(KernelError::from)?
-            {
-                let Some(row) = db.vertex_at(vid, fork_at).map_err(KernelError::from)? else {
-                    continue;
-                };
+            for row in fa_journal::op_witness::vertices_at(db, fork_at)? {
                 if !row.labels.contains(&fa_model::symbols::label::ENTRY) {
                     continue;
                 }
                 let entry = fa_journal::entry_storage::decode_at(db, &row, fork_at)?;
+                if entry.proposal.book_id != book_id || entry.proposal.branch_id != Id128::TRUNK {
+                    continue;
+                }
                 entries.push((row.created_at, row.vid, entry));
             }
             entries.sort_by_key(|(created_at, vid, _)| (*created_at, *vid));
