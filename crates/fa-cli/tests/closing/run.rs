@@ -1496,6 +1496,216 @@ fn combined_close_financial_statements_are_certified_replayed_and_executed_acros
 }
 
 #[test]
+fn approved_company_and_functional_close_previews_certify_replay_and_execute_through_binary() {
+    let f = Fixture::new(false);
+    let mut definition = fa::CustomStatementDefinition::from_builtin(
+        &fa::StatementDefinition::embedded("income-statement").unwrap(),
+    );
+    definition.name = "close-company-income".into();
+    definition.title = "Company close income".into();
+    let source = write(
+        &f.dir,
+        "close-company-income.toml",
+        &definition.to_toml().unwrap(),
+    );
+    let plan_file = f
+        .dir
+        .join("close-company-income.plan")
+        .display()
+        .to_string();
+    let plan = ok(
+        &f.book,
+        &[
+            "statement",
+            "define",
+            "--file",
+            &source,
+            "--from",
+            "2026-01-01",
+            "--key",
+            "close-company-income",
+            "--plan-out",
+            &plan_file,
+        ],
+    );
+    let digest = text(&plan, "proposal_digest");
+    let first = ok(
+        &f.book,
+        &["approve", "--proposal", digest, "--as", "close-layout-a"],
+    );
+    let second = ok(
+        &f.book,
+        &["approve", "--proposal", digest, "--as", "close-layout-b"],
+    );
+    let active = ok(
+        &f.book,
+        &[
+            "statement",
+            "activate",
+            "--plan",
+            &plan_file,
+            "--approval",
+            text(&first, "approval_vid"),
+            "--approval",
+            text(&second, "approval_vid"),
+        ],
+    );
+    f.post("company-preview-sale", "1000", "4000", "100.00");
+    let first = reviewed_draft(&f, "company-preview-first", "15.00");
+    let second = reviewed_draft(&f, "company-preview-second", "5.00");
+    let tasks = format!(
+        r#"[{{"id":"first","certificate":"{first}"}},{{"id":"second","depends_on":["first"],"certificate":"{second}"}}]"#
+    );
+    ok(
+        &f.book,
+        &[
+            "close",
+            "start",
+            "--run",
+            "company-previews",
+            "--period",
+            PERIOD,
+            "--tasks",
+            &tasks,
+            "--as",
+            CONTROLLER,
+        ],
+    );
+    let head_before = head(&f.book);
+    for extra in [
+        vec!["--functional"],
+        vec!["--statement", "definition:"],
+        vec!["--statement", "definition:absent-company-layout"],
+    ] {
+        let mut args = vec!["close", "dry-run", "--run", "company-previews"];
+        args.extend(extra);
+        assert_ne!(run(&f.book, &args).0, 0);
+        assert_eq!(head(&f.book), head_before);
+    }
+    assert_eq!(
+        run(
+            &f.book,
+            &[
+                "close",
+                "status",
+                "--run",
+                "company-previews",
+                "--functional"
+            ]
+        )
+        .0,
+        2,
+        "functional valuation belongs to requested statement previews",
+    );
+    let mut args = vec![
+        "close",
+        "dry-run",
+        "--run",
+        "company-previews",
+        "--statement",
+        "balance-sheet",
+        "--statement",
+        "definition:close-company-income",
+        "--comparative",
+        "FY2026-P11",
+    ];
+    for functional in [false, true] {
+        if functional {
+            args.push("--functional");
+        }
+        let preview = ok(&f.book, &args);
+        assert_eq!(head(&f.book), head_before);
+        let statements = get(&preview, "statements").as_arr().unwrap();
+        assert_eq!(statements.len(), 2);
+        for (name, code) in [
+            ("balance-sheet", "assets"),
+            ("close-company-income", "net_income"),
+        ] {
+            let statement = statements
+                .iter()
+                .find(|s| text(s, "definition") == name)
+                .unwrap();
+            assert_eq!(
+                text(statement, "basis"),
+                if functional { "functional" } else { "native" }
+            );
+            let line = get(statement, "lines")
+                .as_arr()
+                .unwrap()
+                .iter()
+                .find(|line| text(line, "code") == code)
+                .unwrap();
+            let values = get(line, "values").as_arr().unwrap();
+            assert_eq!(text(&values[0], "before"), "100.00 USD");
+            assert_eq!(text(&values[0], "after"), "80.00 USD");
+            assert_eq!(text(&values[0], "delta"), "-20.00 USD");
+            assert_eq!(text(&values[1], "after"), "0.00 USD");
+            if name == "close-company-income" {
+                assert_eq!(text(statement, "activation"), text(&active, "activation"));
+                assert_eq!(
+                    integer(statement, "activated_at"),
+                    integer(&active, "recorded_at")
+                );
+            }
+        }
+    }
+    let certificate_path = f
+        .dir
+        .join("functional-company-close.cert")
+        .display()
+        .to_string();
+    args.extend(["--certificate-out", &certificate_path]);
+    let events = close_events(&f, &args);
+    let report = events
+        .iter()
+        .find(|event| text(event, "event") == "close_run_rehearsal")
+        .unwrap();
+    let certificate = events
+        .iter()
+        .find(|event| text(event, "event") == "report_certificate")
+        .unwrap();
+    assert_eq!(
+        text(certificate, "output_format"),
+        fa::CLOSE_RUN_FINANCIAL_REHEARSAL_OUTPUT_FORMAT
+    );
+    let decoded =
+        fa::CloseRunRehearsalCertificate::decode(&std::fs::read(&certificate_path).unwrap())
+            .unwrap();
+    assert_eq!(decoded.financial_statement_selections().unwrap().len(), 2);
+    assert!(
+        decoded
+            .financial_statement_selections()
+            .unwrap()
+            .iter()
+            .all(|selection| selection.is_functional())
+    );
+    let locator = format!("C:{}", text(certificate, "oid"));
+    assert_eq!(
+        text(&ok(&f.book, &["certificate", "status", &locator]), "status"),
+        "Current"
+    );
+    let executed = ok(
+        &f.book,
+        &[
+            "close",
+            "run",
+            "--run",
+            "company-previews",
+            "--rehearsal",
+            &locator,
+            "--as",
+            CONTROLLER,
+            "--yes",
+        ],
+    );
+    assert_eq!(text(&executed, "state"), "complete");
+    let at = head(&f.book);
+    let replayed = ok(&f.book, &["replay", &locator]);
+    assert_eq!(get(&replayed, "statements"), get(report, "statements"));
+    assert_eq!(head(&f.book), at);
+}
+
+#[test]
 fn close_run_selected_rehearsal_rejects_offsetting_activity_and_accepts_a_fresh_review() {
     let f = Fixture::new(false);
     let first = reviewed_draft(&f, "selected-first", "15.00");

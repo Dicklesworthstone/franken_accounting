@@ -129,11 +129,13 @@ pub mod upload;
 mod period_history_tests;
 
 pub use close_rehearsal::{
-    BankInstrumentCoverageItem, CLOSE_RUN_REHEARSAL_CERTIFICATE_FORMAT,
-    CLOSE_RUN_REHEARSAL_OUTPUT_FORMAT, CLOSE_RUN_STATEMENT_REHEARSAL_OUTPUT_FORMAT,
-    CertifiedCloseRunRehearsal, CloseRunRehearsal, CloseRunRehearsalCertificate,
-    CloseStatementRehearsal, CloseTaskRehearsal, CloseTaskRehearsalOutcome,
-    MAX_CLOSE_REHEARSAL_STATEMENTS, MAX_CLOSE_RUN_REHEARSAL_CERTIFICATE_BYTES,
+    BankInstrumentCoverageItem, CLOSE_RUN_FINANCIAL_REHEARSAL_OUTPUT_FORMAT,
+    CLOSE_RUN_REHEARSAL_CERTIFICATE_FORMAT, CLOSE_RUN_REHEARSAL_OUTPUT_FORMAT,
+    CLOSE_RUN_STATEMENT_REHEARSAL_OUTPUT_FORMAT, CertifiedCloseRunRehearsal,
+    CloseFinancialStatementRehearsal, CloseRunRehearsal, CloseRunRehearsalCertificate,
+    CloseStatementRehearsal, CloseStatementSelection, CloseTaskRehearsal,
+    CloseTaskRehearsalOutcome, MAX_CLOSE_REHEARSAL_STATEMENTS,
+    MAX_CLOSE_RUN_REHEARSAL_CERTIFICATE_BYTES,
 };
 pub use close_run::{
     CloseRunExecution, CloseRunStop, CloseRunTransition, ReviewedCloseAction, ReviewedCloseTask,

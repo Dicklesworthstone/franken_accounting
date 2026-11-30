@@ -59,7 +59,13 @@ const FLAGS: &[&str] = &[
     "--statement",
     "--comparative",
 ];
-const SWITCHES: &[&str] = &["--dry-run", "--review-only", "--case-review", "--certify"];
+const SWITCHES: &[&str] = &[
+    "--dry-run",
+    "--review-only",
+    "--case-review",
+    "--certify",
+    "--functional",
+];
 
 pub(crate) fn inline_task_input(value: &str) -> bool {
     value.trim_start().starts_with(['[', '{'])

@@ -9662,6 +9662,49 @@ impl ReadScope<'_> {
         }))
     }
 
+    /// Evaluate one close-preview question over resident target history.
+    /// Current authority always belongs to the source; the selected target
+    /// supplies original activation, chart, entry and valuation evidence only.
+    pub(crate) fn close_statement(
+        &self,
+        selection: &crate::CloseStatementSelection,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::ReportOutput> {
+        if let Err(refusal) = self.admit_current_source()? {
+            return Ok(Err(refusal));
+        }
+        let at = match self.admit_whole_book(known_at)? {
+            Ok(at) => at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let purposes = self.book.purposes();
+        with_store!(&self.book.store, core => core.query(&purposes, |db, book| {
+            crate::certificate::context_at(db, book, at)?;
+            fa_journal::entry_history::verify_entry_history(db, &purposes, book, Some(at))?;
+            if selection.is_functional()
+                && let Err(refusal) = crate::certificate::verify_functional_sources(
+                    db, &purposes, book, at,
+                )?
+            {
+                return Ok(Err(refusal));
+            }
+            match selection {
+                crate::CloseStatementSelection::Native(selection) => {
+                    Ok(crate::statements::report_at(db, book, selection, at)?
+                        .map(|report| crate::ReportOutput::Statement(Box::new(report))))
+                }
+                crate::CloseStatementSelection::Functional(selection) => {
+                    Ok(crate::statements::report_functional_at(db, book, selection, at)?
+                        .map(|report| crate::ReportOutput::FunctionalStatement(Box::new(report))))
+                }
+                crate::CloseStatementSelection::Custom(selection) => {
+                    Ok(crate::custom_statement::report_at(db, &purposes.query(), book, selection, at)?
+                        .map(|report| crate::ReportOutput::CustomStatement(Box::new(report))))
+                }
+            }
+        }))
+    }
+
     /// A complete summary trial balance under this scope's current source
     /// authority. The fold uses only the query target's historical chart and
     /// entries, at the admitted target sequence.

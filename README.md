@@ -1132,6 +1132,42 @@ baseline and hypothetical outcomes for `fa replay C:<oid>` after restart or
 later real execution. Completed tasks are included in the baseline and never
 applied twice. The `fa_close_dry_run` MCP tool accepts `run` for this same review.
 
+The same combined close can preview financial statements before any task is
+posted. Select the built-in balance sheet or income statement, or an approved
+company layout such as the `company-income` definition above. This example
+shows the functional-currency result and a prior-period comparative, then
+retains the exact financial review for execution:
+
+```bash
+fa close dry-run --run march \
+  --statement balance-sheet --statement definition:company-income \
+  --functional --comparative FY2026-P02 --certify --json
+fa close run --run march --rehearsal C:<financial-review-digest> \
+  --as controller --yes --json
+fa replay C:<financial-review-digest> --json
+```
+
+Each statement shows exact before, after and change amounts from the same
+combined scratch history. Omitting `--functional` keeps native currencies
+separate. Functional previews verify the entries' retained base valuations and
+original rate evidence; a later exchange rate does not reprice the close.
+`definition:<name>` resolves the approved layout active on the close period's
+last day at the captured source prefix and binds its complete definition,
+activation and original activation sequence. Historical replay keeps that
+activation after a newer layout is approved. Current authority is always
+checked on the source book, so a reader issued after the historical prefix may
+replay when authorized, while revocation and scope restrictions still apply.
+
+Functional and company previews use the v3 combined output. Native-only
+built-in selections retain v2 certificate bytes, and requests without
+statements retain v1. Up to 16 distinct statement questions may be combined;
+`--functional` requires at least one `--statement`. The MCP equivalent uses
+`statement: ["balance-sheet", "definition:company-income"]`, `functional: true`
+and `comparative: ["FY2026-P02"]` on `fa_close_dry_run`. Reviewed execution
+checks all selected statement sources, including comparative changes whose
+offsetting entries leave the displayed totals unchanged. These previews issue
+no statement and publish no monetary entry.
+
 The final period transition remains explicitly pending its separate native
 review and approvals. A combined certificate records historical monetary
 review; execution still revalidates current authority and posting laws for each

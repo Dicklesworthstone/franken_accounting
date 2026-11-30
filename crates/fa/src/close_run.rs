@@ -155,6 +155,13 @@ pub(crate) fn same_reviewed_rehearsal(
         current.before.known_at = reviewed.before.known_at;
         current.after.known_at = reviewed.after.known_at;
     }
+    for (current, reviewed) in current
+        .financial_statements
+        .iter_mut()
+        .zip(&reviewed.financial_statements)
+    {
+        current.normalize_known_at(reviewed);
+    }
     for (current, reviewed) in current.tasks.iter_mut().zip(&reviewed.tasks) {
         if let (
             CloseTaskRehearsalOutcome::CurrentStatementIssuance { checked_at, .. },

@@ -658,6 +658,63 @@ fn closing_reads_lower_to_exact_history_and_mutations_remain_host_only() {
 }
 
 #[test]
+fn combined_close_previews_transport_functional_company_questions_without_execution_authority() {
+    let (mcp, reg) = embedded();
+    let tool = mcp.tool_for("close", Some("dry-run")).unwrap();
+    let schema = tool.input_schema(&mcp, reg);
+    assert_eq!(schema["properties"]["functional"]["type"], json!("boolean"));
+    let arguments = json!({
+        "run": "january-close",
+        "statement": ["balance-sheet", "definition:company-income"],
+        "comparative": ["FY2025-P12"],
+        "functional": true,
+        "certify": true
+    });
+    let invocation = tool.invocation(&mcp, reg, &arguments).unwrap();
+    assert!(invocation.stdin.is_none());
+    let parsed =
+        fa_cli::args::parse(&invocation.argv, &reg.value_flags(), &reg.switches()).unwrap();
+    assert_eq!(parsed.positional, ["close", "dry-run"]);
+    assert!(parsed.switch("--functional"));
+    assert_eq!(
+        parsed.flag_all("--statement"),
+        ["balance-sheet", "definition:company-income"]
+    );
+    assert_eq!(parsed.flag_all("--comparative"), ["FY2025-P12"]);
+    assert_eq!(
+        fa_cli::cli::bound_command_ops("close", &parsed)
+            .unwrap()
+            .iter()
+            .map(|op| op.name())
+            .collect::<Vec<_>>(),
+        ["read", "produce"],
+    );
+    let translated = mcp.command_to_call(reg,
+        "fa close dry-run --run january-close --statement balance-sheet --statement definition:company-income --comparative FY2025-P12 --functional --certify --json",
+    ).unwrap();
+    assert_eq!(translated.tool, "fa_close_dry_run");
+    assert_eq!(translated.arguments, arguments);
+    let mut plain = arguments.clone();
+    plain["certify"] = json!(false);
+    let invocation = tool.invocation(&mcp, reg, &plain).unwrap();
+    let parsed =
+        fa_cli::args::parse(&invocation.argv, &reg.value_flags(), &reg.switches()).unwrap();
+    assert_eq!(
+        fa_cli::cli::bound_command_ops("close", &parsed)
+            .unwrap()
+            .iter()
+            .map(|op| op.name())
+            .collect::<Vec<_>>(),
+        ["read"],
+    );
+    for argument in ["as", "grant", "yes", "book", "certificate_out"] {
+        let mut rejected = arguments.clone();
+        rejected[argument] = json!("forbidden");
+        assert!(tool.invocation(&mcp, reg, &rejected).is_err(), "{argument}");
+    }
+}
+
+#[test]
 fn fx_routes_lower_repeated_typed_destinations_and_preserve_operation_authority() {
     let (mcp, reg) = embedded();
     assert!(mcp.cluster("fa.fx").unwrap().on_demand);

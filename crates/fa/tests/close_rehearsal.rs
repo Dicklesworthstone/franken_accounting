@@ -5,9 +5,9 @@
 
 use fa::{
     Book, BookKeys, CLOSE_RUN_REHEARSAL_CERTIFICATE_FORMAT, CloseRunRehearsalCertificate,
-    CloseTaskRehearsalOutcome, Entropy, MAX_CLOSE_RUN_REHEARSAL_CERTIFICATE_BYTES,
-    RehearsalCertificateStatus, ReviewedCloseAction, ReviewedCloseTask, Statement,
-    StatementDefinition, StatementSelection,
+    CloseStatementSelection, CloseTaskRehearsalOutcome, CustomStatementSelection, Entropy,
+    MAX_CLOSE_RUN_REHEARSAL_CERTIFICATE_BYTES, RehearsalCertificateStatus, ReportOutput,
+    ReviewedCloseAction, ReviewedCloseTask, Statement, StatementDefinition, StatementSelection,
 };
 use fa_intents::PostIntent;
 use fa_journal::{
@@ -58,6 +58,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(limit: Option<i128>) -> Self {
+        Self::with_currency(limit, false)
+    }
+
+    fn with_currency(limit: Option<i128>, multi: bool) -> Self {
         let usd = UnitRegistry::embedded().unwrap().lookup("USD").unwrap();
         let book_id = Id128([211; 16]);
         let mut book = Book::create_memory(
@@ -82,7 +86,11 @@ impl Fixture {
                 account_type: AccountType::ASSET.0,
                 normal_balance: 0,
                 is_leaf: true,
-                unit_policy: UnitPolicy::Single(usd),
+                unit_policy: if multi {
+                    UnitPolicy::AnyCurrency
+                } else {
+                    UnitPolicy::Single(usd)
+                },
                 parent_code: None,
                 limit: limit.map(|lower| BalanceLimit {
                     lower: Some(lower),
@@ -96,7 +104,11 @@ impl Fixture {
                 account_type: AccountType::EXPENSE.0,
                 normal_balance: 0,
                 is_leaf: true,
-                unit_policy: UnitPolicy::Single(usd),
+                unit_policy: if multi {
+                    UnitPolicy::AnyCurrency
+                } else {
+                    UnitPolicy::Single(usd)
+                },
                 parent_code: None,
                 limit: None,
             },
@@ -659,6 +671,597 @@ fn close_statement_requests_are_canonical_bounded_and_bound_by_full_replay() {
     );
 }
 
+fn activate_close_layout(f: &mut Fixture, version: u32) -> CustomStatementSelection {
+    let mut definition = fa::CustomStatementDefinition::from_builtin(
+        &StatementDefinition::embedded("income-statement").unwrap(),
+    );
+    definition.name = "company-close-income".into();
+    definition.title = format!("Company close income {version}");
+    definition.version = version;
+    let capability = cap(ADMIN, &["rule_change"]);
+    let plan = f
+        .book
+        .plan_statement_definition(
+            &capability,
+            definition,
+            DateDay::from_ymd(2026, 1, version as u8).unwrap(),
+            format!("close-layout-{version}").as_bytes(),
+        )
+        .unwrap()
+        .unwrap();
+    let digest = plan.proposal_digest().unwrap();
+    let approvals = [VId(215), VId(216)]
+        .into_iter()
+        .map(|principal| {
+            f.book
+                .approve(cap(principal, &["approve"]), digest)
+                .unwrap()
+                .unwrap()
+                .approval()
+        })
+        .collect();
+    let active = f
+        .book
+        .activate_statement_definition(&capability, plan, approvals)
+        .unwrap()
+        .unwrap();
+    CustomStatementSelection {
+        definition: active.definition,
+        activation: active.activation,
+        activated_at: active.recorded_at,
+        functional: false,
+        periods: vec![PERIOD.into()],
+        comparative: Vec::new(),
+        presentation: Some(fa::PresentationRoundingSpec {
+            rounding_law: fa_money::RoundingLaw::HalfEven,
+            scale_reduction_digits: 1,
+            residual_line_code: "rounding".into(),
+            residual_line_label: "Presentation rounding".into(),
+        }),
+    }
+}
+
+fn financial_statement(output: &ReportOutput) -> &Statement {
+    match output {
+        ReportOutput::Statement(statement) | ReportOutput::FunctionalStatement(statement) => {
+            statement
+        }
+        ReportOutput::CustomStatement(report) => &report.statement,
+        _ => panic!("not a financial statement"),
+    }
+}
+
+#[test]
+fn combined_functional_and_company_previews_preserve_original_fx_and_execute_exactly() {
+    let mut f = Fixture::with_currency(None, true);
+    let custom = activate_close_layout(&mut f, 1);
+    let first = f.review(FIRST, 101, b"functional-usd");
+    let eur = f.book.context().units.lookup("EUR").unwrap();
+    let posting = cap(ADMIN, &["read", "post"]);
+    let rate = fa::FxRateDocument::new(
+        fa::FxRateTerms {
+            base_unit: f.usd,
+            quote_unit: eur,
+            rate_num: 3,
+            rate_den: 2,
+            rounding: fa_money::RoundingLaw::HalfEven,
+        },
+        day(),
+        1_767_571_200_000_000_000,
+        fa::FxRatePurpose::SpotClose,
+        "Original close expense rate",
+    )
+    .unwrap();
+    let rate = f.book.upload_fx_rate(&posting, &rate).unwrap().unwrap().oid;
+    f.book
+        .open_draft(planner(), SECOND, day(), "Foreign close expense")
+        .unwrap()
+        .unwrap();
+    let mut proposal = f.book.draft_entries(&planner(), FIRST).unwrap().unwrap()[0]
+        .proposal
+        .clone();
+    proposal.idempotency_key = b"functional-eur".to_vec();
+    for leg in &mut proposal.legs {
+        leg.amount = Amount::new(eur, 200);
+        leg.base_amount = None;
+    }
+    proposal.base_totals = None;
+    proposal.unit_totals = EntryPayload::fold_unit_totals(&proposal.legs).unwrap();
+    let proposal = f
+        .book
+        .value_fx_proposal(&planner(), proposal, fa::FxLawId::SpotClose, &[rate])
+        .unwrap()
+        .unwrap();
+    f.book
+        .plan_into_draft(
+            planner(),
+            SECOND,
+            PostIntent::new(proposal, Vec::new()).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    let second = f
+        .book
+        .certify_draft_diff(REVIEWER, &producer(), SECOND, PERIOD)
+        .unwrap()
+        .unwrap();
+    f.book
+        .retain_draft_diff(REVIEWER, &producer(), &second.certificate)
+        .unwrap()
+        .unwrap();
+    f.book
+        .start_close_run(
+            executor(),
+            RUN,
+            PERIOD,
+            vec![
+                ReviewedCloseTask {
+                    id: "first".into(),
+                    depends_on: Vec::new(),
+                    action: ReviewedCloseAction::DraftCertificate(first),
+                },
+                ReviewedCloseTask {
+                    id: "second".into(),
+                    depends_on: vec!["first".into()],
+                    action: ReviewedCloseAction::DraftCertificate(*second.certificate.digest()),
+                },
+            ],
+            "Review native, functional and company results together",
+        )
+        .unwrap()
+        .unwrap();
+    let mut functional_custom = custom.clone();
+    functional_custom.functional = true;
+    let selections = vec![
+        CloseStatementSelection::Native(statement_request("income-statement", &[])),
+        CloseStatementSelection::Functional(statement_request("income-statement", &[])),
+        CloseStatementSelection::Custom(custom),
+        CloseStatementSelection::Custom(functional_custom),
+    ];
+    let head = f.book.head().unwrap();
+    let certified = f
+        .book
+        .certify_close_run_rehearsal_with_financial_statements(
+            REVIEWER,
+            &producer(),
+            RUN,
+            selections,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(
+        certified.report.output_format(),
+        fa::CLOSE_RUN_FINANCIAL_REHEARSAL_OUTPUT_FORMAT
+    );
+    assert!(certified.report.statements.is_empty());
+    assert_eq!(certified.report.financial_statements.len(), 4);
+    for preview in &certified.report.financial_statements {
+        let before = financial_statement(&preview.before);
+        let after = financial_statement(&preview.after);
+        assert!(
+            before
+                .lines
+                .iter()
+                .all(|line| line.amounts.iter().all(|amount| *amount == 0))
+        );
+        let expense = |unit| {
+            after
+                .lines
+                .iter()
+                .find(|line| line.code == "expense" && line.unit_id == unit)
+                .unwrap()
+                .amounts
+                .clone()
+        };
+        if preview.selection.is_functional() {
+            assert_eq!(expense(f.usd.0), [401]);
+            assert!(after.lines.iter().all(|line| line.unit_id == f.usd.0));
+        } else {
+            assert_eq!(expense(f.usd.0), [101]);
+            assert_eq!(expense(eur.0), [200]);
+        }
+        if let ReportOutput::CustomStatement(report) = &preview.after {
+            assert!(report.presented.is_some());
+        }
+    }
+    let certificate =
+        CloseRunRehearsalCertificate::decode(&certified.certificate.canonical_bytes().unwrap())
+            .unwrap();
+    assert_eq!(
+        certificate.financial_statement_selections().unwrap(),
+        certified
+            .report
+            .financial_statements
+            .iter()
+            .map(|preview| preview.selection.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        certificate.statement_selections().is_err(),
+        "legacy callers cannot silently lose the valuation basis"
+    );
+    f.book
+        .retain_close_run_rehearsal(REVIEWER, &producer(), &certificate)
+        .unwrap()
+        .unwrap();
+
+    // A later rate is independent information; the approved hypothetical
+    // entries keep their original conversion and the review remains current.
+    let later_rate = fa::FxRateDocument::new(
+        fa::FxRateTerms {
+            base_unit: f.usd,
+            quote_unit: eur,
+            rate_num: 9,
+            rate_den: 1,
+            rounding: fa_money::RoundingLaw::HalfEven,
+        },
+        day(),
+        1_767_571_200_000_000_001,
+        fa::FxRatePurpose::SpotClose,
+        "Later rate must not revalue a reviewed close",
+    )
+    .unwrap();
+    f.book
+        .upload_fx_rate(&posting, &later_rate)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        f.book
+            .close_run_rehearsal_status(REVIEWER, &producer(), &certificate)
+            .unwrap()
+            .unwrap(),
+        RehearsalCertificateStatus::Current { .. }
+    ));
+    let executed = f
+        .book
+        .execute_reviewed_close_run(
+            RUN,
+            executor(),
+            "Execute the exact functional review",
+            &certificate,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(executed.run.complete);
+    for preview in &certified.report.financial_statements {
+        let mut actual = match &preview.selection {
+            CloseStatementSelection::Native(selection) => ReportOutput::Statement(Box::new(
+                f.book.statement(selection.clone(), None).unwrap().unwrap(),
+            )),
+            CloseStatementSelection::Functional(selection) => {
+                ReportOutput::FunctionalStatement(Box::new(
+                    f.book
+                        .functional_statement(REVIEWER, &producer(), selection.clone(), None)
+                        .unwrap()
+                        .unwrap(),
+                ))
+            }
+            CloseStatementSelection::Custom(selection) => ReportOutput::CustomStatement(Box::new(
+                f.book
+                    .custom_statement(&producer(), selection.clone(), None)
+                    .unwrap()
+                    .unwrap(),
+            )),
+        };
+        match &mut actual {
+            ReportOutput::Statement(report) | ReportOutput::FunctionalStatement(report) => {
+                report.known_at = preview.after.known_at().0;
+            }
+            ReportOutput::CustomStatement(report) => {
+                report.statement.known_at = preview.after.known_at().0;
+                if let Some(presented) = &mut report.presented {
+                    presented.known_at = preview.after.known_at().0;
+                }
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            actual, preview.after,
+            "preview equals independently folded real execution"
+        );
+    }
+    activate_close_layout(&mut f, 2);
+    assert_eq!(
+        f.book
+            .replay_close_run_rehearsal(REVIEWER, &producer(), &certificate)
+            .unwrap()
+            .unwrap(),
+        certified.report,
+        "historical review pins the original approved layout after a newer activation"
+    );
+}
+
+#[test]
+fn extended_close_replay_admits_late_issued_readers_on_current_source_and_refuses_revocation() {
+    let mut f = Fixture::new(None);
+    let mut custom = activate_close_layout(&mut f, 1);
+    custom.functional = true;
+    f.start(101, 200, false);
+    let certified = f
+        .book
+        .certify_close_run_rehearsal_with_financial_statements(
+            REVIEWER,
+            &producer(),
+            RUN,
+            vec![
+                CloseStatementSelection::Functional(statement_request("balance-sheet", &[])),
+                CloseStatementSelection::Custom(custom),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+    let auditor = VId(214);
+    let reader = Capability::new(auditor, Profile::Human, &[Op::Read], ADMIN)
+        .unwrap()
+        .holder_bound(possession_digest(&[214; 32]));
+    f.book
+        .issue_capability(
+            cap(ADMIN, &["read", "issue_capability"]),
+            reader.clone(),
+            day(),
+            b"late-functional-reader",
+            "Current reader of original functional and company close",
+        )
+        .unwrap()
+        .unwrap();
+    let at = f.book.head().unwrap();
+    assert!(at > certified.certificate.known_at());
+    assert_eq!(
+        f.book
+            .replay_close_run_rehearsal(auditor, &reader, &certified.certificate)
+            .unwrap()
+            .unwrap(),
+        certified.report,
+    );
+    let scoped = reader.clone().for_accounts(&["1000"]).unwrap();
+    assert!(
+        f.book
+            .replay_close_run_rehearsal(auditor, &scoped, &certified.certificate)
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(f.book.head().unwrap(), at);
+    f.book
+        .revoke_capability(
+            cap(ADMIN, &["issue_capability"]),
+            reader.commitment().unwrap(),
+            day(),
+            b"revoke-functional-reader",
+            "Historical evidence cannot restore revoked authority",
+        )
+        .unwrap()
+        .unwrap();
+    let at = f.book.head().unwrap();
+    let refusal = f
+        .book
+        .replay_close_run_rehearsal(auditor, &reader, &certified.certificate)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refusal.code, "FA-REF-023");
+    assert_eq!(f.book.head().unwrap(), at);
+}
+
+#[test]
+fn extended_close_questions_bind_basis_activation_results_and_keep_native_compatibility() {
+    let mut f = Fixture::new(None);
+    let mut custom = activate_close_layout(&mut f, 1);
+    custom.functional = true;
+    custom.comparative = vec!["FY2026-P02".into()];
+    f.start(100, 200, false);
+    let native = statement_request("income-statement", &["FY2026-P02"]);
+    let old = f
+        .book
+        .certify_close_run_rehearsal_with_statements(
+            REVIEWER,
+            &producer(),
+            RUN,
+            vec![native.clone()],
+        )
+        .unwrap()
+        .unwrap();
+    let new = f
+        .book
+        .certify_close_run_rehearsal_with_financial_statements(
+            REVIEWER,
+            &producer(),
+            RUN,
+            vec![CloseStatementSelection::Native(native.clone())],
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        old, new,
+        "native-only selectors preserve the original v2 bytes and public fields"
+    );
+    let old_empty = f
+        .book
+        .certify_close_run_rehearsal(REVIEWER, &producer(), RUN)
+        .unwrap()
+        .unwrap();
+    let new_empty = f
+        .book
+        .certify_close_run_rehearsal_with_financial_statements(
+            REVIEWER,
+            &producer(),
+            RUN,
+            Vec::new(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(old_empty, new_empty, "empty questions preserve v1 bytes");
+
+    let selections = vec![
+        CloseStatementSelection::Functional(native),
+        CloseStatementSelection::Custom(custom.clone()),
+    ];
+    let certified = f
+        .book
+        .certify_close_run_rehearsal_with_financial_statements(
+            REVIEWER,
+            &producer(),
+            RUN,
+            selections.clone(),
+        )
+        .unwrap()
+        .unwrap();
+    let mut reversed = selections.clone();
+    reversed.reverse();
+    assert_eq!(
+        f.book
+            .certify_close_run_rehearsal_with_financial_statements(
+                REVIEWER,
+                &producer(),
+                RUN,
+                reversed,
+            )
+            .unwrap()
+            .unwrap(),
+        certified,
+        "input order never changes a complete question"
+    );
+    let at = f.book.head().unwrap();
+    for change in [
+        "statement-result",
+        "statement-selection",
+        "statement-basis",
+        "statement-activation",
+    ] {
+        let forged = rehashed(&certified.certificate, change);
+        assert!(
+            f.book
+                .replay_close_run_rehearsal(REVIEWER, &producer(), &forged)
+                .unwrap()
+                .is_err(),
+            "{change}"
+        );
+    }
+    for change in ["statement-count", "statement-tag", "statement-truncated"] {
+        assert!(
+            CloseRunRehearsalCertificate::decode(&rehashed_bytes(&certified.certificate, change))
+                .is_err(),
+            "{change}"
+        );
+    }
+    let mut forged = certified.report.clone();
+    let company = forged
+        .financial_statements
+        .iter_mut()
+        .find(|preview| matches!(preview.selection, CloseStatementSelection::Custom(_)))
+        .unwrap();
+    let ReportOutput::CustomStatement(after) = &mut company.after else {
+        panic!("company result")
+    };
+    after.presented.as_mut().unwrap().lines[0].presented_amounts[0] += 1;
+    assert!(
+        forged.canonical_bytes().is_err(),
+        "presentation is recomputed under its bound law"
+    );
+
+    let mut wrong_period = custom.clone();
+    wrong_period.periods = vec!["FY2026-P02".into()];
+    let mut wrong_activation = custom.clone();
+    wrong_activation.activation.0 ^= 1;
+    for requests in [
+        vec![selections[0].clone(), selections[0].clone()],
+        vec![CloseStatementSelection::Custom(wrong_period)],
+        vec![CloseStatementSelection::Custom(wrong_activation)],
+        vec![selections[0].clone(); fa::MAX_CLOSE_REHEARSAL_STATEMENTS + 1],
+    ] {
+        assert!(f.book.close_run_rehearsal_with_financial_statements(
+            REVIEWER, &producer(), RUN, requests,
+        ).unwrap().is_err());
+    }
+    assert_eq!(
+        f.book.head().unwrap(),
+        at,
+        "invalid questions and tampered reviews write nothing"
+    );
+}
+
+#[test]
+fn functional_company_comparatives_detect_offsetting_source_changes_before_execution() {
+    let mut f = Fixture::new(None);
+    let mut custom = activate_close_layout(&mut f, 1);
+    custom.functional = true;
+    custom.comparative = vec!["FY2026-P02".into()];
+    f.book
+        .transition_period(
+            "FY2026-P02",
+            PeriodTransition::Open,
+            ADMIN,
+            1,
+            b"company-comparative-open",
+            &cap(ADMIN, &["close"]),
+        )
+        .unwrap()
+        .unwrap();
+    f.start(100, 200, false);
+    let certified = f
+        .book
+        .certify_close_run_rehearsal_with_financial_statements(
+            REVIEWER,
+            &producer(),
+            RUN,
+            vec![CloseStatementSelection::Custom(custom.clone())],
+        )
+        .unwrap()
+        .unwrap();
+    post_dated_expense(
+        &mut f,
+        FIRST,
+        DateDay::from_ymd(2026, 2, 15).unwrap(),
+        b"functional-comparative-change",
+        false,
+    );
+    post_dated_expense(
+        &mut f,
+        FIRST,
+        DateDay::from_ymd(2026, 2, 15).unwrap(),
+        b"functional-comparative-offset",
+        true,
+    );
+    let current = f
+        .book
+        .custom_statement(&producer(), custom, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        current.statement.lines,
+        financial_statement(&certified.report.financial_statements[0].before).lines,
+        "offsetting activity preserves the displayed totals"
+    );
+    assert!(matches!(
+        f.book
+            .close_run_rehearsal_status(REVIEWER, &producer(), &certified.certificate)
+            .unwrap()
+            .unwrap(),
+        RehearsalCertificateStatus::Changed { .. }
+    ));
+    let at = f.book.head().unwrap();
+    assert!(
+        f.book
+            .execute_reviewed_close_run(
+                RUN,
+                executor(),
+                "Changed comparative cannot publish close tasks",
+                &certified.certificate,
+                None,
+            )
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(f.book.head().unwrap(), at);
+    assert_eq!(
+        f.book
+            .replay_close_run_rehearsal(REVIEWER, &producer(), &certified.certificate)
+            .unwrap()
+            .unwrap(),
+        certified.report
+    );
+}
+
 #[test]
 fn complete_graph_rehearses_dependencies_and_cumulative_balances_without_trunk_writes() {
     let mut f = Fixture::new(None);
@@ -1063,10 +1666,11 @@ fn rehashed_bytes(certificate: &CloseRunRehearsalCertificate, change: &str) -> V
         "output" => *output.last_mut().unwrap() ^= 1,
         "statement-result" => {
             let mut q = Reader::new(&output);
-            assert_eq!(
+            assert!(matches!(
                 q.str(64, "format").unwrap(),
                 fa::CLOSE_RUN_STATEMENT_REHEARSAL_OUTPUT_FORMAT
-            );
+                    | fa::CLOSE_RUN_FINANCIAL_REHEARSAL_OUTPUT_FORMAT
+            ));
             assert!(q.u32("statements").unwrap() > 0);
             q.bytes(MAX_CLOSE_RUN_REHEARSAL_CERTIFICATE_BYTES, "selection")
                 .unwrap();
@@ -1088,6 +1692,53 @@ fn rehashed_bytes(certificate: &CloseRunRehearsalCertificate, change: &str) -> V
                 .position(|bytes| bytes == b"FY2026-P02")
                 .unwrap();
             output[start + offset + b"FY2026-P02".len() - 1] = b'3';
+        }
+        "statement-basis" | "statement-tag" => {
+            let mut q = Reader::new(&output);
+            assert_eq!(
+                q.str(64, "format").unwrap(),
+                fa::CLOSE_RUN_FINANCIAL_REHEARSAL_OUTPUT_FORMAT
+            );
+            assert!(q.u32("statements").unwrap() > 0);
+            let start = q.offset() + 4;
+            q.bytes(MAX_CLOSE_RUN_REHEARSAL_CERTIFICATE_BYTES, "selection")
+                .unwrap();
+            assert_eq!(
+                output[start], 1,
+                "functional built-in sorts before company layouts"
+            );
+            output[start] = if change == "statement-tag" { 255 } else { 0 };
+        }
+        "statement-activation" => {
+            let mut q = Reader::new(&output);
+            assert_eq!(
+                q.str(64, "format").unwrap(),
+                fa::CLOSE_RUN_FINANCIAL_REHEARSAL_OUTPUT_FORMAT
+            );
+            let count = q.u32("statements").unwrap();
+            let mut offset = None;
+            for _ in 0..count {
+                let start = q.offset() + 4;
+                let selection = q
+                    .bytes(MAX_CLOSE_RUN_REHEARSAL_CERTIFICATE_BYTES, "selection")
+                    .unwrap();
+                let mut selection = Reader::new(selection);
+                if matches!(selection.u8("kind").unwrap(), 2 | 3) {
+                    selection
+                        .bytes(
+                            fa_model::limits::MAX_STATEMENT_DEFINITION_BYTES,
+                            "definition",
+                        )
+                        .unwrap();
+                    offset = Some(start + selection.offset());
+                    break;
+                }
+                q.bytes(MAX_CLOSE_RUN_REHEARSAL_CERTIFICATE_BYTES, "before")
+                    .unwrap();
+                q.bytes(MAX_CLOSE_RUN_REHEARSAL_CERTIFICATE_BYTES, "after")
+                    .unwrap();
+            }
+            output[offset.expect("company selection")] ^= 1;
         }
         "statement-count" => {
             let mut q = Reader::new(&output);

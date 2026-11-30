@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use fa::{CloseRunRehearsal, CloseTaskRehearsalOutcome, StatementDefinition, StatementSelection};
+use fa::{
+    CloseRunRehearsal, CloseStatementSelection, CloseTaskRehearsalOutcome,
+    CustomStatementSelection, ReportOutput, StatementDefinition, StatementSelection,
+};
 use fa_money::{Amount, UnitId};
 
 use super::{options, required};
@@ -10,7 +13,7 @@ use crate::args::Args;
 use crate::cli::{Ctx, Fail, Out, hex, render_amount, usage};
 use crate::json::{Json, obj, s};
 
-const EXAMPLE: &str = "fa close dry-run --run december [--statement balance-sheet --statement income-statement --comparative FY2025-P12] [--certify | --certificate-out <new-file>] --json";
+const EXAMPLE: &str = "fa close dry-run --run december [--statement balance-sheet --statement definition:company-income --functional --comparative FY2025-P12] [--certify | --certificate-out <new-file>] --json";
 
 pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     options(
@@ -22,11 +25,18 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "--statement",
             "--comparative",
         ],
-        &["--certify"],
+        &["--certify", "--functional"],
     )?;
     let name = required(args, "--run")?;
     let statement_names = args.flag_all("--statement");
     let comparative = args.flag_all("--comparative");
+    let functional = args.switch("--functional");
+    if functional && statement_names.is_empty() {
+        return Err(usage(
+            "--functional requires at least one --statement",
+            EXAMPLE,
+        ));
+    }
     if !comparative.is_empty() && statement_names.is_empty() {
         return Err(usage(
             "--comparative requires at least one --statement",
@@ -39,12 +49,14 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             EXAMPLE,
         ));
     }
-    if statement_names
-        .iter()
-        .any(|name| !matches!(*name, "balance-sheet" | "income-statement"))
-    {
+    if statement_names.iter().any(|name| {
+        !matches!(*name, "balance-sheet" | "income-statement")
+            && !name
+                .strip_prefix("definition:")
+                .is_some_and(|name| !name.is_empty())
+    }) {
         return Err(usage(
-            "--statement must be balance-sheet or income-statement",
+            "--statement must be balance-sheet, income-statement, or definition:<approved-name>",
             EXAMPLE,
         ));
     }
@@ -82,25 +94,63 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 EXAMPLE,
             ));
         }
+        let at = book.head()?;
         for statement in statement_names {
-            selections.push(StatementSelection {
-                definition: StatementDefinition::embedded(statement)
-                    .map_err(|error| Fail::Internal(format!("built-in statement: {error}")))?,
-                periods: vec![view.body.period.clone()],
-                comparative: comparative
-                    .iter()
-                    .map(|period| (*period).to_owned())
-                    .collect(),
-            });
+            let periods = vec![view.body.period.clone()];
+            let comparative = comparative
+                .iter()
+                .map(|period| (*period).to_owned())
+                .collect();
+            let selection = if let Some(definition) = statement.strip_prefix("definition:") {
+                let period = book
+                    .read_scope(principal, &capability)??
+                    .period_at(&view.body.period, Some(at))??
+                    .ok_or_else(|| Fail::Internal("close period is absent".into()))?;
+                let last_day = period
+                    .end
+                    .pred()
+                    .map_err(|error| Fail::Internal(format!("close period end: {error}")))?;
+                let active = book.active_statement_definition(&capability, definition, last_day, at)??
+                    .ok_or_else(|| usage(
+                        format!("approved statement definition {definition} is not active at the close period end"),
+                        EXAMPLE,
+                    ))?;
+                CloseStatementSelection::Custom(CustomStatementSelection {
+                    definition: active.definition,
+                    activation: active.activation,
+                    activated_at: active.recorded_at,
+                    functional,
+                    periods,
+                    comparative,
+                    presentation: None,
+                })
+            } else {
+                let selection = StatementSelection {
+                    definition: StatementDefinition::embedded(statement)
+                        .map_err(|error| Fail::Internal(format!("built-in statement: {error}")))?,
+                    periods,
+                    comparative,
+                };
+                if functional {
+                    CloseStatementSelection::Functional(selection)
+                } else {
+                    CloseStatementSelection::Native(selection)
+                }
+            };
+            selections.push(selection);
         }
     }
     if !certify {
-        let report =
-            book.close_run_rehearsal_with_statements(principal, &capability, name, selections)??;
+        let report = book.close_run_rehearsal_with_financial_statements(
+            principal,
+            &capability,
+            name,
+            selections,
+        )??;
         ctx.out.at_book(&book)?;
         return render(&ctx.out, &book, &report, None);
     }
-    let certified = book.certify_close_run_rehearsal_with_statements(
+    let certified = book.certify_close_run_rehearsal_with_financial_statements(
         principal,
         &capability,
         name,
@@ -131,6 +181,18 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         &retained,
     );
     Ok(())
+}
+
+fn exact_statement(output: &ReportOutput) -> Result<&fa::Statement, Fail> {
+    match output {
+        ReportOutput::Statement(statement) | ReportOutput::FunctionalStatement(statement) => {
+            Ok(statement)
+        }
+        ReportOutput::CustomStatement(report) => Ok(&report.statement),
+        _ => Err(Fail::Internal(
+            "close preview is not a financial statement".into(),
+        )),
+    }
 }
 
 pub(crate) fn render(
@@ -422,11 +484,45 @@ pub(crate) fn render(
             ("pending_delta", s(pending_delta)),
         ]));
     }
-    let mut statements = Vec::with_capacity(report.statements.len());
-    for statement in &report.statements {
-        human.push(format!("  {}:", statement.selection.definition.title()));
-        let columns = statement
-            .after
+    let mut previews = report
+        .statements
+        .iter()
+        .map(|statement| {
+            (
+                statement.selection.definition.title(),
+                &statement.before,
+                &statement.after,
+                None,
+            )
+        })
+        .collect::<Vec<_>>();
+    for statement in &report.financial_statements {
+        let title = match &statement.selection {
+            CloseStatementSelection::Native(selection)
+            | CloseStatementSelection::Functional(selection) => selection.definition.title(),
+            CloseStatementSelection::Custom(selection) => selection.definition.title.as_str(),
+        };
+        previews.push((
+            title,
+            exact_statement(&statement.before)?,
+            exact_statement(&statement.after)?,
+            Some(&statement.selection),
+        ));
+    }
+    let mut statements = Vec::with_capacity(previews.len());
+    for (title, before_statement, after_statement, selection) in previews {
+        let basis = selection.map(|selection| {
+            if selection.is_functional() {
+                "functional"
+            } else {
+                "native"
+            }
+        });
+        human.push(match basis {
+            Some(basis) => format!("  {title} ({basis}):"),
+            None => format!("  {title}:"),
+        });
+        let columns = after_statement
             .columns
             .iter()
             .map(|column| {
@@ -444,10 +540,10 @@ pub(crate) fn render(
             })
             .collect();
         let mut paired: BTreeMap<(String, u32), [Option<&fa::StatementLine>; 2]> = BTreeMap::new();
-        for line in &statement.before.lines {
+        for line in &before_statement.lines {
             paired.entry((line.code.clone(), line.unit_id)).or_default()[0] = Some(line);
         }
-        for line in &statement.after.lines {
+        for line in &after_statement.lines {
             paired.entry((line.code.clone(), line.unit_id)).or_default()[1] = Some(line);
         }
         let mut lines = Vec::with_capacity(paired.len());
@@ -455,8 +551,8 @@ pub(crate) fn render(
             let label = after
                 .or(before)
                 .map_or(code.as_str(), |line| line.label.as_str());
-            let mut values = Vec::with_capacity(statement.after.columns.len());
-            for (index, column) in statement.after.columns.iter().enumerate() {
+            let mut values = Vec::with_capacity(after_statement.columns.len());
+            for (index, column) in after_statement.columns.iter().enumerate() {
                 let amount = |line: Option<&fa::StatementLine>| -> Result<i128, Fail> {
                     match line {
                         None => Ok(0),
@@ -490,27 +586,39 @@ pub(crate) fn render(
                 ("values", Json::Arr(values)),
             ]));
         }
-        statements.push(obj(vec![
-            ("definition", s(&statement.after.definition_name)),
+        let mut fields = vec![
+            ("definition", s(&after_statement.definition_name)),
             (
                 "definition_version",
-                Json::Int(i128::from(statement.after.definition_version)),
+                Json::Int(i128::from(after_statement.definition_version)),
             ),
             (
                 "definition_digest",
-                s(hex(&statement.after.definition_digest)),
+                s(hex(&after_statement.definition_digest)),
             ),
             (
                 "before_known_at",
-                Json::Int(i128::from(statement.before.known_at)),
+                Json::Int(i128::from(before_statement.known_at)),
             ),
             (
                 "after_known_at",
-                Json::Int(i128::from(statement.after.known_at)),
+                Json::Int(i128::from(after_statement.known_at)),
             ),
             ("columns", Json::Arr(columns)),
             ("lines", Json::Arr(lines)),
-        ]));
+        ];
+        fields.push(("basis", basis.map_or(Json::Null, s)));
+        if let Some(CloseStatementSelection::Custom(selection)) = selection {
+            fields.push(("activation", s(format!("{:032x}", selection.activation.0))));
+            fields.push((
+                "activated_at",
+                Json::Int(i128::from(selection.activated_at.0)),
+            ));
+        } else {
+            fields.push(("activation", Json::Null));
+            fields.push(("activated_at", Json::Null));
+        }
+        statements.push(obj(fields));
     }
     if report.tasks.iter().any(|task| {
         matches!(
