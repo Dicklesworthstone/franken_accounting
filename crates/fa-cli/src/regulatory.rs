@@ -128,30 +128,39 @@ pub(crate) fn statement_regulatory(ctx: &mut Ctx<'_>, args: &Args) -> Result<(),
     let reach = ReportSelection::RegulatorySchedule(Box::new(selection.clone()));
     let mut parsed_known_at = None;
     let mut parsed_utc_ns = None;
+    let mut admitted_seq = None;
     let out = &ctx.out;
-    let mut book = ctx.books.open_admitted(args, |book| {
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         if certify {
-            fa_policy::admit_direct_write(&capability)
-                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-            crate::cli::admit_whole_book_read(
+            crate::cli::admit_direct_certification(
                 book,
                 &capability,
-                &[fa_policy::Op::Produce],
                 "certifying a regulatory schedule",
             )?;
         }
+        let scope = book.read_scope(who, &capability)??;
         let (known_at, requested_utc_ns) = known_at_read_flag(args, book, out, &capability)?;
-        book.read_scope(who, &capability)??
-            .admit_report(&reach, known_at)??;
+        if !certify && requested_utc_ns.is_some() {
+            return Err(usage(
+                "an uncertified regulatory schedule reads a recorded sequence: pass --as-known-at <seq>, or add --certify to retain the instant's TimeEvidence",
+                EXAMPLE,
+            ));
+        }
+        let seq = scope.admit_report(&reach, known_at)??;
         prepare_native_certificate_history(book, &capability, known_at)?;
         parsed_known_at = known_at;
         parsed_utc_ns = requested_utc_ns;
+        admitted_seq = Some(seq);
         Ok(())
     })?;
     let known_at = parsed_known_at;
     let requested_utc_ns = parsed_utc_ns;
-    if let Some(seq) = known_at {
-        ctx.out.known_at(seq);
+    if let Some(seq) = admitted_seq {
+        ctx.out.at_prefix(&book, seq);
+    } else if let Some(seq) = known_at {
+        ctx.out.at_prefix(&book, seq);
+    } else {
+        ctx.out.at_book(&book)?;
     }
     let (statement, certificate) = if certify {
         let certified = match requested_utc_ns {

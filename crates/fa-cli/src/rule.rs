@@ -865,29 +865,21 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read"])?;
-    let mut requested_at = None;
+    let mut resolved = None;
     let out = &ctx.out;
-    let book = ctx.books.open_admitted(args, |book| {
+    let book = ctx.books.open_admitted_unstamped(args, |book| {
+        let scope = book.read_scope(who, &cap)??;
         let (known_at, _) = known_at_read_flag(args, book, out, &cap)?;
-        fa_policy::reach(
-            &cap,
-            &fa_policy::Reach {
-                observes: known_at.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
-                ..fa_policy::Reach::whole_book(true)
-            },
-            None,
-        )
-        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-        book.read_scope(who, &cap)??.admit_whole_book(known_at)??;
-        requested_at = known_at;
+        let at = scope.admit_whole_book(known_at)??;
+        resolved = Some((known_at, at));
         Ok(())
     })?;
-    if let Some(seq) = requested_at {
-        ctx.out.known_at(seq);
-    }
+    let (requested_at, at) = resolved
+        .ok_or_else(|| Fail::Internal("rule list known-at coordinate is missing".into()))?;
+    ctx.out.at_prefix(&book, at);
     let (at, versions) = book.rule_versions(requested_at, &cap)??;
     let (_, names) = book.rule_names(Some(at), &cap)??;
-    ctx.out.known_at(at);
+    ctx.out.at_prefix(&book, at);
     let human: Vec<String> = versions
         .iter()
         .map(|v| {
@@ -934,28 +926,20 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let digest = digest_arg(target, SHOW)?;
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read"])?;
-    let mut requested_at = None;
+    let mut resolved = None;
     let out = &ctx.out;
-    let book = ctx.books.open_admitted(args, |book| {
+    let book = ctx.books.open_admitted_unstamped(args, |book| {
+        let scope = book.read_scope(who, &cap)??;
         let (known_at, _) = known_at_read_flag(args, book, out, &cap)?;
-        fa_policy::reach(
-            &cap,
-            &fa_policy::Reach {
-                observes: known_at.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
-                ..fa_policy::Reach::whole_book(true)
-            },
-            None,
-        )
-        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-        book.read_scope(who, &cap)??.admit_whole_book(known_at)??;
-        requested_at = known_at;
+        let at = scope.admit_whole_book(known_at)??;
+        resolved = Some((known_at, at));
         Ok(())
     })?;
-    if let Some(seq) = requested_at {
-        ctx.out.known_at(seq);
-    }
+    let (requested_at, at) = resolved
+        .ok_or_else(|| Fail::Internal("rule show known-at coordinate is missing".into()))?;
+    ctx.out.at_prefix(&book, at);
     let (at, version) = book.rule_version(&digest, requested_at, &cap)??;
-    ctx.out.known_at(at);
+    ctx.out.at_prefix(&book, at);
     let version = version.ok_or_else(|| {
         usage(
             format!(
@@ -1116,7 +1100,7 @@ fn eval(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read"])?;
     let mut selected = None;
-    let book = ctx.books.open_admitted(args, |book| {
+    let book = ctx.books.open_admitted_unstamped(args, |book| {
         let scope = book.read_scope(who, &cap)??;
         let (known_at, _) = known_at_read_flag(args, book, &ctx.out, &cap)?;
         let seq = scope.admit_whole_book(known_at)??;
@@ -1128,6 +1112,7 @@ fn eval(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         None => None,
     };
     let rea = selected.ok_or_else(|| Fail::Internal("event snapshot is missing".into()))?;
+    ctx.out.at_prefix(&book, rea.known_at);
     let rule = match (&text, from_journal) {
         (Some(text), _) => compile_rule(book.context(), text).map_err(Fail::Refusal)?,
         (None, Some(digest)) => {
@@ -1258,7 +1243,7 @@ fn backtest(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read"])?;
     let mut selected = None;
-    let book = ctx.books.open_admitted(args, |book| {
+    let book = ctx.books.open_admitted_unstamped(args, |book| {
         let scope = book.read_scope(who, &cap)??;
         let (known_at, _) = known_at_read_flag(args, book, &ctx.out, &cap)?;
         let seq = scope.admit_whole_book(known_at)??;
@@ -1270,6 +1255,7 @@ fn backtest(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         None => None,
     };
     let rea = selected.ok_or_else(|| Fail::Internal("event snapshot is missing".into()))?;
+    ctx.out.at_prefix(&book, rea.known_at);
     let held = |digest: &[u8; 32]| -> Result<CompiledRule, Fail> {
         let (_, version) = book.rule_version(digest, Some(rea.known_at), &cap)??;
         version.map(|version| version.rule).ok_or_else(|| {

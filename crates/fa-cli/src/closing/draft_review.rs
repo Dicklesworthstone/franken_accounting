@@ -260,29 +260,17 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     let capability = ctx.capability(args, ops)?;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        let scope = book.read_scope(principal, &capability)??;
         if certify {
-            fa_policy::admit_direct_write(&capability)
-                .and_then(|()| {
-                    fa_policy::require(
-                        &capability,
-                        Op::Produce,
-                        "certifying or retaining a draft diff",
-                    )
-                })
-                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            fa_policy::require(
+                &capability,
+                Op::Produce,
+                "certifying or retaining a draft diff",
+            )
+            .and_then(|()| fa_policy::admit_direct_write(&capability))
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         }
-        fa_policy::reach(
-            &capability,
-            &fa_policy::Reach {
-                observes: known_at.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
-                ..fa_policy::Reach::whole_book(true)
-            },
-            None,
-        )
-        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-        let seq = book
-            .read_scope(principal, &capability)??
-            .admit_whole_book(known_at)??;
+        let seq = scope.admit_whole_book(known_at)??;
         if known_at.is_some() {
             require_recorded_prefix(book, seq, EXAMPLE)?;
         }

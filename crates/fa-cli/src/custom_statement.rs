@@ -125,16 +125,21 @@ fn lint(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     )?;
     let cap = ctx.capability(args, &["read"])?;
     let who = ctx.principal(args);
-    let mut book = ctx
-        .books
-        .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
+    let mut admitted_at = None;
+    let out = &ctx.out;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        let scope = book.read_scope(who, &cap)??;
+        let (known_at, _) = known_at_read_flag(args, book, out, &cap)?;
+        let at = scope.admit_whole_book(known_at)??;
+        crate::cli::prepare_native_certificate_history(book, &cap, known_at)?;
+        admitted_at = Some(at);
+        Ok(())
+    })?;
+    let at = admitted_at
+        .ok_or_else(|| Fail::Internal("statement lint known-at coordinate is missing".into()))?;
+    ctx.out.at_prefix(&book, at);
     let definition = file_definition(&ctx.files, args)?;
-    let (known_at, _) = known_at_read_flag(args, &book, &ctx.out, &cap)?;
-    crate::cli::prepare_native_certificate_history(&mut book, &cap, known_at)?;
-    let at = known_at.unwrap_or(book.head()?);
     let lint = book.lint_statement_definition(&cap, &definition, at)??;
-    ctx.out.at_book(&book)?;
-    ctx.out.known_at(at);
     crate::cli::render_statement_lint(ctx, &lint, at)
 }
 

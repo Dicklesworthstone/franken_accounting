@@ -2812,10 +2812,10 @@ fn known_at_bounded_and_scoped_tokens_admit_at_pin_and_never_leak_head_or_access
         "refused certifications must publish no AccessEvent"
     );
 
-    // Native `retain_report_certificate` (exercised via `tb --certify`) must also
-    // check whole-book retention authority before creating `--certificate-out`.
+    // Native `tb --certify` must refuse whole-book retention authority
+    // pre-stamp, publishing no AccessEvent and creating no `--certificate-out`.
     let tb_out = "denied-pinned-tb.bin";
-    f.out_of_scope(
+    f.out_of_scope_unstamped(
         &[
             "--token",
             &pinned_producer,
@@ -2832,6 +2832,470 @@ fn known_at_bounded_and_scoped_tokens_admit_at_pin_and_never_leak_head_or_access
     );
     assert!(
         !f.dir.join(tb_out).exists(),
-        "retain_report_certificate must not write --certificate-out when retention is refused"
+        "tb --certify must not write --certificate-out when retention is refused"
     );
+    assert_eq!(
+        head(&f),
+        settled,
+        "refused native tb --certify must publish no AccessEvent"
+    );
+}
+
+#[test]
+fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_leak() {
+    let f = Fixture::new();
+    let pin = number(data(&f.march), "recorded_at");
+    let pin_text = pin.to_string();
+    let head = |f: &Fixture| {
+        number(
+            f.ok(&["book", "info"]).get("coordinate").unwrap(),
+            "known_at",
+        )
+    };
+
+    // Issue a dry-run-only producer, an Agent producer, a period-scoped reader,
+    // a pinned reader, and a read-only verifier-less token (plus a pinned verifier).
+    let (dry_run_producer, _) = f.issue_ops(
+        "w27-dry-run-producer",
+        &["read", "produce"],
+        &["--requires-dry-run"],
+    );
+    let agent_token = "w27-agent-producer.token".to_string();
+    f.ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "w27-agent-producer",
+        "--profile",
+        "agent",
+        "--op",
+        "read",
+        "--grant",
+        "read",
+        "--op",
+        "produce",
+        "--grant",
+        "produce",
+        "--grant",
+        "issue_capability",
+        "--out",
+        &agent_token,
+    ]);
+    let (march_only, _) = f.issue("w27-march-only", &["--period", "FY2026-P03"]);
+    let (pinned_reader, _) = f.issue("w27-pinned-reader", &["--known-at-most", &pin_text]);
+    let (read_only, _) = f.issue("w27-read-only", &[]);
+    let (pinned_verifier, _) = f.issue_ops(
+        "w27-pinned-verifier",
+        &["read", "verify"],
+        &["--known-at-most", &pin_text],
+    );
+
+    let settled = head(&f);
+    assert!(
+        settled > pin,
+        "fixture head ({settled}) must exceed pin ({pin}) to test HEAD leak"
+    );
+
+    // 1. Direct-write certification gates: both `--requires-dry-run` Human and
+    // Agent capabilities with `read, produce` must refuse pre-stamp (exit 7,
+    // `book: null`, `coordinate: null`, zero AccessEvents) and never write
+    // `--render --out`, `--csv-out`, or `--certificate-out`.
+    let certify_cases: Vec<(&str, &str, Vec<&str>, Option<&str>, &str)> = vec![
+        (
+            "tb --render --certify dry-run",
+            &dry_run_producer,
+            vec![
+                "tb",
+                "--period",
+                "FY2026-P03",
+                "--render",
+                "md",
+                "--out",
+                "w27-denied-tb.md",
+                "--certify",
+            ],
+            Some("w27-denied-tb.md"),
+            "FA-REF-011",
+        ),
+        (
+            "tb --render --certify agent",
+            &agent_token,
+            vec![
+                "tb",
+                "--period",
+                "FY2026-P03",
+                "--render",
+                "md",
+                "--out",
+                "w27-denied-tb-agent.md",
+                "--certify",
+            ],
+            Some("w27-denied-tb-agent.md"),
+            "FA-REF-013",
+        ),
+        (
+            "tb --summary --certify dry-run",
+            &dry_run_producer,
+            vec!["tb", "--summary", "--period", "FY2026-P03", "--certify"],
+            None,
+            "FA-REF-011",
+        ),
+        (
+            "statement balance-sheet --render --certify agent",
+            &agent_token,
+            vec![
+                "statement",
+                "balance-sheet",
+                "--for",
+                "FY2026-P03",
+                "--render",
+                "md",
+                "--out",
+                "w27-denied-bs.md",
+                "--certify",
+            ],
+            Some("w27-denied-bs.md"),
+            "FA-REF-013",
+        ),
+        (
+            "statement balance-sheet --functional --certify dry-run",
+            &dry_run_producer,
+            vec![
+                "statement",
+                "balance-sheet",
+                "--for",
+                "FY2026-P03",
+                "--functional",
+                "--certify",
+            ],
+            None,
+            "FA-REF-011",
+        ),
+        (
+            "statement diff --certify agent",
+            &agent_token,
+            vec![
+                "statement",
+                "diff",
+                "--definition",
+                "balance-sheet",
+                "--for",
+                "FY2026-P03",
+                "--before",
+                "1",
+                "--certify",
+            ],
+            None,
+            "FA-REF-013",
+        ),
+        (
+            "statement equity-roll-forward --certify dry-run",
+            &dry_run_producer,
+            vec![
+                "statement",
+                "equity-roll-forward",
+                "--for",
+                "FY2026-P03",
+                "--certify",
+            ],
+            None,
+            "FA-REF-011",
+        ),
+        (
+            "open-items --csv-out --certify agent",
+            &agent_token,
+            vec![
+                "open-items",
+                "--account",
+                "1000",
+                "--csv-out",
+                "w27-denied-oi.csv",
+                "--certify",
+            ],
+            Some("w27-denied-oi.csv"),
+            "FA-REF-013",
+        ),
+        (
+            "explain balance --certify dry-run",
+            &dry_run_producer,
+            vec![
+                "explain",
+                "balance",
+                "1000",
+                "--period",
+                "FY2026-P03",
+                "--certify",
+            ],
+            None,
+            "FA-REF-011",
+        ),
+        (
+            "gl detail --certify agent",
+            &agent_token,
+            vec![
+                "gl",
+                "detail",
+                "--account",
+                "1000",
+                "--from",
+                "2026-03-01",
+                "--to",
+                "2026-03-31",
+                "--certify",
+            ],
+            None,
+            "FA-REF-013",
+        ),
+        (
+            "procedure run --certify agent",
+            &agent_token,
+            vec!["procedure", "run", "jet.round_amounts", "--certify"],
+            None,
+            "FA-REF-013",
+        ),
+    ];
+    for (label, token, cmd, out_file, expected_refusal) in &certify_cases {
+        let mut argv = vec!["--token", *token];
+        argv.extend_from_slice(cmd);
+        let (exit, event) = f.run(&argv);
+        assert_eq!(exit, 7, "{label}: {event:?}");
+        assert_eq!(
+            text(data(&event), "refusal_id"),
+            *expected_refusal,
+            "{label}: {event:?}"
+        );
+        assert_eq!(
+            event.get("book"),
+            Some(&Json::Null),
+            "{label} leaked book: {event:?}"
+        );
+        assert_eq!(
+            event.get("coordinate"),
+            Some(&Json::Null),
+            "{label} leaked coordinate: {event:?}"
+        );
+        if let Some(path) = out_file {
+            assert!(
+                !f.dir.join(path).exists(),
+                "{label} wrote host output file {path} on refusal"
+            );
+        }
+    }
+    assert_eq!(
+        head(&f),
+        settled,
+        "refused direct-write certifications must publish no AccessEvent"
+    );
+
+    // 2. Scoped read and functional verify gates refuse pre-stamp with zero
+    // AccessEvents and unstamped envelopes.
+    let pre_stamp_scope_cases: Vec<(&str, &str, Vec<&str>, &str)> = vec![
+        (
+            "tb out-of-scope period",
+            &march_only,
+            vec!["tb", "--period", "FY2026-P04", "--activity"],
+            "`periods`",
+        ),
+        (
+            "statement income-statement out-of-scope period",
+            &march_only,
+            vec!["statement", "income-statement", "--for", "FY2026-P04"],
+            "`periods`",
+        ),
+        (
+            "open-items period-scoped",
+            &march_only,
+            vec!["open-items"],
+            "`periods`",
+        ),
+        (
+            "open-items --as-of period-scoped",
+            &march_only,
+            vec!["open-items", "--as-of", "2026-03-31"],
+            "`periods`",
+        ),
+        (
+            "explain balance out-of-scope period",
+            &march_only,
+            vec!["explain", "balance", "1000", "--period", "FY2026-P04"],
+            "`periods`",
+        ),
+        (
+            "cash-policy show period-scoped",
+            &march_only,
+            vec![
+                "cash-policy",
+                "show",
+                "--name",
+                "missing-policy",
+                "--from",
+                "2026-03-01",
+                "--to",
+                "2026-03-31",
+            ],
+            "`periods`",
+        ),
+        (
+            "verify registers --functional missing verify op",
+            &read_only,
+            vec![
+                "verify",
+                "registers",
+                "--functional",
+                "--period",
+                "FY2026-P03",
+            ],
+            "verify",
+        ),
+        (
+            "verify registers --functional pinned HEAD",
+            &pinned_verifier,
+            vec![
+                "verify",
+                "registers",
+                "--functional",
+                "--period",
+                "FY2026-P03",
+            ],
+            "`known_at`",
+        ),
+    ];
+    for (label, token, cmd, expected_msg) in &pre_stamp_scope_cases {
+        let mut argv = vec!["--token", *token];
+        argv.extend_from_slice(cmd);
+        f.out_of_scope_unstamped(&argv, expected_msg);
+        assert_eq!(
+            head(&f),
+            settled,
+            "{label} must publish no AccessEvent on pre-stamp refusal"
+        );
+    }
+
+    // 3. Pinned readers on unstamped historical paths never receive HEAD in
+    // either error or success envelopes.
+    let pinned_error_cases: Vec<(&str, Vec<&str>)> = vec![
+        (
+            "event show missing at pin",
+            vec![
+                "--token",
+                &pinned_reader,
+                "event",
+                "show",
+                "NO-SUCH-EVENT",
+                "--as-known-at",
+                &pin_text,
+            ],
+        ),
+        (
+            "rule show missing at pin",
+            vec![
+                "--token",
+                &pinned_reader,
+                "rule",
+                "show",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "--as-known-at",
+                &pin_text,
+            ],
+        ),
+        (
+            "gl detail invalid date range at pin",
+            vec![
+                "--token",
+                &pinned_reader,
+                "gl",
+                "detail",
+                "--account",
+                "1000",
+                "--from",
+                "2026-03-31",
+                "--to",
+                "2026-03-01",
+                "--as-known-at",
+                &pin_text,
+            ],
+        ),
+        (
+            "cash-policy show missing at pin",
+            vec![
+                "--token",
+                &pinned_reader,
+                "cash-policy",
+                "show",
+                "--name",
+                "missing-policy",
+                "--from",
+                "2026-03-01",
+                "--to",
+                "2026-03-31",
+                "--as-known-at",
+                &pin_text,
+            ],
+        ),
+        (
+            "statement equity-roll-forward missing period at pin",
+            vec![
+                "--token",
+                &pinned_reader,
+                "statement",
+                "equity-roll-forward",
+                "--for",
+                "FY2099-P01",
+                "--as-known-at",
+                &pin_text,
+            ],
+        ),
+    ];
+    for (label, argv) in &pinned_error_cases {
+        let (exit, event) = f.run(argv);
+        assert_ne!(exit, 0, "{label}: {event:?}");
+        assert_eq!(
+            number(event.get("coordinate").unwrap(), "known_at"),
+            pin,
+            "{label} leaked HEAD in error coordinate: {event:?}"
+        );
+    }
+
+    for (label, argv) in [
+        (
+            "chart roles at pin",
+            vec![
+                "--token",
+                pinned_reader.as_str(),
+                "chart",
+                "roles",
+                "--as-known-at",
+                pin_text.as_str(),
+            ],
+        ),
+        (
+            "rule list at pin",
+            vec![
+                "--token",
+                pinned_reader.as_str(),
+                "rule",
+                "list",
+                "--as-known-at",
+                pin_text.as_str(),
+            ],
+        ),
+        (
+            "event list at pin",
+            vec![
+                "--token",
+                pinned_reader.as_str(),
+                "event",
+                "list",
+                "--as-known-at",
+                pin_text.as_str(),
+            ],
+        ),
+    ] {
+        let ok = f.ok(&argv);
+        assert_eq!(
+            number(ok.get("coordinate").unwrap(), "known_at"),
+            pin,
+            "{label} must stamp pinned coordinate: {ok:?}"
+        );
+    }
 }

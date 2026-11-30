@@ -751,34 +751,15 @@ fn functional_selected(
     let mut requested = None;
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
-        fa_policy::admit_read(&capability, capability.holder(), book.context().book_id)
-            .and_then(|()| {
-                if certify {
-                    fa_policy::require(
-                        &capability,
-                        fa_policy::Op::Produce,
-                        "certifying a functional trial balance",
-                    )
-                    .and_then(|()| fa_policy::admit_direct_write(&capability))
-                } else {
-                    Ok(())
-                }
-            })
-            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        if certify {
+            crate::cli::admit_direct_certification(
+                book,
+                &capability,
+                "certifying a functional trial balance",
+            )?;
+        }
         let scope = book.read_scope(capability.holder(), &capability)??;
         let resolved = known_at_read_flag(args, book, out, &capability)?;
-        let reach = fa_policy::Reach {
-            observes: if certify {
-                fa_policy::Observes::Head
-            } else {
-                resolved
-                    .0
-                    .map_or(fa_policy::Observes::Head, fa_policy::Observes::At)
-            },
-            ..fa_policy::Reach::whole_book(true)
-        };
-        fa_policy::reach(&capability, &reach, None)
-            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         scope.admit_whole_book(if certify { None } else { resolved.0 })??;
         requested = Some(resolved);
         Ok(())

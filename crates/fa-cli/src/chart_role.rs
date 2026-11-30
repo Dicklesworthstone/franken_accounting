@@ -196,28 +196,20 @@ pub(crate) fn roles(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let registry = registry()?;
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read"])?;
-    let mut requested_at = None;
+    let mut admitted_at = None;
     let out = &ctx.out;
-    let book = ctx.books.open_admitted(args, |book| {
+    let book = ctx.books.open_admitted_unstamped(args, |book| {
+        let scope = book.read_scope(who, &cap)??;
         let (known_at, _) = known_at_read_flag(args, book, out, &cap)?;
-        fa_policy::reach(
-            &cap,
-            &fa_policy::Reach {
-                observes: known_at.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
-                ..fa_policy::Reach::whole_book(true)
-            },
-            None,
-        )
-        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-        book.read_scope(who, &cap)??.admit_whole_book(known_at)??;
-        requested_at = known_at;
+        let at = scope.admit_whole_book(known_at)??;
+        admitted_at = Some((known_at, at));
         Ok(())
     })?;
-    if let Some(seq) = requested_at {
-        ctx.out.known_at(seq);
-    }
+    let (requested_at, at) = admitted_at
+        .ok_or_else(|| Fail::Internal("chart roles known-at coordinate is missing".into()))?;
+    ctx.out.at_prefix(&book, at);
     let (at, roles) = book.account_roles(requested_at, &cap)??;
-    ctx.out.known_at(at);
+    ctx.out.at_prefix(&book, at);
     let codes: BTreeMap<VId, String> = book
         .accounts_at(at, &cap)??
         .into_iter()

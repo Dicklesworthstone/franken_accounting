@@ -13857,6 +13857,20 @@ fn tb_net(code: &str, debits: i128, credits: i128) -> Result<i128, Fail> {
     })
 }
 
+/// Admit current whole-book Read, Produce and direct-write authority before a
+/// certifying command observes book metadata or writes any host output.
+pub(crate) fn admit_direct_certification(
+    book: &Book,
+    capability: &Capability,
+    purpose: &str,
+) -> Result<(), Fail> {
+    book.read_scope(capability.holder(), capability)??;
+    fa_policy::require(capability, fa_policy::Op::Produce, purpose)
+        .and_then(|()| fa_policy::admit_direct_write(capability))
+        .and_then(|()| fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None))
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))
+}
+
 /// Complete report families admit their native input closure before loading
 /// history, including Produce when their existing retention contract needs it.
 pub(crate) fn prepare_certificate_history(
@@ -13865,6 +13879,9 @@ pub(crate) fn prepare_certificate_history(
     additional_ops: &[fa_policy::Op],
     known_at: Option<CommitSeq>,
 ) -> Result<(), Fail> {
+    if additional_ops.contains(&fa_policy::Op::Produce) {
+        admit_direct_certification(book, capability, "certifying and retaining a report")?;
+    }
     admit_whole_book_read(
         book,
         capability,
@@ -13915,6 +13932,63 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if args.switch("--functional") {
         return crate::fx::functional_tb(ctx, args);
     }
+    if args.positional.len() != 1 {
+        return Err(usage("unexpected trial-balance argument", "fa tb --help"));
+    }
+    if args.flag_all("--as-of").len() > 1 {
+        return Err(usage("--as-of may be supplied only once", "fa tb --help"));
+    }
+    if args.flag_all("--certificate-out").len() > 1 {
+        return Err(usage(
+            "--certificate-out may be supplied only once",
+            "fa tb --help",
+        ));
+    }
+    if !args.flag_all("--root").is_empty() && !args.switch("--summary") {
+        return Err(usage(
+            "--root requires --summary",
+            "fa tb --period <code> --summary --root <code> --json",
+        ));
+    }
+    let view = crate::issuance::reported_view(args, TB_VIEW_EXAMPLE)?;
+    let as_of_day = if let Some(date) = args.flag("--as-of") {
+        if args.flag("--period").is_some()
+            || args.flag("--fiscal-year").is_some()
+            || args.switch("--activity")
+        {
+            return Err(usage(
+                "--as-of cannot be combined with --period, --fiscal-year or --activity",
+                "fa tb --as-of 2026-03-15 --book <dir>",
+            ));
+        }
+        Some(DateDay::parse(date).map_err(|e| {
+            usage(
+                format!("{e}; --as-of requires a civil date; instant selectors are unsupported"),
+                "--as-of YYYY-MM-DD",
+            )
+        })?)
+    } else {
+        if args.flag_all("--fiscal-year").len() > 1
+            || (args.flag("--fiscal-year").is_some() && args.flag("--period").is_some())
+        {
+            return Err(usage(
+                "select repeated --period values or one --fiscal-year, not both",
+                "--period FY2026-P03 (repeatable) or --fiscal-year 2026",
+            ));
+        }
+        if let Some(fy) = args.flag("--fiscal-year")
+            && fy.parse::<i32>().is_err()
+        {
+            return Err(usage("--fiscal-year must be a year", "--fiscal-year 2026"));
+        }
+        if args.flag("--fiscal-year").is_none() && args.flag_all("--period").is_empty() {
+            return Err(usage(
+                "no periods selected",
+                "--period FY2026-P03 (repeatable) or --fiscal-year 2026",
+            ));
+        }
+        None
+    };
     let who = ctx.principal(args);
     let retain_certificate = args.switch("--certify") || args.flag("--certificate-out").is_some();
     let summary_cap = if args.switch("--summary") {
@@ -13942,7 +14016,10 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         None => ctx.capability(args, &["read"])?,
     };
     let out = &ctx.out;
-    let mut summary_coordinate = None;
+    let is_scenario_branch = args
+        .flag("--branch")
+        .is_some_and(|branch| branch != "trunk");
+    let mut resolved_coordinate = None;
     // A trial balance stamps its admitted report prefix. Opening at HEAD
     // would expose that frontier in refusals and discard resolved TimeEvidence.
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
@@ -13951,72 +14028,88 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             // --root selects fewer displayed groups. Certification and branch
             // materialization require current whole-book reach.
             if retain_certificate {
-                fa_policy::require(
+                admit_direct_certification(
+                    book,
                     capability,
-                    fa_policy::Op::Produce,
                     "certifying and retaining a summary trial balance",
-                )
-                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+                )?;
+            } else {
+                book.read_scope(who, capability)??;
             }
-            book.read_scope(who, capability)??;
-            let known_at = if retain_certificate
-                || args
-                    .flag("--branch")
-                    .is_some_and(|branch| branch != "trunk")
-            {
+            let known_at = if retain_certificate || is_scenario_branch {
                 None
             } else {
                 let coordinate = known_at_read_flag(args, book, out, capability)?;
-                summary_coordinate = Some(coordinate);
+                resolved_coordinate = Some(coordinate);
                 coordinate.0
             };
             book.prepare_report_history(who, capability, known_at)??;
         } else if let Some(capability) = certify_cap.as_ref() {
+            admit_direct_certification(
+                book,
+                capability,
+                "certifying and retaining a trial balance",
+            )?;
+            if !is_scenario_branch {
+                let coordinate = known_at_read_flag(args, book, out, capability)?;
+                resolved_coordinate = Some(coordinate);
+            }
             prepare_native_certificate_history(book, capability, None)?;
         } else {
-            book.read_scope(who, &read_cap)??;
+            let scope = book.read_scope(who, &read_cap)??;
+            if !is_scenario_branch {
+                let coordinate = known_at_read_flag(args, book, out, &read_cap)?;
+                if let Some(day) = as_of_day {
+                    scope.admit_as_of(day, coordinate.0)??;
+                } else if let Some(fy) = args.flag("--fiscal-year") {
+                    let year: i32 = fy
+                        .parse()
+                        .map_err(|_| usage("--fiscal-year must be a year", "--fiscal-year 2026"))?;
+                    let definitions =
+                        book.context()
+                            .calendar
+                            .periods_for_year(year)
+                            .map_err(|error| {
+                                usage(
+                                    format!("cannot resolve fiscal year {year}: {error}"),
+                                    "select a valid fiscal year",
+                                )
+                            })?;
+                    let codes: Vec<String> = definitions.into_iter().map(|p| p.code).collect();
+                    let selection = if args.switch("--activity") {
+                        TrialBalanceSelection::Activity(codes)
+                    } else {
+                        TrialBalanceSelection::Periods(codes)
+                    };
+                    scope.admit_report(&selection.into(), coordinate.0)??;
+                } else {
+                    let mut periods: Vec<String> = args
+                        .flag_all("--period")
+                        .iter()
+                        .map(|p| (*p).to_string())
+                        .collect();
+                    periods.sort();
+                    periods.dedup();
+                    let selection = if args.switch("--activity") {
+                        TrialBalanceSelection::Activity(periods)
+                    } else {
+                        TrialBalanceSelection::Periods(periods)
+                    };
+                    scope.admit_report(&selection.into(), coordinate.0)??;
+                }
+                resolved_coordinate = Some(coordinate);
+            }
         }
         Ok(())
     })?;
-    if args.positional.len() != 1 {
-        return Err(usage("unexpected trial-balance argument", "fa tb --help"));
-    }
-    if args.flag_all("--as-of").len() > 1 {
-        return Err(usage("--as-of may be supplied only once", "fa tb --help"));
-    }
-    if args.flag_all("--certificate-out").len() > 1 {
-        return Err(usage(
-            "--certificate-out may be supplied only once",
-            "fa tb --help",
-        ));
-    }
-    if !args.flag_all("--root").is_empty() && !args.switch("--summary") {
-        return Err(usage(
-            "--root requires --summary",
-            "fa tb --period <code> --summary --root <code> --json",
-        ));
-    }
-    let view = crate::issuance::reported_view(args, TB_VIEW_EXAMPLE)?;
-    let (mut known_at, requested_utc_ns) = match summary_coordinate {
+    let (mut known_at, requested_utc_ns) = match resolved_coordinate {
         Some(coordinate) => coordinate,
         None => known_at_read_flag(args, &book, out, &read_cap)?,
     };
-    let selection = if let Some(date) = args.flag("--as-of") {
-        if args.flag("--period").is_some()
-            || args.flag("--fiscal-year").is_some()
-            || args.switch("--activity")
-        {
-            return Err(usage(
-                "--as-of cannot be combined with --period, --fiscal-year or --activity",
-                "fa tb --as-of 2026-03-15 --book <dir>",
-            ));
-        }
-        let day = DateDay::parse(date).map_err(|e| {
-            usage(
-                format!("{e}; --as-of requires a civil date; instant selectors are unsupported"),
-                "--as-of YYYY-MM-DD",
-            )
-        })?;
+    if let Some(seq) = known_at {
+        out.at_prefix(&book, seq);
+    }
+    let selection = if let Some(day) = as_of_day {
         TrialBalanceSelection::AsOf(day)
     } else {
         let periods = selected_periods_at(args, &mut book, who, &read_cap, known_at)?;
@@ -14831,41 +14924,47 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             &["read"]
         },
     )?;
-    let mut book = ctx.books.open_admitted(args, |book| {
-        if functional {
-            let selected = args
-                .flag("--known-at")
-                .or_else(|| args.flag("--as-known-at"))
-                .and_then(|raw| raw.parse::<u64>().ok())
-                .map(CommitSeq);
-            fa_policy::admit_read(&capability, who, book.context().book_id)
-                .and_then(|()| {
-                    fa_policy::reach(
-                        &capability,
-                        &fa_policy::Reach {
-                            observes: selected
-                                .map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
-                            ..fa_policy::Reach::whole_book(true)
-                        },
-                        None,
-                    )
-                })
-                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-        } else {
-            prepare_native_certificate_history(book, &capability, None)?;
-        }
-        book.read_scope(who, &capability)??;
-        Ok(())
-    })?;
-    let (mut known_at, requested_utc_ns) = known_at_flag(args, &book, &ctx.out)?;
     // Each column's reach is judged against the scope caveats before the
-    // period's transitions or any column is read (doctrine 8, fa-0x0), and
-    // the pinned coordinate is judged again before the fold.
+    // book is stamped or any column/transition is read (doctrine 8, fa-0x0),
+    // and the pinned coordinate is judged again before the fold.
     let reach = if functional {
         ReportSelection::FunctionalStatement(Box::new(selection.clone()))
     } else {
         ReportSelection::from(selection.clone())
     };
+    let is_scenario_branch = args
+        .flag("--branch")
+        .is_some_and(|branch| branch != "trunk");
+    let mut resolved_coordinate = None;
+    let mut admitted_seq = None;
+    let out = &ctx.out;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        if certify {
+            admit_direct_certification(book, &capability, "certifying and retaining a statement")?;
+        }
+        let scope = book.read_scope(who, &capability)??;
+        if !is_scenario_branch {
+            let coordinate = known_at_read_flag(args, book, out, &capability)?;
+            let seq = scope.admit_report(&reach, coordinate.0)??;
+            resolved_coordinate = Some(coordinate);
+            admitted_seq = Some(seq);
+        }
+        if !functional {
+            prepare_native_certificate_history(book, &capability, None)?;
+        }
+        Ok(())
+    })?;
+    let (mut known_at, requested_utc_ns) = match resolved_coordinate {
+        Some(coordinate) => coordinate,
+        None => known_at_read_flag(args, &book, &ctx.out, &capability)?,
+    };
+    if let Some(seq) = admitted_seq {
+        ctx.out.at_prefix(&book, seq);
+    } else if let Some(seq) = known_at {
+        ctx.out.at_prefix(&book, seq);
+    } else {
+        ctx.out.at_book(&book)?;
+    }
     // Plan §7.4: native views retain their coordinate semantics. Functional
     // issued views replay the saved question and inherit omitted comparatives;
     // selecting an old prefix alone cannot establish the issued valuation basis.
@@ -17722,32 +17821,6 @@ pub(crate) fn open_items_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
             RENDER_EXAMPLE,
         ));
     }
-    let who = ctx.principal(args);
-    let certify = args.switch("--certify") || args.flag("--certificate-out").is_some();
-    let read_cap = ctx.capability(
-        args,
-        if certify {
-            &["read", "produce"]
-        } else {
-            &["read"]
-        },
-    )?;
-    let certify_cap = if args.flag("--as-of").is_none() && certify {
-        Some(read_cap.clone())
-    } else {
-        None
-    };
-    let out = &ctx.out;
-    let mut book = if let Some(capability) = certify_cap.as_ref() {
-        ctx.books.open_admitted(args, |book| {
-            prepare_native_certificate_history(book, capability, None)
-        })?
-    } else {
-        ctx.books.open_admitted(args, |book| {
-            book.read_scope(who, &read_cap)??;
-            Ok(())
-        })?
-    };
     if args.positional.len() != 1 {
         return Err(usage(
             "unexpected open-items argument",
@@ -17766,23 +17839,95 @@ pub(crate) fn open_items_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
             "fa open-items --help",
         ));
     }
-    let account = args
-        .flag("--account")
-        .map(|code| account_vid(book.context().book_id, code));
-    let (known_at, requested_utc_ns) = known_at_flag(args, &book, out)?;
-    let (report, certificate) = if let Some(as_of) = args.flag("--as-of") {
-        if args.switch("--certify") || args.flag("--certificate-out").is_some() {
+    for flag in ["--csv-out", "--applications-csv-out"] {
+        if args.flag_all(flag).len() > 1 {
+            return Err(usage(
+                format!("{flag} may be supplied only once"),
+                "fa open-items --help",
+            ));
+        }
+    }
+    let certify = args.switch("--certify") || args.flag("--certificate-out").is_some();
+    let as_of_day = if let Some(as_of) = args.flag("--as-of") {
+        if certify {
             return Err(usage(
                 "--as-of open-items snapshot cannot be combined with --certify; use `fa gl aging` for effective-date aging",
                 "fa open-items [--account <code>] --as-of YYYY-MM-DD --book <dir>",
             ));
         }
-        let day = DateDay::parse(as_of).map_err(|e| {
+        Some(DateDay::parse(as_of).map_err(|e| {
             usage(
                 format!("{e}; --as-of requires a civil date; instant selectors are unsupported"),
                 "--as-of YYYY-MM-DD",
             )
-        })?;
+        })?)
+    } else {
+        None
+    };
+    let who = ctx.principal(args);
+    let read_cap = ctx.capability(
+        args,
+        if certify {
+            &["read", "produce"]
+        } else {
+            &["read"]
+        },
+    )?;
+    let certify_cap = if as_of_day.is_none() && certify {
+        Some(read_cap.clone())
+    } else {
+        None
+    };
+    let is_scenario_branch = args
+        .flag("--branch")
+        .is_some_and(|branch| branch != "trunk");
+    let mut resolved_coordinate = None;
+    let mut admitted_seq = None;
+    let out = &ctx.out;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        if let Some(capability) = certify_cap.as_ref() {
+            admit_direct_certification(
+                book,
+                capability,
+                "certifying and retaining an open-items report",
+            )?;
+            if !is_scenario_branch {
+                resolved_coordinate = Some(known_at_read_flag(args, book, out, capability)?);
+            }
+            prepare_native_certificate_history(book, capability, None)?;
+        } else {
+            let scope = book.read_scope(who, &read_cap)??;
+            if !is_scenario_branch {
+                let coordinate = known_at_read_flag(args, book, out, &read_cap)?;
+                let seq = if let Some(day) = as_of_day {
+                    scope.admit_as_of(day, coordinate.0)??
+                } else {
+                    let account = args
+                        .flag("--account")
+                        .map(|code| account_vid(book.context().book_id, code));
+                    scope.admit_report(&ReportSelection::OpenItems { account }, coordinate.0)??
+                };
+                resolved_coordinate = Some(coordinate);
+                admitted_seq = Some(seq);
+            }
+        }
+        Ok(())
+    })?;
+    let account = args
+        .flag("--account")
+        .map(|code| account_vid(book.context().book_id, code));
+    let (known_at, requested_utc_ns) = match resolved_coordinate {
+        Some(coordinate) => coordinate,
+        None => known_at_read_flag(args, &book, out, &read_cap)?,
+    };
+    if let Some(seq) = admitted_seq {
+        out.at_prefix(&book, seq);
+    } else if let Some(seq) = known_at {
+        out.at_prefix(&book, seq);
+    } else {
+        out.at_book(&book)?;
+    }
+    let (report, certificate) = if let Some(day) = as_of_day {
         // Judged against the scope caveats before the query is constructed
         // (doctrine 8, fa-0x0): the snapshot reaches every period that
         // starts by its day.
@@ -19521,17 +19666,11 @@ fn gl_certificate_preflight(
     args: &Args,
     capability: &Capability,
 ) -> Result<(), Fail> {
-    fa_policy::admit_read(capability, capability.holder(), book.context().book_id)
-        .and_then(|()| fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None))
-        .and_then(|()| {
-            fa_policy::require(
-                capability,
-                fa_policy::Op::Produce,
-                "certifying and retaining a general-ledger report",
-            )
-        })
-        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-    book.read_scope(capability.holder(), capability)??;
+    admit_direct_certification(
+        book,
+        capability,
+        "certifying and retaining a general-ledger report",
+    )?;
     if let Some(path) = args.flag("--certificate-out") {
         if path.is_empty() || path == "-" {
             return Err(usage(
@@ -20445,28 +20584,43 @@ fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         },
     )?;
     let out = &ctx.out;
-    let admit_report = |book: &mut Book| -> Result<(), Fail> {
-        if certify {
-            gl_certificate_preflight(book, &ctx.files, args, &capability)?;
-        } else if plain_gl_prefix_read(args) {
-            // These plain reports read one complete recorded prefix before
-            // projecting their account/date selection. Admit that prefix,
-            // never the selected output rows, and keep all non-temporal
-            // scopes fail-closed. Instant resolution still needs head access.
-            book.read_scope(who, &capability)??;
-            let (known_at, _) = known_at_read_flag(args, book, out, &capability)?;
-            book.prepare_report_history(who, &capability, known_at)??;
-            return Ok(());
+    let files = &ctx.files;
+    let prefix_read = plain_gl_prefix_read(args);
+    let open_gl = |books: &mut BookSource<'_>| -> Result<BookRef<'_>, Fail> {
+        let mut admitted_prefix = None;
+        let admit_report = |book: &mut Book| -> Result<(), Fail> {
+            if certify {
+                gl_certificate_preflight(book, files, args, &capability)?;
+            } else if prefix_read {
+                // These plain reports read one complete recorded prefix before
+                // projecting their account/date selection. Admit that prefix,
+                // never the selected output rows, and keep all non-temporal
+                // scopes fail-closed. Instant resolution still needs head access.
+                let scope = book.read_scope(who, &capability)??;
+                let (known_at, _) = known_at_read_flag(args, book, out, &capability)?;
+                let at = scope.admit_whole_book(known_at)??;
+                book.prepare_report_history(who, &capability, known_at)??;
+                admitted_prefix = Some(at);
+                return Ok(());
+            } else {
+                book.read_scope(who, &capability)??;
+                fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None)
+                    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            }
+            book.prepare_report_history(who, &capability, None)??;
+            Ok(())
+        };
+        if prefix_read {
+            let book = books.open_admitted_unstamped(args, admit_report)?;
+            if let Some(at) = admitted_prefix {
+                out.at_prefix(&book, at);
+            } else {
+                out.at_book(&book)?;
+            }
+            Ok(book)
         } else {
-            fa_policy::admit_read(&capability, who, book.context().book_id)
-                .and_then(|()| {
-                    fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None)
-                })
-                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-            book.read_scope(who, &capability)??;
+            books.open_admitted(args, admit_report)
         }
-        book.prepare_report_history(who, &capability, None)??;
-        Ok(())
     };
     match sub {
         Some("detail") => {
@@ -20476,7 +20630,7 @@ fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "fa gl detail --account <code> --from YYYY-MM-DD --to YYYY-MM-DD --book <dir>",
                 ));
             }
-            let mut book = ctx.books.open_admitted(args, admit_report)?;
+            let mut book = open_gl(&mut ctx.books)?;
             let req = parse_gl_scope(
                 args,
                 &book,
@@ -20530,7 +20684,7 @@ fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "fa gl roll-forward --account <code> --from YYYY-MM-DD --to YYYY-MM-DD --book <dir>",
                 ));
             }
-            let mut book = ctx.books.open_admitted(args, admit_report)?;
+            let mut book = open_gl(&mut ctx.books)?;
             let req = parse_gl_scope(
                 args,
                 &book,
@@ -20672,7 +20826,7 @@ fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "fa aging ar --as-of YYYY-MM-DD, or fa gl aging --account <code> --as-of YYYY-MM-DD",
                 ));
             }
-            let mut book = ctx.books.open_admitted(args, admit_report)?;
+            let mut book = open_gl(&mut ctx.books)?;
             let as_of = args.require("--as-of", "YYYY-MM-DD")?;
             let day = DateDay::parse(as_of).map_err(|e| {
                 usage(
@@ -21281,7 +21435,7 @@ fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "fa gl cash-flow --account <code> --from YYYY-MM-DD --to YYYY-MM-DD --policy <file.json|-> --book <dir>",
                 ));
             }
-            let mut book = ctx.books.open_admitted(args, admit_report)?;
+            let mut book = open_gl(&mut ctx.books)?;
             for flag in ["--policy", "--policy-name"] {
                 if args.flag_all(flag).len() > 1 {
                     return Err(usage(
@@ -21719,7 +21873,7 @@ fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 "--account",
                 "<code> (an AnyUnit lot-tracked account such as 1400)",
             )?;
-            let mut book = ctx.books.open_admitted(args, admit_report)?;
+            let mut book = open_gl(&mut ctx.books)?;
             let account = account_vid(book.context().book_id, account_code);
             let effective_through = match args.flag("--as-of") {
                 Some(as_of) => {
@@ -22164,18 +22318,28 @@ fn statement_equity_roll_forward(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), F
         },
     )?;
     let out = &ctx.out;
-    let mut book = ctx
-        .books
-        .open_admitted(args, |book: &mut Book| -> Result<(), Fail> {
-            if certify {
-                gl_certificate_preflight(book, &ctx.files, args, &capability)?;
-            }
-            book.read_scope(who, &capability)??;
-            let (known_at, _) = known_at_read_flag(args, book, out, &capability)?;
-            book.prepare_report_history(who, &capability, known_at)??;
-            Ok(())
-        })?;
-    let (mut known_at, _) = known_at_flag(args, &book, out)?;
+    let mut resolved_known_at = None;
+    let mut admitted_at = None;
+    let mut book =
+        ctx.books
+            .open_admitted_unstamped(args, |book: &mut Book| -> Result<(), Fail> {
+                if certify {
+                    gl_certificate_preflight(book, &ctx.files, args, &capability)?;
+                }
+                let scope = book.read_scope(who, &capability)??;
+                let (known_at, _) = known_at_read_flag(args, book, out, &capability)?;
+                let at = scope.admit_whole_book(known_at)??;
+                book.prepare_report_history(who, &capability, known_at)??;
+                resolved_known_at = known_at;
+                admitted_at = Some(at);
+                Ok(())
+            })?;
+    let mut known_at = resolved_known_at;
+    if let Some(at) = admitted_at {
+        out.at_prefix(&book, at);
+    } else {
+        out.at_book(&book)?;
+    }
     if let Some(view) = &view {
         // Resolve the period's issuance/Lock only after current whole-book
         // authority, then judge the selected historical prefix again below.
@@ -23912,17 +24076,51 @@ fn explain_balance_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     } else {
         None
     };
-    let mut book = if let Some(capability) = certify_cap.as_ref() {
-        ctx.books.open_admitted(args, |book| {
-            prepare_native_certificate_history(book, capability, None)
-        })?
-    } else {
-        ctx.books.open_admitted(args, |book| {
-            book.read_scope(who, &read_cap)??;
-            Ok(())
-        })?
+    let is_scenario_branch = args
+        .flag("--branch")
+        .is_some_and(|branch| branch != "trunk");
+    let mut resolved_coordinate = None;
+    let mut admitted_seq = None;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        if let Some(capability) = certify_cap.as_ref() {
+            admit_direct_certification(
+                book,
+                capability,
+                "certifying and retaining a balance explanation",
+            )?;
+            if !is_scenario_branch {
+                resolved_coordinate = Some(known_at_read_flag(args, book, out, capability)?);
+            }
+            prepare_native_certificate_history(book, capability, None)?;
+        } else {
+            let scope = book.read_scope(who, &read_cap)??;
+            if !is_scenario_branch {
+                let coordinate = known_at_read_flag(args, book, out, &read_cap)?;
+                let account = account_vid(book.context().book_id, code);
+                let seq = scope.admit_report(
+                    &ReportSelection::ExplainBalance {
+                        account,
+                        period: period.to_string(),
+                    },
+                    coordinate.0,
+                )??;
+                resolved_coordinate = Some(coordinate);
+                admitted_seq = Some(seq);
+            }
+        }
+        Ok(())
+    })?;
+    let (mut known_at, requested_utc_ns) = match resolved_coordinate {
+        Some(coordinate) => coordinate,
+        None => known_at_read_flag(args, &book, out, &read_cap)?,
     };
-    let (mut known_at, requested_utc_ns) = known_at_flag(args, &book, out)?;
+    if let Some(seq) = admitted_seq {
+        out.at_prefix(&book, seq);
+    } else if let Some(seq) = known_at {
+        out.at_prefix(&book, seq);
+    } else {
+        out.at_book(&book)?;
+    }
     let account = account_vid(book.context().book_id, code);
     if let Some(view) = &view {
         // The period's scope is judged before its issuances, transitions or
@@ -24320,14 +24518,24 @@ fn verify_functional_registers_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(),
     }
     let principal = ctx.principal(args);
     let capability = ctx.capability(args, &["read", "verify"])?;
+    let mut resolved = None;
+    let out = &ctx.out;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
-        book.read_scope(principal, &capability)??;
+        let scope = book.read_scope(principal, &capability)??;
+        fa_policy::require(
+            &capability,
+            fa_policy::Op::Verify,
+            "verifying functional registers",
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        let (selected, _) = known_at_read_flag(args, book, out, &capability)?;
+        let at = scope.admit_whole_book(selected)??;
+        resolved = Some((selected, at));
         Ok(())
     })?;
-    let (selected, _) = known_at_read_flag(args, &book, &ctx.out, &capability)?;
-    let at = book
-        .read_scope(principal, &capability)??
-        .admit_whole_book(selected)??;
+    let (selected, at) =
+        resolved.ok_or_else(|| Fail::Internal("functional verify coordinate is missing".into()))?;
+    ctx.out.at_prefix(&book, at);
     let periods = selected_periods_at(args, &mut book, principal, &capability, selected)?;
     let period_refs: Vec<_> = periods.iter().map(String::as_str).collect();
     let verified =
@@ -25690,27 +25898,46 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     fa_policy::require(&cap, op, "reading or certifying a procedure")
                         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
                 }
+                if certify {
+                    fa_policy::admit_direct_write(&cap)
+                        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+                }
                 fa_policy::reach(&cap, &fa_policy::Reach::whole_book(true), None)
                     .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
                 Some(cap)
             } else {
                 None
             };
+            let mut resolved_known_at = None;
             let mut book = if let Some(cap) = &protected_cap {
                 ctx.books.open_admitted(args, |book| {
                     book.read_scope(who, cap)??;
+                    let (at, requested_utc_ns) = known_at_flag(args, book, out)?;
+                    if requested_utc_ns.is_some() {
+                        return Err(usage(
+                            "procedures run at a recorded sequence, not at an instant",
+                            "--known-at HEAD or --known-at <commit sequence>",
+                        ));
+                    }
+                    resolved_known_at = Some(at);
                     Ok(())
                 })?
             } else {
                 ctx.books.open(args)?
             };
-            let (known_at, requested_utc_ns) = known_at_flag(args, &book, out)?;
-            if requested_utc_ns.is_some() {
-                return Err(usage(
-                    "procedures run at a recorded sequence, not at an instant",
-                    "--known-at HEAD or --known-at <commit sequence>",
-                ));
-            }
+            let known_at = match resolved_known_at {
+                Some(at) => at,
+                None => {
+                    let (at, requested_utc_ns) = known_at_flag(args, &book, out)?;
+                    if requested_utc_ns.is_some() {
+                        return Err(usage(
+                            "procedures run at a recorded sequence, not at an instant",
+                            "--known-at HEAD or --known-at <commit sequence>",
+                        ));
+                    }
+                    at
+                }
+            };
             let inputs = fa_lantern::catalog::Inputs {
                 account: args
                     .flag("--account")
@@ -27635,7 +27862,7 @@ fn event_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             }
             let capability = ctx.capability(args, &["read"])?;
             let mut selected = None;
-            let book = ctx.books.open_admitted(args, |book| {
+            let book = ctx.books.open_admitted_unstamped(args, |book| {
                 let scope = book.read_scope(who, &capability)??;
                 let (known_at, _) = known_at_read_flag(args, book, &ctx.out, &capability)?;
                 let seq = scope.admit_whole_book(known_at)??;
@@ -27643,7 +27870,7 @@ fn event_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 Ok(())
             })?;
             let rea = selected.ok_or_else(|| Fail::Internal("event snapshot is missing".into()))?;
-            ctx.out.known_at(rea.known_at);
+            ctx.out.at_prefix(&book, rea.known_at);
             let ev_row = find_event(&rea, book.context().book_id, target).ok_or_else(|| {
                 usage(
                     format!("no event `{target}` in this book at {}", rea.known_at.0),
@@ -27674,7 +27901,7 @@ fn event_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             }
             let capability = ctx.capability(args, &["read"])?;
             let mut selected = None;
-            ctx.books.open_admitted(args, |book| {
+            let book = ctx.books.open_admitted_unstamped(args, |book| {
                 let scope = book.read_scope(who, &capability)??;
                 let (known_at, _) = known_at_read_flag(args, book, &ctx.out, &capability)?;
                 let seq = scope.admit_whole_book(known_at)??;
@@ -27682,7 +27909,7 @@ fn event_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 Ok(())
             })?;
             let rea = selected.ok_or_else(|| Fail::Internal("event snapshot is missing".into()))?;
-            ctx.out.known_at(rea.known_at);
+            ctx.out.at_prefix(&book, rea.known_at);
             let mut rows: Vec<&fa_journal::EventRow> = rea.events.values().collect();
             rows.sort_by(|a, b| {
                 a.spec

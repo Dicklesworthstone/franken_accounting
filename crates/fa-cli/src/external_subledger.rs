@@ -273,18 +273,19 @@ fn verify(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let vid = parse_vid(source.strip_prefix("E:").unwrap_or(source), "summary entry")?;
     let principal = ctx.principal(args);
     let capability = ctx.capability(args, &["read"])?;
-    let mut parsed_known_at = None;
+    let mut resolved = None;
     let out = &ctx.out;
-    let book = ctx.books.open_admitted(args, |book| {
+    let book = ctx.books.open_admitted_unstamped(args, |book| {
+        let scope = book.read_scope(principal, &capability)??;
         let (known_at, _) = known_at_read_flag(args, book, out, &capability)?;
+        let at = scope.admit_whole_book(known_at)??;
         book.prepare_external_feed_history(principal, &capability, known_at)??;
-        parsed_known_at = known_at;
+        resolved = Some((known_at, at));
         Ok(())
     })?;
-    let known_at = parsed_known_at;
-    if let Some(at) = known_at {
-        ctx.out.known_at(at);
-    }
+    let (known_at, at) = resolved
+        .ok_or_else(|| Fail::Internal("external-feed known-at coordinate is missing".into()))?;
+    ctx.out.at_prefix(&book, at);
     let Some((entry, _)) = book
         .read_scope(principal, &capability)??
         .read_entry(vid, known_at)??
@@ -392,28 +393,27 @@ fn reconcile_feed(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             &["read"]
         },
     )?;
-    let mut parsed_known_at = None;
+    let mut resolved = None;
     let out = &ctx.out;
-    let mut book = ctx.books.open_admitted(args, |book| {
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         if certify {
-            fa_policy::admit_direct_write(&capability)
-                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-            crate::cli::admit_whole_book_read(
+            crate::cli::admit_direct_certification(
                 book,
                 &capability,
-                &[fa_policy::Op::Produce],
                 "certifying an external-feed reconciliation",
             )?;
         }
+        let scope = book.read_scope(principal, &capability)??;
         let (known_at, _) = known_at_read_flag(args, book, out, &capability)?;
+        let at = scope.admit_whole_book(if certify { None } else { known_at })??;
         book.prepare_external_feed_history(principal, &capability, known_at)??;
-        parsed_known_at = known_at;
+        resolved = Some((known_at, at));
         Ok(())
     })?;
-    let known_at = parsed_known_at;
-    if let Some(at) = known_at {
-        ctx.out.known_at(at);
-    }
+    let (known_at, at) = resolved.ok_or_else(|| {
+        Fail::Internal("external-feed reconciliation known-at coordinate is missing".into())
+    })?;
+    ctx.out.at_prefix(&book, known_at.unwrap_or(at));
     let mut request = fa::ExternalFeedRequest {
         feed: feed.clone(),
         control_account: account_vid(book.context().book_id, control),

@@ -478,16 +478,19 @@ fn diff(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let who = ctx.principal(args);
     // Certifying publishes a retained certificate: read and produce.
     let request_output = args.flag("--request-out");
+    let cert_output = args.flag("--certificate-out");
     if args.flag_all("--request-out").len() > 1
         || request_output.is_some_and(|path| path.is_empty() || path == "-")
-        || request_output.is_some_and(|path| args.flag("--certificate-out") == Some(path))
+        || request_output
+            .zip(cert_output)
+            .is_some_and(|(req, cert)| ctx.files.resolve(req) == ctx.files.resolve(cert))
     {
         return Err(usage(
             "--request-out names one new file distinct from --certificate-out",
             DIFF_EXAMPLE,
         ));
     }
-    if let Some(path) = args.flag("--certificate-out")
+    if let Some(path) = cert_output
         && (path.is_empty() || path == "-")
     {
         return Err(usage(
@@ -495,9 +498,7 @@ fn diff(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "use --certify to receive the complete certificate as hex on stdout",
         ));
     }
-    let certify = args.switch("--certify")
-        || args.flag("--certificate-out").is_some()
-        || request_output.is_some();
+    let certify = args.switch("--certify") || cert_output.is_some() || request_output.is_some();
     let ops: &[&str] = if certify {
         &["read", "produce"]
     } else {
@@ -506,15 +507,11 @@ fn diff(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let cap = ctx.capability(args, ops)?;
     let mut book = ctx.books.open_admitted(args, |book| {
         if certify {
-            fa_policy::admit_direct_write(&cap)
-                .and_then(|()| {
-                    fa_policy::require(
-                        &cap,
-                        fa_policy::Op::Produce,
-                        "certifying or retaining a scenario diff",
-                    )
-                })
-                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            crate::cli::admit_direct_certification(
+                book,
+                &cap,
+                "certifying or retaining a scenario diff",
+            )?;
         }
         crate::rea::admit_read(book, who, &cap)
     })?;
@@ -529,11 +526,7 @@ fn diff(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "scenario verification request",
             request_output,
         ),
-        (
-            "--certificate-out",
-            "certificate",
-            args.flag("--certificate-out"),
-        ),
+        ("--certificate-out", "certificate", cert_output),
     ] {
         if let Some(path) = path
             && ctx.files.resolve(path).exists()
@@ -545,20 +538,22 @@ fn diff(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
     }
     let certified = book.certify_scenario_diff(who, &cap, &name, &periods, activity)??;
-    let retained = book.retain_scenario_diff(who, &cap, &certified.certificate)??;
     let artifact = fa::ReportArtifact::try_from(&certified.certificate)?;
     let bytes = artifact.canonical_bytes()?;
-    if let Some(path) = request_output {
-        let question = fa::scenario_math_request(book.context().book_id, &certified.report)?;
+    let question = request_output
+        .map(|_| fa::scenario_math_request(book.context().book_id, &certified.report))
+        .transpose()?;
+    let retained = book.retain_scenario_diff(who, &cap, &certified.certificate)??;
+    if let (Some(path), Some(question)) = (request_output, question.as_deref()) {
         crate::cli::write_new_output_file(
             &ctx.files,
             path,
-            &question,
+            question,
             "scenario verification request",
             "--request-out",
         )?;
     }
-    if let Some(path) = args.flag("--certificate-out") {
+    if let Some(path) = cert_output {
         crate::cli::write_new_output_file(
             &ctx.files,
             path,

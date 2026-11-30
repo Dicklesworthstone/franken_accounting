@@ -296,29 +296,26 @@ pub(crate) fn emit_selected(
 
 fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     options(args, &["--name", "--from", "--to", "--as-known-at"], SHOW)?;
-    let cap = ctx.capability(args, &["read"])?;
-    let who = ctx.principal(args);
-    let mut book = ctx.books.open_admitted(args, |book| {
-        book.read_scope(who, &cap)??;
-        let (at, _) = known_at_read_flag(args, book, &ctx.out, &cap)?;
-        book.prepare_report_history(who, &cap, at)??;
-        Ok(())
-    })?;
-    let (at, _) = known_at_read_flag(args, &book, &ctx.out, &cap)?;
-    book.prepare_report_history(who, &cap, at)??;
-    let scope = book.read_scope(who, &cap)??;
-    let at = scope.admit_whole_book(at)??;
+    let name = args.require("--name", "an activated policy name")?;
     let from = date(args, "--from", SHOW)?;
     let through = date(args, "--to", SHOW)?;
-    let selected = select(
-        &scope,
-        args.require("--name", "an activated policy name")?,
-        from,
-        through,
-        at,
-    )?;
-    ctx.out.at_book(&book)?;
-    ctx.out.known_at(at);
+    let cap = ctx.capability(args, &["read"])?;
+    let who = ctx.principal(args);
+    let mut admitted_at = None;
+    let out = &ctx.out;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        let scope = book.read_scope(who, &cap)??;
+        let (at, _) = known_at_read_flag(args, book, out, &cap)?;
+        let resolved = scope.admit_whole_book(at)??;
+        book.prepare_report_history(who, &cap, at)??;
+        admitted_at = Some(resolved);
+        Ok(())
+    })?;
+    let at = admitted_at
+        .ok_or_else(|| Fail::Internal("cash-policy known-at coordinate is missing".into()))?;
+    ctx.out.at_prefix(&book, at);
+    let scope = book.read_scope(who, &cap)??;
+    let selected = select(&scope, name, from, through, at)?;
     emit_selected(&ctx.out, &selected, from, through, at);
     let mut fields = activation_fields(&selected);
     fields.extend([

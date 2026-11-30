@@ -501,10 +501,19 @@ fn constraints(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read"])?;
-    let book = ctx
-        .books
-        .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let (known_at, _) = known_at_read_flag(args, &book, &ctx.out, &cap)?;
+    let mut resolved = None;
+    let out = &ctx.out;
+    let book = ctx.books.open_admitted_unstamped(args, |book| {
+        let scope = book.read_scope(who, &cap)??;
+        let (known_at, _) = known_at_read_flag(args, book, out, &cap)?;
+        let at = scope.admit_whole_book(known_at)??;
+        resolved = Some((known_at, at));
+        Ok(())
+    })?;
+    let (known_at, at) = resolved.ok_or_else(|| {
+        Fail::Internal("dimension constraints known-at coordinate is missing".into())
+    })?;
+    ctx.out.at_prefix(&book, at);
     let (at, rows) = book.dimension_constraints(known_at, &cap)??;
     let codes: std::collections::BTreeMap<VId, String> = book
         .accounts_at(at, &cap)??
@@ -530,7 +539,7 @@ fn constraints(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         policies.push(obj(fields));
         human.push(constraint_summary(&row.spec, &account));
     }
-    ctx.out.at_book(&book)?;
+    ctx.out.at_prefix(&book, at);
     ctx.out.event(
         "dimension_constraints",
         vec![
@@ -561,10 +570,18 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read"])?;
-    let book = ctx
-        .books
-        .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let (known_at, _) = known_at_read_flag(args, &book, &ctx.out, &cap)?;
+    let mut resolved = None;
+    let out = &ctx.out;
+    let book = ctx.books.open_admitted_unstamped(args, |book| {
+        let scope = book.read_scope(who, &cap)??;
+        let (known_at, _) = known_at_read_flag(args, book, out, &cap)?;
+        let at = scope.admit_whole_book(known_at)??;
+        resolved = Some((known_at, at));
+        Ok(())
+    })?;
+    let (known_at, at) = resolved
+        .ok_or_else(|| Fail::Internal("dimension list known-at coordinate is missing".into()))?;
+    ctx.out.at_prefix(&book, at);
     let (at, values, requirements) = book.dimension_values(known_at, &cap)??;
     let codes: std::collections::BTreeMap<VId, String> = book
         .accounts_at(at, &cap)??
@@ -607,7 +624,7 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             )
         })
         .collect();
-    ctx.out.at_book(&book)?;
+    ctx.out.at_prefix(&book, at);
     ctx.out.event(
         "dimension_values",
         vec![
@@ -709,31 +726,14 @@ pub(crate) fn tb(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         if certify {
-            fa_policy::admit_direct_write(&cap)
-                .and_then(|()| {
-                    fa_policy::require(
-                        &cap,
-                        fa_policy::Op::Produce,
-                        "certifying a dimensioned trial balance",
-                    )
-                })
-                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-            crate::rea::admit_read(book, who, &cap)?;
+            crate::cli::admit_direct_certification(
+                book,
+                &cap,
+                "certifying a dimensioned trial balance",
+            )?;
         }
         let scope = book.read_scope(who, &cap)??;
         let resolved = known_at_read_flag(args, book, out, &cap)?;
-        let reach = fa_policy::Reach {
-            observes: if certify {
-                fa_policy::Observes::Head
-            } else {
-                resolved
-                    .0
-                    .map_or(fa_policy::Observes::Head, fa_policy::Observes::At)
-            },
-            ..fa_policy::Reach::whole_book(true)
-        };
-        fa_policy::reach(&cap, &reach, None)
-            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         scope.admit_whole_book(if certify { None } else { resolved.0 })??;
         requested = Some(resolved);
         Ok(())

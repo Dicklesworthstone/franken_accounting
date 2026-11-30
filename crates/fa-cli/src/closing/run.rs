@@ -1,5 +1,6 @@
 //! Durable close task execution and restart inspection.
 
+use std::collections::BTreeSet;
 use std::io::Read;
 
 use fa::{CloseRunStop, CloseRunTransition, ReviewedCloseAction, ReviewedCloseTask};
@@ -7,7 +8,7 @@ use fa_journal::close_run::{CloseRunView, CloseTaskReceipt};
 use fa_model::{ApprovalRef, CloseTaskBodyAction};
 use fa_time::PeriodTransition;
 
-use super::{options, required};
+use super::{known_at, options, required};
 use crate::args::Args;
 use crate::cli::{
     Ctx, Fail, Files, Stdin, hex, parse_digest, parse_vid, read_plan_bytes, usage, write_post_plan,
@@ -16,6 +17,26 @@ use crate::json::{Json, obj, s};
 
 const EXAMPLE: &str = "fa close start --run december --period FY2026-P12 --tasks tasks.json";
 const MAX_TASK_INPUT_BYTES: usize = 65_536;
+const ACTION_FIELDS: &[&str] = &[
+    "certificate",
+    "draft",
+    "transition",
+    "verify_year_end_close",
+    "verify_bank_reconciliation",
+    "verify_bank_instrument_coverage",
+    "require_current_statement_issuance",
+];
+
+enum TaskAction {
+    Reviewed(ReviewedCloseAction),
+    Draft(String),
+}
+
+struct TaskInput {
+    id: String,
+    depends_on: Vec<String>,
+    action: TaskAction,
+}
 
 fn task_input(files: &Files, input: &str) -> Result<String, Fail> {
     if input.trim_start().starts_with('[') {
@@ -50,7 +71,7 @@ fn task_input(files: &Files, input: &str) -> Result<String, Fail> {
     String::from_utf8(bytes).map_err(|_| usage("close task input must be UTF-8 JSON", EXAMPLE))
 }
 
-fn task_definition(text: &str) -> Result<Vec<ReviewedCloseTask>, Fail> {
+fn task_definition(text: &str) -> Result<Vec<TaskInput>, Fail> {
     if text.len() > MAX_TASK_INPUT_BYTES {
         return Err(usage("close task input exceeds 64 KiB", EXAMPLE));
     }
@@ -65,16 +86,7 @@ fn task_definition(text: &str) -> Result<Vec<ReviewedCloseTask>, Fail> {
             return Err(usage("every close task must be an object", EXAMPLE));
         };
         if let Some((key, _)) = fields.iter().find(|(key, _)| {
-            !matches!(
-                key.as_str(),
-                "id" | "depends_on"
-                    | "certificate"
-                    | "transition"
-                    | "verify_year_end_close"
-                    | "verify_bank_reconciliation"
-                    | "verify_bank_instrument_coverage"
-                    | "require_current_statement_issuance"
-            )
+            !matches!(key.as_str(), "id" | "depends_on") && !ACTION_FIELDS.contains(&key.as_str())
         }) {
             return Err(usage(
                 format!("unsupported close task field {key}"),
@@ -107,20 +119,33 @@ fn task_definition(text: &str) -> Result<Vec<ReviewedCloseTask>, Fail> {
                 .collect::<Result<Vec<_>, _>>()?,
             Some(_) => return Err(usage("depends_on must be an array of task IDs", EXAMPLE)),
         };
-        let action = match (
-            row.get("certificate"),
-            row.get("transition"),
-            row.get("verify_year_end_close"),
-            row.get("verify_bank_reconciliation"),
-            row.get("verify_bank_instrument_coverage"),
-            row.get("require_current_statement_issuance"),
-        ) {
-            (Some(_), None, None, None, None, None) => {
+        let mut actions = ACTION_FIELDS
+            .iter()
+            .filter_map(|field| row.get(field).map(|value| (*field, value)));
+        let (Some(action), None) = (actions.next(), actions.next()) else {
+            return Err(usage(
+                format!(
+                    "each close task names exactly one action: {}",
+                    ACTION_FIELDS.join(", ")
+                ),
+                EXAMPLE,
+            ));
+        };
+        let action = match action {
+            ("draft", _) => {
+                tasks.push(TaskInput {
+                    id,
+                    depends_on,
+                    action: TaskAction::Draft(string("draft")?.into()),
+                });
+                continue;
+            }
+            ("certificate", _) => {
                 let certificate = string("certificate")?;
                 let digest = certificate.strip_prefix("C:").unwrap_or(certificate);
                 ReviewedCloseAction::DraftCertificate(parse_digest(digest, "certificate")?)
             }
-            (None, Some(_), None, None, None, None) => {
+            ("transition", _) => {
                 ReviewedCloseAction::PeriodTransition(match string("transition")? {
                     "soft-close" => PeriodTransition::SoftClose,
                     "close" => PeriodTransition::Close,
@@ -133,23 +158,21 @@ fn task_definition(text: &str) -> Result<Vec<ReviewedCloseTask>, Fail> {
                     }
                 })
             }
-            (None, None, Some(Json::Int(year)), None, None, None) => {
-                ReviewedCloseAction::VerifyYearEndClose {
-                    fiscal_year: i32::try_from(*year).map_err(|_| {
-                        usage(
-                            "verify_year_end_close needs a fiscal year within the i32 range",
-                            EXAMPLE,
-                        )
-                    })?,
-                }
-            }
-            (None, None, Some(_), None, None, None) => {
+            ("verify_year_end_close", Json::Int(year)) => ReviewedCloseAction::VerifyYearEndClose {
+                fiscal_year: i32::try_from(*year).map_err(|_| {
+                    usage(
+                        "verify_year_end_close needs a fiscal year within the i32 range",
+                        EXAMPLE,
+                    )
+                })?,
+            },
+            ("verify_year_end_close", _) => {
                 return Err(usage(
                     "verify_year_end_close must be an integer fiscal year",
                     EXAMPLE,
                 ));
             }
-            (None, None, None, Some(_), None, None) => {
+            ("verify_bank_reconciliation", _) => {
                 let manifest = string("verify_bank_reconciliation")?;
                 let digest = manifest.strip_prefix("D:").unwrap_or(manifest);
                 ReviewedCloseAction::VerifyBankReconciliation {
@@ -159,7 +182,7 @@ fn task_definition(text: &str) -> Result<Vec<ReviewedCloseTask>, Fail> {
                     )?),
                 }
             }
-            (None, None, None, None, Some(Json::Arr(values)), None) => {
+            ("verify_bank_instrument_coverage", Json::Arr(values)) => {
                 if values.len() > fa_model::close_run::MAX_BANK_INSTRUMENT_COVERAGE {
                     return Err(usage(
                         "bank instrument coverage exceeds the bounded manifest count",
@@ -191,13 +214,13 @@ fn task_definition(text: &str) -> Result<Vec<ReviewedCloseTask>, Fail> {
                 }
                 ReviewedCloseAction::VerifyBankInstrumentCoverage { manifest_oids }
             }
-            (None, None, None, None, Some(_), None) => {
+            ("verify_bank_instrument_coverage", _) => {
                 return Err(usage(
                     "verify_bank_instrument_coverage must be an array of document OIDs",
                     EXAMPLE,
                 ));
             }
-            (None, None, None, None, None, Some(Json::Int(value))) => {
+            ("require_current_statement_issuance", Json::Int(value)) => {
                 let ordinal = u32::try_from(*value).ok().filter(|ordinal| *ordinal > 0)
                     .ok_or_else(|| usage(
                         "require_current_statement_issuance needs a positive u32 issuance ordinal",
@@ -205,23 +228,18 @@ fn task_definition(text: &str) -> Result<Vec<ReviewedCloseTask>, Fail> {
                     ))?;
                 ReviewedCloseAction::RequireCurrentStatementIssuance { ordinal }
             }
-            (None, None, None, None, None, Some(_)) => {
+            ("require_current_statement_issuance", _) => {
                 return Err(usage(
                     "require_current_statement_issuance must be an integer issuance ordinal",
                     EXAMPLE,
                 ));
             }
-            _ => {
-                return Err(usage(
-                    "each close task names exactly one certificate, transition, verify_year_end_close, verify_bank_reconciliation, verify_bank_instrument_coverage or require_current_statement_issuance",
-                    EXAMPLE,
-                ));
-            }
+            _ => return Err(Fail::Internal("unrecognized close action".into())),
         };
-        tasks.push(ReviewedCloseTask {
+        tasks.push(TaskInput {
             id,
             depends_on,
-            action,
+            action: TaskAction::Reviewed(action),
         });
     }
     Ok(tasks)
@@ -461,19 +479,102 @@ fn admit_close_control(
 pub(super) fn start(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     options(
         args,
-        &["--run", "--period", "--tasks", "--description"],
+        &[
+            "--run",
+            "--period",
+            "--tasks",
+            "--description",
+            "--as-known-at",
+        ],
         &[],
     )?;
     let name = required(args, "--run")?;
     let period = required(args, "--period")?;
     let input = required(args, "--tasks")?;
     let principal = ctx.principal(args);
-    let capability = ctx.capability(args, &["read", "close"])?;
+    let at = known_at(args)?;
+    let ops: &[&str] = if at.is_some() {
+        &["read", "close", "produce"]
+    } else {
+        &["read", "close"]
+    };
+    let capability = ctx.capability(args, ops)?;
     let mut book = ctx.books.open_admitted(args, |book| {
-        admit_close_control(book, principal, &capability, false)
+        admit_close_control(book, principal, &capability, false)?;
+        if let Some(at) = at {
+            fa_policy::require(
+                &capability,
+                fa_policy::Op::Produce,
+                "retaining named draft reviews",
+            )
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            book.read_scope(principal, &capability)??
+                .admit_whole_book(Some(at))??;
+            if at.0 == 0 || at > book.head()? {
+                return Err(usage(
+                    "--as-known-at must name an already recorded sequence",
+                    EXAMPLE,
+                ));
+            }
+        }
+        Ok(())
     })?;
+    if let Some(at) = at {
+        ctx.out.at_prefix(&book, at);
+    }
     let text = task_input(&ctx.files, input)?;
-    let tasks = task_definition(&text)?;
+    let inputs = task_definition(&text)?;
+    let mut drafts = BTreeSet::new();
+    for task in &inputs {
+        if let TaskAction::Draft(draft) = &task.action
+            && !drafts.insert(draft.as_str())
+        {
+            return Err(usage(
+                format!("close tasks name draft {draft} more than once"),
+                EXAMPLE,
+            ));
+        }
+    }
+    let has_named_drafts = !drafts.is_empty();
+    if at.is_some() != has_named_drafts {
+        return Err(usage(
+            "use --as-known-at with named draft tasks, at a recorded sequence after staging them",
+            EXAMPLE,
+        ));
+    }
+    if has_named_drafts && inputs.len() > fa_model::limits::MAX_CLOSE_RUN_TASKS {
+        return Err(usage("a close run accepts at most 16 tasks", EXAMPLE));
+    }
+    let mut tasks = Vec::with_capacity(inputs.len());
+    let mut certificates = Vec::new();
+    for input in inputs {
+        let action = match input.action {
+            TaskAction::Reviewed(action) => action,
+            TaskAction::Draft(draft) => {
+                let certified =
+                    book.certify_draft_diff_at(principal, &capability, &draft, period, at)??;
+                if certified.report.entries.is_empty() {
+                    return Err(usage(
+                        format!("draft {draft} has no staged entries at that sequence"),
+                        EXAMPLE,
+                    ));
+                }
+                let digest = *certified.certificate.digest();
+                certificates.push(certified.certificate);
+                ReviewedCloseAction::DraftCertificate(digest)
+            }
+        };
+        tasks.push(ReviewedCloseTask {
+            id: input.id,
+            depends_on: input.depends_on,
+            action,
+        });
+    }
+    // Resolve every named draft before retaining any review. Native close
+    // creation then replays the retained artifacts and checks the complete graph.
+    for certificate in certificates {
+        book.retain_draft_diff(principal, &capability, &certificate)??;
+    }
     let description = args
         .flag("--description")
         .unwrap_or("start reviewed close run");

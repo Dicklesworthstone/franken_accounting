@@ -67,15 +67,11 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let capability = ctx.capability(args, ops)?;
     let mut book = ctx.books.open_admitted(args, |book| {
         if certify {
-            fa_policy::admit_direct_write(&capability)
-                .and_then(|()| {
-                    fa_policy::require(
-                        &capability,
-                        fa_policy::Op::Produce,
-                        "certifying or retaining a close run rehearsal",
-                    )
-                })
-                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            crate::cli::admit_direct_certification(
+                book,
+                &capability,
+                "certifying or retaining a close run rehearsal",
+            )?;
         }
         crate::rea::admit_read(book, principal, &capability)
     })?;

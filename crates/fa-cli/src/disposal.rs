@@ -305,20 +305,9 @@ fn policy_show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut requested_at = None;
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
-        fa_policy::admit_read(&capability, capability.holder(), book.context().book_id)
-            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        let scope = book.read_scope(capability.holder(), &capability)??;
         let (requested, _) = known_at_read_flag(args, book, out, &capability)?;
-        fa_policy::reach(
-            &capability,
-            &fa_policy::Reach {
-                observes: requested.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
-                ..fa_policy::Reach::whole_book(true)
-            },
-            None,
-        )
-        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-        book.read_scope(capability.holder(), &capability)??
-            .admit_whole_book(requested)??;
+        scope.admit_whole_book(requested)??;
         requested_at = requested;
         Ok(())
     })?;
