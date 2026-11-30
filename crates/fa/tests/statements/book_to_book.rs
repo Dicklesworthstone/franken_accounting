@@ -1359,3 +1359,296 @@ fn an_untagged_posted_resolution_cannot_borrow_its_holds_explanation() {
         0
     );
 }
+
+#[test]
+fn portable_parent_bundle_reconciles_identically_and_rejects_untrusted_or_incompatible_sources() {
+    let mut f = BridgeFixture::new();
+    let mut adjustment = f.layer.proposal(
+        day(2026, 1, 20),
+        b"portable-parent-m1-meals",
+        EntryClass::ORIGINAL,
+        f.layer.legs(f.layer.usd, ("1000", "6000"), 250),
+    );
+    f.layer
+        .book
+        .attach_book_to_book_tag(
+            &mut adjustment,
+            BookToBookReasonCode::M1PermanentMeals50,
+            RULE,
+        )
+        .unwrap();
+    f.layer.commit(adjustment);
+
+    let witness = Capability::embedded(PRINCIPAL, &["read", "witness", "produce"]).unwrap();
+    let produce = Capability::embedded(PRINCIPAL, &["read", "produce"]).unwrap();
+    let reconcile = Capability::embedded(PRINCIPAL, &["read", "reconcile"]).unwrap();
+
+    // Publish parent checkpoint covering `f.parent_at` and produce a portable
+    // stock trial-balance bundle + detached receipt + checkpoint public key.
+    let parent_cp = f
+        .parent
+        .book
+        .checkpoint(PRINCIPAL, &witness)
+        .unwrap()
+        .unwrap();
+    let stock_cert = f
+        .parent
+        .book
+        .certify_trial_balance(
+            fa::TrialBalanceSelection::AsOf(day(2026, 1, 31)),
+            Some(f.parent_at),
+        )
+        .unwrap()
+        .unwrap()
+        .certificate;
+    let produced = f
+        .parent
+        .book
+        .produce_report_bundle(PRINCIPAL, &produce, Some(parent_cp.stored.oid), &stock_cert)
+        .unwrap()
+        .unwrap()
+        .expect("portable parent stock bundle");
+    let parent_key = f.parent.book.checkpoint_public_key();
+    let stmt_bytes = fa::proof::checkpoint_bytes(&parent_cp.stored).unwrap();
+
+    // Native baseline vs portable parent (via receipt, via expected_certificate,
+    // and with explicit expected_checkpoint statement pin).
+    let native_source = replayed_parent(&f.parent, Some(f.parent_at));
+    let native_bridge = f
+        .layer
+        .book
+        .reconcile_book_to_book_from_parent(
+            &reconcile,
+            &native_source,
+            None,
+            Some(day(2026, 1, 31)),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+    let portable_via_receipt =
+        fa::ReplayedParentTrialBalance::verify_portable_parent(&fa::PortableParentBundle {
+            bundle: &produced.bundle.bytes,
+            trusted_keys: &[parent_key],
+            expected_checkpoint: Some(&stmt_bytes),
+            receipt: Some(&produced.receipt),
+            expected_certificate: None,
+        })
+        .expect("portable parent verifies with trusted key + receipt + checkpoint");
+    let portable_bridge = f
+        .layer
+        .book
+        .reconcile_book_to_book_from_parent(
+            &reconcile,
+            &portable_via_receipt,
+            None,
+            Some(day(2026, 1, 31)),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(portable_bridge, native_bridge);
+    assert_eq!(
+        portable_via_receipt.ancestry(),
+        &[(f.parent.book.context().book_id, f.parent_at)]
+    );
+
+    let portable_via_pin =
+        fa::ReplayedParentTrialBalance::verify_portable_parent(&fa::PortableParentBundle {
+            bundle: &produced.bundle.bytes,
+            trusted_keys: &[parent_key],
+            expected_checkpoint: Some(&parent_cp.checkpoint.bytes),
+            receipt: None,
+            expected_certificate: Some(&stock_cert.digest),
+        })
+        .expect("portable parent verifies with trusted key + certificate pin + signed checkpoint");
+    assert_eq!(
+        f.layer
+            .book
+            .reconcile_book_to_book_from_parent(
+                &reconcile,
+                &portable_via_pin,
+                None,
+                Some(day(2026, 1, 31)),
+                None,
+            )
+            .unwrap()
+            .unwrap(),
+        native_bridge
+    );
+
+    // Negative 1: Missing BOTH receipt and expected_certificate MUST refuse.
+    let err = fa::ReplayedParentTrialBalance::verify_portable_parent(&fa::PortableParentBundle {
+        bundle: &produced.bundle.bytes,
+        trusted_keys: &[parent_key],
+        expected_checkpoint: None,
+        receipt: None,
+        expected_certificate: None,
+    })
+    .unwrap_err();
+    assert!(
+        err.message.contains("production receipt") || err.message.contains("certificate digest"),
+        "{err:?}"
+    );
+
+    // Negative 2: Wrong / untrusted key (e.g. the layer's own key) MUST refuse.
+    let wrong_key = f.layer.book.checkpoint_public_key();
+    assert_ne!(wrong_key, parent_key);
+    let err = fa::ReplayedParentTrialBalance::verify_portable_parent(&fa::PortableParentBundle {
+        bundle: &produced.bundle.bytes,
+        trusted_keys: &[wrong_key],
+        expected_checkpoint: None,
+        receipt: Some(&produced.receipt),
+        expected_certificate: None,
+    })
+    .unwrap_err();
+    assert!(
+        err.message
+            .contains("no signature by any independently trusted"),
+        "{err:?}"
+    );
+
+    // Negative 3: Activity bundle MUST refuse (cumulative stock only).
+    let activity_cert = f
+        .parent
+        .book
+        .certify_trial_balance(
+            fa::TrialBalanceSelection::Activity(vec![JANUARY.into()]),
+            Some(f.parent_at),
+        )
+        .unwrap()
+        .unwrap()
+        .certificate;
+    let activity_bundle = f
+        .parent
+        .book
+        .produce_report_bundle(
+            PRINCIPAL,
+            &produce,
+            Some(parent_cp.stored.oid),
+            &activity_cert,
+        )
+        .unwrap()
+        .unwrap()
+        .expect("activity bundle");
+    let err = fa::ReplayedParentTrialBalance::verify_portable_parent(&fa::PortableParentBundle {
+        bundle: &activity_bundle.bundle.bytes,
+        trusted_keys: &[parent_key],
+        expected_checkpoint: None,
+        receipt: Some(&activity_bundle.receipt),
+        expected_certificate: None,
+    })
+    .unwrap_err();
+    assert!(err.message.contains("cumulative stock"), "{err:?}");
+
+    // Negative 4: Adjustment-layer's own native bundle MUST refuse as a parent
+    // source (omits inherited stock).
+    let layer_cert = f
+        .layer
+        .book
+        .certify_trial_balance(fa::TrialBalanceSelection::AsOf(day(2026, 1, 31)), None)
+        .unwrap()
+        .unwrap()
+        .certificate;
+    let layer_cp = f
+        .layer
+        .book
+        .checkpoint(PRINCIPAL, &witness)
+        .unwrap()
+        .unwrap();
+    let layer_bundle = f
+        .layer
+        .book
+        .produce_report_bundle(PRINCIPAL, &produce, Some(layer_cp.stored.oid), &layer_cert)
+        .unwrap()
+        .unwrap()
+        .expect("layer own bundle");
+    let err = fa::ReplayedParentTrialBalance::verify_portable_parent(&fa::PortableParentBundle {
+        bundle: &layer_bundle.bundle.bytes,
+        trusted_keys: &[wrong_key],
+        expected_checkpoint: None,
+        receipt: Some(&layer_bundle.receipt),
+        expected_certificate: None,
+    })
+    .unwrap_err();
+    assert!(
+        err.message
+            .contains("adjustment-layer parent cannot supply complete stock"),
+        "{err:?}"
+    );
+
+    // Negative 5: Wrong financial coordinate (cutoff mismatch against layer).
+    let err = f
+        .layer
+        .book
+        .reconcile_book_to_book_from_parent(
+            &reconcile,
+            &portable_via_receipt,
+            None,
+            Some(day(2026, 2, 28)),
+            None,
+        )
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        err.message.contains("does not match layered cutoff"),
+        "{err:?}"
+    );
+
+    // Negative 6: Parent advances past child's anchor -> ParentBookRestated.
+    f.parent.transfer(
+        day(2026, 1, 25),
+        b"parent-post-anchor-restatement",
+        f.parent.usd,
+        ("6000", "1000"),
+        50,
+    );
+    let advanced_cert = f
+        .parent
+        .book
+        .certify_trial_balance(fa::TrialBalanceSelection::AsOf(day(2026, 1, 31)), None)
+        .unwrap()
+        .unwrap()
+        .certificate;
+    let advanced_cp = f
+        .parent
+        .book
+        .checkpoint(PRINCIPAL, &witness)
+        .unwrap()
+        .unwrap();
+    let advanced_bundle = f
+        .parent
+        .book
+        .produce_report_bundle(
+            PRINCIPAL,
+            &produce,
+            Some(advanced_cp.stored.oid),
+            &advanced_cert,
+        )
+        .unwrap()
+        .unwrap()
+        .expect("advanced bundle");
+    let advanced_source =
+        fa::ReplayedParentTrialBalance::verify_portable_parent(&fa::PortableParentBundle {
+            bundle: &advanced_bundle.bundle.bytes,
+            trusted_keys: &[parent_key],
+            expected_checkpoint: None,
+            receipt: Some(&advanced_bundle.receipt),
+            expected_certificate: None,
+        })
+        .expect("advanced bundle itself is cryptographically valid");
+    let err = f
+        .layer
+        .book
+        .reconcile_book_to_book_from_parent(
+            &reconcile,
+            &advanced_source,
+            None,
+            Some(day(2026, 1, 31)),
+            None,
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code, "FA-REF-194");
+}

@@ -370,7 +370,14 @@ const RECON_USAGE: &str = "fa recon <anchor|post|book-to-book|intercompany> ..."
 const RECON_INTERCOMPANY_EXAMPLE: &str = "fa recon intercompany [--known-at HEAD|<seq>] [--effective-through YYYY-MM-DD] [--budget <work units>] [--certify | --certificate-out <new-file>] --book <dir> --json";
 const RECON_ANCHOR_EXAMPLE: &str = "fa recon anchor (--parent-book <dir> [--parent-certificate <hex|file> | --parent-known-at HEAD|<seq>] | --parent-book-id <32-hex> --parent-known-at <seq>) --book <layer-dir> --json";
 const RECON_POST_EXAMPLE: &str = "fa recon post --reason-code <M1-TEMP-DEPRECIATION|M1-PERM-MEALS|...> [--rule-oid <64-hex>] --intent <file|-> [--approval <vid>]... [--dry-run [--plan-out <new-file>]] --book <layer-dir> --json";
-const RECON_BRIDGE_EXAMPLE: &str = "fa recon book-to-book (--period <code> | --as-of YYYY-MM-DD) --parent-book <dir> [--ancestor-book <dir>]... [--parent-certificate <hex|file> | --parent-known-at HEAD|<seq>] [--as-known-at HEAD|<seq>|<RFC3339>] --book <layer-dir> --json";
+const RECON_BRIDGE_EXAMPLE: &str = "fa recon book-to-book (--period <code> | --as-of YYYY-MM-DD) (--parent-book <dir> [--ancestor-book <dir>]... [--parent-certificate <hex|file> | --parent-known-at HEAD|<seq>] | --parent-bundle <hex|file> --parent-key <64-hex>... (--parent-receipt <hex|file> | --parent-expect <64-hex>) [--parent-checkpoint <hex|file>]) [--as-known-at HEAD|<seq>|<RFC3339>] --book <layer-dir> --json";
+const PORTABLE_PARENT_FLAGS: &[&str] = &[
+    "--parent-bundle",
+    "--parent-key",
+    "--parent-receipt",
+    "--parent-expect",
+    "--parent-checkpoint",
+];
 
 fn unverified_parent_certificate() -> Fail {
     Fail::Refusal(fa_journal::Refusal::new(
@@ -378,20 +385,29 @@ fn unverified_parent_certificate() -> Fail {
         fa_journal::refusal::exit::REFUSAL,
         "a parent certificate alone does not authenticate the parent book's snapshot",
         "plan §12.2, FA-INV-13 (authenticated parent snapshots)",
-        "pass --parent-book <dir> with --parent-certificate so the certificate is replayed against the parent's retained native history; run this source read on the host CLI",
+        "pass --parent-book <dir> with --parent-certificate on the host CLI, or supply an authenticated portable parent report bundle via --parent-bundle <hex|file> --parent-key <64-hex> (--parent-receipt <hex|file> | --parent-expect <64-hex>)",
     ))
 }
 
 pub(crate) fn recon_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    if args.flag("--ancestor-book").is_some()
-        && args.positional.get(1).map(String::as_str) != Some("book-to-book")
-    {
+    let sub = args.positional.get(1).map(String::as_str);
+    if args.flag("--ancestor-book").is_some() && sub != Some("book-to-book") {
         return Err(usage(
             "--ancestor-book is only used by recon book-to-book",
             RECON_BRIDGE_EXAMPLE,
         ));
     }
-    match args.positional.get(1).map(String::as_str) {
+    if sub != Some("book-to-book") {
+        for flag in PORTABLE_PARENT_FLAGS {
+            if args.flag(flag).is_some() {
+                return Err(usage(
+                    format!("{flag} is only used by recon book-to-book"),
+                    RECON_BRIDGE_EXAMPLE,
+                ));
+            }
+        }
+    }
+    match sub {
         Some("anchor") => recon_anchor(ctx, args),
         Some("post") => recon_post(ctx, args),
         Some("book-to-book") => recon_book_to_book(ctx, args),
@@ -557,6 +573,48 @@ fn decode_unlimited_hex(hex_text: &str, flag: &str) -> Result<Vec<u8>, Fail> {
     Ok(out)
 }
 
+fn read_portable_bytes(
+    files: &crate::cli::Files,
+    bound_or_daemon: bool,
+    raw: &str,
+    flag: &str,
+) -> Result<Vec<u8>, Fail> {
+    let trimmed = raw.trim();
+    if bound_or_daemon {
+        if trimmed.is_empty()
+            || !trimmed.len().is_multiple_of(2)
+            || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(usage(
+                format!(
+                    "{flag} must be inline even-length hex in a daemon or launch-bound request; host filesystem paths are not accepted"
+                ),
+                RECON_BRIDGE_EXAMPLE,
+            ));
+        }
+        return decode_unlimited_hex(trimmed, flag);
+    }
+    let is_inline_hex = trimmed != "-"
+        && trimmed.len() >= 64
+        && trimmed.len().is_multiple_of(2)
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
+    if is_inline_hex {
+        decode_unlimited_hex(trimmed, flag)
+    } else {
+        let raw_bytes = files.read_bytes(trimmed)?;
+        if let Ok(as_str) = std::str::from_utf8(&raw_bytes) {
+            let clean = as_str.trim();
+            if clean.len() >= 64
+                && clean.len().is_multiple_of(2)
+                && clean.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return decode_unlimited_hex(clean, flag);
+            }
+        }
+        Ok(raw_bytes)
+    }
+}
+
 fn open_parent_book(
     files: &crate::cli::Files,
     bound_or_daemon: bool,
@@ -569,7 +627,7 @@ fn open_parent_book(
     if bound_or_daemon {
         return Err(usage(
             "--parent-book cannot open an arbitrary host directory in a daemon or launch-bound request",
-            "run recon on the host CLI with --parent-book <dir>; certificate-only parent imports remain unavailable until an authenticated portable parent source is supplied",
+            "supply an authenticated portable parent report bundle inline via --parent-bundle <hex> --parent-key <64-hex> (--parent-receipt <hex> | --parent-expect <64-hex>), or run on the host CLI with --parent-book <dir>",
         ));
     }
     let dir = files.resolve(raw_dir);
@@ -937,9 +995,14 @@ fn recon_book_to_book(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             RECON_BRIDGE_EXAMPLE,
         ));
     }
+    enum ParentSourceMode<'a> {
+        NativeDir(&'a str),
+        PortableBundle(&'a str),
+    }
+
     let bound_or_daemon = ctx.authority().is_some() || ctx.routed_through_daemon();
     let capability = ctx.capability(args, &["read", "reconcile"])?;
-    let mut parent_dir = None;
+    let mut parent_mode = None;
     let mut known_at = None;
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| {
@@ -949,84 +1012,185 @@ fn recon_book_to_book(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             &[fa_policy::Op::Reconcile],
             "reconciling a book-to-book bridge",
         )?;
-        let Some(dir) = args.flag("--parent-book") else {
-            return Err(if args.flag("--parent-certificate").is_some() {
+        let dir = args.flag("--parent-book");
+        let bundle = args.flag("--parent-bundle");
+        if dir.is_some() && bundle.is_some() {
+            return Err(usage(
+                "pass either --parent-book <dir> or --parent-bundle <hex|file>, not both",
+                RECON_BRIDGE_EXAMPLE,
+            ));
+        }
+        let has_portable_aux = args.flag("--parent-key").is_some()
+            || args.flag("--parent-receipt").is_some()
+            || args.flag("--parent-expect").is_some()
+            || args.flag("--parent-checkpoint").is_some();
+        if let Some(dir) = dir {
+            if has_portable_aux {
+                return Err(usage(
+                    "--parent-key, --parent-receipt, --parent-expect, and --parent-checkpoint require --parent-bundle and cannot be combined with --parent-book",
+                    RECON_BRIDGE_EXAMPLE,
+                ));
+            }
+            parent_mode = Some(ParentSourceMode::NativeDir(dir));
+        } else if let Some(bundle) = bundle {
+            if args.flag_all("--parent-bundle").len() > 1 {
+                return Err(usage(
+                    "--parent-bundle may be supplied only once",
+                    RECON_BRIDGE_EXAMPLE,
+                ));
+            }
+            for single in ["--parent-receipt", "--parent-expect", "--parent-checkpoint"] {
+                if args.flag_all(single).len() > 1 {
+                    return Err(usage(
+                        format!("{single} may be supplied only once"),
+                        RECON_BRIDGE_EXAMPLE,
+                    ));
+                }
+            }
+            for conflict in ["--ancestor-book", "--parent-certificate", "--parent-known-at"] {
+                if args.flag(conflict).is_some() {
+                    return Err(usage(
+                        format!("{conflict} cannot be combined with --parent-bundle"),
+                        RECON_BRIDGE_EXAMPLE,
+                    ));
+                }
+            }
+            parent_mode = Some(ParentSourceMode::PortableBundle(bundle));
+        } else {
+            return Err(if has_portable_aux {
+                usage(
+                    "--parent-bundle <hex|file> is required with --parent-key / --parent-receipt / --parent-expect / --parent-checkpoint",
+                    RECON_BRIDGE_EXAMPLE,
+                )
+            } else if args.flag("--parent-certificate").is_some() {
                 unverified_parent_certificate()
             } else {
-                usage("--parent-book <dir> is required", RECON_BRIDGE_EXAMPLE)
+                usage(
+                    "pass either --parent-book <dir> or --parent-bundle <hex|file> --parent-key <64-hex> (--parent-receipt <hex|file> | --parent-expect <64-hex>)",
+                    RECON_BRIDGE_EXAMPLE,
+                )
             });
-        };
-        parent_dir = Some(dir);
+        }
         known_at = Some(known_at_read_flag(args, book, out, &capability)?.0);
         Ok(())
     })?;
-    let parent_dir = parent_dir
-        .ok_or_else(|| Fail::Internal("parent book path missing after admission".into()))?;
+    let parent_mode = parent_mode
+        .ok_or_else(|| Fail::Internal("parent source mode missing after admission".into()))?;
     let known_at = known_at.flatten();
     if let Some(seq) = known_at {
         ctx.out.known_at(seq);
     }
     book.prepare_report_history(capability.holder(), &capability, known_at)??;
-    let through = if let Some(code) = period.as_deref() {
-        let row = book
-            .read_scope(capability.holder(), &capability)??
-            .period_at(code, known_at)??
-            .ok_or_else(|| {
-                usage(
-                    format!("period `{code}` does not exist in the layer at the selected known-at"),
+    let source = match parent_mode {
+        ParentSourceMode::PortableBundle(raw_bundle) => {
+            let raw_keys = args.flag_all("--parent-key");
+            if raw_keys.is_empty() {
+                return Err(usage(
+                    "--parent-bundle requires at least one independently trusted --parent-key <64-hex>",
                     RECON_BRIDGE_EXAMPLE,
-                )
-            })?;
-        fa_time::DateDay(
-            row.end
-                .0
-                .checked_sub(1)
-                .ok_or_else(|| Fail::Internal("adjustment-layer period end underflow".into()))?,
-        )
-    } else {
-        as_of.expect("checked mutual exclusion")
-    };
-    let mut parent = open_parent_book(&ctx.files, bound_or_daemon, parent_dir, &capability)?;
-    let certificate = if let Some(cert_raw) = args.flag("--parent-certificate") {
-        if args.flag("--parent-known-at").is_some() {
-            return Err(usage(
-                "--parent-certificate already binds parent_known_at; omit --parent-known-at",
-                RECON_BRIDGE_EXAMPLE,
-            ));
+                ));
+            }
+            let mut trusted_keys = Vec::with_capacity(raw_keys.len());
+            for raw_key in raw_keys {
+                trusted_keys.push(crate::proof::fixed_hex::<32>(
+                    raw_key.trim(),
+                    "--parent-key",
+                )?);
+            }
+            let bundle_bytes =
+                read_portable_bytes(&ctx.files, bound_or_daemon, raw_bundle, "--parent-bundle")?;
+            let receipt_bytes = args
+                .flag("--parent-receipt")
+                .map(|raw| {
+                    read_portable_bytes(&ctx.files, bound_or_daemon, raw, "--parent-receipt")
+                })
+                .transpose()?;
+            let checkpoint_bytes = args
+                .flag("--parent-checkpoint")
+                .map(|raw| {
+                    read_portable_bytes(&ctx.files, bound_or_daemon, raw, "--parent-checkpoint")
+                })
+                .transpose()?;
+            let expected_cert = args
+                .flag("--parent-expect")
+                .map(|raw| crate::proof::fixed_hex::<32>(raw.trim(), "--parent-expect"))
+                .transpose()?;
+            fa::ReplayedParentTrialBalance::verify_portable_parent(&fa::PortableParentBundle {
+                bundle: &bundle_bytes,
+                trusted_keys: &trusted_keys,
+                expected_checkpoint: checkpoint_bytes.as_deref(),
+                receipt: receipt_bytes.as_deref(),
+                expected_certificate: expected_cert.as_ref(),
+            })
+            .map_err(Fail::Refusal)?
         }
-        let certificate = read_parent_certificate(&ctx.files, cert_raw)?;
-        parent.prepare_report_history(
-            capability.holder(),
-            &capability,
-            Some(certificate.known_at),
-        )??;
-        certificate
-    } else {
-        let head = parent.head()?;
-        let parent_seq = match args.flag("--parent-known-at") {
-            Some(raw) => parse_parent_known_at(raw, head)?,
-            None => head,
-        };
-        parent.prepare_report_history(capability.holder(), &capability, Some(parent_seq))??;
-        // A layer owns its calendar. Parent period names and boundaries can
-        // differ, so carry the selected layer's historical civil cutoff through
-        // the whole source chain instead of matching current period codes.
-        let selection = fa::TrialBalanceSelection::AsOf(through);
-        // This read-only certificate is an internal replay input. It is
-        // neither published nor exported under the caller's Read authority.
-        parent
-            .certify_trial_balance(selection, Some(parent_seq))??
-            .certificate
+        ParentSourceMode::NativeDir(parent_dir) => {
+            let through = if let Some(code) = period.as_deref() {
+                let row = book
+                    .read_scope(capability.holder(), &capability)??
+                    .period_at(code, known_at)??
+                    .ok_or_else(|| {
+                        usage(
+                            format!(
+                                "period `{code}` does not exist in the layer at the selected known-at"
+                            ),
+                            RECON_BRIDGE_EXAMPLE,
+                        )
+                    })?;
+                fa_time::DateDay(row.end.0.checked_sub(1).ok_or_else(|| {
+                    Fail::Internal("adjustment-layer period end underflow".into())
+                })?)
+            } else {
+                as_of.expect("checked mutual exclusion")
+            };
+            let mut parent =
+                open_parent_book(&ctx.files, bound_or_daemon, parent_dir, &capability)?;
+            let certificate = if let Some(cert_raw) = args.flag("--parent-certificate") {
+                if args.flag("--parent-known-at").is_some() {
+                    return Err(usage(
+                        "--parent-certificate already binds parent_known_at; omit --parent-known-at",
+                        RECON_BRIDGE_EXAMPLE,
+                    ));
+                }
+                let certificate = read_parent_certificate(&ctx.files, cert_raw)?;
+                parent.prepare_report_history(
+                    capability.holder(),
+                    &capability,
+                    Some(certificate.known_at),
+                )??;
+                certificate
+            } else {
+                let head = parent.head()?;
+                let parent_seq = match args.flag("--parent-known-at") {
+                    Some(raw) => parse_parent_known_at(raw, head)?,
+                    None => head,
+                };
+                parent.prepare_report_history(
+                    capability.holder(),
+                    &capability,
+                    Some(parent_seq),
+                )??;
+                // A layer owns its calendar. Parent period names and boundaries can
+                // differ, so carry the selected layer's historical civil cutoff through
+                // the whole source chain instead of matching current period codes.
+                let selection = fa::TrialBalanceSelection::AsOf(through);
+                // This read-only certificate is an internal replay input. It is
+                // neither published nor exported under the caller's Read authority.
+                parent
+                    .certify_trial_balance(selection, Some(parent_seq))??
+                    .certificate
+            };
+            replay_parent_chain(
+                &ctx.files,
+                bound_or_daemon,
+                &capability,
+                book.context().book_id,
+                parent,
+                certificate,
+                &args.flag_all("--ancestor-book"),
+            )?
+        }
     };
-    let source = replay_parent_chain(
-        &ctx.files,
-        bound_or_daemon,
-        &capability,
-        book.context().book_id,
-        parent,
-        certificate,
-        &args.flag_all("--ancestor-book"),
-    )?;
     let recon = book.reconcile_book_to_book_from_parent(
         &capability,
         &source,

@@ -55,7 +55,7 @@ pub mod sign;
 pub mod state;
 pub mod tree;
 
-use fa_model::{Id128, Writer};
+use fa_model::{DecodeError, Id128, Reader, Writer};
 use fgdb_types::CommitSeq;
 
 pub use bundle::{
@@ -137,6 +137,23 @@ impl Statement {
             .u64(self.through_seq.0)
             .u64(self.leaf_count)
             .fixed(&self.root);
+    }
+
+    pub fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            book_id: Id128(r.fixed("statement.book_id")?),
+            branch_id: Id128(r.fixed("statement.branch_id")?),
+            through_seq: CommitSeq(r.u64("statement.through_seq")?),
+            leaf_count: r.u64("statement.leaf_count")?,
+            root: r.fixed("statement.root")?,
+        })
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(bytes);
+        let statement = Self::read(&mut r)?;
+        r.finish()?;
+        Ok(statement)
     }
 }
 

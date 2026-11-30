@@ -202,8 +202,9 @@ pub use consolidation::{
     ADJUSTMENT_LAYER_ANCHOR_DOMAIN, ADJUSTMENT_LAYER_DOCUMENT_KIND, ADJUSTMENT_LAYER_MIME,
     AdjustmentLayerAnchored, AdjustmentLayerLeg, BOOK_TO_BOOK_BRIDGE_FORMAT, BOOK_TO_BOOK_TAG_KEY,
     BookKind, BookToBookBridge, BookToBookBridgeRow, BookToBookInput, BookToBookReasonCode,
-    BookToBookReconciliation, BridgeExplanation, FunctionalConsolidation, decode_book_to_book_tag,
-    encode_book_to_book_tag, reconcile_book_to_book,
+    BookToBookReconciliation, BridgeExplanation, FunctionalConsolidation, PortableParentBundle,
+    ReplayedParentTrialBalance, decode_book_to_book_tag, encode_book_to_book_tag,
+    reconcile_book_to_book,
 };
 pub use coordinate::{BookCoordinate, Coordinate, EffectiveSelector, SystemSelector};
 pub use custom_statement::{CustomStatementReport, CustomStatementSelection};

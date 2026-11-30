@@ -3366,7 +3366,15 @@ fn account_subtree_token_serves_certified_period_activity_and_replays_cli_and_re
     ok(&["period", "open", "FY2026-P04"]);
     std::fs::write(dir.join("support.txt"), "Scoped activity support").unwrap();
     let evidence = text(
-        data(&ok(&["evidence", "add", "support.txt", "--grade", "3"])),
+        data(&ok(&[
+            "document",
+            "add",
+            "support.txt",
+            "--kind",
+            "Receipt",
+            "--grade",
+            "HumanUpload",
+        ])),
         "oid",
     )
     .to_string();
@@ -3464,6 +3472,11 @@ fn account_subtree_token_serves_certified_period_activity_and_replays_cli_and_re
         "cash-read-only",
         &["read"],
         &["--account", "1000", "--period", "FY2026-P03"],
+    );
+    let periods_only_reader = issue_token(
+        "periods-only-reader",
+        &["read"],
+        &["--period", "FY2026-P03"],
     );
 
     // 1. Plain uncertified scoped period activity succeeds via CLI.
@@ -3632,6 +3645,17 @@ fn account_subtree_token_serves_certified_period_activity_and_replays_cli_and_re
                 "FY2026-P03",
                 "--activity",
                 "--certify",
+            ],
+            7,
+            "FA-REF-011",
+        ),
+        (
+            "periods-only token replay C:<oid>",
+            vec![
+                "--token",
+                periods_only_reader.as_str(),
+                "replay",
+                cid.as_str(),
             ],
             7,
             "FA-REF-011",

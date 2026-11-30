@@ -62,8 +62,8 @@ use fa_journal::refusal::{Outcome, Refusal, exit};
 use fa_journal::rows::bytes;
 use fa_model::symbols::{label, property};
 use fa_model::{
-    AccessEvent, ControlPayload, EncodeError, Entry, EntryClass, EntryOrigin, Id128, IntakeSource,
-    Writer,
+    AccessEvent, ControlPayload, DecodeError, EncodeError, Entry, EntryClass, EntryOrigin, Id128,
+    IntakeSource, Reader, Writer,
 };
 use fa_money::Side;
 use fgdb::{Database, VertexRow};
@@ -183,6 +183,53 @@ impl LeafEnvelope {
                 w.u32(*u);
             });
         w.finish()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(bytes);
+        let kind = r.u8("envelope.kind")?;
+        if !(KIND_ENTRY..=KIND_ACCESS_EVENT).contains(&kind) {
+            return Err(r.bad_tag("envelope.kind", kind));
+        }
+        let book_id = Id128(r.fixed("envelope.book_id")?);
+        let branch_id = Id128(r.fixed("envelope.branch_id")?);
+        let commit_seq = CommitSeq(r.u64("envelope.commit_seq")?);
+        let within_commit_ordinal = r.u32("envelope.within_commit_ordinal")?;
+        let record_digest = r.fixed("envelope.record_digest")?;
+        let class = EntryClass(r.u16("envelope.class")?);
+        let effective_day = r.opt("envelope.effective_day", |r| {
+            r.i32("envelope.effective_day")
+        })?;
+        let account_vids = r.list(4096, "envelope.account_vids", |r| {
+            Ok(VId(r.u128("envelope.account_vid")?))
+        })?;
+        let unit_ids = r.list(4096, "envelope.unit_ids", |r| r.u32("envelope.unit_id"))?;
+        if !account_vids.windows(2).all(|pair| pair[0] < pair[1]) {
+            return Err(r.invalid("envelope.account_vids must be strictly ascending"));
+        }
+        if !unit_ids.windows(2).all(|pair| pair[0] < pair[1]) {
+            return Err(r.invalid("envelope.unit_ids must be strictly ascending"));
+        }
+        if kind == KIND_ENTRY {
+            if effective_day.is_some() == is_undated(class) {
+                return Err(r.invalid("envelope.effective_day disagrees with entry class"));
+            }
+        } else if effective_day.is_some() || !account_vids.is_empty() || !unit_ids.is_empty() {
+            return Err(r.invalid("non-entry leaf cannot carry effective_day or leg selectors"));
+        }
+        r.finish()?;
+        Ok(Self {
+            kind,
+            book_id,
+            branch_id,
+            commit_seq,
+            within_commit_ordinal,
+            record_digest,
+            class,
+            effective_day,
+            account_vids,
+            unit_ids,
+        })
     }
 }
 

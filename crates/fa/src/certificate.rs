@@ -1032,7 +1032,7 @@ pub(crate) fn canonical_registry_digest(name: &str, text: &str) -> Result<[u8; 3
 /// closure commits to each read registry's canonical content, so a comment or
 /// layout edit, or an edit to a registry the report does not read, leaves the
 /// certificate and its replay unchanged (bead fa-t8gk).
-fn registry_digest(selection: &ReportSelection) -> Result<[u8; 32], Refusal> {
+pub(crate) fn registry_digest(selection: &ReportSelection) -> Result<[u8; 32], Refusal> {
     canonical_closure(
         b"fa:report-registry-closure:v2",
         &report_registries(selection),

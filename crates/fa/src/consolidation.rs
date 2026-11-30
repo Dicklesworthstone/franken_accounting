@@ -48,6 +48,9 @@ use fgdb_types::{CommitSeq, VId};
 
 use crate::{AsyncBook, BookError, Outcome};
 
+mod portable_parent;
+pub use portable_parent::PortableParentBundle;
+
 pub const CONSOLIDATION_REFUSED: &str = "FA-REF-194";
 
 /// The account roles a consolidation reads. fa-cli holds this list to the

@@ -39,6 +39,11 @@ pub use open_items::check_scope as check_open_items_scope;
 mod procedure;
 pub use procedure::profile as offline_procedure_profile;
 
+pub mod portable;
+pub use portable::{
+    AuthenticatedLeaf, AuthenticatedPortableReport, ExpectedCheckpoint, authenticate_report_bundle,
+};
+
 pub const REPORT_BUNDLE_FORMAT: &[u8] = b"fa:report-bundle:v1";
 pub const MAX_REPORT_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
 
