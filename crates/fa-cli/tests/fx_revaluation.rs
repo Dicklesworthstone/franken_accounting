@@ -483,72 +483,97 @@ fn reviewed_asset_and_fx_drafts_rehearse_at_one_recorded_prefix() {
             "1200",
             "--rate",
             &rate,
+            "--as-known-at",
+            &at,
             "--key",
             "close-revaluation",
             "--review-only",
         ],
     );
+    assert_eq!(integer(data(&fx_review), "known_at").to_string(), at);
     assert_eq!(text(data(&fx_review), "delta"), "10.00 USD");
     agent_ok(&f, &["draft", "new", "fx-close"]);
-    let fx = agent_ok(
-        &f,
-        &[
-            "fx",
-            "revalue",
-            "--review",
-            text(data(&fx_review), "bytes"),
-            "--digest",
-            text(data(&fx_review), "review_digest"),
-            "--draft",
-            "fx-close",
-        ],
+    let stage_fx = [
+        "close",
+        "stage-fx",
+        "--period",
+        PERIOD,
+        "--account",
+        "1200",
+        "--rate",
+        &rate,
+        "--as-known-at",
+        &at,
+        "--key",
+        "close-revaluation",
+        "--draft",
+        "fx-close",
+    ];
+    let fx = agent_ok(&f, &stage_fx);
+    assert_eq!(text(&fx, "event"), "draft_planned");
+    let retry = agent_ok(&f, &stage_fx);
+    assert_eq!(
+        data(&retry).get("already_recorded"),
+        Some(&Json::Bool(true))
     );
-    let retain_review = |draft: &str| {
-        let (status, events) = run_many(
-            &f.book,
-            &[
-                "close",
-                "dry-run",
-                "--period",
-                PERIOD,
-                "--draft",
-                draft,
-                "--certify",
-            ],
-            None,
-        );
-        assert_eq!(status, 0, "{events:?}");
-        let cert = events
-            .iter()
-            .find(|event| text(event, "event") == "report_certificate")
-            .unwrap();
-        text(data(cert), "oid").to_string()
-    };
-    let asset_cert = retain_review("asset-close");
-    let fx_cert = retain_review("fx-close");
+    assert_eq!(
+        text(data(&retry), "control_entry"),
+        text(data(&fx), "control_entry")
+    );
     let asset_entry = text(data(&asset), "entry");
     let fx_entry = text(data(&fx), "entry");
-    let tasks = format!(
-        r#"[
-        {{"id":"asset","depends_on":["fx"],"certificate":"C:{asset_cert}"}},
-        {{"id":"fx","certificate":"C:{fx_cert}"}},
-        {{"id":"finish","depends_on":["asset"],"transition":"close"}}
-    ]"#
-    );
-    ok(
-        &f.book,
-        &[
+    let review_at = head(&f.book);
+    let selected = review_at.to_string();
+    let tasks = r#"[
+        {"id":"asset","depends_on":["fx"],"draft":"asset-close"},
+        {"id":"fx","draft":"fx-close"},
+        {"id":"finish","depends_on":["asset"],"transition":"close"}
+    ]"#;
+    let start = |tasks: &str, at: &str| {
+        let args = [
             "close",
             "start",
             "--run",
             "month-end",
             "--period",
             PERIOD,
+            "--as-known-at",
+            at,
             "--tasks",
-            &tasks,
+            tasks,
             "--as",
             "close-controller",
-        ],
+        ];
+        run(&f.book, &args, None)
+    };
+    let missing = tasks.replace("fx-close", "missing-fx-draft");
+    let (code, refused) = start(&missing, &selected);
+    assert_ne!(code, 0, "{refused:?}");
+    assert!(refused.render().contains("missing-fx-draft"));
+    assert_eq!(head(&f.book), review_at, "retain no partial draft reviews");
+    let (code, refused) = start(tasks, &(review_at + 1).to_string());
+    assert_eq!(code, 2, "{refused:?}");
+    assert!(refused.render().contains("already recorded sequence"));
+    assert_eq!(head(&f.book), review_at);
+    let (code, started) = start(tasks, &selected);
+    assert_eq!(code, 0, "{started:?}");
+    let run_view = data(&started).get("run").unwrap();
+    let [asset_task, _, fx_task] = rows(run_view, "tasks") else {
+        panic!("expected named drafts and a transition: {started:?}");
+    };
+    for (task, name) in [(asset_task, "asset-close"), (fx_task, "fx-close")] {
+        assert_eq!(text(task, "draft"), name);
+        let review = ok(&f.book, &["replay", text(task, "certificate")]);
+        assert_eq!(integer(data(&review), "source_known_at"), review_at);
+    }
+    let opened = head(&f.book);
+    let (code, retry) = start(tasks, &selected);
+    assert_eq!(code, 0, "{retry:?}");
+    assert_eq!(data(&retry), data(&started));
+    assert_eq!(
+        head(&f.book),
+        opened,
+        "recover the original graph and reviews"
     );
     let before = head(&f.book);
     let report = ok(&f.book, &["close", "dry-run", "--run", "month-end"]);
@@ -581,6 +606,137 @@ fn reviewed_asset_and_fx_drafts_rehearse_at_one_recorded_prefix() {
             .unwrap();
         assert_eq!(text(line, "delta"), delta);
     }
+    assert_eq!(head(&f.book), before);
+
+    let (code, events) = run_many(
+        &f.book,
+        &[
+            "close",
+            "dry-run",
+            "--run",
+            "month-end",
+            "--statement",
+            "income-statement",
+            "--certify",
+        ],
+        None,
+    );
+    assert_eq!(code, 0, "{events:?}");
+    let [review, certificate] = events.as_slice() else {
+        panic!("expected combined rehearsal and its certificate: {events:?}");
+    };
+    assert_eq!(text(review, "event"), "close_run_rehearsal");
+    assert_eq!(rows(data(review), "tasks"), rows(data(&report), "tasks"));
+    assert_eq!(rows(data(review), "rows"), rows(data(&report), "rows"));
+    let [statement] = rows(data(review), "statements") else {
+        panic!("expected an income statement: {review:?}");
+    };
+    assert_eq!(text(statement, "definition"), "income-statement");
+    assert_eq!(text(certificate, "event"), "report_certificate");
+    let locator = format!("C:{}", text(data(certificate), "oid"));
+    let replay = ok(&f.book, &["replay", &locator]);
+    assert_eq!(data(&replay), data(review));
+}
+
+#[test]
+fn pinned_revaluation_refuses_late_evidence_and_stale_exposure_without_staging() {
+    let f = Fixture::new();
+    f.post_source("first-exposure", false, "100.00");
+    let on_time = f.closing_rate(12);
+    let rate = format!("D:{}", text(data(&on_time), "oid"));
+    let zero = f.closing_rate(11);
+    let zero_rate = format!("D:{}", text(data(&zero), "oid"));
+    ok(&f.book, &["draft", "new", "pinned-fx-close"]);
+    let at = head(&f.book).to_string();
+    let late = f.closing_rate(13);
+    let late_rate = format!("D:{}", text(data(&late), "oid"));
+    let path = f.file(
+        "late-source.txt",
+        "Supplemental invoice received after the checklist.",
+    );
+    let late_source = ok(
+        &f.book,
+        &[
+            "document",
+            "add",
+            &path,
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let late_source = text(data(&late_source), "oid");
+    let stage = |rate: &str, extra: &[&str]| {
+        let mut args = vec![
+            "close",
+            "stage-fx",
+            "--period",
+            PERIOD,
+            "--account",
+            "1200",
+            "--rate",
+            rate,
+            "--as-known-at",
+            &at,
+            "--key",
+            "pinned-fx-key",
+            "--draft",
+            "pinned-fx-close",
+        ];
+        args.extend_from_slice(extra);
+        run(&f.book, &args, None)
+    };
+    let before = head(&f.book);
+    let (code, refused) = stage(&rate, &["--yes"]);
+    assert_eq!(code, 2, "{}", refused.render());
+    let (code, refused) = stage(&late_rate, &[]);
+    assert_eq!(code, 3, "{}", refused.render());
+    assert!(refused.render().contains("Rate document was absent"));
+    let (code, refused) = stage(&rate, &["--evidence", late_source]);
+    assert_eq!(code, 2, "{}", refused.render());
+    assert!(refused.render().contains("was absent or differed"));
+    let (code, refused) = stage(&zero_rate, &["--evidence", late_source]);
+    assert_eq!(code, 2, "{}", refused.render());
+    assert!(refused.render().contains("was absent or differed"));
+    let (code, unchanged) = stage(&zero_rate, &[]);
+    assert_eq!(code, 0, "{}", unchanged.render());
+    assert_eq!(text(&unchanged, "event"), "fx_revaluation_noop");
+    assert_eq!(head(&f.book), before);
+
+    f.post_source("new-exposure", false, "50.00");
+    let before = head(&f.book);
+    let historical = ok(
+        &f.book,
+        &[
+            "fx",
+            "revalue",
+            "--period",
+            PERIOD,
+            "--account",
+            "1200",
+            "--rate",
+            &rate,
+            "--as-known-at",
+            &at,
+            "--key",
+            "pinned-fx-key",
+            "--review-only",
+        ],
+    );
+    assert_eq!(text(data(&historical), "delta"), "10.00 USD");
+    assert_eq!(integer(data(&historical), "known_at").to_string(), at);
+    let (code, refused) = stage(&rate, &[]);
+    assert_eq!(code, 6, "{}", refused.render());
+    assert_eq!(
+        text(data(&refused), "refusal_id"),
+        fa_journal::refusal::code::PLAN_INVALIDATED
+    );
+    let (code, refused) = stage(&zero_rate, &[]);
+    assert_eq!(code, 6, "{}", refused.render());
+    assert!(refused.render().contains("FX no-op no longer reproduces"));
+    let draft = ok(&f.book, &["draft", "show", "pinned-fx-close"]);
+    assert!(rows(data(&draft), "intents").is_empty());
     assert_eq!(head(&f.book), before);
 }
 

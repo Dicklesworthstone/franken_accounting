@@ -95,6 +95,13 @@ impl PreparedFxRevaluation {
     pub fn basis(&self) -> &FxRevaluationBasis {
         &self.basis
     }
+    /// Compare source identity across recorded prefixes. The observation
+    /// sequence itself belongs to the selected review.
+    pub fn reproduces_basis(&self, selected: &FxRevaluationBasis) -> bool {
+        let mut basis = self.basis.clone();
+        basis.observed_at = selected.observed_at;
+        &basis == selected
+    }
     pub fn route(&self) -> &FxRevaluationRoute {
         &self.route
     }
@@ -253,6 +260,20 @@ pub fn prepare_fx_revaluation<V: Vfs + Clone>(
     request: &FxRevaluationRequest,
     budget: &mut ArithmeticBudget<'_, impl Sized>,
 ) -> Outcome<PreparedFxRevaluation> {
+    prepare_fx_revaluation_at(db, cx, book, capability, request, None, budget)
+}
+
+/// Reproduce revaluation at the chosen recorded prefix under current
+/// whole-book Read/Post authority. The facade also governs Rate access.
+pub fn prepare_fx_revaluation_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    request: &FxRevaluationRequest,
+    known_at: Option<CommitSeq>,
+    budget: &mut ArithmeticBudget<'_, impl Sized>,
+) -> Outcome<PreparedFxRevaluation> {
     let query = cx.query();
     query
         .checkpoint()
@@ -261,7 +282,20 @@ pub fn prepare_fx_revaluation<V: Vfs + Clone>(
         if let Err(refusal) = authorize(db, book, capability)? {
             return Ok(Err(refusal));
         }
-        observe_verified(db, cx, book, request, db.frontier()?, budget)
+        let at = match known_at {
+            Some(at) => {
+                let reach = Reach {
+                    observes: fa_policy::Observes::At(at),
+                    ..Reach::whole_book(true)
+                };
+                if let Err(denial) = fa_policy::reach(capability, &reach, None) {
+                    return Ok(Err(crate::policy::refusal(&denial)));
+                }
+                at
+            }
+            None => db.frontier()?,
+        };
+        observe_verified(db, cx, book, request, at, budget)
     })
 }
 
@@ -1057,9 +1091,7 @@ fn reproduces(
     basis: &FxRevaluationBasis,
     proposal: &EntryPayload,
 ) -> bool {
-    let mut expected = observed.basis.clone();
-    expected.observed_at = basis.observed_at;
-    &expected == basis
+    observed.reproduces_basis(basis)
         && observed.legs == proposal.legs
         && observed.base_totals == proposal.base_totals
         && !observed.is_noop()

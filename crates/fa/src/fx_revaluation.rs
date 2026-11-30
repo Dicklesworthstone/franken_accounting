@@ -149,17 +149,81 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         capability: &Capability,
         budget: &mut ArithmeticBudget<'_, impl Sized>,
     ) -> Outcome<PreparedFxRevaluation> {
-        if let Err(refusal) = self.authorize_revaluation_source(
+        self.prepare_fx_revaluation_at(cx, request, None, capability, budget)
+            .await
+    }
+
+    /// Reproduce a revaluation at an explicit recorded prefix, or use HEAD.
+    /// Current authority and governed Rate access still apply.
+    pub async fn prepare_fx_revaluation_at(
+        &mut self,
+        cx: &PurposeContexts,
+        request: &FxRevaluationRequest,
+        known_at: Option<CommitSeq>,
+        capability: &Capability,
+        budget: &mut ArithmeticBudget<'_, impl Sized>,
+    ) -> Outcome<PreparedFxRevaluation> {
+        let head = match self.authorize_revaluation_source(
             cx,
             capability.holder(),
             capability,
             Some(Op::Post),
             None,
         )? {
-            return Ok(Err(refusal));
+            Ok(head) => head,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Some(at) = known_at {
+            if let Err(refusal) = self.authorize_revaluation_source(
+                cx,
+                capability.holder(),
+                capability,
+                Some(Op::Post),
+                Some(at),
+            )? {
+                return Ok(Err(refusal));
+            }
+            if at.0 == 0 || at > head {
+                return Ok(Err(Refusal::new(
+                    code::STRUCTURE,
+                    exit::USAGE,
+                    "FX revaluation requires an already recorded sequence",
+                    "plan §7.1 (recorded prefixes)",
+                    "select an existing recorded sequence",
+                )));
+            }
         }
         if let Err(refusal) = fa_journal::scratch::ensure_history(&mut self.db, cx).await? {
             return Ok(Err(refusal));
+        }
+        if let Some(at) = known_at {
+            if let Err(refusal) = self.authorize_revaluation_source(
+                cx,
+                capability.holder(),
+                capability,
+                Some(Op::Post),
+                Some(at),
+            )? {
+                return Ok(Err(refusal));
+            }
+            let exists = self.query(cx, |db, _| {
+                Ok(db
+                    .vertex_at(
+                        fa_journal::evidence::document_vid(&request.rate_document),
+                        at,
+                    )
+                    .map_err(fa_journal::KernelError::from)?
+                    .is_some())
+            })?;
+            if !exists {
+                return Ok(Err(Refusal::new(
+                    code::EVIDENCE_UNKNOWN,
+                    exit::REFUSAL,
+                    "the selected Rate document was absent at the revaluation sequence",
+                    "plan §6.4 (retained FX evidence)",
+                    "use a Rate retained at the selected sequence or refresh the close checklist",
+                )));
+            }
         }
         let document = match self
             .read_document_for(cx, capability, &request.rate_document)
@@ -198,20 +262,21 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             capability.holder(),
             capability,
             Some(Op::Post),
-            None,
+            known_at,
         )? {
             Ok(selected) => selected,
             Err(refusal) => return Ok(Err(refusal)),
         };
         self.query(cx, |db, book| {
-            crate::certificate::context_at(db, book, selected)
+            crate::certificate::context_at(db, book, known_at.unwrap_or(selected))
         })?;
-        let prepared = fa_journal::revaluation::prepare_fx_revaluation(
+        let prepared = fa_journal::revaluation::prepare_fx_revaluation_at(
             &self.db,
             cx,
             &self.context,
             capability,
             request,
+            known_at,
             budget,
         )?;
         if let Err(refusal) = self.authorize_revaluation_source(
@@ -219,7 +284,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             capability.holder(),
             capability,
             Some(Op::Post),
-            None,
+            known_at,
         )? {
             return Ok(Err(refusal));
         }

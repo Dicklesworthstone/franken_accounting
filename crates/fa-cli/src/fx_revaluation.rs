@@ -9,13 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use fa::{Book, FxRevaluationRequest, PostIntent, PreparedFxRevaluation};
 use fa_model::entry::FX_REVALUATION_EXTENSION;
 use fa_model::{
-    ApprovalRef, EntryClass, EntryOrigin, EntryPayload, FxRevaluationBasis, Id128, Oid, PeriodRef,
-    account_vid, domain_digest, entity_value_vid,
+    ApprovalRef, EntryClass, EntryOrigin, EntryPayload, EvidenceRef, FxRevaluationBasis, Id128,
+    Oid, PeriodRef, account_vid, domain_digest, entity_value_vid,
 };
 use fa_money::Side;
 use fa_policy::{Capability, Op};
 use fa_time::DateDay;
-use fgdb_types::VId;
+use fgdb_types::{CommitSeq, VId};
 
 use crate::args::Args;
 use crate::cli::{
@@ -26,6 +26,7 @@ use crate::cli::{
 use crate::json::{Json, obj, s};
 
 const EXAMPLE: &str = "fa fx revalue --period FY2026-P03 --account 1200 --rate D:<oid> --key revalue-2026-03 --review-only";
+const STAGE_EXAMPLE: &str = "fa close stage-fx --period FY2026-P03 --account 1200 --rate D:<oid> --as-known-at <seq> --key revalue-2026-03 --draft <owned-draft>";
 const GLOBAL_FLAGS: &[&str] = &[
     "--book", "--keys", "--as", "--via", "--format", "--token", "--grant",
 ];
@@ -336,14 +337,43 @@ fn leg_preview(
     ))
 }
 
+fn supplemental_evidence(
+    book: &mut Book,
+    args: &Args,
+    known_at: Option<CommitSeq>,
+) -> Result<Vec<EvidenceRef>, Fail> {
+    let evidence = crate::document::parse_evidence(&obj(Vec::new()), args, book)?;
+    if let Some(at) = known_at.filter(|_| !evidence.is_empty()) {
+        let commitments: BTreeMap<_, _> = book
+            .documents(Some(at))??
+            .into_iter()
+            .map(|document| (document.oid, document.doc_commit))
+            .collect();
+        for citation in &evidence {
+            if commitments.get(&citation.document_oid) != Some(&citation.doc_commit) {
+                return Err(usage(
+                    format!(
+                        "evidence D:{} was absent or differed at sequence {}",
+                        hex(&citation.document_oid.0),
+                        at.0
+                    ),
+                    "select evidence retained at that sequence or refresh the close checklist",
+                ));
+            }
+        }
+    }
+    Ok(evidence)
+}
+
 fn proposal(
     book: &mut Book,
     args: &Args,
     prepared: &PreparedFxRevaluation,
     principal: VId,
+    known_at: Option<CommitSeq>,
 ) -> Result<EntryPayload, Fail> {
     let key = required(args, "--key")?;
-    let evidence = crate::document::parse_evidence(&obj(Vec::new()), args, book)?;
+    let evidence = supplemental_evidence(book, args, known_at)?;
     let book_id = book.context().book_id;
     let description = args.flag("--description").map_or_else(
         || format!("Period-end FX revaluation {}", prepared.request().period),
@@ -506,9 +536,36 @@ pub(crate) fn revalue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "--digest",
             "--plan-out",
             "--draft",
+            "--as-known-at",
         ],
         &["--dry-run", "--review-only", "--allocate-open-items"],
     )?;
+    revalue_mode(ctx, args, false)
+}
+
+pub(crate) fn stage(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    options(
+        args,
+        &[
+            "--period",
+            "--account",
+            "--rate",
+            "--key",
+            "--entity",
+            "--description",
+            "--evidence",
+            "--draft",
+            "--as-known-at",
+        ],
+        &["--allocate-open-items"],
+    )?;
+    if args.switch("--yes") {
+        return Err(usage("stage-fx does not take --yes", STAGE_EXAMPLE));
+    }
+    revalue_mode(ctx, args, true)
+}
+
+fn revalue_mode(ctx: &mut Ctx<'_>, args: &Args, stage_only: bool) -> Result<(), Fail> {
     check_post_planning_options(args)?;
     let review_only = args.switch("--review-only") || args.flag("--review-out").is_some();
     if review_only && args.switch("--dry-run") {
@@ -518,16 +575,40 @@ pub(crate) fn revalue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ));
     }
     let draft = args.flag("--draft");
-    if draft.is_some()
-        && (args.flag("--review").is_none()
+    let saved_review = args.flag("--review");
+    let known_at = args
+        .flag("--as-known-at")
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .map(CommitSeq)
+                .map_err(|_| usage("--as-known-at requires a recorded sequence", STAGE_EXAMPLE))
+        })
+        .transpose()?;
+    if stage_only {
+        if known_at.is_none() || draft.is_none() {
+            return Err(usage(
+                "stage-fx requires a recorded sequence and an owned draft",
+                STAGE_EXAMPLE,
+            ));
+        }
+    } else if known_at.is_some() && (saved_review.is_some() || !review_only) {
+        return Err(usage(
+            "--as-known-at is for a fresh FX proposal review",
+            EXAMPLE,
+        ));
+    }
+    if !stage_only
+        && draft.is_some()
+        && (saved_review.is_none()
             || review_only
             || args.switch("--dry-run")
             || args.flag("--plan-out").is_some()
             || args.switch("--yes"))
     {
         return Err(usage(
-            "--draft retains an unchanged reviewed revaluation, without a native plan or publication",
-            "fa fx revalue --review <file|hex|-> --digest <review_digest> --draft <owned-empty-draft>",
+            "--draft needs an unchanged --review; use close stage-fx to stage a fresh observation",
+            STAGE_EXAMPLE,
         ));
     }
     if draft.is_some() {
@@ -537,7 +618,7 @@ pub(crate) fn revalue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let capability = ctx.capability(args, &["read", "post"])?;
     require_ops(&capability, &[Op::Read, Op::Post])?;
     let bound = ctx.authority().is_some();
-    if let Some(path) = args.flag("--review") {
+    if let Some(path) = saved_review {
         if review_only
             || args.switch("--allocate-open-items")
             || [
@@ -625,34 +706,67 @@ pub(crate) fn revalue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if args.flag("--entity").is_some_and(str::is_empty) {
         return Err(usage("--entity must name a legal-entity code", EXAMPLE));
     }
+    let request = |book_id| FxRevaluationRequest {
+        period: period.to_string(),
+        source_account: account_vid(book_id, source_code),
+        rate_document,
+        entity: args
+            .flag("--entity")
+            .map(|code| entity_value_vid(book_id, code)),
+        item_allocation: args.switch("--allocate-open-items"),
+    };
     let mut prepared = None;
-    let mut book = ctx.books.open_admitted(args, |book| {
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        if draft.is_some() {
+            fa_policy::admit_direct_write(&capability)
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        }
         admit_current(book, &capability, Op::Post)?;
-        let book_id = book.context().book_id;
-        prepared = Some(
-            book.prepare_fx_revaluation(
-                &FxRevaluationRequest {
-                    period: period.to_string(),
-                    source_account: account_vid(book_id, source_code),
-                    rate_document,
-                    entity: args
-                        .flag("--entity")
-                        .map(|code| entity_value_vid(book_id, code)),
-                    item_allocation: args.switch("--allocate-open-items"),
-                },
-                &capability,
-            )??,
-        );
+        if let Some(at) = known_at {
+            book.read_scope(principal, &capability)??
+                .admit_whole_book(Some(at))??;
+            // A bound access receipt must not create the selected sequence.
+            if at.0 == 0 || at > book.head()? {
+                return Err(usage(
+                    "--as-known-at must name an already recorded sequence",
+                    STAGE_EXAMPLE,
+                ));
+            }
+        } else {
+            // Keep HEAD's established pre-receipt observation coordinate.
+            let request = request(book.context().book_id);
+            prepared = Some(book.prepare_fx_revaluation(&request, &capability)??);
+        }
         Ok(())
     })?;
-    let prepared = prepared.ok_or_else(|| Fail::Internal("FX preparation is missing".into()))?;
-    ctx.out.known_at(prepared.known_at());
+    let prepared = if known_at.is_some() {
+        let request = request(book.context().book_id);
+        book.prepare_fx_revaluation_at(&request, known_at, &capability)??
+    } else {
+        prepared.ok_or_else(|| Fail::Internal("FX preparation is missing".into()))?
+    };
+    ctx.out.at_prefix(&book, prepared.known_at());
     ctx.out.effective(format!("period:{period}"));
     let entity = prepared
         .basis()
         .entity
         .map_or(Json::Null, |vid| s(format!("{:032x}", vid.0)));
     if prepared.is_noop() {
+        if known_at.is_some() && !args.flag_all("--evidence").is_empty() {
+            supplemental_evidence(&mut book, args, known_at)?;
+        }
+        if stage_only {
+            let current = book.prepare_fx_revaluation(prepared.request(), &capability)??;
+            if !current.is_noop() || !current.reproduces_basis(prepared.basis()) {
+                return Err(Fail::Refusal(fa_journal::Refusal::new(
+                    fa_journal::refusal::code::PLAN_INVALIDATED,
+                    fa_journal::refusal::exit::CONFLICT,
+                    "the FX no-op no longer reproduces its selected exposure, rate and routes",
+                    "plan §5.10 / §12.4 (source-bound revaluation)",
+                    "refresh the period checklist and select its recorded sequence",
+                )));
+            }
+        }
         let render = |amount| render_amount(amount, &book.context().units).map(s);
         ctx.out.event(
             "fx_revaluation_noop",
@@ -676,9 +790,17 @@ pub(crate) fn revalue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         );
         return Ok(());
     }
-    let proposal = proposal(&mut book, args, &prepared, principal)?;
+    let proposal = proposal(&mut book, args, &prepared, principal, known_at)?;
     let intent = PostIntent::new(proposal, Vec::new())
         .map_err(|error| usage(format!("FX proposal: {error}"), EXAMPLE))?;
+    if let Some(name) = draft {
+        return plan_intent_into_draft(&ctx.out, &mut book, capability, name, intent);
+    }
+    if stage_only {
+        return Err(Fail::Internal(
+            "stage-fx reached the posting path without a draft".into(),
+        ));
+    }
     if review_only {
         let bytes = intent
             .canonical_bytes()

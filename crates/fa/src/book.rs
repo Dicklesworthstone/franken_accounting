@@ -10090,6 +10090,17 @@ impl Book {
         request: &crate::FxRevaluationRequest,
         capability: &fa_policy::Capability,
     ) -> Outcome<crate::PreparedFxRevaluation> {
+        self.prepare_fx_revaluation_at(request, None, capability)
+    }
+
+    /// Derive a native period-end revaluation at a chosen recorded prefix
+    /// under current authority. With no selector, derive at HEAD.
+    pub fn prepare_fx_revaluation_at(
+        &mut self,
+        request: &crate::FxRevaluationRequest,
+        known_at: Option<CommitSeq>,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<crate::PreparedFxRevaluation> {
         let purposes = self.purposes();
         let arithmetic = self.root.restrict::<asupersync::cx::cap::None>();
         let mut budget = fa_money::rate::ArithmeticBudget::new(
@@ -10098,7 +10109,7 @@ impl Book {
             4096,
         );
         with_store!(&mut self.store, core => self.runtime.block_on(
-            core.prepare_fx_revaluation(&purposes, request, capability, &mut budget)
+            core.prepare_fx_revaluation_at(&purposes, request, known_at, capability, &mut budget)
         ))
     }
 

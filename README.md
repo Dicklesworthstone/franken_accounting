@@ -956,8 +956,35 @@ Schedules that share an acquisition need separate reviewed drafts. Repeat
 the same draft, key, sequence and bindings under the original planner
 capability to recover the original result. Use `fa_close_stage_assets` over MCP.
 
-First prepare the actual drafts, then retain their reviews for the selected
-period:
+For a foreign-currency source with a registered revaluation route, use
+`fa close stage-fx` with `--period`, `--account`, `--rate D:<oid>`, a `--key`,
+the same `--as-known-at` sequence, and an owned `--draft` for the FX adjustment.
+The Rate and any extra evidence must already be retained at that sequence.
+Use `fa fx revalue` with `--review-only` and the same sequence to inspect the calculation. Staging
+rechecks current exposure before retaining the proposal. If the unchanged
+calculation has zero adjustment, staging reports `fx_revaluation_noop`.
+MCP offers `fa_draft_stage_fx` for staging and `fa_fx_revalue` for review.
+
+Once the drafts are staged, a controller can use their names directly in
+`close-tasks.json`:
+
+```json
+[
+  {"id":"asset","draft":"asset-march"},
+  {"id":"fx","depends_on":["asset"],"draft":"fx-march"},
+  {"id":"finish","depends_on":["fx"],"transition":"close"}
+]
+```
+
+Run `fa close start --run march --period FY2026-P03 --tasks close-tasks.json`
+with `--as-known-at <seq>` set to a recorded sequence after the drafts were
+staged. This requires Read, Close, and Produce. It derives every named draft
+review at that sequence, retains them, and binds their exact certificates in
+the immutable run. Retry with the same sequence, task definition and authority
+to recover the original run. `fa close dry-run --run march --certify` retains
+the combined rehearsal for review.
+
+You can also retain draft reviews separately and supply their certificate IDs:
 
 ```bash
 fa close dry-run --period FY2026-P03 --draft accruals-march --certify --json

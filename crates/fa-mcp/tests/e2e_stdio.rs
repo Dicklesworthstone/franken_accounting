@@ -4593,6 +4593,55 @@ fn inline_fx_rates_keep_agent_provenance_and_functional_reports_match_the_cli() 
         "the reads and the review leave one receipt each; the retry and refusals none"
     );
 
+    cli_data(&[
+        "draft",
+        "new",
+        "fx-period-close",
+        "--as",
+        "fx-agent-uploader",
+        "--book",
+        &b,
+        "--json",
+    ]);
+    let mut planner = Mcp::start_with(
+        &book,
+        &["--cluster", "fa.draft", "--principal", "fx-agent-uploader"],
+    );
+    planner.discover();
+    let before = head(&b);
+    let mut stage = json!({
+        "period": "FY2026-P03", "account": "1200", "rate": closing_ref,
+        "key": "fx-pinned-close", "draft": "fx-period-close",
+        "as_known_at": (before + 1).to_string(),
+    });
+    let (error, refusal, _) = call_tool(&mut planner, "fa_draft_stage_fx", stage.clone());
+    assert!(
+        error,
+        "a receipt must not create the selected prefix: {refusal}"
+    );
+    assert_eq!(structured_error(&refusal)["exit"], 2);
+    assert!(refusal.contains("already recorded sequence"));
+    assert_eq!(head(&b), before);
+    stage["as_known_at"] = json!(reviewed["known_at"].as_u64().unwrap().to_string());
+    let (error, staged, result) = call_tool(&mut planner, "fa_draft_stage_fx", stage);
+    assert!(!error, "stage pinned revaluation: {staged}");
+    let staged: JsonValue = fastmcp_rust::serde_json::from_str(&staged).unwrap();
+    assert_eq!(staged["already_recorded"], false);
+    let metadata: JsonValue =
+        fastmcp_rust::serde_json::from_str(result["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(metadata["events"], json!(["draft_planned"]));
+    assert_eq!(planner.finish(), 0);
+    let shown = cli_data(&[
+        "entry",
+        "show",
+        staged["entry"].as_str().unwrap(),
+        "--book",
+        &b,
+        "--json",
+    ]);
+    let shown: JsonValue = fastmcp_rust::serde_json::from_str(&shown).unwrap();
+    assert_eq!(shown["found"], false);
+
     // Pin the historical interval independently of MCP access receipts and
     // later Rate uploads. The original EUR invoice must still contribute its
     // recorded 110 USD carrying value through the registered statement route.

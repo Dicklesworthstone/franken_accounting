@@ -508,7 +508,17 @@ fn closing_reads_lower_to_exact_history_and_mutations_remain_host_only() {
     // year-end preparation share this on-demand cluster. The latter does
     // not grant native Close or independent Approve authority. A close run's
     // status is a read; starting and stepping one stay host-only (fa-4o0).
-    assert_eq!(mcp.tools_of("fa.close").count(), 6);
+    assert_eq!(mcp.tools_of("fa.close").count(), 7);
+    assert_eq!(
+        mcp.tool_for("close", Some("stage-assets"))
+            .unwrap()
+            .wire_name(),
+        "fa_close_stage_assets"
+    );
+    assert_eq!(
+        mcp.tool_for("close", Some("stage-fx")).unwrap().wire_name(),
+        "fa_draft_stage_fx"
+    );
     assert_eq!(
         mcp.tool_for("close", Some("status")).unwrap().wire_name(),
         "fa_close_status"

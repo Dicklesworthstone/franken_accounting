@@ -35,6 +35,9 @@ const EXAMPLE: &str =
 const FLAGS: &[&str] = &[
     "--fiscal-year",
     "--period",
+    "--account",
+    "--rate",
+    "--entity",
     "--key",
     "--description",
     "--evidence",
@@ -59,7 +62,13 @@ const FLAGS: &[&str] = &[
     "--statement",
     "--comparative",
 ];
-const SWITCHES: &[&str] = &["--dry-run", "--review-only", "--case-review", "--certify"];
+const SWITCHES: &[&str] = &[
+    "--dry-run",
+    "--review-only",
+    "--case-review",
+    "--certify",
+    "--allocate-open-items",
+];
 
 pub(crate) fn close_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if args.positional.len() != 2 {
@@ -76,12 +85,13 @@ pub(crate) fn close_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         "dry-run" if args.flag("--draft").is_some() => draft_review::run(ctx, args),
         "dry-run" => draft_review::discover_assets(ctx, args),
         "stage-assets" => draft_review::stage_assets(ctx, args),
+        "stage-fx" => crate::fx_revaluation::stage(ctx, args),
         "start" => run::start(ctx, args),
         "status" => run::status(ctx, args),
         "step" => run::step(ctx, args),
         "run" => run::execute(ctx, args),
         _ => Err(usage(
-            "close has map, routes, year-end, dry-run, stage-assets, start, status, step and run subcommands",
+            "close has map, routes, year-end, dry-run, stage-assets, stage-fx, start, status, step and run subcommands",
             EXAMPLE,
         )),
     }
