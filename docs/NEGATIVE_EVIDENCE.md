@@ -4,6 +4,16 @@ This record is required by the engineering doctrine. It names observed
 counterexamples and the code that prevents their recurrence; it is not a
 release certificate.
 
+## 2026-11-30 — a refused allocation restore retained its driver
+
+The prior CLI returned exit 6 for a mismatched saved allocation digest.
+On a fresh book the recorded sequence advanced from 4 to 5 because the
+restore imported the driver Workpaper before authenticating the handoff.
+
+The restore now verifies the original planner, book, branch, and exact
+review digest and parses approval references before driver intake. The
+regression fixture covers explicit and balance-derived reviews.
+
 ## 2026-11-25 — access publication crossed a token's expiry
 
 Actual CLI requests for book information and document metadata returned data
