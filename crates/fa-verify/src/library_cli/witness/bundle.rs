@@ -16,6 +16,7 @@ use fa_verify::proof::production::MAX_PRODUCTION_RECORDS;
 use fa_verify::scope::payloads::bundle::{
     verify_witnessed_incremental_indexed_bundle_for, verify_witnessed_indexed_bundle_for,
 };
+use fa_verify::scope::payloads::incremental::IncrementalPayloadIndex;
 use fa_verify::scope::payloads::verify_payload_index;
 use fa_verify::{BundleReport, BundleScope, Grade, ScopeClaim};
 
@@ -94,6 +95,13 @@ Exit codes: 0 all required checks passed/help; 2 usage; 5 I/O; 8 verification.";
 
 struct Request {
     anchor: super::Request,
+    bundle: BundleRequest,
+}
+
+/// Artifact requirements contain no publisher, quorum or checkpoint trust.
+/// Both ordinary verification and explicit policy handoff consume this same
+/// parsed request only after their own anchor authentication has succeeded.
+pub(super) struct BundleRequest {
     bundle: PathBuf,
     receipt: Option<PathBuf>,
     index_prefix: Option<PathBuf>,
@@ -317,14 +325,37 @@ fn parse(args: &[OsString]) -> Result<Request, Failure> {
     }
     Ok(Request {
         anchor,
-        bundle,
-        receipt: receipt.map(PathBuf::from),
-        index_prefix: index_prefix.map(PathBuf::from),
-        index_baseline_prefix: index_baseline_prefix.map(PathBuf::from),
-        index_delta_records,
-        expected,
-        balances,
+        bundle: BundleRequest {
+            bundle,
+            receipt: receipt.map(PathBuf::from),
+            index_prefix: index_prefix.map(PathBuf::from),
+            index_baseline_prefix: index_baseline_prefix.map(PathBuf::from),
+            index_delta_records,
+            expected,
+            balances,
+        },
     })
+}
+
+/// Admit the complete bundle request before the handoff reads any artifact.
+/// Incremental state currently advances only under its retained policy; a
+/// rotation must supply a full current index witness instead of silently
+/// ignoring a baseline or applying the ordinary fixed-policy advance path.
+pub(super) fn parse_for_rotation(
+    args: &[OsString],
+) -> Result<(super::Request, BundleRequest), Failure> {
+    let request = parse(args)?;
+    refuse_incremental_rotation(&request.bundle)?;
+    Ok((request.anchor, request.bundle))
+}
+
+fn refuse_incremental_rotation(request: &BundleRequest) -> Result<(), Failure> {
+    if request.index_baseline_prefix.is_some() || !request.index_delta_records.is_empty() {
+        return Err(Failure::usage(
+            "policy rotation requires --index-prefix instead of incremental index options",
+        ));
+    }
+    Ok(())
 }
 
 fn verify(args: &[OsString], json: bool) -> Result<(String, bool), Failure> {
@@ -334,11 +365,11 @@ fn verify(args: &[OsString], json: bool) -> Result<(String, bool), Failure> {
     let request = parse(args)?;
     let mut remaining = MAX_WITNESSED_BUNDLE_BYTES;
     let mut incremental = None;
-    let (pin, continuity) = if let Some(baseline) = &request.index_baseline_prefix {
+    let (pin, continuity) = if let Some(baseline) = &request.bundle.index_baseline_prefix {
         let advanced = super::index::authenticate_for_composition(
             &request.anchor,
             baseline,
-            &request.index_delta_records,
+            &request.bundle.index_delta_records,
             &mut remaining,
         )?;
         let previous_signed = advanced.previous.signed_checkpoint();
@@ -372,15 +403,54 @@ fn verify(args: &[OsString], json: bool) -> Result<(String, bool), Failure> {
         })?;
         (pin, continuity)
     };
+    let report = verify_artifacts(&request.bundle, &pin, &mut remaining, incremental.as_ref())?;
+    let passed = report.verified();
+    let output = render(
+        &report,
+        &pin,
+        &request.bundle,
+        &request.anchor.publisher_id,
+        continuity.as_ref(),
+        json,
+    );
+    if output.len() > MAX_WITNESSED_BUNDLE_BYTES {
+        return Err(Failure::verification(
+            "witnessed bundle report exceeds 64 MiB",
+        ));
+    }
+    Ok((output, passed))
+}
+
+/// Verify artifacts under the incoming policy carried by the sealed handoff
+/// checkpoint. The caller charges its previous/candidate/proof/prefix bytes
+/// before passing the remaining aggregate budget. Any supplied receipt is
+/// checked by the existing verifier against this anchor's publisher alone.
+/// Decoded artifact failures remain predicate grades: the caller must use
+/// `report.verified()` for its combined verdict, never the handoff alone.
+pub(super) fn verify_for_rotation(
+    request: &BundleRequest,
+    pin: &WitnessedCheckpoint,
+    remaining: &mut usize,
+) -> Result<BundleReport, Failure> {
+    refuse_incremental_rotation(request)?;
+    verify_artifacts(request, pin, remaining, None)
+}
+
+fn verify_artifacts(
+    request: &BundleRequest,
+    pin: &WitnessedCheckpoint,
+    remaining: &mut usize,
+    incremental: Option<&IncrementalPayloadIndex>,
+) -> Result<BundleReport, Failure> {
     let receipt = request
         .receipt
         .as_ref()
-        .map(|path| read_bounded(path, remaining.min(MAX_WITNESSED_RECEIPT_BYTES)))
+        .map(|path| read_bounded(path, (*remaining).min(MAX_WITNESSED_RECEIPT_BYTES)))
         .transpose()?;
-    remaining -= receipt.as_ref().map_or(0, Vec::len);
+    *remaining -= receipt.as_ref().map_or(0, Vec::len);
     let derived = if let Some(path) = &request.index_prefix {
-        let bytes = read_bounded(path, remaining)?;
-        remaining -= bytes.len();
+        let bytes = read_bounded(path, *remaining)?;
+        *remaining -= bytes.len();
         Some(
             verify_payload_index(&bytes, pin.signed_checkpoint())
                 .map_err(|error| Failure::verification(error.to_string()))?,
@@ -388,8 +458,9 @@ fn verify(args: &[OsString], json: bool) -> Result<(String, bool), Failure> {
     } else {
         None
     };
-    let bytes = read_bounded(&request.bundle, remaining)?;
-    let report = if let Some(state) = &incremental {
+    let bytes = read_bounded(&request.bundle, *remaining)?;
+    *remaining -= bytes.len();
+    if let Some(state) = incremental {
         verify_witnessed_incremental_indexed_bundle_for(
             &bytes,
             &request.expected,
@@ -400,7 +471,7 @@ fn verify(args: &[OsString], json: bool) -> Result<(String, bool), Failure> {
     } else if let Some(index) = &derived {
         verify_witnessed_indexed_bundle_for(
             &bytes,
-            &pin,
+            pin,
             &request.expected,
             receipt.as_deref(),
             index,
@@ -410,25 +481,15 @@ fn verify(args: &[OsString], json: bool) -> Result<(String, bool), Failure> {
         match &request.balances {
             Some(expected) => verify_witnessed_bundle_balances_for(
                 &bytes,
-                &pin,
+                pin,
                 &request.expected,
                 expected,
                 receipt.as_deref(),
             ),
-            None => {
-                verify_witnessed_bundle_for(&bytes, &pin, &request.expected, receipt.as_deref())
-            }
+            None => verify_witnessed_bundle_for(&bytes, pin, &request.expected, receipt.as_deref()),
         }
     }
-    .map_err(|error| Failure::verification(error.to_string()))?;
-    let passed = report.verified();
-    let output = render(&report, &pin, &request, continuity.as_ref(), json);
-    if output.len() > MAX_WITNESSED_BUNDLE_BYTES {
-        return Err(Failure::verification(
-            "witnessed bundle report exceeds 64 MiB",
-        ));
-    }
-    Ok((output, passed))
+    .map_err(|error| Failure::verification(error.to_string()))
 }
 
 pub(super) fn run(args: &[OsString]) -> Output {
@@ -482,10 +543,31 @@ fn grade(grade: &Grade) -> (&'static str, Option<&str>) {
     }
 }
 
+/// Keep the bundle predicate report identical across authentication paths,
+/// while explicitly supplying the incoming publisher for a rotation report.
+pub(super) fn render_for_rotation(
+    report: &BundleReport,
+    pin: &WitnessedCheckpoint,
+    request: &BundleRequest,
+    incoming_publisher_id: &[u8; 32],
+    continuity: Option<&super::Continuity>,
+    json: bool,
+) -> String {
+    render(
+        report,
+        pin,
+        request,
+        incoming_publisher_id,
+        continuity,
+        json,
+    )
+}
+
 fn render(
     report: &BundleReport,
     pin: &WitnessedCheckpoint,
-    request: &Request,
+    request: &BundleRequest,
+    publisher_id: &[u8; 32],
     continuity: Option<&super::Continuity>,
     json: bool,
 ) -> String {
@@ -571,10 +653,7 @@ fn render(
             "anchor",
             object([
                 ("source", quote("recipient_owned_witness_policy")),
-                (
-                    "publisher_key_id",
-                    quote(&hex(&request.anchor.publisher_id)),
-                ),
+                ("publisher_key_id", quote(&hex(publisher_id))),
                 ("required_witnesses", pin.required_witnesses().to_string()),
                 (
                     "verified_witnesses",

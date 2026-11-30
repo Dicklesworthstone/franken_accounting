@@ -5,14 +5,18 @@
 //! and both witness quorums must sign the very same next-policy body.
 
 use std::ffi::OsString;
+use std::path::Path;
 
 use fa_verify::checkpoint::signer_key_id;
 use fa_verify::checkpoint::witness::{
-    CheckpointRotation, MAX_WITNESS_CONSISTENCY_BYTES, MAX_WITNESSED_CHECKPOINT_BYTES,
-    RecipientRotationWindow, RecipientWitnessPolicy, WitnessedCheckpoint,
-    verify_checkpoint_rotation, verify_witnessed_checkpoint,
+    AdvanceStatus, CheckpointRotation, MAX_WITNESS_CONSISTENCY_BYTES,
+    MAX_WITNESSED_CHECKPOINT_BYTES, RecipientRotationWindow, RecipientWitnessPolicy,
+    WitnessedCheckpoint, verify_checkpoint_rotation, verify_recorded_checkpoint_rotation,
+    verify_witnessed_checkpoint,
 };
 use fa_verify::cli::Output;
+use fa_verify::proof::production::MAX_PRODUCTION_BYTES;
+use fa_verify::{BundleReport, Grade};
 
 use super::{fixed, quorum, required};
 use crate::{Failure, array, hex, object, quote, read_bounded};
@@ -24,7 +28,7 @@ const HELP: &str = "Recipient-owned checkpoint policy handoff:
     --publisher-key OLD_HEX64 --witness-key OLD_HEX64 [--witness-key OLD_HEX64 ...] \\
     --quorum OLD_N --next-policy NEW_HEX64 --next-publisher-key NEW_HEX64 \\
     --next-witness-key NEW_HEX64 [--next-witness-key NEW_HEX64 ...] --next-quorum NEW_N \\
-    --from-seq U64 --until-seq U64 [--json]
+    --from-seq U64 --until-seq U64 [--recorded-prefix PREFIX] [--json]
 
 Obtain BOTH policies, ALL keys, both quorum sizes, the sequence window and
 the previous BODY digest independently of the delivered files. The ordinary
@@ -47,6 +51,24 @@ are recipient acceptance bounds in CommitSeq, NOT wall-clock key validity.
 An exact append-only consistency proof is always required. Tree continuity
 does not establish recorded-time boundaries or scope-index correctness.
 
+Optional --recorded-prefix FILE verifies EVERY candidate payload and preserves
+the retained recorded-time boundary: appended records must be strictly later
+than the previous sequence, even when their effective dates are earlier.
+Native v2 payload-complete and v3/v4 balance prefixes are accepted. Envelope-only,
+missing, corrupt or backfilled witnesses fail without a tree-only fallback.
+
+Optionally compose a requested evidence bundle under the NEW policy:
+  --bundle FILE --expect-scope prefix|account|entries \\
+    --expect-documents inline|commitments --expect-receipt publisher|optional
+All scope selectors, --receipt, --expect-balance and --expect-no-balances
+have the same exact meanings as fa-verify witness bundle. --index-prefix FILE
+recomputes an account scope's index from the complete CURRENT payload prefix.
+It does not replace --recorded-prefix: these are independent checks. The bundle
+must bind the exact rotated checkpoint artifact. Any receipt must be signed
+by the NEW publisher; old publishers or witnesses gain no receipt authority.
+All bundle predicates and exact requested balances must pass for exit 0.
+Incremental index options are not accepted during a policy handoff.
+
 The result is a recipient-authorized trust handoff, not a journaled
 WitnessPolicy activation, KeyRotation record, policy-document authentication
 or proof of witness authorization. Generic checkpoint signatures bind the
@@ -56,10 +78,12 @@ Retain the returned body digest together with the independently chosen NEW
 policy outside the producer's rollback domain before using ordinary
 fa-verify witness or witness bundle under that new policy.
 
-Only raw canonical checkpoint and consistency frames are accepted. All
-syntax and policy checks precede file I/O; inputs use their decoder bounds.
+Inputs are canonical raw bytes, never hex text. All syntax and policy checks
+precede file I/O; inputs use their decoder bounds.
 Non-UTF-8 file paths are supported. No private keys, book or network are used.
---recorded-prefix and bundle/index options are not accepted by this command.
+Both checkpoints, consistency, recorded and index witnesses, bundle and receipt
+share one 64 MiB budget. Repeated input files count each time. Full-prefix
+disclosure needs independent authorization; verification grants no access.
 Exit codes: 0 verified/help; 2 usage/policy; 5 file/output I/O; 8 verification failed.";
 
 struct Request {
@@ -71,6 +95,7 @@ struct Request {
     next_publisher_id: [u8; 32],
     next_witness_count: usize,
     window: RecipientRotationWindow,
+    bundle: Option<super::bundle::BundleRequest>,
 }
 
 fn sequence(value: &OsString, name: &str) -> Result<u64, Failure> {
@@ -97,9 +122,16 @@ fn parse(args: &[OsString]) -> Result<Request, Failure> {
     let (mut policy, mut publisher, mut threshold, mut from, mut until) =
         (None, None, None, None, None);
     let mut witnesses = Vec::new();
+    let mut bundle_options = false;
     let mut index = 1;
     while let Some(argument) = args.get(index) {
         if argument == "--json" {
+            current_args.push(argument.clone());
+            index += 1;
+            continue;
+        }
+        if argument == "--expect-no-balances" {
+            bundle_options = true;
             current_args.push(argument.clone());
             index += 1;
             continue;
@@ -116,7 +148,22 @@ fn parse(args: &[OsString]) -> Result<Request, Failure> {
                 | "--from-seq"
                 | "--until-seq"
         );
+        let bundle_option = matches!(
+            name,
+            "--bundle"
+                | "--receipt"
+                | "--index-prefix"
+                | "--expect-scope"
+                | "--expect-account"
+                | "--expect-days"
+                | "--expect-leaves"
+                | "--expect-documents"
+                | "--expect-receipt"
+                | "--expect-balance"
+        );
+        bundle_options |= bundle_option;
         if !next
+            && !bundle_option
             && !matches!(
                 name,
                 "--checkpoint"
@@ -129,6 +176,7 @@ fn parse(args: &[OsString]) -> Result<Request, Failure> {
                     | "--previous"
                     | "--expect-previous-body"
                     | "--consistency"
+                    | "--recorded-prefix"
             )
         {
             return Err(Failure::usage(
@@ -172,7 +220,12 @@ fn parse(args: &[OsString]) -> Result<Request, Failure> {
         }
         index += 2;
     }
-    let mut current = super::parse(&current_args)?;
+    let (mut current, bundle) = if bundle_options {
+        let (anchor, bundle) = super::bundle::parse_for_rotation(&current_args)?;
+        (anchor, Some(bundle))
+    } else {
+        (super::parse(&current_args)?, None)
+    };
     let previous = current.advance.take().ok_or_else(|| {
         Failure::usage("rotation requires --previous, --expect-previous-body and --consistency")
     })?;
@@ -218,15 +271,27 @@ fn parse(args: &[OsString]) -> Result<Request, Failure> {
         next_publisher_id: signer_key_id(&publisher),
         next_witness_count: witnesses.len(),
         window,
+        bundle,
     })
 }
 
-fn verify(args: &[OsString], json: bool) -> Result<String, Failure> {
+fn read(path: &Path, bound: usize, remaining: &mut usize) -> Result<Vec<u8>, Failure> {
+    let bytes = read_bounded(path, bound.min(*remaining))?;
+    *remaining -= bytes.len();
+    Ok(bytes)
+}
+
+fn verify(args: &[OsString], json: bool) -> Result<(String, bool), Failure> {
     if args.len() == 2 && matches!(args[1].to_str(), Some("--help" | "-h" | "help")) {
-        return Ok(HELP.into());
+        return Ok((HELP.into(), true));
     }
     let request = parse(args)?;
-    let previous_bytes = read_bounded(&request.previous.previous, MAX_WITNESSED_CHECKPOINT_BYTES)?;
+    let mut remaining = MAX_PRODUCTION_BYTES;
+    let previous_bytes = read(
+        &request.previous.previous,
+        MAX_WITNESSED_CHECKPOINT_BYTES,
+        &mut remaining,
+    )?;
     let previous = verify_witnessed_checkpoint(&previous_bytes, &request.current.policy)
         .map_err(|error| Failure::verification(error.to_string()))?;
     if previous.signed_checkpoint().body_digest != request.previous.expected_body {
@@ -234,35 +299,90 @@ fn verify(args: &[OsString], json: bool) -> Result<String, Failure> {
             "previous checkpoint does not match the independently retained body digest",
         ));
     }
-    let previous_size = previous_bytes.len();
     drop(previous_bytes);
     // The independently retained old pin is authenticated before observing
     // either candidate file. All configured trust was admitted before any I/O.
-    let candidate = read_bounded(&request.current.path, MAX_WITNESSED_CHECKPOINT_BYTES)?;
-    let proof = read_bounded(&request.previous.proof, MAX_WITNESS_CONSISTENCY_BYTES)?;
-    previous_size
-        .checked_add(candidate.len())
-        .and_then(|size| size.checked_add(proof.len()))
-        .filter(|size| *size <= fa_verify::proof::production::MAX_PRODUCTION_BYTES)
-        .ok_or_else(|| Failure::verification("rotation inputs exceed the shared 64 MiB budget"))?;
-    let rotated = verify_checkpoint_rotation(
+    let candidate = read(
+        &request.current.path,
+        MAX_WITNESSED_CHECKPOINT_BYTES,
+        &mut remaining,
+    )?;
+    let proof = read(
+        &request.previous.proof,
+        MAX_WITNESS_CONSISTENCY_BYTES,
+        &mut remaining,
+    )?;
+    let (rotated, recorded) = if let Some(path) = &request.previous.recorded_prefix {
+        let prefix = read(path, MAX_PRODUCTION_BYTES, &mut remaining)?;
+        let verified = verify_recorded_checkpoint_rotation(
+            &previous,
+            &candidate,
+            &proof,
+            &prefix,
+            &request.next_policy,
+            request.window,
+        )
+        .map_err(|error| Failure::verification(error.to_string()))?;
+        let facts = super::recorded::from_verified_prefix(
+            verified.appended_records(),
+            MAX_PRODUCTION_BYTES - remaining,
+        );
+        (verified.into_rotation(), Some(facts))
+    } else {
+        let verified = verify_checkpoint_rotation(
+            &previous,
+            &candidate,
+            &proof,
+            &request.next_policy,
+            request.window,
+        )
+        .map_err(|error| Failure::verification(error.to_string()))?;
+        (verified, None)
+    };
+    drop(candidate);
+    drop(proof);
+    let continuity = super::Continuity {
+        status: AdvanceStatus::Advanced,
+        previous_body: request.previous.expected_body,
+        previous_seq: previous.signed_checkpoint().checkpoint.through_seq,
+        input_bytes: MAX_PRODUCTION_BYTES - remaining,
+        recorded,
+    };
+    // All checkpoint and recorded-history checks precede receipt, index and
+    // bundle I/O. A later predicate failure must not emit a successful handoff.
+    let bundle = request
+        .bundle
+        .as_ref()
+        .map(|bundle| {
+            super::bundle::verify_for_rotation(bundle, rotated.checkpoint(), &mut remaining)
+        })
+        .transpose()?;
+    let passed = bundle.as_ref().is_none_or(BundleReport::verified);
+    let output = render(
+        &rotated,
         &previous,
-        &candidate,
-        &proof,
-        &request.next_policy,
-        request.window,
-    )
-    .map_err(|error| Failure::verification(error.to_string()))?;
-    Ok(render(&rotated, &previous, &request, json))
+        &request,
+        &continuity,
+        bundle.as_ref(),
+        json,
+    );
+    if output.len() > MAX_PRODUCTION_BYTES {
+        return Err(Failure::verification("rotation report exceeds 64 MiB"));
+    }
+    Ok((output, passed))
 }
 
 pub(super) fn run(args: &[OsString]) -> Output {
     let json = args.iter().any(|argument| argument == "--json");
     match verify(args, json) {
-        Ok(report) => Output {
-            exit: 0,
+        Ok((report, passed)) => Output {
+            exit: if passed { 0 } else { 8 },
             stdout: format!("{report}\n"),
-            stderr: String::new(),
+            stderr: if passed {
+                String::new()
+            } else {
+                "fa-verify: rotated bundle did not satisfy every required predicate\n".into()
+            },
         },
         Err(error) => Output {
             exit: i32::from(error.exit),
@@ -299,15 +419,37 @@ fn render(
     report: &CheckpointRotation,
     previous: &WitnessedCheckpoint,
     request: &Request,
+    continuity: &super::Continuity,
+    bundle: Option<&BundleReport>,
     json: bool,
 ) -> String {
     let next = report.checkpoint();
     let signed = next.signed_checkpoint();
     let checkpoint = &signed.checkpoint;
     let previous_signed = previous.signed_checkpoint();
+    let passed = bundle.is_none_or(BundleReport::verified);
+    let bundle_output = request
+        .bundle
+        .as_ref()
+        .zip(bundle)
+        .map(|(request_bundle, report)| {
+            super::bundle::render_for_rotation(
+                report,
+                next,
+                request_bundle,
+                &request.next_publisher_id,
+                Some(continuity),
+                json,
+            )
+        });
     if !json {
-        return format!(
-            "Verified recipient policy handoff with append-only checkpoint continuity.\nOld publisher and {} distinct witnesses ({} required of {} configured) signed the next-policy body.\nNew publisher and {} distinct witnesses ({} required of {} configured) signed that same body.\nBook {} branch {} advanced from sequence {} to {}, inside [{}, {}).\nPrevious signed body digest: {}.\nNext signed body digest: {}.\nNext policy ID: {}.\n{} unknown signatures were not judged. No pin was written.\nThe next keys were independently supplied by the recipient. This does not authenticate a policy document, register a policy, authorize a witness, retire keys or establish wall-clock validity. Recorded-time boundaries, index derivation, accounting truth and global freshness were not checked.",
+        let mut text = format!(
+            "{}\nOld publisher and {} distinct witnesses ({} required of {} configured) signed the next-policy body.\nNew publisher and {} distinct witnesses ({} required of {} configured) signed that same body.\nBook {} branch {} advanced from sequence {} to {}, inside [{}, {}).\nPrevious signed body digest: {}.\nNext signed body digest: {}.\nNext policy ID: {}.\n{} unknown signatures were not judged. No pin was written.\nThe next keys were independently supplied by the recipient. This does not authenticate a policy document, register a policy, authorize a witness, retire keys or establish wall-clock validity. Accounting truth and global freshness were not checked.",
+            if passed {
+                "Verified recipient policy handoff with append-only checkpoint continuity."
+            } else {
+                "Verification failed: the requested bundle did not satisfy every predicate after the policy handoff."
+            },
             report.retiring_witnesses().len(),
             previous.required_witnesses(),
             request.current.witness_count,
@@ -325,10 +467,59 @@ fn render(
             hex(&request.next_policy_oid),
             report.not_judged_signers().len(),
         );
+        text.push('\n');
+        text.push_str(&super::recorded::human(continuity.recorded.as_ref()));
+        if let Some(bundle) = bundle_output {
+            text.push('\n');
+            text.push_str(&bundle);
+        } else {
+            text.push_str(
+                "\nScope-index derivation and bundle accounting predicates were not checked.",
+            );
+        }
+        return text;
     }
+    let mut checks = vec![
+        "previous_body_matches_retained_pin",
+        "previous_publisher_and_quorum",
+        "expected_book_and_branch",
+        "distinct_next_policy_id",
+        "next_policy_id_binding",
+        "old_publisher_and_quorum_on_candidate",
+        "new_publisher_and_quorum_on_candidate",
+        "all_configured_signatures",
+        "strictly_later_sequence",
+        "recipient_sequence_window",
+        "append_only_consistency",
+    ];
+    if continuity.recorded.is_some() {
+        checks.extend([
+            "complete_candidate_payload_prefix",
+            "retained_recorded_boundary",
+        ]);
+    }
+    let index_checked = bundle.is_some_and(|report| {
+        report.checks.iter().any(|check| {
+            check.check == "payload_scope_index_derivation" && matches!(check.grade, Grade::Pass)
+        })
+    });
     object([
-        ("event", quote("proof_verified")),
-        ("proof_kind", quote("witnessed_checkpoint_rotation")),
+        (
+            "event",
+            quote(if passed {
+                "proof_verified"
+            } else {
+                "verification_failed"
+            }),
+        ),
+        (
+            "proof_kind",
+            quote(if bundle.is_some() {
+                "witnessed_checkpoint_rotation_bundle"
+            } else {
+                "witnessed_checkpoint_rotation"
+            }),
+        ),
         (
             "anchor",
             object([
@@ -388,20 +579,9 @@ fn render(
         (
             "checks",
             array(
-                [
-                    "previous_body_matches_retained_pin",
-                    "previous_publisher_and_quorum",
-                    "expected_book_and_branch",
-                    "distinct_next_policy_id",
-                    "next_policy_id_binding",
-                    "old_publisher_and_quorum_on_candidate",
-                    "new_publisher_and_quorum_on_candidate",
-                    "all_configured_signatures",
-                    "strictly_later_sequence",
-                    "recipient_sequence_window",
-                    "append_only_consistency",
-                ]
-                .map(|name| object([("name", quote(name)), ("status", quote("pass"))])),
+                checks
+                    .into_iter()
+                    .map(|name| object([("name", quote(name)), ("status", quote("pass"))])),
             ),
         ),
         (
@@ -410,6 +590,11 @@ fn render(
         ),
         ("continuity", quote("advanced")),
         ("continuity_scope", quote("consistency")),
+        (
+            "recorded_boundary",
+            super::recorded::json(continuity.recorded.as_ref()),
+        ),
+        ("bundle", bundle_output.unwrap_or_else(|| "null".into())),
         ("pin_written", "false".into()),
         (
             "not_checked",
@@ -427,10 +612,16 @@ fn render(
                     "accounting_truth",
                     "durable_pin_storage",
                 ]
+                .into_iter()
+                .filter(|name| match *name {
+                    "recorded_boundary" => continuity.recorded.is_none(),
+                    "index_derivation" => !index_checked,
+                    _ => true,
+                })
                 .map(quote),
             ),
         ),
         ("v", "1".into()),
-        ("verified", "true".into()),
+        ("verified", passed.to_string()),
     ])
 }

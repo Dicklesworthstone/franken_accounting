@@ -462,7 +462,7 @@ fn malformed_policies_keys_sequences_and_unsupported_flags_refuse_before_io() {
     }
     for extra in [
         vec!["--json".into()],
-        vec!["--recorded-prefix".into(), "missing".into()],
+        vec!["--index-baseline-prefix".into(), "missing".into()],
         vec!["--unsigned-checkpoint".into(), "missing".into()],
         vec!["--bundle".into(), "missing".into()],
         vec!["--key".into(), hex(&key("publisher"))],

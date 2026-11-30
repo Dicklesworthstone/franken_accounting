@@ -23,6 +23,10 @@ pub(super) fn from_incremental(appended_records: u64, input_bytes: usize) -> Fac
     }
 }
 
+pub(super) fn from_verified_prefix(appended_records: u64, input_bytes: usize) -> Facts {
+    from_incremental(appended_records, input_bytes)
+}
+
 fn remaining(previous: usize, candidate: usize, proof: usize) -> Result<usize, Failure> {
     previous
         .checked_add(candidate)
