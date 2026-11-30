@@ -13,8 +13,9 @@
 
 use fa::rule::{
     CompiledRule, Derivation, EvalError, InputType, InputValue, Inputs,
-    RULE_ACTIVATION_PLAN_DOMAIN, RuleActivationPlan, RuleAuthority, RuleIntentKind, RuleNameRow,
-    RuleVersionRow, compile_rule, evaluation_refusal, rule_intent_refusal,
+    RULE_ACTIVATION_PLAN_DOMAIN, RuleActivationPlan, RuleAuthority, RuleBatchInputs,
+    RuleIntentKind, RuleNameRow, RuleVersionRow, compile_rule, evaluation_refusal,
+    rule_intent_refusal,
 };
 use fa_money::{Amount, Side};
 use fa_time::DateDay;
@@ -33,7 +34,7 @@ const LIST: &str = "fa rule list [--as-known-at HEAD|<seq>]";
 const SHOW: &str = "fa rule show <ir_digest> [--as-known-at HEAD|<seq>]";
 const ACTIVATE: &str = "fa rule activate <ir_digest> --from YYYY-MM-DD [--key K] --dry-run";
 const COMMIT: &str = "fa rule activate --plan <file|-> --approval <vid> --approval <vid>";
-const DERIVE: &str = "fa rule derive --event <code|vid> [--rule <ir_digest> [--input <name>=<value>]... [--key K]] [--dry-run [--plan-out <new-file>] | --draft <name>]";
+const DERIVE: &str = "fa rule derive --event <code|vid> [--input <rule-name>.<input>=<value>]... [--rule <ir_digest> [--input <input>=<value>]... [--key K]] [--dry-run [--plan-out <new-file>] | --draft <name>]";
 const EVAL: &str = "fa rule eval (<rule-file|-> | --rule <ir_digest>) --event <code|vid> [--input <name>=<value>]... [--as-known-at HEAD|<seq>]";
 const TEST: &str = "fa rule test (<rule-file|-> | --rule <ir_digest>) --golden <file|dir>...";
 const GOLDEN: &str = "a golden case: [event] kind = \"sale\", occurred_on = \"2026-03-12\", resources = [\"net:40.00 USD\"]; optional [inputs] as_of = \"2026-03-31\"; [expect] legs = [\"debit 1000 40.00 USD\", \"credit 6000 40.00 USD region=EU\"] with an optional effective = \"2026-03-12\" and, for a rule that reverses, reverse_on = \"2026-04-01\", or refused = \"<part of the refusal>\"";
@@ -715,15 +716,17 @@ fn default_key(
 }
 
 /// Without --rule, derive the complete active matching set in one native
-/// atomic batch. A required input, missing rule, or any refused member
-/// prevents every publication. --dry-run retains the same complete request.
+/// atomic batch. Inputs are scoped by rule name; a missing input or rule, or
+/// any refused member, prevents every publication. --dry-run retains the same
+/// complete request, including every member's exact input values.
 fn derive_all(ctx: &mut Ctx<'_>, args: &Args, target: &str) -> Result<(), Fail> {
-    if !args.flag_all("--input").is_empty() || args.flag("--key").is_some() {
+    if args.flag("--key").is_some() {
         return Err(usage(
-            "--input and --key name one rule's derivation: give --rule with them",
+            "--key names one rule's derivation: give --rule with it",
             DERIVE,
         ));
     }
+    let supplied = args.flag_all("--input");
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read", "post"])?;
     if let Some(name) = derivation_draft(args)?
@@ -741,7 +744,12 @@ fn derive_all(ctx: &mut Ctx<'_>, args: &Args, target: &str) -> Result<(), Fail> 
         } else {
             fa_model::event_vid(book.context().book_id, target)
         };
-        let batch = book.prepare_rule_batch_in_draft(&cap, name, event)??;
+        let inputs = automatic_inputs(&supplied, &book.context().units)?;
+        let batch = if supplied.is_empty() {
+            book.prepare_rule_batch_in_draft(&cap, name, event)??
+        } else {
+            book.prepare_rule_batch_with_inputs_in_draft(&cap, name, event, &inputs)??
+        };
         return plan_batch_into_draft(&ctx.out, &mut book, cap, name, batch);
     }
     let mut selected = None;
@@ -758,11 +766,17 @@ fn derive_all(ctx: &mut Ctx<'_>, args: &Args, target: &str) -> Result<(), Fail> 
             "fa event list --book <dir> --json",
         )
     })?;
+    let inputs = automatic_inputs(&supplied, &book.context().units)?;
+    let prepared = if supplied.is_empty() {
+        book.prepare_rule_batch(&cap, event.vid)??
+    } else {
+        book.prepare_rule_batch_with_inputs(&cap, event.vid, &inputs)??
+    };
     let fa::rule::PreparedRuleBatch {
         event_code,
         rules,
         batch,
-    } = book.prepare_rule_batch(&cap, event.vid)??;
+    } = prepared;
     if let Some(name) = derivation_draft(args)? {
         return plan_batch_into_draft(&ctx.out, &mut book, cap, name, batch);
     }
@@ -913,11 +927,73 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Parse `--input <name>=<value>` against the rule's declared inputs.
+/// Parse a value without observing any source declaration. Canon checks the
+/// supplied type and unit inside its admitted native boundary.
+fn supplied_input_value(
+    name: &str,
+    value: &str,
+    units: &fa_money::UnitRegistry,
+) -> Result<InputValue, Fail> {
+    match DateDay::parse(value) {
+        Ok(date) => Ok(InputValue::Date(date)),
+        Err(_) => Amount::parse(value, units)
+            .map(InputValue::Amount)
+            .map_err(|error| {
+                usage(
+                    format!(
+                        "--input {name}: `{value}` is neither a date nor an exact amount: {error}"
+                    ),
+                    "supply YYYY-MM-DD or an exact amount with its unit, such as \"10.00 USD\"",
+                )
+            }),
+    }
+}
+
+/// Automatic derivation scopes every value to exactly one active rule name.
+/// The native factory checks that every scope belongs to the complete set and
+/// that each rule receives exactly its declared inputs.
+fn automatic_inputs(
+    given: &[&str],
+    units: &fa_money::UnitRegistry,
+) -> Result<RuleBatchInputs, Fail> {
+    let mut out = RuleBatchInputs::new();
+    let mut names = std::collections::BTreeSet::new();
+    for &raw in given {
+        let Some((qualified, value)) = raw.split_once('=') else {
+            return Err(usage(
+                format!("--input `{raw}` is not <rule-name>.<input>=<value>"),
+                DERIVE,
+            ));
+        };
+        let Some((rule, name)) = qualified.split_once('.') else {
+            return Err(usage(
+                format!("automatic --input `{qualified}` needs a rule-name scope"),
+                "--input <rule-name>.<input>=<value>; with --rule, use --input <input>=<value>",
+            ));
+        };
+        if rule.is_empty() || name.is_empty() || name.contains('.') {
+            return Err(usage(
+                format!("--input `{qualified}` is not one rule name and one input name"),
+                DERIVE,
+            ));
+        }
+        if !names.insert(qualified) {
+            return Err(usage(
+                format!("--input `{qualified}` was supplied more than once"),
+                "supply each rule's input exactly once",
+            ));
+        }
+        let value = supplied_input_value(qualified, value, units)?;
+        out.entry(rule.to_string()).or_default().set(name, value);
+    }
+    Ok(out)
+}
+
 /// Parse only caller-supplied values for a source-only draft. The native
 /// factory checks the selected rule's declarations without exposing them.
 fn supplied_inputs(given: &[&str], units: &fa_money::UnitRegistry) -> Result<Inputs, Fail> {
     let mut out = Inputs::new();
+    let mut names = std::collections::BTreeSet::new();
     for &raw in given {
         let Some((name, value)) = raw.split_once('=') else {
             return Err(usage(
@@ -925,18 +1001,13 @@ fn supplied_inputs(given: &[&str], units: &fa_money::UnitRegistry) -> Result<Inp
                 "--input as_of=2026-03-31 or --input fee=\"10.00 USD\"",
             ));
         };
-        let parsed = match DateDay::parse(value) {
-            Ok(date) => InputValue::Date(date),
-            Err(_) => InputValue::Amount(Amount::parse(value, units).map_err(|error| {
-                usage(
-                    format!(
-                        "--input {name}: `{value}` is neither a date nor an exact amount: {error}"
-                    ),
-                    "supply YYYY-MM-DD or an exact amount with its unit, such as \"10.00 USD\"",
-                )
-            })?),
-        };
-        out.set(name, parsed);
+        if !names.insert(name) {
+            return Err(usage(
+                format!("--input `{name}` was supplied more than once"),
+                "supply each input exactly once",
+            ));
+        }
+        out.set(name, supplied_input_value(name, value, units)?);
     }
     Ok(out)
 }
@@ -947,6 +1018,7 @@ fn inputs(
     units: &fa_money::UnitRegistry,
 ) -> Result<Inputs, Fail> {
     let mut out = Inputs::new();
+    let mut names = std::collections::BTreeSet::new();
     for &raw in given {
         let Some((name, value)) = raw.split_once('=') else {
             return Err(usage(
@@ -954,6 +1026,12 @@ fn inputs(
                 "--input as_of=2026-03-31 or --input fee=\"10.00 USD\"",
             ));
         };
+        if !names.insert(name) {
+            return Err(usage(
+                format!("--input `{name}` was supplied more than once"),
+                "supply each input exactly once",
+            ));
+        }
         let Some(decl) = rule.inputs().iter().find(|decl| decl.name == name) else {
             let declared: Vec<&str> = rule.inputs().iter().map(|d| d.name.as_str()).collect();
             return Err(usage(

@@ -13,6 +13,8 @@
 //! Exact retries authenticate their original Entry and outcome claim; an
 //! already retained IR under a fresh unused key remains a read-only lookup.
 
+use std::collections::BTreeMap;
+
 use asupersync::fs::Vfs;
 use fa_canon::{CanonError, CompiledRule, Derivation, EvalError};
 use fa_model::limits::{MAX_DESCRIPTION_BYTES, MAX_IDEMPOTENCY_KEY_BYTES};
@@ -698,13 +700,18 @@ pub fn rule_names_at<V: Vfs + Clone>(
 }
 
 /// The complete rule population selected for one automatic event derivation.
-/// Versions are ordered by rule name, and every matching active version must
-/// be executable without caller-supplied inputs. No member is silently skipped.
+/// Versions are ordered by rule name. Every matching active version belongs
+/// to the group, including versions with explicit inputs; no member is skipped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutomaticRuleSelection {
     pub event: crate::rea::EventRow,
     pub versions: Vec<RuleVersionRow>,
 }
+
+/// Explicit inputs scoped by active rule name for one automatic event group.
+/// Each selected rule receives exactly its declared inputs. Unselected names,
+/// undeclared inputs and missing or mistyped values refuse the whole group.
+pub type RuleBatchInputs = BTreeMap<String, fa_canon::Inputs>;
 
 /// Stable member identity shared by selected and automatic rule derivation.
 /// Preserve the CLI v1 domain and 64-byte hexadecimal key: adopting a complete
@@ -785,6 +792,27 @@ pub fn prepare_automatic_rules_in_draft<V: Vfs + Clone>(
     event: VId,
     description: Erasable<String>,
 ) -> Outcome<fa_intents::PostBatch> {
+    prepare_automatic_rules_with_inputs_in_draft(
+        db,
+        book,
+        admission,
+        event,
+        &RuleBatchInputs::new(),
+        description,
+    )
+}
+
+/// Prepare a complete group with caller-supplied inputs inside the same private
+/// draft source boundary. Input declarations and unmatched names remain private;
+/// only a fully reproduced and admitted group can leave this boundary.
+pub fn prepare_automatic_rules_with_inputs_in_draft<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    admission: &crate::draft::DraftSourceAdmission,
+    event: VId,
+    supplied: &RuleBatchInputs,
+    description: Erasable<String>,
+) -> Outcome<fa_intents::PostBatch> {
     let at = match admission.recheck(db, book)? {
         Ok(at) => at,
         Err(refusal) => return Ok(Err(refusal)),
@@ -801,13 +829,17 @@ pub fn prepare_automatic_rules_in_draft<V: Vfs + Clone>(
         Ok(versions) => versions,
         Err(_) => return Ok(Err(draft_automatic_refusal())),
     };
-    let inputs = fa_canon::Inputs::new();
+    if validate_automatic_inputs(&versions, &source.code, supplied).is_err() {
+        return Ok(Err(draft_automatic_refusal()));
+    }
+    let empty = fa_canon::Inputs::new();
     let mut members = Vec::with_capacity(versions.len());
     let mut key_material = Vec::new();
     for version in &versions {
         let rule = &version.rule;
-        let derived = fa_canon::encode_inputs(rule, &inputs)
-            .and_then(|bytes| Ok((bytes, fa_canon::evaluate(rule, &source, &inputs)?)));
+        let inputs = supplied.get(rule.name()).unwrap_or(&empty);
+        let derived = fa_canon::encode_inputs(rule, inputs)
+            .and_then(|bytes| Ok((bytes, fa_canon::evaluate(rule, &source, inputs)?)));
         let (inputs_bytes, derivation) = match derived {
             Ok(derived) => derived,
             Err(_) => return Ok(Err(draft_automatic_refusal())),
@@ -828,7 +860,7 @@ pub fn prepare_automatic_rules_in_draft<V: Vfs + Clone>(
         if binding.bindings.in_force(derivation.effective) != Some(rule.ir_digest()) {
             return Ok(Err(draft_automatic_refusal()));
         }
-        let key = match default_derivation_key(rule, event, &inputs) {
+        let key = match default_derivation_key(rule, event, inputs) {
             Ok(key) => key,
             Err(_) => return Ok(Err(draft_automatic_refusal())),
         };
@@ -885,8 +917,10 @@ pub(crate) fn automatic_rules_for_draft_replay<V: Vfs + Clone>(
     admission: crate::post::Admission,
 ) -> Outcome<Vec<RuleVersionRow>> {
     if !admission.admits_confined_draft_sources(capability) {
-        return Ok(automatic_rules_at(db, book, capability, event, at)?
-            .map(|selection| selection.versions));
+        return Ok(
+            complete_automatic_rules_at(db, book, capability, event, at)?
+                .map(|selection| selection.versions),
+        );
     }
     let Some(branch) = capability.branch() else {
         return Ok(Err(draft_automatic_refusal()));
@@ -946,10 +980,105 @@ pub(crate) fn authorize_automatic_rules<V: Vfs + Clone>(
 /// Native posting independently reproduces each rule and checks its activation
 /// on the resulting entry's effective date.
 ///
-/// The facade and the batch kernel use this same complete selection. A rule
-/// requiring explicit inputs, an empty population, or a population exceeding
-/// the atomic batch bound is refused instead of producing a partial "all" plan.
+/// This convenience selector preserves input-free automatic derivation.
+/// Call automatic_rules_with_inputs_at to supply inputs for the complete set.
+/// An empty population or one exceeding the atomic batch bound always refuses.
 pub fn automatic_rules_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    capability: &Capability,
+    event: VId,
+    at: CommitSeq,
+) -> Outcome<AutomaticRuleSelection> {
+    let selected = match complete_automatic_rules_at(db, book, capability, event, at)? {
+        Ok(selected) => selected,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if let Some(version) = selected
+        .versions
+        .iter()
+        .find(|version| !version.rule.inputs().is_empty())
+    {
+        return Ok(Err(derivation_refusal(
+            format!(
+                "automatic derivation of event {} includes rule {} v{}, which requires explicit inputs; no rule was selected for posting",
+                selected.event.spec.code,
+                version.rule.name(),
+                version.rule.version(),
+            ),
+            "supply each matching rule's inputs using --input <rule-name>.<input>=<value>, or select one rule explicitly with --rule <ir-digest>",
+        )));
+    }
+    Ok(Ok(selected))
+}
+
+/// Select the complete active population and validate every caller-supplied
+/// input against its selected rule before preparing any member. Rule names are
+/// exact scopes: values for unselected rules never disappear silently.
+pub fn automatic_rules_with_inputs_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    capability: &Capability,
+    event: VId,
+    supplied: &RuleBatchInputs,
+    at: CommitSeq,
+) -> Outcome<AutomaticRuleSelection> {
+    let selected = match complete_automatic_rules_at(db, book, capability, event, at)? {
+        Ok(selected) => selected,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if let Err(refusal) =
+        validate_automatic_inputs(&selected.versions, &selected.event.spec.code, supplied)
+    {
+        return Ok(Err(refusal));
+    }
+    Ok(Ok(selected))
+}
+
+fn validate_automatic_inputs(
+    versions: &[RuleVersionRow],
+    event: &str,
+    supplied: &RuleBatchInputs,
+) -> Result<(), Refusal> {
+    for name in supplied.keys() {
+        if !versions
+            .iter()
+            .any(|version| version.rule.name() == name.as_str())
+        {
+            return Err(derivation_refusal(
+                format!(
+                    "automatic derivation of event {event} has inputs for unselected rule {name}"
+                ),
+                "supply inputs only for the complete active matching selection; use --input <rule-name>.<input>=<value>",
+            ));
+        }
+    }
+    let empty = fa_canon::Inputs::new();
+    for version in versions {
+        let rule = &version.rule;
+        let inputs = supplied.get(rule.name()).unwrap_or(&empty);
+        if let Err(error) = fa_canon::encode_inputs(rule, inputs) {
+            return Err(Refusal::new(
+                code::CANON_RULE,
+                exit::REFUSAL,
+                format!(
+                    "rule {} v{} cannot be evaluated over event {event}: {error}",
+                    rule.name(),
+                    rule.version(),
+                ),
+                EVAL_CITE,
+                "supply each declared input once using --input <rule-name>.<input>=<value> in its declared type; omit unknown rules and input names",
+            )
+            .at("event", event));
+        }
+    }
+    Ok(())
+}
+
+/// Re-select the full population when every retained member has already passed
+/// native input decoding, reproduction and authority validation. Completeness
+/// never depends on whether a rule needs caller-supplied inputs.
+pub(crate) fn complete_automatic_rules_at<V: Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
     capability: &Capability,
@@ -990,7 +1119,7 @@ pub fn automatic_rules_at<V: Vfs + Clone>(
 
 /// One selection law for ordinary automatic batches and confined groups.
 /// Every active name is considered; source grants alter disclosure, never
-/// the completeness, input or population-bound rules.
+/// the completeness or population-bound rules. Input admission is separate.
 fn automatic_versions_for_event_at<V: Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
@@ -1016,17 +1145,6 @@ fn automatic_versions_for_event_at<V: Vfs + Clone>(
         }
         if version.rule.event() != event.kind {
             continue;
-        }
-        if !version.rule.inputs().is_empty() {
-            return Ok(Err(derivation_refusal(
-                format!(
-                    "automatic derivation of event {} includes rule {} v{}, which requires explicit inputs; no rule was selected for posting",
-                    event.code,
-                    version.rule.name(),
-                    version.rule.version(),
-                ),
-                "derive the input-dependent rule explicitly with fa rule derive --rule <ir-digest> --event <event> --input <name=value>; automatic derivation requires every matching rule to have no declared inputs",
-            )));
         }
         versions.push(version);
         if versions.len() > fa_model::limits::MAX_BATCH_ENTRIES {

@@ -2688,6 +2688,8 @@ fa rule derive --rule <ir_digest> --event EV-1001 --input as_of=2026-04-30 --dry
 fa commit --plan sale.plan --grant read --book acme.fabook --json
 # For an event whose matching rules need no declared inputs:
 fa rule derive --event EV-1002 --book acme.fabook --json   # the complete matching set in one atomic transaction
+# Matching rules can receive their own exact inputs in the same atomic group:
+fa rule derive --event EV-1002 --input 'sale_tax.tax=4.00 USD' --input 'sale_fee.fee=1.00 USD' --book acme.fabook --json
 # Or review the complete automatic batch before publishing it:
 fa rule derive --event EV-1002 --dry-run --plan-out event.plan --book acme.fabook --json
 fa commit --plan event.plan --grant read --book acme.fabook --json
@@ -2719,11 +2721,16 @@ single-entry plan and retry identity.
 Without `--rule`, `derive --event` selects every activated rule whose version in
 force on the event's date matches its kind, in rule-name order. The complete set
 publishes in one native transaction, so a later member's refusal cannot leave an
-earlier entry posted. No matching rule, or any matching rule that requires
-declared inputs, refuses the whole request; select an individual rule and supply
-its inputs explicitly when needed. Successful `rule_derivations` output lists
-every member at the same recorded sequence and keeps `skipped: []`.
-`--input` and `--key` require one explicit `--rule`; repeating `--rule` refuses.
+earlier entry posted. Supply declared inputs with
+`--input '<rule-name>.<input>=<value>'` for each active rule that needs them.
+Missing inputs, unselected rule names, unknown or duplicate input names, wrong
+types or units, an empty matching set, or any refused member refuse the complete
+request. The retained native derivations bind each member's exact inputs, and
+changing an input changes the group's default request identity. Successful
+`rule_derivations` output lists every member at the same recorded sequence and
+keeps `skipped: []`. This input syntax also works with `--dry-run` and `--draft`.
+With one explicit `--rule`, keep the unqualified `--input <input>=<value>` syntax.
+`--key` requires an explicit `--rule`; repeating `--rule` refuses.
 
 Automatic `derive --dry-run` rehearses and aborts that same complete transaction.
 Its portable `batch_plan` reports `intent_kind: "AutomaticRules"` and

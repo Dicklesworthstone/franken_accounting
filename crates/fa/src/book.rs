@@ -1354,6 +1354,20 @@ impl Book {
         ))
     }
 
+    /// Prepare a complete group with exact inputs scoped by rule name inside
+    /// the owned draft's source grant, without disclosing rule declarations.
+    pub fn prepare_rule_batch_with_inputs_in_draft(
+        &self,
+        capability: &fa_journal::Capability,
+        name: &str,
+        event: VId,
+        inputs: &crate::rule::RuleBatchInputs,
+    ) -> Outcome<fa_intents::PostBatch> {
+        with_store!(&self.store, core => core.prepare_rule_batch_with_inputs_in_draft(
+            &self.purposes(), capability, name, event, inputs,
+        ))
+    }
+
     /// Prepare every active matching rule as one complete atomic batch.
     /// A required input or empty matching set refuses before publication.
     /// Native plan/post rechecks selection, authority and every derivation.
@@ -1364,6 +1378,20 @@ impl Book {
     ) -> Outcome<crate::rule::PreparedRuleBatch> {
         with_store!(&self.store, core => core.prepare_rule_batch(
             &self.purposes(), capability, event,
+        ))
+    }
+
+    /// Prepare the complete active selection with exact per-rule inputs.
+    /// Native planning and posting reproduce every supplied input and check
+    /// that no matching rule was omitted.
+    pub fn prepare_rule_batch_with_inputs(
+        &self,
+        capability: &fa_journal::Capability,
+        event: VId,
+        inputs: &crate::rule::RuleBatchInputs,
+    ) -> Outcome<crate::rule::PreparedRuleBatch> {
+        with_store!(&self.store, core => core.prepare_rule_batch_with_inputs(
+            &self.purposes(), capability, event, inputs,
         ))
     }
 
