@@ -1,0 +1,162 @@
+{
+ "checked": "2026-11-24",
+ "commit": "b74d059c",
+ "command": "cargo check -Z bindeps --target wasm32-wasip1 on nightly-2026-08-31: one probe package per crate, depending on it and on asupersync 78b64636 with default-features = false and wasm-browser-minimal, the engine's own profile",
+ "crates": [
+  {
+   "crate": "fa-bench",
+   "ok": false,
+   "error": "crates/fgdb-chronicle/src/commit/restore.rs:13:12: error[E0432]: unresolved import `crate::transfer`: could not find `transfer` in the crate root"
+  },
+  {
+   "crate": "fa-canon",
+   "ok": true,
+   "error": null
+  },
+  {
+   "crate": "fa-cli",
+   "ok": false,
+   "error": "crates/fgdb-chronicle/src/commit/restore.rs:13:12: error[E0432]: unresolved import `crate::transfer`: could not find `transfer` in the crate root"
+  },
+  {
+   "crate": "fa-conformance",
+   "ok": true,
+   "error": null
+  },
+  {
+   "crate": "fa-demo",
+   "ok": false,
+   "error": "crates/fgdb-chronicle/src/commit/restore.rs:13:12: error[E0432]: unresolved import `crate::transfer`: could not find `transfer` in the crate root"
+  },
+  {
+   "crate": "fa-docket",
+   "ok": false,
+   "error": "crates/fgdb-chronicle/src/commit/restore.rs:13:12: error[E0432]: unresolved import `crate::transfer`: could not find `transfer` in the crate root"
+  },
+  {
+   "crate": "fa-escrow",
+   "ok": true,
+   "error": null
+  },
+  {
+   "crate": "fa-formats",
+   "ok": false,
+   "error": "crates/fgdb-chronicle/src/commit/restore.rs:13:12: error[E0432]: unresolved import `crate::transfer`: could not find `transfer` in the crate root"
+  },
+  {
+   "crate": "fa-fuzz",
+   "ok": false,
+   "error": "crates/fgdb-chronicle/src/commit/restore.rs:13:12: error[E0432]: unresolved import `crate::transfer`: could not find `transfer` in the crate root"
+  },
+  {
+   "crate": "fa-gen",
+   "ok": true,
+   "error": null
+  },
+  {
+   "crate": "fa-intents",
+   "ok": true,
+   "error": null
+  },
+  {
+   "crate": "fa-journal",
+   "ok": false,
+   "error": "crates/fgdb-chronicle/src/commit/restore.rs:13:12: error[E0432]: unresolved import `crate::transfer`: could not find `transfer` in the crate root"
+  },
+  {
+   "crate": "fa-lantern",
+   "ok": false,
+   "error": "crates/fgdb-chronicle/src/commit/restore.rs:13:12: error[E0432]: unresolved import `crate::transfer`: could not find `transfer` in the crate root"
+  },
+  {
+   "crate": "fa-mcp",
+   "ok": false,
+   "error": "src/lib.rs:154:1: error: feature `tls` is unsupported on wasm32 browser preview builds."
+  },
+  {
+   "crate": "fa-model",
+   "ok": true,
+   "error": null
+  },
+  {
+   "crate": "fa-money",
+   "ok": true,
+   "error": null
+  },
+  {
+   "crate": "fa-notary",
+   "ok": false,
+   "error": "crates/fgdb-chronicle/src/commit/restore.rs:13:12: error[E0432]: unresolved import `crate::transfer`: could not find `transfer` in the crate root"
+  },
+  {
+   "crate": "fa-oracles",
+   "ok": true,
+   "error": null
+  },
+  {
+   "crate": "fa-palimpsest",
+   "ok": true,
+   "error": null
+  },
+  {
+   "crate": "fa-policy",
+   "ok": true,
+   "error": null
+  },
+  {
+   "crate": "fa-query",
+   "ok": true,
+   "error": null
+  },
+  {
+   "crate": "fa-reference",
+   "ok": true,
+   "error": null
+  },
+  {
+   "crate": "fa-registers",
+   "ok": false,
+   "error": "crates/fgdb-chronicle/src/commit/restore.rs:13:12: error[E0432]: unresolved import `crate::transfer`: could not find `transfer` in the crate root"
+  },
+  {
+   "crate": "fa-registry",
+   "ok": true,
+   "error": null
+  },
+  {
+   "crate": "fa-statements",
+   "ok": true,
+   "error": null
+  },
+  {
+   "crate": "fa-steward",
+   "ok": false,
+   "error": "crates/fgdb-chronicle/src/commit/restore.rs:13:12: error[E0432]: unresolved import `crate::transfer`: could not find `transfer` in the crate root"
+  },
+  {
+   "crate": "fa-time",
+   "ok": true,
+   "error": null
+  },
+  {
+   "crate": "fa-verbs",
+   "ok": true,
+   "error": null
+  },
+  {
+   "crate": "fa-verify",
+   "ok": true,
+   "error": null
+  },
+  {
+   "crate": "fa",
+   "ok": false,
+   "error": "crates/fgdb-chronicle/src/commit/restore.rs:13:12: error[E0432]: unresolved import `crate::transfer`: could not find `transfer` in the crate root"
+  },
+  {
+   "crate": "fad",
+   "ok": false,
+   "error": "crates/fgdb-chronicle/src/commit/restore.rs:13:12: error[E0432]: unresolved import `crate::transfer`: could not find `transfer` in the crate root"
+  }
+ ]
+}

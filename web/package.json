@@ -1,0 +1,25 @@
+{
+  "name": "frankenaccounting-website",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "wasm": "bash engine/build.sh",
+    "build": "bun src/build.ts && bun src/check.ts",
+    "dev": "bun run build && bun src/serve.ts",
+    "test": "tsc && bun test src",
+    "deploy": "bun run wasm && bun run build && wrangler deploy",
+    "serve": "bun src/serve.ts"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "5.2.8",
+    "@fontsource-variable/jetbrains-mono": "5.2.8",
+    "markdown-it": "15.0.3"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "@types/markdown-it": "14.1.2",
+    "playwright-core": "1.65.1",
+    "typescript": "5.9.3",
+    "wrangler": "4.166.0"
+  }
+}

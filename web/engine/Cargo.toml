@@ -1,0 +1,65 @@
+[package]
+name = "fa-web"
+version = "0.0.1"
+edition = "2024"
+license-file = "../../LICENSE"
+repository = "https://github.com/Dicklesworthstone/franken_accounting"
+description = "The website's in-browser engine: FrankenAccounting crates compiled to a WASI command that reads one JSON request on stdin and writes one JSON response on stdout. Not a product posture; it exists to show the real code running in a browser."
+publish = false
+
+# A workspace of its own: the site's engine is not a member of the product
+# workspace, its gates or its release, and builds only for wasm32-wasip1.
+[workspace]
+
+# One feature per chapter of the site, each gating that chapter's module of ops
+# (src/<chapter>.rs). The release build enables all of them; a chapter can be
+# built alone (`FEATURES=<chapter> bash engine/build.sh`).
+[features]
+default = ["journal", "time", "exact", "statements", "proof", "forensics", "group", "banks", "projects", "agents"]
+journal = []
+time = []
+exact = []
+statements = []
+proof = []
+forensics = []
+group = []
+banks = []
+projects = []
+agents = []
+
+[[bin]]
+name = "fa-web"
+path = "src/main.rs"
+
+[dependencies]
+fa-reference = { path = "../../crates/fa-reference" }
+fa-time = { path = "../../crates/fa-time" }
+fa-registry = { path = "../../crates/fa-registry" }
+fa-money = { path = "../../crates/fa-money" }
+fa-model = { path = "../../crates/fa-model" }
+fa-canon = { path = "../../crates/fa-canon" }
+fa-gen = { path = "../../crates/fa-gen" }
+fa-verify = { path = "../../crates/fa-verify" }
+# Production crates that compile to wasm32 (the journal, registers, Lantern and
+# the CLI need fgdb's storage layer, which has no wasm32 build yet).
+fa-statements = { path = "../../crates/fa-statements" }
+fa-policy = { path = "../../crates/fa-policy" }
+fa-palimpsest = { path = "../../crates/fa-palimpsest" }
+fa-query = { path = "../../crates/fa-query" }
+# The foundation pin the product workspace uses. A wasm32 build of asupersync
+# names exactly one browser profile; the engine needs only its context types.
+asupersync = { git = "https://github.com/Dicklesworthstone/asupersync", rev = "78b64636e99fea4ea2d868096576021dd3b8e519", version = "=0.5.0", default-features = false, features = ["wasm-browser-minimal"] }
+
+[patch.crates-io]
+asupersync = { git = "https://github.com/Dicklesworthstone/asupersync", rev = "78b64636e99fea4ea2d868096576021dd3b8e519" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+overflow-checks = true

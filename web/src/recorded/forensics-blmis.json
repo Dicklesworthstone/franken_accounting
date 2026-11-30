@@ -1,0 +1,123 @@
+{
+ "net_investment": {
+  "commit": "88286f8c41f3943fde51e76334b33db758422c95",
+  "evidence": "evidence/blmis/glantz-six-current-native-2026-11-03.json",
+  "procedure": "ponzi.net_investment",
+  "recorded_utc": "2026-11-03T08:58:17.809603+00:00",
+  "rule": "posted_principal_transfer_v1",
+  "scope": "posted_principal_transfer_v1 with trustee-credited transfers as explicit inputs; the two paired credits separately recompute under trustee_transfer_credit",
+  "status": "PASS",
+  "transfer_pairs": [
+   {
+    "credited_principal_cents": 400000000,
+    "date": "1993-10-20",
+    "incoming_row_id": "SRC-BLM-001:1ZB143:p36:l16",
+    "native_originating_balance_row_id": "SRC-BLM-001:1ZA192:p31:l20",
+    "origin": "1ZA192",
+    "originating_certificate": "d43542df4ee1f40aadce461d69910d91794d4937aaffb5332c4688dcc2d0a968",
+    "originating_principal_cents": 485500000,
+    "outgoing_row_id": "SRC-BLM-001:1ZA192:p31:l21",
+    "recipient": "1ZB143",
+    "rule": "trustee_transfer_credit",
+    "statement_amount_cents": 400000000
+   },
+   {
+    "credited_principal_cents": 0,
+    "date": "2005-12-23",
+    "incoming_row_id": "SRC-BLM-001:1ZA192:p32:l43",
+    "native_originating_balance_row_id": "SRC-BLM-001:1ZB143:p37:l22",
+    "origin": "1ZB143",
+    "originating_certificate": "8c831bb40d51a4e9adb5bffbddc12c4f8eb25ac6a4c645a23d9208a03a1066e8",
+    "originating_principal_cents": -485468800,
+    "outgoing_row_id": "SRC-BLM-001:1ZB143:p37:l23",
+    "recipient": "1ZA192",
+    "rule": "trustee_transfer_credit",
+    "statement_amount_cents": 20000000
+   }
+  ],
+  "trust_scope": "Caller-trusted key of a fresh local analysis book; no external court or trustee signing-key claim",
+  "version": 5,
+  "with_transfer_role": {
+   "cash_in_cents": 1043998300,
+   "cash_out_cents": 1692438000,
+   "cohort": 1,
+   "first_inflow": "1992-12-07",
+   "gap_from_printed_principal_cents": 0,
+   "native_finding_expected": true,
+   "native_principal_cents": -994703100,
+   "printed_closing_principal_cents": -994703100,
+   "transfer_in_cents": 53736600,
+   "transfer_out_cents": 400000000
+  },
+  "without_transfer_role": {
+   "cash_in_cents": 1043998300,
+   "cash_out_cents": 1692438000,
+   "cohort": 1,
+   "first_inflow": "1992-12-07",
+   "gap_from_printed_principal_cents": 346263400,
+   "native_finding_expected": true,
+   "native_principal_cents": -648439700,
+   "printed_closing_principal_cents": -994703100,
+   "transfer_in_cents": 0,
+   "transfer_out_cents": 0
+  },
+  "workflow_url": "https://github.com/Dicklesworthstone/franken_accounting/actions/runs/41588158231"
+ },
+ "procedures": {
+  "at": "runs.glantz_hosted_final_helper_complete_pipeline.additional_single_account_execution",
+  "commit": "5a8f078f01d43d20dc1398a87c2c96d1e8735722",
+  "evidence": "evidence/blmis/record_silent_validation_2026-11-03.json",
+  "finding_counts": {
+   "benford.first_digit": 1,
+   "duplicates.same_same_different": 0,
+   "duplicates.same_same_same": 0,
+   "jet.round_amounts": 71,
+   "jet.weekend": 0,
+   "numbers.relative_size_factor": 0,
+   "numbers.round_amount_density": 0
+  },
+  "monetary_entries": 74,
+  "native_legs": 148,
+  "parameters": {
+   "benford.first_digit": {
+    "account_type": 0,
+    "currency_iso4217": 840,
+    "mad_acceptable": 12,
+    "mad_close": 6,
+    "mad_marginal": 15,
+    "min_population": 500,
+    "side": 0
+   },
+   "duplicates.same_same_different": {
+    "window_days": 30
+   },
+   "duplicates.same_same_same": {},
+   "jet.round_amounts": {
+    "round_power": 3
+   },
+   "jet.weekend": {},
+   "numbers.relative_size_factor": {
+    "min_rsf_bps": 50000,
+    "min_subset_size": 3
+   },
+   "numbers.round_amount_density": {
+    "min_legs": 20,
+    "round_power": 2,
+    "z_squared": 9
+   }
+  },
+  "recorded_date_utc": "2026-11-03",
+  "source_observations": 75,
+  "status": "PASS",
+  "versions": {
+   "benford.first_digit": 2,
+   "duplicates.same_same_different": 1,
+   "duplicates.same_same_same": 1,
+   "jet.round_amounts": 1,
+   "jet.weekend": 1,
+   "numbers.relative_size_factor": 1,
+   "numbers.round_amount_density": 1
+  },
+  "workflow_url": "https://github.com/Dicklesworthstone/franken_accounting/actions/runs/41654052154"
+ }
+}
