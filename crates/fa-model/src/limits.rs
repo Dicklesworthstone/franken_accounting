@@ -86,6 +86,12 @@ pub const MAX_REGISTER_CHECKPOINT_BYTES: usize = 8 * 1024 * 1024;
 /// Distinct account/unit/period keys across a checkpoint's posted and pending
 /// columns. The byte bound is enforced independently before allocation.
 pub const MAX_REGISTER_CHECKPOINT_CELLS: usize = 100_000;
+/// Absolute decode/storage ceiling for checkpoint continuation records: each
+/// unresolved hold occupies a sequence (8), entry id (16), and digest (32).
+/// Headers and both cell columns share the byte bound, so the actual capacity
+/// is lower. This does not widen the posting path's unresolved-hold admission.
+pub const MAX_REGISTER_CHECKPOINT_PENDING_HOLDS: usize =
+    MAX_REGISTER_CHECKPOINT_BYTES / (8 + 16 + 32);
 /// One complete canonical company statement definition, before chunk storage.
 pub const MAX_STATEMENT_DEFINITION_BYTES: usize = 64 * 1024;
 /// Definition plus sealed description, caller key and fixed activation framing.
@@ -178,6 +184,10 @@ pub const ALL: &[(&str, u64)] = &[
     (
         "max_register_checkpoint_cells",
         MAX_REGISTER_CHECKPOINT_CELLS as u64,
+    ),
+    (
+        "max_register_checkpoint_pending_holds",
+        MAX_REGISTER_CHECKPOINT_PENDING_HOLDS as u64,
     ),
     (
         "max_statement_definition_bytes",

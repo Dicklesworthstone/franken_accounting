@@ -1435,8 +1435,16 @@ async fn publish_advance_in<V: asupersync::fs::Vfs + Clone>(
         property::EFFECTIVE_PERIOD,
         Some(scalar_text("period", &result.period)?),
     );
-    let inline_payload = encode(result.through, &result.fold)?;
-    let checkpoint_backed = inline_payload.len() > fa_journal::object::CHUNK_BYTES;
+    // Retained history can exceed the live posting path's hold-count limit.
+    // Do not send that state through the legacy FARSv2 encoder before choosing
+    // its complete checkpoint: the legacy count bound must remain unchanged.
+    let inline_payload = if result.fold.pending_holds.len() <= fa_model::limits::MAX_BATCH_ENTRIES {
+        Some(encode(result.through, &result.fold)?)
+            .filter(|payload| payload.len() <= fa_journal::object::CHUNK_BYTES)
+    } else {
+        None
+    };
+    let checkpoint_backed = inline_payload.is_none();
     // The immutable body, fragments, discoverable head, cells and cursor are
     // one publication. A dropped/stale preparation cannot expose any of them.
     let latest = if prepared.reset_checkpoint {
@@ -1472,16 +1480,15 @@ async fn publish_advance_in<V: asupersync::fs::Vfs + Clone>(
     // row ceiling is much smaller than the registered complete-state bound.
     // Keep old inline FARSv2 bytes for small states, and use a bounded FARSv3
     // reference to the exact checkpoint staged with this publication otherwise.
-    let payload = if checkpoint_backed {
-        encode_checkpoint(
+    let payload = match inline_payload {
+        Some(payload) => payload,
+        None => encode_checkpoint(
             result.through,
             &result.fold,
             result
                 .checkpoint
                 .ok_or_else(|| drift("large maintenance state has no complete checkpoint"))?,
-        )?
-    } else {
-        inline_payload
+        )?,
     };
     batch.set_vertex_property(
         state,

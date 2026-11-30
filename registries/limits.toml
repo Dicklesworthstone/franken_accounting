@@ -158,9 +158,9 @@ name = "max_bank_reconciliation_payload_bytes"
 value = 12288
 
 # Complete native-period snapshots. Each cell carries exact posted/pending
-# amounts, while unresolved holds in each period are bounded by max_batch_entries.
-# Posting admission counts the final atomic state across all accounts, after
-# resolutions (including cross-period releases). Retained over-cap periods may
+# amounts. New postings remain bounded by max_batch_entries unresolved holds
+# in each period. Posting admission counts the final atomic state across all
+# accounts, after resolutions (including cross-period releases). Retained over-cap periods may
 # still accept releases and other publications that do not increase that count.
 # The byte limit is independent of the distinct-key limit and does not waive
 # the native transaction's own capsule/row admission limits.
@@ -170,6 +170,14 @@ value = 8388608
 [[limit]]
 name = "max_register_checkpoint_cells"
 value = 100000
+# Decode/storage ceiling only: floor(max_register_checkpoint_bytes / 56).
+# Complete retained states may exceed the live posting limit while recovering
+# legacy history. Their headers, hold records and both cell columns must still
+# fit the same complete byte bound; this count alone promises no capacity and
+# does not change posting admission.
+[[limit]]
+name = "max_register_checkpoint_pending_holds"
+value = 149796
 
 # A complete custom layout plus one bounded activation review envelope.
 [[limit]]

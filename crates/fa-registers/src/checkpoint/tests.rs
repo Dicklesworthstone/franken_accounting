@@ -1,4 +1,5 @@
 use super::*;
+use fa_model::limits::{MAX_BATCH_ENTRIES, MAX_REGISTER_CHECKPOINT_PENDING_HOLDS};
 
 const BOOK: Id128 = Id128([0x6a; 16]);
 const PERIOD: &str = "FY2026-P03";
@@ -75,6 +76,11 @@ fn complete_checkpoint_round_trip_preserves_both_columns_and_continuation_state(
     assert_eq!(
         Checkpoint::decode(&checkpoint.encode().unwrap(), BOOK, PERIOD).unwrap(),
         checkpoint
+    );
+    assert_eq!(
+        bounded_snapshot_len(BOOK, &checkpoint.fold, checkpoint.previous).unwrap(),
+        checkpoint.encode().unwrap().len(),
+        "the byte budget includes the predecessor and watermark encodings",
     );
     assert_eq!(
         read_pointer(&pointer_bytes(checkpoint.reference()).unwrap()).unwrap(),
@@ -196,7 +202,106 @@ fn checkpoint_codec_bounds_counts_before_allocation_and_chunks_large_bodies() {
         .map(|index| ((CommitSeq(4), VId(index as u128)), [1; 32]))
         .collect();
     refresh(&mut fold);
-    assert!(Checkpoint::build(BOOK, CommitSeq(9), &fold, None).is_err());
+    let accumulated = Checkpoint::build(BOOK, CommitSeq(9), &fold, None).unwrap();
+    assert_eq!(accumulated.fold.pending_holds.len(), MAX_BATCH_ENTRIES + 1);
+    assert_eq!(
+        bounded_snapshot_len(BOOK, &fold, None).unwrap(),
+        accumulated.encode().unwrap().len(),
+        "the byte budget includes every accumulated hold",
+    );
+    assert_eq!(
+        Checkpoint::decode(&accumulated.encode().unwrap(), BOOK, PERIOD).unwrap(),
+        accumulated,
+        "one accumulated continuation state may contain many posting batches",
+    );
+
+    // The hold-count ceiling is only an allocation bound. At that ceiling,
+    // the other columns and header still count against the same 8 MiB body.
+    fold.pending_holds = (0..MAX_REGISTER_CHECKPOINT_PENDING_HOLDS)
+        .map(|index| ((CommitSeq(4), VId(index as u128)), [1; 32]))
+        .collect();
+    // Deliberately stale: the byte preflight must reject before hashing or
+    // cloning this body, rather than discovering its digest mismatch first.
+    fold.fold_digest[0] ^= 1;
+    assert!(matches!(
+        Checkpoint::build(BOOK, CommitSeq(9), &fold, None),
+        Err(RegisterError::ProjectionDrift(message)) if message.contains("byte bound")
+    ));
+    fold.pending_holds.insert(
+        (
+            CommitSeq(4),
+            VId(MAX_REGISTER_CHECKPOINT_PENDING_HOLDS as u128),
+        ),
+        [1; 32],
+    );
+    assert!(matches!(
+        Checkpoint::build(BOOK, CommitSeq(9), &fold, None),
+        Err(RegisterError::ProjectionDrift(message)) if message.contains("count bounds")
+    ));
+}
+
+fn pending_count_offset(bytes: &[u8]) -> usize {
+    let mut reader = Reader::new(bytes);
+    reader.fixed::<{ FORMAT.len() }>("format").unwrap();
+    reader.bytes(MAX_DEFINITION_BYTES, "definition").unwrap();
+    reader.fixed::<32>("definition oid").unwrap();
+    reader.u64("through").unwrap();
+    let _ = reader.opt("previous", read_reference).unwrap();
+    reader.u64("cell count").unwrap();
+    reader.fixed::<32>("cells root").unwrap();
+    let _ = reader
+        .opt("watermark", |reader| reader.u64("watermark"))
+        .unwrap();
+    reader.u64("entries").unwrap();
+    reader.fixed::<32>("fold digest").unwrap();
+    reader.fixed::<32>("posted digest").unwrap();
+    reader.offset()
+}
+
+fn reseal_encoded_body(bytes: &mut [u8]) {
+    let end = bytes.len() - 32;
+    let digest = domain_digest(b"fa:register-checkpoint-body:v1", &[&bytes[..end]]);
+    bytes[end..].copy_from_slice(&digest);
+}
+
+#[test]
+fn accumulated_hold_decoder_rejects_resealed_order_duplicates_and_unbacked_counts() {
+    let mut fold = sample();
+    fold.pending_holds = (0..=MAX_BATCH_ENTRIES)
+        .map(|index| ((CommitSeq(4), VId(index as u128)), [1; 32]))
+        .collect();
+    refresh(&mut fold);
+    let checkpoint = Checkpoint::build(BOOK, CommitSeq(9), &fold, None).unwrap();
+    let encoded = checkpoint.encode().unwrap();
+    let count_at = pending_count_offset(&encoded);
+    let first = count_at + 4;
+    let second = first + HOLD_BYTES;
+    assert_eq!(
+        u32::from_le_bytes(encoded[count_at..first].try_into().unwrap()) as usize,
+        MAX_BATCH_ENTRIES + 1,
+    );
+    for duplicate in [false, true] {
+        let mut damaged = encoded.clone();
+        let first_hold = damaged[first..second].to_vec();
+        if !duplicate {
+            damaged.copy_within(second..second + HOLD_BYTES, first);
+        }
+        damaged[second..second + HOLD_BYTES].copy_from_slice(&first_hold);
+        reseal_encoded_body(&mut damaged);
+        assert!(matches!(
+            Checkpoint::decode(&damaged, BOOK, PERIOD),
+            Err(RegisterError::ProjectionDrift(message))
+                if message.contains("checkpoint pending holds")
+        ));
+    }
+    for declared in [
+        MAX_REGISTER_CHECKPOINT_PENDING_HOLDS,
+        MAX_REGISTER_CHECKPOINT_PENDING_HOLDS + 1,
+    ] {
+        let mut truncated = encoded[..second + HOLD_BYTES].to_vec();
+        truncated[count_at..first].copy_from_slice(&u32::try_from(declared).unwrap().to_le_bytes());
+        assert!(Checkpoint::decode(&truncated, BOOK, PERIOD).is_err());
+    }
 }
 
 #[test]
@@ -214,6 +319,11 @@ fn empty_and_fully_released_checkpoints_keep_their_distinct_frontiers() {
     refresh(&mut fold);
     let empty = Checkpoint::build(BOOK, CommitSeq(2), &fold, None).unwrap();
     assert_eq!(empty.cell_count, 0);
+    assert_eq!(
+        bounded_snapshot_len(BOOK, &fold, None).unwrap(),
+        empty.encode().unwrap().len(),
+        "absent predecessor and watermark keep their option tags",
+    );
     fold.watermark = Some(CommitSeq(7));
     refresh(&mut fold);
     let released = Checkpoint::build(BOOK, CommitSeq(9), &fold, Some(empty.reference())).unwrap();
