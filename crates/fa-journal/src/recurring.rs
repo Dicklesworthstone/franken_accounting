@@ -9,6 +9,7 @@
 //! projection of immutable creation, occurrence and cancellation records.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 
 use asupersync::fs::Vfs;
 use fa_model::entry::{RECURRING_OCCURRENCE_EXTENSION, RECURRING_SCHEDULE_EXTENSION};
@@ -19,7 +20,7 @@ use fa_model::{
     entry_vid,
 };
 use fa_policy::{Capability, Intent, Op, Party, Profile, Reach};
-use fa_time::{DateDay, MonthEndPolicy, MonthlyRecurrence};
+use fa_time::{DateDay, MonthEndPolicy, MonthlyRecurrence, PeriodKind};
 use fgdb::{Database, WriteBatch, WriteMismatchPolicy, WriteTxn, WriteTxnError};
 use fgdb_delta_types::{DeltaRow, ElementId};
 use fgdb_types::context::PurposeContexts;
@@ -136,6 +137,31 @@ pub struct RecurringView {
     pub next_date: Option<DateDay>,
     /// A cadence-law refusal (for example PreserveDay in a short month).
     pub blocked: Option<String>,
+}
+
+/// An unminted occurrence derived from one independently approved schedule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecurringCloseOccurrence {
+    pub schedule: VId,
+    pub schedule_name: String,
+    pub creation: EntryRef,
+    pub index: u64,
+    pub date: DateDay,
+    pub occurrence: VId,
+    pub proposal_digest: [u8; 32],
+}
+
+/// The complete unminted recurrence input for a normal period at a recorded
+/// coordinate, in the sweeper's schedule and occurrence order. Discovery
+/// includes any earlier backlog. Posting still requires native execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecurringCloseInputs {
+    pub known_at: CommitSeq,
+    pub period: String,
+    pub through: DateDay,
+    /// Original TimeEvidence corroborating the dates in `occurrences`.
+    pub time_evidence: Option<EntryRef>,
+    pub occurrences: Vec<RecurringCloseOccurrence>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -845,11 +871,22 @@ fn occurrence(plan: &RecurringPlan, index: u64, tick: Tick) -> Result<EntryPaylo
 }
 
 fn next_date(record: &Record) -> Result<Option<DateDay>, KernelError> {
+    next_date_through(record, None)
+}
+
+fn next_date_through(
+    record: &Record,
+    through: Option<DateDay>,
+) -> Result<Option<DateDay>, KernelError> {
     if record.cancelled_at.is_some() {
         return Ok(None);
     }
     let spec = &record.plan.spec;
-    if let Some(end) = spec.end {
+    let end = spec.end.into_iter().chain(through).min();
+    if let Some(end) = end {
+        if end < spec.template.effective_date {
+            return Ok(None);
+        }
         // Do not ask PreserveDay to construct an invalid date in a month
         // beyond the inclusive end, or overflow an already completed cadence.
         let month_number = |date: DateDay| {
@@ -875,7 +912,7 @@ fn next_date(record: &Record) -> Result<Option<DateDay>, KernelError> {
     .occurrence(record.next_index)
     .map_err(|e| corrupt(e.to_string()))?
     .date;
-    Ok((!spec.end.is_some_and(|end| date > end)).then_some(date))
+    Ok((!end.is_some_and(|end| date > end)).then_some(date))
 }
 
 /// Refold the immutable lifecycle and occurrence stream and compare every
@@ -901,11 +938,27 @@ fn records_with_work<V: Vfs + Clone>(
     at: CommitSeq,
     work: &mut RecurringReadWork,
 ) -> Result<BTreeMap<VId, Record>, KernelError> {
+    Ok(fold_recurring_history(db, ctx, book, at, work)?.records)
+}
+
+struct RecurringFold {
+    records: BTreeMap<VId, Record>,
+    latest_tick: Option<(CommitSeq, Tick)>,
+}
+
+fn fold_recurring_history<V: Vfs + Clone>(
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    at: CommitSeq,
+    work: &mut RecurringReadWork,
+) -> Result<RecurringFold, KernelError> {
     ctx.query().with_restriction(|| {
         let mut records = BTreeMap::new();
         let mut roots = BTreeMap::new();
         let mut cancels = Vec::new();
         let mut occurrences = Vec::new();
+        let mut latest_tick: Option<(CommitSeq, Tick)> = None;
         work.snapshot_scans = work.snapshot_scans.saturating_add(1);
         let rows = crate::op_witness::vertices_at(db, at)?;
         work.snapshot_rows = work.snapshot_rows.saturating_add(rows.len() as u64);
@@ -915,6 +968,12 @@ fn records_with_work<V: Vfs + Clone>(
             if !row.labels.contains(&label::ENTRY) { continue; }
             work.entries_decoded = work.entries_decoded.saturating_add(1);
             let entry = crate::entry_storage::decode_at(db, &row, at)?;
+            if entry.proposal.class == EntryClass::TIME_CONTROL
+                && let Some(ControlPayload::TimeTick { observed_utc_ns, .. }) = &entry.proposal.control
+                && latest_tick.is_none_or(|(seq, tick)| (row.created_at, row.vid) > (seq, tick.entry))
+            {
+                latest_tick = Some((row.created_at, Tick { observed_utc_ns: *observed_utc_ns, entry: row.vid }));
+            }
             if let Some(mark) = marker(&entry.proposal)? {
                 if !crate::outcome::original(db, &row)? {
                     return Err(corrupt("occurrence is not its immutable creation record"));
@@ -984,7 +1043,7 @@ fn records_with_work<V: Vfs + Clone>(
                 return Err(corrupt("schedule state or next occurrence differs from the journal fold"));
             }
         }
-        Ok(records)
+        Ok(RecurringFold { records, latest_tick })
     })
 }
 
@@ -1217,6 +1276,147 @@ pub fn recurring_schedules_at<V: Vfs + Clone>(
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(Ok((at, out)))
+}
+
+/// Derive the entire set of unminted monthly occurrences through the last
+/// civil day of `period` at `known_at`. A size or time refusal leaves the
+/// source untouched and never returns a partial set to a close rehearsal.
+pub fn discover_recurring_close_inputs<V: Vfs + Clone>(
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    period: &str,
+    known_at: CommitSeq,
+    limit: NonZeroUsize,
+) -> Outcome<RecurringCloseInputs> {
+    ctx.query().with_restriction(|| {
+        let at = match admit(db, ctx, book, capability, false, Some(known_at))? {
+            Ok(at) => at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let Some(period) = crate::period_creation::canonical_period_at(db, book, period, at)?
+            .filter(|period| period.kind == PeriodKind::Normal)
+        else {
+            return Ok(Err(Refusal::new(
+                code::STRUCTURE,
+                exit::USAGE,
+                format!("normal close period `{period}` is not installed at sequence {}", at.0),
+                "plan §7.5 and §7.6 (period close inputs and scheduled effects)",
+                "select an installed normal fiscal period and a prefix containing its creation",
+            )));
+        };
+        let through = DateDay(period.end.0 - 1);
+        let fold = fold_recurring_history(db, ctx, book, at, &mut RecurringReadWork::default())?;
+        let mut time = None;
+        let mut occurrences = Vec::new();
+        for (schedule, mut record) in fold.records {
+            loop {
+                ctx.query().checkpoint().map_err(WriteTxnError::Interrupted)?;
+                let date = match next_date_through(&record, Some(through)) {
+                    Ok(Some(date)) => date,
+                    Ok(None) => break,
+                    Err(error) => {
+                        return Ok(Err(refusal(error.to_string())
+                            .at("schedule", record.plan.spec.name.as_str())
+                            .at("occurrence_index", record.next_index)));
+                    }
+                };
+                if occurrences.len() == limit.get() {
+                    return Ok(Err(Refusal::new(
+                        code::STRUCTURE,
+                        exit::USAGE,
+                        format!("more than {limit} recurring occurrences remain through {through}"),
+                        "plan §7.5 and §7.6 (complete close inputs)",
+                        "raise the discovery bound or have the authorized sweeper resolve overdue occurrences before choosing a new prefix",
+                    )));
+                }
+                let (tick, _) = match time {
+                    Some(time) => time,
+                    None => match close_time_evidence(db, at, fold.latest_tick, through)? {
+                        Ok(verified) => {
+                            time = Some(verified);
+                            verified
+                        }
+                        Err(refusal) => return Ok(Err(refusal)),
+                    },
+                };
+                let index = record.next_index;
+                occurrences.push(RecurringCloseOccurrence {
+                    schedule,
+                    schedule_name: record.plan.spec.name.clone(),
+                    creation: record.creation,
+                    index,
+                    date,
+                    occurrence: recurring_occurrence_vid(schedule, index),
+                    proposal_digest: occurrence(&record.plan, index, tick)?.proposal_digest()?,
+                });
+                record.next_index = index.checked_add(1).ok_or_else(|| corrupt("index overflow"))?;
+            }
+        }
+        Ok(Ok(RecurringCloseInputs {
+            known_at: at,
+            period: period.code,
+            through,
+            time_evidence: time.map(|(_, entry)| entry),
+            occurrences,
+        }))
+    })
+}
+
+fn close_time_evidence<V: Vfs + Clone>(
+    db: &Database<V>,
+    at: CommitSeq,
+    folded: Option<(CommitSeq, Tick)>,
+    through: DateDay,
+) -> Outcome<(Tick, EntryRef)> {
+    let projected = crate::sweep::latest_tick_at(db, Some(at))?;
+    if projected != folded.map(|(_, tick)| tick) {
+        return Err(corrupt("latest TimeEvidence differs from its journal fold"));
+    }
+    let unavailable = || {
+        Refusal::new(
+            code::PLAN_INVALIDATED,
+            exit::CONFLICT,
+            format!(
+                "no latest TimeEvidence certifies the close cutoff {through} at sequence {}",
+                at.0
+            ),
+            "plan §7.1a, §7.5 and §7.6 (committed civil time for scheduled close effects)",
+            "journal a corroborated tick covering the final day in the book's time zone and select a prefix containing it",
+        )
+    };
+    let Some((seq, tick)) = folded else {
+        return Ok(Err(unavailable()));
+    };
+    let row = db
+        .vertex_at(tick.entry, at)?
+        .ok_or_else(|| corrupt("latest TimeEvidence is missing"))?;
+    let entry = crate::entry_storage::decode_at(db, &row, at)?;
+    if row.created_at != seq
+        || !crate::entry_storage::mirrors_match(&row, &entry)?
+        || !crate::outcome::verify_control_recorded_at(db, &row, &entry, at)?
+    {
+        return Err(corrupt(
+            "latest TimeEvidence is not its original control outcome",
+        ));
+    }
+    if !matches!(
+        entry.proposal.control,
+        Some(ControlPayload::TimeTick {
+            monotonic_ok: true,
+            ..
+        })
+    ) {
+        return Ok(Err(crate::sweep::uncorroborated(tick)));
+    }
+    let time_zone = crate::genesis::read_book_spec_at(db, at)?
+        .and_then(|spec| spec.time_zone_policy)
+        .ok_or_else(|| corrupt("schedule book has no time-zone policy"))?;
+    if time_zone.civil_date(tick.observed_utc_ns) < through {
+        return Ok(Err(unavailable()));
+    }
+    Ok(Ok((tick, entry.entry_ref(row.vid))))
 }
 
 pub async fn cancel_recurring<V: Vfs + Clone>(

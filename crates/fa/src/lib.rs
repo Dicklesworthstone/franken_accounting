@@ -408,9 +408,11 @@ pub use roll_forward::{
 };
 pub use scenario::{
     CertifiedScenarioDiff, LEGACY_SCENARIO_DIFF_CERTIFICATE_FORMAT,
-    NATIVE_ORIGINAL_ADDITIVE_METHOD, SCENARIO_DIFF_CERTIFICATE_FORMAT, SCENARIO_DIFF_OUTPUT_FORMAT,
-    SCENARIO_MATH_BUNDLE_FORMAT, ScenarioBook, ScenarioDiff, ScenarioDiffCertificate,
-    ScenarioDiffRow, ScenarioRun, scenario_math_request,
+    NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD, NATIVE_ORIGINAL_ADDITIVE_METHOD,
+    SCENARIO_DIFF_CERTIFICATE_FORMAT, SCENARIO_DIFF_OUTPUT_FORMAT,
+    SCENARIO_DIMENSION_HISTORY_FORMAT, SCENARIO_MATH_BUNDLE_FORMAT, ScenarioBook, ScenarioDiff,
+    ScenarioDiffCertificate, ScenarioDiffRow, ScenarioRun, scenario_math_request,
+    scenario_math_request_for_method,
 };
 pub use search::{SearchResults, SearchVerification, document_search_text};
 pub use settlement::{PreparedSettlement, SettlementPostPlan, SettlementPostRequest};

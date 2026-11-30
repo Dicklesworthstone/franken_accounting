@@ -204,9 +204,11 @@ options:
                  It cannot be combined with --units or used for another report family.
   --scenario-request Q  scenario: independently retained canonical scenario question.
                  Fixes book, scenario, fork, exact Plan prefix, start date, periods, activity,
-                 assumptions and native-original-additive:v1. Requires a trusted --key plus
-                 either a signed outer --receipt or independent --expect certificate pin. Only native,
-                 dimensionless additive Original effects are interpreted; hypothetical
+                 assumptions and method (native-original-additive:v1 or
+                 native-original-additive-dimensioned:v1). Requires a trusted --key plus
+                 either a signed outer --receipt or independent --expect certificate pin.
+                 Dimensioned bundles additionally prove every authenticated fork dimension
+                 definition, prefix association and assumed Plan coordinate; hypothetical
                  entries are assumed effects, never committed trunk members. Historical
                  planner admission, native-marker membership and economic truth are unjudged.
   --equity-diff-request Q  report: independently retained canonical equity comparison question.

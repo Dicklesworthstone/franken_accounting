@@ -6,8 +6,10 @@
 //! not reproduce historical permission/SoD admission or prove membership and
 //! completeness of nonjournal accounting commits named by the native SeqMap.
 
+mod dimensions;
 mod history;
 mod planner;
+pub use dimensions::{VerifiedScenarioDimensionTag, VerifiedScenarioPlanLegDimensions};
 pub use planner::ScenarioPlannerDeclaration;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,7 +24,10 @@ use crate::proof::{Checkpoint, verify_prefix};
 
 pub const SCENARIO_MATH_BUNDLE_FORMAT: &[u8] = b"fa:scenario-math-bundle:v1";
 pub const SCENARIO_MATH_REQUEST_FORMAT: &[u8] = b"fa:scenario-math-request:v1";
+pub const SCENARIO_DIMENSION_HISTORY_FORMAT: &[u8] = b"fa:scenario-dimension-history:v1";
 pub const NATIVE_ORIGINAL_ADDITIVE_METHOD: &str = "native-original-additive:v1";
+pub const NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD: &str =
+    "native-original-additive-dimensioned:v1";
 pub const MAX_SCENARIO_MATH_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INTENTS: usize = 8190;
 const MAX_DOCUMENTS: usize = 65_536;
@@ -46,7 +51,9 @@ pub struct ScenarioExpectation {
 
 impl ScenarioExpectation {
     fn validate(&self) -> Result<(), ReportError> {
-        if self.method != NATIVE_ORIGINAL_ADDITIVE_METHOD
+        let supported_method = self.method == NATIVE_ORIGINAL_ADDITIVE_METHOD
+            || self.method == NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD;
+        if !supported_method
             || self.name.is_empty()
             || self.name.len() > 128
             || self.fork_at == 0
@@ -178,6 +185,15 @@ pub struct VerifiedScenarioMath {
     /// One authenticated static planner declaration per selected Plan, in journal order.
     pub planner_declarations: Vec<ScenarioPlannerDeclaration>,
     pub checked_documents: usize,
+    /// Present only for `native-original-additive-dimensioned:v1`: digest of the
+    /// verified canonical `fa:scenario-dimension-history:v1` closure at `fork_at`.
+    pub dimension_history_digest: Option<[u8; 32]>,
+    /// Count of authenticated registered dimension values and parties at `fork_at`.
+    pub checked_dimension_values: usize,
+    /// Count of verified dimensioned legs in the selected native prefix (`<= fork_at`).
+    pub checked_prefix_dimension_associations: usize,
+    /// Verified dimensional coordinates for each dimensioned leg of each selected Plan.
+    pub plan_dimensions: Vec<VerifiedScenarioPlanLegDimensions>,
     pub receipt: Option<ReceiptFacts>,
     /// Planner capability and Approval/SoD admission remain outside this claim.
     pub historical_admission: &'static str,
@@ -291,9 +307,21 @@ pub fn verify_scenario_math_expected(
         ));
     }
     let mut r = Reader::new(bundle);
-    if r.bytes(64, "scenario_bundle.format")? != SCENARIO_MATH_BUNDLE_FORMAT
-        || text(&mut r, 64, "scenario_bundle.method")? != expected.method
-    {
+    let format_ok = r.bytes(64, "scenario_bundle.format")? == SCENARIO_MATH_BUNDLE_FORMAT;
+    let bundle_method = text(&mut r, 64, "scenario_bundle.method")?;
+    let (method, dimensioned) = match expected.method.as_str() {
+        NATIVE_ORIGINAL_ADDITIVE_METHOD => (NATIVE_ORIGINAL_ADDITIVE_METHOD, false),
+        NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD => {
+            (NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD, true)
+        }
+        _ => {
+            return Err(failed(
+                "scenario_request",
+                "unsupported scenario mathematical method",
+            ));
+        }
+    };
+    if !format_ok || bundle_method != method {
         return Err(failed(
             "scenario_profile",
             "unsupported transport or recipient method mismatch",
@@ -329,6 +357,22 @@ pub fn verify_scenario_math_expected(
             bytes: r.bytes(MAX_SCENARIO_MATH_BYTES, "document.bytes")?,
         });
     }
+    let dimension_history = if dimensioned {
+        Some(
+            r.bytes(
+                MAX_SCENARIO_MATH_BYTES,
+                "scenario_bundle.dimension_history",
+            )
+            .map_err(|_| {
+                failed(
+                    "scenario_dimension_history",
+                    "dimensioned scenario bundle is missing its canonical dimension history closure",
+                )
+            })?,
+        )
+    } else {
+        None
+    };
     r.finish("scenario mathematical bundle")?;
     if expected_certificate.is_some_and(|pin| *pin != cert.digest) {
         return Err(failed(
@@ -442,9 +486,22 @@ pub fn verify_scenario_math_expected(
         &prefix.envelopes,
         &records,
         &mut planner_declarations,
+        dimensioned,
     )?;
     history::seq_map(map, &cert, expected, &prefix.envelopes)?;
     history::documents(&documents, expected, &assumed)?;
+    let verified_dimensions = match dimension_history {
+        Some(delivered) => Some(dimensions::verify(
+            expected,
+            &prefix.envelopes,
+            &records,
+            &historical.schema,
+            &historical.infos,
+            &assumed,
+            delivered,
+        )?),
+        None => None,
+    };
     let (rows, output) = recompute(
         &cert,
         expected,
@@ -459,9 +516,23 @@ pub fn verify_scenario_math_expected(
             "assumed additive effects, gross differences or canonical output differ from independent replay",
         ));
     }
+    let (
+        dimension_history_digest,
+        checked_dimension_values,
+        checked_prefix_dimension_associations,
+        plan_dimensions,
+    ) = match verified_dimensions {
+        Some(verified) => (
+            Some(verified.digest),
+            verified.checked_values,
+            verified.checked_prefix_associations,
+            verified.plan_dimensions,
+        ),
+        None => (None, 0, 0, Vec::new()),
+    };
     Ok(VerifiedScenarioMath {
         scope: "conditional_additive_scenario_math",
-        method: NATIVE_ORIGINAL_ADDITIVE_METHOD,
+        method,
         expectation: expected.clone(),
         bundle_digest: digest,
         certificate_digest: cert.digest,
@@ -472,6 +543,10 @@ pub fn verify_scenario_math_expected(
         checked_intents: assumed.len(),
         planner_declarations,
         checked_documents: documents.len(),
+        dimension_history_digest,
+        checked_dimension_values,
+        checked_prefix_dimension_associations,
+        plan_dimensions,
         receipt,
         historical_admission: "not_judged",
         native_marker_membership: "not_judged",

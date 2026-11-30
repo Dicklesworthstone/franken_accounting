@@ -30,8 +30,11 @@ use crate::{Book, BookError, Outcome};
 mod certificate;
 pub(crate) mod portable;
 
-pub use fa_notary::scenario::{NATIVE_ORIGINAL_ADDITIVE_METHOD, SCENARIO_MATH_BUNDLE_FORMAT};
-pub use portable::scenario_math_request;
+pub use fa_notary::scenario::{
+    NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD, NATIVE_ORIGINAL_ADDITIVE_METHOD,
+    SCENARIO_DIMENSION_HISTORY_FORMAT, SCENARIO_MATH_BUNDLE_FORMAT,
+};
+pub use portable::{scenario_math_request, scenario_math_request_for_method};
 
 pub use certificate::{
     CERTIFICATE_FORMAT as SCENARIO_DIFF_CERTIFICATE_FORMAT, CertifiedScenarioDiff,

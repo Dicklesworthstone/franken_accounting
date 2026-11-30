@@ -12,10 +12,12 @@ use crate::envelope::{
 use crate::report::{ReportError, metadata, text};
 
 pub(super) struct AssumedEntry<'a> {
+    pub plan_record: u128,
     pub info: metadata::EntryInfo<'a>,
     pub day: i32,
     pub legs: Vec<Leg>,
-    key: &'a [u8],
+    pub leg_dimensions: Vec<Vec<(u32, u128)>>,
+    pub(super) key: &'a [u8],
 }
 
 fn identity(domain: &[u8], parts: &[&[u8]]) -> u128 {
@@ -162,6 +164,7 @@ pub(super) fn plans<'a>(
     envelopes: &[LeafEnvelope],
     records: &[(usize, &'a [u8])],
     declarations: &mut Vec<super::ScenarioPlannerDeclaration>,
+    allow_dimensions: bool,
 ) -> Result<Vec<AssumedEntry<'a>>, ReportError> {
     let expected_id = identity(
         b"fa:vid:scenario:v1",
@@ -273,7 +276,8 @@ pub(super) fn plans<'a>(
                 let intent = r.bytes(MAX_RECORD_BYTES, "scenario_plan.intent")?;
                 let capability = r.bytes(64 * 1024, "scenario_plan.historical_capability")?;
                 r.finish("scenario Plan")?;
-                let assumption = assumed_entry(intent, expected, owner)?;
+                let assumption =
+                    assumed_entry(record_id, intent, expected, owner, allow_dimensions)?;
                 declarations.push(super::planner::check(
                     capability,
                     owner,
@@ -320,9 +324,11 @@ pub(super) fn plans<'a>(
 }
 
 fn assumed_entry<'a>(
+    plan_record: u128,
     bytes: &'a [u8],
     expected: &ScenarioExpectation,
     owner: u128,
+    allow_dimensions: bool,
 ) -> Result<AssumedEntry<'a>, ReportError> {
     let mut intent = Reader::new(bytes);
     if &intent.fixed::<10>("intent.magic")? != b"FA-INTENT\0"
@@ -484,15 +490,23 @@ fn assumed_entry<'a>(
     let proposal = &payload[..proposal_len];
     let details = proposal_leg_details(proposal)?;
     if legs.len() < 2
+        || details.len() != legs.len()
         || details.iter().any(|leg| {
-            leg.base_amount.is_some() || !leg.dimensions.is_empty() || !leg.settlements.is_empty()
+            leg.base_amount.is_some()
+                || (!allow_dimensions && !leg.dimensions.is_empty())
+                || !leg.settlements.is_empty()
         })
     {
         return Err(failed(
             "scenario_profile",
-            "assumed Original requires at least two native, dimensionless legs without settlements",
+            if allow_dimensions {
+                "assumed Original requires at least two native legs without base valuation or settlements"
+            } else {
+                "assumed Original requires at least two native, dimensionless legs without settlements"
+            },
         ));
     }
+    let leg_dimensions = details.into_iter().map(|leg| leg.dimensions).collect();
     let mut computed = BTreeMap::<u32, [i128; 2]>::new();
     for leg in &legs {
         if leg.mantissa < 0 {
@@ -512,9 +526,11 @@ fn assumed_entry<'a>(
     }
     let info = metadata::entry_info(proposal, &envelope)?;
     Ok(AssumedEntry {
+        plan_record,
         info,
         day,
         legs,
+        leg_dimensions,
         key,
     })
 }

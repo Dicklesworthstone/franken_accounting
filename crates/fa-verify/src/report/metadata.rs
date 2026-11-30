@@ -818,6 +818,10 @@ impl Schema {
         self.periods.values().any(|period| period.kind == 4)
     }
 
+    pub(super) fn native_control_accounts(&self) -> &BTreeSet<u128> {
+        &self.native_control_accounts
+    }
+
     fn add(
         &mut self,
         account: Account,

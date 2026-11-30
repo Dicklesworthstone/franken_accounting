@@ -7434,6 +7434,17 @@ impl Book {
         )))
     }
 
+    pub(crate) fn scenario_dimension_history_at(
+        &self,
+        fork_at: CommitSeq,
+        selected_plans: &[fa_journal::PlannedIntent],
+    ) -> Outcome<fa_notary::scenario::ScenarioDimensionHistory> {
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.scenario_dimension_history_at(
+            &purposes, fork_at, selected_plans,
+        ))
+    }
+
     pub(crate) fn finish_scenario_math_bundle(
         &mut self,
         principal: VId,

@@ -40,9 +40,24 @@ pub struct VerifiedDimensionSelection {
 }
 
 struct Value {
+    name: String,
     parent: Option<String>,
     valid_from: Option<i32>,
     valid_to: Option<i32>,
+}
+
+/// One authenticated registered dimension value as declared and closed through
+/// a report or fork frontier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DeclaredValue<'a> {
+    pub dimension_id: u32,
+    pub dimension: &'a str,
+    pub code: &'a str,
+    pub name: &'a str,
+    pub value_vid: u128,
+    pub parent: Option<&'a str>,
+    pub valid_from: Option<i32>,
+    pub valid_to: Option<i32>,
 }
 
 #[derive(Default)]
@@ -54,7 +69,7 @@ pub(super) struct History {
 
 /// The registered dimension identifiers, independently encoded from the model
 /// contract. Legal entity (1) and party (12) are separate report selectors.
-fn dimension_id(code: &str) -> Option<u32> {
+pub(super) fn dimension_id(code: &str) -> Option<u32> {
     match code {
         "cost_center" => Some(2),
         "department" => Some(3),
@@ -64,6 +79,20 @@ fn dimension_id(code: &str) -> Option<u32> {
         "fund" => Some(7),
         "grant" => Some(8),
         "segment" => Some(9),
+        _ => None,
+    }
+}
+
+pub(super) fn dimension_code(id: u32) -> Option<&'static str> {
+    match id {
+        2 => Some("cost_center"),
+        3 => Some("department"),
+        4 => Some("project"),
+        5 => Some("product"),
+        6 => Some("region"),
+        7 => Some("fund"),
+        8 => Some("grant"),
+        9 => Some("segment"),
         _ => None,
     }
 }
@@ -110,7 +139,7 @@ impl History {
             }
             let dimension = code(&mut r, "dimension.kind")?.to_string();
             let value = code(&mut r, "dimension.code")?.to_string();
-            let name = text(&mut r, MAX_NAME_BYTES, "dimension.name")?;
+            let name = text(&mut r, MAX_NAME_BYTES, "dimension.name")?.to_string();
             if dimension_id(&dimension).is_none() || name.trim().is_empty() {
                 return Err(failed(
                     "dimension_history",
@@ -169,6 +198,7 @@ impl History {
             self.values.entry(dimension).or_default().insert(
                 value,
                 Value {
+                    name,
                     parent,
                     valid_from,
                     valid_to,
@@ -243,6 +273,37 @@ impl History {
             value: selection.value.clone(),
             values: included.into_iter().map(str::to_string).collect(),
         })
+    }
+
+    pub(super) fn has_dimension(&self, dimension: &str) -> bool {
+        self.values
+            .get(dimension)
+            .is_some_and(|values| !values.is_empty())
+    }
+
+    /// All declared registered values at this frontier, strictly ordered by
+    /// `(dimension_id, code)`.
+    pub(super) fn declared_values(&self, book: &[u8; 16]) -> Vec<DeclaredValue<'_>> {
+        let mut out = Vec::new();
+        for (dimension, values) in &self.values {
+            let Some(id) = dimension_id(dimension) else {
+                continue;
+            };
+            for (code, value) in values {
+                out.push(DeclaredValue {
+                    dimension_id: id,
+                    dimension: dimension.as_str(),
+                    code: code.as_str(),
+                    name: value.name.as_str(),
+                    value_vid: value_vid(book, dimension, code),
+                    parent: value.parent.as_deref(),
+                    valid_from: value.valid_from,
+                    valid_to: value.valid_to,
+                });
+            }
+        }
+        out.sort_by(|a, b| (a.dimension_id, a.code).cmp(&(b.dimension_id, b.code)));
+        out
     }
 }
 

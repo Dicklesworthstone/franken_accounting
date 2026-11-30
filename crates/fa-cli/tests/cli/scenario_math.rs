@@ -331,3 +331,205 @@ fn large_scenario_plan_survives_reopen_retry_and_historical_certified_replay() -
     );
     Ok(())
 }
+
+#[test]
+fn dimensioned_scenario_diff_exports_and_verifies_offline_through_cli() -> std::io::Result<()> {
+    let dir = tmp("portable-dimensioned-scenario-math")?;
+    let book = dir.join("book");
+    let run = |args: &[&str]| {
+        let mut full = args.to_vec();
+        full.push("--json");
+        let (code, out, err) = fa(Some(&book), &full);
+        assert_eq!(code, 0, "{args:?}\n{out}\n{err}");
+        out
+    };
+    run(&["book", "create", "--name", "Dimensioned scenario math"]);
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"}]}"#,
+    );
+    run(&["chart", "import", &chart]);
+    run(&["period", "create", "--fiscal-year", "2026"]);
+    run(&["period", "open", "FY2026-P03"]);
+    run(&[
+        "dimension",
+        "add",
+        "cost_center",
+        "OPS",
+        "--name",
+        "Operations",
+    ]);
+    run(&[
+        "dimension",
+        "add",
+        "cost_center",
+        "OPS-EAST",
+        "--name",
+        "East Operations",
+        "--parent",
+        "OPS",
+    ]);
+    run(&["dimension", "require", "cost_center", "4000"]);
+    let evidence = source_doc(&dir, &book);
+    let trunk = write(
+        &dir,
+        "trunk.json",
+        &format!(
+            r#"{{"effective_date":"2026-03-02","idempotency_key":"trunk-dim","evidence":["{evidence}"],"legs":[{{"side":"debit","account":"1000","amount":"100.00 USD","dimensions":{{"cost_center":"OPS"}}}},{{"side":"credit","account":"4000","amount":"100.00 USD","dimensions":{{"cost_center":"OPS"}}}}]}}"#
+        ),
+    );
+    run(&["post", "--intent", &trunk]);
+    run(&[
+        "scenario",
+        "fork",
+        "but-for-dim",
+        "--from",
+        "2026-03-10",
+        "--evidence",
+        &evidence,
+    ]);
+    let assumed = write(
+        &dir,
+        "assumed.json",
+        &format!(
+            r#"{{"effective_date":"2026-03-15","idempotency_key":"assumed-dim","evidence":["{evidence}"],"legs":[{{"side":"debit","account":"1000","amount":"250.00 USD","dimensions":{{"cost_center":"OPS-EAST"}}}},{{"side":"credit","account":"4000","amount":"250.00 USD","dimensions":{{"cost_center":"OPS-EAST"}}}}]}}"#
+        ),
+    );
+    run(&["scenario", "run", "but-for-dim", "--intent", &assumed]);
+    let certificate_file = dir.join("dim.cert").display().to_string();
+    let question_file = dir.join("dim.question").display().to_string();
+    let certified = run(&[
+        "scenario",
+        "diff",
+        "but-for-dim",
+        "--period",
+        "FY2026-P03",
+        "--certificate-out",
+        &certificate_file,
+        "--request-out",
+        &question_file,
+    ]);
+    assert_eq!(certified.lines().count(), 2);
+    let artifact = doc(&certified);
+    let expected_digest = text(&artifact, "oid").to_string();
+    let question_bytes = std::fs::read(&question_file)?;
+    let expected =
+        fa_verify::scenario_report::ScenarioExpectation::decode(&question_bytes).unwrap();
+    assert_eq!(expected.method, "native-original-additive-dimensioned:v1");
+    assert_eq!(expected.encode().unwrap(), question_bytes);
+
+    let checkpoint = doc(&run(&["checkpoint", "create", "--grant", "witness"]));
+    let bundle_file = dir.join("dim.fab").display().to_string();
+    let receipt_file = dir.join("dim.receipt").display().to_string();
+    let produced = doc(&run(&[
+        "bundle",
+        "produce",
+        "--certificate",
+        &certificate_file,
+        "--state",
+        text(&checkpoint, "oid"),
+        "--out",
+        &bundle_file,
+        "--receipt-out",
+        &receipt_file,
+    ]));
+    let bundle = std::fs::read(&bundle_file)?;
+    let receipt = std::fs::read(&receipt_file)?;
+    let argv = [
+        "scenario",
+        "delivered.fab",
+        "--key",
+        text(&produced, "checkpoint_public_key"),
+        "--receipt",
+        "delivered.receipt",
+        "--expect",
+        &expected_digest,
+        "--scenario-request",
+        "original.question",
+        "--json",
+    ]
+    .map(str::to_string);
+    let read = |name: &str| match name {
+        "delivered.fab" => Ok(bundle.clone()),
+        "delivered.receipt" => Ok(receipt.clone()),
+        "original.question" => Ok(question_bytes.clone()),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            name.to_string(),
+        )),
+    };
+    let verified = fa_verify::cli::run(&argv, &read);
+    assert_eq!(verified.exit, 0, "{}{}", verified.stdout, verified.stderr);
+    assert!(
+        verified
+            .stdout
+            .contains("\"method\":\"native-original-additive-dimensioned:v1\"")
+    );
+    assert!(verified.stdout.contains("\"dimension_history_digest\""));
+    assert!(verified.stdout.contains("\"checked_dimension_values\":2"));
+    assert!(
+        verified
+            .stdout
+            .contains("\"checked_prefix_dimension_associations\":2")
+    );
+    assert!(
+        verified
+            .stdout
+            .contains("\"checked_plan_dimension_associations\":2")
+    );
+    assert!(
+        verified
+            .stdout
+            .contains("\"name\":\"scenario_plan_dimensions\"")
+    );
+    assert!(verified.stdout.contains("\"code\":\"OPS-EAST\""));
+    assert!(verified.stdout.contains("\"scenario_debits\":\"35000\""));
+    assert!(
+        verified
+            .stdout
+            .contains("\"historical_admission\":\"not_judged\"")
+    );
+    assert!(
+        verified
+            .stdout
+            .contains("\"native_marker_membership\":\"not_judged\"")
+    );
+
+    // Negative: v1 request against dimensioned bundle is refused (exit 8).
+    let mut v1_expected = expected.clone();
+    v1_expected.method = "native-original-additive:v1".into();
+    let v1_bytes = v1_expected.encode().unwrap();
+    let read_v1 = |name: &str| {
+        if name == "original.question" {
+            Ok(v1_bytes.clone())
+        } else {
+            read(name)
+        }
+    };
+    let refused_v1 = fa_verify::cli::run(&argv, &read_v1);
+    assert_eq!(
+        refused_v1.exit, 8,
+        "{}{}",
+        refused_v1.stdout, refused_v1.stderr
+    );
+
+    // Negative: mutated dimension history tail is refused (exit 8).
+    let mut tampered = bundle.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    let read_tampered = |name: &str| {
+        if name == "delivered.fab" {
+            Ok(tampered.clone())
+        } else {
+            read(name)
+        }
+    };
+    let refused_tampered = fa_verify::cli::run(&argv, &read_tampered);
+    assert_eq!(
+        refused_tampered.exit, 8,
+        "{}{}",
+        refused_tampered.stdout, refused_tampered.stderr
+    );
+    Ok(())
+}

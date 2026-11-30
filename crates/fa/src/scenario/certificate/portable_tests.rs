@@ -787,3 +787,710 @@ fn unsupported_assumption_version_and_missing_checkpoint_plan_coverage_refuse() 
         "scenario_profile"
     );
 }
+
+struct DimensionedParts {
+    certificate: Vec<u8>,
+    trunk: Vec<u8>,
+    map: Vec<u8>,
+    documents: Vec<ScenarioDocument>,
+    dimension_history: Vec<u8>,
+}
+
+fn dimensioned_parts(bundle: &[u8]) -> DimensionedParts {
+    let mut r = Reader::new(bundle);
+    assert_eq!(
+        r.bytes(64, "format").unwrap(),
+        fa_notary::scenario::SCENARIO_MATH_BUNDLE_FORMAT
+    );
+    assert_eq!(
+        r.str(64, "method").unwrap(),
+        fa_notary::scenario::NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD
+    );
+    let certificate = r.bytes(64 * 1024 * 1024, "certificate").unwrap().to_vec();
+    let trunk = r.bytes(64 * 1024 * 1024, "trunk").unwrap().to_vec();
+    let map = r.bytes(64 * 1024 * 1024, "map").unwrap().to_vec();
+    let documents = r
+        .list(65_536, "documents", |r| {
+            Ok(ScenarioDocument {
+                oid: Oid(r.fixed("oid")?),
+                kind: r.u8("kind")?,
+                bytes: r.bytes(64 * 1024 * 1024, "bytes")?.to_vec(),
+            })
+        })
+        .unwrap();
+    let dimension_history = r
+        .bytes(64 * 1024 * 1024, "dimension_history")
+        .unwrap()
+        .to_vec();
+    r.finish().unwrap();
+    DimensionedParts {
+        certificate,
+        trunk,
+        map,
+        documents,
+        dimension_history,
+    }
+}
+
+impl DimensionedParts {
+    fn bundle(&self) -> Vec<u8> {
+        fa_notary::scenario::assemble_dimensioned(
+            &self.certificate,
+            &self.trunk,
+            &self.map,
+            &self.documents,
+            &self.dimension_history,
+        )
+        .unwrap()
+        .bytes
+    }
+}
+
+#[test]
+fn portable_scenario_dimensioned_native_diff_rejects_wrong_dimension_history() {
+    let mut f = Fixture::new();
+    let schema_cap = cap(&["schema_change"]);
+    let add_dim = |book: &mut Book,
+                   dimension: &str,
+                   code: &str,
+                   name: &str,
+                   parent: Option<&str>,
+                   valid_from: Option<DateDay>,
+                   valid_to: Option<DateDay>,
+                   key: &str| {
+        book.create_dimension_value(
+            &crate::dimension::DimensionValueSpec {
+                dimension: dimension.into(),
+                code: code.into(),
+                name: name.into(),
+                parent: parent.map(str::to_string),
+                valid_from,
+                valid_to,
+            },
+            PRINCIPAL,
+            key.as_bytes(),
+            &schema_cap,
+        )
+        .unwrap()
+        .unwrap()
+        .value
+        .vid
+    };
+    let ops_vid = add_dim(
+        &mut f.book,
+        "cost_center",
+        "OPS",
+        "Operations",
+        None,
+        None,
+        None,
+        "dim-ops",
+    );
+    let east_vid = add_dim(
+        &mut f.book,
+        "cost_center",
+        "OPS-EAST",
+        "East Operations",
+        Some("OPS"),
+        Some(day(1, 1)),
+        Some(day(2, 1)),
+        "dim-east",
+    );
+    let legacy_vid = add_dim(
+        &mut f.book,
+        "cost_center",
+        "OPS-LEGACY",
+        "Legacy Operations",
+        Some("OPS"),
+        Some(day(1, 1)),
+        None,
+        "dim-legacy",
+    );
+    let alpha_vid = add_dim(
+        &mut f.book,
+        "project",
+        "ALPHA",
+        "Project Alpha",
+        None,
+        None,
+        None,
+        "dim-alpha",
+    );
+    let _beta_vid = add_dim(
+        &mut f.book,
+        "project",
+        "BETA",
+        "Project Beta",
+        None,
+        None,
+        None,
+        "dim-beta",
+    );
+    f.book
+        .close_dimension_value(
+            &crate::dimension::DimensionCloseSpec {
+                dimension: "cost_center".into(),
+                code: "OPS-LEGACY".into(),
+                closed_on: day(1, 10),
+            },
+            PRINCIPAL,
+            b"close-legacy",
+            &schema_cap,
+        )
+        .unwrap()
+        .unwrap();
+    f.book
+        .record_dimension_requirement(
+            &crate::dimension::DimensionRequirementSpec {
+                dimension: "cost_center".into(),
+                account: account_vid(BOOK, "4000"),
+                required: true,
+            },
+            PRINCIPAL,
+            b"req-rev-cc",
+            &schema_cap,
+        )
+        .unwrap()
+        .unwrap();
+    f.book
+        .record_dimension_constraint(
+            &crate::dimension::DimensionConstraintSpec {
+                dimension: "cost_center".into(),
+                account: account_vid(BOOK, "4000"),
+                allowed: Some(vec!["OPS".into(), "OPS-EAST".into()]),
+                forbidden: vec!["OPS-LEGACY".into()],
+            },
+            PRINCIPAL,
+            b"constrain-rev-cc",
+            &schema_cap,
+        )
+        .unwrap()
+        .unwrap();
+    let party_name = f.book.seal_text("Acme Customer").unwrap();
+    f.book
+        .create_party(
+            &fa_model::PartySpec {
+                code: "ACME".into(),
+                kind: fa_model::PartyKind::Customer,
+                name: party_name,
+                identifiers: Vec::new(),
+                external_ids: Vec::new(),
+            },
+            PRINCIPAL,
+            day(1, 1),
+            b"party-acme",
+            &schema_cap,
+        )
+        .unwrap()
+        .unwrap();
+    let acme_vid = fa_model::party_value_vid(BOOK, "ACME");
+
+    // Post a dimensioned trunk entry before the fork so prefix associations are
+    // non-empty and independently verified at fork_at.
+    let mut trunk_dim = f.proposal("trunk-dim", day(1, 8), "1000", "4000", f.usd, 250);
+    trunk_dim.legs[0].dimension_set = vec![(2, ops_vid), (fa_model::PARTY_DIMENSION, acme_vid)];
+    trunk_dim.legs[1].dimension_set = vec![(2, ops_vid), (4, alpha_vid)];
+    f.book
+        .post(PostRequest {
+            proposal: trunk_dim,
+            approvals: Vec::new(),
+            plan_certificate: None,
+            capability: cap(&["post"]),
+        })
+        .unwrap()
+        .unwrap();
+
+    // Fork at current head (before any post-fork dimension mutations).
+    f.open();
+
+    // Plan 1: dimensioned across registered kinds (cost_center, project) + party.
+    let mut plan1 = f.proposal("dim-plan-1", day(1, 15), "1000", "4000", f.usd, 500);
+    plan1.legs[0].dimension_set = vec![(2, east_vid), (fa_model::PARTY_DIMENSION, acme_vid)];
+    plan1.legs[1].dimension_set = vec![(2, east_vid), (4, alpha_vid)];
+    f.book
+        .run_in_scenario(
+            cap(&["post"]),
+            NAME,
+            fa_intents::PostIntent::new(plan1, Vec::new()).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+
+    // Plan 2: dimensioned debit leg, dimensionless credit leg.
+    let mut plan2 = f.proposal("dim-plan-2", day(1, 16), "6000", "1000", f.usd, 120);
+    plan2.legs[0].dimension_set = vec![(2, ops_vid)];
+    f.book
+        .run_in_scenario(
+            cap(&["post"]),
+            NAME,
+            fa_intents::PostIntent::new(plan2, Vec::new()).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+
+    let certified = f.certify(false);
+    let question_bytes = f
+        .book
+        .scenario_math_request_for_diff(&cap(&["read"]), &certified.report)
+        .unwrap()
+        .unwrap();
+    let expected = ScenarioExpectation::decode(&question_bytes).unwrap();
+    assert_eq!(
+        expected.method,
+        crate::NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD
+    );
+    assert_eq!(expected.encode().unwrap(), question_bytes);
+
+    // Mutate trunk dimension history AFTER the fork (before checkpoint): add a
+    // post-fork cost center and close OPS-EAST on Jan 12 (trunk never tagged
+    // OPS-EAST, so trunk close succeeds). Neither change may leak into the
+    // historical fork's verified dimension history.
+    let _post_fork_vid = add_dim(
+        &mut f.book,
+        "cost_center",
+        "POST-FORK",
+        "Post-Fork Cost Center",
+        None,
+        None,
+        None,
+        "dim-post-fork",
+    );
+    f.book
+        .close_dimension_value(
+            &crate::dimension::DimensionCloseSpec {
+                dimension: "cost_center".into(),
+                code: "OPS-EAST".into(),
+                closed_on: day(1, 12),
+            },
+            PRINCIPAL,
+            b"close-east-after-fork",
+            &schema_cap,
+        )
+        .unwrap()
+        .unwrap();
+
+    // Also add a later trunk posting and later scenario Plan after certification.
+    let mut later_trunk = f.proposal("later-trunk", day(1, 18), "1000", "4000", f.usd, 777);
+    later_trunk.legs[1].dimension_set = vec![(2, ops_vid)];
+    f.book
+        .post(PostRequest {
+            proposal: later_trunk,
+            approvals: Vec::new(),
+            plan_certificate: None,
+            capability: cap(&["post"]),
+        })
+        .unwrap()
+        .unwrap();
+    let mut later_plan = f.proposal("later-plan", day(1, 19), "6000", "1000", f.usd, 9);
+    later_plan.legs[0].dimension_set = vec![(2, ops_vid)];
+    f.book
+        .run_in_scenario(
+            cap(&["post"]),
+            NAME,
+            fa_intents::PostIntent::new(later_plan, Vec::new()).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+
+    let produced = f.produce(&certified.certificate);
+    let key = f.book.checkpoint_public_key();
+    let usd = f.usd.0;
+    let plan_records: Vec<u128> = certified
+        .certificate
+        .intents()
+        .iter()
+        .map(|v| v.0)
+        .collect();
+    drop(f);
+
+    // Positive offline verification with zero access to producer book.
+    let replay = verify(&produced, key, &expected, certified.certificate.digest());
+    assert_eq!(
+        replay.method,
+        crate::NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD
+    );
+    assert_eq!(replay.output, certified.certificate.output());
+    assert_eq!(replay.checked_intents, 2);
+    assert_eq!(replay.checked_documents, 2);
+    assert!(replay.dimension_history_digest.is_some());
+    // 5 pre-fork registered values (OPS, OPS-EAST, OPS-LEGACY, ALPHA, BETA) + 1 party (ACME) = 6;
+    // POST-FORK is strictly excluded because it was declared after fork_at.
+    assert_eq!(replay.checked_dimension_values, 6);
+    // The single dimensioned trunk posting had 2 tagged legs.
+    assert_eq!(replay.checked_prefix_dimension_associations, 2);
+    // Plan 1 had 2 tagged legs + Plan 2 had 1 tagged leg = 3 verified Plan leg coordinates.
+    assert_eq!(replay.plan_dimensions.len(), 3);
+    assert_eq!(replay.plan_dimensions[0].plan_record, plan_records[0]);
+    assert_eq!(replay.plan_dimensions[0].leg_ordinal, 0);
+    assert_eq!(replay.plan_dimensions[0].account_code, "1000");
+    assert_eq!(
+        replay.plan_dimensions[0]
+            .dimensions
+            .iter()
+            .map(|t| (
+                t.dimension_id,
+                t.dimension_code.as_str(),
+                t.value_vid,
+                t.value_code.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (2, "cost_center", east_vid.0, "OPS-EAST"),
+            (12, "party", acme_vid.0, "ACME"),
+        ]
+    );
+    assert_eq!(replay.plan_dimensions[1].plan_record, plan_records[0]);
+    assert_eq!(replay.plan_dimensions[1].leg_ordinal, 1);
+    assert_eq!(replay.plan_dimensions[1].account_code, "4000");
+    assert_eq!(
+        replay.plan_dimensions[1]
+            .dimensions
+            .iter()
+            .map(|t| (
+                t.dimension_id,
+                t.dimension_code.as_str(),
+                t.value_vid,
+                t.value_code.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (2, "cost_center", east_vid.0, "OPS-EAST"),
+            (4, "project", alpha_vid.0, "ALPHA"),
+        ]
+    );
+    assert_eq!(replay.plan_dimensions[2].plan_record, plan_records[1]);
+    assert_eq!(replay.plan_dimensions[2].leg_ordinal, 0);
+    assert_eq!(replay.plan_dimensions[2].account_code, "6000");
+    assert_eq!(
+        replay.plan_dimensions[2]
+            .dimensions
+            .iter()
+            .map(|t| (
+                t.dimension_id,
+                t.dimension_code.as_str(),
+                t.value_vid,
+                t.value_code.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        vec![(2, "cost_center", ops_vid.0, "OPS")]
+    );
+    let cash = replay
+        .rows
+        .iter()
+        .find(|row| row.code == "1000" && row.unit == usd)
+        .unwrap();
+    assert_eq!(
+        (
+            cash.trunk_debits,
+            cash.trunk_credits,
+            cash.scenario_debits,
+            cash.scenario_credits,
+            cash.delta
+        ),
+        (1250, 200, 1750, 320, 380)
+    );
+    assert_eq!(replay.scope, "conditional_additive_scenario_math");
+    assert_eq!(replay.historical_admission, "not_judged");
+    assert_eq!(replay.native_marker_membership, "not_judged");
+
+    // Negative 1: v1 request against dimensioned bundle is refused (method mismatch).
+    let v1_question = question(&certified.report);
+    assert_eq!(v1_question.method, crate::NATIVE_ORIGINAL_ADDITIVE_METHOD);
+    assert_eq!(
+        verify_scenario_math_expected(
+            &produced.bundle.bytes,
+            &[key],
+            None,
+            None,
+            &v1_question,
+            Some(certified.certificate.digest()),
+        )
+        .unwrap_err()
+        .predicate,
+        "scenario_profile"
+    );
+
+    // Negative 2: forcing a dimensioned scenario through v1 wire assembly is
+    // still refused by v1 verification (preserves v1 dimensionless boundary).
+    let parsed = dimensioned_parts(&produced.bundle.bytes);
+    let forced_v1 = assemble(
+        &parsed.certificate,
+        &parsed.trunk,
+        &parsed.map,
+        &parsed.documents,
+    )
+    .unwrap();
+    assert_eq!(
+        verify_scenario_math_expected(
+            &forced_v1.bytes,
+            &[key],
+            None,
+            None,
+            &v1_question,
+            Some(certified.certificate.digest()),
+        )
+        .unwrap_err()
+        .predicate,
+        "scenario_profile"
+    );
+
+    // Negative 3: missing dimension_history section in dimensioned bundle is refused.
+    let mut missing_history = fa_model::Writer::new();
+    missing_history
+        .bytes(fa_notary::scenario::SCENARIO_MATH_BUNDLE_FORMAT)
+        .str(fa_notary::scenario::NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD)
+        .bytes(&parsed.certificate)
+        .bytes(&parsed.trunk)
+        .bytes(&parsed.map)
+        .list(&parsed.documents, |w, doc| {
+            w.fixed(&doc.oid.0).u8(doc.kind).bytes(&doc.bytes);
+        });
+    assert_eq!(
+        verify_scenario_math_expected(
+            &missing_history.finish().unwrap(),
+            &[key],
+            None,
+            None,
+            &expected,
+            Some(certified.certificate.digest()),
+        )
+        .unwrap_err()
+        .predicate,
+        "scenario_dimension_history"
+    );
+
+    // Negative 4: substituted / mutated dimension history (wrong VID, wrong
+    // window, or altered prefix/plan association) is refused.
+    let mut mutated_vid = dimensioned_parts(&produced.bundle.bytes);
+    let target_vid = east_vid.0.to_le_bytes();
+    let replacement_vid = legacy_vid.0.to_le_bytes();
+    let pos = mutated_vid
+        .dimension_history
+        .windows(16)
+        .rposition(|w| w == target_vid)
+        .expect("east_vid appears in plan associations");
+    mutated_vid.dimension_history[pos..pos + 16].copy_from_slice(&replacement_vid);
+    assert_eq!(
+        verify_scenario_math_expected(
+            &mutated_vid.bundle(),
+            &[key],
+            None,
+            None,
+            &expected,
+            Some(certified.certificate.digest()),
+        )
+        .unwrap_err()
+        .predicate,
+        "scenario_dimension_history"
+    );
+
+    // Negative 5: altered header / empty dimension history is refused.
+    let mut bad_header = dimensioned_parts(&produced.bundle.bytes);
+    bad_header.dimension_history[0] ^= 1;
+    let mut bad_bundle = fa_model::Writer::new();
+    bad_bundle
+        .bytes(fa_notary::scenario::SCENARIO_MATH_BUNDLE_FORMAT)
+        .str(fa_notary::scenario::NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD)
+        .bytes(&bad_header.certificate)
+        .bytes(&bad_header.trunk)
+        .bytes(&bad_header.map)
+        .list(&bad_header.documents, |w, doc| {
+            w.fixed(&doc.oid.0).u8(doc.kind).bytes(&doc.bytes);
+        })
+        .bytes(&bad_header.dimension_history);
+    assert_eq!(
+        verify_scenario_math_expected(
+            &bad_bundle.finish().unwrap(),
+            &[key],
+            None,
+            None,
+            &expected,
+            Some(certified.certificate.digest()),
+        )
+        .unwrap_err()
+        .predicate,
+        "scenario_dimension_history"
+    );
+
+    // Negative 6: substituted fork_at inside dimension history is refused.
+    let mut wrong_fork = dimensioned_parts(&produced.bundle.bytes);
+    let fork_offset = fa_notary::scenario::SCENARIO_DIMENSION_HISTORY_FORMAT.len() + 16;
+    wrong_fork.dimension_history[fork_offset] ^= 1;
+    assert_eq!(
+        verify_scenario_math_expected(
+            &wrong_fork.bundle(),
+            &[key],
+            None,
+            None,
+            &expected,
+            Some(certified.certificate.digest()),
+        )
+        .unwrap_err()
+        .predicate,
+        "scenario_dimension_history"
+    );
+}
+
+#[test]
+fn legal_entity_dimensioned_scenario_refuses_until_genesis_spec_is_authenticated() {
+    let units = UnitRegistry::embedded().unwrap();
+    let usd = units.lookup("USD").unwrap();
+    let mut book = Book::create_memory(
+        BookKeys::for_development(0x6b),
+        BookSpec {
+            book_id: BOOK,
+            name: "Multi-entity scenario refusal".into(),
+            base_unit: usd,
+            calendar: FiscalCalendar::monthly("scenario-math", 1, 0).unwrap(),
+            time_zone_policy: None,
+            entities: vec![
+                fa_journal::LegalEntitySpec {
+                    code: "US".into(),
+                    name: "US Corp".into(),
+                    functional_unit: usd,
+                },
+                fa_journal::LegalEntitySpec {
+                    code: "EU".into(),
+                    name: "EU GmbH".into(),
+                    functional_unit: usd,
+                },
+            ],
+            opening_date: None,
+        },
+        Entropy::deterministic(107),
+    )
+    .unwrap();
+    let accounts: Vec<_> = [("1000", 1), ("4000", 4)]
+        .into_iter()
+        .map(|(code, kind)| AccountSpec {
+            code: code.into(),
+            name: format!("Account {code}"),
+            account_type: kind,
+            normal_balance: u8::from(kind == 4),
+            is_leaf: true,
+            unit_policy: UnitPolicy::AnyCurrency,
+            parent_code: None,
+            limit: None,
+        })
+        .collect();
+    book.install_chart(
+        &accounts,
+        PRINCIPAL,
+        day(1, 1),
+        b"chart",
+        &cap(&["schema_change"]),
+    )
+    .unwrap()
+    .unwrap();
+    book.create_periods(2026, PRINCIPAL, &cap(&["schema_change"]))
+        .unwrap()
+        .unwrap();
+    book.transition_period(
+        JAN,
+        PeriodTransition::Open,
+        PRINCIPAL,
+        1,
+        b"jan",
+        &cap(&["close"]),
+    )
+    .unwrap()
+    .unwrap();
+    let evidence = Document {
+        book_id: BOOK,
+        kind: 1,
+        mime: "text/plain".into(),
+        grade: 3,
+        retrieved_by: PRINCIPAL,
+        bytes: b"Multi-entity evidence".to_vec(),
+    };
+    book.add_document(&evidence).unwrap().unwrap();
+    let us = fa_model::entity_value_vid(BOOK, "US");
+    let mut legs = vec![
+        LegPayload::simple(
+            Side::Debit,
+            account_vid(BOOK, "1000"),
+            Amount::new(usd, 100),
+        ),
+        LegPayload::simple(
+            Side::Credit,
+            account_vid(BOOK, "4000"),
+            Amount::new(usd, 100),
+        ),
+    ];
+    for leg in &mut legs {
+        leg.dimension_set = vec![(fa_model::LEGAL_ENTITY_DIMENSION, us)];
+    }
+    let proposal = EntryPayload {
+        schema_minor: 0,
+        book_id: BOOK,
+        branch_id: Id128::TRUNK,
+        class: EntryClass::ORIGINAL,
+        effective_date: day(1, 15),
+        document_date: None,
+        description: book.seal_text("Entity plan").unwrap(),
+        effective_period: None,
+        unit_totals: EntryPayload::fold_unit_totals(&legs).unwrap(),
+        legs,
+        control: None,
+        base_totals: None,
+        idempotency_key: b"entity-plan".to_vec(),
+        origin: EntryOrigin::Intent {
+            intent_oid: Oid([0x6b; 32]),
+            intent_kind: 1,
+        },
+        principal_ref: PRINCIPAL,
+        session_ref: None,
+        evidence: vec![evidence.evidence_ref(1)],
+        supersession: Vec::new(),
+        pending: None,
+        external_ids: Vec::new(),
+        tags: Vec::new(),
+        extensions: Vec::new(),
+    };
+    book.open_scenario(
+        cap(&["post"]),
+        NAME,
+        ScenarioFork {
+            at: None,
+            from: Some(day(1, 10)),
+            assumptions: vec![evidence.oid()],
+        },
+        day(1, 10),
+        "Entity scenario",
+    )
+    .unwrap()
+    .unwrap();
+    book.run_in_scenario(
+        cap(&["post"]),
+        NAME,
+        fa_intents::PostIntent::new(proposal, Vec::new()).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    let certified = book
+        .certify_scenario_diff(
+            PRINCIPAL,
+            &cap(&["read", "produce"]),
+            NAME,
+            &[JAN.to_string()],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    book.checkpoint(PRINCIPAL, &cap(&["read", "produce", "witness"]))
+        .unwrap()
+        .unwrap();
+    let refusal = book
+        .produce_scenario_math_bundle(
+            PRINCIPAL,
+            &cap(&["read", "produce"]),
+            None,
+            &certified.certificate,
+        )
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        refusal.message.contains("legal-entity dimensions"),
+        "{refusal:?}"
+    );
+}

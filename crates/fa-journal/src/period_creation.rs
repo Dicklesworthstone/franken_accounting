@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use fa_model::symbols::{label, property, relation};
 use fa_model::{
     ControlKind, ControlPayload, Entry, EntryClass, EntryOrigin, EntryPayload, Erasable, Id128,
-    Reader, Writer, domain_digest, entry_mirrors,
+    Reader, Writer, domain_digest, entry_mirrors, period_vid,
 };
 use fa_policy::{Capability, Intent, Party, Reach};
 use fa_time::{DateDay, PeriodDef, PeriodKind, PeriodState};
@@ -22,11 +22,56 @@ use crate::genesis::{BookContext, BookSpec, list_accounts};
 use crate::limit::{LimitCell, LimitScope, period_cell_vid};
 use crate::policy;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{book_root, bytes, edge_id, kind_tag, scalar_bytes, scalar_text};
+use crate::rows::{PeriodRow, book_root, bytes, edge_id, kind_tag, scalar_bytes, scalar_text};
 
 /// Additive SchemaChange subkind; independent of the ControlPayload tag.
 pub const SCHEMA_CHANGE_CREATE_PERIODS: u16 = 13;
 pub(crate) const DOMAIN: &[u8; 21] = b"fa:period-creation:v1";
+
+/// Read an installed period at an admitted prefix and verify its immutable
+/// coordinates before using its date bounds to select source records.
+pub(crate) fn canonical_period_at<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    code: &str,
+    at: CommitSeq,
+) -> Result<Option<PeriodRow>, KernelError> {
+    let id = period_vid(&book.calendar.id, code);
+    let Some(row) = db.vertex_at(id, at)? else {
+        return Ok(None);
+    };
+    let period = PeriodRow::decode(&row)?;
+    if !row.labels.contains(&label::PERIOD)
+        || period.vid != id
+        || period.calendar_id != book.calendar.id
+        || period.code != code
+        || period.start >= period.end
+    {
+        return Err(corrupt("period differs from its native identity or bounds"));
+    }
+    let spec = crate::genesis::read_book_spec_at(db, at)?
+        .filter(|spec| spec.book_id == book.book_id && spec.calendar == book.calendar)
+        .ok_or_else(|| corrupt("book context disagrees with the selected root"))?;
+    let creation = PeriodCreation::from_spec(&spec, period.fiscal_year)?;
+    let Some((definition, _)) = creation
+        .periods
+        .iter()
+        .find(|(definition, _)| definition.code == code)
+    else {
+        return Err(corrupt("period is absent from its canonical fiscal year"));
+    };
+    if period.fiscal_year != definition.fiscal_year
+        || period.ordinal != definition.ordinal
+        || period.kind != definition.kind
+        || period.start != definition.start
+        || period.end != definition.end
+    {
+        return Err(corrupt(
+            "period differs from its canonical birth definition",
+        ));
+    }
+    Ok(Some(period))
+}
 
 /// Canonical birth facts, before any subsequent period transition.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1,8 +1,7 @@
 //! A close prerequisite derived exclusively from native reconciliation history.
 
 use asupersync::fs::Vfs;
-use fa_model::symbols::label;
-use fa_model::{Oid, Writer, domain_digest, period_vid};
+use fa_model::{Oid, Writer, domain_digest};
 use fa_money::UnitId;
 use fa_policy::Capability;
 use fa_time::DateDay;
@@ -109,47 +108,12 @@ pub(super) fn period_at<V: Vfs + Clone>(
             "the bank verification selects an unavailable recorded prefix",
         )));
     }
-    let period_id = period_vid(&book.calendar.id, period_code);
-    let Some(row) = db.vertex_at(period_id, at)? else {
+    let Some(period) = crate::period_creation::canonical_period_at(db, book, period_code, at)?
+    else {
         return Ok(Err(unavailable(
             "the bank verification's close period does not exist at this prefix",
         )));
     };
-    let period = PeriodRow::decode(&row)?;
-    if !row.labels.contains(&label::PERIOD)
-        || period.vid != period_id
-        || period.calendar_id != book.calendar.id
-        || period.code != period_code
-        || period.start >= period.end
-    {
-        return Err(super::corrupt(
-            "bank verification period differs from its native identity or bounds",
-        ));
-    }
-    let spec = crate::fx::book_spec_at(db, book, at)?;
-    let creation = crate::period_creation::PeriodCreation::from_spec(&spec, period.fiscal_year)?;
-    let Some((definition, _)) = creation
-        .periods
-        .iter()
-        .find(|(definition, _)| definition.code == period_code)
-    else {
-        return Err(super::corrupt(
-            "bank verification period is absent from its canonical fiscal year",
-        ));
-    };
-    // Period vertices are projections. An altered scalar end must not turn
-    // a partial-period statement into a complete close. Reproduce the original
-    // birth definition, including the legitimate pre-opening Historical kind.
-    if period.fiscal_year != definition.fiscal_year
-        || period.ordinal != definition.ordinal
-        || period.kind != definition.kind
-        || period.start != definition.start
-        || period.end != definition.end
-    {
-        return Err(super::corrupt(
-            "bank verification period differs from its canonical birth definition",
-        ));
-    }
     Ok(Ok(period))
 }
 

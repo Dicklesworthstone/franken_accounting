@@ -185,7 +185,14 @@ pub(crate) fn root_row<V: asupersync::fs::Vfs + Clone>(
 pub fn latest_tick<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
 ) -> Result<Option<Tick>, KernelError> {
-    match root_row(db, None)? {
+    latest_tick_at(db, None)
+}
+
+pub(crate) fn latest_tick_at<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    at: Option<CommitSeq>,
+) -> Result<Option<Tick>, KernelError> {
+    match root_row(db, at)? {
         Some(row) => Tick::from_scalar(prop(&row, property::LATEST_TICK)),
         None => Err(KernelError::Corrupt("no book root".into())),
     }

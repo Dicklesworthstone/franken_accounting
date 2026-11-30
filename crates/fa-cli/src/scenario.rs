@@ -541,7 +541,8 @@ fn diff(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let artifact = fa::ReportArtifact::try_from(&certified.certificate)?;
     let bytes = artifact.canonical_bytes()?;
     let question = request_output
-        .map(|_| fa::scenario_math_request(book.context().book_id, &certified.report))
+        .map(|_| book.scenario_math_request_for_diff(&cap, &certified.report))
+        .transpose()?
         .transpose()?;
     let retained = book.retain_scenario_diff(who, &cap, &certified.certificate)??;
     if let (Some(path), Some(question)) = (request_output, question.as_deref()) {

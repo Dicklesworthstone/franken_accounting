@@ -9,6 +9,7 @@ use fa_journal::{DocumentRead, Refusal, exit};
 use fa_model::{EntryClass, EntryOrigin, Oid};
 use fa_notary::scenario::{
     MAX_SCENARIO_DOCUMENTS, MAX_SCENARIO_MATH_BYTES, ScenarioDocument, assemble,
+    assemble_dimensioned,
 };
 use fa_policy::Capability;
 use fgdb_types::{CommitSeq, VId};
@@ -17,13 +18,28 @@ use super::{SCENARIO_DIFF_CERTIFICATE_FORMAT, ScenarioDiffCertificate, certifica
 use crate::{Book, BookError, Outcome, ProducedBundle};
 
 /// Export the recipient's question alongside a native diff, before delivery of
-/// its proof. This is not a claim that the selected intents fit the portable
-/// profile; production and verification separately enforce that profile.
+/// its proof, using `native-original-additive:v1`. This is not a claim that the
+/// selected intents fit the portable profile; production and verification
+/// separately enforce that profile.
 pub fn scenario_math_request(
     book_id: fa_model::Id128,
     diff: &super::ScenarioDiff,
 ) -> Result<Vec<u8>, Refusal> {
-    if diff.name.is_empty()
+    scenario_math_request_for_method(book_id, diff, super::NATIVE_ORIGINAL_ADDITIVE_METHOD)
+}
+
+/// Export the recipient's question alongside a native diff for an explicit
+/// supported scenario mathematical profile (`native-original-additive:v1` or
+/// `native-original-additive-dimensioned:v1`).
+pub fn scenario_math_request_for_method(
+    book_id: fa_model::Id128,
+    diff: &super::ScenarioDiff,
+    method: &str,
+) -> Result<Vec<u8>, Refusal> {
+    let supported = method == super::NATIVE_ORIGINAL_ADDITIVE_METHOD
+        || method == super::NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD;
+    if !supported
+        || diff.name.is_empty()
         || diff.name.len() > 128
         || diff.fork_at.0 == 0
         || diff.periods.is_empty()
@@ -35,12 +51,12 @@ pub fn scenario_math_request(
         || diff.intents > fa_model::limits::MAX_BATCH_ENTRIES
     {
         return Err(refused(
-            "scenario request must name canonical, bounded periods and assumptions",
+            "scenario request must name a supported method and canonical, bounded periods and assumptions",
         ));
     }
     let mut w = fa_model::Writer::new();
     w.bytes(b"fa:scenario-math-request:v1")
-        .str(super::NATIVE_ORIGINAL_ADDITIVE_METHOD)
+        .str(method)
         .fixed(&book_id.0)
         .str(&diff.name)
         .u64(diff.fork_at.0)
@@ -65,7 +81,7 @@ pub(crate) fn refused(message: impl Into<String>) -> Refusal {
         exit::REFUSAL,
         message,
         "plan §13.3 / §15.2 (conditional additive scenario mathematics)",
-        "use a v2 scenario certificate with native, dimensionless Original PostEntry assumptions; retain complete evidence and a checkpoint covering its Open and selected Plans; use native replay for other scenarios",
+        "use a v2 scenario certificate with native Original PostEntry assumptions (dimensionless for v1, or registered/party dimensions at the fork for native-original-additive-dimensioned:v1); retain complete evidence and a checkpoint covering its Open and selected Plans; use native replay for other scenarios",
     )
 }
 
@@ -101,6 +117,42 @@ impl PreparedScenarioMath {
 }
 
 impl Book {
+    /// Export the recipient's canonical question for a certified diff,
+    /// selecting `native-original-additive:v1` when all selected Plans are
+    /// dimensionless and `native-original-additive-dimensioned:v1` when any
+    /// selected Plan leg carries a dimension tag.
+    pub fn scenario_math_request_for_diff(
+        &self,
+        capability: &Capability,
+        diff: &super::ScenarioDiff,
+    ) -> Outcome<Vec<u8>> {
+        let view = match self.scenario_for_read(capability, &diff.name)? {
+            Ok(view) => view,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if view.intents.len() < diff.intents {
+            return Ok(Err(refused("selected scenario Plan prefix is unavailable")));
+        }
+        let dimensioned = view.intents.iter().take(diff.intents).any(|planned| {
+            planned
+                .intent
+                .proposal()
+                .legs
+                .iter()
+                .any(|leg| !leg.dimension_set.is_empty())
+        });
+        let method = if dimensioned {
+            super::NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD
+        } else {
+            super::NATIVE_ORIGINAL_ADDITIVE_METHOD
+        };
+        Ok(scenario_math_request_for_method(
+            self.context().book_id,
+            diff,
+            method,
+        ))
+    }
+
     /// Export conditional additive scenario mathematics for an outsider.
     ///
     /// The original certificate is replayed under every native posting law.
@@ -110,10 +162,12 @@ impl Book {
     /// effects, never trunk members. Historical planner admission and native
     /// SeqMap marker membership remain explicitly unjudged.
     ///
-    /// The bounded profile accepts only dimensionless native Original entries
-    /// without approvals, controls, pending state, settlements, extensions or
-    /// base valuation. A checkpoint must cover the Open and selected Plans,
-    /// even for an empty diff. Returns None only for an unavailable checkpoint.
+    /// Dimensionless scenarios emit `native-original-additive:v1` unchanged.
+    /// Scenarios whose selected Plans carry registered (`2..=9`) or party
+    /// (`12`) dimensions emit `native-original-additive-dimensioned:v1` with
+    /// the complete canonical fork dimension definitions and prefix/plan
+    /// associations. A checkpoint must cover the Open and selected Plans, even
+    /// for an empty diff. Returns None only for an unavailable checkpoint.
     pub fn produce_scenario_math_bundle(
         &mut self,
         principal: VId,
@@ -136,6 +190,19 @@ impl Book {
         if view.intents.len() < through {
             return Ok(Err(refused("selected scenario Plan prefix is unavailable")));
         }
+        let dimensioned = view.intents.iter().take(through).any(|planned| {
+            planned
+                .intent
+                .proposal()
+                .legs
+                .iter()
+                .any(|leg| !leg.dimension_set.is_empty())
+        });
+        let method_name = if dimensioned {
+            super::NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD
+        } else {
+            super::NATIVE_ORIGINAL_ADDITIVE_METHOD
+        };
         let mut document_oids: BTreeSet<Oid> = view.assumptions.iter().copied().collect();
         for planned in view.intents.iter().take(through) {
             let p = planned.intent.proposal();
@@ -154,13 +221,13 @@ impl Book {
                     .any(|total| total.debits != total.credits)
                 || p.legs.iter().any(|leg| {
                     leg.base_amount.is_some()
-                        || !leg.dimension_set.is_empty()
+                        || (!dimensioned && !leg.dimension_set.is_empty())
                         || !leg.settles.is_empty()
                 })
             {
-                return Ok(Err(refused(
-                    "a selected Plan is outside native-original-additive:v1",
-                )));
+                return Ok(Err(refused(format!(
+                    "a selected Plan is outside {method_name}"
+                ))));
             }
             document_oids.extend(p.evidence.iter().map(|evidence| evidence.document_oid));
             if document_oids.len() > MAX_SCENARIO_DOCUMENTS {
@@ -169,6 +236,20 @@ impl Book {
                 )));
             }
         }
+        let dimension_history = if dimensioned {
+            let history = match self
+                .scenario_dimension_history_at(source.trunk().known_at, &view.intents[..through])?
+            {
+                Ok(history) => history,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            match history.encode() {
+                Ok(bytes) => Some(bytes),
+                Err(refusal) => return Ok(Err(refusal)),
+            }
+        } else {
+            None
+        };
         let report = match self.replay_scenario_diff(principal, capability, source)? {
             Ok(report) => report,
             Err(refusal) => return Ok(Err(refusal)),
@@ -215,7 +296,8 @@ impl Book {
             .len()
             .saturating_add(raw.len())
             .saturating_add(map.len())
-            .saturating_add(128);
+            .saturating_add(dimension_history.as_deref().map_or(0, <[u8]>::len))
+            .saturating_add(192);
         if content_bytes > MAX_SCENARIO_MATH_BYTES {
             return Ok(Err(refused("scenario mathematical closure exceeds 64 MiB")));
         }
@@ -248,9 +330,21 @@ impl Book {
                 Err(refusal) => return Ok(Err(refusal)),
             }
         }
-        produced.bundle = match assemble(&raw, &produced.bundle.bytes, &map, &documents) {
-            Ok(bundle) => bundle,
-            Err(refusal) => return Ok(Err(refusal)),
+        produced.bundle = match dimension_history.as_deref() {
+            Some(history_bytes) => match assemble_dimensioned(
+                &raw,
+                &produced.bundle.bytes,
+                &map,
+                &documents,
+                history_bytes,
+            ) {
+                Ok(bundle) => bundle,
+                Err(refusal) => return Ok(Err(refusal)),
+            },
+            None => match assemble(&raw, &produced.bundle.bytes, &map, &documents) {
+                Ok(bundle) => bundle,
+                Err(refusal) => return Ok(Err(refusal)),
+            },
         };
         produced.documents = document_oids.into_iter().collect();
         self.finish_scenario_math_bundle(principal, capability, PreparedScenarioMath { produced })
