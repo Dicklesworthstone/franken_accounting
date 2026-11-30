@@ -788,9 +788,11 @@ fn metamorphic_scratch_replay_preserves_folds_and_reports() {
                 .expect("post ok");
         }
 
+        let replay_reader = Capability::embedded(VId(1), &["read"]).unwrap();
         let (scratch, map) = f
             .book
             .replay_into_scratch(
+                &replay_reader,
                 None,
                 BookKeys::for_development(0x74),
                 Entropy::deterministic(seed ^ 0x9999),
@@ -800,7 +802,7 @@ fn metamorphic_scratch_replay_preserves_folds_and_reports() {
 
         let verified = f
             .book
-            .verify_replay(&scratch, &map)
+            .verify_replay(&replay_reader, &scratch, &map)
             .expect("verify_replay io")
             .expect("verify_replay ok");
         assert!(

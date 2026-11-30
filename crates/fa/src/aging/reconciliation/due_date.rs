@@ -376,6 +376,15 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(head) => head,
             Err(refusal) => return Ok(Err(refusal)),
         };
+        self.reconcile_due_date_aging_admitted(cx, head, request)
+    }
+
+    pub(crate) fn reconcile_due_date_aging_admitted(
+        &self,
+        cx: &PurposeContexts,
+        head: CommitSeq,
+        request: &AgingReconciliationRequest,
+    ) -> Outcome<DueDateAgingReconciliation> {
         let request = match fixed_request(request, head) {
             Ok(request) => request,
             Err(refusal) => return Ok(Err(refusal)),

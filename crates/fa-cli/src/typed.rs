@@ -25,8 +25,9 @@
 //! numbers its invoices and payments, a vendor its bills and a customer its
 //! payment references, so a bill's or receipt's key also names the party
 //! (`bill:[<entity>:]<party>:<number>`), and every key names the legal
-//! entity when one is given. Keys are per principal (the kernel's
-//! idempotency law), so a retry by the same principal is the recorded entry.
+//! entity when one is given. Oversized keys encode a digest of these
+//! fields. Keys are per principal (the kernel's idempotency law), so a
+//! retry by the same principal is the recorded entry.
 
 use crate::args::Args;
 use crate::cli::{Ctx, Fail, post_document, usage};
@@ -579,14 +580,29 @@ fn is_zero(amount: &str) -> bool {
 /// The default idempotency key of a typed document: its kind, the legal
 /// entity when given, the party when the number is the party's own (a
 /// vendor's bill number, a customer's payment reference, unique only to
-/// that party), and the number.
+/// that party), and the number. Keep fitting keys stable for historical
+/// retries. Oversized keys use a digest of the same scoped identity.
 fn default_key(verb: &str, entity: Option<&str>, party: Option<&str>, number: &str) -> String {
     let mut key = verb.to_string();
     for part in [entity, party, Some(number)].into_iter().flatten() {
         key.push(':');
         key.push_str(part);
     }
-    key
+    if key.len() <= fa_model::limits::MAX_IDEMPOTENCY_KEY_BYTES {
+        return key;
+    }
+    let present = [u8::from(entity.is_some()), u8::from(party.is_some())];
+    let digest = fa_model::domain_digest(
+        b"fa:typed-posting-key:v1",
+        &[
+            verb.as_bytes(),
+            &present,
+            entity.unwrap_or_default().as_bytes(),
+            party.unwrap_or_default().as_bytes(),
+            number.as_bytes(),
+        ],
+    );
+    crate::cli::hex(&digest)
 }
 
 fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
@@ -1105,7 +1121,15 @@ fn resolve_reserve(ctx: &mut Ctx<'_>, args: &Args, posts: bool) -> Result<(), Fa
         match (amount, proportion, law) {
             (Some(amount), None, None) if !amount.is_empty() => {
                 fields.push(("amount", s(amount)));
-                format!("post-reserve:{hold}:{amount}")
+                let key = format!("post-reserve:{hold}:{amount}");
+                if key.len() <= fa_model::limits::MAX_IDEMPOTENCY_KEY_BYTES {
+                    key
+                } else {
+                    // Keep existing readable keys. A hold has one resolution,
+                    // and the canonical proposal binds the exact posted amount.
+                    let vid = crate::cli::parse_vid(&hold, "resolves")?;
+                    format!("post-reserve:{:032x}:amount", vid.0)
+                }
             }
             (None, Some(rate), Some(law)) if !rate.is_empty() && !law.is_empty() => {
                 fields.push(("proportion", obj(vec![("law", s(law)), ("rate", s(rate))])));
@@ -1265,6 +1289,34 @@ mod tests {
         assert_ne!(
             default_key("invoice", None, None, "1"),
             default_key("payment", None, None, "1")
+        );
+    }
+
+    #[test]
+    fn long_default_keys_preserve_scope_and_field_boundaries() {
+        let number = "BANK:".to_owned() + &"X".repeat(72);
+        let key = default_key("receipt", Some("EU"), Some("C-17"), &number);
+        assert_eq!(key.len(), fa_model::limits::MAX_IDEMPOTENCY_KEY_BYTES);
+        assert_eq!(
+            key,
+            default_key("receipt", Some("EU"), Some("C-17"), &number)
+        );
+        for (verb, entity, party, number) in [
+            ("bill", Some("EU"), Some("C-17"), number.as_str()),
+            ("receipt", Some("US"), Some("C-17"), number.as_str()),
+            ("receipt", Some("EU"), Some("C-18"), number.as_str()),
+            ("receipt", None, Some("C-17"), number.as_str()),
+        ] {
+            assert_ne!(key, default_key(verb, entity, party, number));
+        }
+        assert_ne!(
+            default_key("receipt", Some("EU:WEST"), Some("C-17"), &number),
+            default_key("receipt", Some("EU"), Some("WEST:C-17"), &number),
+            "the scope fields have independent boundaries"
+        );
+        assert_ne!(
+            key,
+            default_key("receipt", Some("EU"), Some("C-17"), &format!("{number}0"))
         );
     }
 }

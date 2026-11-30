@@ -14,7 +14,7 @@
 #   --system           Install to /usr/local/bin (requires sudo)
 #   --from-source      Build from local source or git checkout
 #   --verify           Repeat all four executable probes after installation
-#   --offline          Install from pre-downloaded archive via --artifact-dir
+#   --offline          Use local artifacts or cached dependencies with --from-source
 #   --artifact-dir DIR Directory containing release binaries and SHA256SUMS
 #   --no-verify        Skip SHA256SUMS verification (NOT recommended)
 #   --quiet, -q        Suppress non-error output
@@ -181,7 +181,11 @@ elif [ "$FROM_SOURCE" -eq 1 ]; then
   log "building fa, fad, fa-mcp, and fa-verify from source at $ROOT"
   (
     cd "$ROOT" || exit 1
-    cargo build --release --locked --bins --message-format=json-render-diagnostics
+    build_args=(build --release --locked --bins --message-format=json-render-diagnostics)
+    if [ "$OFFLINE" -eq 1 ]; then
+      build_args+=(--offline)
+    fi
+    cargo "${build_args[@]}"
   ) >"$WORK/cargo-build.jsonl"
   # Cargo reports the executable selected by THIS invocation, including fresh
   # cache hits, configured targets and CARGO_TARGET_DIR. Never guess a path or

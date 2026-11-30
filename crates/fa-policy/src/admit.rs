@@ -300,26 +300,7 @@ fn reach_coordinates(
         };
         return Err(out_of_scope("branch", value));
     }
-    if let Some(pin) = cap.known_at_pin() {
-        match r.observes {
-            Observes::Head => {
-                return Err(out_of_scope(
-                    "known_at",
-                    format!(
-                        "an act at the book head (the token is pinned at known-at <= {})",
-                        pin.0
-                    ),
-                ));
-            }
-            Observes::At(seq) if seq > pin => {
-                return Err(out_of_scope(
-                    "known_at",
-                    format!("known-at {} (the token is pinned at <= {})", seq.0, pin.0),
-                ));
-            }
-            Observes::At(_) => {}
-        }
-    }
+    reach_recorded(cap, r.observes)?;
     if let Some(held) = cap.periods() {
         let Some(codes) = r.periods else {
             return Err(out_of_scope("periods", "every period of the book".into()));
@@ -367,6 +348,28 @@ fn reach_coordinates(
         }
     }
     Ok(())
+}
+
+/// Check the recorded selector before resolving HEAD to a sequence. The
+/// caller still has to admit the operation and its remaining reach caveats.
+pub fn reach_recorded(cap: &Capability, observes: Observes) -> Result<(), Denial> {
+    let Some(pin) = cap.known_at_pin() else {
+        return Ok(());
+    };
+    match observes {
+        Observes::Head => Err(out_of_scope(
+            "known_at",
+            format!(
+                "an act at the book head (the token is pinned at <= {})",
+                pin.0
+            ),
+        )),
+        Observes::At(seq) if seq > pin => Err(out_of_scope(
+            "known_at",
+            format!("known-at {} (the token is pinned at <= {})", seq.0, pin.0),
+        )),
+        Observes::At(_) => Ok(()),
+    }
 }
 
 /// Admit a read before any storage observation: the capability belongs to
@@ -424,15 +427,7 @@ pub fn admit_draft_container(
             format!("branch {}", draft_branch.to_hex()),
         ));
     }
-    if let Some(pin) = cap.known_at_pin() {
-        return Err(out_of_scope(
-            "known_at",
-            format!(
-                "an act at the book head (the token is pinned at known-at <= {})",
-                pin.0
-            ),
-        ));
-    }
+    reach_recorded(cap, Observes::Head)?;
     if cap.branch() == Some(draft_branch) {
         return Ok(());
     }

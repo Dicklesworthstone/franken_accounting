@@ -1,21 +1,23 @@
-//! End-to-end proportional hold posting through the public binary.
+//! End-to-end hold posting through the public binary.
 use super::*;
+
+fn run_reservation_step(book: &Path, step: &str, args: &[&str]) -> (i32, String, String) {
+    let (code, out, err) = fa(Some(book), args);
+    let envelope = json::parse(out.lines().last().unwrap_or_default()).unwrap_or(Json::Null);
+    let known_at = envelope.get("coordinate").and_then(|c| c.get("known_at"));
+    eprintln!(
+        "{step}: argv={args:?} exit={code} event={:?} refusal={:?} known_at={known_at:?}",
+        field(&out, "event"),
+        field(&out, "code"),
+    );
+    (code, out, err)
+}
 
 #[test]
 fn post_reserve_proportion_derives_a_multi_unit_hold_and_commits_its_plan() -> std::io::Result<()> {
     let dir = tmp("proportional-reserve")?;
     let book = dir.join("book");
-    let run = |step: &str, args: &[&str]| {
-        let (code, out, err) = fa(Some(&book), args);
-        let envelope = json::parse(out.lines().last().unwrap_or_default()).unwrap_or(Json::Null);
-        let known_at = envelope.get("coordinate").and_then(|c| c.get("known_at"));
-        eprintln!(
-            "{step}: argv={args:?} exit={code} event={:?} refusal={:?} known_at={known_at:?}",
-            field(&out, "event"),
-            field(&out, "code"),
-        );
-        (code, out, err)
-    };
+    let run = |step: &str, args: &[&str]| run_reservation_step(&book, step, args);
     let ok = |step: &str, args: &[&str]| {
         let (code, out, err) = run(step, args);
         assert_eq!(code, 0, "{step}: argv={args:?}\nstdout={out}\nstderr={err}");
@@ -306,5 +308,192 @@ fn post_reserve_proportion_derives_a_multi_unit_hold_and_commits_its_plan() -> s
         negative_head,
         "an original hold resolves only once"
     );
+    Ok(())
+}
+
+#[test]
+fn post_reserve_amount_posts_a_scalar_partial() -> std::io::Result<()> {
+    let dir = tmp("scalar-reserve-settlement")?;
+    let book = dir.join("book");
+    let run = |step: &str, args: &[&str]| run_reservation_step(&book, step, args);
+    let ok = |step: &str, args: &[&str]| {
+        let (code, out, err) = run(step, args);
+        assert_eq!(code, 0, "{step}: argv={args:?}\nstdout={out}\nstderr={err}");
+        out
+    };
+    ok(
+        "create",
+        &["book", "create", "--name", "Held Receivable", "--json"],
+    );
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"1200","name":"Receivables","type":"Asset","unit":"USD"},{"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"}]}"#,
+    );
+    ok("chart", &["chart", "import", &chart, "--json"]);
+    ok(
+        "calendar",
+        &["period", "create", "--fiscal-year", "2026", "--json"],
+    );
+    ok("open", &["period", "open", "FY2026-P03", "--json"]);
+    let party = write(
+        &dir,
+        "customer.json",
+        r#"{"code":"C-17","kind":"Customer","name":"Example Customer"}"#,
+    );
+    ok("customer", &["party", "add", &party, "--json"]);
+    let evidence = source_doc(&dir, &book);
+    let intent = write(
+        &dir,
+        "hold.json",
+        r#"{"effective_date":"2026-03-10","idempotency_key":"held-receivable","legs":[{"side":"debit","account":"1200","amount":"90000000000000.00 USD","party":"C-17"},{"side":"credit","account":"4000","amount":"90000000000000.00 USD"}]}"#,
+    );
+    let reserved = ok(
+        "reserve",
+        &[
+            "reserve",
+            "--intent",
+            &intent,
+            "--evidence",
+            &evidence,
+            "--json",
+        ],
+    );
+    let hold = field(&reserved, "vid").expect("held entry");
+    let frontier = || {
+        let out = ok("frontier", &["book", "info", "--json"]);
+        json::parse(out.trim())
+            .unwrap()
+            .get("coordinate")
+            .and_then(|coordinate| coordinate.get("known_at"))
+            .cloned()
+            .expect("journal frontier")
+    };
+    let receipt = |step, reference, entry, amount| {
+        run(
+            step,
+            &[
+                "receipt",
+                "--party",
+                "C-17",
+                "--number",
+                reference,
+                "--date",
+                "2026-03-21",
+                "--cash",
+                "1000",
+                "--receivable",
+                "1200",
+                "--amount",
+                amount,
+                "--applies",
+                entry,
+                "--evidence",
+                &evidence,
+                "--json",
+            ],
+        )
+    };
+    let before = frontier();
+    let (code, out, err) = receipt("apply to hold", "HELD", hold, "1.00 USD");
+    assert_eq!(code, 3, "{out}\n{err}");
+    assert_eq!(field(&out, "code"), Some("FA-REF-070"), "{out}");
+    assert_eq!(frontier(), before);
+
+    let amount = "75000000000000.00 USD";
+    assert!(
+        format!("post-reserve:{hold}:{amount}").len() > fa_model::limits::MAX_IDEMPOTENCY_KEY_BYTES
+    );
+    let resolve = [
+        "post-reserve",
+        hold,
+        "--date",
+        "2026-03-20",
+        "--amount",
+        amount,
+        "--json",
+    ];
+    let posted = ok("post part of hold with default key", &resolve);
+    assert_eq!(field(&posted, "event"), Some("posted"), "{posted}");
+    let target = field(&posted, "vid").expect("resolution entry");
+    assert_ne!(target, hold);
+    let posted_at = frontier();
+    let again = ok("retry scalar resolution", &resolve);
+    assert_eq!(field(&again, "event"), Some("recorded"), "{again}");
+    assert_eq!(field(&again, "vid"), Some(target));
+    assert_eq!(frontier(), posted_at);
+
+    let check_open = |applied, open| {
+        let items = doc(&ok(
+            "open items",
+            &["open-items", "--account", "1200", "--json"],
+        ));
+        let rows = arr(&items, "items");
+        assert!(!rows.iter().any(|item| text(item, "entry") == hold));
+        let item = rows
+            .iter()
+            .find(|item| text(item, "entry") == target)
+            .expect("the posted resolution is listed as a receivable");
+        assert_eq!(text(item, "applied"), applied, "{item:?}");
+        assert_eq!(text(item, "open"), open, "{item:?}");
+    };
+    check_open("0.00 USD", amount);
+    let partial = "25000000000000.00 USD";
+    let reference = format!("BANK:{}", "X".repeat(72));
+    assert!(
+        format!("receipt:C-17:{reference}").len() > fa_model::limits::MAX_IDEMPOTENCY_KEY_BYTES
+    );
+    let (code, out, err) = receipt("apply to posted resolution", &reference, target, partial);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(field(&out, "event"), Some("posted"), "{out}");
+    let posted_receipt = field(&out, "vid").expect("receipt entry");
+    let shown = doc(&ok(
+        "read original bank reference",
+        &["explain", "entry", posted_receipt, "--json"],
+    ));
+    let cash_leg = arr(&shown, "legs")
+        .iter()
+        .find(|leg| text(leg, "account") == "1000")
+        .expect("receipt cash leg");
+    assert_eq!(
+        cash_leg
+            .get("memo")
+            .and_then(|memo| memo.get("untrusted_content"))
+            .and_then(Json::as_str),
+        Some(reference.as_str())
+    );
+    check_open(partial, "50000000000000.00 USD");
+    let applied_at = frontier();
+    let (code, out, err) = receipt("retry long bank reference", &reference, target, partial);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(field(&out, "event"), Some("recorded"), "{out}");
+    assert_eq!(field(&out, "vid"), Some(posted_receipt));
+    assert_eq!(frontier(), applied_at);
+
+    let (code, out, err) = receipt(
+        "change the receipt under the same reference",
+        &reference,
+        target,
+        "25000000000000.01 USD",
+    );
+    assert_eq!(code, 6, "{out}\n{err}");
+    assert_eq!(field(&out, "code"), Some("FA-REF-032"), "{out}");
+    assert_eq!(frontier(), applied_at);
+
+    let (code, out, err) = receipt(
+        "reject overapplication",
+        "TOO-MUCH",
+        target,
+        "50000000000000.01 USD",
+    );
+    assert_eq!(code, 3, "{out}\n{err}");
+    assert_eq!(field(&out, "code"), Some("FA-REF-072"), "{out}");
+    assert_eq!(frontier(), applied_at);
+
+    let (code, out, err) = receipt("settle remainder", "REST", target, "50000000000000.00 USD");
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(field(&out, "event"), Some("posted"), "{out}");
+    check_open(amount, "0.00 USD");
+    ok("recompute open items", &["verify", "open-items", "--json"]);
     Ok(())
 }

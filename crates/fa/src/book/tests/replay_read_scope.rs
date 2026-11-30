@@ -60,7 +60,10 @@ impl Fixture {
         .unwrap()
         .entry_ref()
         .vid;
-        let scenario = source.materialize_scenario("late-reader").unwrap().unwrap();
+        let scenario = source
+            .materialize_scenario(&reader, "late-reader")
+            .unwrap()
+            .unwrap();
         assert_eq!(scenario.view.body.fork_at, fork);
         assert!(source.head().unwrap() > fork);
         Self {
@@ -388,6 +391,197 @@ fn a_new_replay_scope_observes_leaf_and_issuer_revocation_on_current_source() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn public_scenario_reads_admit_current_whole_book_authority_before_lookup() {
+    let mut f = Fixture::new();
+    let periods = vec!["FY2026-P03".into()];
+    let diff = f
+        .source
+        .scenario_diff(&f.reader, "late-reader", &periods, false)
+        .unwrap()
+        .unwrap();
+    assert!(diff.rows.is_empty());
+
+    let narrow = bound_reader(f.source.context().book_id, VId(77), 77)
+        .for_periods(&["FY2026-P03"])
+        .unwrap();
+    f.issue(&narrow, b"limited-scenario-materialization");
+    f.source
+        .revoke_capability(
+            f.issuer.clone(),
+            f.reader.commitment().unwrap(),
+            f.day,
+            b"revoke-scenario-materialization",
+            "Withdraw authority for both public scenario reads",
+        )
+        .unwrap()
+        .unwrap();
+
+    let head = f.source.head().unwrap();
+    for (capability, expected) in [(&narrow, "FA-REF-011"), (&f.reader, "FA-REF-023")] {
+        for name in ["late-reader", "no-such-scenario"] {
+            let result = f.source.materialize_scenario(capability, name).unwrap();
+            let Err(refusal) = result else {
+                panic!("scenario materialization admitted {name}");
+            };
+            assert_eq!(refusal.code, expected, "{name}");
+            assert_eq!(
+                f.source
+                    .scenario_diff(capability, name, &periods, false)
+                    .unwrap()
+                    .unwrap_err()
+                    .code,
+                expected,
+                "{name}"
+            );
+        }
+    }
+    assert_eq!(f.source.head().unwrap(), head);
+}
+
+#[test]
+fn async_scenario_inventory_requires_current_whole_book_read() {
+    let mut f = Fixture::new();
+    let cx = f.source.purposes();
+    with_store!(&f.source.store, core => {
+        let listed = core.scenarios(&cx, &f.reader).unwrap().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].body.name, "late-reader");
+        assert_eq!(
+            core.scenario(&cx, &f.reader, "late-reader").unwrap().unwrap(),
+            Some(listed[0].clone())
+        );
+        assert!(
+            core.scenario(&cx, &f.reader, "no-such-scenario")
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+    });
+
+    let narrow = bound_reader(f.source.context().book_id, VId(79), 79)
+        .for_periods(&["FY2026-P03"])
+        .unwrap();
+    f.issue(&narrow, b"limited-scenario-inventory");
+    f.source
+        .revoke_capability(
+            f.issuer.clone(),
+            f.reader.commitment().unwrap(),
+            f.day,
+            b"revoke-scenario-inventory",
+            "Withdraw access to the scenario inventory",
+        )
+        .unwrap()
+        .unwrap();
+
+    let head = f.source.head().unwrap();
+    with_store!(&f.source.store, core => {
+        for (capability, expected) in [(&narrow, "FA-REF-011"), (&f.reader, "FA-REF-023")] {
+            for name in ["late-reader", "no-such-scenario"] {
+                assert_eq!(
+                    core.scenario(&cx, capability, name).unwrap().unwrap_err().code,
+                    expected,
+                    "{name}"
+                );
+            }
+            assert_eq!(core.scenarios(&cx, capability).unwrap().unwrap_err().code, expected);
+        }
+    });
+    assert_eq!(f.source.head().unwrap(), head);
+}
+
+#[test]
+fn raw_history_replay_requires_current_whole_book_read_before_observing_either_book() {
+    let mut f = Fixture::new();
+    let prefix = f.replay.head().unwrap();
+    let (scratch, map) = f
+        .source
+        .replay_into_scratch(
+            &f.reader,
+            Some(prefix),
+            BookKeys::for_development(0xf5),
+            Entropy::deterministic(245),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(map.source_prefix, prefix);
+    let verified = f
+        .source
+        .verify_replay(&f.reader, &scratch, &map)
+        .unwrap()
+        .unwrap();
+    assert_eq!(verified.pairs_checked, map.pairs.len());
+    assert!(verified.entries_checked > 0);
+
+    let (foreign_spec, _) = spec(Id128([0xf6; 16]));
+    let foreign = Book::create_memory(
+        BookKeys::for_development(0xf6),
+        foreign_spec,
+        Entropy::deterministic(246),
+    )
+    .unwrap();
+    assert_eq!(
+        f.source
+            .verify_replay(&f.reader, &foreign, &map)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+
+    let narrow = bound_reader(f.source.context().book_id, VId(78), 78)
+        .for_periods(&["FY2026-P03"])
+        .unwrap();
+    f.issue(&narrow, b"limited-raw-history-replay");
+    // A recorded-prefix caveat cannot authorize the HEAD operation even
+    // while it covers every sequence currently in the book.
+    let cap_at = CommitSeq(f.source.head().unwrap().0 + 10);
+    let pinned = bound_reader(f.source.context().book_id, VId(80), 80).known_at_most(cap_at);
+    f.issue(&pinned, b"pinned-raw-history-replay");
+    f.source
+        .revoke_capability(
+            f.issuer.clone(),
+            f.reader.commitment().unwrap(),
+            f.day,
+            b"revoke-raw-history-replay",
+            "Withdraw authority to replay the full accounting history",
+        )
+        .unwrap()
+        .unwrap();
+    let before = (f.source.head().unwrap(), scratch.head().unwrap());
+    assert!(before.0 < cap_at);
+    for (capability, expected) in [
+        (&narrow, "FA-REF-011"),
+        (&pinned, "FA-REF-011"),
+        (&f.reader, "FA-REF-023"),
+    ] {
+        for selected in [prefix, CommitSeq(0)] {
+            let refusal = f
+                .source
+                .replay_into_scratch(
+                    capability,
+                    Some(selected),
+                    BookKeys::for_development(0xf7),
+                    Entropy::deterministic(247),
+                )
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(refusal.code, expected, "{refusal:?}");
+        }
+        for target in [&scratch, &foreign] {
+            assert_eq!(
+                f.source
+                    .verify_replay(capability, target, &map)
+                    .unwrap()
+                    .unwrap_err()
+                    .code,
+                expected
+            );
+        }
+    }
+    assert_eq!((f.source.head().unwrap(), scratch.head().unwrap()), before);
 }
 
 #[test]

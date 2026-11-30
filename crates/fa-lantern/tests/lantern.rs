@@ -994,7 +994,20 @@ fn undeclared_procedures_ignore_the_effective_date() {
             .effective_through,
         EffectiveThrough::Optional
     );
-    assert_eq!(declared, 26);
+    // Native intercompany declarations honor the optional cutoff. The
+    // retained version 2 aggregate replay still ignores it.
+    let intercompany = fa_lantern::cutoff::ReconIntercompany::ID;
+    assert_eq!(
+        fa_lantern::bind(intercompany).unwrap().effective_through,
+        EffectiveThrough::Optional
+    );
+    assert_eq!(
+        fa_lantern::bind_version(intercompany, 2)
+            .unwrap()
+            .effective_through,
+        EffectiveThrough::NotTaken
+    );
+    assert_eq!(declared, 27);
     assert!(undeclared >= 40, "{undeclared}");
     // The comparison can see a date: declared procedures do move with it here.
     assert!(!moved.is_empty(), "the corpus exercises no effective date");
@@ -8138,11 +8151,19 @@ fn role_populations_are_the_registered_role_consumers() {
     }
     for (procedure, role) in fa_lantern::ROLE_POPULATIONS {
         let row = fa_lantern::bind(procedure).expect("registered");
-        assert!(
-            describes_role(&row.summary, role),
-            "{procedure}: {}",
-            row.summary
-        );
+        let describes_population =
+            if *procedure == fa_lantern::cutoff::ReconIntercompany::ID && row.version == 3 {
+                matches!(*role, "intercompany" | "intercompany_activity")
+                    && row.summary.contains(
+                        "live legs on intercompany or intercompany_activity role accounts",
+                    )
+                    && row
+                        .summary
+                        .contains("Declared pairs also enter the population without account roles.")
+            } else {
+                describes_role(&row.summary, role)
+            };
+        assert!(describes_population, "{procedure}: {}", row.summary);
     }
 }
 

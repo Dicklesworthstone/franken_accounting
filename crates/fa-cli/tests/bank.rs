@@ -4735,5 +4735,192 @@ fn warehouse_export_runs_the_hosts_fwc_and_verifies_its_receipt() {
     );
 }
 
+#[test]
+fn bank_human_writers_and_known_at_reads_refuse_pre_stamp_and_pin_coordinate() {
+    let f = Fixture::new();
+    f.post("sale-1", "2026-03-05", "debit", "150.00", "SALE-1");
+    let imported = f.import("march.csv", "csv", &statement_csv("95.00"));
+    let manifest_oid = text(data(&imported), "manifest_oid").to_string();
+    let matched = ok_privileged(&f.book, &["bank", "match", "--import", &manifest_oid]);
+    let pin = integer(matched.get("coordinate").unwrap(), "known_at");
+    let pin_str = pin.to_string();
+    let confirm_base = confirmation_args(&matched, 0, "reviewer");
+    let _confirm_first = confirm_selection(&f.book, &confirm_base);
+    // Advance HEAD beyond `pin` so coordinate leaks to HEAD are distinguishable.
+    f.post("sale-after-pin", "2026-03-10", "debit", "25.00", "LATER-1");
+    assert!(head(&f.book) > pin);
+
+    let issue = |name: &str, extra: &[&str]| -> String {
+        let path = f.dir.join(format!("{name}.token"));
+        let path_str = path.to_str().unwrap().to_string();
+        let mut args = vec![
+            "capability",
+            "issue",
+            "--holder",
+            name,
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--grant",
+            "read",
+            "--op",
+            "reconcile",
+            "--grant",
+            "reconcile",
+            "--grant",
+            "issue_capability",
+            "--out",
+            &path_str,
+        ];
+        args.extend_from_slice(extra);
+        ok(&f.book, &args);
+        path_str
+    };
+    let dry_run_token = issue("bank-dry-run", &["--requires-dry-run"]);
+    let agent_token = issue("bank-agent", &["--operator-kind", "agent"]);
+    let pinned_token = issue("bank-pinned", &["--known-at-most", &pin_str]);
+    let full_token = issue("bank-full", &[]);
+
+    let run_in_dir = |args: &[&str]| -> (i32, Json) {
+        let output = Command::new(env!("CARGO_BIN_EXE_fa"))
+            .current_dir(&f.dir)
+            .arg("--book")
+            .arg(&f.book)
+            .args(args)
+            .arg("--json")
+            .env_remove("FA_BOOK")
+            .env_remove("FA_TOKEN")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let lines: Vec<_> = stdout.lines().collect();
+        assert_eq!(lines.len(), 1, "{args:?}: {stdout}");
+        fa_cli::verbs::registry()
+            .unwrap()
+            .check_line(lines[0])
+            .unwrap();
+        (
+            output.status.code().unwrap(),
+            json::parse(lines[0]).unwrap(),
+        )
+    };
+
+    // Strip `--as reviewer` from confirmation args when presenting `--token`.
+    let confirm_without_as: Vec<&str> = confirm_base
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, arg)| {
+            if arg == "--as" || (idx > 0 && confirm_base[idx - 1] == "--as") {
+                None
+            } else {
+                Some(arg.as_str())
+            }
+        })
+        .collect();
+
+    for (label, token) in [
+        ("dry-run", dry_run_token.as_str()),
+        ("agent-operator", agent_token.as_str()),
+    ] {
+        let mut confirm_argv = vec!["--token", token];
+        confirm_argv.extend_from_slice(&confirm_without_as);
+        let before = head(&f.book);
+        let (code, out) = run_in_dir(&confirm_argv);
+        assert_eq!(code, 7, "{label} bank confirm: {}", out.render());
+        assert_eq!(
+            out.get("coordinate"),
+            Some(&Json::Null),
+            "{label} bank confirm leaked coordinate: {}",
+            out.render()
+        );
+        assert_eq!(
+            access_events_since(&f.book, before),
+            0,
+            "{label} bank confirm committed spurious AccessEvent"
+        );
+    }
+
+    // Unresolvable instant `--as-known-at` on `bank match` / `bank status` refuses pre-stamp with zero AccessEvent.
+    for (cmd_label, argv) in [
+        (
+            "bank match unresolvable instant",
+            vec![
+                "--token",
+                full_token.as_str(),
+                "bank",
+                "match",
+                "--import",
+                manifest_oid.as_str(),
+                "--as-known-at",
+                "2026-01-01T00:00:00Z",
+            ],
+        ),
+        (
+            "bank status unresolvable instant",
+            vec![
+                "--token",
+                full_token.as_str(),
+                "bank",
+                "status",
+                "--import",
+                manifest_oid.as_str(),
+                "--as-known-at",
+                "2026-01-01T00:00:00Z",
+            ],
+        ),
+    ] {
+        let before = head(&f.book);
+        let (code, out) = run_in_dir(&argv);
+        assert_ne!(code, 0, "{cmd_label}: {}", out.render());
+        assert_eq!(
+            out.get("coordinate"),
+            Some(&Json::Null),
+            "{cmd_label} leaked coordinate: {}",
+            out.render()
+        );
+        assert_eq!(
+            access_events_since(&f.book, before),
+            0,
+            "{cmd_label} committed spurious AccessEvent"
+        );
+    }
+
+    // Explicit `--as-known-at <pin>` on `bank history` / `bank reconciliation` pins the
+    // coordinate to `pin` (never HEAD), while a `known_at_most` token refuses pre-stamp.
+    let (code, hist_ok) = run_in_dir(&[
+        "--token",
+        &full_token,
+        "bank",
+        "history",
+        "--as-known-at",
+        &pin_str,
+    ]);
+    assert_eq!(code, 0, "{}", hist_ok.render());
+    assert_eq!(integer(hist_ok.get("coordinate").unwrap(), "known_at"), pin);
+
+    let (code, recon_ok) = run_in_dir(&[
+        "--token",
+        &full_token,
+        "bank",
+        "reconciliation",
+        "--import",
+        &manifest_oid,
+        "--as-known-at",
+        &pin_str,
+    ]);
+    assert_eq!(code, 0, "{}", recon_ok.render());
+    assert_eq!(
+        integer(recon_ok.get("coordinate").unwrap(), "known_at"),
+        pin
+    );
+
+    let before = head(&f.book);
+    let (code, head_refused) = run_in_dir(&["--token", &pinned_token, "bank", "history"]);
+    assert_eq!(code, 7, "{}", head_refused.render());
+    assert_eq!(head_refused.get("coordinate"), Some(&Json::Null));
+    assert_eq!(access_events_since(&f.book, before), 0);
+}
+
 #[path = "bank/csv_layout.rs"]
 mod csv_layout;

@@ -1272,3 +1272,89 @@ fn exhibit_mark_journals_attestation() {
     let dat = std::fs::read_to_string(format!("{out}/VOL001.dat")).expect("dat");
     assert!(dat.contains("Px-12"), "{dat}");
 }
+
+#[test]
+fn produce_refuses_requires_dry_run_pre_stamp_without_access_or_file_read() {
+    let f = Fixture::new();
+    let invoice = f.document("invoice.txt", "Invoice body for dry-run guard", "Invoice");
+    ok(
+        &f.book,
+        &[
+            "production",
+            "open",
+            "SEC-2026-DRYRUN",
+            "--bates-prefix",
+            "ACME",
+        ],
+    );
+    let token = f.path("dry-run-producer.token");
+    ok(
+        &f.book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "dry-run-producer",
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--grant",
+            "read",
+            "--op",
+            "produce",
+            "--grant",
+            "produce",
+            "--requires-dry-run",
+            "--grant",
+            "issue_capability",
+            "--out",
+            &token,
+        ],
+    );
+
+    std::fs::write(f.dir.join("malformed-privilege.json"), "not-valid-json{{{").unwrap();
+    let before_head = head(&f.book);
+    let output = Command::new(env!("CARGO_BIN_EXE_fa"))
+        .current_dir(&f.dir)
+        .arg("--book")
+        .arg(&f.book)
+        .args([
+            "--token",
+            &token,
+            "produce",
+            "--matter",
+            "SEC-2026-DRYRUN",
+            "--document",
+            &invoice,
+            "--privilege",
+            "malformed-privilege.json",
+            "--out",
+            "vol-dryrun-blocked",
+            "--json",
+        ])
+        .env_remove("FA_BOOK")
+        .env_remove("FA_TOKEN")
+        .output()
+        .expect("run fa");
+    let stdout = String::from_utf8(output.stdout).expect("utf-8 stdout");
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "{stdout}");
+    let line = json::parse(lines[0]).expect("robot line");
+    assert_eq!(output.status.code(), Some(7), "{}", line.render());
+    assert_eq!(
+        line.get("coordinate"),
+        Some(&Json::Null),
+        "refused produce leaked book/HEAD coordinate: {}",
+        line.render()
+    );
+    assert_eq!(
+        head(&f.book),
+        before_head,
+        "refused produce committed spurious AccessEvent"
+    );
+    assert!(
+        !f.dir.join("vol-dryrun-blocked").exists(),
+        "refused produce must not create --out directory"
+    );
+}

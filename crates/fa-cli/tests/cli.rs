@@ -256,6 +256,101 @@ fn an_identical_period_transition_retry_is_the_recorded_outcome() -> std::io::Re
     Ok(())
 }
 
+#[test]
+fn a_reopened_period_can_soft_close_again_with_its_default_key() -> std::io::Result<()> {
+    let dir = tmp("reopen-reclose")?;
+    let book = dir.join("book");
+    let ok = |args: &[&str]| {
+        let mut argv = args.to_vec();
+        argv.push("--json");
+        let (exit, out, err) = fa(Some(&book), &argv);
+        eprintln!(
+            "argv={argv:?} exit={exit} event={:?} refusal={:?} known_at={:?}",
+            field(&out, "event"),
+            field(&out, "refusal_id"),
+            field(&out, "known_at"),
+        );
+        assert_eq!(exit, 0, "{out}\n{err}");
+        out
+    };
+    ok(&["book", "create", "--name", "Reclose Co"]);
+    ok(&["period", "create", "--fiscal-year", "2026"]);
+    let period = "FY2026-P03";
+    ok(&["period", "open", period]);
+    let first = ok(&["period", "soft-close", period]);
+    assert_eq!(field(&first, "event"), Some("period_transitioned"));
+
+    let plan = dir.join("reopen.plan");
+    let plan = plan.to_str().expect("UTF-8 scratch plan path");
+    let prepare = [
+        "period",
+        "reopen",
+        period,
+        "--to",
+        "open",
+        "--reason",
+        "LateTransactions",
+    ];
+    let mut prepare_file = prepare.to_vec();
+    prepare_file.extend(["--plan-out", plan]);
+    let reviewed = ok(&prepare_file);
+    let digest = field(&reviewed, "proposal_digest").expect("reopen proposal digest");
+    let approval = ok(&["approve", "--proposal", digest, "--as", "reopen-reviewer"]);
+    let approval = field(&approval, "approval_vid").expect("independent approval");
+
+    // Publishing the approval moves the journal frontier but not the period
+    // version. A fresh plan retains the transition key.
+    let fresh = dir.join("reopen-after-approval.plan");
+    let fresh = fresh.to_str().expect("UTF-8 scratch plan path");
+    let mut inspect = prepare.to_vec();
+    inspect.extend(["--plan-out", fresh]);
+    ok(&inspect);
+    let original_plan = fa_journal::TransitionPlan::decode(&std::fs::read(plan)?).unwrap();
+    let fresh_plan = fa_journal::TransitionPlan::decode(&std::fs::read(fresh)?).unwrap();
+    assert_eq!(original_plan.idempotency_key, fresh_plan.idempotency_key);
+    let reopen = [
+        "period",
+        "reopen",
+        period,
+        "--to",
+        "open",
+        "--plan",
+        plan,
+        "--approval",
+        approval,
+        "--yes",
+    ];
+    let reopened = ok(&reopen);
+    assert_eq!(field(&reopened, "event"), Some("period_transitioned"));
+    assert_eq!(text(&doc(&reopened), "to"), "Open");
+    let retry = ok(&reopen);
+    assert_eq!(field(&retry, "event"), Some("recorded"));
+    assert_eq!(field(&retry, "vid"), field(&reopened, "control_entry"));
+    assert_eq!(field(&retry, "known_at"), field(&reopened, "known_at"));
+
+    let second = ok(&["period", "soft-close", period]);
+    assert_eq!(field(&second, "event"), Some("period_transitioned"));
+    assert_ne!(
+        field(&second, "control_entry"),
+        field(&first, "control_entry")
+    );
+    assert_eq!(text(&doc(&second), "to"), "SoftClosed");
+    assert_eq!(
+        int(&doc(&second), "recorded_at"),
+        int(&doc(&reopened), "recorded_at").map(|seq| seq + 1)
+    );
+    let verified = doc(&ok(&["verify", "periods"]));
+    assert_eq!(int(&verified, "transitions_checked"), Some(4));
+    let checked_period = arr(&verified, "periods")
+        .iter()
+        .find(|p| text(p, "code") == period)
+        .expect("verified period");
+    assert_eq!(text(checked_period, "stored_state"), "SoftClosed");
+    assert_eq!(text(checked_period, "refolded_state"), "SoftClosed");
+    assert_eq!(int(checked_period, "transitions"), Some(4));
+    Ok(())
+}
+
 /// fa-nl7: `fa post --intent` with a PostBatch intent commits every member
 /// in one commit; an identical retry is the recorded outcome; the same key
 /// with other members is a conflict (exit 6); a refused member names its
@@ -12970,6 +13065,18 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
         .to_string();
     let (code, out) = run(
         true,
+        &[
+            "approve",
+            "--proposal",
+            &issue_digest,
+            "--prepare-signature",
+            "--as",
+            "key-holder",
+        ],
+    );
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = run(
+        true,
         &["approve", "--proposal", &issue_digest, "--as", "controller"],
     );
     assert_eq!(code, 0, "{out}");
@@ -15195,7 +15302,17 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
     let fx_chart = write(
         &dir,
         "fx-revaluation-chart.json",
-        r#"{"accounts":[{"code":"1200","name":"EUR receivable","type":"Asset","unit":"EUR"},{"code":"4000","name":"EUR revenue","type":"Revenue","unit":"EUR"},{"code":"1290","name":"AR valuation","type":"Asset","unit":"USD"},{"code":"4900","name":"Unrealized FX","type":"Revenue","unit":"USD"}]}"#,
+        r#"{"accounts":[
+            {"code":"1010","name":"EUR cash","type":"Asset","unit":"EUR"},
+            {"code":"1200","name":"EUR receivable","type":"Asset","unit":"EUR"},
+            {"code":"1290","name":"AR valuation","type":"Asset","unit":"USD"},
+            {"code":"1350","name":"Supplier prepayments","type":"Asset","unit":"USD"},
+            {"code":"1400","name":"Inventory lots","type":"Asset","unit":"any"},
+            {"code":"2050","name":"Freight clearing","type":"Liability","unit":"USD"},
+            {"code":"2991","name":"FX conversion clearing","type":"Equity","unit":"any-currency"},
+            {"code":"4000","name":"EUR revenue","type":"Revenue","unit":"EUR"},
+            {"code":"4900","name":"Unrealized FX","type":"Revenue","unit":"USD"}
+        ]}"#,
     );
     run_fx(&["chart", "import", &fx_chart]);
     run_fx(&["period", "create", "--fiscal-year", "2026"]);
@@ -15250,6 +15367,56 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
     ]);
     let close_rate = doc(&run_fx(&["fx", "rate", "add", "--from-json", &rate_path]));
     let closing_oid = format!("D:{}", text(&close_rate, "oid"));
+
+    // The receivable is EUR 100 and was initially carried at USD 100.
+    // Exercise both new report events before posting the separate revaluation.
+    let mut add_period_rate = |name, base, quote, numerator, purpose| {
+        let path = write(
+            &dir,
+            name,
+            &format!(
+                r#"{{"base_unit":"{base}","quote_unit":"{quote}","rate_num":"{numerator}","rate_den":"100","rounding":"HalfEven","as_of":"2026-03-31","retrieved_at_ns":1774915200000000000,"purpose":"{purpose}","source":"FX event fixture"}}"#
+            ),
+        );
+        let rate = doc(&run_fx(&["fx", "rate", "add", "--from-json", &path]));
+        format!("D:{}", text(&rate, "oid"))
+    };
+    let usd_average = add_period_rate("fx-usd-average.json", "USD", "EUR", 105, "period_average");
+    let eur_close = add_period_rate("fx-eur-close.json", "EUR", "USD", 90, "period_close");
+    let eur_average = add_period_rate("fx-eur-average.json", "EUR", "USD", 80, "period_average");
+    let remeasured = doc(&run_fx(&[
+        "fx",
+        "remeasure",
+        "--period",
+        "FY2026-P03",
+        "--record-unit",
+        "EUR",
+        "--closing-rate",
+        &closing_oid,
+        "--average-rate",
+        &usd_average,
+    ]));
+    assert_eq!(remeasured.get("verified"), Some(&Json::Bool(true)));
+    assert_eq!(
+        text(&remeasured, "delta_remeasurement_gain_credit"),
+        "5.00 USD"
+    );
+    let translated = doc(&run_fx(&[
+        "fx",
+        "translate",
+        "--period",
+        "FY2026-P03",
+        "--reporting-unit",
+        "EUR",
+        "--closing-rate",
+        &eur_close,
+        "--average-rate",
+        &eur_average,
+    ]));
+    assert_eq!(translated.get("verified"), Some(&Json::Bool(true)));
+    assert_eq!(text(&translated, "total_assets"), "90.00 EUR");
+    assert_eq!(text(&translated, "translated_net_income"), "80.00 EUR");
+
     let reviewed = doc(&run_fx(&[
         "fx",
         "revalue",
@@ -15290,6 +15457,85 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
     ]));
     assert_eq!(text(&noop, "current_carrying_net"), "110.00 USD");
     assert_eq!(text(&noop, "target_base_net"), "110.00 USD");
+
+    // Importer previews use the retained rate and source document. Observe
+    // their actual envelopes through the same census validator as the fold.
+    let spot_oid = text(&spot, "oid");
+    let evidence_oid = text(&fx_evidence, "oid");
+    let customs_input = write(
+        &dir,
+        "fx-events-customs.json",
+        &format!(r#"{{"foreign_invoice":"125.00 EUR","rate":"D:{spot_oid}"}}"#),
+    );
+    let customs = doc(&run_fx(&[
+        "fx",
+        "customs-basis",
+        "--from-json",
+        &customs_input,
+    ]));
+    assert_eq!(text(&customs, "customs_value"), "125.00 USD");
+    let prepayment_input = write(
+        &dir,
+        "fx-events-prepayment.json",
+        &format!(
+            r#"{{"kind":"prepayment","date":"2026-03-05","key":"prepayment-events","description":"Supplier advance","evidence":["D:{evidence_oid}"],"prepayment_account":"1350","foreign_cash_account":"1010","conversion_account":"2991","foreign_amount":"25.00 EUR","rate":"D:{spot_oid}"}}"#
+        ),
+    );
+    let prepayment = doc(&run_fx(&[
+        "fx",
+        "purchase",
+        "--from-json",
+        &prepayment_input,
+    ]));
+    assert_eq!(text(&prepayment, "carrying_base"), "25.00 USD");
+
+    let landed_container = r#"{"container_id":"EVENTS-IMPORT","effective_date":"2026-03-05","lots":[
+        {"lot_code":"A","quantity":1,"weight":3,"fob_value":"50.00 USD"},
+        {"lot_code":"B","quantity":1,"weight":1,"fob_value":"50.00 USD"}
+    ]}"#;
+    let landed_rule = |version, basis| {
+        format!(
+            r#"{{"name":"events_freight","version":{version},"unit":"USD","inventory_account":"1400","lot_dimension":"lot","components":[{{"name":"freight","kind":"ocean_freight","clearing_account":"2050","value_spec":{{"kind":"declared_amount"}},"basis":"{basis}","allocation":{{"law":"LargestRemainder"}}}}]}}"#
+        )
+    };
+    let freight_invoice = write(
+        &dir,
+        "fx-events-freight.txt",
+        "Freight invoice for EVENTS-IMPORT",
+    );
+    let freight = doc(&run_fx(&[
+        "document",
+        "add",
+        &freight_invoice,
+        "--kind",
+        "Invoice",
+        "--grade",
+        "HumanUpload",
+    ]));
+    let landed_inputs = format!(
+        r#"[{{"component":"freight","source_document":"D:{}","amount":"10.00 USD"}}]"#,
+        text(&freight, "oid")
+    );
+    let by_weight = landed_rule(1, "weight");
+    let by_value = landed_rule(2, "value");
+    let evaluate = write(
+        &dir,
+        "fx-events-landed-cost.json",
+        &format!(
+            r#"{{"container":{landed_container},"rule":{by_weight},"inputs":{landed_inputs}}}"#
+        ),
+    );
+    let evaluated = doc(&run_fx(&["rule", "landed-cost", "--from-json", &evaluate]));
+    assert_eq!(text(&evaluated, "total_capitalized"), "10.00 USD");
+    let backtest = write(
+        &dir,
+        "fx-events-landed-backtest.json",
+        &format!(
+            r#"{{"mode":"backtest","container":{landed_container},"rules":[{by_weight},{by_value}],"inputs":{landed_inputs}}}"#
+        ),
+    );
+    let backtested = doc(&run_fx(&["rule", "landed-cost", "--from-json", &backtest]));
+    assert_eq!(int(&backtested, "versions_count"), Some(2));
 
     // Native controls expose definition and reconciliation events through
     // the same registry-checked binary. Populated histories are covered by
@@ -17634,6 +17880,15 @@ fn instant_selected_cli_reports_retain_tick_evidence_and_replay() -> std::io::Re
     ok(&["chart", "import", &chart, "--json"]);
     ok(&["period", "create", "--fiscal-year", "2026", "--json"]);
     ok(&["period", "open", PERIOD, "--json"]);
+    ok(&[
+        "dimension",
+        "add",
+        "cost_center",
+        "TIME",
+        "--name",
+        "Time evidence",
+        "--json",
+    ]);
     let evidence = source_doc(&dir, &book);
 
     let keys = BookKeys::load(&book.join("book.keys")).unwrap();
@@ -17688,7 +17943,7 @@ fn instant_selected_cli_reports_retain_tick_evidence_and_replay() -> std::io::Re
     let first_file = write(
         &dir,
         "first.json",
-        r#"{"effective_date":"2026-03-15","idempotency_key":"first","legs":[{"side":"debit","account":"6000","amount":"100.00 USD"},{"side":"credit","account":"1000","amount":"100.00 USD"}]}"#,
+        r#"{"effective_date":"2026-03-15","idempotency_key":"first","legs":[{"side":"debit","account":"6000","amount":"100.00 USD","dimensions":{"cost_center":"TIME"}},{"side":"credit","account":"1000","amount":"100.00 USD"}]}"#,
     );
     let first = doc(&ok(&[
         "post",
@@ -17849,6 +18104,64 @@ fn instant_selected_cli_reports_retain_tick_evidence_and_replay() -> std::io::Re
         Some(&upper),
         closed_seq,
     );
+    let summary = ok(&[
+        "tb",
+        "--summary",
+        "--period",
+        PERIOD,
+        "--as-known-at",
+        INSTANT,
+        "--json",
+    ]);
+    assert_eq!(field(&summary, "event"), Some("summary_trial_balance"));
+    check_coordinate(
+        summary.trim_end(),
+        current_frontier,
+        Some(&upper),
+        closed_seq,
+    );
+    for (flags, event_name) in [
+        (
+            vec!["tb", "--period", PERIOD, "--dimension", "cost_center=TIME"],
+            "trial_balance",
+        ),
+        (
+            vec![
+                "tb",
+                "--period",
+                PERIOD,
+                "--dimension",
+                "cost_center=TIME",
+                "--functional",
+            ],
+            "functional_dimension_trial_balance",
+        ),
+        (
+            vec![
+                "verify",
+                "registers",
+                "--functional",
+                "--fiscal-year",
+                "2026",
+            ],
+            "functional_registers_verified",
+        ),
+        (
+            vec!["chart", "lot-policy", "show", "--account", "1000"],
+            "lot_policy",
+        ),
+    ] {
+        let mut argv = flags;
+        argv.extend(["--as-known-at", INSTANT, "--json"]);
+        let report = ok(&argv);
+        assert_eq!(field(&report, "event"), Some(event_name), "{report}");
+        check_coordinate(
+            report.trim_end(),
+            current_frontier,
+            Some(&upper),
+            closed_seq,
+        );
+    }
     // `fa diff --to <instant>` resolves through the same retained ticks:
     // its envelope keeps that evidence and names its selection, never "all".
     let lower_seq = lower.recorded_at.0.to_string();
@@ -24358,6 +24671,11 @@ fn verify_replay_re_performs_the_history_into_an_independent_book() -> std::io::
         2,
         "replay covers the whole history; it takes no period filter"
     );
+    assert_eq!(
+        run(&["verify", "replay", "--branch", "scenario:no-such-scenario"]).0,
+        2,
+        "raw journal verification selects trunk before opening a scenario"
+    );
     Ok(())
 }
 
@@ -27831,6 +28149,18 @@ fn a_token_session_binds_the_cli_to_its_issued_capability() -> std::io::Result<(
     assert_eq!(run(&["chart", "import", &chart]).0, 0);
     assert_eq!(run(&["period", "create", "--fiscal-year", "2026"]).0, 0);
     assert_eq!(run(&["period", "open", "FY2026-P03"]).0, 0);
+    assert_eq!(
+        run(&[
+            "dimension",
+            "add",
+            "cost_center",
+            "AUDIT",
+            "--name",
+            "Audit"
+        ])
+        .0,
+        0
+    );
     let source = write(&dir, "invoice.txt", "INVOICE 9 (token session)");
     let (code, out, _) = run(&[
         "document",
@@ -27994,6 +28324,98 @@ fn a_token_session_binds_the_cli_to_its_issued_capability() -> std::io::Result<(
     assert_eq!(code, 7, "pinned Auditor refused at later head: {out}");
     assert!(out.contains("FA-REF-011"), "{out}");
     assert!(out.contains("the token is pinned at <="), "{out}");
+    let refused_head = json::parse(out.trim_end()).unwrap();
+    assert_eq!(refused_head.get("book"), Some(&Json::Null));
+    assert_eq!(refused_head.get("coordinate"), Some(&Json::Null));
+    let (instant_exit, instant_out, _) = run(&[
+        "--token",
+        auditor_path,
+        "tb",
+        "--period",
+        "FY2026-P03",
+        "--as-known-at",
+        "2026-03-15T00:00:00Z",
+    ]);
+    let (summary_exit, summary_out, _) = run(&[
+        "--token",
+        auditor_path,
+        "tb",
+        "--summary",
+        "--period",
+        "FY2026-P03",
+        "--as-known-at",
+        &pin_seq,
+    ]);
+    assert!(
+        instant_exit == 7 && instant_out.contains("FA-REF-011") && summary_exit == 0,
+        "instant exit {instant_exit}: {instant_out}\nsummary exit {summary_exit}: {summary_out}",
+    );
+    let refused_instant = json::parse(instant_out.trim_end()).unwrap();
+    assert_eq!(refused_instant.get("book"), Some(&Json::Null));
+    assert_eq!(refused_instant.get("coordinate"), Some(&Json::Null));
+    assert_eq!(field(&summary_out, "event"), Some("summary_trial_balance"));
+    assert_eq!(field(&summary_out, "known_at"), Some(pin_seq.as_str()));
+
+    assert_eq!(run(&["period", "create", "--fiscal-year", "2027"]).0, 0);
+    let (year_exit, year_out, _) = run(&[
+        "--token",
+        auditor_path,
+        "tb",
+        "--fiscal-year",
+        "2026",
+        "--as-known-at",
+        &pin_seq,
+    ]);
+    assert_eq!(year_exit, 0, "{year_out}");
+    assert_eq!(field(&year_out, "known_at"), Some(pin_seq.as_str()));
+    let (later_year_exit, later_year_out, _) = run(&[
+        "--token",
+        auditor_path,
+        "tb",
+        "--fiscal-year",
+        "2027",
+        "--as-known-at",
+        &pin_seq,
+    ]);
+    assert_eq!(later_year_exit, 2, "{later_year_out}");
+    assert!(
+        later_year_out.contains("no periods selected"),
+        "{later_year_out}"
+    );
+    let scoped = |args: &[&str], selection: &[&str]| {
+        let mut argv = vec!["--token", auditor_path];
+        argv.extend(args);
+        argv.extend(selection);
+        run(&argv)
+    };
+    let dimensional = ["tb", "--dimension", "cost_center=AUDIT"];
+    let registers = ["verify", "registers", "--functional"];
+    let fixed_year = ["--fiscal-year", "2026", "--as-known-at", &pin_seq];
+    let (dimension_exit, dimension_out, _) = scoped(&dimensional, &fixed_year);
+    let (register_exit, register_out, _) = scoped(&registers, &fixed_year);
+    assert!(
+        dimension_exit == 0 && register_exit == 0,
+        "dimension exit {dimension_exit}: {dimension_out}\nregister exit {register_exit}: {register_out}"
+    );
+    assert_eq!(field(&dimension_out, "known_at"), Some(pin_seq.as_str()));
+    assert_eq!(field(&register_out, "known_at"), Some(pin_seq.as_str()));
+    for flags in [&dimensional[..], &registers[..]] {
+        let (exit, out, _) = scoped(flags, &["--fiscal-year", "2027", "--as-known-at", &pin_seq]);
+        assert_eq!(exit, 2, "{out}");
+        assert!(out.contains("no periods selected"), "{out}");
+    }
+    for flags in [
+        &dimensional[..],
+        &registers[..],
+        &["tb", "--functional"][..],
+    ] {
+        let (exit, out, _) = scoped(flags, &["--period", "FY2026-P03"]);
+        assert_eq!(exit, 7, "{out}");
+        assert!(out.contains("FA-REF-011"), "{out}");
+        let refused = json::parse(out.trim_end()).unwrap();
+        assert_eq!(refused.get("book"), Some(&Json::Null), "{out}");
+        assert_eq!(refused.get("coordinate"), Some(&Json::Null), "{out}");
+    }
     Ok(())
 }
 
@@ -29878,6 +30300,9 @@ fn search_finds_entries_by_their_text_at_a_recorded_frontier() -> std::io::Resul
 /// and `--from` after `--to`, are usage.
 #[test]
 fn diff_shows_what_changed_between_two_recorded_frontiers() -> std::io::Result<()> {
+    use fa::book::{Book, BookKeys, Entropy};
+    use fgdb_types::CommitSeq;
+
     let dir = tmp("ledger-diff")?;
     let book = dir.join("book");
     let run = |args: &[&str]| {
@@ -30001,6 +30426,27 @@ fn diff_shows_what_changed_between_two_recorded_frontiers() -> std::io::Result<(
     ]);
     assert_eq!(arr(&limited, "entries").len(), 1);
     assert_eq!(int(&limited, "entries_total"), Some(2));
+    // The recorded window includes controls, but a legacy date on a
+    // book-scoped control must not acquire a posting period.
+    let controls = diff(&["--from", "1", "--to", &frontier, "--as-of", "2026-03-31"]);
+    let control_rows = arr(&controls, "entries");
+    let schema: Vec<_> = control_rows
+        .iter()
+        .filter(|row| text(row, "class") == "SchemaControl")
+        .collect();
+    assert_eq!(schema.len(), 2, "{controls:?}");
+    assert!(
+        schema
+            .iter()
+            .all(|row| row.get("period") == Some(&Json::Null)),
+        "{controls:?}"
+    );
+    let opened: Vec<_> = control_rows
+        .iter()
+        .filter(|row| text(row, "class") == "PeriodControl")
+        .map(|row| text(row, "period"))
+        .collect();
+    assert_eq!(opened, ["FY2026-P02", "FY2026-P03"], "{controls:?}");
     // Usage: no --from, no selection, --from after --to, a bad --limit.
     let head = int(&march, "to").unwrap_or_default().to_string();
     assert_eq!(run(&["diff", "--period", "FY2026-P03"]).0, 2);
@@ -30031,6 +30477,70 @@ fn diff_shows_what_changed_between_two_recorded_frontiers() -> std::io::Result<(
         .0,
         2
     );
+
+    // A year declared after both endpoints cannot enter the cohort. A
+    // year present only at the upper endpoint still has no lower fold.
+    let (code, created, _) = run(&["period", "create", "--fiscal-year", "2027"]);
+    assert_eq!(code, 0, "{created}");
+    let declared_at = int(&doc(&created), "recorded_at").unwrap().to_string();
+    let historical = ["--from", &frontier, "--to", &head, "--fiscal-year", "2026"];
+    let year = diff(&historical);
+    assert_eq!(deltas(&year), deltas(&march), "{year:?}");
+    assert_eq!(arr(&year, "entries"), entries, "{year:?}");
+    assert_eq!(int(&year, "to"), int(&march, "to"), "{year:?}");
+
+    let (absent_exit, absent, _) = run(&[
+        "diff",
+        "--from",
+        &frontier,
+        "--to",
+        &head,
+        "--fiscal-year",
+        "2027",
+    ]);
+    let (crossing_exit, crossing, _) = run(&[
+        "diff",
+        "--from",
+        &head,
+        "--to",
+        &declared_at,
+        "--fiscal-year",
+        "2027",
+    ]);
+    assert_eq!(crossing_exit, 2, "{crossing}");
+    assert!(
+        crossing.contains("unknown period") && crossing.contains(&format!("at sequence {head}")),
+        "{crossing}"
+    );
+    let empty_year = diff(&[
+        "--from",
+        &declared_at,
+        "--to",
+        &declared_at,
+        "--fiscal-year",
+        "2027",
+    ]);
+    assert!(arr(&empty_year, "changes").is_empty(), "{empty_year:?}");
+    assert_eq!(int(&empty_year, "entries_total"), Some(0));
+
+    let keys = BookKeys::load(&book.join("book.keys")).unwrap();
+    let live_head = CommitSeq(declared_at.parse().unwrap());
+    {
+        let mut opened = Book::open_dir(&book, keys.clone(), Entropy::production()).unwrap();
+        opened.compact_storage().unwrap();
+        assert_eq!(opened.head().unwrap(), live_head);
+    }
+    {
+        let reopened = Book::open_dir(&book, keys, Entropy::production()).unwrap();
+        assert!(
+            !reopened
+                .has_delta_since(CommitSeq(frontier.parse().unwrap()))
+                .unwrap()
+        );
+    }
+    assert_eq!(diff(&historical), year);
+    assert_eq!(absent_exit, 2, "{absent}");
+    assert!(absent.contains("no periods selected"), "{absent}");
     Ok(())
 }
 

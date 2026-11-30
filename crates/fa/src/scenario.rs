@@ -17,7 +17,7 @@
 //! scenario:<name>`) is not certified.
 
 use fa_journal::refusal::{Refusal, code, exit};
-use fa_journal::{PostRequest, ScenarioRecorded, ScenarioView, SeqMap};
+use fa_journal::{Capability, PostRequest, ScenarioRecorded, ScenarioView, SeqMap};
 use fa_model::{Oid, domain_digest};
 use fa_registers::TrialBalance;
 use fa_time::DateDay;
@@ -148,14 +148,26 @@ fn in_scenario(name: &str, fork_at: CommitSeq, ordinal: usize, refusal: Refusal)
 }
 
 impl Book {
-    /// Materialize the scenario `name` (plan §15.2): replay the trunk prefix
+    fn scenario_for_read(&self, capability: &Capability, name: &str) -> Outcome<ScenarioView> {
+        Ok(self
+            .scenario(capability, name)?
+            .and_then(|view| view.ok_or_else(|| unknown(name))))
+    }
+
+    /// With current whole-book Read authority, materialize the scenario
+    /// `name` (plan §15.2): replay the trunk prefix
     /// at its fork sequence into a scratch book, then post its intents in
     /// order under their planners, each through every posting law of the
     /// scratch book. The scratch book keeps this book's seal key (its sealed
     /// text stays readable) under fresh storage keys.
-    pub fn materialize_scenario(&mut self, name: &str) -> Outcome<ScenarioBook> {
-        let Some(view) = self.scenario_internal(name)? else {
-            return Ok(Err(unknown(name)));
+    pub fn materialize_scenario(
+        &mut self,
+        capability: &Capability,
+        name: &str,
+    ) -> Outcome<ScenarioBook> {
+        let view = match self.scenario_for_read(capability, name)? {
+            Ok(view) => view,
+            Err(refusal) => return Ok(Err(refusal)),
         };
         let through = view.intents.len();
         self.materialize(view, through)
@@ -292,15 +304,18 @@ impl Book {
     /// The ledger-level difference the scenario `name` makes over `periods`:
     /// trunk as known at the fork sequence against the materialization, per
     /// (account, unit), stock balances or (`activity`) period movement.
-    /// Only changed rows are listed; amounts are exact.
+    /// Requires current whole-book Read. Only changed rows are listed and
+    /// amounts are exact.
     pub fn scenario_diff(
         &mut self,
+        capability: &Capability,
         name: &str,
         periods: &[String],
         activity: bool,
     ) -> Outcome<ScenarioDiff> {
-        let Some(view) = self.scenario_internal(name)? else {
-            return Ok(Err(unknown(name)));
+        let view = match self.scenario_for_read(capability, name)? {
+            Ok(view) => view,
+            Err(refusal) => return Ok(Err(refusal)),
         };
         let fork_at = view.body.fork_at;
         let trunk = if activity {

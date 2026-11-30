@@ -424,20 +424,24 @@ fn robot_line_with_actions(
 /// effective selector (`all` otherwise).
 fn stamp(said: &RefCell<Said>, book: &Book) -> Result<(), Fail> {
     let head = book.head()?;
+    said.borrow_mut().time_selection = None;
+    stamp_at(said, book, head);
+    Ok(())
+}
+
+fn stamp_at(said: &RefCell<Said>, book: &Book, known_at: CommitSeq) {
     let mut said = said.borrow_mut();
     let effective = said
         .at
         .as_ref()
         .map_or_else(|| "all".to_string(), |a| a.effective.clone());
-    said.time_selection = None;
     let branch = said.branch.clone().unwrap_or_else(|| "trunk".to_string());
     said.at = Some(At {
         book: book.context().book_id.to_hex(),
         branch,
-        known_at: head,
+        known_at,
         effective,
     });
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -543,6 +547,11 @@ impl Out {
     /// coordinate names the head the write produced.
     pub(crate) fn at_book(&self, book: &Book) -> Result<(), Fail> {
         stamp(&self.said, book)
+    }
+
+    /// Publish an admitted report coordinate and preserve its TimeEvidence.
+    pub(crate) fn at_prefix(&self, book: &Book, known_at: CommitSeq) {
+        stamp_at(&self.said, book, known_at);
     }
 
     /// Narrow the coordinate's effective selector (`period:<code>`, …).
@@ -706,9 +715,9 @@ pub enum Books<'a> {
 pub(crate) enum BookRef<'a> {
     Owned(Box<Book>),
     Held(&'a mut Book),
-    /// Keep the current trunk available for every authorization check while
-    /// reports observe only the factory's fully resident scenario replay.
-    Scenario {
+    /// Authorize against current trunk while reports read the materialized
+    /// draft or scenario.
+    Replay {
         source: Box<BookRef<'a>>,
         replay: Box<Book>,
     },
@@ -720,7 +729,7 @@ impl core::ops::Deref for BookRef<'_> {
         match self {
             Self::Owned(b) => b,
             Self::Held(b) => b,
-            Self::Scenario { replay, .. } => replay,
+            Self::Replay { replay, .. } => replay,
         }
     }
 }
@@ -730,7 +739,7 @@ impl core::ops::DerefMut for BookRef<'_> {
         match self {
             Self::Owned(b) => b,
             Self::Held(b) => b,
-            Self::Scenario { replay, .. } => replay,
+            Self::Replay { replay, .. } => replay,
         }
     }
 }
@@ -744,15 +753,15 @@ impl BookRef<'_> {
         capability: &Capability,
     ) -> fa::Outcome<fa::ReadScope<'_>> {
         match self {
-            Self::Scenario { source, replay } => {
+            Self::Replay { source, replay } => {
                 source.read_scope_for_replay(replay, principal, capability)
             }
             _ => Book::read_scope(self, principal, capability),
         }
     }
 
-    /// Ordinary disk books may need history hydration. A scenario created by
-    /// select_branch has already published its complete source into memory;
+    /// Ordinary disk books may need history hydration. A materialized branch
+    /// already has its complete source in memory;
     /// only its current authority and selected frontier need admission here.
     pub(crate) fn prepare_report_history(
         &mut self,
@@ -760,7 +769,7 @@ impl BookRef<'_> {
         capability: &Capability,
         known_at: Option<CommitSeq>,
     ) -> fa::Outcome<()> {
-        if matches!(self, Self::Scenario { .. }) {
+        if matches!(self, Self::Replay { .. }) {
             return match self.read_scope(principal, capability)? {
                 Ok(scope) => Ok(scope.admit_whole_book(known_at)?.map(|_| ())),
                 Err(refusal) => Ok(Err(refusal)),
@@ -770,7 +779,7 @@ impl BookRef<'_> {
     }
 
     fn prepare_head_reads(&mut self, principal: VId, capability: &Capability) -> fa::Outcome<()> {
-        if matches!(self, Self::Scenario { .. }) {
+        if matches!(self, Self::Replay { .. }) {
             return self.prepare_report_history(principal, capability, None);
         }
         Book::prepare_head_reads(self, principal, capability)
@@ -782,7 +791,7 @@ impl BookRef<'_> {
         capability: &Capability,
         day: DateDay,
     ) -> fa::Outcome<()> {
-        if matches!(self, Self::Scenario { .. }) {
+        if matches!(self, Self::Replay { .. }) {
             return match self.read_scope(principal, capability)? {
                 Ok(scope) => Ok(scope.admit_as_of(day, None)?.map(|_| ())),
                 Err(refusal) => Ok(Err(refusal)),
@@ -796,7 +805,7 @@ impl BookRef<'_> {
         capability: &Capability,
         known_at: Option<CommitSeq>,
     ) -> Result<(), Fail> {
-        if matches!(self, Self::Scenario { .. }) {
+        if matches!(self, Self::Replay { .. }) {
             self.prepare_report_history(capability.holder(), capability, known_at)??;
             return Ok(());
         }
@@ -809,7 +818,7 @@ impl BookRef<'_> {
         capability: &Capability,
         request: &SummaryRequest,
     ) -> fa::Outcome<fa::SummaryTrialBalance> {
-        if matches!(self, Self::Scenario { .. }) {
+        if matches!(self, Self::Replay { .. }) {
             return match self.read_scope(principal, capability)? {
                 Ok(scope) => scope.summary_trial_balance(request),
                 Err(refusal) => Ok(Err(refusal)),
@@ -824,7 +833,7 @@ impl BookRef<'_> {
         capability: &Capability,
         request: &RollForwardRequest,
     ) -> fa::Outcome<fa::RollForward> {
-        if matches!(self, Self::Scenario { .. }) {
+        if matches!(self, Self::Replay { .. }) {
             return match self.read_scope(principal, capability)? {
                 Ok(scope) => scope.roll_forward(request),
                 Err(refusal) => Ok(Err(refusal)),
@@ -839,7 +848,7 @@ impl BookRef<'_> {
         capability: &Capability,
         request: &RollForwardRequest,
     ) -> fa::Outcome<fa::GeneralLedger> {
-        if matches!(self, Self::Scenario { .. }) {
+        if matches!(self, Self::Replay { .. }) {
             return match self.read_scope(principal, capability)? {
                 Ok(scope) => scope.general_ledger(request),
                 Err(refusal) => Ok(Err(refusal)),
@@ -850,11 +859,20 @@ impl BookRef<'_> {
 }
 
 /// Helpers that resolve a report's defaults must keep the authorization
-/// source attached instead of coercing a scenario handle to its scratch Book.
+/// source attached instead of coercing a replay handle to its scratch Book.
 pub(crate) trait ReadSource {
     fn book(&self) -> &Book;
     fn read_scope(&self, principal: VId, capability: &Capability)
     -> fa::Outcome<fa::ReadScope<'_>>;
+
+    fn report_accounts_at(
+        &self,
+        known_at: CommitSeq,
+        capability: &Capability,
+    ) -> Result<Vec<fa_journal::AccountRow>, Fail> {
+        let scope = self.read_scope(capability.holder(), capability)??;
+        Ok(scope.accounts_at(known_at)??)
+    }
 }
 
 impl ReadSource for Book {
@@ -1046,15 +1064,20 @@ fn leased_on_open_held(error: &crate::lease::LeaseError, dir: &Path) -> Refusal 
 /// named branch. A report's narrower selection does not narrow the complete
 /// source history replayed here. Only read verbs register `--branch`, so no write
 /// reaches a replay. A branch read is not yet certified, and trunk known-at
-/// selectors do not apply to it.
+/// selectors do not apply to it. Record access after admitting that reach and
+/// before replaying the branch.
 fn select_branch<'b>(
     args: &Args,
     mut book: BookRef<'b>,
     said: &RefCell<Said>,
     bound: Option<&Capability>,
+    access: Option<fa::access_log::AccessRecord>,
 ) -> Result<BookRef<'b>, Fail> {
     let selector = match args.flag("--branch") {
-        None | Some("trunk") => return Ok(book),
+        None | Some("trunk") => {
+            BookSource::record_bound_access(&mut book, access, bound)?;
+            return Ok(book);
+        }
         Some(selector) => selector,
     };
     let unknown = || {
@@ -1098,24 +1121,22 @@ fn select_branch<'b>(
             })?
         }
     };
-    let selected = if let Some(name) = draft {
+    admit_whole_book_read(&book, &reader, &[], "materializing a branch for reading")?;
+    BookSource::record_bound_access(&mut book, access, bound)?;
+    let replay = if let Some(name) = draft {
         let head = book.head()?;
-        let replay = book
-            .rehearse_draft_at(reader.holder(), &reader, name, head)??
-            .0;
-        BookRef::Owned(Box::new(replay))
+        book.rehearse_draft_at(reader.holder(), &reader, name, head)??
+            .0
     } else if let Some(name) = scenario {
-        admit_whole_book_read(&book, &reader, &[], "materializing a scenario for reading")?;
-        let replay = book.materialize_scenario(name)??.book;
-        BookRef::Scenario {
-            source: Box::new(book),
-            replay: Box::new(replay),
-        }
+        book.materialize_scenario(&reader, name)??.book
     } else {
         return Err(unknown());
     };
     said.borrow_mut().branch = Some(selector.to_string());
-    Ok(selected)
+    Ok(BookRef::Replay {
+        source: Box::new(book),
+        replay: Box::new(replay),
+    })
 }
 
 pub(crate) struct BookSource<'a> {
@@ -1171,7 +1192,7 @@ impl BookSource<'_> {
     }
 
     pub(crate) fn open(&mut self, args: &Args) -> Result<BookRef<'_>, Fail> {
-        let mut book = self.books.open(args, self.cwd.as_deref())?;
+        let book = self.books.open(args, self.cwd.as_deref())?;
         // A bound session's token is current (not expired, not revoked, its
         // `books` caveat admits this book) before the book is read, its
         // coordinate stamped, or a scenario materialized (doctrine 8). The
@@ -1179,8 +1200,13 @@ impl BookSource<'_> {
         if let Some(capability) = &self.bound {
             book.admit_current(capability)??;
         }
-        Self::record_bound_access(&mut book, self.access.take(), self.bound.as_ref())?;
-        let book = select_branch(args, book, &self.said, self.bound.as_ref())?;
+        let book = select_branch(
+            args,
+            book,
+            &self.said,
+            self.bound.as_ref(),
+            self.access.take(),
+        )?;
         stamp(&self.said, &book)?;
         Ok(book)
     }
@@ -1230,13 +1256,38 @@ impl BookSource<'_> {
         args: &Args,
         admit: impl FnOnce(&mut Book) -> Result<(), Fail>,
     ) -> Result<BookRef<'_>, Fail> {
+        self.open_admitted_inner(args, admit, true)
+    }
+
+    /// Leave the envelope unstamped until the command admits its selected prefix.
+    pub(crate) fn open_admitted_unstamped(
+        &mut self,
+        args: &Args,
+        admit: impl FnOnce(&mut Book) -> Result<(), Fail>,
+    ) -> Result<BookRef<'_>, Fail> {
+        self.open_admitted_inner(args, admit, false)
+    }
+
+    fn open_admitted_inner(
+        &mut self,
+        args: &Args,
+        admit: impl FnOnce(&mut Book) -> Result<(), Fail>,
+        stamp_head: bool,
+    ) -> Result<BookRef<'_>, Fail> {
         let mut book = self.books.open(args, self.cwd.as_deref())?;
         // Authority is admitted on trunk, never on a scenario's replay: a
         // fork never resurrects revoked authority.
         admit(&mut book)?;
-        Self::record_bound_access(&mut book, self.access.take(), self.bound.as_ref())?;
-        let book = select_branch(args, book, &self.said, self.bound.as_ref())?;
-        stamp(&self.said, &book)?;
+        let book = select_branch(
+            args,
+            book,
+            &self.said,
+            self.bound.as_ref(),
+            self.access.take(),
+        )?;
+        if stamp_head {
+            stamp(&self.said, &book)?;
+        }
         Ok(book)
     }
 
@@ -2745,7 +2796,19 @@ fn bound_scope_refusal(
     }
     let mut reach = fa_policy::Reach::whole_book(true);
     if capability.known_at_pin().is_some() {
-        reach.observes = crate::query::bound_observation(args);
+        reach.observes = if matches!(args.positional.as_slice(), [verb, subcommand]
+            if verb == "verify" && subcommand == "registers")
+            && args.switch("--functional")
+            && let [value] = args.flag_all("--as-known-at").as_slice()
+            && value.bytes().all(|byte| byte.is_ascii_digit())
+            && let Ok(sequence) = value.parse::<u64>()
+        {
+            // Functional verification binds a recorded snapshot. Instants
+            // still reach HEAD when resolving their TimeEvidence.
+            fa_policy::Observes::At(CommitSeq(sequence))
+        } else {
+            crate::query::bound_observation(args)
+        };
     }
     let admission = match class {
         Some(class) => fa_policy::reach_class(capability, &reach, None, class),
@@ -5299,16 +5362,22 @@ fn parse_chart_specs_fail(
 
 fn chart_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let sub = args.positional.get(1).map(String::as_str);
-    // The role flags belong to their own subcommands; anywhere else they
-    // would be silently ignored.
-    for (flag, used_by) in [("--remove", "role"), ("--as-known-at", "roles")] {
-        let given = args.switch(flag) || args.flag(flag).is_some();
-        if given && sub != Some(used_by) {
-            return Err(usage(
-                format!("{flag} is an input to chart {used_by} only"),
-                "fa chart role <account> <role> [--remove] | fa chart roles [--as-known-at <seq>]",
-            ));
-        }
+    if args.switch("--remove") && sub != Some("role") {
+        return Err(usage(
+            "--remove is an input to chart role only",
+            "fa chart role <account> <role> --remove",
+        ));
+    }
+    if args.flag("--as-known-at").is_some()
+        && !matches!(
+            (sub, args.positional.get(2).map(String::as_str)),
+            (Some("roles"), _) | (Some("lot-policy"), Some("show"))
+        )
+    {
+        return Err(usage(
+            "--as-known-at is an input to chart roles and chart lot-policy show",
+            "fa chart roles --as-known-at <seq> | fa chart lot-policy show --account <code> --as-known-at <seq>",
+        ));
     }
     match sub {
         Some("role") => return crate::chart_role::role(ctx, args),
@@ -5812,21 +5881,28 @@ fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 vec![op.name()]
             };
             let capability = ctx.capability(args, &implied_ops)?;
-            // The default key observes the period's current state below.
+            // The default key observes the period's current version below.
             // Class admission must precede that observation too.
             fa_policy::require_class(&capability, Some(EntryClass::PERIOD_CONTROL))
                 .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
             let mut book = ctx.books.open(args)?;
-            let current = book
-                .periods()?
-                .into_iter()
-                .find(|p| &p.code == code)
-                .map(|p| p.state.name())
-                .unwrap_or("Unknown");
-            let key = args
-                .flag("--key")
-                .map(|k| k.as_bytes().to_vec())
-                .unwrap_or_else(|| format!("period:{code}:{current}:{t}").into_bytes());
+            let key = if let Some(key) = args.flag("--key") {
+                key.as_bytes().to_vec()
+            } else {
+                // The visible period row's version starts at its state
+                // transition. Reopening can return to the same state name,
+                // while unrelated approvals do not change this version.
+                let version = book
+                    .periods()?
+                    .into_iter()
+                    .find(|p| &p.code == code)
+                    .map_or(0, |p| p.created_at.0);
+                let digest = fa_model::domain_digest(
+                    b"fa:period-transition-key:v1",
+                    &[code.as_bytes(), t.as_bytes(), &version.to_le_bytes()],
+                );
+                hex(&digest).into_bytes()
+            };
             let approval_flags = args.flag_all("--approval");
             // Every branch but the plan commit has a reason of its own.
             let given_reason = || {
@@ -13686,6 +13762,60 @@ pub(crate) fn known_at_read_flag(
 const TB_VIEW_EXAMPLE: &str = "fa tb --period FY2026-P03 --as-originally-reported | --as-issued-to <audience> | --as-reported-in C:<oid>";
 
 pub(crate) fn selected_periods(args: &Args, book: &Book) -> Result<Vec<String>, Fail> {
+    selected_periods_with(args, |year| {
+        Ok(book
+            .periods()?
+            .into_iter()
+            .filter(|period| period.fiscal_year == year)
+            .map(|period| period.code)
+            .collect())
+    })
+}
+
+pub(crate) fn selected_periods_at(
+    args: &Args,
+    book: &mut BookRef<'_>,
+    principal: VId,
+    capability: &Capability,
+    known_at: Option<CommitSeq>,
+) -> Result<Vec<String>, Fail> {
+    selected_periods_with(args, |year| {
+        let definitions = book
+            .context()
+            .calendar
+            .periods_for_year(year)
+            .map_err(|error| {
+                usage(
+                    format!("cannot resolve fiscal year {year}: {error}"),
+                    "select a valid fiscal year",
+                )
+            })?;
+        let codes: Vec<_> = definitions
+            .iter()
+            .map(|period| period.code.as_str())
+            .collect();
+        let scope = book.read_scope(principal, capability)??;
+        // Admit the complete requested year before looking up which slots
+        // had actually been declared at the selected prefix.
+        let at = scope.admit_periods(&codes, known_at)??;
+        if known_at.is_some() && scope.admit_whole_book(Some(at))?.is_ok() {
+            book.prepare_report_history(principal, capability, Some(at))??;
+        }
+        let scope = book.read_scope(principal, capability)??;
+        let mut declared = Vec::new();
+        for code in codes {
+            if scope.period_at(code, Some(at))??.is_some() {
+                declared.push(code.to_string());
+            }
+        }
+        Ok(declared)
+    })
+}
+
+fn selected_periods_with(
+    args: &Args,
+    expand_year: impl FnOnce(i32) -> Result<Vec<String>, Fail>,
+) -> Result<Vec<String>, Fail> {
     if args.flag_all("--fiscal-year").len() > 1
         || (args.flag("--fiscal-year").is_some() && args.flag("--period").is_some())
     {
@@ -13703,12 +13833,7 @@ pub(crate) fn selected_periods(args: &Args, book: &Book) -> Result<Vec<String>, 
         let fy: i32 = fy
             .parse()
             .map_err(|_| usage("--fiscal-year must be a year", "--fiscal-year 2026"))?;
-        periods.extend(
-            book.periods()?
-                .into_iter()
-                .filter(|p| p.fiscal_year == fy)
-                .map(|p| p.code),
-        );
+        periods.extend(expand_year(fy)?);
     }
     if periods.is_empty() {
         return Err(usage(
@@ -13791,8 +13916,9 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         return crate::fx::functional_tb(ctx, args);
     }
     let who = ctx.principal(args);
+    let retain_certificate = args.switch("--certify") || args.flag("--certificate-out").is_some();
     let summary_cap = if args.switch("--summary") {
-        let ops: &[&str] = if args.switch("--certify") || args.flag("--certificate-out").is_some() {
+        let ops: &[&str] = if retain_certificate {
             &["read", "produce"]
         } else {
             &["read"]
@@ -13801,9 +13927,7 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     } else {
         None
     };
-    let certify_cap = if !args.switch("--summary")
-        && (args.switch("--certify") || args.flag("--certificate-out").is_some())
-    {
+    let certify_cap = if !args.switch("--summary") && retain_certificate {
         Some(ctx.capability(args, &["read", "produce"])?)
     } else {
         None
@@ -13818,41 +13942,42 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         None => ctx.capability(args, &["read"])?,
     };
     let out = &ctx.out;
-    let mut book = if let Some(capability) = summary_cap.as_ref() {
-        ctx.books.open_admitted(args, |book| {
+    let mut summary_coordinate = None;
+    // A trial balance stamps its admitted report prefix. Opening at HEAD
+    // would expose that frontier in refusals and discard resolved TimeEvidence.
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        if let Some(capability) = summary_cap.as_ref() {
             // A summary retains the whole underlying leaf fold even when
-            // --root selects fewer displayed groups. Admit that reach and
-            // current authority before resolving time, periods or issuance.
-            fa_policy::admit_read(capability, who, book.context().book_id)
-                .and_then(|()| {
-                    fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None)
-                })
-                .and_then(|()| {
-                    if args.switch("--certify") || args.flag("--certificate-out").is_some() {
-                        fa_policy::require(
-                            capability,
-                            fa_policy::Op::Produce,
-                            "certifying and retaining a summary trial balance",
-                        )
-                    } else {
-                        Ok(())
-                    }
-                })
+            // --root selects fewer displayed groups. Certification and branch
+            // materialization require current whole-book reach.
+            if retain_certificate {
+                fa_policy::require(
+                    capability,
+                    fa_policy::Op::Produce,
+                    "certifying and retaining a summary trial balance",
+                )
                 .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            }
             book.read_scope(who, capability)??;
-            book.prepare_report_history(who, capability, None)??;
-            Ok(())
-        })?
-    } else if let Some(capability) = certify_cap.as_ref() {
-        ctx.books.open_admitted(args, |book| {
-            prepare_native_certificate_history(book, capability, None)
-        })?
-    } else {
-        ctx.books.open_admitted(args, |book| {
+            let known_at = if retain_certificate
+                || args
+                    .flag("--branch")
+                    .is_some_and(|branch| branch != "trunk")
+            {
+                None
+            } else {
+                let coordinate = known_at_read_flag(args, book, out, capability)?;
+                summary_coordinate = Some(coordinate);
+                coordinate.0
+            };
+            book.prepare_report_history(who, capability, known_at)??;
+        } else if let Some(capability) = certify_cap.as_ref() {
+            prepare_native_certificate_history(book, capability, None)?;
+        } else {
             book.read_scope(who, &read_cap)??;
-            Ok(())
-        })?
-    };
+        }
+        Ok(())
+    })?;
     if args.positional.len() != 1 {
         return Err(usage("unexpected trial-balance argument", "fa tb --help"));
     }
@@ -13872,7 +13997,10 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ));
     }
     let view = crate::issuance::reported_view(args, TB_VIEW_EXAMPLE)?;
-    let (mut known_at, requested_utc_ns) = known_at_flag(args, &book, out)?;
+    let (mut known_at, requested_utc_ns) = match summary_coordinate {
+        Some(coordinate) => coordinate,
+        None => known_at_read_flag(args, &book, out, &read_cap)?,
+    };
     let selection = if let Some(date) = args.flag("--as-of") {
         if args.flag("--period").is_some()
             || args.flag("--fiscal-year").is_some()
@@ -13891,7 +14019,7 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         })?;
         TrialBalanceSelection::AsOf(day)
     } else {
-        let periods = selected_periods(args, &book)?;
+        let periods = selected_periods_at(args, &mut book, who, &read_cap, known_at)?;
         if args.switch("--activity") {
             TrialBalanceSelection::Activity(periods)
         } else {
@@ -13927,8 +14055,12 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     if let Some(capability) = summary_cap {
         book.prepare_report_history(who, &capability, known_at)??;
-        let certify = args.switch("--certify") || args.flag("--certificate-out").is_some();
-        if certify && requested_utc_ns.is_some() {
+        if retain_certificate && requested_utc_ns.is_some() {
+            if let Some(at) = known_at {
+                // The selector is admitted. Keep its evidence beside the
+                // sequence the caller can use to request a certificate.
+                out.at_prefix(&book, at);
+            }
             return Err(usage(
                 "summary certificates bind a recorded sequence; instant-resolution evidence is not part of this certificate format",
                 format!(
@@ -13955,8 +14087,9 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             scope,
             known_at,
         };
-        if certify {
+        if retain_certificate {
             let certified = book.certify_summary_trial_balance(who, &capability, &request)??;
+            out.at_prefix(&book, certified.report.source.known_at);
             let artifact = fa::ReportArtifact::try_from(&certified.certificate)?;
             let (bytes, retained) = notary::retain_report_artifact(
                 &mut book,
@@ -13978,11 +14111,13 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             return Ok(());
         }
         let summary = book.summary_trial_balance(who, &capability, &request)??;
+        out.at_prefix(&book, summary.source.known_at);
         return render_summary_trial_balance(out, &book, &summary, &selection, None);
     }
     let admitted_at = book
         .read_scope(who, &read_cap)??
         .admit_report(&selection.clone().into(), known_at)??;
+    out.at_prefix(&book, admitted_at);
     let (tb, certificate, served) = if let Some(capability) = certify_cap.as_ref() {
         book.prepare_native_certificate_history(capability, known_at)?;
         let certified = match requested_utc_ns {
@@ -17534,16 +17669,28 @@ fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             if args.positional.len() != 2
                 || args.flag("--period").is_some()
                 || args.flag("--fiscal-year").is_some()
+                || args
+                    .flag("--branch")
+                    .is_some_and(|branch| branch != "trunk")
             {
                 return Err(usage(
-                    "verify replay replays the whole history and takes no argument",
+                    "verify replay checks the whole trunk history and takes no argument or branch filter",
                     "fa verify replay --book <dir> [--json]",
                 ));
             }
-            let mut book = ctx.books.open(args)?;
+            let reader = ctx.capability(args, &["read", "verify"])?;
+            let mut book = ctx.books.open_admitted(args, |book| {
+                admit_whole_book_read(
+                    book,
+                    &reader,
+                    &[fa_policy::Op::Verify],
+                    "verifying a book replay",
+                )
+            })?;
             let keys = BookKeys::generate(&Entropy::production())?;
-            let (scratch, map) = book.replay_into_scratch(None, keys, Entropy::production())??;
-            let v = book.verify_replay(&scratch, &map)??;
+            let (scratch, map) =
+                book.replay_into_scratch(&reader, None, keys, Entropy::production())??;
+            let v = book.verify_replay(&reader, &scratch, &map)??;
             out.known_at(map.source_prefix);
             out.event(
                 "replay_verified",
@@ -19298,7 +19445,7 @@ pub(crate) fn parse_indirect_cash_flow_definition(
 /// that read fixes HEAD before the indirect reader observes income or adjustments.
 pub(crate) fn parse_indirect_cash_flow_basis(
     doc: &Json,
-    book: &Book,
+    book: &impl ReadSource,
     principal: VId,
     capability: &Capability,
     request: &mut RollForwardRequest,
@@ -19332,12 +19479,14 @@ pub(crate) fn parse_indirect_cash_flow_basis(
     if split {
         let parsed = parse_cash_flow_splits(
             &cash_doc,
-            book.context().book_id,
+            book.book().context().book_id,
             &request.accounts,
             cash_policy_name,
-            &book.context().units,
+            &book.book().context().units,
         )?;
-        let source = book.general_ledger(principal, capability, request)??;
+        let source = book
+            .read_scope(principal, capability)??
+            .general_ledger(request)??;
         request.known_at = Some(source.known_at());
         Ok(fa::CashFlowBasisDefinition::Split(
             parsed.bind_to_source(&source).map_err(source_mismatch)?,
@@ -19346,7 +19495,7 @@ pub(crate) fn parse_indirect_cash_flow_basis(
         Ok(fa::CashFlowBasisDefinition::Policy(
             parse_cash_flow_rules_policy(
                 &cash_doc,
-                book.context().book_id,
+                book.book().context().book_id,
                 &request.accounts,
                 cash_policy_name,
             )?,
@@ -19355,7 +19504,7 @@ pub(crate) fn parse_indirect_cash_flow_basis(
         Ok(fa::CashFlowBasisDefinition::Explicit(
             parse_cash_flow_definition(
                 &cash_doc,
-                book.context().book_id,
+                book.book().context().book_id,
                 &request.accounts,
                 cash_policy_name,
             )?,
@@ -19549,16 +19698,16 @@ fn aging_source_flags(
 /// Render the original contractual-maturity result, including replayed reports.
 pub(crate) fn render_due_date_aging(
     out: &Out,
-    book: &Book,
+    book: &impl ReadSource,
     capability: &Capability,
     aging: &fa::DueDateAging,
     digest: Option<&str>,
 ) -> Result<(), Fail> {
     out.known_at(aging.known_at);
     out.effective(format!("as-of:{}", aging.effective_through));
-    let units = &book.context().units;
+    let units = &book.book().context().units;
     let accounts_by_vid: std::collections::BTreeMap<VId, String> = book
-        .accounts_at(aging.known_at, capability)??
+        .report_accounts_at(aging.known_at, capability)?
         .into_iter()
         .map(|r| (r.vid, r.code))
         .collect();
@@ -19732,7 +19881,7 @@ fn gl_due_date_aging_reconciliation(
     out: &Out,
     files: &Files,
     args: &Args,
-    book: &mut Book,
+    book: &mut BookRef<'_>,
     who: VId,
     capability: &Capability,
     certify: bool,
@@ -19771,7 +19920,8 @@ fn gl_due_date_aging_reconciliation(
         (certified.report, Some(artifact))
     } else {
         (
-            book.reconcile_due_date_aging(who, capability, &request)??,
+            book.read_scope(who, capability)??
+                .reconcile_due_date_aging(&request)??,
             None,
         )
     };
@@ -19840,7 +19990,7 @@ fn gl_aging_portfolio(
     out: &Out,
     files: &Files,
     args: &Args,
-    book: &mut Book,
+    book: &mut BookRef<'_>,
     who: VId,
     capability: &Capability,
     certify: bool,
@@ -19858,7 +20008,8 @@ fn gl_aging_portfolio(
         (certified.report, Some(artifact))
     } else {
         (
-            book.reconcile_aging_portfolio(who, capability, &request)??,
+            book.read_scope(who, capability)??
+                .reconcile_aging_portfolio(&request)??,
             None,
         )
     };
@@ -20015,7 +20166,7 @@ fn gl_policy_cash_flow(
     out: &Out,
     files: &Files,
     args: &Args,
-    book: &mut Book,
+    book: &mut BookRef<'_>,
     who: VId,
     capability: &Capability,
     certify: bool,
@@ -20030,10 +20181,8 @@ fn gl_policy_cash_flow(
         let artifact = fa::ReportArtifact::try_from(certified.certificate())?;
         (certified.report().clone(), Some(artifact))
     } else {
-        (
-            book.cash_flow_with_policy(who, capability, &request, &policy)??,
-            None,
-        )
+        let scope = book.read_scope(who, capability)??;
+        (scope.cash_flow_with_policy(&request, &policy)??, None)
     };
     // The certificate binds the policy the report carries.
     let policy = report.policy().clone();
@@ -20137,14 +20286,15 @@ fn gl_split_cash_flow(
     out: &Out,
     files: &Files,
     args: &Args,
-    book: &mut Book,
+    book: &mut BookRef<'_>,
     who: VId,
     capability: &Capability,
     certify: bool,
     mut request: RollForwardRequest,
     parsed: ParsedCashFlowSplits,
 ) -> Result<(), Fail> {
-    let source = book.general_ledger(who, capability, &request)??;
+    let scope = book.read_scope(who, capability)??;
+    let source = scope.general_ledger(&request)??;
     request.known_at = Some(source.known_at());
     let definition = parsed.bind_to_source(&source)?;
     drop(source);
@@ -20153,10 +20303,7 @@ fn gl_split_cash_flow(
         let artifact = fa::ReportArtifact::try_from(certified.certificate())?;
         (certified.report().clone(), Some(artifact))
     } else {
-        (
-            book.read_split_cash_flow(who, capability, &request, &definition)??,
-            None,
-        )
+        (scope.split_cash_flow(&request, &definition)??, None)
     };
     let source = report.source();
     out.known_at(source.known_at());
@@ -20603,7 +20750,8 @@ fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let account = match role {
                 None => account,
                 Some(role) => {
-                    let (at, roles) = book.account_roles(known_at, &capability)??;
+                    let scope = book.read_scope(who, &capability)??;
+                    let (at, roles) = scope.account_roles(known_at)??;
                     let holders: Vec<fgdb_types::VId> =
                         roles.accounts_with(role).into_iter().collect();
                     match holders.as_slice() {
@@ -20617,8 +20765,8 @@ fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                             ));
                         }
                         many => {
-                            let mut codes: Vec<String> = book
-                                .accounts_at(at, &capability)??
+                            let mut codes: Vec<String> = scope
+                                .accounts_at(at)??
                                 .into_iter()
                                 .filter(|a| many.contains(&a.vid))
                                 .map(|a| a.code)
@@ -20869,7 +21017,8 @@ fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     (certified.report, Some(artifact))
                 } else {
                     (
-                        book.reconcile_effective_date_aging(who, &capability, &request)??,
+                        book.read_scope(who, &capability)??
+                            .reconcile_effective_date_aging(&request)??,
                         None,
                     )
                 };
@@ -20963,7 +21112,7 @@ fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 };
                 let (artifact, aging_request) = artifact.unzip();
                 out.known_at(aging.known_at);
-                let chart = book.accounts_at(aging.known_at, &capability)??;
+                let chart = book.report_accounts_at(aging.known_at, &capability)?;
                 let accounts_by_vid: std::collections::BTreeMap<VId, String> =
                     chart.into_iter().map(|r| (r.vid, r.code)).collect();
                 if let Some(acc) = account
@@ -21154,11 +21303,11 @@ fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             // recorded frontier. The selector rejects an effective version
             // boundary anywhere inside the complete reporting interval.
             let activation = if let Some(name) = args.flag("--policy-name") {
-                let at = req.known_at.unwrap_or(book.head()?);
+                let scope = book.read_scope(who, &capability)??;
+                let at = scope.admit_whole_book(req.known_at)??;
                 req.known_at = Some(at);
                 Some(crate::cash_policy::select(
-                    &book,
-                    &capability,
+                    &scope,
                     name,
                     req.effective_from,
                     req.effective_through,
@@ -21251,7 +21400,8 @@ fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     let artifact = fa::ReportArtifact::try_from(certified.certificate())?;
                     (certified.report().clone(), Some(artifact))
                 } else {
-                    (book.indirect_cash_flow(who, &capability, &request)??, None)
+                    let scope = book.read_scope(who, &capability)??;
+                    (scope.indirect_cash_flow(&request)??, None)
                 };
                 let source = report.cash().source();
                 out.known_at(source.known_at());
@@ -21442,7 +21592,8 @@ fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     let artifact = fa::ReportArtifact::try_from(certified.certificate())?;
                     (certified.report().clone(), Some(artifact))
                 } else {
-                    (book.cash_flow(who, &capability, &req, &cash_def)??, None)
+                    let scope = book.read_scope(who, &capability)??;
+                    (scope.cash_flow(&req, &cash_def)??, None)
                 };
                 let source = cf.source();
                 out.known_at(source.known_at());
@@ -24169,19 +24320,15 @@ fn verify_functional_registers_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(),
     }
     let principal = ctx.principal(args);
     let capability = ctx.capability(args, &["read", "verify"])?;
-    let mut book = ctx.books.open_admitted(args, |book| {
-        admit_registers(
-            book,
-            principal,
-            &capability,
-            "verifying functional registers",
-        )
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        book.read_scope(principal, &capability)??;
+        Ok(())
     })?;
     let (selected, _) = known_at_read_flag(args, &book, &ctx.out, &capability)?;
     let at = book
         .read_scope(principal, &capability)??
         .admit_whole_book(selected)??;
-    let periods = selected_periods(args, &book)?;
+    let periods = selected_periods_at(args, &mut book, principal, &capability, selected)?;
     let period_refs: Vec<_> = periods.iter().map(String::as_str).collect();
     let verified =
         book.verify_functional_registers_each(principal, &capability, &period_refs, Some(at))??;
@@ -24221,7 +24368,7 @@ fn verify_functional_registers_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(),
             ),
         ]));
     }
-    ctx.out.known_at(at);
+    ctx.out.at_prefix(&book, at);
     ctx.out.effective(periods_selector(&periods));
     if !failing.is_empty() {
         return Err(Fail::Verification {
@@ -26391,7 +26538,17 @@ fn migrate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 .flag("--key")
                 .or_else(|| doc.get("idempotency_key").and_then(Json::as_str))
                 .map(|k| k.as_bytes().to_vec())
-                .unwrap_or_else(|| format!("migrate:open:{}", body.run_key).into_bytes());
+                .unwrap_or_else(|| {
+                    let key = format!("migrate:open:{}", body.run_key);
+                    if key.len() <= fa_model::limits::MAX_IDEMPOTENCY_KEY_BYTES {
+                        return key.into_bytes();
+                    }
+                    let digest = fa_model::domain_digest(
+                        b"fa:migrate-open-key:v1",
+                        &[body.run_key.as_bytes()],
+                    );
+                    hex(&digest).into_bytes()
+                });
             let description_text = args
                 .flag("--description")
                 .or_else(|| doc.get("description").and_then(Json::as_str))

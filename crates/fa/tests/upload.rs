@@ -13,9 +13,9 @@ use fa_money::{Amount, Side, UnitRegistry};
 use fa_registry::evidence_policy::EvidencePolicy;
 use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fgdb::{Database, DatabaseKeys, MemVfs};
-use fgdb_types::VId;
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::ids::DatabaseSecurityNamespaceId;
+use fgdb_types::{CommitSeq, VId};
 
 fn runtime() -> (Runtime, Cx) {
     let runtime = RuntimeBuilder::new().build().unwrap();
@@ -413,16 +413,41 @@ fn scratch_upload_uses_retained_blob_store_without_publishing_to_source_journal(
             .await
             .unwrap()
             .unwrap();
+        let source_head = source.head(&cx).unwrap();
+        let refused_target = Database::open_memory(
+            &cx.commit(),
+            DatabaseKeys::new([84; 32], DatabaseSecurityNamespaceId([85; 32]), [86; 32]),
+        )
+        .await
+        .unwrap();
+        let refused = source
+            .replay_into(
+                &cx,
+                &cap,
+                refused_target,
+                &BookKeys::from_raw([84; 32], [85; 32], [86; 32]),
+                Some(CommitSeq(0)),
+                Entropy::deterministic(96),
+            )
+            .await
+            .unwrap();
+        let Err(refusal) = refused else {
+            panic!("an upload-only Agent cannot copy the source history");
+        };
+        assert_eq!(refusal.code, "FA-REF-011");
+        assert_eq!(source.head(&cx).unwrap(), source_head);
+
         let target = Database::open_memory(
             &cx.commit(),
             DatabaseKeys::new([81; 32], DatabaseSecurityNamespaceId([82; 32]), [83; 32]),
         )
         .await
         .unwrap();
-        let source_head = source.head(&cx).unwrap();
+        let replay_reader = Capability::embedded(VId(1), &["read"]).unwrap();
         let (mut scratch, map) = source
             .replay_into(
                 &cx,
+                &replay_reader,
                 target,
                 // The keys `target` was opened with: the scratch book signs
                 // its own checkpoints with them, never with the source's.
@@ -441,7 +466,10 @@ fn scratch_upload_uses_retained_blob_store_without_publishing_to_source_journal(
                 .unwrap(),
         );
         assert_eq!(before.bytes, b"source evidence");
-        let checked = source.verify_replay(&cx, &scratch, &map).unwrap().unwrap();
+        let checked = source
+            .verify_replay(&cx, &replay_reader, &scratch, &map)
+            .unwrap()
+            .unwrap();
         assert_eq!(checked.pairs_checked, map.pairs.len());
         assert!(
             checked.pairs_checked >= 2,

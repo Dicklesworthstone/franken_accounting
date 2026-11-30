@@ -463,6 +463,15 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(head) => head,
             Err(r) => return Ok(Err(r)),
         };
+        self.reconcile_aging_portfolio_admitted(cx, head, request)
+    }
+
+    pub(crate) fn reconcile_aging_portfolio_admitted(
+        &self,
+        cx: &PurposeContexts,
+        head: CommitSeq,
+        request: &AgingPortfolioRequest,
+    ) -> Outcome<AgingPortfolio> {
         let request = match normalize(request, head) {
             Ok(r) => r,
             Err(r) => return Ok(Err(r)),

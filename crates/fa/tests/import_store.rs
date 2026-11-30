@@ -187,15 +187,20 @@ fn scratch_imports_share_blob_storage_but_never_publish_into_the_source_journal(
     )
     .unwrap();
     let before = source.head().unwrap();
+    let replay_reader = Capability::embedded(VId(1), &["read"]).unwrap();
     let (mut scratch, map) = source
         .replay_into_scratch(
+            &replay_reader,
             None,
             BookKeys::for_development(0x66),
             Entropy::deterministic(660),
         )
         .unwrap()
         .unwrap();
-    source.verify_replay(&scratch, &map).unwrap().unwrap();
+    source
+        .verify_replay(&replay_reader, &scratch, &map)
+        .unwrap()
+        .unwrap();
     let docs = documents();
     let result = import(&mut scratch, docs.clone(), b"scratch-batch");
     read_back(&mut scratch, &docs, &result);

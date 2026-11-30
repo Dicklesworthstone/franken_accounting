@@ -70,11 +70,10 @@ fn coverage(
 pub(super) fn from_cash<V: Vfs + Clone, B: Vfs + Clone>(
     book: &AsyncBook<V, B>,
     cx: &PurposeContexts,
-    principal: VId,
-    capability: &Capability,
     cash: CashFlowBasis,
     income_periods: &[String],
     definition: &IndirectCashFlowDefinition,
+    read_detail: impl FnOnce(&RollForwardRequest) -> Outcome<crate::GeneralLedger>,
 ) -> Outcome<IndirectCashFlow> {
     let selected = match periods(income_periods) {
         Ok(v) => v,
@@ -150,7 +149,7 @@ pub(super) fn from_cash<V: Vfs + Clone, B: Vfs + Clone>(
             effective_through: source.effective_through(),
             known_at: Some(at),
         };
-        match book.general_ledger(cx, principal, capability, &request)? {
+        match read_detail(&request)? {
             Ok(v) => Some(v),
             Err(r) => return Ok(Err(r)),
         }
@@ -208,11 +207,37 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         from_cash(
             self,
             cx,
-            principal,
-            capability,
             cash,
             &request.income_periods,
             &request.definition,
+            |detail| self.general_ledger(cx, principal, capability, detail),
+        )
+    }
+
+    /// The cash and adjustment inputs both belong to the already admitted
+    /// whole-book source at the ledger's recorded prefix.
+    pub(crate) fn indirect_cash_flow_from_ledger(
+        &self,
+        cx: &PurposeContexts,
+        ledger: crate::GeneralLedger,
+        request: &IndirectCashFlowRequest,
+    ) -> Outcome<IndirectCashFlow> {
+        let cash = match crate::cash_flow_basis::from_ledger(
+            self,
+            cx,
+            ledger,
+            &request.cash_definition,
+        )? {
+            Ok(value) => value,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        from_cash(
+            self,
+            cx,
+            cash,
+            &request.income_periods,
+            &request.definition,
+            |detail| self.general_ledger_admitted(cx, detail),
         )
     }
 }

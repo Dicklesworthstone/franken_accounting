@@ -215,6 +215,35 @@ fn admit_book(book: &Book, who: VId, cap: &Capability) -> Result<(), Fail> {
     Ok(())
 }
 
+/// Mirror `fa::findings::review::authorize_reviewer` before `open_admitted`
+/// stamps the book coordinate, records an `AccessEvent`, or reads `--file`.
+fn admit_reviewer(book: &Book, who: VId, cap: &Capability) -> Result<(), Fail> {
+    admit_book(book, who, cap)?;
+    fa_policy::admit(
+        cap,
+        &fa_policy::Intent {
+            principal: who,
+            trunk: true,
+            op: Op::Approve,
+            book: book.context().book_id,
+            legs: &[],
+        },
+    )
+    .map_err(|d| Fail::Refusal(fa_journal::policy::refusal(&d)))?;
+    let profile = cap.sod_profile();
+    if profile != fa_policy::Profile::Human {
+        return Err(Fail::Refusal(fa_journal::policy::refusal(
+            &fa_policy::Denial::ApproverProfile {
+                rule: "finding_reviewer".into(),
+                approver: who,
+                profile,
+                allowed: vec!["Human".into()],
+            },
+        )));
+    }
+    Ok(())
+}
+
 fn ensure_inline(fields: &[(&str, Json)], fix: &str) -> Result<(), Fail> {
     let max = crate::verbs::registry()
         .map_err(|e| Fail::Internal(e.into()))?
@@ -462,9 +491,11 @@ fn record(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
     }
-    let mut book = ctx
-        .books
-        .open_admitted(args, |book| admit_book(book, who, &cap))?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit_direct_write(&cap)
+            .map_err(|d| Fail::Refusal(fa_journal::policy::refusal(&d)))?;
+        admit_book(book, who, &cap)
+    })?;
     let before = book.head()?;
     let digest = if let Some(digest) = source {
         digest
@@ -796,7 +827,7 @@ fn review(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let cap = capability(ctx, args, &["read", "approve"])?;
     let mut book = ctx
         .books
-        .open_admitted(args, |book| admit_book(book, who, &cap))?;
+        .open_admitted(args, |book| admit_reviewer(book, who, &cap))?;
     let before = book.head()?;
     let decision = book.review_finding(who, &cap, &request)??;
     ctx.out.at_book(&book)?;
@@ -998,7 +1029,7 @@ fn review_run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let cap = capability(ctx, args, &["read", "approve"])?;
     let mut book = ctx
         .books
-        .open_admitted(args, |book| admit_book(book, who, &cap))?;
+        .open_admitted(args, |book| admit_reviewer(book, who, &cap))?;
     let text = ctx.files.read_text(file)?;
     let doc = crate::json::parse(&text).map_err(|error| {
         usage(

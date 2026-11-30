@@ -242,7 +242,10 @@ fn bank_scenario_v1_and_v2_certificates_preserve_exact_retained_cold_replay() {
     )
     .unwrap()
     .unwrap();
-    let materialized = book.materialize_scenario(SCENARIO).unwrap().unwrap();
+    let materialized = book
+        .materialize_scenario(&cap(&["read"]), SCENARIO)
+        .unwrap()
+        .unwrap();
     assert_eq!(materialized.book.head().unwrap(), fork_at);
     assert_eq!(materialized.map.pairs.len() as u64, closed_at.0);
     for (index, pair) in materialized.map.pairs.iter().enumerate() {
@@ -301,7 +304,7 @@ fn bank_scenario_v1_and_v2_certificates_preserve_exact_retained_cold_replay() {
             .unwrap();
     }
     assert_eq!(
-        book.scenario_diff(SCENARIO, &periods, false)
+        book.scenario_diff(&producer, SCENARIO, &periods, false)
             .unwrap()
             .unwrap(),
         current.report,

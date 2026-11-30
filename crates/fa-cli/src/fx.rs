@@ -748,7 +748,7 @@ fn functional_selected(
             &["read"]
         },
     )?;
-    let mut book = ctx.books.open_admitted(args, |book| {
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         fa_policy::admit_read(&capability, capability.holder(), book.context().book_id)
             .and_then(|()| {
                 if certify {
@@ -799,6 +799,7 @@ fn functional_selected(
     let digest = certificate
         .as_ref()
         .map(|certificate| hex(&certificate.digest));
+    ctx.out.at_prefix(&book, report.known_at);
     emit_functional_trial_balance(&ctx.out, &report, presentation, digest.as_deref());
     if let (Some(certificate), Some((bytes, retained))) = (certificate.as_ref(), retained) {
         notary::emit_report_certificate(&ctx.out, args, certificate, &bytes, &retained);

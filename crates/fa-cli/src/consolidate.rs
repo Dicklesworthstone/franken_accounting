@@ -15,8 +15,8 @@ use fa_money::{Amount, UnitId};
 
 use crate::args::Args;
 use crate::cli::{
-    Ctx, Fail, Out, admit_whole_book_read, hex, known_at_flag, registered_unit_code, render_amount,
-    statement_presentation_basis, usage,
+    Ctx, Fail, Out, admit_whole_book_read, hex, known_at_read_flag, registered_unit_code,
+    render_amount, statement_presentation_basis, usage,
 };
 use crate::json::{Json, obj, s};
 
@@ -53,6 +53,8 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
             &["read"]
         },
     )?;
+    let mut known_at = None;
+    let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| {
         if certify {
             fa_policy::admit_direct_write(&capability)
@@ -67,19 +69,25 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
                 &[]
             },
             "consolidating the group",
-        )
-    })?;
-    let (known_at, requested_utc_ns) = known_at_flag(args, &book, &ctx.out)?;
-    let (group, functional_unit, certificate) = if certify {
-        if requested_utc_ns.is_some() {
+        )?;
+        let (seq, requested_utc_ns) = known_at_read_flag(args, book, out, &capability)?;
+        if certify && requested_utc_ns.is_some() {
             return Err(usage(
                 "a consolidation certificate binds a recorded sequence; an instant's TimeEvidence is not part of its format",
                 format!(
                     "use --as-known-at {} to certify this consolidation",
-                    known_at.map_or_else(|| "HEAD".to_string(), |seq| seq.0.to_string())
+                    seq.map_or_else(|| "HEAD".to_string(), |seq| seq.0.to_string())
                 ),
             ));
         }
+        known_at = Some(seq);
+        Ok(())
+    })?;
+    let known_at = known_at.flatten();
+    if let Some(seq) = known_at {
+        ctx.out.known_at(seq);
+    }
+    let (group, functional_unit, certificate) = if certify {
         let certified = if functional {
             book.certify_functional_consolidation(who, &capability, &period, known_at)??
         } else {
@@ -931,22 +939,33 @@ fn recon_book_to_book(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let bound_or_daemon = ctx.authority().is_some() || ctx.routed_through_daemon();
     let capability = ctx.capability(args, &["read", "reconcile"])?;
+    let mut parent_dir = None;
+    let mut known_at = None;
+    let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| {
         admit_whole_book_read(
             book,
             &capability,
             &[fa_policy::Op::Reconcile],
             "reconciling a book-to-book bridge",
-        )
+        )?;
+        let Some(dir) = args.flag("--parent-book") else {
+            return Err(if args.flag("--parent-certificate").is_some() {
+                unverified_parent_certificate()
+            } else {
+                usage("--parent-book <dir> is required", RECON_BRIDGE_EXAMPLE)
+            });
+        };
+        parent_dir = Some(dir);
+        known_at = Some(known_at_read_flag(args, book, out, &capability)?.0);
+        Ok(())
     })?;
-    let Some(parent_dir) = args.flag("--parent-book") else {
-        return Err(if args.flag("--parent-certificate").is_some() {
-            unverified_parent_certificate()
-        } else {
-            usage("--parent-book <dir> is required", RECON_BRIDGE_EXAMPLE)
-        });
-    };
-    let (known_at, _) = known_at_flag(args, &book, &ctx.out)?;
+    let parent_dir = parent_dir
+        .ok_or_else(|| Fail::Internal("parent book path missing after admission".into()))?;
+    let known_at = known_at.flatten();
+    if let Some(seq) = known_at {
+        ctx.out.known_at(seq);
+    }
     book.prepare_report_history(capability.holder(), &capability, known_at)??;
     let through = if let Some(code) = period.as_deref() {
         let row = book

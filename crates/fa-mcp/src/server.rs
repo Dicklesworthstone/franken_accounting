@@ -535,11 +535,16 @@ impl Adapter {
                         vec![
                             "period".into(),
                             "close".into(),
-                            period,
+                            period.clone(),
                             "--reason".into(),
                             "Scheduled".into(),
                             "--dry-run".into(),
                         ],
+                    ));
+                    steps.push((
+                        "close_asset_charges",
+                        "fa_close_dry_run",
+                        vec!["close".into(), "dry-run".into(), "--period".into(), period],
                     ));
                 }
                 steps
@@ -651,7 +656,7 @@ impl Adapter {
             }
         };
 
-        let mut step_records = Vec::with_capacity(raw_steps.len());
+        let mut step_records: Vec<JsonValue> = Vec::with_capacity(raw_steps.len());
         let mut all_events = Vec::new();
         let mut certificates = Vec::new();
         let mut warnings = Vec::new();
@@ -660,11 +665,43 @@ impl Adapter {
         let mut last_coordinate = JsonValue::Null;
         let mut last_certificate = JsonValue::Null;
         let certifies_period = spec.id == "fa.macro.certify_period_reports";
+        let standalone_close = spec.id == "fa.macro.prepare_close" && object.get("run").is_none();
         let mut report_known_at: Option<u64> = None;
 
         for (step_name, tool_wire, mut raw_argv) in raw_steps {
             let report_step = certifies_period && step_name != "verify_accumulator";
             if report_step && let Some(known_at) = report_known_at {
+                raw_argv.extend(["--as-known-at".into(), known_at.to_string()]);
+            }
+            if standalone_close && matches!(step_name, "trial_balance" | "close_asset_charges") {
+                let period_list = step_records.first().ok_or_else(|| {
+                    StructuredError::foundation("the close preparation has no period inventory")
+                })?;
+                let known_at = period_list["coordinate"]["known_at"]
+                    .as_u64()
+                    .ok_or_else(|| {
+                        StructuredError::foundation("the period inventory has no recorded frontier")
+                    })?;
+                if step_name == "close_asset_charges" {
+                    let period = object["period"].as_str();
+                    let periods = period_list["data"]["periods"].as_array().ok_or_else(|| {
+                        StructuredError::foundation("the period inventory has no period rows")
+                    })?;
+                    let kind = periods
+                        .iter()
+                        .find(|row| row["code"].as_str() == period)
+                        .and_then(|row| row["kind"].as_str())
+                        .ok_or_else(|| {
+                            StructuredError::foundation(
+                                "the selected period is missing from the inventory",
+                            )
+                        })?;
+                    if kind != "Normal" {
+                        continue;
+                    }
+                }
+                // The inventory fixes calendar membership before either fold.
+                // Bound receipt or intervening commits cannot move the basis.
                 raw_argv.extend(["--as-known-at".into(), known_at.to_string()]);
             }
             let mut argv = raw_argv.clone();
@@ -754,7 +791,10 @@ impl Adapter {
             // The accumulator check intentionally verifies current history.
             // Keep its coordinate in the step record without relabelling the
             // historical financial reports with that later frontier.
-            if !step_coordinate.is_null() && (!certifies_period || report_step) {
+            if !step_coordinate.is_null()
+                && (!certifies_period || report_step)
+                && step_name != "close_asset_charges"
+            {
                 last_coordinate = step_coordinate.clone();
             }
             let step_cert = last

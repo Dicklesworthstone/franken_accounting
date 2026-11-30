@@ -118,6 +118,7 @@ commands:
                                                 the claimed checkpoint extends the trusted one
   doc-commit   <document> --kind N [--expect H] a document's public commitment from its bytes
   bundle       <bundle> --key K... [--receipt R] [--account A --from D --to D]
+               [--expect-checkpoint HEX64]
                                                 an evidence bundle (.fab), every predicate graded
                                                 optional account and days require an exact match
                                                 against the checkpoint's signed scope index
@@ -181,8 +182,9 @@ options:
   --state S      access-log raw form: canonical AccumulatorState exported for C's signed state_oid
   --book HEX32 --branch HEX32  access-log: independently selected identities, required for
                  portable proofs; use 32 zeroes for trunk. Neither flag opens a source book.
-  --expect-checkpoint HEX64  the exact signed checkpoint OID retained by the recipient.
-                 Access logs pair it with --book and --branch. ADS pairs it with --through.
+  --expect-checkpoint HEX64  require the exact signed checkpoint OID retained by the recipient.
+                 For bundle it can accompany an account and interval. Access logs pair it
+                 with --book and --branch. ADS pairs it with --through.
   --after-seq N --through-seq N  access-log: recipient-selected recording interval (N, N];
                  the lower bound cannot precede S's authenticated access_after boundary
   --reader HEX32 access-log: optional principal ID, exactly 32 hex digits (optional 0x);
@@ -333,7 +335,14 @@ fn admitted(command: &str) -> &'static [&'static str] {
             "--unsigned-checkpoint",
         ],
         "doc-commit" => &["--kind", "--expect"],
-        "bundle" => &["--key", "--receipt", "--account", "--from", "--to"],
+        "bundle" => &[
+            "--key",
+            "--receipt",
+            "--account",
+            "--from",
+            "--to",
+            "--expect-checkpoint",
+        ],
         "ads" => &[
             "--key",
             "--receipt",
@@ -991,6 +1000,10 @@ fn checkpoint_check(signed: &Result<SignedCheckpoint, VerifyError>) -> Check {
                     h(&c.substrate_chain_commitment),
                 ),
                 (
+                    "time_evidence_oid",
+                    c.time_evidence_oid.map_or(Json::Null, |oid| h(&oid)),
+                ),
+                (
                     "signed_by",
                     Json::List(c.signed_by.iter().map(|k| h(k)).collect()),
                 ),
@@ -1502,6 +1515,10 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
         }
         "bundle" => {
             let file = subject(args, "a bundle file")?;
+            let expected_checkpoint = args
+                .one("--expect-checkpoint")
+                .map(|value| identity_hex(value, "bundle --expect-checkpoint"))
+                .transpose()?;
             let interval = if ["--account", "--from", "--to"]
                 .iter()
                 .any(|f| args.one(f).is_some())
@@ -1543,6 +1560,12 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
             };
             if let Some(expected) = interval {
                 checks.push(recipient_bundle_scope(verified.as_ref().ok(), expected));
+            }
+            if let Some(expected) = expected_checkpoint {
+                checks.push(recipient_bundle_checkpoint(
+                    verified.as_ref().ok(),
+                    expected,
+                ));
             }
             Ok(checks)
         }
@@ -5704,6 +5727,39 @@ fn recipient_bundle_scope(report: Option<&BundleReport>, expected: ScopeClaim) -
             ("account", s(format!("0x{:032x}", expected.account))),
             ("from", Json::Int(i64::from(expected.from))),
             ("to", Json::Int(i64::from(expected.to))),
+        ],
+        reason,
+    }
+}
+
+fn recipient_bundle_checkpoint(report: Option<&BundleReport>, expected: [u8; 32]) -> Check {
+    // Passing the manifest binds its OID to the checkpoint whose signature verified.
+    let actual = report
+        .filter(|report| {
+            report
+                .checks
+                .iter()
+                .any(|check| check.check == "manifest" && check.grade == Grade::Pass)
+        })
+        .map(|report| report.manifest.checkpoint_oid);
+    let (verdict, reason) = match actual {
+        Some(oid) if oid == expected => (Verdict::Pass, None),
+        Some(_) => (
+            Verdict::Fail,
+            Some("the authenticated checkpoint differs from the recipient's pin".into()),
+        ),
+        None => (
+            Verdict::Unrun,
+            Some("the bundle's checkpoint and manifest binding have not verified".into()),
+        ),
+    };
+    Check {
+        name: "recipient_checkpoint",
+        scope: "checkpoint_identity",
+        verdict,
+        detail: vec![
+            ("expected_checkpoint_oid", h(&expected)),
+            ("checkpoint_oid", actual.map_or(Json::Null, |oid| h(&oid))),
         ],
         reason,
     }

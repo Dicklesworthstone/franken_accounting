@@ -1,4 +1,4 @@
-//! Consolidated integration test hub for `fa-verify` (NB-01): compiles 10
+//! Consolidated integration test hub for `fa-verify` (NB-01): compiles nine
 //! unreferenced integration test modules into one binary, reducing standalone
 //! linked binaries and RCH test jobs while preserving every test and file.
 
@@ -16,8 +16,6 @@ mod external_feed;
 mod migration_visibility;
 #[path = "redacted_view_process.rs"]
 mod redacted_view_process;
-#[path = "signed_cli.rs"]
-mod signed_cli;
 #[path = "std_only.rs"]
 mod std_only;
 #[path = "witness_bundle_balances_cli.rs"]

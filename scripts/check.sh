@@ -179,6 +179,18 @@ PY
   return 1
 }
 
+# RCH can report a Cargo result before it confirms completion or releases source.
+rch_completion_unsettled() {
+  grep -Eq \
+    -e '^RCH_(SCOPED_COMPLETION_UNCONFIRMED|SOURCE_NAMESPACE_CONTROL_UNSETTLED)([[:space:]:]|$)|^\[RCH\] remote .* completion unconfirmed; ownership retained for recovery|remote execution completion is unconfirmed; automatic replay is unsafe' \
+    -e '^RCH_EXTERNAL_DEADLINE:[[:alnum:]-]+_DISK_BUDGET:\{.*"reason":"monitor_unavailable".*"started":true([,}])|^\[RCH\] remote .* stopped \[RCH-E330\]: .*; execution cannot be replayed$|Failed to persist acknowledged durable lease terminal state: .*acknowledgement refused' \
+    "$1"
+}
+
+rch_finished_failure() {
+  [ "$1" -ne 0 ] && grep -Eq 'Remote command finished: exit=[1-9][0-9]*([[:space:]]|$)' "$2"
+}
+
 # is_rch_offloader_unrun <exit_code> <log_file>
 # Returns 0 (UNRUN) when a nonzero exit came from the rch offloader failing to
 # run or complete the command on a worker (exit 1/100/101/103 with "SSH command
@@ -329,6 +341,17 @@ cargo_build() {
   finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   t1="$(date +%s)"
   dur=$((t1 - t0))
+  if rch_completion_unsettled "$log"; then
+    if rch_finished_failure "$rc" "$log"; then
+      record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
+      gate_fail "$label — remote command failed (exit $rc); recover the existing RCH wrapper before retrying; log: $log"
+    else
+      record_step_verdict "$label" "UNRUN" "$started" "$finished" "$dur" "$log"
+      gate_unrun "$label — remote completion or source release is unconfirmed; recover the existing RCH wrapper before retrying; log: $log"
+    fi
+    gate_verdict
+    exit $?
+  fi
   if [ "$rc" -eq 0 ]; then
     if ! grep -Fq 'Remote command finished: exit=0' "$log"; then
       record_step_verdict "$label" "UNRUN" "$started" "$finished" "$dur" "$log"
@@ -387,8 +410,9 @@ cargo_build() {
 # local_proof_verify's) fails the step if the split ever drops a test. Each
 # command runs --no-fail-fast, so one red binary never hides another. A
 # command the offloader never ran is retried (CHECK_TEST_ATTEMPTS); an
-# executed failure, a cap kill (exit 137) included, never is. An isolated
-# test that matches no test fails the step, so the list cannot go stale.
+# executed failure, a cap kill (exit 137) included, never is. An unsettled
+# completion or source namespace requires recovery of the existing wrapper.
+# An isolated test that matches no test fails the step, so the list cannot go stale.
 # Exhausted or unconfirmed admission stops the remaining submissions and the
 # gate with a nonzero verdict. Completed failures keep precedence over UNRUN;
 # the complete intended inventory and every attempted command stay in the logs.
@@ -549,7 +573,7 @@ cargo_test_jobs() {
       printf '==== test worker %s: %s\n' "$package" "$worker" >>"$log"
     done < <(assign_test_workers "$jobs")
   fi
-  local job args job_log rc attempt planned count=0
+  local job args job_log rc attempt planned count=0 recovery_job=""
   planned="$(awk 'NF { count++ } END { print count + 0 }' "$jobs")"
   local -a argv budget source_args failed=() unrun=() stale=()
   while IFS=$'\t' read -r job args; do
@@ -576,6 +600,12 @@ cargo_test_jobs() {
       env "${budget[@]}" RCH_REQUIRE_REMOTE=1 RCH_QUEUE_WHEN_BUSY=1 \
         rch exec "${source_args[@]}" -- cargo test -j "$CHECK_JOBS" --no-fail-fast "${CHECK_TEST_CONFIG_ARGS[@]}" "${argv[@]}" </dev/null >"$job_log" 2>&1
       rc=$?
+      if rch_completion_unsettled "$job_log"; then
+        # The original job can still own the worker or its source namespace.
+        # Stop this split run and preserve its transcript for same-ID recovery.
+        recovery_job="$job"
+        break
+      fi
       if [ "$rc" -ne 0 ] && is_rch_offloader_unrun "$rc" "$job_log" && [ "$attempt" -lt "$CHECK_TEST_ATTEMPTS" ]; then
         { printf '==== test job %s: cargo test %s (attempt %s not run by the offloader, exit %s; retrying)\n' \
             "$job" "$args" "$attempt" "$rc"
@@ -585,7 +615,15 @@ cargo_test_jobs() {
       break
     done
     { printf '==== test job %s: cargo test %s (exit %s)\n' "$job" "$args" "$rc"; cat "$job_log"; } >>"$log"
-    if [ "$rc" -eq 0 ] && grep -Fq 'Remote command finished: exit=0' "$job_log"; then
+    if [ -n "$recovery_job" ]; then
+      # Keep an observed nonzero Cargo result even if source release is pending.
+      if rch_finished_failure "$rc" "$job_log"; then
+        failed+=("$job")
+      else
+        unrun+=("$job")
+      fi
+      break
+    elif [ "$rc" -eq 0 ] && grep -Fq 'Remote command finished: exit=0' "$job_log"; then
       if [[ "$job" == *.isolated.* ]] && ! grep -Eq '^running 1 test$' "$job_log"; then
         stale+=("$job")
       fi
@@ -602,8 +640,11 @@ cargo_test_jobs() {
   local passed_total
   passed_total="$(awk '/^test result: ok\./ { for (i = 1; i <= NF; i++) if ($i == "passed;") sum += $(i - 1) } END { print sum + 0 }' "$log")"
   local admission_detail=""
-  if [ "${#unrun[@]}" -gt 0 ]; then
-    admission_detail="submission stopped at ${unrun[*]} after $attempt attempt(s); $count of $planned targets attempted, $((planned - count)) not submitted; completion is unqualified; inventory: $jobs"
+  if [ -n "$recovery_job" ] || [ "${#unrun[@]}" -gt 0 ]; then
+    admission_detail="submission stopped at ${recovery_job:-${unrun[*]}} after $attempt attempt(s); $count of $planned targets attempted, $((planned - count)) not submitted; completion is unqualified; inventory: $jobs"
+    if [ -n "$recovery_job" ]; then
+      admission_detail+="; recover the existing RCH wrapper before retrying"
+    fi
     printf '==== %s — %s\n' "$label" "$admission_detail" >>"$log"
   fi
   if [ "${#failed[@]}" -gt 0 ] || [ "${#stale[@]}" -gt 0 ]; then
@@ -621,7 +662,7 @@ cargo_test_jobs() {
     record_step_verdict "$label" "PASS" "$started" "$finished" "$dur" "$log"
     gate_pass "$label ($count jobs, $passed_total passed)"
   fi
-  if [ "${#unrun[@]}" -gt 0 ]; then
+  if [ -n "$recovery_job" ] || [ "${#unrun[@]}" -gt 0 ]; then
     gate_verdict
     rc=$?
     exit "$rc"
@@ -652,7 +693,7 @@ cargo_test_lists() {
   mkdir -p "$job_dir"
   [ -s "$jobs" ] || list_test_jobs >"$jobs" 2>"$job_dir/list.err"
   : >"$log"
-  local package worker part rc attempt count=0
+  local package worker part rc attempt count=0 recovery_needed=0
   local -a failed=() unrun=()
   while IFS=$'\t' read -r package worker; do
     count=$((count + 1))
@@ -663,13 +704,24 @@ cargo_test_lists() {
       RCH_WORKER="$worker" RCH_REQUIRE_REMOTE=1 RCH_QUEUE_WHEN_BUSY=1 \
         rch exec -- cargo test -j "$CHECK_JOBS" "${CHECK_TEST_CONFIG_ARGS[@]}" -p "$package" -- --list </dev/null >"$part" 2>&1
       rc=$?
+      if rch_completion_unsettled "$part"; then
+        recovery_needed=1
+        break
+      fi
       if [ "$rc" -ne 0 ] && is_rch_offloader_unrun "$rc" "$part" && [ "$attempt" -lt "$CHECK_TEST_ATTEMPTS" ]; then
         continue
       fi
       break
     done
     { printf '==== test list %s on %s (exit %s)\n' "$package" "$worker" "$rc"; cat "$part"; } >>"$log"
-    if [ "$rc" -eq 0 ] && grep -Fq 'Remote command finished: exit=0' "$part"; then
+    if [ "$recovery_needed" -eq 1 ]; then
+      if rch_finished_failure "$rc" "$part"; then
+        failed+=("$package")
+      else
+        unrun+=("$package")
+      fi
+      break
+    elif [ "$rc" -eq 0 ] && grep -Fq 'Remote command finished: exit=0' "$part"; then
       :
     elif [ "$rc" -eq 0 ] || is_rch_offloader_unrun "$rc" "$part"; then
       unrun+=("$package")
@@ -679,18 +731,26 @@ cargo_test_lists() {
   done < <(assign_test_workers "$jobs")
   finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   dur=$(($(date +%s) - t0))
+  local recovery_detail=""
+  if [ "$recovery_needed" -eq 1 ]; then
+    recovery_detail="; recover the existing RCH wrapper before retrying"
+  fi
   if [ "${#failed[@]}" -gt 0 ]; then
     record_step_verdict "$label" "FAIL" "$started" "$finished" "$dur" "$log"
-    gate_fail "$label (${#failed[@]} of $count package listings failed: ${failed[*]}); log: $log"
+    gate_fail "$label (${#failed[@]} of $count package listings failed: ${failed[*]})$recovery_detail; log: $log"
   elif [ "${#unrun[@]}" -gt 0 ] || [ "$count" -eq 0 ]; then
     record_step_verdict "$label" "UNRUN" "$started" "$finished" "$dur" "$log"
-    gate_unrun "$label — ${#unrun[@]} of $count package listings did not run or complete: ${unrun[*]:-no packages} (retryable, not a product verdict); log: $log"
+    gate_unrun "$label — ${#unrun[@]} of $count package listings did not run or complete: ${unrun[*]:-no packages}$recovery_detail; log: $log"
   elif ! grep -Eq ': test$' "$log"; then
     record_step_verdict "$label" "UNRUN" "$started" "$finished" "$dur" "$log"
     gate_unrun "$label — every listing exited 0 with zero listed tests; log: $log"
   else
     record_step_verdict "$label" "PASS" "$started" "$finished" "$dur" "$log"
     gate_pass "$label ($count package listings)"
+  fi
+  if [ "$recovery_needed" -eq 1 ]; then
+    gate_verdict
+    exit $?
   fi
 }
 

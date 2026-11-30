@@ -123,7 +123,7 @@ pub const MACROS: &[MacroSpec] = &[
     MacroSpec {
         id: "fa.macro.prepare_close",
         name: "prepare_close",
-        summary: "Inspect period state, compute the period's trial balance, and verify derived registers against the fold. With run, inspect its durable task status and rehearse all remaining reviewed monetary tasks together in one scratch history; the period must match the run. Without run, rehearse a sealed Scheduled period-close proposal. Every step retains provenance; neither mode executes the close or retains a certificate. Use fa_close_dry_run with certify: true to retain the combined review separately.",
+        summary: "Inspect period state, compute the period's trial balance, and verify derived registers against the fold. With run, inspect its durable task status and rehearse the remaining reviewed monetary tasks together; the period must match the run. Without run, use one snapshot for the period list, trial balance and normal-period asset checklist, and prepare a Scheduled period-close proposal. Use fa_close_stage_assets with explicit evidence to stage that checklist. Use fa_close_dry_run with certify: true to retain a combined run review.",
         properties: &[
             (
                 "period",

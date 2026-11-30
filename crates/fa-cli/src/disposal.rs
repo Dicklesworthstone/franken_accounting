@@ -302,20 +302,35 @@ fn policy_show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     options(args, &["--account", "--as-known-at"], &[])?;
     let account = required(args, "--account")?;
     let capability = ctx.capability(args, &["read"])?;
-    let mut book = ctx.books.open_admitted(args, |book| {
+    let mut requested_at = None;
+    let out = &ctx.out;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         fa_policy::admit_read(&capability, capability.holder(), book.context().book_id)
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-        book.read_scope(capability.holder(), &capability)??;
+        let (requested, _) = known_at_read_flag(args, book, out, &capability)?;
+        fa_policy::reach(
+            &capability,
+            &fa_policy::Reach {
+                observes: requested.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
+                ..fa_policy::Reach::whole_book(true)
+            },
+            None,
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.read_scope(capability.holder(), &capability)??
+            .admit_whole_book(requested)??;
+        requested_at = requested;
         Ok(())
     })?;
-    let (requested, _) = known_at_read_flag(args, &book, &ctx.out, &capability)?;
-    let at = book
-        .read_scope(capability.holder(), &capability)??
-        .admit_whole_book(requested)??;
+    let at = match requested_at {
+        Some(seq) => seq,
+        None => book
+            .read_scope(capability.holder(), &capability)??
+            .admit_whole_book(None)??,
+    };
     let account_id = account_vid(book.context().book_id, account);
     let policy = book.lot_policy_at(account_id, Some(at), &capability)??;
-    ctx.out.at_book(&book)?;
-    ctx.out.known_at(at);
+    ctx.out.at_prefix(&book, at);
     ctx.out.event(
         "lot_policy",
         vec![

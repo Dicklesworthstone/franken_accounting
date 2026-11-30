@@ -114,7 +114,12 @@ EOF
     # shellcheck disable=SC1090
     . "$harness"
     cargo_build "probe-cargo" "$sub" --workspace
+    : > "$step_dir/continued"
   ) > "$step_dir/stdout.log" 2> "$step_dir/stderr.log" || true
+  if [ "${4:-}" = stop ] && [ -e "$step_dir/continued" ]; then
+    printf 'CONTINUED\n'
+    return
+  fi
   python3 - "$step_dir/step-verdicts.jsonl" "$step_dir/stdout.log" <<'PY'
 import json, pathlib, sys
 manifest = pathlib.Path(sys.argv[1])
@@ -220,6 +225,39 @@ Remote command finished: exit=101"
   return 0
 }
 
+compile_stops_on_unsettled_rch_receipts() {
+  local case_name rc want log actual failed=0
+  for case_name in finished-but-held ack-lost failed-but-held disk-monitor-lost disk-receipt-only lease-ack-refused; do
+    case "$case_name" in
+      finished-but-held)
+        rc=0; want=UNRUN
+        log=$'    Finished dev profile\nRemote command finished: exit=0 in 9ms\nRCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED state=held' ;;
+      ack-lost)
+        rc=1; want=UNRUN
+        log='RCH_SCOPED_COMPLETION_UNCONFIRMED' ;;
+      failed-but-held)
+        rc=101; want=FAIL
+        log=$'error[E0432]: bad\nRemote command finished: exit=101 in 9ms\nRCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED state=held' ;;
+      disk-monitor-lost)
+        rc=137; want=UNRUN
+        log='[RCH] remote hz2 stopped [RCH-E330]: remote_build_disk_budget_exceeded: monitor_unavailable; disk supervisor did not publish a complete receipt; execution cannot be replayed' ;;
+      disk-receipt-only)
+        rc=137; want=UNRUN
+        log='RCH_EXTERNAL_DEADLINE:fixture_DISK_BUDGET:{"reason":"monitor_unavailable","started":true}' ;;
+      lease-ack-refused)
+        rc=137; want=UNRUN
+        log='WARN rch::hook: Failed to persist acknowledged durable lease terminal state: terminal command result contradicts durable delivery; acknowledgement refused' ;;
+    esac
+    actual="$(invoke_cargo_build "$rc" check "$log" stop)"
+    if [ "$actual" != "$want" ]; then
+      gate_fail "compile_stops_on_unsettled_rch_receipts — $case_name: $actual, expected $want and driver exit"
+      failed=1
+    fi
+  done
+  [ "$failed" -eq 0 ] || return 1
+  gate_pass "compile_stops_on_unsettled_rch_receipts (six exit and custody cases)"
+}
+
 # 3. The split `test` step (fa-0hs4.2): check.sh's real cargo_test_jobs over a
 #    fixed three-job list and a fake rch whose answer per job comes from the
 #    scenario. Reports the verdict, attempts, retained job headers, actual
@@ -239,17 +277,41 @@ printf '%s|%s\n' "${RCH_TEST_TIMEOUT_SEC:-fleet}" "$args" >> "$FAKE_STATE/budget
 ran() { printf 'Selected worker: w1 at u@h\nrunning %s test%s\n' "$1" "$([ "$1" = 1 ] || echo s)"; }
 pass() { ran 1; printf 'test %s ... ok\n\ntest result: ok. 1 passed; 0 failed\nRemote command finished: exit=0 in 9ms\n' "$1"; exit 0; }
 case "$FAKE_SCENARIO:$args" in
-  fail-first:*-p\ alpha*|fail-then-lost:*-p\ alpha*)
+  fail-first:*-p\ alpha*|fail-then-lost:*-p\ alpha*|fail-then-unsettled:*-p\ alpha*)
     ran 1; printf 'test a ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed\nRemote command finished: exit=101 in 9ms\n'; exit 101 ;;
   refused-once:*-p\ alpha*)
     [ "$attempt" -ge 2 ] && pass a
     printf '[RCH] no admissible workers available; refusing local fallback\n'; exit 103 ;;
+  disk-refused-once:*-p\ alpha*)
+    [ "$attempt" -ge 2 ] && pass a
+    printf '%s\n' 'RCH_EXTERNAL_DEADLINE:fixture_DISK_BUDGET:{"reason":"admission","started":false}' \
+      '[RCH] remote hz2 stopped [RCH-E330]: remote_build_disk_budget_exceeded: admission; free space cannot cover active build reservations'
+    exit 120 ;;
+  disk-monitor-lost:*-p\ alpha*)
+    printf '%s\n' 'RCH_EXTERNAL_DEADLINE:fixture_DISK_BUDGET:{"reason":"monitor_unavailable","started":true}' \
+      '[RCH] remote hz2 stopped [RCH-E330]: remote_build_disk_budget_exceeded: monitor_unavailable; disk supervisor did not publish a complete receipt; execution cannot be replayed'
+    exit 137 ;;
   refused-always:*-p\ alpha*)
     printf '[RCH] no admissible workers available; refusing local fallback\n'; exit 103 ;;
   lost-after-pass:*--skip\ slow*|fail-then-lost:*--skip\ slow*)
     printf '[RCH] no admissible workers available; refusing local fallback\n'; exit 103 ;;
   unconfirmed:*-p\ alpha*)
     ran 1; printf 'test a ... ok\n\ntest result: ok. 1 passed; 0 failed\n'; exit 0 ;;
+  lost-ack:*-p\ alpha*|fail-then-unsettled:*--skip\ slow*)
+    printf '%s\n' '    Compiling fa v0.0.1' 'RCH_SCOPED_COMPLETION_UNCONFIRMED' \
+      '[RCH] remote trj completion unconfirmed; ownership retained for recovery (no local fallback)'
+    exit 1 ;;
+  held-source:*-p\ alpha*)
+    printf '%s\n' 'RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED state=held'
+    exit 1 ;;
+  unsettled-success:*-p\ alpha*)
+    ran 1; printf 'test a ... ok\n\ntest result: ok. 1 passed; 0 failed\nRemote command finished: exit=0 in 9ms\n'
+    printf '%s\n' 'RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED state=held'
+    exit 0 ;;
+  unsettled-failure:*-p\ alpha*)
+    ran 1; printf 'test a ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed\nRemote command finished: exit=101 in 9ms\n'
+    printf '%s\n' 'RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED state=held'
+    exit 101 ;;
   cap-kill:*-p\ alpha*)
     ran 1; printf 'Remote command finished: exit=137 in 1800000ms\n'; exit 137 ;;
   stale:*--exact\ slow*)
@@ -277,6 +339,7 @@ EOF
       printf 'beta.test.x.isolated.slow\t-p beta --test x -- --exact slow\n'
     }
     cargo_test_jobs
+    touch "$step_dir/continued"
     gate_verdict
   ) > "$step_dir/stdout.log" 2> "$step_dir/stderr.log"
   child_rc=$?
@@ -287,12 +350,15 @@ EOF
   alpha="$(cat "$step_dir/state/"*alpha* 2>/dev/null || echo 0)"
   headers="$(grep -c '^==== test job .* (exit ' "$step_dir/logs/test.log" 2>/dev/null)"
   submissions="$(wc -l < "$step_dir/state/budgets" | tr -d ' ')"
+  if [ "$scenario" = unsettled-failure ] && [ -e "$step_dir/continued" ]; then status="CONTINUED:$status"; fi
   printf '%s %s %s %s %s\n' "$status" "$alpha" "${headers:-0}" "$submissions" "$child_rc"
 }
 
 split_test_jobs_compose_one_step() {
   local got expect scenario failures=0
-  for scenario in pass fail-first refused-once refused-always cap-kill stale lost-after-pass fail-then-lost unconfirmed; do
+  for scenario in pass fail-first refused-once refused-always cap-kill stale lost-after-pass fail-then-lost \
+      unconfirmed lost-ack held-source unsettled-success unsettled-failure fail-then-unsettled \
+      disk-refused-once disk-monitor-lost; do
     got="$(invoke_test_jobs "$scenario")"
     case "$scenario" in
       # Every job ran once and its output is in the one step log.
@@ -300,7 +366,7 @@ split_test_jobs_compose_one_step() {
       # A red job fails the step and never hides the jobs after it.
       fail-first) expect="FAIL 1 3 3 1" ;;
       # A command the offloader never ran is retried; the retry decides.
-      refused-once) expect="PASS 2 3 4 0" ;;
+      refused-once|disk-refused-once) expect="PASS 2 3 4 0" ;;
       # Exhausted admission stops submission; later jobs remain unexecuted.
       refused-always) expect="UNRUN 3 1 3 2" ;;
       # A cap kill executed: a failure, never retried.
@@ -312,6 +378,11 @@ split_test_jobs_compose_one_step() {
       fail-then-lost) expect="FAIL 1 2 4 1" ;;
       # Exit zero without confirmed completion is still UNRUN.
       unconfirmed) expect="UNRUN 1 1 1 2" ;;
+      # An unsettled execution or source namespace must retain the original job.
+      lost-ack|held-source|unsettled-success|disk-monitor-lost) expect="UNRUN 1 1 1 2" ;;
+      unsettled-failure) expect="FAIL 1 1 1 1" ;;
+      # A previous confirmed product failure still dominates the unfinished job.
+      fail-then-unsettled) expect="FAIL 1 2 2 1" ;;
     esac
     if [ "$got" != "$expect" ]; then
       gate_fail "split_test_jobs_compose_one_step — scenario $scenario: got '$got', expected '$expect' (status, alpha attempts, job headers, submissions, child exit)"
@@ -336,7 +407,7 @@ split_test_jobs_compose_one_step() {
     return 1
   fi
   [ "$failures" -eq 0 ] || return 1
-  gate_pass "split_test_jobs_compose_one_step (nine scenarios, real exits and submission counts; isolated budget)"
+  gate_pass "split_test_jobs_compose_one_step (16 scenarios, real exits and submission counts; isolated budget)"
 }
 
 # 4. The real job list covers every workspace package, and every TEST_ISOLATED
@@ -464,6 +535,10 @@ ubs_scan_classifies_each_package_scan() {
   printf 'pub fn b() {}\n' > "$repo/crates/b/src/lib.rs"
   : > "$repo/.ubsignore"
   git -C "$repo" init -q && git -C "$repo" add -A
+  # An untracked standalone directory outside crates/ and tools/ (e.g. web/)
+  # must not be swept into the Rust package scan.
+  mkdir -p "$repo/web/wasm/src"
+  printf 'pub fn ignored_web() {}\n' > "$repo/web/wasm/src/lib.rs"
   cat > "$bin/ubs" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FAKE_UBS_ARGS"
@@ -588,8 +663,8 @@ EOF
 # worker), so no worker builds the whole pool; a listing the offloader never
 # runs leaves test-list UNRUN.
 test_jobs_and_listings_follow_their_package_worker() {
-  local scenario dir want_list
-  for scenario in pass refused-list; do
+  local scenario dir want_list failures=0
+  for scenario in pass refused-list lost-list held-list failed-held-list; do
     dir="$base/spread-$scenario"
     mkdir -p "$dir/bin" "$dir/state" "$dir/ws/alpha/tests" "$dir/ws/beta/tests" "$dir/ws/gamma" "$dir/logs"
     printf '[workspace]\nmembers = ["alpha", "beta", "gamma"]\n' > "$dir/ws/Cargo.toml"
@@ -604,6 +679,14 @@ printf 'Selected worker: %s at u@h\n' "${RCH_WORKER:-default}"
 case "$FAKE_SCENARIO:$args" in
   refused-list:*-p\ beta\ --\ --list*)
     printf '[RCH] no admissible workers available; refusing local fallback\n'; exit 103 ;;
+  lost-list:*-p\ beta\ --\ --list*)
+    printf 'RCH_SCOPED_COMPLETION_UNCONFIRMED\n'; exit 1 ;;
+  held-list:*-p\ beta\ --\ --list*)
+    printf 'case_one: test\nRemote command finished: exit=0 in 9ms\n'
+    printf 'RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED state=held\n'; exit 0 ;;
+  failed-held-list:*-p\ beta\ --\ --list*)
+    printf 'error[E0432]: bad\nRemote command finished: exit=101 in 9ms\n'
+    printf 'RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED state=held\n'; exit 101 ;;
   *--\ --list*)
     printf 'case_one: test\nRemote command finished: exit=0 in 9ms\n'; exit 0 ;;
   *)
@@ -614,6 +697,7 @@ EOF
     (
       export PATH="$dir/bin:$PATH" FAKE_STATE="$dir/state" FAKE_SCENARIO="$scenario"
       export CHECK_LOG_DIR="$dir/logs" CHECK_STEP_MANIFEST="$dir/step-verdicts.jsonl" CHECK_TEST_WORKERS="w1 w2"
+      export CHECK_TEST_ATTEMPTS=3
       # shellcheck source=../lib/gate_verdict.sh
       . "$SOURCE_ROOT/scripts/lib/gate_verdict.sh"
       gate_init "inner"
@@ -627,13 +711,13 @@ EOF
       }
       cargo_test_jobs
       cargo_test_lists
+      : > "$dir/continued"
     ) > "$dir/stdout.log" 2>&1
     # alpha weighs 4 -> w1; beta (2) and gamma (1) -> w2. Every job and every
     # listing passes the same CHECK_TEST_CONFIG (default: no debuginfo), so
     # they build one pool.
     if grep -E '^w2\|.*-p alpha|^w1\|.*-p (beta|gamma)|^default\|' "$dir/state/workers" >/dev/null \
       || [ "$(grep -c '^w1|.*-p alpha' "$dir/state/workers")" -lt 4 ] \
-      || ! grep -q '^w2|.*-p gamma -- --list' "$dir/state/workers" \
       || grep -v -e '--config profile.dev.debug=false --config profile.test.debug=false -p ' "$dir/state/workers" | grep -q . \
       || ! grep -q '^PASS test (5 jobs' "$dir/stdout.log"; then
       gate_fail "test_jobs_and_listings_follow_their_package_worker — $scenario: $(tr '\n' '|' < "$dir/state/workers") / $(tr '\n' '|' < "$dir/stdout.log")"
@@ -641,12 +725,28 @@ EOF
     fi
     want_list='PASS test-list (3 package listings)'
     [ "$scenario" = refused-list ] && want_list='UNRUN test-list — 1 of 3 package listings did not run or complete: beta'
+    case "$scenario" in
+      pass|refused-list)
+        if ! grep -q '^w2|.*-p gamma -- --list' "$dir/state/workers" || [ ! -e "$dir/continued" ]; then
+          gate_fail "test_jobs_and_listings_follow_their_package_worker — $scenario must finish the ordinary listing scope"
+          return 1
+        fi ;;
+      *)
+        if [ "$(grep -c '^w2|.*-p beta -- --list' "$dir/state/workers")" -ne 1 ] \
+          || grep -q '^w2|.*-p gamma -- --list' "$dir/state/workers" || [ -e "$dir/continued" ]; then
+          gate_fail "test_jobs_and_listings_follow_their_package_worker — $scenario resubmitted or proceeded after an unsettled listing"
+          failures=$((failures + 1))
+        fi
+        want_list='UNRUN test-list — 1 of 2 package listings did not run or complete: beta'
+        [ "$scenario" = failed-held-list ] && want_list='FAIL test-list (1 of 2 package listings failed: beta)' ;;
+    esac
     if ! grep -Fq "$want_list" "$dir/stdout.log"; then
       gate_fail "test_jobs_and_listings_follow_their_package_worker — $scenario: test-list: $(grep -E '^(PASS|FAIL|UNRUN) test-list' "$dir/stdout.log")"
-      return 1
+      failures=$((failures + 1))
     fi
   done
-  gate_pass "test_jobs_and_listings_follow_their_package_worker (alpha->w1, beta+gamma->w2 for jobs and listings; a refused listing is UNRUN)"
+  [ "$failures" -eq 0 ] || return 1
+  gate_pass "test_jobs_and_listings_follow_their_package_worker (five worker, refusal and recovery cases)"
 }
 
 # This is an argv-contract test, not evidence that a Rust build ran. Every
@@ -912,6 +1012,7 @@ PY
 bench_only_returns_after_the_smoke_verdict
 ssh_timeout_exit1_is_unrun
 classifier_table_covers_rch_markers_and_exit_codes
+compile_stops_on_unsettled_rch_receipts
 split_test_jobs_compose_one_step
 split_test_job_list_covers_the_workspace
 check_summary_matches_the_proof_verifier

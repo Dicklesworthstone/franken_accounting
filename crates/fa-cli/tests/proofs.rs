@@ -2967,3 +2967,428 @@ fn a_suffix_carries_every_appended_leaf_and_verifies_against_both_checkpoints() 
     );
     assert!(!f.dir.join("reversed").exists());
 }
+
+#[test]
+fn sample_and_export_with_proofs_admit_pinned_and_refuse_out_of_scope_pre_stamp() {
+    let dir = temp_dir();
+    let book = dir.join("book");
+    ok(&book, &["book", "create", "--name", "SampleExportScope"]);
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"1200","name":"AR","type":"Asset","unit":"USD","subledger":"ar"},{"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"}]}"#,
+    );
+    ok(&book, &["chart", "import", &chart]);
+    ok(&book, &["chart", "role", "1200", "receivable"]);
+    ok(&book, &["period", "create", "--fiscal-year", "2026"]);
+    ok(&book, &["period", "open", "FY2026-P01"]);
+    let doc_path = write(&dir, "inv.txt", "Customer invoice for pinned sample test");
+    let doc = ok(
+        &book,
+        &[
+            "document",
+            "add",
+            &doc_path,
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let doc_oid = text(&doc, "oid").to_string();
+
+    let post_ar = |key: &str, day: &str, amount: &str| {
+        let intent = write(
+            &dir,
+            &format!("{key}.json"),
+            &format!(
+                r#"{{"idempotency_key":"{key}","effective_date":"{day}","legs":[{{"side":"debit","account":"1200","amount":"{amount} USD"}},{{"side":"credit","account":"4000","amount":"{amount} USD"}}]}}"#
+            ),
+        );
+        ok(
+            &book,
+            &["post", "--intent", &intent, "--evidence", &doc_oid],
+        );
+    };
+    post_ar("ar-inv-1", "2026-01-10", "500.00");
+    let checkpoint = ok(&book, &["checkpoint", "create", "--grant", "witness"]);
+    let checkpoint_state = text(&checkpoint, "oid").to_string();
+    let pin = integer(checkpoint.get("coordinate").unwrap(), "known_at");
+    let pin_str = pin.to_string();
+    let past_pin_str = (pin + 1).to_string();
+
+    // Advance HEAD beyond `pin` with a second AR invoice.
+    post_ar("ar-inv-2", "2026-01-20", "700.00");
+
+    let head_of = || -> i128 {
+        let info = ok(&book, &["book", "info"]);
+        integer(info.get("coordinate").unwrap(), "known_at")
+    };
+    let access_since = |since: i128| -> i128 {
+        let log = ok(&book, &["access", "log", "--since", &since.to_string()]);
+        integer(&log, "count")
+    };
+    assert!(head_of() > pin);
+
+    let issue = |name: &str, extra: &[&str]| -> String {
+        let path = dir.join(format!("{name}.token"));
+        let path_str = path.to_str().unwrap().to_string();
+        let mut args = vec![
+            "capability",
+            "issue",
+            "--holder",
+            name,
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--grant",
+            "read",
+            "--grant",
+            "issue_capability",
+            "--out",
+            &path_str,
+        ];
+        args.extend_from_slice(extra);
+        ok(&book, &args);
+        path_str
+    };
+    let pinned_token = issue(
+        "pinned-auditor",
+        &[
+            "--op",
+            "produce",
+            "--grant",
+            "produce",
+            "--known-at-most",
+            &pin_str,
+        ],
+    );
+    let periods_token = issue("period-auditor", &["--period", "FY2026-P01"]);
+    let accounts_token = issue("account-auditor", &["--account", "1000"]);
+    let effective_token = issue("effective-auditor", &["--effective-through", "2026-01-15"]);
+
+    // 1. Positive pinned `sample` (explicit account, `--population ar`, and `--as-of`).
+    for (label, extra) in [
+        (
+            "pinned account sample",
+            vec![
+                "--token",
+                pinned_token.as_str(),
+                "sample",
+                "uniform",
+                "--account",
+                "1200",
+                "--seed",
+                "7",
+                "--size",
+                "1",
+                "--as-known-at",
+                pin_str.as_str(),
+            ],
+        ),
+        (
+            "pinned population ar-open sample",
+            vec![
+                "--token",
+                pinned_token.as_str(),
+                "sample",
+                "uniform",
+                "--population",
+                "ar-open",
+                "--seed",
+                "7",
+                "--size",
+                "1",
+                "--as-known-at",
+                pin_str.as_str(),
+            ],
+        ),
+        (
+            "pinned as-of sample",
+            vec![
+                "--token",
+                pinned_token.as_str(),
+                "sample",
+                "uniform",
+                "--account",
+                "1200",
+                "--as-of",
+                "2026-01-31",
+                "--seed",
+                "7",
+                "--size",
+                "1",
+                "--as-known-at",
+                pin_str.as_str(),
+            ],
+        ),
+    ] {
+        let (code, res) = run(&book, &extra);
+        assert_eq!(code, 0, "{label}: {}", res.render());
+        assert_eq!(
+            integer(res.get("coordinate").unwrap(), "known_at"),
+            pin,
+            "{label} coordinate must stay pinned"
+        );
+        assert_eq!(
+            integer(&res, "population_count"),
+            1,
+            "{label} must see only the pre-pin invoice"
+        );
+    }
+
+    // 2. Exit-2 missing account on pinned `sample` keeps coordinate pinned (never leaks HEAD).
+    let (code, missing_acct) = run(
+        &book,
+        &[
+            "--token",
+            &pinned_token,
+            "sample",
+            "uniform",
+            "--account",
+            "9999",
+            "--seed",
+            "7",
+            "--size",
+            "1",
+            "--as-known-at",
+            &pin_str,
+        ],
+    );
+    assert_eq!(code, 2, "{}", missing_acct.render());
+    assert_eq!(
+        integer(missing_acct.get("coordinate").unwrap(), "known_at"),
+        pin,
+        "missing account error leaked HEAD: {}",
+        missing_acct.render()
+    );
+
+    // 3. Out-of-scope `sample` calls refuse pre-stamp with Null coordinate and zero AccessEvents.
+    for (label, argv) in [
+        (
+            "sample pinned HEAD",
+            vec![
+                "--token",
+                pinned_token.as_str(),
+                "sample",
+                "uniform",
+                "--account",
+                "1200",
+                "--seed",
+                "7",
+                "--size",
+                "1",
+            ],
+        ),
+        (
+            "sample pinned past-pin",
+            vec![
+                "--token",
+                pinned_token.as_str(),
+                "sample",
+                "uniform",
+                "--account",
+                "1200",
+                "--seed",
+                "7",
+                "--size",
+                "1",
+                "--as-known-at",
+                past_pin_str.as_str(),
+            ],
+        ),
+        (
+            "sample periods caveat",
+            vec![
+                "--token",
+                periods_token.as_str(),
+                "sample",
+                "uniform",
+                "--account",
+                "1200",
+                "--seed",
+                "7",
+                "--size",
+                "1",
+            ],
+        ),
+        (
+            "sample accounts caveat",
+            vec![
+                "--token",
+                accounts_token.as_str(),
+                "sample",
+                "uniform",
+                "--account",
+                "1200",
+                "--seed",
+                "7",
+                "--size",
+                "1",
+            ],
+        ),
+        (
+            "sample effective caveat on all-effective",
+            vec![
+                "--token",
+                effective_token.as_str(),
+                "sample",
+                "uniform",
+                "--account",
+                "1200",
+                "--seed",
+                "7",
+                "--size",
+                "1",
+            ],
+        ),
+        (
+            "sample effective caveat past as-of",
+            vec![
+                "--token",
+                effective_token.as_str(),
+                "sample",
+                "uniform",
+                "--account",
+                "1200",
+                "--as-of",
+                "2026-01-31",
+                "--seed",
+                "7",
+                "--size",
+                "1",
+            ],
+        ),
+    ] {
+        let before = head_of();
+        let (code, err) = run(&book, &argv);
+        assert_eq!(code, 7, "{label}: {}", err.render());
+        assert_eq!(
+            err.get("coordinate"),
+            Some(&Json::Null),
+            "{label} leaked coordinate: {}",
+            err.render()
+        );
+        assert_eq!(
+            access_since(before),
+            0,
+            "{label} committed spurious AccessEvent"
+        );
+    }
+
+    // 4. Plain pinned `export ads --period --account --as-known-at <pin>` succeeds with
+    // coordinate pinned to `pin`, while `--with-proofs` refuses pre-stamp (fa-2q91: checks
+    // checkpoint chain integrity at HEAD) with zero AccessEvents and no --out directory.
+    let run_in_dir = |args: &[&str]| -> (i32, Json) {
+        let output = Command::new(env!("CARGO_BIN_EXE_fa"))
+            .current_dir(&dir)
+            .arg("--book")
+            .arg(&book)
+            .args(args)
+            .arg("--json")
+            .env_remove("FA_BOOK")
+            .env_remove("FA_TOKEN")
+            .output()
+            .expect("run fa");
+        let stdout = String::from_utf8(output.stdout).expect("UTF-8 stdout");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let parsed = parse_line(&stdout, &stderr);
+        (output.status.code().unwrap_or(-1), parsed)
+    };
+    let (code, exported) = run_in_dir(&[
+        "--token",
+        &pinned_token,
+        "export",
+        "ads",
+        "--period",
+        "FY2026-P01",
+        "--account",
+        "1200",
+        "--as-known-at",
+        &pin_str,
+        "--out",
+        "ads-pinned",
+    ]);
+    assert_eq!(code, 0, "{}", exported.render());
+    assert_eq!(
+        integer(exported.get("coordinate").unwrap(), "known_at"),
+        pin,
+        "pinned ADS export leaked HEAD: {}",
+        exported.render()
+    );
+    assert!(dir.join("ads-pinned").exists());
+
+    let before = head_of();
+    let (code, proved_refused) = run_in_dir(&[
+        "--token",
+        &pinned_token,
+        "export",
+        "ads",
+        "--period",
+        "FY2026-P01",
+        "--account",
+        "1200",
+        "--with-proofs",
+        "--state",
+        &checkpoint_state,
+        "--out",
+        "ads-proved",
+    ]);
+    assert_eq!(code, 7, "{}", proved_refused.render());
+    assert_eq!(proved_refused.get("coordinate"), Some(&Json::Null));
+    assert_eq!(access_since(before), 0);
+    assert!(!dir.join("ads-proved").exists());
+
+    // 5. Exit-2 missing account on pinned `export ads` keeps coordinate pinned and creates no dir.
+    let (code, missing_export_acct) = run_in_dir(&[
+        "--token",
+        &pinned_token,
+        "export",
+        "ads",
+        "--period",
+        "FY2026-P01",
+        "--account",
+        "9999",
+        "--as-known-at",
+        &pin_str,
+        "--out",
+        "ads-missing-acct",
+    ]);
+    assert_eq!(code, 2, "{}", missing_export_acct.render());
+    assert_eq!(
+        integer(missing_export_acct.get("coordinate").unwrap(), "known_at"),
+        pin,
+        "export missing account error leaked HEAD: {}",
+        missing_export_acct.render()
+    );
+    assert!(!dir.join("ads-missing-acct").exists());
+
+    // 6. Unresolvable instant `--as-known-at` on `export part370` refuses pre-stamp with zero AccessEvent.
+    let before = head_of();
+    let (code, p370_err) = run(
+        &book,
+        &[
+            "export",
+            "part370",
+            "--as-of",
+            "2026-01-31",
+            "--as-known-at",
+            "2026-01-01T00:00:00Z",
+            "--grant",
+            "produce",
+        ],
+    );
+    assert_ne!(code, 0, "{}", p370_err.render());
+    assert_eq!(
+        p370_err.get("coordinate"),
+        Some(&Json::Null),
+        "export part370 leaked coordinate: {}",
+        p370_err.render()
+    );
+    assert_eq!(
+        access_since(before),
+        0,
+        "export part370 committed spurious AccessEvent"
+    );
+}

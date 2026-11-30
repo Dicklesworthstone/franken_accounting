@@ -36,7 +36,9 @@ use fa_time::DateDay;
 use fgdb_types::{CommitSeq, VId};
 
 use crate::args::Args;
-use crate::cli::{Ctx, Fail, Out, hex, known_at_flag, registered_unit_code, render_amount, usage};
+use crate::cli::{
+    Ctx, Fail, Out, hex, known_at_read_flag, registered_unit_code, render_amount, usage,
+};
 use crate::json::{Json, obj, s};
 
 const EXAMPLE: &str = "fa sample uniform --account <code> --seed <u64> --size <n> [--as-of YYYY-MM-DD] [--as-known-at HEAD|<seq>|<RFC3339>] --json, or fa sample mus --account <code> --seed <u64> (--interval \"<amount> <UNIT>\" | --tolerable \"<amount> <UNIT>\" --expected \"<amount> <UNIT>\" --confidence 90|95|99) [...]";
@@ -253,13 +255,47 @@ pub(crate) fn sample_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     // caveats before its query, exactly as `fa open-items` is.
     let who = ctx.principal(args);
     let capability = ctx.capability(args, &["read"])?;
+    let explicit_account = args.flag("--account");
+    let mut requested = None;
+    let out = &ctx.out;
     let book = ctx.books.open_admitted(args, |book| {
-        book.read_scope(who, &capability)??;
+        let (req, _) = known_at_read_flag(args, book, out, &capability)?;
+        let scope = book.read_scope(who, &capability)??;
+        if population_role.is_some() {
+            // Role resolution reads the role map and chart at `req`: whole-book reach.
+            let reach = fa_policy::Reach {
+                observes: req.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
+                ..fa_policy::Reach::whole_book(true)
+            };
+            fa_policy::reach(&capability, &reach, None)
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            scope.admit_whole_book(req)??;
+        } else {
+            match as_of {
+                Some(day) => {
+                    scope.admit_as_of(day, req)??;
+                }
+                None => {
+                    let account =
+                        account_vid(book.context().book_id, explicit_account.unwrap_or_default());
+                    scope.admit_report(
+                        &fa::ReportSelection::OpenItems {
+                            account: Some(account),
+                        },
+                        req,
+                    )??;
+                }
+            }
+        }
+        requested = Some(req);
         Ok(())
     })?;
-    let (requested, _) = known_at_flag(args, &book, &ctx.out)?;
+    let requested = requested.flatten();
+    if let Some(seq) = requested {
+        ctx.out.known_at(seq);
+    }
     let code: String = match population_role {
-        None => args.flag("--account").unwrap_or_default().to_string(),
+        None => explicit_account.unwrap_or_default().to_string(),
         Some(role) => role_account(&book, &capability, requested, role)?,
     };
     let code = code.as_str();

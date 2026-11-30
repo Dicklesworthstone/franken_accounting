@@ -444,6 +444,29 @@ fn manual_cost_plugs_and_unapproved_policy_changes_fail_without_posting() -> std
         &["chart", "lot-policy", "show", "--account", "1400", "--json"],
     ));
     assert_eq!(text(&selected, "law"), "LIFO");
+    let earlier = before.render();
+    let historical = ok(
+        &book,
+        "show the earlier recorded policy",
+        &[
+            "chart",
+            "lot-policy",
+            "show",
+            "--account",
+            "1400",
+            "--as-known-at",
+            &earlier,
+            "--json",
+        ],
+    );
+    assert_eq!(field(&historical, "known_at"), Some(earlier.as_str()));
+    assert_eq!(text(&doc(&historical), "law"), "FIFO");
+    let (code, out, _) = run(
+        &book,
+        "reject history on a chart command without a selector",
+        &["chart", "list", "--as-known-at", &earlier, "--json"],
+    );
+    assert_eq!(code, 2, "{out}");
     let current = doc(&ok(
         &book,
         "old effective date under current law",

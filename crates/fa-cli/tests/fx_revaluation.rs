@@ -199,7 +199,20 @@ impl Fixture {
         let book = dir.join("book");
         ok(&book, &["book", "create", "--name", "Retained FX closing"]);
         let chart = dir.join("chart.json");
-        std::fs::write(&chart, r#"{"accounts":[{"code":"1200","name":"EUR Receivable","type":"Asset","unit":"EUR"},{"code":"1290","name":"Receivable Valuation","type":"Asset","unit":"USD"},{"code":"2200","name":"EUR Payable","type":"Liability","unit":"EUR"},{"code":"2290","name":"Payable Valuation","type":"Liability","unit":"USD"},{"code":"4000","name":"EUR Revenue","type":"Revenue","unit":"EUR"},{"code":"4700","name":"Unrealized Gain","type":"Revenue","unit":"USD"},{"code":"6000","name":"EUR Expense","type":"Expense","unit":"EUR"},{"code":"6700","name":"Unrealized Loss","type":"Expense","unit":"USD"}]}"#).unwrap();
+        std::fs::write(&chart, r#"{"accounts":[
+            {"code":"1200","name":"EUR Receivable","type":"Asset","unit":"EUR"},
+            {"code":"1290","name":"Receivable Valuation","type":"Asset","unit":"USD"},
+            {"code":"1500","name":"Equipment","type":"Asset","unit":"USD"},
+            {"code":"1590","name":"Accumulated Depreciation","type":"Asset","normal_balance":"credit","unit":"USD"},
+            {"code":"2200","name":"EUR Payable","type":"Liability","unit":"EUR"},
+            {"code":"2290","name":"Payable Valuation","type":"Liability","unit":"USD"},
+            {"code":"3000","name":"Capital","type":"Equity","unit":"USD"},
+            {"code":"4000","name":"EUR Revenue","type":"Revenue","unit":"EUR"},
+            {"code":"4700","name":"Unrealized Gain","type":"Revenue","unit":"USD"},
+            {"code":"6000","name":"EUR Expense","type":"Expense","unit":"EUR"},
+            {"code":"6500","name":"Depreciation Expense","type":"Expense","unit":"USD"},
+            {"code":"6700","name":"Unrealized Loss","type":"Expense","unit":"USD"}
+        ]}"#).unwrap();
         ok(&book, &["chart", "import", chart.to_str().unwrap()]);
         ok(&book, &["period", "create", "--fiscal-year", "2026"]);
         ok(&book, &["period", "open", PERIOD]);
@@ -376,6 +389,199 @@ impl Fixture {
             .unwrap()
             .0
     }
+}
+
+#[test]
+fn reviewed_asset_and_fx_drafts_rehearse_at_one_recorded_prefix() {
+    let f = Fixture::new();
+    f.post_source("close-eur-receivable", false, "100.00");
+    let closing = f.closing_rate(12);
+    let rate = format!("D:{}", text(data(&closing), "oid"));
+    let acquisition = f.file(
+        "close-asset.json",
+        r#"{"effective_date":"2026-01-05","idempotency_key":"close-acquisition","legs":[
+            {"side":"debit","account":"1500","amount":"100.00 USD"},
+            {"side":"credit","account":"3000","amount":"100.00 USD"}
+        ]}"#,
+    );
+    let acquired = ok(
+        &f.book,
+        &[
+            "post",
+            "--intent",
+            &acquisition,
+            "--evidence",
+            &f.evidence,
+            "--yes",
+        ],
+    );
+    ok(
+        &f.book,
+        &[
+            "schedule",
+            "asset",
+            "create",
+            "press",
+            "--kind",
+            "depreciation",
+            "--acquisition",
+            text(data(&acquired), "vid"),
+            "--leg",
+            "0",
+            "--first-period",
+            PERIOD,
+            "--periods",
+            "3",
+            "--salvage",
+            "0.00 USD",
+            "--expense",
+            "6500",
+            "--accumulated",
+            "1590",
+            "--rounding-law",
+            "HalfEven",
+            "--date",
+            "2026-01-05",
+            "--key",
+            "close-press",
+        ],
+    );
+    let checklist = ok(&f.book, &["close", "dry-run", "--period", PERIOD]);
+    let [charge] = rows(data(&checklist), "charges") else {
+        panic!("expected one scheduled charge: {checklist:?}");
+    };
+    assert_eq!(text(charge, "amount"), "33.33 USD");
+    let at = integer(data(&checklist), "known_at").to_string();
+    let evidence = format!("{}=D:{}", text(charge, "schedule_entry"), f.evidence);
+    agent_ok(&f, &["draft", "new", "asset-close"]);
+    let asset = agent_ok(
+        &f,
+        &[
+            "close",
+            "stage-assets",
+            "--period",
+            PERIOD,
+            "--as-known-at",
+            &at,
+            "--draft",
+            "asset-close",
+            "--evidence",
+            &evidence,
+            "--key",
+            "close-depreciation",
+        ],
+    );
+    assert_eq!(text(&asset, "event"), "draft_planned");
+    let fx_review = agent_ok(
+        &f,
+        &[
+            "fx",
+            "revalue",
+            "--period",
+            PERIOD,
+            "--account",
+            "1200",
+            "--rate",
+            &rate,
+            "--key",
+            "close-revaluation",
+            "--review-only",
+        ],
+    );
+    assert_eq!(text(data(&fx_review), "delta"), "10.00 USD");
+    agent_ok(&f, &["draft", "new", "fx-close"]);
+    let fx = agent_ok(
+        &f,
+        &[
+            "fx",
+            "revalue",
+            "--review",
+            text(data(&fx_review), "bytes"),
+            "--digest",
+            text(data(&fx_review), "review_digest"),
+            "--draft",
+            "fx-close",
+        ],
+    );
+    let retain_review = |draft: &str| {
+        let (status, events) = run_many(
+            &f.book,
+            &[
+                "close",
+                "dry-run",
+                "--period",
+                PERIOD,
+                "--draft",
+                draft,
+                "--certify",
+            ],
+            None,
+        );
+        assert_eq!(status, 0, "{events:?}");
+        let cert = events
+            .iter()
+            .find(|event| text(event, "event") == "report_certificate")
+            .unwrap();
+        text(data(cert), "oid").to_string()
+    };
+    let asset_cert = retain_review("asset-close");
+    let fx_cert = retain_review("fx-close");
+    let asset_entry = text(data(&asset), "entry");
+    let fx_entry = text(data(&fx), "entry");
+    let tasks = format!(
+        r#"[
+        {{"id":"asset","depends_on":["fx"],"certificate":"C:{asset_cert}"}},
+        {{"id":"fx","certificate":"C:{fx_cert}"}},
+        {{"id":"finish","depends_on":["asset"],"transition":"close"}}
+    ]"#
+    );
+    ok(
+        &f.book,
+        &[
+            "close",
+            "start",
+            "--run",
+            "month-end",
+            "--period",
+            PERIOD,
+            "--tasks",
+            &tasks,
+            "--as",
+            "close-controller",
+        ],
+    );
+    let before = head(&f.book);
+    let report = ok(&f.book, &["close", "dry-run", "--run", "month-end"]);
+    assert_eq!(text(&report, "event"), "close_run_rehearsal");
+    assert_eq!(integer(data(&report), "source_known_at"), before);
+    assert_eq!(
+        data(&report).get("complete_on_trunk"),
+        Some(&Json::Bool(false))
+    );
+    let [fx_task, asset_task, finish] = rows(data(&report), "tasks") else {
+        panic!("expected two monetary tasks and one transition: {report:?}");
+    };
+    for (task, id, entry) in [
+        (fx_task, "fx", fx_entry),
+        (asset_task, "asset", asset_entry),
+    ] {
+        assert_eq!(text(task, "id"), id);
+        assert_eq!(text(task, "state"), "rehearsed");
+        let [effect] = rows(task, "entries") else {
+            panic!("expected one native effect: {task:?}");
+        };
+        assert_eq!(text(effect, "vid"), entry);
+    }
+    assert!(integer(fx_task, "recorded_at") < integer(asset_task, "recorded_at"));
+    assert_eq!(text(finish, "state"), "transition-review-required");
+    for (account, delta) in [("1290", "10.00 USD"), ("6500", "33.33 USD")] {
+        let line = rows(data(&report), "rows")
+            .iter()
+            .find(|row| text(row, "code") == account)
+            .unwrap();
+        assert_eq!(text(line, "delta"), delta);
+    }
+    assert_eq!(head(&f.book), before);
 }
 
 #[test]

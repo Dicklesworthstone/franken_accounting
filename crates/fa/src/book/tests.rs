@@ -336,9 +336,11 @@ fn lab_lifecycle(seed: u64) -> (Fold, [u8; 32], Vec<String>) {
         .await
         .unwrap();
         let replay_events_start = vfs.events().len();
+        let replay_reader = Capability::embedded(VId(1), &["read"]).unwrap();
         let (mut scratch, map) = book
             .replay_into(
                 &cx,
+                &replay_reader,
                 scratch_db,
                 &BookKeys::for_development(0x63),
                 None,
@@ -347,7 +349,10 @@ fn lab_lifecycle(seed: u64) -> (Fold, [u8; 32], Vec<String>) {
             .await
             .unwrap()
             .unwrap();
-        let verified = book.verify_replay(&cx, &scratch, &map).unwrap().unwrap();
+        let verified = book
+            .verify_replay(&cx, &replay_reader, &scratch, &map)
+            .unwrap()
+            .unwrap();
         assert_eq!(verified.pairs_checked, map.pairs.len());
         assert_eq!(
             scratch.fold_period(&cx, &march).unwrap().cells,
@@ -1643,9 +1648,11 @@ fn prepared_post_close_race(runtime: &mut LabRuntime) -> RaceObservation {
             .await
             .unwrap();
             let replay_events_start = vfs.events().len();
+            let replay_reader = Capability::embedded(VId(1), &["read"]).unwrap();
             let (scratch, map) = book
                 .replay_into(
                     &cx,
+                    &replay_reader,
                     scratch_db,
                     &BookKeys::for_development(0x6a),
                     None,
@@ -1654,7 +1661,10 @@ fn prepared_post_close_race(runtime: &mut LabRuntime) -> RaceObservation {
                 .await
                 .unwrap()
                 .unwrap();
-            let verified = book.verify_replay(&cx, &scratch, &map).unwrap().unwrap();
+            let verified = book
+                .verify_replay(&cx, &replay_reader, &scratch, &map)
+                .unwrap()
+                .unwrap();
             assert!(!map.pairs.is_empty());
             assert_eq!(verified.pairs_checked, map.pairs.len());
             let replayed = scratch.fold_period(&cx, &march).unwrap();
@@ -9939,15 +9949,17 @@ fn a_scratch_replay_reproduces_the_book_and_scenario_posts_stay_in_it() {
 
     // The root's current version starts at the checkpoint, but its
     // original creating commit still admits this earlier monetary prefix.
+    let replay_reader = Capability::embedded(principal, &["read"]).unwrap();
     let (historical, historical_map) = book
         .replay_into_scratch(
+            &replay_reader,
             Some(historical_prefix),
             BookKeys::for_development(0x5e),
             Entropy::deterministic(0x5e),
         )
         .unwrap()
         .expect("checkpoint maintenance cannot move genesis");
-    book.verify_replay(&historical, &historical_map)
+    book.verify_replay(&replay_reader, &historical, &historical_map)
         .unwrap()
         .expect("the historical map still verifies after the checkpoint");
     assert_eq!(historical_map.source_prefix, historical_prefix);
@@ -10002,6 +10014,7 @@ fn a_scratch_replay_reproduces_the_book_and_scenario_posts_stay_in_it() {
 
     let before_genesis = book
         .replay_into_scratch(
+            &replay_reader,
             Some(CommitSeq(0)),
             BookKeys::for_development(0x5c),
             Entropy::deterministic(0x5c),
@@ -10019,6 +10032,7 @@ fn a_scratch_replay_reproduces_the_book_and_scenario_posts_stay_in_it() {
 
     let (mut scratch, map) = book
         .replay_into_scratch(
+            &replay_reader,
             None,
             BookKeys::for_development(0x5d),
             Entropy::deterministic(0x5d),
@@ -10026,7 +10040,7 @@ fn a_scratch_replay_reproduces_the_book_and_scenario_posts_stay_in_it() {
         .expect("kernel")
         .expect("replays");
     let verified = book
-        .verify_replay(&scratch, &map)
+        .verify_replay(&replay_reader, &scratch, &map)
         .expect("kernel")
         .expect("verifies");
     assert_eq!(verified.pairs_checked, map.pairs.len());
@@ -10091,10 +10105,17 @@ fn a_scratch_replay_reproduces_the_book_and_scenario_posts_stay_in_it() {
         book.fold_period(&march).unwrap().cells
     );
     // The map still describes the replayed prefix; a removed pair does not.
-    assert!(book.verify_replay(&scratch, &map).unwrap().is_ok());
+    assert!(
+        book.verify_replay(&replay_reader, &scratch, &map)
+            .unwrap()
+            .is_ok()
+    );
     let mut gap = map.clone();
     gap.pairs.remove(1);
-    let refused = book.verify_replay(&scratch, &gap).unwrap().unwrap_err();
+    let refused = book
+        .verify_replay(&replay_reader, &scratch, &gap)
+        .unwrap()
+        .unwrap_err();
     assert_eq!((refused.code, refused.exit), ("FA-REF-135", 8), "{refused}");
 }
 
@@ -11858,6 +11879,94 @@ fn sync_reads_require_capability_and_context() {
         .unwrap()
         .expect_err("period beyond effective caveat must refuse before observation");
     assert_eq!(oos_err.exit, fa_journal::exit::SAFETY);
+
+    // Choosing HEAD differs from selecting the same sequence explicitly.
+    let head = book.head().unwrap();
+    let pinned = read_cap.clone().known_at_most(head);
+    let fixed_jan = Coordinate::at_seq(head, EffectiveSelector::Period("FY2026-P01".into()));
+    let pinned_scope = book
+        .read_scope_in(&live_cx, principal, &pinned)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        book.trial_balance_at_coordinate(&live_cx, &pinned, &fixed_jan)
+            .unwrap()
+            .unwrap()
+            .known_at,
+        head
+    );
+    assert_eq!(
+        book.explain_balance_at_coordinate(&live_cx, &pinned, cash, &fixed_jan)
+            .unwrap()
+            .unwrap()
+            .cells[0]
+            .debits,
+        10_000
+    );
+    assert!(
+        book.read_entry_at_coordinate(
+            &live_cx,
+            &pinned,
+            e_jan,
+            &Coordinate::at_seq(head, EffectiveSelector::All)
+        )
+        .unwrap()
+        .unwrap()
+        .is_some()
+    );
+    let latest_jan = Coordinate::period("FY2026-P01");
+    for outcome in [
+        book.trial_balance_at_coordinate(&live_cx, &pinned, &latest_jan)
+            .unwrap()
+            .map(|_| ()),
+        book.explain_balance_at_coordinate(&live_cx, &pinned, cash, &latest_jan)
+            .unwrap()
+            .map(|_| ()),
+        book.read_entry_at_coordinate(&live_cx, &pinned, e_jan, &Coordinate::default())
+            .unwrap()
+            .map(|_| ()),
+        pinned_scope
+            .trial_balance_at(&["FY2026-P01".into()], None)
+            .unwrap()
+            .map(|_| ()),
+        pinned_scope.admit_as_of(jan_10, None).unwrap().map(|_| ()),
+        pinned_scope
+            .period_at("FY2026-P01", None)
+            .unwrap()
+            .map(|_| ()),
+        pinned_scope.read_entry(e_jan, None).unwrap().map(|_| ()),
+        pinned_scope
+            .trial_balance_at_coordinate(&Coordinate::at_seq(
+                CommitSeq(head.0 + 1),
+                EffectiveSelector::Period("FY2026-P01".into()),
+            ))
+            .unwrap()
+            .map(|_| ()),
+    ] {
+        let refusal =
+            outcome.expect_err("a historical-only reader must select an allowed sequence");
+        assert!(refusal.message.contains("`known_at` caveat"), "{refusal:?}");
+    }
+
+    let january_activity = EffectiveSelector::Activity(vec!["FY2026-P01".into()]);
+    let period_only = read_cap.clone().for_periods(&["FY2026-P01"]).unwrap();
+    let activity = book
+        .trial_balance_at_coordinate(
+            &live_cx,
+            &period_only,
+            &Coordinate::trunk_head(january_activity.clone()),
+        )
+        .unwrap()
+        .unwrap();
+    let historic_activity = book
+        .trial_balance_at_coordinate(
+            &live_cx,
+            &period_only.known_at_most(head),
+            &Coordinate::at_seq(head, january_activity),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(historic_activity, activity);
 
     // 3. Cancellation on caller `&Cx` is genuinely observed on sync reads!
     let cancelled_cx = rt.request_cx_with_budget(Budget::INFINITE);

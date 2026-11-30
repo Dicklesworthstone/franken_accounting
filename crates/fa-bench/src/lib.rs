@@ -2442,9 +2442,12 @@ mod tests {
         // Replay the same accounting prefix into a fresh handle. This leaves the
         // source warm for the nine operation comparisons and gives the cold post
         // the same populated accounts without copying the source's RAM caches.
+        let replay_reader =
+            fa::Capability::embedded(fgdb_types::VId(1), &["read"]).expect("whole-book reader");
         let measure_cold_post = |source: &mut Book, populated_entries| {
             let (mut cold, _) = source
                 .replay_into_scratch(
+                    &replay_reader,
                     None,
                     BookKeys::for_development(31),
                     Entropy::deterministic(37),

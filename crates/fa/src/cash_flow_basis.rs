@@ -155,15 +155,29 @@ pub(crate) fn read<V: Vfs + Clone, B: Vfs + Clone>(
     request: &RollForwardRequest,
     definition: &CashFlowBasisDefinition,
 ) -> Outcome<CashFlowBasis> {
+    let ledger = match book.general_ledger(cx, principal, capability, request)? {
+        Ok(ledger) => ledger,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    from_ledger(book, cx, ledger, definition)
+}
+
+/// Classify an already admitted ledger on the same book and recorded prefix.
+pub(crate) fn from_ledger<V: Vfs + Clone, B: Vfs + Clone>(
+    book: &AsyncBook<V, B>,
+    cx: &PurposeContexts,
+    ledger: GeneralLedger,
+    definition: &CashFlowBasisDefinition,
+) -> Outcome<CashFlowBasis> {
     match definition {
-        CashFlowBasisDefinition::Explicit(definition) => book
-            .cash_flow(cx, principal, capability, request, definition)
+        CashFlowBasisDefinition::Explicit(definition) => ledger
+            .classify_cash_flow(&cx.query(), definition)
             .map(|result| result.map(CashFlowBasis::Explicit)),
         CashFlowBasisDefinition::Policy(policy) => book
-            .cash_flow_with_policy(cx, principal, capability, request, policy)
+            .project_cash_flow_policy(cx, ledger, policy)
             .map(|result| result.map(CashFlowBasis::Policy)),
-        CashFlowBasisDefinition::Split(definition) => book
-            .split_cash_flow(cx, principal, capability, request, definition)
+        CashFlowBasisDefinition::Split(definition) => ledger
+            .split_cash_flow(&cx.query(), definition)
             .map(|result| result.map(CashFlowBasis::Split)),
     }
 }

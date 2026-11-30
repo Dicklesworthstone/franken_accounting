@@ -73,13 +73,15 @@ pub(crate) fn close_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         "routes" => show_routes(ctx, args),
         "year-end" => year_end(ctx, args),
         "dry-run" if args.flag("--run").is_some() => rehearsal::run(ctx, args),
-        "dry-run" => draft_review::run(ctx, args),
+        "dry-run" if args.flag("--draft").is_some() => draft_review::run(ctx, args),
+        "dry-run" => draft_review::discover_assets(ctx, args),
+        "stage-assets" => draft_review::stage_assets(ctx, args),
         "start" => run::start(ctx, args),
         "status" => run::status(ctx, args),
         "step" => run::step(ctx, args),
         "run" => run::execute(ctx, args),
         _ => Err(usage(
-            "close has map, routes, year-end, dry-run, start, status, step and run subcommands",
+            "close has map, routes, year-end, dry-run, stage-assets, start, status, step and run subcommands",
             EXAMPLE,
         )),
     }

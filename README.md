@@ -938,6 +938,24 @@ dependency graph, and publishes a task's native effect and completion receipt
 in the same transaction. Restarting the process resumes from those journaled
 receipts. An exact retry returns its original receipt without posting again.
 
+Use `fa close dry-run --period FY2026-P03 --json` to discover the depreciation
+and amortization still due through that period. Each result names the schedule,
+the exact amount and the charge command to review with evidence. Add
+`--as-known-at <seq>` to inspect the same checklist at a retained prefix.
+For a normal period, the MCP `fa_macro_prepare_close` call without a run
+includes the period list, trial balance and asset checklist at one recorded
+snapshot. The transition proposal and register verification inspect current state.
+
+To stage the checklist, open an owned draft. Pass the checklist's `known_at`
+and an explicit `--evidence <schedule-entry>=D:<oid>` binding for every due
+schedule. Use the `schedule_entry` value from the checklist. Every cited
+document must already exist at that sequence. `fa close stage-assets`
+rehearses and retains the charges in one atomic draft update under native
+posting and evidence rules. The batch requires distinct acquisition entries.
+Schedules that share an acquisition need separate reviewed drafts. Repeat
+the same draft, key, sequence and bindings under the original planner
+capability to recover the original result. Use `fa_close_stage_assets` over MCP.
+
 First prepare the actual drafts, then retain their reviews for the selected
 period:
 
@@ -1298,8 +1316,10 @@ is bound by the **outer policy certificate**; its nested direct cash report or
 roll-forward digest cannot replace that pin. Explicit direct assignments also
 export, with their own outer cash certificate. These are checks of the declared
 classification and arithmetic, without a policy-approval or accounting-treatment
-judgment. Split and indirect cash-flow certificates retain their existing native
-replay paths and are not yet supported by this portable profile.
+judgment. Split and indirect cash-flow certificates also support portable
+export and independent replay. Supply the independently selected request
+with `--expect` when exporting. The recipient can pin the outer certificate
+digest with `fa-verify report --expect`.
 
 MCP passes the policy object inline to `fa_proof_gl` with `view: "cash-flow"` and
 `certify: true`, then exports its retained ID or complete bytes through
@@ -2188,8 +2208,16 @@ Supply all three scope arguments to require that account and date interval.
 The inclusive day numbers 20513 and 20543 mean March 1 and March 31, 2026.
 A valid bundle for another account or interval returns exit 8. Omitting the
 three arguments verifies the bundle and reports the scope it actually covers.
+To require a particular signed checkpoint, add
+`--expect-checkpoint <checkpoint_oid>` using an OID you retained independently.
+A different signed checkpoint returns exit 8 even when the account and dates match.
 The checkpoint, completeness, receipt and requested scope each have their own
 result in the JSON. The verifier reports exact amounts as integer mantissa strings.
+
+The account and dates select the bundle's entries. Adding `--balance` also
+discloses every journal record payload in the checkpoint prefix, including
+records outside that selection. Omit `--balance` for scoped entry disclosure
+without the full-prefix balance proof.
 
 `--out` creates a private raw binary file and refuses to overwrite an existing
 path. Without it, the `proof_exported` event includes complete hex bytes and

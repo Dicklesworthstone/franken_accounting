@@ -1,9 +1,8 @@
 //! Review and activate reusable, versioned cash-flow classification rules.
 
 use fa::cash_flow_policy_activation::{ActivatedCashFlowPolicy, CashFlowPolicyPlan};
-use fa::{Book, CashFlowActivity};
+use fa::{CashFlowActivity, ReadScope};
 use fa_model::{ApprovalRef, CashFlowPolicyDefinition};
-use fa_policy::Capability;
 use fa_time::DateDay;
 use fgdb_types::CommitSeq;
 
@@ -247,14 +246,13 @@ fn activate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 }
 
 pub(crate) fn select(
-    book: &Book,
-    capability: &Capability,
+    scope: &ReadScope<'_>,
     name: &str,
     from: DateDay,
     through: DateDay,
     at: CommitSeq,
 ) -> Result<ActivatedCashFlowPolicy, Fail> {
-    book.active_cash_flow_policy(capability, name, from, through, at)??
+    scope.active_cash_flow_policy(name, from, through, at)??
         .ok_or_else(|| usage(
             format!("cash-flow policy {name} is not active for this interval at sequence {}", at.0),
             "activate an approved policy effective by --from, or select its earlier recorded prefix",
@@ -308,12 +306,12 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     })?;
     let (at, _) = known_at_read_flag(args, &book, &ctx.out, &cap)?;
     book.prepare_report_history(who, &cap, at)??;
-    let at = at.unwrap_or(book.head()?);
+    let scope = book.read_scope(who, &cap)??;
+    let at = scope.admit_whole_book(at)??;
     let from = date(args, "--from", SHOW)?;
     let through = date(args, "--to", SHOW)?;
     let selected = select(
-        &book,
-        &cap,
+        &scope,
         args.require("--name", "an activated policy name")?,
         from,
         through,

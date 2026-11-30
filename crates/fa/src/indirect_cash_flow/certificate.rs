@@ -163,11 +163,10 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         let report = match native::from_cash(
             self,
             cx,
-            principal,
-            capability,
             cash,
             &request.income_periods,
             &request.definition,
+            |detail| self.general_ledger(cx, principal, capability, detail),
         )? {
             Ok(value) => value,
             Err(refusal) => return Ok(Err(refusal)),
@@ -227,15 +226,9 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             return Ok(Err(refusal));
         }
         cx.query().checkpoint().map_err(BookError::Context)?;
-        let report = match native::from_cash(
-            self,
-            cx,
-            principal,
-            capability,
-            cash,
-            &selected,
-            &definition,
-        )? {
+        let report = match native::from_cash(self, cx, cash, &selected, &definition, |detail| {
+            self.general_ledger(cx, principal, capability, detail)
+        })? {
             Ok(value) => value,
             Err(refusal) => return Ok(Err(refusal)),
         };

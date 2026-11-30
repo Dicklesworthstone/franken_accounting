@@ -255,7 +255,10 @@ else
       "$RCH_BIN" exec -- "$CARGO_BIN" check -j "$TIER0_JOBS" --workspace --all-targets >"$check_log" 2>&1
     check_rc=$?
     check_worker="$(extract_worker "$check_log")"
-    if grep -Eq '^RCH_SCOPED_COMPLETION_UNCONFIRMED$|^RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED([[:space:]]|$)|^\[RCH\] remote .* completion unconfirmed; ownership retained for recovery|remote execution completion is unconfirmed; automatic replay is unsafe' "$check_log"; then
+    if grep -Eq \
+      -e '^RCH_SCOPED_COMPLETION_UNCONFIRMED$|^RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED([[:space:]]|$)|^\[RCH\] remote .* completion unconfirmed; ownership retained for recovery|remote execution completion is unconfirmed; automatic replay is unsafe' \
+      -e '^RCH_EXTERNAL_DEADLINE:[[:alnum:]-]+_DISK_BUDGET:\{.*"reason":"monitor_unavailable".*"started":true([,}])|^\[RCH\] remote .* stopped \[RCH-E330\]: .*; execution cannot be replayed$|Failed to persist acknowledged durable lease terminal state: .*acknowledgement refused' \
+      "$check_log"; then
       # The worker may still own a running command or its source namespace.
       # Missing completion is not proof of a pre-start refusal: never replay.
       check_lane="remote"

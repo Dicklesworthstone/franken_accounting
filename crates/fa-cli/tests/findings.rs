@@ -1644,3 +1644,156 @@ fn search_finds_recorded_findings_by_their_procedure_and_narrative() {
     let early = search(&["weekend", "--as-known-at", &before]);
     assert_eq!(number(data(&early), "total"), 0, "{early:?}");
 }
+
+#[test]
+fn finding_record_and_review_refuse_direct_write_pre_stamp_without_access_or_file_read() {
+    let f = Fixture::new();
+    let recorded = ok(
+        &f.book,
+        &[
+            "finding",
+            "record",
+            "jet.weekend",
+            "--as",
+            "run-investigator",
+        ],
+    );
+    let cert = text(data(&recorded), "certificate").to_string();
+    let finding_vid = data(&recorded)
+        .get("finding_ids")
+        .and_then(Json::as_arr)
+        .unwrap()[0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cert_arg = format!("C:{cert}");
+    let finding_arg = format!("F:{finding_vid}");
+
+    let issue = |name: &str, extra: &[&str]| -> String {
+        let path = f.root.join(format!("{name}.token"));
+        let path_str = path.to_str().unwrap().to_string();
+        let mut args = vec![
+            "capability",
+            "issue",
+            "--holder",
+            name,
+            "--profile",
+            "human",
+            "--grant",
+            "issue_capability",
+            "--out",
+            &path_str,
+        ];
+        args.extend_from_slice(extra);
+        ok(&f.book, &args);
+        path_str
+    };
+    let dry_run_recorder = issue(
+        "dry-run-recorder",
+        &[
+            "--op",
+            "read",
+            "--grant",
+            "read",
+            "--op",
+            "produce",
+            "--grant",
+            "produce",
+            "--requires-dry-run",
+        ],
+    );
+    let dry_run_reviewer = issue(
+        "dry-run-reviewer",
+        &[
+            "--op",
+            "read",
+            "--grant",
+            "read",
+            "--op",
+            "approve",
+            "--grant",
+            "approve",
+            "--requires-dry-run",
+        ],
+    );
+
+    let run_in_dir = |args: &[&str]| -> (i32, Vec<Json>) {
+        let output = Command::new(env!("CARGO_BIN_EXE_fa"))
+            .current_dir(&f.root)
+            .arg("--book")
+            .arg(&f.book)
+            .args(["--via", "direct", "--json", "--no-color"])
+            .args(args)
+            .env_remove("FA_BOOK")
+            .env_remove("FA_TOKEN")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let exit = output.status.code().unwrap_or(-1);
+        (exit, events(&stdout))
+    };
+
+    let bad_reviews = f.root.join("malformed-reviews.json");
+    std::fs::write(&bad_reviews, "not-valid-json{{{").unwrap();
+
+    for (label, args) in [
+        (
+            "finding record dry-run",
+            vec![
+                "--token",
+                dry_run_recorder.as_str(),
+                "finding",
+                "record",
+                "jet.weekend",
+            ],
+        ),
+        (
+            "finding review dry-run",
+            vec![
+                "--token",
+                dry_run_reviewer.as_str(),
+                "finding",
+                "review",
+                finding_arg.as_str(),
+                "--action",
+                "acknowledge",
+                "--note",
+                "blocked dry-run",
+            ],
+        ),
+        (
+            "finding review run dry-run before file parse",
+            vec![
+                "--token",
+                dry_run_reviewer.as_str(),
+                "finding",
+                "review",
+                "--certificate",
+                cert_arg.as_str(),
+                "--file",
+                "malformed-reviews.json",
+            ],
+        ),
+    ] {
+        let before_head = f.head();
+        let (exit, parsed) = run_in_dir(&args);
+        assert_eq!(exit, 7, "{label}: {parsed:?}");
+        assert_eq!(parsed.len(), 1, "{label}: {parsed:?}");
+        assert_eq!(
+            parsed[0].get("coordinate"),
+            Some(&Json::Null),
+            "{label} leaked coordinate: {:?}",
+            parsed[0]
+        );
+        assert_eq!(
+            f.head(),
+            before_head,
+            "{label} committed spurious AccessEvent"
+        );
+    }
+
+    // Read-only `finding runs` still admits a `--requires-dry-run` reader.
+    let (exit, runs_events) = run_in_dir(&["--token", &dry_run_recorder, "finding", "runs"]);
+    assert_eq!(exit, 0, "{runs_events:?}");
+    assert_eq!(number(data(&runs_events[0]), "total_recorded_runs"), 1);
+}

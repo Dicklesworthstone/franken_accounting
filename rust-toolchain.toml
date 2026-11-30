@@ -8,4 +8,4 @@
 # new nightly requires. fastmcp_rust currently pins nightly-2026-08-25; the
 # fa-mcp posture is built on this pin and that drift is a registered risk row.
 channel = "nightly-2026-08-31"
-components = ["rustfmt", "clippy", "miri", "rust-src", "llvm-tools-preview"]
+components = ["rustfmt", "clippy", "miri", "rust-src", "llvm-tools"]

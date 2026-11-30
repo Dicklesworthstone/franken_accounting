@@ -50,8 +50,8 @@ pub struct RecordedEntry {
     pub recorded_at: CommitSeq,
     pub class: EntryClass,
     pub effective_date: DateDay,
-    /// The period its effective date resolves to, as the folds resolve it;
-    /// `None` for an entry no period contains (a book-scoped control).
+    /// The posting period resolved by the fold, or the period explicitly
+    /// named by a period control. Book-scoped controls have no period.
     pub period: Option<String>,
     /// What it reverses, replaces, reclassifies or resolves, with the
     /// recorded reason.
@@ -177,8 +177,17 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 .into_iter()
                 .filter(|(_, _, recorded_at)| *recorded_at > from)
                 .map(|(vid, entry, recorded_at)| {
-                    // A book-scoped control is dated in no period; it has none.
-                    let period = fa_registers::entry_period(book, &entry).ok();
+                    // The legacy control payload carries a date even when it
+                    // has no posting period. Only postings infer a period.
+                    let period = if entry.proposal.class.is_control() {
+                        entry
+                            .proposal
+                            .effective_period
+                            .as_ref()
+                            .map(|period| period.code.clone())
+                    } else {
+                        fa_registers::entry_period(book, &entry).ok()
+                    };
                     let proposal = entry.proposal;
                     RecordedEntry {
                         vid,

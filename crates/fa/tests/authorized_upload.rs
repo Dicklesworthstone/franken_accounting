@@ -279,15 +279,20 @@ fn scratch_directory_dispatch_keeps_new_evidence_out_of_the_source_journal() {
         .unwrap()
         .unwrap();
     let before = source.head().unwrap();
+    let replay_reader = Capability::embedded(VId(1), &["read"]).unwrap();
     let (mut scratch, map) = source
         .replay_into_scratch(
+            &replay_reader,
             None,
             BookKeys::for_development(0x77),
             Entropy::deterministic(77),
         )
         .unwrap()
         .unwrap();
-    source.verify_replay(&scratch, &map).unwrap().unwrap();
+    source
+        .verify_replay(&replay_reader, &scratch, &map)
+        .unwrap()
+        .unwrap();
     let repeated = scratch
         .upload_document(&agent, request(b"source evidence"))
         .unwrap()

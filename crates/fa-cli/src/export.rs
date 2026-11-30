@@ -145,6 +145,8 @@ pub(crate) fn export_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
     };
     let mut proved = None;
+    let mut requested = None;
+    let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| {
         let known_at = if with_proofs {
             match capability.known_at_pin() {
@@ -152,12 +154,17 @@ pub(crate) fn export_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 None => None,
             }
         } else {
-            known_at_read_flag(args, book, &ctx.out, &capability)?.0
+            known_at_read_flag(args, book, out, &capability)?.0
         };
         book.read_scope(capability.holder(), &capability)??
             .admit_report(&selection.clone().into(), known_at)??;
+        requested = Some(known_at);
         Ok(())
     })?;
+    let requested = requested.flatten();
+    if let Some(seq) = requested {
+        ctx.out.known_at(seq);
+    }
     // open_admitted commits the access receipt after admission. Only now may
     // an export observe its journal or construct proof bytes; HEAD resolves
     // after that receipt, while explicit historical/proof cuts stay pinned.
@@ -165,12 +172,12 @@ pub(crate) fn export_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         // The bundle is produced first (its own admission precedes every
         // read of the journal); the read scope borrows the book after it.
         // An account's bundle ends at the cutoff, so a --period cutoff is
-        // read first under the admitted whole-book scope and checked again
-        // at the proof's own sequence below.
+        // read first under the admitted scope and checked again at the
+        // proof's own sequence below.
         let planned_cutoff = match (with_proofs, account, &selection) {
             (true, Some(_), fa::TrialBalanceSelection::Periods(_)) => {
                 let scope = book.read_scope(capability.holder(), &capability)??;
-                let seq = scope.admit_report(&selection.clone().into(), None)??;
+                let seq = scope.admit_report(&selection.clone().into(), requested)??;
                 Some(cutoff_at(&scope, &selection, seq)?)
             }
             (true, Some(_), fa::TrialBalanceSelection::AsOf(day)) => Some(*day),
@@ -209,16 +216,14 @@ pub(crate) fn export_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 .into());
             };
             let through = produced.checkpoint.checkpoint.body.statement.through_seq;
+            ctx.out.known_at(through);
             proved = Some((produced, hex(&book.checkpoint_public_key())));
             Some(through)
         } else {
             None
         };
         let scope = book.read_scope(capability.holder(), &capability)??;
-        let known_at = match proved_at {
-            Some(through) => Some(through),
-            None => known_at_read_flag(args, &book, &ctx.out, &capability)?.0,
-        };
+        let known_at = proved_at.or(requested);
         // An export is cumulative stock, even when --period names its
         // boundary. Admit that reach before reading any period or entry.
         let seq = scope.admit_report(&selection.clone().into(), known_at)??;
@@ -378,7 +383,6 @@ pub(crate) fn export_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
     }
     let out = &ctx.out;
-    out.at_book(&book)?;
     let coordinate = &journal.coordinate;
     out.known_at(fgdb_types::CommitSeq(coordinate.known_at_seq));
     out.effective(format!("as-of:{}", coordinate.effective_through.render()));
@@ -688,10 +692,17 @@ fn export_part370_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
     }
     let who = capability.holder();
-    let book = ctx
-        .books
-        .open_admitted(args, |book| crate::rea::admit_read(book, who, &capability))?;
-    let known_at = known_at_read_flag(args, &book, &ctx.out, &capability)?.0;
+    let mut known_at = None;
+    let out = &ctx.out;
+    let book = ctx.books.open_admitted(args, |book| {
+        crate::rea::admit_read(book, who, &capability)?;
+        known_at = Some(known_at_read_flag(args, book, out, &capability)?.0);
+        Ok(())
+    })?;
+    let known_at = known_at.flatten();
+    if let Some(seq) = known_at {
+        ctx.out.known_at(seq);
+    }
     let bank = book.part370_book(as_of, known_at, &capability)??;
     let (bundle, files, owners) = part370_package(&bank)?;
     let coordinate = &bundle.coordinate;
@@ -730,7 +741,6 @@ fn export_part370_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
     }
     let out = &ctx.out;
-    out.at_book(&book)?;
     out.known_at(fgdb_types::CommitSeq(coordinate.known_at_seq));
     out.effective(format!("as-of:{}", bundle.effective_date.render()));
     out.event(
@@ -961,7 +971,7 @@ fn export_warehouse_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
 
     let mut prepared: Option<(Vec<u8>, [u8; 32], fa_formats::FormatJournal)> = None;
-    let book = ctx.books.open_admitted(args, |book| {
+    let _book = ctx.books.open_admitted(args, |book| {
         let principal = capability.holder();
         if let Some(report_path) = report_arg {
             let _ = book.read_scope(principal, &capability)??;
@@ -1019,6 +1029,8 @@ fn export_warehouse_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     })?;
     let (report_bytes, cert_digest, journal) =
         prepared.ok_or_else(|| Fail::Internal("warehouse export selection is missing".into()))?;
+    ctx.out
+        .known_at(fgdb_types::CommitSeq(journal.coordinate.known_at_seq));
     let receipt = fa_formats::fwc::invoke_fwc_warehouse_export(
         std::path::Path::new("fwc"),
         connector,
@@ -1060,7 +1072,6 @@ fn export_warehouse_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )?;
     }
     let out = &ctx.out;
-    out.at_book(&book)?;
     out.known_at(fgdb_types::CommitSeq(coordinate.known_at_seq));
     let listed = files_json(&files, output.is_none());
     out.event(

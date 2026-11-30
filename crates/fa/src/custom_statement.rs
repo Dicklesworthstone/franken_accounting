@@ -252,16 +252,22 @@ fn admit<V: Vfs + Clone>(
     capability: &fa_policy::Capability,
     known_at: Option<CommitSeq>,
 ) -> Outcome<CommitSeq> {
-    let authority =
-        match fa_journal::policy::admit_reads(db, book, capability.holder(), capability)? {
-            Ok(authority) => authority,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-    let head = db.frontier().map_err(fa_journal::KernelError::from)?;
-    let at = known_at.unwrap_or(head);
-    if let Err(refusal) = authority.whole_book(at) {
+    let reach = fa_policy::Reach {
+        observes: known_at.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
+        ..fa_policy::Reach::whole_book(true)
+    };
+    if let Err(denial) = fa_policy::admit_read(capability, capability.holder(), book.book_id)
+        .and_then(|()| fa_policy::reach(capability, &reach, None))
+    {
+        return Ok(Err(fa_journal::policy::refusal(&denial)));
+    }
+    if let Err(refusal) =
+        fa_journal::policy::admit_reads(db, book, capability.holder(), capability)?
+    {
         return Ok(Err(refusal));
     }
+    let head = db.frontier().map_err(fa_journal::KernelError::from)?;
+    let at = known_at.unwrap_or(head);
     if at > head {
         return Ok(Err(crate::statements::invalid(
             "custom statement known-at is beyond the book head",

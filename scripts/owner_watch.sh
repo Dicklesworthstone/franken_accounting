@@ -9,7 +9,8 @@
 #   b. Runs `cargo clippy --workspace --all-targets --keep-going -- -D warnings`
 #      then `cargo test --workspace --no-fail-fast` through `rch` with
 #      `RCH_REQUIRE_REMOTE=1`, classifying PASS/FAIL/UNRUN (an rch refusal is
-#      UNRUN, never FAIL/RED).
+#      UNRUN, never FAIL/RED). A held source checkout waits for acknowledgement
+#      of the original RCH wrapper before it can evaluate any further tip.
 #   c. Writes a git note on T under `refs/notes/owner-watch` and pushes the
 #      notes ref.
 #   d. On RED (FAIL): creates (or updates if one is already open for the same
@@ -98,8 +99,89 @@ extract_worker() {
   printf '%s\n' "${w:-unknown}"
 }
 
+rch_recovery_required() {
+  grep -Eq \
+    -e '^RCH_(SCOPED_COMPLETION_UNCONFIRMED|SOURCE_NAMESPACE_CONTROL_UNSETTLED)([[:space:]:]|$)|^\[RCH\] remote .* completion unconfirmed; ownership retained for recovery|remote execution completion is unconfirmed; automatic replay is unsafe' \
+    -e '^RCH_EXTERNAL_DEADLINE:[[:alnum:]-]+_DISK_BUDGET:\{.*"reason":"monitor_unavailable".*"started":true([,}])|^\[RCH\] remote .* stopped \[RCH-E330\]: .*; execution cannot be replayed$|Failed to persist acknowledged durable lease terminal state: .*acknowledgement refused' \
+    "$1"
+}
+
+retain_rch_receipt() {
+  local log="$1" state_dir="$2" started="$3" receipt pid build identity
+  mkdir -p "$state_dir" || die "cannot retain the unsettled RCH receipt at $state_dir"
+  receipt="$(mktemp "$state_dir/pending.XXXXXXXX")" || die "cannot create a recovery receipt in $state_dir"
+  pid="$(cat "$log.pid")" || die "cannot read RCH wrapper PID from $log.pid"
+  build="$(sed -n 's/.*retaining build \([0-9][0-9]*\) ownership.*/\1/p' "$log" | tail -n 1)"
+  identity="$(
+    cd "$worktree" || exit 2
+    "$RCH_BIN" jobs --json | jq -er --argjson pid "$pid" --argjson started "$started" \
+      --arg build "$build" --arg root "$(pwd -P)" '
+      select(.complete == true)
+      | [.jobs[].lease | select(.wrapper_pid == $pid and .strict_remote == true)
+        | select(if $build != "" then (.identity.remote_build_id | tostring) == $build
+                 else .heartbeat_unix_ms >= ($started * 1000) and .recovery.project_root == $root end)
+        | .identity
+        | select((.remote_build_id | type) == "number" and .remote_build_id > 0)
+        | select(.local_wrapper_id | test("^rchw-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"))]
+      | select(length == 1) | .[0] | "\(.local_wrapper_id) \(.remote_build_id)"
+    '
+  )" || identity="unknown unknown"
+  { printf '%s\n' "$identity"; cat "$log"; } > "$receipt" \
+    || die "cannot save the unsettled RCH transcript to $receipt"
+  printf 'owner-watch: RCH recovery required for %s. Receipt at %s\n' "$identity" "$receipt" >&2
+}
+
+recover_rch_receipts() {
+  local state_dir="$1" receipt wrapper build report
+  for receipt in "$state_dir"/pending.*; do
+    [ -f "$receipt" ] || continue
+    if ! read -r wrapper build < "$receipt" || [[ "$wrapper" != rchw-* || ! "$build" =~ ^[0-9]+$ ]]; then
+      printf 'owner-watch: RCH wrapper identity unresolved in %s\n' "$receipt" >&2
+      return 1
+    fi
+    # Recovery is retrieval-only. Accept release for this wrapper and this build
+    # even when its original command exited unsuccessfully.
+    if ! report="$(cd "$worktree" && "$RCH_BIN" jobs recover --timeout-secs 15 --json "$wrapper")" \
+      || ! jq -es --arg wrapper "$wrapper" --arg build "$build" '
+        length == 1 and (.[0] | (.status == "recovered" or .status == "completed")
+          and .terminal_acknowledged == true and .identity.local_wrapper_id == $wrapper
+          and (.identity.remote_build_id | tostring) == $build)
+      ' <<< "$report" >/dev/null; then
+      printf 'owner-watch: RCH recovery is pending for %s (build %s). Receipt at %s\n' \
+        "$wrapper" "$build" "$receipt" >&2
+      return 1
+    fi
+    printf '\nRecovery acknowledgement:\n%s\n' "$report" >> "$receipt" || return 1
+    mv "$receipt" "$state_dir/settled.${receipt##*.}" || return 1
+  done
+}
+
+run_rch_cargo() {
+  local log="$1" state_dir="$2" started rc=0
+  shift 2
+  started="$(date +%s)" || die "cannot timestamp the RCH invocation"
+  (
+    cd "$worktree" || exit 2
+    RCH_REQUIRE_REMOTE=1 RCH_QUEUE_WHEN_BUSY=1 RCH_WORKER="${FA_GATE_PRIMARY_WORKER:-hz2}" \
+      sh -c 'printf "%s\n" "$$" > "$1" || exit 2; shift; exec "$@"' \
+      owner-watch "$log.pid" "$RCH_BIN" exec -- cargo "$@"
+  ) > "$log" 2>&1 || rc=$?
+  if rch_recovery_required "$log"; then
+    retain_rch_receipt "$log" "$state_dir" "$started"
+  fi
+  return "$rc"
+}
+
 classify_rch_step() {
   local rc="$1" log="$2" kind="$3"
+  if rch_recovery_required "$log"; then
+    if [ "$rc" -ne 0 ] && grep -Eq 'Remote command finished: exit=[1-9][0-9]*([[:space:]]|$)' "$log"; then
+      printf 'FAIL\n'
+    else
+      printf 'UNRUN\n'
+    fi
+    return
+  fi
   if [ "$rc" -eq 0 ]; then
     if ! grep -Fq 'Remote command finished: exit=0' "$log"; then
       printf 'UNRUN\n'
@@ -174,6 +256,11 @@ evaluate_once() {
     || git -C "$worktree" fetch --quiet "$remote_url" "+$watched_ref:refs/remotes/watch/target" \
     || die "cannot fetch $watched_ref into $worktree"
 
+  local state_dir
+  state_dir="$(git -C "$worktree" rev-parse --absolute-git-dir)" || die "cannot locate RCH recovery state for $worktree"
+  state_dir="$state_dir/owner-watch-rch"
+  recover_rch_receipts "$state_dir" || return 2
+
   local existing_note
   existing_note="$(git -C "$worktree" notes --ref="$NOTES_REF" show "$tip" 2>/dev/null || true)"
   if [ -n "$existing_note" ] && [ "$force_eval" -eq 0 ]; then
@@ -202,11 +289,8 @@ evaluate_once() {
     clippy_rc=103
     printf '[RCH] rch binary not found; refusing local fallback\n' > "$clippy_log"
   else
-    (
-      cd "$worktree"
-      RCH_REQUIRE_REMOTE=1 RCH_QUEUE_WHEN_BUSY=1 RCH_WORKER="${FA_GATE_PRIMARY_WORKER:-hz2}" \
-        "$RCH_BIN" exec -- cargo clippy -j "$CHECK_JOBS" --workspace --all-targets --keep-going -- -D warnings
-    ) > "$clippy_log" 2>&1 || clippy_rc=$?
+    run_rch_cargo "$clippy_log" "$state_dir" \
+      clippy -j "$CHECK_JOBS" --workspace --all-targets --keep-going -- -D warnings || clippy_rc=$?
   fi
   local clippy_verdict clippy_worker
   clippy_verdict="$(classify_rch_step "$clippy_rc" "$clippy_log" "clippy")"
@@ -222,11 +306,8 @@ evaluate_once() {
   local ts_test
   ts_test="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   if [ "$clippy_verdict" = "PASS" ]; then
-    (
-      cd "$worktree"
-      RCH_REQUIRE_REMOTE=1 RCH_QUEUE_WHEN_BUSY=1 RCH_WORKER="${FA_GATE_PRIMARY_WORKER:-hz2}" \
-        "$RCH_BIN" exec -- cargo test -j "$CHECK_JOBS" --workspace --no-fail-fast
-    ) > "$test_log" 2>&1 || test_rc=$?
+    run_rch_cargo "$test_log" "$state_dir" \
+      test -j "$CHECK_JOBS" --workspace --no-fail-fast || test_rc=$?
     test_verdict="$(classify_rch_step "$test_rc" "$test_log" "test")"
     test_worker="$(extract_worker "$test_log")"
     printf '=== %s tip=%s step=test verdict=%s rc=%s worker=%s\n' \

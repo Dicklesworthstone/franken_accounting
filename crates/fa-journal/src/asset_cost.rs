@@ -60,6 +60,14 @@ pub struct AssetRegister {
     pub rows: Vec<AssetRegisterRow>,
 }
 
+/// Positive source-derived asset charges through one normal fiscal period.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeriodAssetCharges {
+    pub known_at: CommitSeq,
+    pub effective_date: DateDay,
+    pub charges: Vec<PreparedAssetCharge>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssetScheduleRecorded {
     pub entry: EntryRef,
@@ -1333,6 +1341,20 @@ fn derive<V: Vfs + Clone>(
     basis: AssetChargeBasis,
 ) -> Outcome<PreparedAssetCharge> {
     let history = history(db, cx, book, basis.known_at)?;
+    let selected = match period(db, book, &basis.through_period, basis.known_at)? {
+        Ok(p) => p,
+        Err(r) => return Ok(Err(r)),
+    };
+    derive_in_period(db, book, &history, &selected, basis)
+}
+
+fn derive_in_period<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    history: &History,
+    selected: &PeriodRow,
+    basis: AssetChargeBasis,
+) -> Outcome<PreparedAssetCharge> {
     let Some(schedule) = history.schedules.get(&basis.schedule.vid).cloned() else {
         return Ok(Err(invalid(
             "the schedule was absent at the selected prefix",
@@ -1341,11 +1363,11 @@ fn derive<V: Vfs + Clone>(
     if schedule.entry != basis.schedule {
         return Ok(Err(invalid("schedule digest differs")));
     }
-    let cost = match accounts(db, book, &schedule, &history, basis.known_at)? {
+    let cost = match accounts(db, book, &schedule, history, basis.known_at)? {
         Ok(value) => value,
         Err(r) => return Ok(Err(r)),
     };
-    if !match live_source(&history, schedule.spec.acquisition.vid) {
+    if !match live_source(history, schedule.spec.acquisition.vid) {
         Ok(v) => v,
         Err(r) => return Ok(Err(r)),
     } {
@@ -1357,11 +1379,7 @@ fn derive<V: Vfs + Clone>(
         Ok(p) => p,
         Err(r) => return Ok(Err(r)),
     };
-    let selected = match period(db, book, &basis.through_period, basis.known_at)? {
-        Ok(p) => p,
-        Err(r) => return Ok(Err(r)),
-    };
-    let selected_index = period_index(book, &selected)?;
+    let selected_index = period_index(book, selected)?;
     let elapsed = match u32::try_from(selected_index - period_index(book, &first)? + 1) {
         Ok(v) => v,
         Err(e) => return Ok(Err(invalid(e))),
@@ -1396,7 +1414,7 @@ fn derive<V: Vfs + Clone>(
             "the cumulative target is below the already recognized cost",
         )));
     }
-    let source = match source_leg(&history, &schedule) {
+    let source = match source_leg(history, &schedule) {
         Ok(value) => value,
         Err(r) => return Ok(Err(r)),
     };
@@ -1411,6 +1429,67 @@ fn derive<V: Vfs + Clone>(
         effective_date: selected.end.pred().map_err(corrupt)?,
         legs,
         high_water: state.high_water,
+    }))
+}
+
+/// Discover charges without accepting evidence, constructing a posting intent
+/// or publishing a close task. All schedules share the same admitted history.
+pub fn period_asset_charges<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    through_period: PeriodRef,
+    at: CommitSeq,
+) -> Outcome<PeriodAssetCharges> {
+    let history = match authorized_history(db, cx, book, capability, at)? {
+        Ok(history) => history,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let selected = match period(db, book, &through_period, at)? {
+        Ok(period) => period,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let selected_index = period_index(book, &selected)?;
+    let mut charges = Vec::new();
+    for schedule in history.schedules.values() {
+        cx.query()
+            .checkpoint()
+            .map_err(WriteTxnError::Interrupted)?;
+        let state = history
+            .states
+            .get(&schedule.entry.vid)
+            .ok_or_else(|| corrupt("asset schedule has no recognition state"))?;
+        let first = match period(db, book, &schedule.spec.first_period, at)? {
+            Ok(period) => period,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if selected_index < period_index(book, &first)?
+            || state.high_water.is_some_and(|high| selected_index < high)
+        {
+            continue;
+        }
+        match live_source(&history, schedule.spec.acquisition.vid) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(refusal) => return Ok(Err(refusal)),
+        }
+        let basis = AssetChargeBasis {
+            schedule: schedule.entry,
+            through_period: through_period.clone(),
+            known_at: at,
+        };
+        match derive_in_period(db, book, &history, &selected, basis)? {
+            Ok(charge) if !charge.is_noop() => charges.push(charge),
+            Ok(_) => {}
+            Err(refusal) => return Ok(Err(refusal)),
+        }
+    }
+    charges.sort_by(|a, b| a.schedule.spec.name.cmp(&b.schedule.spec.name));
+    Ok(Ok(PeriodAssetCharges {
+        known_at: at,
+        effective_date: selected.end.pred().map_err(corrupt)?,
+        charges,
     }))
 }
 

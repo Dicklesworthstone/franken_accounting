@@ -164,6 +164,15 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(v) => v,
             Err(r) => return Ok(Err(r)),
         };
+        self.project_cash_flow_policy(cx, ledger, policy)
+    }
+
+    pub(crate) fn project_cash_flow_policy(
+        &self,
+        cx: &PurposeContexts,
+        ledger: GeneralLedger,
+        policy: &CashFlowPolicy,
+    ) -> Outcome<PolicyCashFlow> {
         let resolved = match resolve(self, cx, &ledger, policy)? {
             Ok(v) => v,
             Err(r) => return Ok(Err(r)),

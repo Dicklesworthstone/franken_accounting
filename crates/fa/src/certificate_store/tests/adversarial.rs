@@ -107,10 +107,12 @@ fn scratch_replay_excludes_the_complete_physical_certificate_representation() {
             ),
         ))
         .unwrap();
+    let replay_reader = crate::Capability::embedded(VId(1), &["read"]).unwrap();
     let (scratch, map) = h
         .runtime
         .block_on(h.book.replay_into(
             &cx,
+            &replay_reader,
             target,
             &BookKeys::for_development(0xc1),
             Some(before),
@@ -126,7 +128,10 @@ fn scratch_replay_excludes_the_complete_physical_certificate_representation() {
             .iter()
             .any(|row| row.labels.contains(&label::CERTIFICATE))
     );
-    h.book.verify_replay(&cx, &scratch, &map).unwrap().unwrap();
+    h.book
+        .verify_replay(&cx, &replay_reader, &scratch, &map)
+        .unwrap()
+        .unwrap();
     assert_eq!(h.read(&certificate.digest).unwrap(), certificate);
     assert_eq!(h.head(), before);
 }

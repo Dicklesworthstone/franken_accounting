@@ -153,13 +153,18 @@ fn intercompany_pairs_reconcile_and_certify_under_the_launch_capability() {
         .expect("procedure plus retained certificate");
     assert_eq!(rows.len(), 2, "{certified}");
     assert_eq!(rows[0], expected);
-    assert_eq!(rows[1]["family"], json!("procedure"));
-    assert_eq!(rows[1]["file"], JsonValue::Null);
-    let retained = format!("C:{}", rows[1]["oid"].as_str().unwrap());
+    let receipt = &rows[1];
+    assert_eq!(receipt["output_format"], json!("fa:procedure-output:v1"));
+    assert_eq!(receipt["file"], JsonValue::Null);
+    let bytes = fa_cli::wire::from_hex(receipt["bytes"].as_str().unwrap()).unwrap();
+    let artifact = fa::ReportArtifact::decode(&bytes).expect("portable procedure artifact");
+    assert_eq!(artifact.family(), fa::ReportArtifactFamily::Procedure);
+    let digest = fa_cli::wire::to_hex(artifact.digest());
+    assert_eq!(receipt["oid"], json!(digest));
     let (error, output, _) = call_tool(
         &mut producer,
         "fa_read_replay",
-        json!({"certificate": retained}),
+        json!({"certificate": format!("C:{digest}")}),
     );
     assert!(!error, "{output}");
     let replay: JsonValue = fastmcp_rust::serde_json::from_str(&output).unwrap();

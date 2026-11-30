@@ -51,7 +51,7 @@ fn decode_hex(value: &str) -> Vec<u8> {
         .collect()
 }
 
-fn call(book: &Path, step: &str, args: &[&str], expected: i32) -> Json {
+fn call_many(book: &Path, step: &str, args: &[&str], expected: i32) -> Vec<Json> {
     let output = Command::new(env!("CARGO_BIN_EXE_fa"))
         .arg("--book")
         .arg(book)
@@ -69,30 +69,26 @@ fn call(book: &Path, step: &str, args: &[&str], expected: i32) -> Json {
     let status = output.status.code().unwrap();
     let lines: Vec<_> = stdout.lines().collect();
     assert_eq!(
-        lines.len(),
-        1,
-        "{step}: argv={args:?}\nstdout={stdout}\nstderr={stderr}"
-    );
-    let envelope = json::parse(lines[0]).unwrap_or_else(|error| {
-        panic!("{step}: invalid robot JSON: {error:?}\nstdout={stdout}\nstderr={stderr}")
-    });
-    eprintln!(
-        "{step}: argv={args:?} exit={status} event={:?} refusal={:?} known_at={:?}\nstdout={stdout}\nstderr={stderr}",
-        envelope.get("event"),
-        envelope.get("data").and_then(|data| data.get("refusal_id")),
-        envelope
-            .get("coordinate")
-            .and_then(|coordinate| coordinate.get("known_at")),
-    );
-    fa_cli::verbs::registry()
-        .unwrap()
-        .check_line(lines[0])
-        .unwrap_or_else(|error| panic!("{step}: {error}\nstdout={stdout}\nstderr={stderr}"));
-    assert_eq!(
         status, expected,
         "{step}: argv={args:?}\nstdout={stdout}\nstderr={stderr}"
     );
-    envelope
+    let registry = fa_cli::verbs::registry().unwrap();
+    lines
+        .into_iter()
+        .map(|line| {
+            registry.check_line(line).unwrap_or_else(|error| {
+                panic!("{step}: {error}\nstdout={stdout}\nstderr={stderr}")
+            });
+            json::parse(line)
+                .unwrap_or_else(|error| panic!("{step}: invalid robot JSON: {error:?}"))
+        })
+        .collect()
+}
+
+fn call(book: &Path, step: &str, args: &[&str], expected: i32) -> Json {
+    let mut events = call_many(book, step, args, expected);
+    assert_eq!(events.len(), 1, "{step}: {events:?}");
+    events.pop().unwrap()
 }
 
 fn ok(book: &Path, step: &str, args: &[&str]) -> Json {
@@ -1318,6 +1314,205 @@ fn typed_and_raw_reversals_retain_the_exact_asset_charge_basis() {
         "verify restored schedule history",
         &["verify", "schedules"],
     );
+}
+
+#[test]
+fn close_period_discovers_exact_asset_charges_without_posting() {
+    let f = Fixture::new();
+    let empty = ok(
+        &f.book,
+        "discover before schedule",
+        &["close", "dry-run", "--period", FIRST],
+    );
+    assert!(rows(data(&empty), "charges").is_empty());
+
+    let (_, recorded, _) = f.schedule("press", "depreciation", "0.00 USD");
+    let at = head(&f.book);
+    let january = ok(
+        &f.book,
+        "discover first charge",
+        &["close", "dry-run", "--period", FIRST],
+    );
+    assert_eq!(text(&january, "event"), "close_asset_charges");
+    assert_eq!(text(data(&january), "period"), FIRST);
+    assert_eq!(text(data(&january), "effective_date"), "2026-01-31");
+    assert_eq!(integer(data(&january), "known_at"), at);
+    let charges = rows(data(&january), "charges");
+    assert_eq!(charges.len(), 1);
+    assert_eq!(text(&charges[0], "verb"), "depreciate");
+    assert_eq!(text(&charges[0], "schedule"), "press");
+    assert_eq!(
+        text(&charges[0], "schedule_entry"),
+        text(data(&recorded).get("schedule").unwrap(), "entry")
+    );
+    assert_eq!(charges[0].get("evidence_required"), Some(&Json::Bool(true)));
+    assert_eq!(text(&charges[0], "amount"), "33.33 USD");
+    assert_eq!(head(&f.book), at);
+
+    let review = f.review("depreciate", "press", FIRST, "close-asset-january");
+    assert_eq!(text(data(&review), "delta"), text(&charges[0], "amount"));
+    f.post_review("depreciate", &review);
+    let after_post = head(&f.book);
+    let settled = ok(
+        &f.book,
+        "discover after charge",
+        &["close", "dry-run", "--period", FIRST],
+    );
+    assert!(rows(data(&settled), "charges").is_empty());
+
+    let historical = ok(
+        &f.book,
+        "discover at the original review prefix",
+        &[
+            "close",
+            "dry-run",
+            "--period",
+            FIRST,
+            "--as-known-at",
+            &at.to_string(),
+        ],
+    );
+    assert_eq!(data(&historical), data(&january));
+    assert_eq!(
+        integer(historical.get("coordinate").unwrap(), "known_at"),
+        at
+    );
+
+    let next = ok(
+        &f.book,
+        "discover the second rounded charge",
+        &["close", "dry-run", "--period", "FY2026-P02"],
+    );
+    let charges = rows(data(&next), "charges");
+    assert_eq!(charges.len(), 1);
+    assert_eq!(text(&charges[0], "amount"), "33.34 USD");
+    assert_eq!(head(&f.book), after_post);
+}
+
+#[test]
+fn close_stages_due_assets_atomically_with_evidence_at_the_checklist_prefix() {
+    let mut f = Fixture::new();
+    let draft = "close-assets";
+    f.schedule("press", "depreciation", "0.00 USD");
+    let license = f.post_source("license-source", "1500", "1000", "100.00");
+    f.acquisition = text(data(&license), "vid").into();
+    f.schedule("license", "amortization", "10.00 USD");
+    ok(
+        &f.book,
+        "open asset staging draft",
+        &["draft", "new", draft],
+    );
+    let checklist = ok(
+        &f.book,
+        "discover due charges",
+        &["close", "dry-run", "--period", FIRST],
+    );
+    let at = integer(data(&checklist), "known_at");
+    let charges = rows(data(&checklist), "charges");
+    assert_eq!(charges.len(), 2);
+    let base = ok(&f.book, "read unchanged trunk", &["tb", "--period", FIRST]);
+    let late_path = f.path("late-evidence.txt");
+    std::fs::write(&late_path, "An invoice received after the checklist").unwrap();
+    let late = ok(
+        &f.book,
+        "record late evidence",
+        &[
+            "document",
+            "add",
+            &late_path,
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let late_binding = format!(
+        "{}=D:{}",
+        text(&charges[1], "schedule_entry"),
+        text(data(&late), "oid")
+    );
+    let bindings: Vec<_> = charges
+        .iter()
+        .map(|charge| format!("{}={}", text(charge, "schedule_entry"), f.evidence))
+        .collect();
+    let seq = at.to_string();
+    let args = [
+        "close",
+        "stage-assets",
+        "--period",
+        FIRST,
+        "--draft",
+        draft,
+        "--key",
+        "asset-close-january",
+        "--as-known-at",
+        &seq,
+        "--evidence",
+        &bindings[0],
+    ];
+    let before = head(&f.book);
+    let missing = call(&f.book, "missing schedule evidence", &args, 2);
+    assert!(
+        missing
+            .render()
+            .contains("missing evidence for due schedule")
+    );
+    let mut stage = args.to_vec();
+    stage.extend(["--evidence", &late_binding]);
+    let future = call(&f.book, "late schedule evidence", &stage, 2);
+    assert!(future.render().contains("was absent at sequence"));
+    assert_eq!(head(&f.book), before);
+
+    *stage.last_mut().unwrap() = &bindings[1];
+    let events = call_many(&f.book, "stage both assets", &stage, 0);
+    assert_eq!(events.len(), 2);
+    let record = text(data(&events[0]), "control_entry");
+    for event in &events {
+        assert_eq!(text(event, "event"), "draft_planned");
+        assert_eq!(text(data(event), "control_entry"), record);
+        assert_eq!(
+            data(event).get("already_recorded"),
+            Some(&Json::Bool(false))
+        );
+    }
+    let staged_at = head(&f.book);
+    assert_eq!(staged_at, before + 1);
+    let retry = call_many(&f.book, "retry unchanged evidence-bound batch", &stage, 0);
+    assert_eq!(retry.len(), 2);
+    for event in &retry {
+        assert_eq!(text(data(event), "control_entry"), record);
+        assert_eq!(data(event).get("already_recorded"), Some(&Json::Bool(true)));
+    }
+    assert_eq!(head(&f.book), staged_at);
+    let after = ok(
+        &f.book,
+        "confirm trunk balance unchanged",
+        &["tb", "--period", FIRST],
+    );
+    assert_eq!(rows(data(&base), "rows"), rows(data(&after), "rows"));
+    let rehearsal = ok(
+        &f.book,
+        "review staged native effects",
+        &["close", "dry-run", "--draft", draft, "--period", FIRST],
+    );
+    assert_eq!(integer(data(&rehearsal), "plans"), 2);
+    let keys = BookKeys::load(&f.book.join("book.keys")).unwrap();
+    let book = Book::open_dir(&f.book, keys, Entropy::production()).unwrap();
+    let draft = book.draft(draft).unwrap().unwrap();
+    for (planned, charge) in draft.intents.iter().zip(charges) {
+        let proposal = planned.intent.proposal();
+        let basis = proposal.asset_charge_basis().unwrap().unwrap();
+        assert_eq!(i128::from(basis.known_at.0), at);
+        assert_eq!(
+            format!("{:032x}", basis.schedule.vid.0),
+            text(charge, "schedule_entry")
+        );
+        assert_eq!(proposal.evidence.len(), 1);
+        assert_eq!(
+            format!("D:{}", hex(&proposal.evidence[0].document_oid.0)),
+            f.evidence
+        );
+    }
 }
 
 #[test]

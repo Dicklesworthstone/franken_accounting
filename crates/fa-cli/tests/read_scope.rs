@@ -89,7 +89,7 @@ impl Fixture {
         fixture
     }
 
-    fn run(&self, args: &[&str]) -> (i32, Json) {
+    fn run_events(&self, args: &[&str]) -> (i32, Vec<Json>) {
         let output = Command::new(env!("CARGO_BIN_EXE_fa"))
             .current_dir(&self.dir)
             .args(["--book", "book"])
@@ -102,23 +102,38 @@ impl Fixture {
         let stdout = String::from_utf8(output.stdout).unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         let lines: Vec<&str> = stdout.lines().collect();
-        assert_eq!(lines.len(), 1, "args={args:?}\n{stdout}\n{stderr}");
-        fa_cli::verbs::registry()
-            .unwrap()
-            .check_line(lines[0])
-            .unwrap_or_else(|error| panic!("robot schema: {error}\n{stdout}\n{stderr}"));
+        assert!(!lines.is_empty(), "args={args:?}\n{stdout}\n{stderr}");
+        let registry = fa_cli::verbs::registry().unwrap();
+        let mut events = Vec::with_capacity(lines.len());
+        for line in lines {
+            registry
+                .check_line(line)
+                .unwrap_or_else(|error| panic!("robot schema: {error}\n{stdout}\n{stderr}"));
+            events.push(json::parse(line).unwrap());
+        }
         let exit = output.status.code().unwrap_or(-1);
-        let event = json::parse(lines[0]).unwrap();
         if !stderr.is_empty() {
             eprintln!("read-scope argv={args:?} exit={exit}\nstderr={stderr}");
         }
-        (exit, event)
+        (exit, events)
+    }
+
+    fn run(&self, args: &[&str]) -> (i32, Json) {
+        let (exit, mut events) = self.run_events(args);
+        assert_eq!(events.len(), 1, "args={args:?}\n{events:?}");
+        (exit, events.pop().unwrap())
     }
 
     fn ok(&self, args: &[&str]) -> Json {
         let (exit, event) = self.run(args);
         assert_eq!(exit, 0, "args={args:?}\n{event:?}");
         event
+    }
+
+    fn ok_events(&self, args: &[&str]) -> Vec<Json> {
+        let (exit, events) = self.run_events(args);
+        assert_eq!(exit, 0, "args={args:?}\n{events:?}");
+        events
     }
 
     /// Refused for its scope before any query: FA-REF-011, exit 7, naming
@@ -131,6 +146,29 @@ impl Fixture {
         assert!(
             text(data(&event), "message").contains(caveat),
             "args={args:?}: {event:?}"
+        );
+    }
+
+    /// Refused before `open_admitted` stamps the book or HEAD frontier:
+    /// exit 7, FA-REF-011, `book: null`, and `coordinate: null`.
+    fn out_of_scope_unstamped(&self, args: &[&str], caveat: &str) {
+        let (exit, event) = self.run(args);
+        assert_eq!(exit, 7, "args={args:?}\n{event:?}");
+        assert_eq!(text(&event, "event"), "error", "{event:?}");
+        assert_eq!(text(data(&event), "refusal_id"), "FA-REF-011", "{event:?}");
+        assert!(
+            text(data(&event), "message").contains(caveat),
+            "args={args:?}: {event:?}"
+        );
+        assert_eq!(
+            event.get("book"),
+            Some(&Json::Null),
+            "unstamped refusal must not disclose book id: args={args:?}\n{event:?}"
+        );
+        assert_eq!(
+            event.get("coordinate"),
+            Some(&Json::Null),
+            "unstamped refusal must not disclose HEAD coordinate: args={args:?}\n{event:?}"
         );
     }
 
@@ -2394,5 +2432,406 @@ fn a_statement_reaches_what_its_basis_folds() {
             "1",
         ],
         "reaches the whole book",
+    );
+}
+
+#[test]
+fn known_at_bounded_and_scoped_tokens_admit_at_pin_and_never_leak_head_or_access_on_refusal() {
+    let f = Fixture::new();
+    let march_vid = text(data(&f.march), "vid").to_string();
+    let pin = number(data(&f.march), "recorded_at");
+    let pin_text = pin.to_string();
+    let past_pin = (pin + 1).to_string();
+    let zero_digest = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    let (pinned, _) = f.issue("w23-pinned", &["--known-at-most", &pin_text]);
+    let (pinned_producer, _) = f.issue_ops(
+        "w23-pinned-producer",
+        &["read", "produce"],
+        &["--known-at-most", &pin_text],
+    );
+    let (march_only, _) = f.issue_ops(
+        "w23-march-only",
+        &["read", "produce"],
+        &["--period", "FY2026-P03"],
+    );
+    let (through_march, _) = f.issue("w23-through-march", &["--effective-through", "2026-03-31"]);
+    let (cash_only, _) = f.issue("w23-cash-only", &["--account", "1000"]);
+    let (readonly_whole, _) = f.issue("w23-readonly-whole", &[]);
+
+    let head = |f: &Fixture| {
+        number(
+            f.ok(&["book", "info"]).get("coordinate").unwrap(),
+            "known_at",
+        )
+    };
+    assert!(head(&f) > pin);
+
+    // 1. Positive proofs: a `known_at_most`-pinned reader succeeds at `--as-known-at <pin>`
+    //    across lot-policy, chart roles, rule list, regulatory schedule, and external-feed
+    //    reconciliation. Every envelope coordinate reports the selected prefix.
+    let lot_args = [
+        "chart",
+        "lot-policy",
+        "show",
+        "--account",
+        "1000",
+        "--as-known-at",
+        &pin_text,
+    ];
+    let mut lot_token_args = vec!["--token", pinned.as_str()];
+    lot_token_args.extend(lot_args);
+    let lot_policy = f.ok(&lot_token_args);
+    assert_eq!(
+        number(lot_policy.get("coordinate").unwrap(), "known_at"),
+        pin
+    );
+    assert_eq!(data(&lot_policy), data(&f.ok(&lot_args)));
+
+    let roles = f.ok(&[
+        "--token",
+        &pinned,
+        "chart",
+        "roles",
+        "--as-known-at",
+        &pin_text,
+    ]);
+    assert_eq!(
+        number(roles.get("coordinate").unwrap(), "known_at"),
+        pin,
+        "chart roles must pin coordinate.known_at to the historical prefix, not HEAD"
+    );
+    assert_eq!(
+        data(&roles),
+        data(&f.ok(&["chart", "roles", "--as-known-at", &pin_text]))
+    );
+
+    let rules = f.ok(&[
+        "--token",
+        &pinned,
+        "rule",
+        "list",
+        "--as-known-at",
+        &pin_text,
+    ]);
+    assert_eq!(number(rules.get("coordinate").unwrap(), "known_at"), pin);
+    assert_eq!(
+        data(&rules),
+        data(&f.ok(&["rule", "list", "--as-known-at", &pin_text]))
+    );
+
+    // Even when `rule show` exits 2 for an unknown digest at an admitted prefix,
+    // its coordinate must report `pin` and never leak HEAD.
+    let (exit, missing_rule) = f.run(&[
+        "--token",
+        &pinned,
+        "rule",
+        "show",
+        zero_digest,
+        "--as-known-at",
+        &pin_text,
+    ]);
+    assert_eq!(exit, 2, "{missing_rule:?}");
+    assert_eq!(
+        number(missing_rule.get("coordinate").unwrap(), "known_at"),
+        pin,
+        "missing-rule usage error must keep the pinned sequence, not HEAD"
+    );
+
+    let reg_args = [
+        "statement",
+        "regulatory",
+        "--form",
+        "041",
+        "--schedule",
+        "RC",
+        "--quarter",
+        "2026Q1",
+        "--for",
+        "FY2026-P03",
+        "--as-known-at",
+        pin_text.as_str(),
+    ];
+    let expected_reg = f.ok_events(&reg_args);
+    let mut scoped_reg = vec!["--token", pinned.as_str()];
+    scoped_reg.extend_from_slice(&reg_args);
+    let actual_reg = f.ok_events(&scoped_reg);
+    assert_eq!(actual_reg.len(), 2, "{actual_reg:?}");
+    for (actual, expected) in actual_reg.iter().zip(expected_reg.iter()) {
+        assert_eq!(number(actual.get("coordinate").unwrap(), "known_at"), pin);
+        assert_eq!(data(actual), data(expected));
+    }
+
+    let feed_args = [
+        "subledger",
+        "reconcile-feed",
+        "payroll",
+        "--control",
+        "1000",
+        "--as-of",
+        "2026-03-31",
+        "--as-known-at",
+        pin_text.as_str(),
+    ];
+    let expected_feed = f.ok(&feed_args);
+    let mut scoped_feed = vec!["--token", pinned.as_str()];
+    scoped_feed.extend_from_slice(&feed_args);
+    let actual_feed = f.ok(&scoped_feed);
+    assert_eq!(
+        number(actual_feed.get("coordinate").unwrap(), "known_at"),
+        pin
+    );
+    assert_eq!(data(&actual_feed), data(&expected_feed));
+
+    // 2. Negative pre-stamp + zero-AccessEvent proofs across all seven read surfaces:
+    //    requesting HEAD or a sequence past the pin, or using an out-of-scope token,
+    //    must refuse BEFORE `open_admitted` stamps book/HEAD or publishes an AccessEvent.
+    let settled = head(&f);
+    f.out_of_scope_unstamped(
+        &[
+            "--token",
+            pinned.as_str(),
+            "chart",
+            "lot-policy",
+            "show",
+            "--account",
+            "1000",
+        ],
+        "`known_at`",
+    );
+    f.out_of_scope_unstamped(
+        &[
+            "--token",
+            march_only.as_str(),
+            "chart",
+            "lot-policy",
+            "show",
+            "--account",
+            "1000",
+        ],
+        "`periods`",
+    );
+    f.out_of_scope_unstamped(
+        &[
+            "--token",
+            through_march.as_str(),
+            "chart",
+            "lot-policy",
+            "show",
+            "--account",
+            "1000",
+        ],
+        "`effective`",
+    );
+    f.out_of_scope_unstamped(
+        &[
+            "--token",
+            cash_only.as_str(),
+            "chart",
+            "lot-policy",
+            "show",
+            "--account",
+            "1000",
+        ],
+        "`accounts`",
+    );
+
+    let commands: Vec<Vec<&str>> = vec![
+        vec!["chart", "roles"],
+        vec!["rule", "list"],
+        vec!["rule", "show", zero_digest],
+        vec![
+            "statement",
+            "regulatory",
+            "--form",
+            "041",
+            "--schedule",
+            "RC",
+            "--quarter",
+            "2026Q1",
+            "--for",
+            "FY2026-P03",
+        ],
+        vec![
+            "subledger",
+            "reconcile-feed",
+            "payroll",
+            "--control",
+            "1000",
+            "--as-of",
+            "2026-03-31",
+        ],
+        vec!["subledger", "verify-feed", march_vid.as_str()],
+    ];
+
+    for cmd in &commands {
+        for suffix in [
+            vec![],
+            vec!["--as-known-at", "HEAD"],
+            vec!["--as-known-at", past_pin.as_str()],
+        ] {
+            let mut argv = vec!["--token", pinned.as_str()];
+            argv.extend_from_slice(cmd);
+            argv.extend_from_slice(&suffix);
+            f.out_of_scope_unstamped(&argv, "`known_at`");
+        }
+        let mut period_argv = vec!["--token", march_only.as_str()];
+        period_argv.extend_from_slice(cmd);
+        f.out_of_scope_unstamped(&period_argv, "`periods`");
+        let mut accounts_argv = vec!["--token", cash_only.as_str()];
+        accounts_argv.extend_from_slice(cmd);
+        f.out_of_scope_unstamped(&accounts_argv, "`accounts`");
+        // `statement regulatory` for FY2026-P03 is inside `--effective-through 2026-03-31`,
+        // while every whole-book read command refuses `--effective-through`.
+        if cmd[0] != "statement" {
+            let mut effective_argv = vec!["--token", through_march.as_str()];
+            effective_argv.extend_from_slice(cmd);
+            f.out_of_scope_unstamped(&effective_argv, "`effective`");
+        }
+    }
+    // Regulatory schedule for April is outside `--effective-through 2026-03-31`.
+    f.out_of_scope_unstamped(
+        &[
+            "--token",
+            through_march.as_str(),
+            "statement",
+            "regulatory",
+            "--form",
+            "041",
+            "--schedule",
+            "RC",
+            "--quarter",
+            "2026Q1",
+            "--for",
+            "FY2026-P04",
+        ],
+        "`effective`",
+    );
+    assert_eq!(
+        head(&f),
+        settled,
+        "pre-stamp scope refusals must publish no AccessEvent"
+    );
+
+    // 3. Certification retention guards: missing `produce` and `known_at`-pinned
+    //    producers must refuse pre-stamp, publish no AccessEvent, and never write
+    //    `--certificate-out` files to disk.
+    let cert_cases: Vec<(&str, &str, Vec<&str>, &str)> = vec![
+        (
+            "readonly regulatory",
+            readonly_whole.as_str(),
+            vec![
+                "statement",
+                "regulatory",
+                "--form",
+                "041",
+                "--schedule",
+                "RC",
+                "--quarter",
+                "2026Q1",
+                "--for",
+                "FY2026-P03",
+                "--certify",
+                "--certificate-out",
+                "denied-readonly-rc.bin",
+            ],
+            "produce",
+        ),
+        (
+            "readonly reconcile-feed",
+            readonly_whole.as_str(),
+            vec![
+                "subledger",
+                "reconcile-feed",
+                "payroll",
+                "--control",
+                "1000",
+                "--as-of",
+                "2026-03-31",
+                "--certify",
+                "--certificate-out",
+                "denied-readonly-feed.bin",
+            ],
+            "produce",
+        ),
+        (
+            "pinned producer regulatory",
+            pinned_producer.as_str(),
+            vec![
+                "statement",
+                "regulatory",
+                "--form",
+                "041",
+                "--schedule",
+                "RC",
+                "--quarter",
+                "2026Q1",
+                "--for",
+                "FY2026-P03",
+                "--as-known-at",
+                pin_text.as_str(),
+                "--certify",
+                "--certificate-out",
+                "denied-pinned-rc.bin",
+            ],
+            "`known_at`",
+        ),
+        (
+            "pinned producer reconcile-feed",
+            pinned_producer.as_str(),
+            vec![
+                "subledger",
+                "reconcile-feed",
+                "payroll",
+                "--control",
+                "1000",
+                "--as-of",
+                "2026-03-31",
+                "--as-known-at",
+                pin_text.as_str(),
+                "--certify",
+                "--certificate-out",
+                "denied-pinned-feed.bin",
+            ],
+            "`known_at`",
+        ),
+    ];
+    for (label, token, cmd, expected_msg) in &cert_cases {
+        let mut argv = vec!["--token", *token];
+        argv.extend_from_slice(cmd);
+        f.out_of_scope_unstamped(&argv, expected_msg);
+        let out_file = cmd.last().unwrap();
+        assert!(
+            !f.dir.join(out_file).exists(),
+            "{label}: refused certification must not create {out_file}"
+        );
+    }
+    assert_eq!(
+        head(&f),
+        settled,
+        "refused certifications must publish no AccessEvent"
+    );
+
+    // Native `retain_report_certificate` (exercised via `tb --certify`) must also
+    // check whole-book retention authority before creating `--certificate-out`.
+    let tb_out = "denied-pinned-tb.bin";
+    f.out_of_scope(
+        &[
+            "--token",
+            &pinned_producer,
+            "tb",
+            "--period",
+            "FY2026-P03",
+            "--as-known-at",
+            &pin_text,
+            "--certify",
+            "--certificate-out",
+            tb_out,
+        ],
+        "`known_at`",
+    );
+    assert!(
+        !f.dir.join(tb_out).exists(),
+        "retain_report_certificate must not write --certificate-out when retention is refused"
     );
 }

@@ -402,14 +402,14 @@ fn foundation_upgrade_replays_kiting_on_its_published_registry() {
     kite(&mut f);
     let certified = certify(&mut f, &request());
     assert_eq!(certified.certificate.registry, registry_digest().unwrap());
+    let retained_document = pre_intercompany_registry_document().unwrap();
+    let retained_text = pre_intercompany_registry_text().unwrap();
     let cx = f.cx();
     for (foundations, (canonical_hex, raw_hex)) in
         published_foundations().into_iter().zip(commitments)
     {
-        let canonical =
-            canonical_procedure_closure(&current_procedure_document().unwrap(), foundations)
-                .unwrap();
-        let raw = raw_procedure_closure(PROCEDURE_REGISTRIES[0].1, foundations);
+        let canonical = canonical_procedure_closure(&retained_document, foundations).unwrap();
+        let raw = raw_procedure_closure(retained_text, foundations);
         assert_eq!(fgdb_crypto::Digest(canonical).to_hex(), canonical_hex);
         assert_eq!(fgdb_crypto::Digest(raw).to_hex(), raw_hex);
         for registry in [canonical, raw] {

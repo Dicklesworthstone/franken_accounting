@@ -63,6 +63,14 @@ case "${FAKE_RCH_MODE:-remote}" in
     printf 'RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED status=0 cause=deadline-or-external-interruption\n' >&2
     exit 1
     ;;
+  disk-monitor-lost)
+    printf '%s\n' '[RCH] remote hz2 stopped [RCH-E330]: remote_build_disk_budget_exceeded: monitor_unavailable; disk supervisor did not publish a complete receipt; execution cannot be replayed' >&2
+    exit 137
+    ;;
+  lease-ack-refused)
+    printf '%s\n' 'WARN rch::hook: Failed to persist acknowledged durable lease terminal state: terminal command result contradicts durable delivery; acknowledgement refused' >&2
+    exit 137
+    ;;
   refuse-after-partial-finished)
     printf '    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.01s\n[RCH] remote required; refusing local fallback: no admissible workers\n' >&2
     exit 103
@@ -538,7 +546,8 @@ printf '%s\n' "$*" >> "$FAKE_TIER0_CARGO_CALLS"
 exec "$FAKE_TIER0_REAL_CARGO" "$@"
 CARGO_OBSERVER
   chmod +x "$base/bin/cargo-observer"
-  for mode in completion-unconfirmed completion-unconfirmed-zero completion-unconfirmed-message completion-unconfirmed-transport source-unsettled; do
+  for mode in completion-unconfirmed completion-unconfirmed-zero completion-unconfirmed-message \
+      completion-unconfirmed-transport source-unsettled disk-monitor-lost lease-ack-refused; do
     rc=0
     (
       cd "$dev" || exit 1
@@ -560,7 +569,7 @@ CARGO_OBSERVER
       return 1
     fi
   done
-  gate_pass "unconfirmed_remote_completion_never_replays_locally (five unsettled-completion cases -> UNRUN, no local check, no PASS note)"
+  gate_pass "unconfirmed_remote_completion_never_replays_locally (seven unsettled-completion cases -> UNRUN, no local check, no PASS note)"
   return 0
 }
 

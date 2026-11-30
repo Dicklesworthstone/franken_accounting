@@ -17,7 +17,7 @@ use fgdb_types::VId;
 use crate::args::Args;
 use crate::cli::{
     Ctx, Fail, Files, Out, TbDimension, known_at_read_flag, render_tagged_trial_balance,
-    selected_periods, usage,
+    selected_periods_at, usage,
 };
 use crate::json::{Json, obj, s};
 
@@ -705,10 +705,16 @@ pub(crate) fn tb(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             &["read"]
         },
     )?;
-    let mut book = ctx
-        .books
-        .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        if certify {
+            crate::rea::admit_read(book, who, &cap)?;
+        } else {
+            book.read_scope(who, &cap)??;
+        }
+        Ok(())
+    })?;
     let (known_at, requested_utc_ns) = known_at_read_flag(args, &book, &ctx.out, &cap)?;
+    book.read_scope(who, &cap)??.admit_whole_book(known_at)??;
     let selection = if let Some(date) = args.flag("--as-of") {
         if args.flag("--period").is_some()
             || args.flag("--fiscal-year").is_some()
@@ -724,7 +730,7 @@ pub(crate) fn tb(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 .map_err(|e| usage(format!("--as-of `{date}`: {e:?}"), "--as-of YYYY-MM-DD"))?,
         )
     } else {
-        let periods = selected_periods(args, &book)?;
+        let periods = selected_periods_at(args, &mut book, who, &cap, known_at)?;
         if args.switch("--activity") {
             TrialBalanceSelection::Activity(periods)
         } else {
@@ -774,7 +780,7 @@ pub(crate) fn tb(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             &certified.certificate,
             &cap,
         )?;
-        ctx.out.at_book(&book)?;
+        ctx.out.at_prefix(&book, report.trial_balance.known_at);
         render_tagged_trial_balance(
             &ctx.out,
             &book,
@@ -796,8 +802,9 @@ pub(crate) fn tb(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         );
         return Ok(());
     }
+    book.prepare_report_history(who, &cap, known_at)??;
     let report = book.dimension_trial_balance(&selection, known_at, dimension, value, &cap)??;
-    ctx.out.at_book(&book)?;
+    ctx.out.at_prefix(&book, report.trial_balance.known_at);
     render_tagged_trial_balance(
         &ctx.out,
         &book,
@@ -861,7 +868,7 @@ fn functional_tb(
     let digest = certificate
         .as_ref()
         .map(|certificate| crate::cli::hex(&certificate.digest));
-    out.at_book(book)?;
+    out.at_prefix(book, report.trial_balance.known_at);
     crate::fx::emit_functional_trial_balance(
         out,
         &report.trial_balance,

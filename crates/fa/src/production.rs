@@ -309,6 +309,7 @@ impl Book {
             .and_then(|()| {
                 if produce {
                     fa_policy::require(capability, fa_policy::Op::Produce, "produce")
+                        .and_then(|()| fa_policy::admit_direct_write(capability))
                 } else {
                     Ok(())
                 }

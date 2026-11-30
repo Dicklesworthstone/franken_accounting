@@ -94,6 +94,10 @@ name = "scope_payload_index"
 path = "tests/scope_payload_index.rs"
 
 [[test]]
+name = "signed_cli"
+path = "tests/signed_cli.rs"
+
+[[test]]
 name = "witness_cli"
 path = "tests/witness_cli.rs"
 

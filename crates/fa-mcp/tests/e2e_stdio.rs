@@ -1899,12 +1899,14 @@ fn the_server_over_stdio_matches_the_cli_byte_for_byte_on_data() {
     assert!(!is_error, "fa_macro_prepare_close: {text}");
     let prep_close: JsonValue = fastmcp_rust::serde_json::from_str(&text).unwrap();
     assert_eq!(prep_close["macro"], json!("fa.macro.prepare_close"));
-    assert_eq!(prep_close["step_count"], json!(4));
+    assert_eq!(prep_close["step_count"], json!(5));
     assert_eq!(prep_close["steps"][3]["step"], json!("close_plan"));
     assert_eq!(
         prep_close["steps"][3]["data"]["scope"],
         json!("period-transition-proposal")
     );
+    assert_eq!(prep_close["steps"][4]["step"], json!("close_asset_charges"));
+    assert_eq!(prep_close["steps"][4]["data"]["charges"], json!([]));
     let (is_error, text, _) = call_tool(
         &mut mcp,
         "fa_macro_inspect_cash_matching",

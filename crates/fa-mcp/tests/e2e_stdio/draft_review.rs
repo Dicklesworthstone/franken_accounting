@@ -25,6 +25,12 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_chart(
+            r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"}]}"#,
+        )
+    }
+
+    fn with_chart(chart_json: &str) -> Self {
         let dir = tmp("draft-review");
         let book = dir.join("book");
         let book_arg = book.display().to_string();
@@ -38,11 +44,7 @@ impl Fixture {
             "--json",
         ]);
         let chart = dir.join("chart.json");
-        std::fs::write(
-            &chart,
-            r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"}]}"#,
-        )
-        .unwrap();
+        std::fs::write(&chart, chart_json).unwrap();
         cli_data(&[
             "chart",
             "import",
@@ -120,6 +122,204 @@ fn intent(key: &str, amount: &str) -> JsonValue {
             {"side": "credit", "account": "1000", "amount": amount},
         ],
     })
+}
+
+#[test]
+fn period_only_close_discovery_preserves_read_only_stdio_authority() {
+    let fixture = Fixture::new();
+    let before = head(&fixture.book_arg);
+    let mut reader = Mcp::start_with(
+        &fixture.book,
+        &[
+            "--cluster",
+            "fa.close",
+            "--principal",
+            "close-checklist-reader",
+            "--grant",
+            "read",
+        ],
+    );
+    reader.discover();
+    for invalid in [0, before + 1] {
+        let (error, body, _) = call_tool(
+            &mut reader,
+            "fa_close_dry_run",
+            json!({"period": PERIOD, "as_known_at": invalid.to_string()}),
+        );
+        assert!(error, "unrecorded sequence {invalid}: {body}");
+        let refused = structured_error(&body);
+        assert_eq!(refused["exit"], json!(2));
+        assert!(body.contains("already recorded sequence"), "{body}");
+    }
+    let (error, body, result) = call_tool(
+        &mut reader,
+        "fa_close_dry_run",
+        json!({"period": PERIOD, "as_known_at": before.to_string()}),
+    );
+    assert!(!error, "{body}");
+    let data = wire(&body);
+    assert_eq!(data["period"], json!(PERIOD));
+    assert_eq!(data["effective_date"], json!("2026-03-31"));
+    assert_eq!(data["known_at"], json!(before));
+    assert_eq!(data["charges"], json!([]));
+    let metadata = envelope(&result);
+    assert_eq!(metadata["events"], json!(["close_asset_charges"]));
+    assert_eq!(metadata["authority"]["ops"], json!(["read"]));
+    assert_eq!(metadata["certificate"], JsonValue::Null);
+    assert_eq!(reader.finish(), 0);
+    assert_eq!(
+        access_receipts_since(&fixture.book_arg, before, "close-checklist-reader"),
+        ["close dry-run"],
+    );
+}
+
+#[test]
+fn prepare_close_macro_discovers_due_asset_charges_at_trial_balance_snapshot() {
+    let fixture = Fixture::with_chart(
+        r#"{"accounts":[
+        {"code":"1000","name":"Equipment","type":"Asset","unit":"USD"},
+        {"code":"1590","name":"Accumulated depreciation","type":"Asset","normal_balance":"credit","unit":"USD"},
+        {"code":"3000","name":"Capital","type":"Equity","unit":"USD"},
+        {"code":"6000","name":"Depreciation","type":"Expense","unit":"USD"}
+        ]}"#,
+    );
+    let source = fixture.dir.join("acquisition.json");
+    std::fs::write(
+        &source,
+        r#"{
+        "effective_date":"2026-03-15","idempotency_key":"asset-close-acquisition",
+        "legs":[{"side":"debit","account":"1000","amount":"100.00 USD"},
+        {"side":"credit","account":"3000","amount":"100.00 USD"}]
+    }"#,
+    )
+    .unwrap();
+    let acquired = wire(&cli_data(&[
+        "post",
+        "--intent",
+        source.to_str().unwrap(),
+        "--evidence",
+        &fixture.evidence,
+        "--book",
+        &fixture.book_arg,
+        "--json",
+    ]));
+    cli_data(&[
+        "schedule",
+        "asset",
+        "create",
+        "press",
+        "--kind",
+        "depreciation",
+        "--acquisition",
+        acquired["vid"].as_str().unwrap(),
+        "--leg",
+        "0",
+        "--first-period",
+        PERIOD,
+        "--periods",
+        "3",
+        "--salvage",
+        "0.00 USD",
+        "--expense",
+        "6000",
+        "--accumulated",
+        "1590",
+        "--rounding-law",
+        "HalfEven",
+        "--date",
+        "2026-03-15",
+        "--key",
+        "asset-close-schedule",
+        "--book",
+        &fixture.book_arg,
+        "--json",
+    ]);
+    let before = head(&fixture.book_arg);
+    let mut mcp = Mcp::start_with(&fixture.book, &["--principal", "macro-asset-reader"]);
+    mcp.discover();
+    let (error, body, result) = call_tool(
+        &mut mcp,
+        "fa_macro_prepare_close",
+        json!({"period": PERIOD}),
+    );
+    assert!(!error, "{body}");
+    let macro_reply = wire(&body);
+    let steps = macro_reply["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 5);
+    assert_eq!(steps[3]["step"], "close_plan");
+    let assets = &steps[4];
+    assert_eq!(assets["step"], "close_asset_charges");
+    assert_eq!(assets["tool"], "fa_close_dry_run");
+    assert_eq!(
+        steps[0]["coordinate"]["known_at"],
+        steps[1]["coordinate"]["known_at"]
+    );
+    assert_eq!(
+        assets["coordinate"]["known_at"],
+        steps[1]["coordinate"]["known_at"]
+    );
+    assert_eq!(
+        assets["data"]["known_at"],
+        steps[1]["coordinate"]["known_at"]
+    );
+    assert_eq!(assets["data"]["charges"].as_array().unwrap().len(), 1);
+    let charge = &assets["data"]["charges"][0];
+    assert_eq!(charge["schedule"], "press");
+    assert_eq!(charge["amount"], "33.33 USD");
+    assert_eq!(charge["evidence_required"], true);
+    assert_eq!(envelope(&result)["coordinate"], steps[3]["coordinate"]);
+    assert_eq!(mcp.finish(), 0);
+    assert_eq!(
+        access_receipts_since(&fixture.book_arg, before, "macro-asset-reader")
+            .last()
+            .map(String::as_str),
+        Some("close dry-run"),
+    );
+
+    cli_data(&[
+        "draft",
+        "new",
+        "asset-close",
+        "--as",
+        "macro-asset-reader",
+        "--book",
+        &fixture.book_arg,
+        "--json",
+    ]);
+    let mut planner = Mcp::start_with(
+        &fixture.book,
+        &[
+            "--cluster",
+            "fa.close",
+            "--principal",
+            "macro-asset-reader",
+            "--grant",
+            "read",
+            "--grant",
+            "post",
+        ],
+    );
+    planner.discover();
+    let oid = fixture
+        .evidence
+        .strip_prefix("D:")
+        .unwrap_or(&fixture.evidence);
+    let (error, body, _) = call_tool(
+        &mut planner,
+        "fa_close_stage_assets",
+        json!({
+            "period": PERIOD,
+            "as_known_at": assets["data"]["known_at"].as_u64().unwrap().to_string(),
+            "draft": "asset-close",
+            "key": "stage-press-march",
+            "evidence": [format!("{}=D:{oid}", charge["schedule_entry"].as_str().unwrap())],
+        }),
+    );
+    assert!(!error, "{body}");
+    let staged = wire(&body);
+    assert_eq!(staged["already_recorded"], false);
+    fixture.assert_unposted(staged["entry"].as_str().unwrap());
+    assert_eq!(planner.finish(), 0);
 }
 
 #[test]

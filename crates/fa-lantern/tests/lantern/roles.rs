@@ -444,16 +444,19 @@ fn missing_role_refuses_with_fix() {
         };
         assert_eq!(p, procedure);
         assert!(
-            fa_lantern::ROLE_POPULATIONS
+            role.split(" or ").all(|named| fa_lantern::ROLE_POPULATIONS
                 .iter()
-                .any(|(id, r)| *id == procedure && role.split(" or ").any(|named| named == *r)),
-            "{procedure}: refused for {role}, which it does not read"
+                .any(|(id, r)| *id == procedure && named == *r)),
+            "{procedure}: refused for an unregistered role in {role}"
         );
-        assert_eq!(
-            refused.fix_hint().unwrap(),
+        let hint = if procedure == fa_lantern::cutoff::ReconIntercompany::ID {
+            assert_eq!(role, "intercompany or intercompany_activity");
+            "assign due-from/due-to accounts with fa chart role <account> intercompany, or revenue/expense accounts with fa chart role <account> intercompany_activity; native intercompany_pairs declarations on posting intents also supply the population".into()
+        } else {
             format!(
                 "fa chart role <account> {role} assigns the role to each account it describes (fa chart roles lists what is assigned)"
             )
-        );
+        };
+        assert_eq!(refused.fix_hint().unwrap(), hint);
     }
 }

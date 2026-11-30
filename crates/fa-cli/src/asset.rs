@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use fa::{AssetChargeRequest, Book, PostIntent, SchemaControlReview, StoredAssetSchedule};
 use fa_model::{
     ApprovalRef, AssetCostKind, AssetScheduleSpec, ControlPayload, EntryClass, EntryOrigin,
-    EntryPayload, EntryRef, Id128, Oid, PeriodRef, account_vid, domain_digest,
+    EntryPayload, EntryRef, EvidenceRef, Id128, Oid, PeriodRef, account_vid, domain_digest,
 };
 use fa_money::{Amount, RoundingLaw, Side};
 use fa_policy::{Capability, Op};
@@ -88,7 +88,7 @@ fn options(args: &Args, flags: &[&str], switches: &[&str]) -> Result<(), Fail> {
     Ok(())
 }
 
-fn admit(book: &Book, capability: &Capability, op: Op) -> Result<(), Fail> {
+pub(crate) fn admit(book: &Book, capability: &Capability, op: Op) -> Result<(), Fail> {
     fa_policy::admit_read(capability, capability.holder(), book.context().book_id)
         .and_then(|()| fa_policy::require(capability, op, "asset schedules and charges"))
         .and_then(|()| {
@@ -593,6 +593,28 @@ fn template(
         .end
         .add_days(-1)
         .map_err(|error| usage(format!("--period: {error}"), CHARGE_USAGE))?;
+    let evidence = crate::document::parse_evidence(&obj(Vec::new()), args, book)?;
+    charge_template(
+        book,
+        principal,
+        period,
+        effective_date,
+        key,
+        args.flag("--description")
+            .unwrap_or("Finite straight-line asset-cost charge"),
+        evidence,
+    )
+}
+
+pub(crate) fn charge_template(
+    book: &Book,
+    principal: VId,
+    period: &str,
+    effective_date: DateDay,
+    key: Vec<u8>,
+    description: &str,
+    evidence: Vec<EvidenceRef>,
+) -> Result<EntryPayload, Fail> {
     let book_id = book.context().book_id;
     Ok(EntryPayload {
         schema_minor: fa_model::entry::SCHEMA_MINOR,
@@ -601,10 +623,7 @@ fn template(
         class: EntryClass::ADJUSTING,
         effective_date,
         document_date: None,
-        description: book.seal_text(
-            args.flag("--description")
-                .unwrap_or("Finite straight-line asset-cost charge"),
-        )?,
+        description: book.seal_text(description)?,
         effective_period: Some(PeriodRef {
             calendar: book.context().calendar.id.clone(),
             code: period.into(),
@@ -623,7 +642,7 @@ fn template(
         idempotency_key: key,
         principal_ref: principal,
         session_ref: None,
-        evidence: crate::document::parse_evidence(&obj(Vec::new()), args, book)?,
+        evidence,
         supersession: Vec::new(),
         pending: None,
         external_ids: Vec::new(),

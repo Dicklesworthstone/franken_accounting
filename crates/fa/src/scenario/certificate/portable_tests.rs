@@ -752,7 +752,11 @@ fn unsupported_assumption_version_and_missing_checkpoint_plan_coverage_refuse() 
         .unwrap()
         .unwrap()
         .unwrap();
-    let materialized = f.book.materialize_scenario(NAME).unwrap().unwrap();
+    let materialized = f
+        .book
+        .materialize_scenario(&cap(&["read"]), NAME)
+        .unwrap()
+        .unwrap();
     let mut documents = vec![&f.evidence, &f.assumption]
         .into_iter()
         .map(|document| ScenarioDocument {

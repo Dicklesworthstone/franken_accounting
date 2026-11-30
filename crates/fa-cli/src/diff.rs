@@ -5,6 +5,8 @@
 //! date it carries. An entry dated into an earlier period is listed in the
 //! window it was recorded in, so a reader sees what changed in the books
 //! since a report was run.
+//! A fiscal year expands at the upper endpoint. Both folds then use
+//! those same period codes.
 //!
 //! It lists every entry in the window, so it is admitted as a whole-book
 //! read before anything is observed: a token carrying any scope caveat is
@@ -19,7 +21,7 @@ use fgdb_types::CommitSeq;
 use crate::args::Args;
 use crate::cli::{
     Ctx, Fail, admit_whole_book_read, lineage_json, periods_selector, render_amount,
-    selected_periods, usage,
+    selected_periods_at, usage,
 };
 use crate::json::{Json, obj, s};
 
@@ -79,9 +81,10 @@ pub(crate) fn diff_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .ok_or_else(|| usage(format!("--limit `{raw}` is not 1..={MAX_LIMIT}"), EXAMPLE))?,
     };
     let capability = ctx.capability(args, &["read"])?;
-    let book = ctx.books.open_admitted(args, |book| {
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         admit_whole_book_read(book, &capability, &[], "diffing the ledger")
     })?;
+    let (to, to_time) = frontier(args, "--to", &book)?;
     let selection = if let Some(date) = args.flag("--as-of") {
         if args.flag("--period").is_some()
             || args.flag("--fiscal-year").is_some()
@@ -100,7 +103,7 @@ pub(crate) fn diff_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         })?;
         TrialBalanceSelection::AsOf(day)
     } else {
-        let periods = selected_periods(args, &book)?;
+        let periods = selected_periods_at(args, &mut book, capability.holder(), &capability, to)?;
         if args.switch("--activity") {
             TrialBalanceSelection::Activity(periods)
         } else {
@@ -111,13 +114,12 @@ pub(crate) fn diff_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         Some(seq) => seq,
         None => book.head()?,
     };
-    let (to, to_time) = frontier(args, "--to", &book)?;
     let diff = book.ledger_diff(&capability, &selection, from, to)??;
     // The envelope's coordinate is the `--to` read: its retained tick
     // evidence when an instant selected it, and the effective selection
     // named as `fa tb` names it.
     ctx.out.time_selection(to_time.as_ref());
-    ctx.out.known_at(diff.to);
+    ctx.out.at_prefix(&book, diff.to);
     ctx.out.effective(match &selection {
         TrialBalanceSelection::AsOf(date) => format!("as-of:{date}"),
         TrialBalanceSelection::Periods(periods) | TrialBalanceSelection::Activity(periods) => {

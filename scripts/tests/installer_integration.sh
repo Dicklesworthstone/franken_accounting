@@ -142,7 +142,11 @@ prepare_source() {
   cat >"$CASE/build-tool/cargo" <<'BUILD'
 #!/usr/bin/env bash
 set -eu
-[ "$*" = 'build --release --locked --bins --message-format=json-render-diagnostics' ] || exit 2
+case "$*" in
+  'build --release --locked --bins --message-format=json-render-diagnostics'|\
+  'build --release --locked --bins --message-format=json-render-diagnostics --offline') ;;
+  *) exit 2 ;;
+esac
 printf '%s\n' "$*" >>"$INSTALLER_TEST_BUILD_REQUESTS"
 [ "${INSTALLER_TEST_BUILD_EXIT:-0}" -eq 0 ] || exit "$INSTALLER_TEST_BUILD_EXIT"
 python3 -B - <<'PY'
@@ -177,7 +181,7 @@ run_source() {
     INSTALLER_TEST_CONFIG_TARGET="${SOURCE_CONFIG_TARGET:-}" \
     CARGO_TARGET_DIR="${SOURCE_TARGET:-$SOURCE_ROOT/target}" \
     PATH="$CASE/build-tool:$PATH" bash "$SOURCE_ROOT/install.sh" --from-source \
-    --dest "$DEST" --verify >"$CASE/stdout" 2>"$CASE/stderr"
+    --dest "$DEST" --verify "$@" >"$CASE/stdout" 2>"$CASE/stderr"
   RC=$?
   destination_snapshot >"$CASE/after"
 }
@@ -430,6 +434,15 @@ if grep -Fxq 'build --release --locked --bins --message-format=json-render-diagn
   gate_pass 'source_build_is_locked_and_never_claims_release_checksums'
 else
   gate_fail 'source_build_is_locked_and_never_claims_release_checksums'
+fi
+
+new_case source-offline
+prepare_source
+run_source --offline
+if grep -Fxq 'build --release --locked --bins --message-format=json-render-diagnostics --offline' "$CASE/build-requests"; then
+  expect_success 'source_offline_forwards_cargo_offline_and_installs_each_build_output' 2
+else
+  gate_fail 'source_offline_forwards_cargo_offline_and_installs_each_build_output'
 fi
 
 new_case source-missing-member

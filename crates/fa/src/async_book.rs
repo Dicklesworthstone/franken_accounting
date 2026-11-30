@@ -3900,8 +3900,21 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         Ok(fa_journal::discard_scenario(&mut self.db, cx, &self.context, name, req).await?)
     }
 
-    /// The scenario `name` as its records state it.
+    /// The scenario `name` as its records state it, under current whole-book Read authority.
     pub fn scenario(
+        &self,
+        cx: &PurposeContexts,
+        capability: &fa_policy::Capability,
+        name: &str,
+    ) -> Outcome<Option<fa_journal::ScenarioView>> {
+        if let Err(refusal) = self.admit_whole_book_read(cx, capability)? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(self.scenario_internal(cx, name)?))
+    }
+
+    /// Read a single scenario after the calling workflow has admitted its authority.
+    pub(crate) fn scenario_internal(
         &self,
         cx: &PurposeContexts,
         name: &str,
@@ -3911,13 +3924,17 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
-    /// Every scenario of the book.
+    /// Every scenario of the book, under current whole-book Read authority.
     pub fn scenarios(
         &self,
         cx: &PurposeContexts,
-    ) -> Result<Vec<fa_journal::ScenarioView>, BookError> {
+        capability: &fa_policy::Capability,
+    ) -> Outcome<Vec<fa_journal::ScenarioView>> {
+        if let Err(refusal) = self.admit_whole_book_read(cx, capability)? {
+            return Ok(Err(refusal));
+        }
         self.query(cx, |db, context| {
-            Ok(fa_journal::list_scenarios(db, context)?)
+            Ok(Ok(fa_journal::list_scenarios(db, context)?))
         })
     }
 
@@ -4569,7 +4586,24 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
-    /// Replay the accounting prefix into a caller-created, empty database.
+    pub(crate) fn admit_whole_book_read(
+        &self,
+        cx: &PurposeContexts,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<()> {
+        let principal = capability.holder();
+        if let Err(denial) = fa_policy::admit_read(capability, principal, self.context.book_id)
+            .and_then(|()| fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None))
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        self.query(cx, |db, book| {
+            Ok(fa_journal::policy::admit_reads(db, book, principal, capability)?.map(|_| ()))
+        })
+    }
+
+    /// Replay the accounting prefix into a caller-created, empty database
+    /// under current whole-book Read authority on the source.
     /// Execution stays on the caller's runtime and context. The scratch
     /// book shares the source's immutable blob store, so its external
     /// documents remain readable while that store is available. Its sealed
@@ -4582,11 +4616,15 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     pub async fn replay_into<W: Vfs + Clone>(
         &mut self,
         cx: &PurposeContexts,
+        capability: &fa_policy::Capability,
         target: Database<W>,
         keys: &BookKeys,
         prefix: Option<CommitSeq>,
         entropy: Entropy,
     ) -> Outcome<(AsyncBook<W, B>, fa_journal::SeqMap)> {
+        if let Err(refusal) = self.admit_whole_book_read(cx, capability)? {
+            return Ok(Err(refusal));
+        }
         self.replay_into_with_mode(
             cx,
             target,
@@ -4793,9 +4831,21 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     pub fn verify_replay<W: Vfs + Clone, C: Vfs + Clone>(
         &self,
         cx: &PurposeContexts,
+        capability: &fa_policy::Capability,
         scratch: &AsyncBook<W, C>,
         map: &fa_journal::SeqMap,
     ) -> Outcome<fa_registers::replay::ReplayVerification> {
+        if let Err(refusal) = self.admit_whole_book_read(cx, capability)? {
+            return Ok(Err(refusal));
+        }
+        if scratch.context.book_id != self.context.book_id {
+            return Ok(Err(fa_journal::policy::refusal(
+                &fa_policy::Denial::OutOfScope {
+                    caveat: "books",
+                    value: "a replay of a different logical book".into(),
+                },
+            )));
+        }
         self.query(cx, |source, book| {
             Ok(fa_registers::replay::verify_replay(
                 source,

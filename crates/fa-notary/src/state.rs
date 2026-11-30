@@ -349,6 +349,14 @@ fn chain_commitment<V: asupersync::fs::Vfs + Clone>(
     }
 }
 
+/// A prefix already authenticated under the checkpoint's marker, with its
+/// latest validated TimeEvidence. The default starts at the first leaf.
+#[derive(Clone, Copy, Debug, Default)]
+struct TimeEvidencePrefix {
+    leaf_count: usize,
+    latest: Option<Oid>,
+}
+
 /// The latest TimeEvidence actually contained in this retained prefix. The
 /// signed reference is the complete Entry envelope's content digest, not its
 /// mutable root mirror or a caller-supplied clock reading. An uncorroborated
@@ -356,10 +364,12 @@ fn chain_commitment<V: asupersync::fs::Vfs + Clone>(
 /// not be silently replaced by an older, more favorable observation. Every
 /// time candidate must be valid: a newer tick cannot hide a malformed earlier
 /// one, and a TimeTick payload under another class must never be skipped.
-fn prefix_time_evidence(journal: &Journal) -> Result<Option<Oid>, KernelError> {
-    let mut latest = None;
-    for leaf in journal
-        .leaves
+fn prefix_time_evidence(
+    journal: &Journal,
+    prefix: TimeEvidencePrefix,
+) -> Result<Option<Oid>, KernelError> {
+    let mut latest = prefix.latest;
+    for leaf in journal.leaves[prefix.leaf_count..]
         .iter()
         .filter(|leaf| leaf.envelope.is_entry())
     {
@@ -428,7 +438,7 @@ fn expected_checkpoint<V: asupersync::fs::Vfs + Clone>(
     book: &BookContext,
     journal: &Journal,
     state_oid: &Oid,
-    bind_time_evidence: bool,
+    time_evidence_prefix: Option<TimeEvidencePrefix>,
     signer: &dyn CheckpointSigner,
 ) -> Result<TransparencyCheckpoint, KernelError> {
     let body = CheckpointBody {
@@ -437,10 +447,9 @@ fn expected_checkpoint<V: asupersync::fs::Vfs + Clone>(
         scope_index_root: ScopeIndex::of(journal).root(),
         substrate_chain_commitment: chain_commitment(db, ctx, book, journal.through_seq)?,
         witness_policy_oid: None,
-        time_evidence_oid: if bind_time_evidence {
-            prefix_time_evidence(journal)?
-        } else {
-            None
+        time_evidence_oid: match time_evidence_prefix {
+            Some(prefix) => prefix_time_evidence(journal, prefix)?,
+            None => None,
         },
     };
     sign_checkpoint(body, signer)
@@ -582,7 +591,12 @@ fn checkpoint_for_journal<V: asupersync::fs::Vfs + Clone>(
         book,
         journal,
         &state.oid,
-        stored.checkpoint.body.time_evidence_oid.is_some(),
+        stored
+            .checkpoint
+            .body
+            .time_evidence_oid
+            .is_some()
+            .then(TimeEvidencePrefix::default),
         signer,
     )?;
     if stored.checkpoint != expected {
@@ -725,6 +739,13 @@ struct CarriedState {
     signer_public_key: [u8; 32],
     journal: Journal,
     protected: BTreeSet<VId>,
+    time_evidence_oid: Option<Oid>,
+}
+
+struct JournalPrefix {
+    journal: Journal,
+    protected: BTreeSet<VId>,
+    time_evidence: TimeEvidencePrefix,
 }
 
 /// Recompute the accumulator over the whole journal at the head and journal
@@ -798,7 +819,7 @@ fn extend_carried_journal<V: asupersync::fs::Vfs + Clone>(
     boundary: CommitSeq,
     access_boundary: CommitSeq,
     work: &mut AccumulatorReadWork,
-) -> Result<Option<(Journal, BTreeSet<VId>)>, KernelError> {
+) -> Result<Option<JournalPrefix>, KernelError> {
     let prev = &stored_prev.state;
     if carried.book_id != book.book_id
         || carried.state_oid != stored_prev.oid
@@ -918,7 +939,16 @@ fn extend_carried_journal<V: asupersync::fs::Vfs + Clone>(
     }
     let mut protected = carried.protected.clone();
     protected.extend(new_protected);
-    Ok(Some((journal, protected)))
+    Ok(Some(JournalPrefix {
+        journal,
+        protected,
+        // Only the suffix still needs validation. The marker and delta
+        // checks above proved that the previously validated leaves persist.
+        time_evidence: TimeEvidencePrefix {
+            leaf_count: carried.journal.leaves.len(),
+            latest: carried.time_evidence_oid,
+        },
+    }))
 }
 
 async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
@@ -1007,9 +1037,13 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
         None
     };
 
-    let (journal, protected) = if let Some((journal, protected)) = carried_hit {
+    let JournalPrefix {
+        journal,
+        protected,
+        time_evidence,
+    } = if let Some(prefix) = carried_hit {
         work.shared_prefixes = work.shared_prefixes.saturating_add(1);
-        (journal, protected)
+        prefix
     } else {
         if let Some(m) = memo.as_deref_mut() {
             m.state = None;
@@ -1134,7 +1168,12 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
                             book,
                             &prev_journal,
                             &stored_prev.oid,
-                            stored_cp.checkpoint.body.time_evidence_oid.is_some(),
+                            stored_cp
+                                .checkpoint
+                                .body
+                                .time_evidence_oid
+                                .is_some()
+                                .then(TimeEvidencePrefix::default),
                             signer,
                         )?;
                         (stored_cp.checkpoint != expected).then(|| {
@@ -1164,7 +1203,11 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
                 }
             }
         }
-        (journal, protected)
+        JournalPrefix {
+            journal,
+            protected,
+            time_evidence: TimeEvidencePrefix::default(),
+        }
     };
     let prev_oid = prev.map(|p| p.oid);
 
@@ -1208,7 +1251,7 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
     }
 
     // The signed checkpoint beside the state, in the same transaction.
-    let cp = expected_checkpoint(db, ctx, book, &journal, &oid, true, signer)?;
+    let cp = expected_checkpoint(db, ctx, book, &journal, &oid, Some(time_evidence), signer)?;
     let cp_bytes = cp.canonical_bytes().map_err(fa_model::EntryError::Encode)?;
     let cp_oid = checkpoint_oid(&cp_bytes);
     let cvid = checkpoint_vid(&oid);
@@ -1257,6 +1300,7 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
                                 signer_public_key: signer.public_key(),
                                 journal,
                                 protected,
+                                time_evidence_oid: cp.body.time_evidence_oid,
                             }
                         })
                 } else {
@@ -1896,7 +1940,12 @@ fn literal_state_checks<V: asupersync::fs::Vfs + Clone>(
                                         book,
                                         &journal,
                                         &s.oid,
-                                        stored_cp.checkpoint.body.time_evidence_oid.is_some(),
+                                        stored_cp
+                                            .checkpoint
+                                            .body
+                                            .time_evidence_oid
+                                            .is_some()
+                                            .then(TimeEvidencePrefix::default),
                                         signer,
                                     )?;
                                     (stored_cp.checkpoint != expected).then(|| {

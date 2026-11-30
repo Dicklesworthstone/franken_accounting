@@ -8,6 +8,7 @@
 #   2. red_tip_files_p0: RED commit (stub rch exits 101 with rustc error[E0432]) -> RED note + P0 repair bead created with exact de-ANSI error and commit.
 #   3. UNRUN commits (stub rch exits 103 refusing local fallback, and exit 1 with "[RCH-E104] SSH command timed out") -> UNRUN note, NO bead created.
 #   4. --status prints "main@<short_sha>: GREEN|RED|UNRUN since <time>".
+#   5. Unsettled source stays held across invocations until the exact wrapper is acknowledged.
 #
 # Acceptance test entry points:
 #   scripts/tests/owner_watch_selftest.sh::red_tip_files_p0
@@ -41,7 +42,59 @@ cat > "$base/bin/stub-rch" <<'RCH'
 #!/usr/bin/env bash
 set -eu
 mode="${STUB_RCH_MODE:-green}"
+if [ "$1" = jobs ]; then
+  wrapper='rchw-6af0c280-f62a-4b32-ae80-43352014cb0d'
+  if [ "$2" = recover ]; then
+    [ "${!#}" = "$wrapper" ] || exit 99
+    printf '%s\n' "$wrapper" >> "$STUB_RCH_CALLS"
+    case "${STUB_RCH_RECOVERY:-pending}" in
+      pending) printf '{"status":"recover_requested","identity":{"local_wrapper_id":"%s"}}\n' "$wrapper" ;;
+      other) printf '{"status":"recovered","terminal_acknowledged":true,"identity":{"local_wrapper_id":"rchw-907991fb-c1ec-4a21-9b2f-5de3031d8c40","remote_build_id":9102}}\n' ;;
+      other-build) printf '{"status":"recovered","terminal_acknowledged":true,"identity":{"local_wrapper_id":"%s","remote_build_id":9103}}\n' "$wrapper" ;;
+      settled) printf '{"status":"recovered","terminal_acknowledged":true,"exit_code":255,"identity":{"local_wrapper_id":"%s","remote_build_id":9102}}\n' "$wrapper" ;;
+      *) exit 99 ;;
+    esac
+  else
+    jq -nc --arg wrapper "$wrapper" --argjson pid "$(cat "$STUB_RCH_PID")" \
+      --argjson heartbeat "$(date +%s)000" --arg root "$(pwd -P)" \
+      '{complete:true,jobs:[{lease:{wrapper_pid:$pid,strict_remote:true,heartbeat_unix_ms:$heartbeat,
+        identity:{local_wrapper_id:$wrapper,remote_build_id:9102},recovery:{project_root:$root}}}]}'
+  fi
+  exit 0
+fi
+if [ -n "${STUB_RCH_CALLS:-}" ]; then
+  printf 'exec %s\n' "$*" >> "$STUB_RCH_CALLS"
+fi
 echo "  2026-10-20T00:00:00Z INFO rch::hook: Selected worker: hz2 at ubuntu@178.104.77.29"
+case "$mode:$*" in
+  held-clippy:*clippy*|held-test:*test*|failed-held:*clippy*|lost-ack:*clippy*|disk-monitor-lost:*clippy*)
+    printf '%s\n' "$$" > "$STUB_RCH_PID"
+    if [ "$mode" = disk-monitor-lost ]; then
+      printf '%s\n' 'RCH_EXTERNAL_DEADLINE:fixture_DISK_BUDGET:{"reason":"monitor_unavailable","started":true}' \
+        '[RCH] remote hz2 stopped [RCH-E330]: remote_build_disk_budget_exceeded: monitor_unavailable; disk supervisor did not publish a complete receipt; execution cannot be replayed'
+      exit 137
+    fi
+    if [ "$mode" = lost-ack ]; then
+      printf '%s\n' 'RCH_SCOPED_COMPLETION_UNCONFIRMED' 'Invocation requires recovery before release; retaining build 9102 ownership'
+      exit 1
+    fi
+    if [ "$mode" = failed-held ]; then
+      printf '%s\n' 'error[E0432]: unresolved import' 'Remote command finished: exit=101 in 1000ms'
+      printf '%s\n' 'RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED state=held'
+      printf '%s\n' 'Invocation requires recovery before release; retaining build 9102 ownership'
+      exit 101
+    fi
+    if [ "$mode" = held-test ]; then
+      printf '%s\n' 'test result: ok. 12 passed; 0 failed'
+    else
+      printf '%s\n' '    Finished dev profile'
+      printf '%s\n' 'Invocation requires recovery before release; retaining build 9102 ownership'
+    fi
+    printf '%s\n' 'Remote command finished: exit=0 in 1000ms' 'RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED state=held'
+    exit 0
+    ;;
+  held-clippy:*|held-test:*) mode=green ;;
+esac
 case "$mode" in
   green)
     if [[ "$*" == *"clippy"* ]]; then
@@ -110,7 +163,9 @@ green_tip_records_green_note() {
   [ ! -s "$beads_log" ] || fail "1: GREEN run should not create any bead"
   grep -Eq "=== .* tip=$green_sha step=clippy verdict=PASS rc=0 worker=hz2" "$watch_log" \
     || fail "1: missing clippy log entry in watch.log"
-  status_line="$(bash "$source_root/scripts/owner_watch.sh" --status --remote "$remote" --ref refs/heads/main)"
+  # --status fetches notes. Keep that fetch inside the fixture repository.
+  status_line="$(GIT_DIR="$dev/.git" bash "$source_root/scripts/owner_watch.sh" --status \
+    --remote "$remote" --ref refs/heads/main)"
   grep -Eq "^main@${green_sha:0:8}: GREEN since " <<< "$status_line" \
     || fail "1: unexpected --status output: $status_line"
   gate_pass "green_tip_records_green_note (GREEN note with test totals, status line, and no bead)"
@@ -173,9 +228,72 @@ unrun_tip_files_no_bead() {
   gate_pass "unrun_tip_files_no_bead (rch exit 103 and '[RCH-E104] SSH command timed out' exit 1 produce UNRUN notes and file no bead)"
 }
 
+run_watch() {
+  bash "$source_root/scripts/owner_watch.sh" --once --remote "$remote" \
+    --ref refs/heads/main --worktree "$watch_wt" --log-file "$watch_log" "$@"
+}
+
+owner_watch_recovers_the_original_wrapper() {
+  local scenario sha note rc verdict submissions beads_before
+  export STUB_RCH_PID="$base/rch-wrapper-pid"
+  for scenario in held-clippy held-test lost-ack failed-held disk-monitor-lost; do
+    export STUB_RCH_CALLS="$base/$scenario.calls"
+    git commit -q --allow-empty -m "test: unsettled owner watch $scenario (fa-ygj2)"
+    git push -q origin main
+    sha="$(git rev-parse HEAD)"
+    beads_before="$(grep -c '^BR_CALLED ' "$beads_log")"
+    rc=0
+    STUB_RCH_MODE="$scenario" run_watch || rc=$?
+    note="$(git --git-dir="$remote" notes --ref=owner-watch show "$sha")"
+    verdict=UNRUN
+    submissions=1
+    case "$scenario" in
+      held-test) submissions=2 ;;
+      failed-held) verdict=RED ;;
+    esac
+    if [ "$verdict" = RED ]; then
+      [ "$rc" -eq 1 ] && [ "$(grep -c '^BR_CALLED ' "$beads_log")" -eq "$((beads_before + 1))" ] \
+        || fail "$scenario: confirmed failure must produce one RED repair"
+      beads_before="$(grep -c '^BR_CALLED ' "$beads_log")"
+    else
+      [ "$rc" -eq 2 ] || fail "$scenario: expected exit 2, got $rc"
+    fi
+    grep -Fxq "verdict=$verdict" <<< "$note" || fail "$scenario: expected $verdict note"
+    [ "$(grep -c '^exec ' "$STUB_RCH_CALLS")" -eq "$submissions" ] \
+      || fail "$scenario: later Cargo step ran with held source"
+
+    # The same worktree must stay held even when the watched tip changes.
+    git commit -q --allow-empty -m "test: next owner-watch tip (fa-ygj2)"
+    git push -q origin main
+    rc=0
+    STUB_RCH_MODE=green STUB_RCH_RECOVERY=pending run_watch --force || rc=$?
+    [ "$rc" -eq 2 ] || fail "$scenario: pending recovery must hold new tip even with --force"
+    rc=0
+    STUB_RCH_MODE=green STUB_RCH_RECOVERY=other run_watch || rc=$?
+    [ "$rc" -eq 2 ] || fail "$scenario: unrelated recovery must leave original wrapper held"
+    rc=0
+    STUB_RCH_MODE=green STUB_RCH_RECOVERY=other-build run_watch || rc=$?
+    [ "$rc" -eq 2 ] || fail "$scenario: a different build ID must leave original wrapper held"
+    [ "$(grep -c '^exec ' "$STUB_RCH_CALLS")" -eq "$submissions" ] \
+      || fail "$scenario: Cargo replayed before exact terminal acknowledgement"
+    [ "$(git -C "$watch_wt" rev-parse HEAD)" = "$sha" ] || fail "$scenario: held worktree moved"
+
+    STUB_RCH_MODE=green STUB_RCH_RECOVERY=settled run_watch \
+      || fail "$scenario: exact terminal acknowledgement should let the new tip run"
+    [ "$(grep -c '^exec ' "$STUB_RCH_CALLS")" -eq "$((submissions + 2))" ] \
+      || fail "$scenario: expected exactly one fresh Clippy and test after release"
+    [ "$(grep -c '^BR_CALLED ' "$beads_log")" -eq "$beads_before" ] || fail "$scenario: duplicate RED repair"
+    note="$(git --git-dir="$remote" notes --ref=owner-watch show "$(git rev-parse HEAD)")"
+    grep -Fxq 'verdict=GREEN' <<< "$note" || fail "$scenario: new tip needs a fresh GREEN note"
+  done
+  unset STUB_RCH_CALLS STUB_RCH_PID
+  gate_pass "owner_watch_recovers_the_original_wrapper (held Clippy, held test, lost acknowledgement, confirmed failure and lost disk monitor)"
+}
+
 green_tip_records_green_note
 red_tip_files_p0
 unrun_tip_files_no_bead
+owner_watch_recovers_the_original_wrapper
 
 cd "$source_root" || fail "cannot cd back to $source_root"
 gate_verdict

@@ -642,6 +642,38 @@ fn approved_custom_certificate_replays_after_later_posts_and_layout_activation()
         .certify_custom_statement(&harness.cx(), &capability, selection.clone(), None)
         .unwrap()
         .unwrap();
+    let at = certified.certificate.known_at;
+    let pinned = capability.clone().known_at_most(at);
+    let retained = harness
+        .book
+        .certify_custom_statement(&harness.cx(), &pinned, selection.clone(), Some(at))
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.report, certified.report);
+    let read = harness
+        .book
+        .custom_statement(&harness.cx(), &pinned, selection.clone(), Some(at))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        crate::ReportOutput::CustomStatement(Box::new(read)),
+        certified.report
+    );
+    for result in [
+        harness
+            .book
+            .custom_statement(&harness.cx(), &pinned, selection.clone(), None)
+            .unwrap()
+            .map(|_| ()),
+        harness
+            .book
+            .certify_custom_statement(&harness.cx(), &pinned, selection.clone(), None)
+            .unwrap()
+            .map(|_| ()),
+    ] {
+        let refusal = result.expect_err("a pinned capability must choose an explicit sequence");
+        assert_eq!(refusal.code, "FA-REF-011");
+    }
     let encoded = certified.certificate.canonical_bytes().unwrap();
     let decoded = crate::ReportCertificate::decode(&encoded).unwrap();
     assert_eq!(decoded.canonical_bytes().unwrap(), encoded);

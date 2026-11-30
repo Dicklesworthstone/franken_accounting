@@ -18,7 +18,7 @@ use fa_policy::Op;
 use fa_registers::reconciliation::pinned_bank_candidate;
 
 use crate::args::Args;
-use crate::cli::{Ctx, Fail, hex, known_at_flag, untrusted_text_json, usage};
+use crate::cli::{Ctx, Fail, hex, known_at_read_flag, untrusted_text_json, usage};
 use crate::json::{Json, obj, s};
 
 mod layout;
@@ -160,6 +160,28 @@ fn admit(capability: &fa_policy::Capability, import: bool) -> Result<(), Fail> {
     }
     fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None)
         .map_err(|d| Fail::Refusal(fa_journal::policy::refusal(&d)))
+}
+
+fn admit_human_writer(
+    book: &fa::Book,
+    capability: &fa_policy::Capability,
+    rule: &str,
+) -> Result<(), Fail> {
+    fa_policy::admit_direct_write(capability)
+        .map_err(|d| Fail::Refusal(fa_journal::policy::refusal(&d)))?;
+    book.read_scope(capability.holder(), capability)??;
+    let profile = capability.sod_profile();
+    if profile != fa_policy::Profile::Human {
+        return Err(Fail::Refusal(fa_journal::policy::refusal(
+            &fa_policy::Denial::ApproverProfile {
+                rule: rule.into(),
+                approver: capability.holder(),
+                profile,
+                allowed: vec!["Human".into()],
+            },
+        )));
+    }
+    Ok(())
 }
 
 fn money(mantissa: i128, unit: fa_money::UnitId, book: &fa::Book) -> Result<Json, Fail> {
@@ -516,12 +538,19 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         })?;
     let capability = ctx.capability(args, &["read", "reconcile"])?;
     admit(&capability, false)?;
-    // Admit current authority before response metadata or time evidence.
+    // Admit current authority and resolve --as-known-at before response
+    // metadata or time evidence.
+    let mut known_at = None;
+    let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| {
         book.read_scope(capability.holder(), &capability)??;
+        known_at = Some(known_at_read_flag(args, book, out, &capability)?.0);
         Ok(())
     })?;
-    let (known_at, _) = known_at_flag(args, &book, &ctx.out)?;
+    let known_at = known_at.flatten();
+    if let Some(seq) = known_at {
+        ctx.out.known_at(seq);
+    }
     let report = book.match_bank_statement(
         &capability,
         BankMatchRequest {
@@ -869,7 +898,6 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "narrow --date-window or request a smaller statement from the bank",
         ));
     }
-    ctx.out.at_book(&book)?;
     ctx.out.known_at(report.known_at);
     ctx.out.effective(format!(
         "through:{}",
@@ -1023,8 +1051,7 @@ fn confirm_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let capability = ctx.capability(args, &["read", "reconcile"])?;
     admit(&capability, false)?;
     let mut book = ctx.books.open_admitted(args, |book| {
-        book.read_scope(capability.holder(), &capability)??;
-        Ok(())
+        admit_human_writer(book, &capability, "bank_match_confirmer")
     })?;
     let recorded = book.confirm_bank_statement_match(
         &capability,
@@ -1063,11 +1090,17 @@ fn confirmation_status(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     )?);
     let capability = ctx.capability(args, &["read", "reconcile"])?;
     admit(&capability, false)?;
+    let mut known_at = None;
+    let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| {
         book.read_scope(capability.holder(), &capability)??;
+        known_at = Some(known_at_read_flag(args, book, out, &capability)?.0);
         Ok(())
     })?;
-    let (known_at, _) = known_at_flag(args, &book, &ctx.out)?;
+    let known_at = known_at.flatten();
+    if let Some(seq) = known_at {
+        ctx.out.known_at(seq);
+    }
     let status = book.bank_confirmation_status(
         &capability,
         BankStatusRequest {
@@ -1148,7 +1181,6 @@ fn confirmation_status(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "select a smaller retained statement",
         ));
     }
-    ctx.out.at_book(&book)?;
     ctx.out.known_at(status.known_at);
     ctx.out.event("bank_confirmation_status", fields, &format!(
         "{confirmed} of {line_count} bank lines have recorded confirmations at {}; {} have never been confirmed; {} immutable statement closes, {drifted} with cash or match drift; reconciliation cutoff {}",
@@ -1276,8 +1308,7 @@ fn reconcile_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let capability = ctx.capability(args, &["read", "reconcile"])?;
     admit(&capability, false)?;
     let mut book = ctx.books.open_admitted(args, |book| {
-        book.read_scope(capability.holder(), &capability)??;
-        Ok(())
+        admit_human_writer(book, &capability, "bank_statement_reconciler")
     })?;
     let key =
         crate::principal::load_principal_key_from_files(&ctx.files, routed, args, "--sign-key")?;
@@ -1332,6 +1363,9 @@ fn reconciliation_status(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         book.admit_bank_match_history(&capability, known_at)??;
         Ok(())
     })?;
+    if let Some(seq) = known_at {
+        ctx.out.known_at(seq);
+    }
     let status = book.bank_reconciliation_status(
         &capability,
         BankStatusRequest {
@@ -1380,7 +1414,6 @@ fn reconciliation_status(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "select an earlier retained prefix or inspect a smaller statement history",
         ));
     }
-    ctx.out.at_book(&book)?;
     ctx.out.known_at(status.known_at);
     ctx.out.event("bank_reconciliation_status", fields, &format!(
         "{} verified historical statement closes at {}; {drifted} have later cash or match drift; reconciliation cutoff {}",
@@ -1435,8 +1468,7 @@ fn unmatch_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let capability = ctx.capability(args, &["read", "reconcile"])?;
     admit(&capability, false)?;
     let mut book = ctx.books.open_admitted(args, |book| {
-        book.read_scope(capability.holder(), &capability)??;
-        Ok(())
+        admit_human_writer(book, &capability, "bank_match_corrector")
     })?;
     let recorded = book.unmatch_bank_match(&capability, BankUnmatchRequest { target })??;
     ctx.out.at_book(&book)?;
@@ -1486,6 +1518,9 @@ fn match_history(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         book.admit_bank_match_history(&capability, known_at)??;
         Ok(())
     })?;
+    if let Some(seq) = known_at {
+        ctx.out.known_at(seq);
+    }
     let history = book.bank_match_history(&capability, known_at, None)??;
     let account = account_code.map(|code| account_vid(book.context().book_id, code));
     let in_scope = |recorded: &BankMatchRecorded| {
@@ -1570,7 +1605,6 @@ fn match_history(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "select --account, --import or an earlier numeric --as-known-at prefix",
         ));
     }
-    ctx.out.at_book(&book)?;
     ctx.out.known_at(history.known_at);
     ctx.out.event("bank_match_history", fields, &format!(
         "bank decision history at {}: {confirmation_count} confirmations, {unmatch_count} releases, {active_count} active matches",

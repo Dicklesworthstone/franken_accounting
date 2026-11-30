@@ -5475,9 +5475,17 @@ fn carried_checkpoint_reads_stay_flat_with_depth_and_refuse_a_changed_ancestor()
     let mut memo = fa_notary::CarriedAccumulator::default();
     let mut reads = Vec::new();
     let mut first_state = None;
+    let mut latest_tick = None;
     for index in 0..7u8 {
         h.post(h.rent, 100, &[b'd', index]);
         literal.post(literal.rent, 100, &[b'd', index]);
+        if matches!(index, 1 | 3 | 5) {
+            let observed = 1_000 + u64::from(index);
+            let corroborated = index != 3;
+            let tick = h.tick(observed, corroborated);
+            literal.tick(observed, corroborated);
+            latest_tick = Some(Oid(tick.entry_ref.entry_digest));
+        }
         let meter = fa_journal::op_witness::begin();
         let (outcome, work) = h
             .runtime
@@ -5499,6 +5507,10 @@ fn carried_checkpoint_reads_stay_flat_with_depth_and_refuse_a_changed_ancestor()
         let reference = reference.expect("literal checkpoint");
         assert_eq!(checkpoint.stored.bytes, reference.stored.bytes);
         assert_eq!(checkpoint.checkpoint.bytes, reference.checkpoint.bytes);
+        assert_eq!(
+            checkpoint.checkpoint.checkpoint.body.time_evidence_oid,
+            latest_tick
+        );
         if index == 0 {
             first_state = Some(checkpoint.stored.vid);
         } else {

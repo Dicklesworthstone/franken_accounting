@@ -562,6 +562,7 @@ fn portable_solvency_refuses_inline_valuations_even_outside_its_effective_window
     let (source, _) = f.post(1, "2000", "1000", 10_000, false);
     let original = f.certify(&solvency_request(&f, Some(30), 1_000));
     let mut later_valuation = template(&f, source, b"offline-future-valuation", 31);
+    later_valuation.schema_minor = 1;
     later_valuation.extensions.push(
         InlineValuationTerms::to_extension(&[InlineValuationTerms {
             valuation_id: "future-independent-valuation".into(),

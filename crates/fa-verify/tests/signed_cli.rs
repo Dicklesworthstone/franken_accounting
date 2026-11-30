@@ -16,6 +16,7 @@ use fa_verify::{Checkpoint, verify_state};
 
 const ACCUMULATOR: &str = include_str!("fixtures/accumulator_v1.txt");
 const CHECKPOINT: &str = include_str!("fixtures/checkpoint_v1.txt");
+const BUNDLE: &str = include_str!("fixtures/bundle_v1.txt");
 
 fn unhex(s: &str) -> Vec<u8> {
     assert!(s.len().is_multiple_of(2));
@@ -29,6 +30,7 @@ fn vector(name: &str) -> Vec<u8> {
     ACCUMULATOR
         .lines()
         .chain(CHECKPOINT.lines())
+        .chain(BUNDLE.lines())
         .filter(|l| !l.starts_with('#'))
         .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
         .map(unhex)
@@ -174,6 +176,7 @@ fn the_binary_verifies_signed_checkpoints_refuses_and_explains() {
     assert_eq!(code, 0, "{out}{err}");
     assert!(out.contains("\"verdict\":\"verified\""), "{out}");
     assert!(out.contains("\"scope\":\"scope_index_complete\""));
+    assert!(out.contains("\"time_evidence_oid\":null"), "{out}");
     assert!(err.is_empty(), "robot mode keeps stderr empty: {err}");
 
     let (code, out, _) = text(&run(&[
@@ -240,6 +243,87 @@ fn the_binary_verifies_signed_checkpoints_refuses_and_explains() {
     ]);
     let stdout = failure(&out, 2, "usage");
     assert!(stdout.contains("signed checkpoint"), "{stdout}");
+}
+
+#[test]
+fn bundle_can_require_the_recipients_authenticated_checkpoint() {
+    // The frozen account bundle's checkpoint identity, retained separately
+    // as the recipient's input.
+    let expected = "776019c0364658fd517beaf9108aca89c4b1548c984b972d72bcd55c536b3234";
+    let dir = directory("bundle-checkpoint");
+    let public_key: [u8; 32] = vector("public_key").try_into().expect("key");
+    let key: String = public_key
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let bytes = vector("bundle_account");
+    let bundle = write(&dir, "account.fab", &bytes);
+    let verify = |bundle: &Path, pin: Option<&str>| {
+        let mut argv = vec![
+            "bundle",
+            bundle.to_str().expect("fixture path"),
+            "--key",
+            &key,
+            "--account",
+            "0x10",
+            "--from",
+            "-2147483648",
+            "--to",
+            "2147483647",
+            "--json",
+        ];
+        if let Some(pin) = pin {
+            argv.extend(["--expect-checkpoint", pin]);
+        }
+        run(&argv)
+    };
+    let result = |grade: &str| {
+        format!(
+            r#""check":"recipient_checkpoint","scope":"checkpoint_identity","result":"{grade}""#
+        )
+    };
+
+    let (exit, stdout, stderr) = text(&verify(&bundle, None));
+    assert_eq!(exit, 0, "{stdout}\n{stderr}");
+    assert!(!stdout.contains("recipient_checkpoint"), "{stdout}");
+
+    let (exit, stdout, stderr) = text(&verify(&bundle, Some(expected)));
+    assert_eq!(exit, 0, "{stdout}\n{stderr}");
+    assert!(stdout.contains(&result("pass")), "{stdout}");
+    assert!(
+        stdout.contains(
+            r#""check":"recipient_scope","scope":"scope_index_complete","result":"pass""#
+        ),
+        "{stdout}"
+    );
+
+    // The same trusted key also signs the other frozen checkpoint.
+    let other = fa_verify::verify_checkpoint(&vector("checkpoint"), &[public_key])
+        .expect("another genuine signed checkpoint");
+    let different: String = other.oid.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_ne!(different, expected);
+    let stdout = failure(&verify(&bundle, Some(&different)), 8, "failed");
+    assert!(stdout.contains(&result("fail")), "{stdout}");
+    assert!(stdout.contains(r#""check":"checkpoint","scope":"signature","result":"pass""#));
+    assert!(stdout.contains(r#""check":"manifest","scope":"manifest","result":"pass""#));
+
+    let mut changed = bytes;
+    let pin_bytes = unhex(expected);
+    let checkpoint_oid = changed
+        .windows(32)
+        .position(|bytes| bytes == pin_bytes.as_slice())
+        .expect("the fixture names the recipient's checkpoint in its manifest");
+    changed[checkpoint_oid] ^= 1;
+    let changed = write(&dir, "changed-manifest.fab", &changed);
+    let stdout = failure(&verify(&changed, Some(expected)), 8, "failed");
+    assert!(stdout.contains(&result("unrun")), "{stdout}");
+    assert!(stdout.contains(r#""check":"checkpoint","scope":"signature","result":"pass""#));
+    assert!(stdout.contains(r#""check":"manifest","scope":"manifest","result":"fail""#));
+
+    let missing = dir.join("absent.fab");
+    let stdout = failure(&verify(&missing, Some("001")), 2, "usage");
+    assert!(stdout.contains("--expect-checkpoint"), "{stdout}");
+    assert!(stdout.contains("exactly 64 hex digits"), "{stdout}");
 }
 
 #[test]

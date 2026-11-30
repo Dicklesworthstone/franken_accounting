@@ -129,7 +129,6 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "verify_projections",
     "verify_registers",
     "verify_registers_each",
-    "verify_replay",
     "verify_retention_policies",
     "verify_search",
 ];

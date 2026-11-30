@@ -259,6 +259,7 @@ fn handlers_cannot_add_operations_omitted_from_the_launch_grant() {
         vec!["verify", "book", "--json"],
         vec!["verify", "registers", "--period", "FY2026-P03", "--json"],
         vec!["verify", "periods", "--json"],
+        vec!["verify", "replay", "--json"],
         vec!["registers", "advance", "--period", "FY2026-P03", "--json"],
         vec![
             "registers",
@@ -280,6 +281,7 @@ fn handlers_cannot_add_operations_omitted_from_the_launch_grant() {
         vec!["verify", "book", "--json"],
         vec!["verify", "registers", "--period", "FY2026-P03", "--json"],
         vec!["verify", "periods", "--json"],
+        vec!["verify", "replay", "--json"],
     ] {
         refused_before_open(&verifier, &argv, "FA-REF-011");
     }
@@ -667,6 +669,7 @@ fn revoked_report_and_evidence_authority_cannot_disclose_book_or_instant_metadat
         vec!["registers", "materialize", "--period", "FY2026-P03"],
         vec!["verify", "registers", "--period", "FY2026-P03"],
         vec!["verify", "book"],
+        vec!["verify", "replay"],
         // Handlers that open the book without their own admission: the
         // bound session's token is admitted as current at the open itself.
         vec!["tb", "--period", "FY2026-P03"],
@@ -675,7 +678,6 @@ fn revoked_report_and_evidence_authority_cannot_disclose_book_or_instant_metadat
         vec!["triage"],
         vec!["verify", "accumulator"],
         vec!["verify", "projections"],
-        vec!["verify", "replay"],
         vec!["scenario", "list"],
         vec!["scenario", "show", "nope"],
         vec!["scenario", "diff", "nope", "--period", "FY2026-P03"],
@@ -2972,6 +2974,520 @@ mod source_draft_tests {
                 .is_empty()
         );
         assert_eq!(f.journal().rows, journal.rows);
+    }
+
+    #[test]
+    fn branch_reports_admit_whole_book_reach_before_recording_access() {
+        let mut f = Fixture::new();
+        f.owner(&["scenario", "fork", "retained"], None);
+        f.owner(&["draft", "new", "prepared"], None);
+        let issuer = Capability::embedded(
+            principal_vid("report-issuer"),
+            &["read", "issue_capability"],
+        )
+        .unwrap();
+        let holder = "scoped-scenario-reader";
+        let secret = [0x2c; 32];
+        let scoped = Capability::new(
+            principal_vid(holder),
+            Profile::Human,
+            &[Op::Read],
+            issuer.holder(),
+        )
+        .unwrap()
+        .for_periods(&["FY2026-P03"])
+        .unwrap()
+        .holder_bound(possession_digest(&secret));
+        f.book
+            .issue_capability(
+                issuer,
+                scoped.clone(),
+                DateDay::parse(DATE).unwrap(),
+                b"issue-scoped-scenario-reader",
+                "Read March activity",
+            )
+            .unwrap()
+            .unwrap();
+        let token = CapabilityToken::new(holder, scoped, secret).unwrap();
+        let authority = LaunchAuthority::from_token(f.dir.clone(), None, &token).unwrap();
+
+        let trunk = ["tb", "--period", "FY2026-P03", "--activity"];
+        let (exit, report) = f.bound(&authority, &trunk, None);
+        assert_eq!(exit, 0, "{report:?}");
+        assert_eq!(text(&report, "event"), "trial_balance");
+
+        let head = f.book.head().unwrap();
+        for branch in [
+            "scenario:retained",
+            "scenario:missing",
+            "draft:prepared",
+            "draft:missing",
+        ] {
+            let flag_args = [trunk.as_slice(), &["--branch", branch]].concat();
+            let query =
+                format!("CALL fa.trial_balance FOR PERIOD 'FY2026-P03' AT BRANCH '{branch}'");
+            for args in [flag_args.as_slice(), &["query", query.as_str()]] {
+                let (exit, refused) = f.bound(&authority, args, None);
+                assert_eq!(exit, 7, "{args:?}: {refused:?}");
+                assert_eq!(text(field(&refused, "data"), "refusal_id"), "FA-REF-011");
+                assert_eq!(field(&refused, "book"), &Json::Null);
+                assert_eq!(field(&refused, "coordinate"), &Json::Null);
+                assert_eq!(f.book.head().unwrap(), head, "{args:?}: appended a commit");
+            }
+        }
+    }
+
+    #[test]
+    fn draft_report_checks_expiry_at_trunk_instead_of_the_rehearsed_frontier() {
+        let mut f = Fixture::new();
+        f.owner(&["draft", "new", "review"], None);
+        let intent = format!(
+            r#"{{"effective_date":"{DATE}","idempotency_key":"review-expense","evidence":["{}"],"legs":[{{"side":"debit","account":"6000","amount":"25.00 USD"}},{{"side":"credit","account":"1000","amount":"25.00 USD"}}]}}"#,
+            f.evidence
+        );
+        f.owner(
+            &["post", "--draft", "review", "--intent", "-"],
+            Some(&intent),
+        );
+        let issuer = Capability::embedded(
+            principal_vid("report-issuer"),
+            &["read", "issue_capability"],
+        )
+        .unwrap();
+        let holder = "expiring-draft-reader";
+        let secret = [0x2d; 32];
+        // Issuance and delivery audit consume one sequence apiece on trunk.
+        // The draft posting advances only the scratch book to the expiry.
+        let expiry = fgdb_types::CommitSeq(f.book.head().unwrap().0 + 3);
+        let capability = Capability::new(
+            principal_vid(holder),
+            Profile::Human,
+            &[Op::Read],
+            issuer.holder(),
+        )
+        .unwrap()
+        .expiring_at(expiry)
+        .holder_bound(possession_digest(&secret));
+        f.book
+            .issue_capability(
+                issuer,
+                capability.clone(),
+                DateDay::parse(DATE).unwrap(),
+                b"issue-draft-report-reader",
+                "Review the draft before the next trunk publication",
+            )
+            .unwrap()
+            .unwrap();
+        let token = CapabilityToken::new(holder, capability, secret).unwrap();
+        let authority = LaunchAuthority::from_token(f.dir.clone(), None, &token).unwrap();
+
+        let before = f.book.head().unwrap();
+        let journal = f.journal();
+        let (exit, report) = f.bound(
+            &authority,
+            &["tb", "--branch", "draft:review", "--period", "FY2026-P03"],
+            None,
+        );
+        assert_eq!(exit, 0, "{report:?}");
+        assert_eq!(text(&report, "event"), "trial_balance");
+        let coordinate = field(&report, "coordinate");
+        assert_eq!(text(coordinate, "branch"), "draft:review");
+        assert!(
+            matches!(field(coordinate, "known_at"), Json::Int(at) if *at >= i128::from(expiry.0))
+        );
+        let Json::Arr(rows) = field(field(&report, "data"), "rows") else {
+            panic!("expected trial balance rows");
+        };
+        assert!(
+            rows.iter()
+                .any(|row| text(row, "code") == "6000" && text(row, "debits") == "25.00 USD")
+        );
+        f.assert_access_only(
+            before,
+            &journal,
+            &authority,
+            &[
+                "tb",
+                "--branch",
+                "draft:review",
+                "--period",
+                "FY2026-P03",
+                "--json",
+            ],
+            "tb",
+        );
+        assert!(f.book.head().unwrap() < expiry);
+    }
+
+    #[test]
+    fn scenario_aging_uses_branch_chart_with_a_reader_issued_after_fork() {
+        let mut f = Fixture::new();
+        f.owner(&["chart", "role", "1000", "receivable"], None);
+        let intent = format!(
+            r#"{{"effective_date":"{DATE}","idempotency_key":"branch-owing","evidence":["{}"],"legs":[{{"side":"debit","account":"1000","amount":"25.00 USD"}},{{"side":"credit","account":"2000","amount":"25.00 USD"}}]}}"#,
+            f.evidence
+        );
+        f.owner(&["post", "--intent", "-"], Some(&intent));
+        f.owner(&["scenario", "fork", "prior-chart"], None);
+        f.owner(&["chart", "role", "1000", "receivable", "--remove"], None);
+        let issuer = Capability::embedded(
+            principal_vid("report-issuer"),
+            &["read", "issue_capability"],
+        )
+        .unwrap();
+        let holder = "scenario-aging-reader";
+        let secret = [0x2e; 32];
+        let reader = Capability::new(
+            principal_vid(holder),
+            Profile::Human,
+            &[Op::Read],
+            issuer.holder(),
+        )
+        .unwrap()
+        .holder_bound(possession_digest(&secret));
+        f.book
+            .issue_capability(
+                issuer,
+                reader.clone(),
+                DateDay::parse(DATE).unwrap(),
+                b"issue-scenario-aging-reader",
+                "Read the earlier chart and aging",
+            )
+            .unwrap()
+            .unwrap();
+        let token = CapabilityToken::new(holder, reader, secret).unwrap();
+        let authority = LaunchAuthority::from_token(f.dir.clone(), None, &token).unwrap();
+
+        let (exit, trunk) = f.bound(&authority, &["gl", "aging", "ar", "--as-of", DATE], None);
+        assert_eq!(exit, 2, "{trunk:?}");
+        assert!(
+            text(field(&trunk, "data"), "message").contains("no account holds the receivable role")
+        );
+        for (basis, event_name) in [("effective-date", "aging"), ("due-date", "due_date_aging")] {
+            let head = f.book.head().unwrap();
+            let (exit, report) = f.bound(
+                &authority,
+                &[
+                    "gl",
+                    "aging",
+                    "ar",
+                    "--as-of",
+                    DATE,
+                    "--basis",
+                    basis,
+                    "--branch",
+                    "scenario:prior-chart",
+                ],
+                None,
+            );
+            assert_eq!(exit, 0, "{basis}: {report:?}");
+            assert_eq!(text(&report, "event"), event_name);
+            assert_eq!(text(field(&report, "data"), "account"), "1000");
+            assert_eq!(
+                text(field(&report, "coordinate"), "branch"),
+                "scenario:prior-chart"
+            );
+            assert_eq!(f.book.head().unwrap().0, head.0 + 1);
+        }
+        let base = [
+            "gl",
+            "aging",
+            "--as-of",
+            DATE,
+            "--branch",
+            "scenario:prior-chart",
+            "--reconcile",
+        ];
+        for (flags, expected_events) in [
+            (&["--account", "1000"][..], &["aging_reconciled"][..]),
+            (
+                &["--account", "1000", "--basis", "due-date"][..],
+                &["due_date_aging", "aging_reconciled"][..],
+            ),
+            (
+                &["--account", "1000,2000"][..],
+                &["aging_portfolio_reconciled"][..],
+            ),
+        ] {
+            let head = f.book.head().unwrap();
+            let argv = [base.as_slice(), flags].concat();
+            let (exit, events) = f.bound_events(&authority, &argv, None);
+            assert_eq!(exit, 0, "{flags:?}: {events:?}");
+            assert_eq!(
+                events
+                    .iter()
+                    .map(|event| text(event, "event"))
+                    .collect::<Vec<_>>(),
+                expected_events
+            );
+            let report = events.last().unwrap();
+            assert_eq!(
+                text(field(report, "coordinate"), "branch"),
+                "scenario:prior-chart"
+            );
+            let data = field(report, "data");
+            assert_eq!(field(data, "reconciled"), &Json::Bool(true));
+            let account = if let Some(accounts) = data.get("accounts") {
+                let accounts = accounts.as_arr().unwrap();
+                assert_eq!(accounts.len(), 2);
+                accounts
+                    .iter()
+                    .find(|row| text(row, "account") == "1000")
+                    .unwrap()
+            } else {
+                assert_eq!(text(data, "account"), "1000");
+                data
+            };
+            let [usd] = field(account, "rows").as_arr().unwrap() else {
+                panic!("expected one USD row: {report:?}");
+            };
+            assert_eq!(text(usd, "posted_debits"), "25.00 USD");
+            assert_eq!(text(usd, "open_debits"), "25.00 USD");
+            assert_eq!(f.book.head().unwrap().0, head.0 + 1);
+        }
+    }
+
+    #[test]
+    fn account_role_scope_requires_explicit_coordinate_for_a_known_at_bound() {
+        let mut f = Fixture::new();
+        f.owner(&["chart", "role", "1000", "receivable"], None);
+        let head = f.book.head().unwrap();
+        let reader = Capability::embedded(principal_vid("historical-role-reader"), &["read"])
+            .unwrap()
+            .known_at_most(head);
+        let scope = f
+            .book
+            .read_scope(reader.holder(), &reader)
+            .unwrap()
+            .unwrap();
+        let Err(native_refusal) = f.book.account_roles(None, &reader).unwrap() else {
+            panic!("the native role reader must require an explicit coordinate");
+        };
+        let Err(scoped_refusal) = scope.account_roles(None).unwrap() else {
+            panic!("the read scope accepted HEAD with a historical-only reader");
+        };
+        assert_eq!(scoped_refusal.code, native_refusal.code);
+        let Err(whole_book_refusal) = scope.admit_whole_book(None).unwrap() else {
+            panic!("whole-book admission accepted HEAD with a historical-only reader");
+        };
+        assert_eq!(whole_book_refusal.code, native_refusal.code);
+        assert_eq!(scope.admit_whole_book(Some(head)).unwrap().unwrap(), head);
+        let (at, roles) = scope.account_roles(Some(head)).unwrap().unwrap();
+        assert_eq!(at, head);
+        assert_eq!(
+            roles,
+            f.book
+                .account_roles(Some(head), &reader)
+                .unwrap()
+                .unwrap()
+                .1
+        );
+    }
+
+    #[test]
+    fn scenario_cash_flow_uses_trunk_authority_and_the_forked_ledger() {
+        let mut f = Fixture::new();
+        let rules = r#"{"name":"receipt-policy","cash_accounts":["1000"],"account_rules":[{"account":"2000","activity":"financing"}]}"#;
+        let plan_path = f.dir.with_extension("cash-policy.plan");
+        let plan_path = plan_path.to_str().unwrap();
+        let reviewed = f.owner(
+            &[
+                "cash-policy",
+                "define",
+                "--file",
+                "-",
+                "--policy-version",
+                "1",
+                "--from",
+                "2026-03-01",
+                "--key",
+                "scenario-receipt-policy",
+                "--plan-out",
+                plan_path,
+            ],
+            Some(rules),
+        );
+        let proposal = text(field(&reviewed, "data"), "proposal_digest");
+        let first = f.owner(
+            &[
+                "approve",
+                "--proposal",
+                proposal,
+                "--as",
+                "cash-reviewer-one",
+            ],
+            None,
+        );
+        let second = f.owner(
+            &[
+                "approve",
+                "--proposal",
+                proposal,
+                "--as",
+                "cash-reviewer-two",
+            ],
+            None,
+        );
+        f.owner(
+            &[
+                "cash-policy",
+                "activate",
+                "--plan",
+                plan_path,
+                "--digest",
+                proposal,
+                "--approval",
+                text(field(&first, "data"), "approval_vid"),
+                "--approval",
+                text(field(&second, "data"), "approval_vid"),
+                "--yes",
+            ],
+            None,
+        );
+        let post_receipt = |f: &mut Fixture, key: &str, amount: &str| {
+            let intent = format!(
+                r#"{{"effective_date":"{DATE}","idempotency_key":"{key}","evidence":["{}"],"legs":[{{"side":"debit","account":"1000","amount":"{amount} USD"}},{{"side":"credit","account":"2000","amount":"{amount} USD"}}]}}"#,
+                f.evidence
+            );
+            f.owner(&["post", "--intent", "-"], Some(&intent))
+        };
+        let posted = post_receipt(&mut f, "cash-receipt-before-fork", "25.00");
+        let digest = text(field(&posted, "data"), "entry_digest");
+        f.owner(&["scenario", "fork", "prior-cash"], None);
+        let later = post_receipt(&mut f, "cash-receipt-after-fork", "12.00");
+        let later_digest = text(field(&later, "data"), "entry_digest");
+
+        let issuer = Capability::embedded(
+            principal_vid("cash-report-issuer"),
+            &["read", "issue_capability"],
+        )
+        .unwrap();
+        let holder = "scenario-cash-reader";
+        let secret = [0x2f; 32];
+        let reader = Capability::new(
+            principal_vid(holder),
+            Profile::Human,
+            &[Op::Read],
+            issuer.holder(),
+        )
+        .unwrap()
+        .holder_bound(possession_digest(&secret));
+        f.book
+            .issue_capability(
+                issuer,
+                reader.clone(),
+                DateDay::parse(DATE).unwrap(),
+                b"issue-scenario-cash-reader",
+                "Read the earlier scenario cash movements",
+            )
+            .unwrap()
+            .unwrap();
+        let token = CapabilityToken::new(holder, reader, secret).unwrap();
+        let authority = LaunchAuthority::from_token(f.dir.clone(), None, &token).unwrap();
+        let args = [
+            "gl",
+            "cash-flow",
+            "--account",
+            "1000",
+            "--from",
+            "2026-03-01",
+            "--to",
+            "2026-03-31",
+            "--policy",
+            "-",
+        ];
+        let trunk_policy = format!(
+            r#"{{"assignments":[{{"entry_digest":"{digest}","leg_index":0,"activity":"operating"}},{{"entry_digest":"{later_digest}","leg_index":0,"activity":"operating"}}]}}"#
+        );
+        let (exit, trunk) = f.bound(&authority, &args, Some(&trunk_policy));
+        assert_eq!(exit, 0, "{trunk:?}");
+        let [usd] = field(field(&trunk, "data"), "units").as_arr().unwrap() else {
+            panic!("expected one trunk unit: {trunk:?}");
+        };
+        assert_eq!(text(usd, "net_change"), "37.00 USD");
+
+        let branch_args = [args.as_slice(), &["--branch", "scenario:prior-cash"]].concat();
+        let explicit = format!(
+            r#"{{"assignments":[{{"entry_digest":"{digest}","leg_index":0,"activity":"operating"}}]}}"#
+        );
+        let split = format!(
+            r#"{{"splits":[{{"entry_digest":"{digest}","leg_index":0,"reason":"Original receipt","portions":[{{"activity":"operating","amount":"20.00 USD"}},{{"activity":"financing","amount":"5.00 USD"}}]}}]}}"#
+        );
+        let mut reports = Vec::new();
+        for policy in [explicit.as_str(), split.as_str(), rules] {
+            let head = f.book.head().unwrap();
+            let (exit, report) = f.bound(&authority, &branch_args, Some(policy));
+            assert_eq!(f.book.head().unwrap().0, head.0 + 1);
+            reports.push((exit, report));
+        }
+        assert!(reports.iter().all(|(exit, _)| *exit == 0), "{reports:?}");
+        for ((_, report), (operating, financing)) in reports.iter().zip([
+            ("25.00 USD", "0.00 USD"),
+            ("20.00 USD", "5.00 USD"),
+            ("0.00 USD", "25.00 USD"),
+        ]) {
+            assert_eq!(
+                text(field(report, "coordinate"), "branch"),
+                "scenario:prior-cash"
+            );
+            let [usd] = field(field(report, "data"), "units").as_arr().unwrap() else {
+                panic!("expected one scenario unit: {report:?}");
+            };
+            assert_eq!(text(usd, "net_change"), "25.00 USD");
+            assert_eq!(text(field(usd, "operating"), "net"), operating);
+            assert_eq!(text(field(usd, "financing"), "net"), financing);
+        }
+
+        let indirect_args = [
+            branch_args.as_slice(),
+            &["--indirect", "--income-period", "FY2026-P03"],
+        ]
+        .concat();
+        let indirect_split = format!(
+            r#"{{"cash_policy":"split-financing","adjustments":[],"splits":[{{"entry_digest":"{digest}","leg_index":0,"reason":"Financing receipt","portions":[{{"activity":"financing","amount":"25.00 USD"}}]}}]}}"#
+        );
+        let head = f.book.head().unwrap();
+        let (exit, indirect) = f.bound(&authority, &indirect_args, Some(&indirect_split));
+        assert_eq!(exit, 0, "{indirect:?}");
+        assert_eq!(text(&indirect, "event"), "indirect_cash_flow");
+        assert_eq!(
+            text(field(&indirect, "coordinate"), "branch"),
+            "scenario:prior-cash"
+        );
+        let [usd] = field(field(&indirect, "data"), "units").as_arr().unwrap() else {
+            panic!("expected one indirect unit: {indirect:?}");
+        };
+        assert_eq!(text(usd, "operating_residual"), "0.00 USD");
+        assert_eq!(text(usd, "net_change"), "25.00 USD");
+        assert_eq!(f.book.head().unwrap().0, head.0 + 1);
+
+        let named_args = [
+            &args[..args.len() - 2],
+            &[
+                "--policy-name",
+                "receipt-policy",
+                "--branch",
+                "scenario:prior-cash",
+            ],
+        ]
+        .concat();
+        let head = f.book.head().unwrap();
+        let (exit, named) = f.bound_events(&authority, &named_args, None);
+        assert_eq!(exit, 0, "{named:?}");
+        let [selection, report] = named.as_slice() else {
+            panic!("expected policy selection and report: {named:?}");
+        };
+        assert_eq!(text(selection, "event"), "cash_flow_policy_selected");
+        assert_eq!(field(field(selection, "data"), "version"), &Json::Int(1));
+        assert_eq!(
+            text(field(report, "coordinate"), "branch"),
+            "scenario:prior-cash"
+        );
+        let [usd] = field(field(report, "data"), "units").as_arr().unwrap() else {
+            panic!("expected one named policy unit: {report:?}");
+        };
+        assert_eq!(text(usd, "net_change"), "25.00 USD");
+        assert_eq!(f.book.head().unwrap().0, head.0 + 1);
     }
 
     #[test]

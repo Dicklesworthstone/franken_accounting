@@ -3661,40 +3661,28 @@ impl Book {
         )))
     }
 
-    /// The scenario `name` as its records state it, under whole-book read authority.
+    /// The scenario `name` as its records state it, under current whole-book Read authority.
     pub fn scenario(
         &self,
         capability: &fa_policy::Capability,
         name: &str,
     ) -> Outcome<Option<fa_journal::ScenarioView>> {
-        let scope = match self.admit_whole_book_read(&self.root, capability)? {
-            Ok(scope) => scope,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        Ok(Ok(
-            with_store!(&self.store, core => core.scenario(&scope.purposes, name))?,
-        ))
+        with_store!(&self.store, core => core.scenario(&self.purposes(), capability, name))
     }
 
     pub(crate) fn scenario_internal(
         &self,
         name: &str,
     ) -> Result<Option<fa_journal::ScenarioView>, BookError> {
-        with_store!(&self.store, core => core.scenario(&self.purposes(), name))
+        with_store!(&self.store, core => core.scenario_internal(&self.purposes(), name))
     }
 
-    /// Every scenario of the book.
+    /// Every scenario of the book, under current whole-book Read authority.
     pub fn scenarios(
         &self,
         capability: &fa_policy::Capability,
     ) -> Outcome<Vec<fa_journal::ScenarioView>> {
-        let scope = match self.admit_whole_book_read(&self.root, capability)? {
-            Ok(scope) => scope,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        Ok(Ok(
-            with_store!(&self.store, core => core.scenarios(&scope.purposes))?,
-        ))
+        with_store!(&self.store, core => core.scenarios(&self.purposes(), capability))
     }
 
     /// Post one entry under the accounting laws (plan §5).
@@ -4047,9 +4035,10 @@ impl Book {
         with_store!(&self.store, core => core.migration_tie_out(&self.purposes(), run, known_at))
     }
 
-    /// Replay this book's accounting history through `prefix` (head when
-    /// `None`) into a fresh in-memory scratch book (plan §15.2): the same
-    /// objects, byte for byte. Normally only accounting commits consume
+    /// With current whole-book Read authority, replay the accounting history
+    /// through `prefix` (head when `None`) into a fresh in-memory scratch
+    /// book (plan §15.2). It copies the same objects, byte for byte.
+    /// Normally only accounting commits consume
     /// scratch sequences. Prefixes containing native reconciliation claims
     /// preserve their source coordinates with real no-op publications for
     /// omitted maintenance, after verifying the source history. Returns
@@ -4060,10 +4049,17 @@ impl Book {
     /// must remain available for subsequent scratch reads.
     pub fn replay_into_scratch(
         &mut self,
+        capability: &fa_policy::Capability,
         prefix: Option<CommitSeq>,
         keys: BookKeys,
         entropy: Entropy,
     ) -> Outcome<(Book, fa_journal::SeqMap)> {
+        let admission = with_store!(&self.store, core => {
+            core.admit_whole_book_read(&self.purposes(), capability)
+        })?;
+        if let Err(refusal) = admission {
+            return Ok(Err(refusal));
+        }
         self.replay_into_scratch_with_mode(
             prefix,
             keys,
@@ -4373,15 +4369,16 @@ impl Book {
         )))
     }
 
-    /// Verify `scratch` against the [`fa_journal::SeqMap`] of its replay
-    /// from this book (`fa_registers::replay::verify_replay`).
+    /// With current whole-book Read authority on the source, verify
+    /// `scratch` against the [`fa_journal::SeqMap`] of its replay from this book.
     pub fn verify_replay(
         &self,
+        capability: &fa_policy::Capability,
         scratch: &Book,
         map: &fa_journal::SeqMap,
     ) -> Outcome<fa_registers::replay::ReplayVerification> {
         with_store!(&self.store, source => with_store!(&scratch.store, copy => {
-            source.verify_replay(&self.purposes(), copy, map)
+            source.verify_replay(&self.purposes(), capability, copy, map)
         }))
     }
 
@@ -4705,6 +4702,19 @@ impl Book {
         let purposes = self.purposes();
         with_store!(&mut self.store, core => self.runtime.block_on(
             core.asset_register(&purposes, known_at, capability)
+        ))
+    }
+
+    /// Discover the native asset charges for a period at a fixed prefix.
+    pub fn period_asset_charges(
+        &mut self,
+        period: &str,
+        known_at: CommitSeq,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<crate::PeriodAssetCharges> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.period_asset_charges(&purposes, period, known_at, capability)
         ))
     }
 
@@ -9906,26 +9916,7 @@ impl Book {
         scope.read_entry_at_coordinate(vid, coordinate)
     }
 
-    /// Read a replay of this logical book under CURRENT whole-book authority
-    /// from this source, rather than the replay's historical authority rows.
-    /// A holder-bound token issued after a scenario fork can therefore read
-    /// that scenario without adding its issuance to the replay or changing
-    /// the token's holder, commitment, operations or caveats.
-    ///
-    /// Admission on this source precedes any replay observation. Replaying a
-    /// complete history requires whole-book HEAD reach: account, period,
-    /// effective-date, class, branch and known-at restrictions cannot be
-    /// narrowed by a later report selection. The replay must retain this
-    /// source's logical book identity. This grants read operations only; it
-    /// does not change either book's write admission or certify the replay.
-    ///
-    /// The returned scope immutably borrows BOTH books. The source cannot be
-    /// advanced or revoked through its single-writer handle while that scope
-    /// is retained; a new scope after a mutation must admit current authority
-    /// again. Neither a capability nor an authorization record is installed
-    /// into the replay.
-    /// Admit `capability` for whole-book read access under `cx` before any
-    /// storage observation (`fa-zc5w`, doctrine 8).
+    /// Admit `capability` for current whole-book Read before accessing book data.
     fn admit_whole_book_read<'b>(
         &'b self,
         cx: &Cx,
@@ -9941,6 +9932,15 @@ impl Book {
         Ok(Ok(scope))
     }
 
+    /// Open a read scope over a replay using current whole-book Read authority
+    /// on this source. This lets a holder-bound token issued after the fork
+    /// read the replay without installing the token or any issuance record
+    /// there.
+    ///
+    /// Admission precedes replay observation. The token must cover the
+    /// complete source at HEAD, and the replay must retain the source's
+    /// logical book identity. The scope borrows both books immutably, so a
+    /// later source mutation requires new admission.
     pub fn read_scope_for_replay<'b>(
         &'b self,
         replay: &'b Book,
@@ -10488,13 +10488,19 @@ impl ReadScope<'_> {
             .map(|_| ()))
     }
 
-    /// The recorded frontier a read selects: `known_at`, or the head.
-    fn frontier(&self, known_at: Option<CommitSeq>) -> Result<CommitSeq, BookError> {
+    /// Admit the recorded selector before resolving the observed frontier.
+    /// Callers still check the report's remaining reach at that frontier.
+    fn frontier(&self, known_at: Option<CommitSeq>) -> Outcome<CommitSeq> {
         self.checkpoint()?;
-        match known_at {
-            Some(seq) => Ok(seq),
-            None => with_store!(&self.book.store, core => core.head(&self.purposes)),
+        let observes = known_at.map_or(fa_policy::Observes::Head, fa_policy::Observes::At);
+        if let Err(denial) = fa_policy::admit::reach_recorded(self.capability(), observes) {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
         }
+        let seq = match known_at {
+            Some(seq) => seq,
+            None => with_store!(&self.book.store, core => core.head(&self.purposes))?,
+        };
+        Ok(Ok(seq))
     }
 
     /// Validate `coordinate.branch` and resolve `coordinate.known_at` without
@@ -10519,8 +10525,8 @@ impl ReadScope<'_> {
             )));
         }
         match coordinate.known_at {
-            crate::SystemSelector::Head => Ok(Ok(self.frontier(None)?)),
-            crate::SystemSelector::AsOfSeq(seq) => Ok(Ok(seq)),
+            crate::SystemSelector::Head => self.frontier(None),
+            crate::SystemSelector::AsOfSeq(seq) => self.frontier(Some(seq)),
             crate::SystemSelector::AsOfTime(utc_ns) => {
                 // Resolving an instant inspects book-wide TimeEvidence ticks;
                 // require whole-book admission at current head BEFORE scanning.
@@ -10764,18 +10770,18 @@ impl ReadScope<'_> {
         known_at: Option<CommitSeq>,
     ) -> Outcome<Option<(Entry, CommitSeq)>> {
         self.checkpoint()?;
-        if std::ptr::eq(self.book, self.authority_source) {
-            let seq = self.frontier(known_at)?;
+        let is_replay = !std::ptr::eq(self.book, self.authority_source);
+        if is_replay && let Err(refusal) = self.admit_current_source()? {
+            return Ok(Err(refusal));
+        }
+        let seq = match self.admit_whole_book(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if !is_replay {
             return with_store!(&self.book.store, core => core.query(&self.purposes, |db, _| {
                 Ok(self.authority.read_entry(db, vid, seq)?)
             }));
-        }
-        if let Err(refusal) = self.admit_current_source()? {
-            return Ok(Err(refusal));
-        }
-        let seq = self.frontier(known_at)?;
-        if let Err(refusal) = self.authority.whole_book(seq) {
-            return Ok(Err(refusal));
         }
         with_store!(&self.book.store, core => core.query(&self.purposes, |db, _| {
             Ok(Ok(fa_journal::post::read_entry_at(db, vid, seq)?))
@@ -10863,6 +10869,86 @@ impl ReadScope<'_> {
         with_store!(&self.book.store, core => core.general_ledger_admitted(&self.purposes, &selected))
     }
 
+    /// Classify native cash movements from this scope's admitted ledger.
+    pub fn cash_flow(
+        &self,
+        request: &crate::RollForwardRequest,
+        definition: &crate::CashFlowDefinition,
+    ) -> Outcome<crate::CashFlow> {
+        let source = match self.general_ledger(request)? {
+            Ok(source) => source,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        source.classify_cash_flow(&self.purposes.query(), definition)
+    }
+
+    /// Split native cash movements from this scope's admitted ledger.
+    pub fn split_cash_flow(
+        &self,
+        request: &crate::RollForwardRequest,
+        definition: &crate::cash_flow_split::CashFlowSplitDefinition,
+    ) -> Outcome<crate::cash_flow_split::SplitCashFlow> {
+        let source = match self.general_ledger(request)? {
+            Ok(source) => source,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        source.split_cash_flow(&self.purposes.query(), definition)
+    }
+
+    /// Classify native cash movements with the historical counterpart entries.
+    pub fn cash_flow_with_policy(
+        &self,
+        request: &crate::RollForwardRequest,
+        policy: &crate::cash_flow_policy::CashFlowPolicy,
+    ) -> Outcome<crate::cash_flow_policy::PolicyCashFlow> {
+        let ledger = match self.general_ledger(request)? {
+            Ok(ledger) => ledger,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        with_store!(&self.book.store, core => core.project_cash_flow_policy(
+            &self.purposes, ledger, policy,
+        ))
+    }
+
+    /// Resolve the applicable policy from this scope's observed history.
+    pub fn active_cash_flow_policy(
+        &self,
+        name: &str,
+        from: DateDay,
+        through: DateDay,
+        at: CommitSeq,
+    ) -> Outcome<Option<crate::cash_flow_policy_activation::ActivatedCashFlowPolicy>> {
+        self.checkpoint()?;
+        if let Err(refusal) = self.admit_whole_book(Some(at))? {
+            return Ok(Err(refusal));
+        }
+        with_store!(&self.book.store, core => core.query(&self.purposes, |db, book| {
+            crate::cash_flow_policy_activation::resolve_at(
+                db, &self.purposes.query(), book, name, from, through, at,
+            )
+        }))
+    }
+
+    /// Reconcile income and adjustments from the same observed prefix as cash.
+    pub fn indirect_cash_flow(
+        &self,
+        request: &crate::IndirectCashFlowRequest,
+    ) -> Outcome<crate::IndirectCashFlow> {
+        self.checkpoint()?;
+        if std::ptr::eq(self.book, self.authority_source) {
+            return with_store!(&self.book.store, core => core.indirect_cash_flow(
+                &self.purposes, self.capability().holder(), self.capability(), request,
+            ));
+        }
+        let ledger = match self.general_ledger(&request.cash)? {
+            Ok(ledger) => ledger,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        with_store!(&self.book.store, core => core.indirect_cash_flow_from_ledger(
+            &self.purposes, ledger, request,
+        ))
+    }
+
     /// Admit a native report at its recorded frontier under the scope
     /// caveats, before its query is constructed, and return the frontier.
     /// Stock balances run from inception, so a trial balance reaches every
@@ -10883,7 +10969,10 @@ impl ReadScope<'_> {
         fn codes(periods: &[String]) -> Vec<&str> {
             periods.iter().map(String::as_str).collect()
         }
-        let seq = self.frontier(known_at)?;
+        let seq = match self.frontier(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         let book = self.book.context();
         let admitted = match selection {
             ReportSelection::TrialBalance(TrialBalanceSelection::Periods(periods)) => {
@@ -10930,14 +11019,20 @@ impl ReadScope<'_> {
     /// Admit a stock read as of civil `day` (every period that starts by
     /// then, such as an open-items snapshot): a `periods` caveat refuses it.
     pub fn admit_as_of(&self, day: DateDay, known_at: Option<CommitSeq>) -> Outcome<CommitSeq> {
-        let seq = self.frontier(known_at)?;
+        let seq = match self.frontier(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         Ok(self.authority.as_of(seq, day).map(|()| seq))
     }
 
     /// Admit a read of exactly the periods `codes` (a period's history, or
     /// one register in it) at its recorded frontier.
     pub fn admit_periods(&self, codes: &[&str], known_at: Option<CommitSeq>) -> Outcome<CommitSeq> {
-        let seq = self.frontier(known_at)?;
+        let seq = match self.frontier(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         Ok(self
             .authority
             .periods(self.book.context(), seq, codes)
@@ -10979,6 +11074,19 @@ impl ReadScope<'_> {
             Ok(seq) => seq,
             Err(refusal) => return Ok(Err(refusal)),
         };
+        self.chart_accounts_at(seq)
+    }
+
+    /// Accounts of the observed book at a whole-book read frontier.
+    pub fn accounts_at(&self, known_at: CommitSeq) -> Outcome<Vec<AccountRow>> {
+        let seq = match self.admit_whole_book(Some(known_at))? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        self.chart_accounts_at(seq)
+    }
+
+    fn chart_accounts_at(&self, seq: CommitSeq) -> Outcome<Vec<AccountRow>> {
         with_store!(&self.book.store, core => core.query(&self.purposes, |db, book| {
             if seq > db.frontier().map_err(KernelError::from)? {
                 return Ok(Err(fa_journal::Refusal::new(
@@ -10996,11 +11104,87 @@ impl ReadScope<'_> {
         }))
     }
 
+    /// Account roles and the frontier they were read at. A replay uses the
+    /// roles in its observed history under the authority of its source.
+    pub fn account_roles(
+        &self,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<(CommitSeq, crate::account_role::AccountRoles)> {
+        let at = match self.admit_whole_book(known_at)? {
+            Ok(at) => at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        with_store!(&self.book.store, core => core.query(&self.purposes, |db, book| {
+            let head = db.frontier().map_err(KernelError::from)?;
+            if at > head {
+                return Ok(Err(fa_journal::Refusal::new(
+                    fa_journal::refusal::code::STRUCTURE,
+                    fa_journal::exit::USAGE,
+                    format!("known-at {} is beyond the book head {}", at.0, head.0),
+                    "plan §7.5 (recorded/effective report coordinates)",
+                    "select a retained known-at frontier at or before the book head",
+                )));
+            }
+            Ok(Ok((at, fa_journal::account_roles_at(db, book, at)?)))
+        }))
+    }
+
     /// Admit a read of the whole book at its recorded frontier: an entry,
     /// its lineage or its evidence, whose period is known only once read.
+    /// A historical-only capability must select an explicit recorded prefix.
     pub fn admit_whole_book(&self, known_at: Option<CommitSeq>) -> Outcome<CommitSeq> {
-        let seq = self.frontier(known_at)?;
-        Ok(self.authority.whole_book(seq).map(|()| seq))
+        self.checkpoint()?;
+        if let Some(seq) = known_at {
+            return Ok(self.authority.whole_book(seq).map(|()| seq));
+        }
+        if let Err(denial) =
+            fa_policy::reach(self.capability(), &fa_policy::Reach::whole_book(true), None)
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        self.frontier(None)
+    }
+
+    /// Compare effective-date aging and stock at one frontier of the observed book.
+    pub fn reconcile_effective_date_aging(
+        &self,
+        request: &crate::AgingReconciliationRequest,
+    ) -> Outcome<crate::AgingReconciliation> {
+        let head = match self.admit_whole_book(None)? {
+            Ok(head) => head,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        with_store!(&self.book.store, core =>
+            core.reconcile_effective_date_aging_admitted(&self.purposes, head, request)
+        )
+    }
+
+    /// Compare contractual aging and stock at one frontier of the observed book.
+    pub fn reconcile_due_date_aging(
+        &self,
+        request: &crate::AgingReconciliationRequest,
+    ) -> Outcome<crate::DueDateAgingReconciliation> {
+        let head = match self.admit_whole_book(None)? {
+            Ok(head) => head,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        with_store!(&self.book.store, core =>
+            core.reconcile_due_date_aging_admitted(&self.purposes, head, request)
+        )
+    }
+
+    /// Compare all selected leaves against stock at one frontier of the observed book.
+    pub fn reconcile_aging_portfolio(
+        &self,
+        request: &crate::aging::portfolio::AgingPortfolioRequest,
+    ) -> Outcome<crate::aging::portfolio::AgingPortfolio> {
+        let head = match self.admit_whole_book(None)? {
+            Ok(head) => head,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        with_store!(&self.book.store, core =>
+            core.reconcile_aging_portfolio_admitted(&self.purposes, head, request)
+        )
     }
 
     /// The book's genesis specification at an admitted recorded frontier.

@@ -1,13 +1,238 @@
-//! Atomic review of an existing draft; no CloseRun or task generation claim.
+//! Period asset discovery and atomic review of an existing draft.
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use fa::{PostBatch, PostIntent};
+use fa_model::{EvidenceRef, Oid, domain_digest};
 use fa_money::{Amount, UnitId};
+use fa_policy::Op;
+use fgdb_types::CommitSeq;
 
 use super::{known_at, options, required};
 use crate::args::Args;
-use crate::cli::{Ctx, Fail, Out, hex, render_amount, usage};
+use crate::cli::{
+    Ctx, Fail, Out, hex, parse_digest, parse_vid, plan_batch_into_draft, render_amount, usage,
+};
 use crate::json::{Json, obj, s};
 
 const EXAMPLE: &str = "fa close dry-run --period FY2026-P12 --draft close-12 [--as-known-at <seq>] [--certify] --json";
+const ASSET_EXAMPLE: &str = "fa close dry-run --period FY2026-P12 [--as-known-at <seq>] --json";
+const STAGE_EXAMPLE: &str = "fa close stage-assets --period FY2026-P12 --as-known-at <seq> --draft <name> --key <batch-key> --evidence <schedule-entry>=D:<oid>";
+
+pub(super) fn discover_assets(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    options(args, &["--period", "--as-known-at"], &[])?;
+    let period = required(args, "--period")?;
+    let known_at = known_at(args)?;
+    let principal = ctx.principal(args);
+    let capability = ctx.capability(args, &["read"])?;
+    let mut admitted = None;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        fa_policy::reach(
+            &capability,
+            &fa_policy::Reach {
+                observes: known_at.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
+                ..fa_policy::Reach::whole_book(true)
+            },
+            None,
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        let seq = book
+            .read_scope(principal, &capability)??
+            .admit_whole_book(known_at)??;
+        if known_at.is_some() {
+            require_recorded_prefix(book, seq, ASSET_EXAMPLE)?;
+        }
+        admitted = Some(seq);
+        Ok(())
+    })?;
+    let seq = admitted.ok_or_else(|| Fail::Internal("asset charge prefix is missing".into()))?;
+    let report = book.period_asset_charges(period, seq, &capability)??;
+    render_assets(&ctx.out, &book, period, &report)
+}
+
+fn require_recorded_prefix(book: &fa::Book, seq: CommitSeq, example: &str) -> Result<(), Fail> {
+    // A bound access receipt may advance the frontier after admission.
+    if seq.0 == 0 || seq > book.head()? {
+        return Err(usage(
+            "--as-known-at must name an already recorded sequence",
+            example,
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn stage_assets(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    options(
+        args,
+        &[
+            "--period",
+            "--as-known-at",
+            "--draft",
+            "--key",
+            "--evidence",
+        ],
+        &[],
+    )?;
+    let period = required(args, "--period")?;
+    let name = required(args, "--draft")?;
+    let key = required(args, "--key")?.as_bytes();
+    let at = known_at(args)?.ok_or_else(|| {
+        usage(
+            "--as-known-at must select the asset checklist's recorded sequence",
+            STAGE_EXAMPLE,
+        )
+    })?;
+    let principal = ctx.principal(args);
+    let capability = ctx.capability(args, &["read", "post"])?;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        fa_policy::admit_direct_write(&capability)
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        crate::asset::admit(book, &capability, Op::Post)?;
+        book.read_scope(principal, &capability)??
+            .admit_whole_book(Some(at))??;
+        require_recorded_prefix(book, at, STAGE_EXAMPLE)
+    })?;
+
+    let report = book.period_asset_charges(period, at, &capability)??;
+    let mut bindings = BTreeMap::new();
+    for binding in args.flag_all("--evidence") {
+        let (schedule, document) = binding.split_once("=D:").ok_or_else(|| {
+            usage(
+                "--evidence must bind <schedule-entry>=D:<oid>",
+                STAGE_EXAMPLE,
+            )
+        })?;
+        let schedule = parse_vid(schedule, "asset schedule entry")?;
+        let document = Oid(parse_digest(document, "asset evidence document oid")?);
+        if !bindings
+            .entry(schedule)
+            .or_insert_with(BTreeSet::new)
+            .insert(document)
+        {
+            return Err(usage(
+                "duplicate evidence binding for an asset schedule",
+                STAGE_EXAMPLE,
+            ));
+        }
+    }
+    for charge in &report.charges {
+        if !bindings.contains_key(&charge.schedule().entry.vid) {
+            return Err(usage(
+                format!(
+                    "missing evidence for due schedule {:032x}",
+                    charge.schedule().entry.vid.0
+                ),
+                STAGE_EXAMPLE,
+            ));
+        }
+    }
+    if bindings.len() != report.charges.len() {
+        return Err(usage(
+            "evidence names a schedule with no due charge at this prefix",
+            STAGE_EXAMPLE,
+        ));
+    }
+    if report.charges.is_empty() {
+        return render_assets(&ctx.out, &book, period, &report);
+    }
+
+    // Bind the immutable commitments visible in this same source prefix.
+    // Ordinary native draft planning then checks the evidence law, the
+    // current source basis, and every member's admissibility atomically.
+    let documents: BTreeMap<_, _> = book
+        .documents(Some(at))??
+        .into_iter()
+        .map(|doc| (doc.oid, doc.doc_commit))
+        .collect();
+    let role = fa_registry::evidence_policy::EvidencePolicy::embedded()
+        .map_err(|error| Fail::Internal(error.to_string()))?
+        .role_by_name("Source")
+        .ok_or_else(|| Fail::Internal("the Source evidence role is missing".into()))?
+        .tag;
+    let mut intents = Vec::with_capacity(report.charges.len());
+    for charge in report.charges {
+        let schedule = charge.schedule().entry.vid;
+        let mut evidence = Vec::new();
+        for oid in &bindings[&schedule] {
+            let doc_commit = *documents.get(oid).ok_or_else(|| {
+                usage(
+                    format!("evidence D:{} was absent at sequence {}", hex(&oid.0), at.0),
+                    STAGE_EXAMPLE,
+                )
+            })?;
+            evidence.push(EvidenceRef {
+                document_oid: *oid,
+                doc_commit,
+                role,
+            });
+        }
+        let member_key = domain_digest(
+            b"fa:close-asset-member:v1",
+            &[name.as_bytes(), key, &schedule.0.to_le_bytes()],
+        );
+        let template = crate::asset::charge_template(
+            &book,
+            principal,
+            period,
+            charge.effective_date(),
+            member_key.to_vec(),
+            "Finite straight-line asset-cost charge",
+            evidence,
+        )?;
+        intents.push(
+            PostIntent::new(charge.proposal(template)?, Vec::new())
+                .map_err(|error| usage(format!("asset charge: {error}"), STAGE_EXAMPLE))?,
+        );
+    }
+    let batch = PostBatch::new(key.to_vec(), intents)
+        .map_err(|error| usage(format!("asset batch: {error}"), STAGE_EXAMPLE))?;
+    plan_batch_into_draft(&ctx.out, &mut book, capability, name, batch)
+}
+
+fn render_assets(
+    out: &Out,
+    book: &fa::Book,
+    period: &str,
+    report: &fa::PeriodAssetCharges,
+) -> Result<(), Fail> {
+    let mut human = vec![format!(
+        "Asset charges due for {period} at sequence {}. Review each charge with its evidence.",
+        report.known_at.0
+    )];
+    let mut charges = Vec::with_capacity(report.charges.len());
+    for charge in &report.charges {
+        let schedule = charge.schedule();
+        let verb = match schedule.spec.kind {
+            fa::AssetCostKind::Depreciation => "depreciate",
+            fa::AssetCostKind::Amortization => "amortize",
+        };
+        let amount = render_amount(charge.delta(), &book.context().units)?;
+        human.push(format!("{verb} {}: {amount}", schedule.spec.name));
+        charges.push(obj(vec![
+            ("schedule", s(&schedule.spec.name)),
+            (
+                "schedule_entry",
+                s(format!("{:032x}", schedule.entry.vid.0)),
+            ),
+            ("verb", s(verb)),
+            ("amount", s(amount)),
+            ("evidence_required", Json::Bool(true)),
+        ]));
+    }
+    out.at_prefix(book, report.known_at);
+    out.effective(format!("period:{period}"));
+    out.event(
+        "close_asset_charges",
+        vec![
+            ("period", s(period)),
+            ("effective_date", s(report.effective_date.to_string())),
+            ("known_at", Json::Int(i128::from(report.known_at.0))),
+            ("charges", Json::Arr(charges)),
+        ],
+        &human.join("\n"),
+    );
+    Ok(())
+}
 
 pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     options(
@@ -38,13 +263,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         if let Some(seq) = known_at {
             book.read_scope(principal, &capability)??
                 .admit_whole_book(Some(seq))??;
-            if seq.0 == 0 || seq > book.head()? {
-                return Err(usage(
-                    "--as-known-at must name an already recorded sequence",
-                    EXAMPLE,
-                ));
-            }
-            Ok(())
+            require_recorded_prefix(book, seq, EXAMPLE)
         } else {
             crate::rea::admit_read(book, principal, &capability)
         }

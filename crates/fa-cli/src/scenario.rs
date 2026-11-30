@@ -500,7 +500,7 @@ fn diff(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
     if !certify {
-        let diff = book.scenario_diff(&name, &periods, activity)??;
+        let diff = book.scenario_diff(&cap, &name, &periods, activity)??;
         ctx.out.at_book(&book)?;
         return render_scenario_diff(&ctx.out, &book, &diff, None);
     }

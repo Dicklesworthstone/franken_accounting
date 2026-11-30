@@ -238,6 +238,20 @@ fn activation_aggregates_staged_chunks_and_preserves_live_reservations() {
         after,
         "Finalize retry has no monetary effect"
     );
+
+    let excess = h.proposal(cash_legs(&h, 301), b"post-over-limit", EntryClass::ORIGINAL);
+    let refusal = h.post(h.request(excess, &["post"])).unwrap_err();
+    assert_eq!((refusal.code, refusal.exit), ("FA-REF-091", exit::REFUSAL));
+    assert_eq!(h.db.frontier().unwrap(), frontier);
+    assert_eq!(cell(&h, None), after);
+
+    let fills_limit = h.proposal(cash_legs(&h, 300), b"post-at-limit", EntryClass::ORIGINAL);
+    h.post(h.request(fills_limit, &["post"])).unwrap();
+    assert_eq!(h.db.frontier().unwrap().0, frontier.0 + 1);
+    let filled = cell(&h, None);
+    assert_eq!((filled.debits_posted, filled.credits_posted), (1_700, 700));
+    assert_eq!((filled.debits_pending, filled.credits_pending), (0, 150));
+    assert_eq!(filled.generation, after.generation + 1);
 }
 
 #[test]

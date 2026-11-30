@@ -442,6 +442,74 @@ fn literal_cash(book: &Book) -> i128 {
 }
 
 #[test]
+fn migration_open_preserves_maximum_run_name_and_retries_once() {
+    let fixture = Fixture::new();
+    let run_key = "R".repeat(fa_journal::migration::MAX_RUN_KEY_BYTES);
+    let trial_balance = fa_verify::blake3::hex(&fixture.evidence.document_oid.0);
+    let argv = |args: &[&str], expected: i32| {
+        let output = Command::new(env!("CARGO_BIN_EXE_fa"))
+            .arg("--book")
+            .arg(&fixture.path)
+            .args(args)
+            .arg("--json")
+            .env_remove("FA_BOOK")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let row = json::parse(&stdout)
+            .unwrap_or_else(|error| panic!("{args:?}: {error:?}\n{stdout}\n{stderr}"));
+        let known_at = row
+            .get("coordinate")
+            .and_then(|coord| coord.get("known_at"));
+        eprintln!(
+            "args={args:?} exit={:?} event={} refusal={:?} known_at={known_at:?}",
+            output.status.code(),
+            text(&row, "event"),
+            row.get("data").and_then(|data| data.get("refusal_id")),
+        );
+        assert_eq!(output.status.code(), Some(expected), "{stdout}\n{stderr}");
+        row
+    };
+    let write_intent = |file: &str, source: &str| {
+        let intent = fixture.path.with_file_name(file);
+        std::fs::write(
+            &intent,
+            format!(
+                r#"{{"run_key":"{run_key}","source_system":"{source}","mode":"OpeningOnly","trial_balance":"{trial_balance}","opening_date":"2026-01-01","lines":[{{"account":"1000","unit":"USD","debit":"50.00"}},{{"account":"3000","unit":"USD","credit":"50.00"}}]}}"#,
+            ),
+        )
+        .unwrap();
+        intent
+    };
+    let intent = write_intent("original-run.json", "legacy");
+    let args = ["migrate", "open", "--intent", intent.to_str().unwrap()];
+    let opened = argv(&args, 0);
+    let retry = argv(&args, 0);
+    let first_data = opened.get("data").unwrap();
+    let retry_data = retry.get("data").unwrap();
+    assert_eq!(text(&opened, "event"), "migration_controlled");
+    assert_eq!(text(first_data, "run_key"), run_key);
+    assert_eq!(first_data.get("already_recorded"), Some(&Json::Bool(false)));
+    assert_eq!(retry_data.get("already_recorded"), Some(&Json::Bool(true)));
+    for field in ["run_vid", "control_entry", "recorded_at"] {
+        assert_eq!(first_data.get(field), retry_data.get(field), "{field}");
+    }
+    assert_eq!(opened.get("coordinate"), retry.get("coordinate"));
+
+    let changed = write_intent("changed-run.json", "other-legacy");
+    let refused = argv(
+        &["migrate", "open", "--intent", changed.to_str().unwrap()],
+        6,
+    );
+    assert_eq!(
+        text(refused.get("data").unwrap(), "refusal_id"),
+        "FA-REF-032"
+    );
+    assert_eq!(opened.get("coordinate"), refused.get("coordinate"));
+}
+
+#[test]
 fn persisted_migrations_export_before_and_after_finalize_or_abandon_without_writes() {
     for terminal in [kind::FINALIZE, kind::ABANDON] {
         let fixture = Fixture::new();

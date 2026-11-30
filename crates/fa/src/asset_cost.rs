@@ -10,8 +10,8 @@ use crate::{AsyncBook, Outcome};
 
 pub use fa_journal::asset_cost::{
     AssetChargeBasis, AssetChargeRequest, AssetCostKind, AssetRegister, AssetRegisterRow,
-    AssetScheduleRecorded, AssetScheduleRequest, AssetScheduleSpec, PreparedAssetCharge,
-    StoredAssetSchedule, asset_schedule_proposal,
+    AssetScheduleRecorded, AssetScheduleRequest, AssetScheduleSpec, PeriodAssetCharges,
+    PreparedAssetCharge, StoredAssetSchedule, asset_schedule_proposal,
 };
 
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
@@ -143,6 +143,35 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             let at = known_at.unwrap_or(db.frontier().map_err(fa_journal::KernelError::from)?);
             Ok(fa_journal::asset_cost::asset_register(
                 db, cx, book, capability, at,
+            )?)
+        })
+    }
+
+    /// Discover the native asset charges for a period at a fixed prefix.
+    pub async fn period_asset_charges(
+        &mut self,
+        cx: &PurposeContexts,
+        period: &str,
+        known_at: CommitSeq,
+        capability: &Capability,
+    ) -> Outcome<PeriodAssetCharges> {
+        if let Err(refusal) = self
+            .prepare_asset_history(cx, Some(known_at), capability)
+            .await?
+        {
+            return Ok(Err(refusal));
+        }
+        self.query(cx, |db, book| {
+            Ok(fa_journal::asset_cost::period_asset_charges(
+                db,
+                cx,
+                book,
+                capability,
+                fa_model::PeriodRef {
+                    calendar: book.calendar.id.clone(),
+                    code: period.to_string(),
+                },
+                known_at,
             )?)
         })
     }
