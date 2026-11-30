@@ -5,6 +5,9 @@
 use super::*;
 use fa_verify::report::{VerifiedProcedureParameters, VerifiedProcedureStatistic};
 
+#[path = "cash_flow_scheduled.rs"]
+mod scheduled;
+
 fn request(f: &Fixture, procedure: &str, through: Option<u8>) -> ProcedureRequest {
     let mut request = ProcedureRequest::new(procedure, catalog::Inputs::default()).unwrap();
     request.known_at = Some(f.head());
@@ -434,7 +437,7 @@ fn portable_cash_flow_keeps_each_legal_entitys_liquidity_and_citations_separate(
 }
 
 #[test]
-fn portable_cash_flow_refuses_maturity_terms_without_silently_changing_the_method() {
+fn portable_cash_flow_ignores_future_maturity_terms_and_preserves_earlier_frontiers() {
     use fa_model::obligation::{InlineObligationTerms, ObligationInstallment, ObligationStatus};
     let mut f = Fixture::new(247);
     f.assign_role("1000", "cash");
@@ -457,39 +460,24 @@ fn portable_cash_flow_refuses_maturity_terms_without_silently_changing_the_metho
     post(&mut f, future);
     let selected = f.certify(&request(&f, "solvency.cash_flow_test", Some(30)));
     assert_eq!(selected.report.findings, original.report.findings);
-    let carrier = f.certify(&round_request(&f, 2, Some(day(30))));
-    let produced = produce(&mut f, &carrier.certificate);
     let key = f.book.checkpoint_public_key();
-    let forged = replace_certificate(&produced.bundle.bytes, &selected.certificate);
-    let error = verify_report_expected(
-        &forged,
-        &[key],
-        None,
-        None,
-        Some(selected.certificate.digest()),
-    )
-    .unwrap_err();
-    assert_eq!(error.predicate, "procedure_profile");
-    assert!(error.detail.contains("contractual maturity"));
-    let before = f.head();
-    let cx = f.cx();
-    let refusal = f
-        .runtime
-        .block_on(f.book.produce_procedure_report_bundle(
-            &cx,
-            PRINCIPAL,
-            &cap(&["read", "produce"]),
-            None,
-            &selected.certificate,
-        ))
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(refusal.code, fa_notary::code::SCOPE_UNSUPPORTED);
-    assert!(refusal.message.contains("maturity"));
-    assert_eq!(f.head(), before);
+    let selected_artifact = produce(&mut f, &selected.certificate);
     let historical = produce(&mut f, &original.certificate);
     drop(f);
-    verify(&historical, &original.certificate, key);
+    for (certified, produced) in [(selected, selected_artifact), (original, historical)] {
+        let verified = verify(&produced, &certified.certificate, key);
+        assert_eq!(decode_run(&verified.output).unwrap(), certified.report);
+        let procedure = verified.procedure.unwrap();
+        assert_eq!(procedure.findings.len(), 1);
+        assert!(matches!(
+            procedure.findings[0].statistic,
+            VerifiedProcedureStatistic::CashFlowShortfall {
+                amount: 10_000,
+                entity: None,
+                ..
+            }
+        ));
+    }
 }
 
 #[test]

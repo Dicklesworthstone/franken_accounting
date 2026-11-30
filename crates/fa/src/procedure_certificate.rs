@@ -1086,11 +1086,11 @@ fn decode_run(bytes: &[u8]) -> Result<ProcedureRun, Refusal> {
 }
 
 impl ProcedureCertificate {
-    /// Portable solvency proves signed book balances or the unscheduled
-    /// liquidity screen. Inline valuations and maturities need their own
-    /// authenticated replay, even when an effective
-    /// cutoff excludes them. Inspect the complete original recorded prefix;
-    /// a later checkpoint must not change a historical selection's eligibility.
+    /// The balance-sheet profile proves signed book balances. Inline valuations
+    /// still require their own authenticated closure, even when an effective
+    /// cutoff excludes them. Inspect only the original recorded prefix so later
+    /// declarations cannot change a historical selection's eligibility.
+    /// Cash-flow maturity schedules have an independent receipt-backed replay.
     pub(crate) fn check_offline_source_profile(
         &self,
         journal: &fa_notary::Journal,
@@ -1099,10 +1099,6 @@ impl ProcedureCertificate {
             "solvency.balance_sheet_test" => (
                 fa_model::entry::VALUATION_ADJUSTMENT_EXTENSION,
                 "portable balance-sheet solvency supports signed book balances only; the original recorded prefix contains inline valuation inputs requiring a separate authenticated valuation closure",
-            ),
-            "solvency.cash_flow_test" => (
-                fa_model::entry::OBLIGATION_MATURITY_EXTENSION,
-                "portable cash-flow solvency supports the unscheduled book-liability screen only; the original recorded prefix contains contractual maturity terms requiring a separate authenticated schedule replay",
             ),
             _ => return Ok(Ok(())),
         };

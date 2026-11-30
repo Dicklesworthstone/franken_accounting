@@ -122,12 +122,12 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> {
 }
 
 #[derive(Clone, Debug)]
-struct Terms {
-    unscheduled: Option<VerifiedUnscheduled>,
-    installments: Vec<(i32, i128)>,
+pub(super) struct Terms {
+    pub(super) unscheduled: Option<VerifiedUnscheduled>,
+    pub(super) installments: Vec<(i32, i128)>,
 }
 
-fn decode_terms(bytes: &[u8], legs: &[Leg]) -> Result<Vec<(u16, Terms)>, ReportError> {
+pub(super) fn decode_terms(bytes: &[u8], legs: &[Leg]) -> Result<Vec<(u16, Terms)>, ReportError> {
     let mut r = Reader::new(bytes);
     let version = r.u16("maturity.version")?;
     if !matches!(version, 1 | 2) {

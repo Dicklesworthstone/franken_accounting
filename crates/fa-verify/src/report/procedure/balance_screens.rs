@@ -72,7 +72,15 @@ pub(super) fn replay(
             inventory(live, effective_through, stale_days, registry)
         }
         VerifiedProcedureParameters::CashFlowSolvency { horizon_days } => {
-            cash_flow(live, effective_through, horizon_days, registry)
+            match super::cash_flow_solvency::replay_if_scheduled(
+                live,
+                effective_through,
+                horizon_days,
+                registry,
+            )? {
+                Some(replay) => Ok(replay),
+                None => cash_flow(live, effective_through, horizon_days, registry),
+            }
         }
         _ => Err(failed(
             "procedure_profile",

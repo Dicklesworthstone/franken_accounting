@@ -45,6 +45,7 @@ impl Population {
                     entries: BTreeMap::new(),
                     investors: None,
                     paid: None,
+                    cash_flow: None,
                 }),
                 open_items: None,
                 policy_oid: [7; 32],

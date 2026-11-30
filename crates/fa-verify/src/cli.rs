@@ -2563,6 +2563,18 @@ fn procedure_checks(report: &crate::report::VerifiedProcedure) -> Vec<Check> {
             ("source_document_truth", s("not_judged")),
         ]);
     }
+    if matches!(
+        report.parameters,
+        crate::report::VerifiedProcedureParameters::CashFlowSolvency { .. }
+    ) {
+        summary.extend([
+            ("maturity_source", s("selected live original entry terms; otherwise the unscheduled book screen")),
+            ("scheduled_evidence", s("exact document commitments and ImportReceipts at the original recorded frontier")),
+            ("source_document_contents", s("not_judged")),
+            ("external_terms_truth", s("not_judged")),
+            ("legal_insolvency", s("not_judged")),
+        ]);
+    }
     if report.parameters.is_intercompany() {
         summary.extend([
             (
@@ -2616,6 +2628,7 @@ fn procedure_checks(report: &crate::report::VerifiedProcedure) -> Vec<Check> {
                 | crate::report::VerifiedProcedureStatistic::StaleInventory { .. }
                 | crate::report::VerifiedProcedureStatistic::InsolvencyDeficit { .. }
                 | crate::report::VerifiedProcedureStatistic::CashFlowShortfall { .. }
+                | crate::report::VerifiedProcedureStatistic::ScheduledCashFlowShortfall { .. }
                 | crate::report::VerifiedProcedureStatistic::InvestorPrincipal { .. }
                 | crate::report::VerifiedProcedureStatistic::UnresolvedInvestorCash { .. }
         ) {
@@ -2649,6 +2662,35 @@ fn procedure_checks(report: &crate::report::VerifiedProcedure) -> Vec<Check> {
             ("population", n(finding.population)),
         ];
         match &finding.statistic {
+            crate::report::VerifiedProcedureStatistic::ScheduledCashFlowShortfall {
+                unit,
+                entity,
+                accounts,
+                entries,
+                documents,
+                ..
+            } => {
+                details.extend([
+                    ("unit", n(u64::from(*unit))),
+                    (
+                        "legal_entity",
+                        entity.map_or(Json::Null, |id| s(format!("{id:032x}"))),
+                    ),
+                    (
+                        "accounts",
+                        Json::List(accounts.iter().map(|id| s(format!("{id:032x}"))).collect()),
+                    ),
+                    (
+                        "entries",
+                        Json::List(entries.iter().map(|id| s(format!("{id:032x}"))).collect()),
+                    ),
+                    (
+                        "documents",
+                        Json::List(documents.iter().map(|oid| h(oid)).collect()),
+                    ),
+                    ("maturity_basis", s("authenticated_schedule")),
+                ]);
+            }
             crate::report::VerifiedProcedureStatistic::CashFlowShortfall {
                 unit,
                 entity,

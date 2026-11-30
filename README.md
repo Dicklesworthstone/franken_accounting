@@ -1694,8 +1694,8 @@ fa procedure run expense.capitalization@2 --certificate-out capitalization.cert 
   --book acme.fabook --json
 ```
 
-`solvency.cash_flow_test` v6 exports its unscheduled as-of liquidity screen for
-independent replay. The verifier rebuilds each currency and legal entity's cash
+`solvency.cash_flow_test` v6 exports both its unscheduled as-of liquidity screen
+and its inline contractual-maturity calculation for independent replay. The verifier rebuilds each currency and legal entity's cash
 and liabilities from authenticated postings and historical account roles. Cash
 overdrafts reduce that entity's liquid cash; another entity's cash cannot cover
 its shortfall, and debit balances in other liability accounts cannot cancel
@@ -1715,11 +1715,27 @@ fa-verify report liquidity.fab --key <trusted-checkpoint-public-key> \
 ```
 
 This portable profile requires a historical `cash` role and a positive checked
-`horizon_days` value. It reports a book-balance liquidity screen, without a
-contractual maturity or insolvency conclusion. A selected recorded prefix that
-contains obligation maturity terms refuses export and independent verification;
-authenticated maturity-schedule replay remains outside this profile. A later
-maturity record does not invalidate an earlier certificate's original prefix.
+`horizon_days` value. Live original entries carrying `obligation_maturity`
+select contractual replay: every open liability must have complete declared
+terms, explicit settlements relieve the earliest installments first, and the
+inclusive horizon includes overdue unpaid amounts. Later installments remain
+deferred, disputed obligations remain separately identified, and missing
+maturity refuses while the liability remains open. Receivable terms select the
+same method but supply no assumed future cash inflow. Fully settled obligations
+still require their original evidence references.
+
+The recipient reconstructs the schedule from authenticated entry bytes and
+checks each referenced document's book-scoped locator and exact commitment
+against its recorded ImportReceipt in the certificate's original prefix. Findings
+include the supporting document citations. The receipt proves recorded intake;
+this calculation does not establish source-document contents, external terms'
+truth, or legal insolvency. Off-ledger commitments and externally supplied
+schedules remain outside this portable profile.
+
+Without live maturity terms the existing unscheduled book-balance screen remains
+available. Future-effective or reversed declarations do not change that method,
+and later receipts, rates, roles or maturity declarations cannot reinterpret a
+certificate's original recorded frontier.
 
 `jet.unusual_accounts` v2 also exports for standalone replay. The verifier
 reconstructs rare debit/credit account pairs from the authenticated chart and

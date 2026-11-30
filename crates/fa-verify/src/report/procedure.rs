@@ -20,9 +20,10 @@
 //! within the selected effective window. Balance-sheet solvency v3 preserves
 //! signed contra-account balances and applies a declared haircut per native
 //! unit; documented valuation inputs are outside this book-basis profile.
-//! Cash-flow solvency v6 reconstructs the unscheduled as-of liquidity screen
-//! per unit and legal entity, netting overdrafts before flooring cash. Inline
-//! contractual maturity schedules require a separate replay and are refused.
+//! Cash-flow solvency v6 independently chooses the unscheduled as-of screen
+//! or the complete live inline maturity schedule. It preserves entity/unit
+//! partitions, installment settlement relief and recorded evidence intake;
+//! document contents, external terms truth and legal sufficiency are unjudged.
 //! Post-closing v1
 //! reconstructs the first journaled close of each period and compares it with
 //! each live posting's recording sequence. Unusual-accounts v2 independently
@@ -66,6 +67,7 @@ mod aging;
 mod balance_screens;
 mod benford;
 mod benford_digits;
+pub(super) mod cash_flow_solvency;
 mod correction_history;
 mod cutoff;
 mod different_dates;
@@ -120,7 +122,7 @@ pub enum VerifiedProcedureParameters {
     BalanceSheetSolvency {
         fair_value_haircut_bps: u32,
     },
-    /// Per-entity as-of cash against book liabilities, without maturity terms.
+    /// Per-entity cash against live inline maturities or the unscheduled book basis.
     CashFlowSolvency {
         horizon_days: u32,
     },
@@ -915,6 +917,17 @@ pub enum VerifiedProcedureStatistic {
         accounts: Vec<u128>,
         entries: Vec<u128>,
     },
+    /// Contractual inline installments after exact settlement relief. Document
+    /// citations bind recorded intake, without authenticating external content.
+    ScheduledCashFlowShortfall {
+        unit: u32,
+        entity: Option<u128>,
+        amount: i128,
+        scale: u8,
+        accounts: Vec<u128>,
+        entries: Vec<u128>,
+        documents: Vec<[u8; 32]>,
+    },
     /// The rarest undirected debit/credit pair in this entry, counted once
     /// per live posting. A self-pair has only one account citation.
     AccountPairOccurrences {
@@ -1100,7 +1113,9 @@ impl VerifiedProcedureStatistic {
             Self::CapitalizedExpense { .. } => "capitalized_expense_amount",
             Self::StaleInventory { .. } => "stale_inventory_balance",
             Self::InsolvencyDeficit { .. } => "insolvency_deficit",
-            Self::CashFlowShortfall { .. } => "cash_flow_shortfall",
+            Self::CashFlowShortfall { .. } | Self::ScheduledCashFlowShortfall { .. } => {
+                "cash_flow_shortfall"
+            }
             Self::AccountPairOccurrences { .. } => "pair_occurrences",
             Self::PreparerAccountPostings { .. } => "preparer_account_postings",
             Self::RuleShare { .. } => "rule_share_bps",
@@ -1127,7 +1142,8 @@ impl VerifiedProcedureStatistic {
             | Self::UnresolvedInvestorCash { amount, .. }
             | Self::StaleInventory { amount, .. }
             | Self::InsolvencyDeficit { amount, .. }
-            | Self::CashFlowShortfall { amount, .. } => *amount,
+            | Self::CashFlowShortfall { amount, .. }
+            | Self::ScheduledCashFlowShortfall { amount, .. } => *amount,
             Self::AgedOpenAmount { totals, .. } => totals[3],
             Self::RoundLegs { ordinals } => ordinals.len() as i128,
             Self::AccountRoundLegs { count, .. } => i128::from(*count),
@@ -1176,6 +1192,7 @@ impl VerifiedProcedureStatistic {
             | Self::StaleInventory { scale, .. }
             | Self::InsolvencyDeficit { scale, .. }
             | Self::CashFlowShortfall { scale, .. }
+            | Self::ScheduledCashFlowShortfall { scale, .. }
             | Self::SubsequentEventAmount { scale, .. }
             | Self::UnrecordedLiabilityAmount { scale, .. }
             | Self::AgedOpenAmount { scale, .. }
@@ -1228,6 +1245,31 @@ impl VerifiedProcedureFinding {
     /// ordered citation list. Other supported multi-finding profiles have a
     /// distinct first citation; its tag and little-endian identity suffice.
     fn citation_order(&self) -> Vec<Vec<u8>> {
+        if let VerifiedProcedureStatistic::ScheduledCashFlowShortfall {
+            accounts,
+            entries,
+            documents,
+            ..
+        } = &self.statistic
+        {
+            let mut cites = Vec::new();
+            for account in accounts {
+                let mut cite = Writer::default();
+                cite.u8(3).u128(*account);
+                cites.push(cite.buf);
+            }
+            for entry in entries {
+                let mut cite = Writer::default();
+                cite.u8(1).u128(*entry);
+                cites.push(cite.buf);
+            }
+            for document in documents {
+                let mut cite = Writer::default();
+                cite.u8(5).fixed(document);
+                cites.push(cite.buf);
+            }
+            return cites;
+        }
         if let VerifiedProcedureStatistic::IntercompanyUndeclared {
             account,
             ordinal,
@@ -1495,6 +1537,8 @@ pub(super) struct TraceContext {
     pub investors: Option<ponzi::Context>,
     /// PAID keeps raw party cardinality and its own dimension binding law.
     pub paid: Option<party_graph::Context>,
+    /// Original inline maturity bytes, application legs and recorded intake.
+    pub cash_flow: Option<cash_flow_solvency::Context>,
 }
 
 #[derive(Clone, Default)]
@@ -2006,6 +2050,23 @@ fn finding(
                 .u128(*account);
             if let Some(period) = period {
                 w.u8(4).bytes(period.as_bytes());
+            }
+        }
+        VerifiedProcedureStatistic::ScheduledCashFlowShortfall {
+            accounts,
+            entries,
+            documents,
+            ..
+        } => {
+            w.count(accounts.len() + entries.len() + documents.len());
+            for account in accounts {
+                w.u8(3).u128(*account);
+            }
+            for entry in entries {
+                w.u8(1).u128(*entry);
+            }
+            for document in documents {
+                w.u8(5).fixed(document);
             }
         }
         VerifiedProcedureStatistic::InvestorPrincipal {

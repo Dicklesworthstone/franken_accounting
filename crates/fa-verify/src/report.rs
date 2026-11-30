@@ -113,11 +113,11 @@
 //! cutoff before grouping accounts with the historically assigned suspense
 //! role. Capitalization v2 uses historical fixed-asset and accrued-expense
 //! roles and account types to identify matching debit/credit postings.
-//! Cash-flow solvency v6 additionally reconstructs the unscheduled as-of
-//! liquidity screen per unit and legal entity from authenticated cash roles,
-//! original dimensions and signed account balances. The complete selected
-//! prefix must contain no contractual maturity extension; this profile proves
-//! no contractual due date or economic insolvency conclusion.
+//! Cash-flow solvency v6 reconstructs either the unscheduled as-of liquidity
+//! screen or the complete live inline contractual schedule, including exact
+//! installment relief, disputed obligations and original document intake
+//! commitments. Unit/entity partitions remain separate; source-document
+//! contents, external terms truth and legal insolvency are not established.
 //! Relative-size factor and threshold splitting v1 additionally reconstruct
 //! native-unit debit subsets, original per-leg party grouping, exact wide ratios
 //! and complete inclusive date windows. Their thresholds retain full i128
@@ -2440,18 +2440,6 @@ fn verify_report_with_subledger_inputs(
         let (verified_procedure, output) = if let Some(request) = &procedure {
             if matches!(
                 request.parameters,
-                procedure::VerifiedProcedureParameters::CashFlowSolvency { .. }
-            ) && infos
-                .values()
-                .any(|info| info.obligation_maturity.is_some())
-            {
-                return Err(failed(
-                    "procedure_profile",
-                    "portable cash-flow solvency supports the unscheduled book-liability screen only; contractual maturity terms require a separate authenticated schedule replay",
-                ));
-            }
-            if matches!(
-                request.parameters,
                 procedure::VerifiedProcedureParameters::BalanceSheetSolvency { .. }
             ) {
                 // Inspect the complete original known-at population, before
@@ -2482,6 +2470,19 @@ fn verify_report_with_subledger_inputs(
                 .parameters
                 .is_intercompany()
                 .then(procedure::intercompany::Context::default);
+            let cash_flow = if matches!(
+                request.parameters,
+                procedure::VerifiedProcedureParameters::CashFlowSolvency { .. }
+            ) {
+                Some(procedure::cash_flow_solvency::Context::from_source(
+                    cert.book,
+                    cert.known_at,
+                    envelopes,
+                    &records,
+                )?)
+            } else {
+                None
+            };
             let mut tracing =
                 request
                     .parameters
@@ -2501,6 +2502,7 @@ fn verify_report_with_subledger_inputs(
                             .parameters
                             .is_party_graph()
                             .then(procedure::party_graph::Context::default),
+                        cash_flow,
                     });
             if let Some(investors) = tracing
                 .as_mut()
@@ -2638,6 +2640,11 @@ fn verify_report_with_subledger_inputs(
                         )?;
                     }
                     if let Some(context) = &mut tracing {
+                        if let Some(maturity) = &mut context.cash_flow {
+                            maturity.capture(
+                                info.identity, info.obligation_maturity, &details, &info.evidence,
+                            )?;
+                        }
                         if let Some(parties) = &mut context.paid {
                             parties.legs.insert(
                                 info.identity,
