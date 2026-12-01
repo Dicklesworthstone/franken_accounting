@@ -481,7 +481,7 @@ fn dimensioned_scenario_diff_exports_and_verifies_offline_through_cli() -> std::
     assert!(
         verified
             .stdout
-            .contains("\"name\":\"scenario_plan_dimensions\"")
+            .contains("\"check\":\"scenario_plan_dimensions\"")
     );
     assert!(verified.stdout.contains("\"code\":\"OPS-EAST\""));
     assert!(verified.stdout.contains("\"scenario_debits\":\"35000\""));
