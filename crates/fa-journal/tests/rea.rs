@@ -994,7 +994,7 @@ fn party_retries_bind_each_sealed_field_to_its_subject() {
             [salt; 24],
         )
     };
-    let party = |[name, identifier, external_id], salt| PartySpec {
+    let party = |[name, identifier, external_id]: [Option<VId>; 3], salt: u8| PartySpec {
         code: "BOUND-PARTY".into(),
         kind: PartyKind::Vendor,
         name: seal("Bound Party", name, salt),
