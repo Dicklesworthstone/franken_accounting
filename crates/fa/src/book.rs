@@ -1580,6 +1580,22 @@ impl Book {
         )))
     }
 
+    /// Load a foreign-functional member from retained Rate documents and
+    /// native historical equity, with a verified inception or predecessor.
+    pub fn consolidation_source_with_translation(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        period: &str,
+        known_at: Option<CommitSeq>,
+        selection: &crate::consolidation::native_multi_book::NativeCurrentRateSelection,
+    ) -> Outcome<crate::consolidation::native_multi_book::NativeConsolidationSource> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.consolidation_source_with_translation(
+            &purposes, principal, capability, period, known_at, selection,
+        )))
+    }
+
     /// Apply this group's native chart, roles and ownership graph to complete
     /// independently pinned member books. No elimination or approval is posted.
     pub fn consolidate_member_books(

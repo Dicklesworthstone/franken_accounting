@@ -1,17 +1,23 @@
 //! Authenticated native-book inputs for mapped multi-book consolidation.
 //!
-//! Each source is a complete functional stock and income fold at its own
+//! Each source is a complete posted functional stock and income fold at its own
 //! independently selected recorded prefix. Private source fields distinguish
 //! this native read from the public engine's caller-supplied rows. The group
 //! chart, membership, ownership and roles come from the consolidation book.
 //! No row, elimination or approval is posted, and the returned commitment is
 //! an in-process replay identity, not a portable certificate.
 //!
-//! This first native profile requires primary single-entity member books and
-//! a shared functional currency with identical complete unit definitions.
-//! Native cross-book pair attribution, translation openings, adjustment-layer
-//! composition and consolidation-book top-side postings are not supplied by
-//! this reader; relevant unsupported populations are refused explicitly.
+//! Primary single-entity members may share a functional currency or use native
+//! current-rate translation from retained Rate documents and historical capital.
+//! Translation openings come from an empty posted inception or an opaque native
+//! predecessor. Cross-book pair attribution, unclassified equity, adjustment
+//! layers and consolidation-book top-side postings are refused explicitly.
+
+mod translation;
+
+pub use translation::{
+    NativeCurrentRateSelection, NativeMemberTranslation, NativeTranslationCarry,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,13 +38,14 @@ use fgdb_types::{CommitSeq, VId};
 
 use super::multi_book::{
     AccountMapping, BookMemberInput, BookSnapshot, ChartMapping, MemberBinding,
-    MultiBookConsolidationInput, consolidate_multi_book,
+    MultiBookConsolidationInput, consolidate_multi_book, consolidate_multi_book_with_translation,
 };
 use super::{BookKind, CONSOLIDATION_ROUNDING, Consolidation, GroupMember};
 use crate::{AsyncBook, BookError, Outcome};
 
 const SOURCE_DOMAIN: &[u8] = b"fa:native-consolidation-source:v1";
 const RUN_DOMAIN: &[u8] = b"fa:native-multi-book-consolidation:v1";
+const TRANSLATED_INPUT_DOMAIN: &[u8] = b"fa:native-translated-consolidation-input:v1";
 
 /// A complete source obtained from an authorized native book read. It cannot
 /// be constructed by decoding an untrusted envelope or by supplying balances.
@@ -50,6 +57,8 @@ pub struct NativeConsolidationSource {
     stock: Vec<AccountBalance>,
     income: Vec<AccountBalance>,
     units: UnitRegistry,
+    posted_history_digest: Oid,
+    translation: Option<translation::PreparedTranslation>,
 }
 
 impl NativeConsolidationSource {
@@ -115,12 +124,14 @@ pub struct NativeMultiBookConsolidation {
     pub members: Vec<MemberBinding>,
     pub input_digest: Oid,
     pub run_digest: Oid,
+    pub translations: Vec<NativeMemberTranslation>,
+    translation_carries: BTreeMap<Id128, NativeTranslationCarry>,
 }
 
 fn refused(message: impl Into<String>) -> Refusal {
     super::refusal(
         message,
-        "select one primary book per group entity, aligned normal periods and a shared functional currency; supply an explicit versioned chart mapping for every account with gross activity",
+        "select one primary book per group entity and aligned normal periods; supply an explicit versioned chart mapping for every account with gross activity and native translation evidence for any foreign-functional member",
     )
 }
 
@@ -275,7 +286,8 @@ fn source_at<V: Vfs + Clone>(
             "a member has gross activity on an intercompany-role account; native cross-book pair endpoints must be authenticated before that activity can be consolidated",
         )));
     }
-    for (_, entry, _) in fa_registers::entries_at(db, book, at)? {
+    let entries = fa_registers::entries_at(db, book, at)?;
+    for (_, entry, _) in &entries {
         if entry.proposal.effective_date <= end
             && entry
                 .proposal
@@ -343,6 +355,8 @@ fn source_at<V: Vfs + Clone>(
             })
             .collect(),
         units: book.units.clone(),
+        posted_history_digest: translation::posted_history_digest(&spec, end, &entries)?,
+        translation: None,
     }))
 }
 
@@ -422,6 +436,7 @@ fn group_at<V: Vfs + Clone>(
     let roles = fa_journal::account_roles_at(db, book, at)?;
     let mut seen = BTreeSet::new();
     let mut members = Vec::with_capacity(selected.len());
+    let mut translation_plans = Vec::new();
     let mut mapped_stock = BTreeMap::<(Id128, u128), i128>::new();
     for member in selected {
         let Some(&entity_id) = entity_by_code.get(member.entity_code.as_str()) else {
@@ -434,13 +449,10 @@ fn group_at<V: Vfs + Clone>(
             return Ok(Err(refused("a group entity occurs more than once")));
         }
         let source = &member.source;
-        if source.functional_unit != spec.base_unit
-            || source.units.get(source.functional_unit) != book.units.get(spec.base_unit)
-        {
-            return Ok(Err(refused(format!(
-                "member {} has a different functional currency or complete unit definition; native translation evidence and openings are required before combining its amounts",
-                source.book_id().to_hex(),
-            ))));
+        match translation::plan_for_member(member, entity_id, spec.base_unit, &book.units, &chart) {
+            Ok(Some(plan)) => translation_plans.push(plan),
+            Ok(None) => {}
+            Err(refusal) => return Ok(Err(refusal)),
         }
         let source_by_code: BTreeMap<_, _> = source
             .accounts
@@ -592,7 +604,27 @@ fn group_at<V: Vfs + Clone>(
         members,
         ownership,
     };
-    let run = match consolidate_multi_book(&input) {
+    let evaluated = if translation_plans.is_empty() {
+        consolidate_multi_book(&input).map(|run| (run, None))
+    } else {
+        let current = asupersync::Cx::current().ok_or_else(|| {
+            KernelError::Corrupt("native translation arithmetic requires the caller context".into())
+        })?;
+        let arithmetic = current.restrict::<asupersync::cx::cap::None>();
+        let mut budget = fa_money::rate::ArithmeticBudget::new(
+            &arithmetic,
+            fa_money::rate::BudgetLimits::uniform(10_000_000, 0),
+            4096,
+        );
+        consolidate_multi_book_with_translation(
+            &mut budget,
+            &input,
+            &translation_plans,
+            &book.units,
+        )
+        .map(|translated| (translated.group.clone(), Some(translated)))
+    };
+    let (run, translated) = match evaluated {
         Ok(run) => run,
         Err(error) => {
             return Ok(Err(super::concordat_refusal(
@@ -603,7 +635,10 @@ fn group_at<V: Vfs + Clone>(
             )));
         }
     };
-    let shared_digest = run.digest().map_err(encoding)?;
+    let shared_digest = match &translated {
+        Some(translated) => translated.digest().map_err(encoding)?,
+        None => run.digest().map_err(encoding)?,
+    };
     let financial_digest = run.run.digest().map_err(encoding)?.0;
     let mut group_members: Vec<_> = spec
         .entities
@@ -627,20 +662,44 @@ fn group_at<V: Vfs + Clone>(
         entity_codes,
         accounts: account_names,
     };
-    let run_digest = Oid(domain_digest(
-        RUN_DOMAIN,
-        &[
-            &shared_digest.0,
-            &spec.canonical_bytes()?,
-            &group.canonical_bytes().map_err(encoding)?,
-        ],
-    ));
+    let spec_bytes = spec.canonical_bytes()?;
+    let group_bytes = group.canonical_bytes().map_err(encoding)?;
+    let evidence_digest = translation::evidence_digest(selected)?;
+    let input_digest = match &translated {
+        Some(translated) => {
+            let evidence = evidence_digest.as_ref().ok_or_else(|| {
+                KernelError::Corrupt("native translation evidence commitment is missing".into())
+            })?;
+            Oid(domain_digest(
+                TRANSLATED_INPUT_DOMAIN,
+                &[
+                    &translated.source_input_digest.0,
+                    &translated.translation_plan_digest.0,
+                    &evidence.0,
+                ],
+            ))
+        }
+        None => run.input_digest,
+    };
+    let mut commitments: Vec<&[u8]> = vec![&shared_digest.0, &spec_bytes, &group_bytes];
+    if let Some(evidence) = &evidence_digest {
+        commitments.push(&evidence.0);
+    }
+    let run_digest = Oid(domain_digest(RUN_DOMAIN, &commitments));
+    let (translations, translation_carries) = translation::reports_and_carries(
+        selected,
+        translated.map_or_else(Vec::new, |run| run.translations),
+        &group.entity_codes,
+        run_digest,
+    )?;
     Ok(Ok(NativeMultiBookConsolidation {
         base_unit: spec.base_unit,
         group,
         members: run.members,
-        input_digest: run.input_digest,
+        input_digest,
         run_digest,
+        translations,
+        translation_carries,
     }))
 }
 
