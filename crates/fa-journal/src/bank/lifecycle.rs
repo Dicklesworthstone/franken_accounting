@@ -788,6 +788,10 @@ pub async fn unmatch_bank_match<V: Vfs + Clone>(
         vec![],
     );
     txn.write_ordered(db, vec![correction, sources, membership])?;
+    if let Err(denial) = fa_policy::current(capability, db.frontier()?) {
+        txn.abort();
+        return Ok(Err(crate::policy::refusal(&denial)));
+    }
     match txn.commit(db, &cx.commit()).await {
         Ok(recorded_at) => Ok(Ok(value.recorded(recorded_at, false)?)),
         Err(WriteTxnError::Write(
