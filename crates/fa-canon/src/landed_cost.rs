@@ -729,6 +729,12 @@ fn validate_rule_spec(spec: &LandedCostRuleSpec) -> Result<(), LandedCostError> 
             )));
         }
         validate_nonblank(&component.clearing_account, "component clearing_account")?;
+        if component.clearing_account == spec.inventory_account {
+            return Err(LandedCostError::InvalidRule(format!(
+                "component `{}` clearing_account `{}` must differ from inventory_account",
+                component.name, component.clearing_account
+            )));
+        }
         if let LandedCostAllocationSpec::ProRataResidualToNamed { recipient_lot, .. } =
             &component.allocation
         {
@@ -2055,6 +2061,28 @@ fn lot_inventory_account_override_colliding_with_clearing_account_refuses() {
     let err = evaluate_landed_cost(&rule, &container, &inputs).unwrap_err();
     assert!(
         matches!(err, LandedCostError::InvalidContainer(ref msg) if msg.contains("collides with component `ocean_freight` clearing_account")),
+        "unexpected error: {err:?}"
+    );
+
+    // Default inventory_account colliding with a component clearing_account is refused at compile time.
+    let err = LandedCostRule::compile(LandedCostRuleSpec {
+        name: "lc_default_collision".into(),
+        version: 1,
+        unit: usd,
+        inventory_account: "2110".into(),
+        lot_dimension: "lot".into(),
+        components: vec![LandedCostComponentSpec {
+            name: "ocean_freight".into(),
+            kind: LandedCostComponentKind::OceanFreight,
+            clearing_account: "2110".into(),
+            basis: LandedCostBasis::Weight,
+            value_spec: LandedCostValueSpec::DeclaredAmount,
+            allocation: LandedCostAllocationSpec::LargestRemainder,
+        }],
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, LandedCostError::InvalidRule(ref msg) if msg.contains("must differ from inventory_account")),
         "unexpected error: {err:?}"
     );
 }

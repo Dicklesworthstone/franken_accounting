@@ -598,6 +598,11 @@ fn validate_rule_spec(spec: &ExciseAtEntryRuleSpec) -> Result<(), ExciseAtEntryE
     }
     if let ExciseTreatment::Expense { expense_account } = &spec.treatment {
         validate_nonblank(expense_account, "expense_account")?;
+        if expense_account == &spec.inventory_account {
+            return Err(ExciseAtEntryError::InvalidRule(
+                "expense_account must differ from inventory_account".into(),
+            ));
+        }
         if expense_account == &spec.liability_account {
             return Err(ExciseAtEntryError::InvalidRule(
                 "expense_account must differ from liability_account".into(),
@@ -758,6 +763,14 @@ fn validate_container(
             {
                 return Err(ExciseAtEntryError::InvalidContainer(format!(
                     "lot `{}` inventory_account `{acct}` collides with excise liability or credit receivable account",
+                    lot.lot_code
+                )));
+            }
+            if let ExciseTreatment::Expense { expense_account } = &rule.spec.treatment
+                && acct == expense_account
+            {
+                return Err(ExciseAtEntryError::InvalidContainer(format!(
+                    "lot `{}` inventory_account `{acct}` collides with excise expense_account",
                     lot.lot_code
                 )));
             }
@@ -1168,6 +1181,26 @@ pub fn evaluate_container_landed_cost_with_excise(
 
     let excise_spec = excise_rule.spec();
     let landed_spec = landed_rule.spec();
+    for component in &landed_spec.components {
+        if component.clearing_account == excise_spec.credit_receivable_account {
+            return Err(CombinedContainerError::IncompatibleRules {
+                detail: format!(
+                    "landed-cost component `{}` clearing_account `{}` collides with excise credit_receivable_account",
+                    component.name, component.clearing_account
+                ),
+            });
+        }
+        if let ExciseTreatment::Expense { expense_account } = &excise_spec.treatment
+            && component.clearing_account == *expense_account
+        {
+            return Err(CombinedContainerError::IncompatibleRules {
+                detail: format!(
+                    "landed-cost component `{}` clearing_account `{}` collides with excise expense_account",
+                    component.name, component.clearing_account
+                ),
+            });
+        }
+    }
     for lot in &container.lots {
         let lc_inv = lot
             .inventory_account
@@ -2011,6 +2044,52 @@ fn combined_landed_cost_and_excise_refuses_incompatible_accounts_and_dimensions(
     .unwrap_err();
     assert!(
         matches!(err, CombinedContainerError::IncompatibleRules { ref detail } if detail.contains("excise liability or credit receivable")),
+        "unexpected error: {err:?}"
+    );
+
+    // 5. Landed-cost clearing_account colliding with excise credit_receivable or expense_account refuses.
+    let err = evaluate_container_landed_cost_with_excise(
+        &make_lc("1400", "lot", "1285"),
+        &lc_inputs,
+        &expense_rule(usd),
+        &ex_inputs,
+        &container,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, CombinedContainerError::IncompatibleRules { ref detail } if detail.contains("collides with excise credit_receivable_account")),
+        "unexpected error: {err:?}"
+    );
+    let err = evaluate_container_landed_cost_with_excise(
+        &make_lc("1400", "lot", "5180"),
+        &lc_inputs,
+        &expense_rule(usd),
+        &ex_inputs,
+        &container,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, CombinedContainerError::IncompatibleRules { ref detail } if detail.contains("collides with excise expense_account")),
+        "unexpected error: {err:?}"
+    );
+
+    // 6. Expense rule with expense_account == inventory_account refuses at compile time.
+    let err = ExciseAtEntryRule::compile(ExciseAtEntryRuleSpec {
+        name: "bad_expense_collision".into(),
+        version: 1,
+        unit: usd,
+        inventory_account: "1400".into(),
+        lot_dimension: "lot".into(),
+        liability_account: "2180".into(),
+        credit_receivable_account: "1285".into(),
+        treatment: ExciseTreatment::Expense {
+            expense_account: "1400".into(),
+        },
+        rounding: RoundingLaw::HalfEven,
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, ExciseAtEntryError::InvalidRule(ref msg) if msg.contains("expense_account must differ from inventory_account")),
         "unexpected error: {err:?}"
     );
 }
