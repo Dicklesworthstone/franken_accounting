@@ -30,6 +30,36 @@ const RUN: &str = "january-close";
 const FIRST: &str = "january-rent";
 const SECOND: &str = "january-fees";
 
+#[test]
+fn recurring_close_rehearsal_reports_the_draft_effects_without_a_due_schedule() {
+    let mut f = Fixture::new(None);
+    f.book
+        .open_draft(planner(), FIRST, day(), "January invoice")
+        .unwrap()
+        .unwrap();
+    f.plan(FIRST, 450, b"posted-close-preview");
+    let known_at = f.book.head().unwrap();
+    let observer = cap(REVIEWER, &["read"]).known_at_most(known_at);
+    let report = f
+        .book
+        .rehearse_recurring_close_with_drafts(&observer, PERIOD, known_at, vec![FIRST.into()])
+        .unwrap()
+        .unwrap();
+    assert!(report.recurring.entries.is_empty());
+    assert_eq!(report.recurring.inputs.known_at, known_at);
+    assert_eq!(report.drafts.len(), 1);
+    assert_eq!(report.drafts[0].source.body.name, FIRST);
+    assert_eq!(
+        report.trial_balance.known_at,
+        report.drafts[0].batch.recorded_at
+    );
+    assert_eq!(
+        report.trial_balance.unit_totals.get(&f.usd.0),
+        Some(&(450, 450))
+    );
+    assert_eq!(f.book.head().unwrap(), known_at);
+}
+
 fn day() -> DateDay {
     DateDay::from_ymd(2026, 1, 15).unwrap()
 }

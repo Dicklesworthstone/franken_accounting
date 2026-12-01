@@ -3,6 +3,8 @@
 use std::num::NonZeroUsize;
 
 use asupersync::fs::Vfs;
+use fa_journal::BatchPosted;
+use fa_journal::draft::{DraftRehearsalSource, DraftSequenceRehearsalRequest};
 use fa_model::ApprovalRef;
 use fa_policy::Capability;
 use fgdb::Database;
@@ -20,6 +22,22 @@ pub use fa_journal::recurring::{
 pub use fa_time::business::{
     AdjustedOccurrence, BusinessCalendar, BusinessDayConvention, BusinessDayError,
 };
+
+/// The original draft control references and its hypothetical publication.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RehearsedCloseDraft {
+    pub source: DraftRehearsalSource,
+    pub batch: BatchPosted,
+}
+
+/// The recurring and draft effects followed by the native trial balance of
+/// the same hypothetical book. Its recorded coordinate belongs to scratch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecurringDraftCloseReport {
+    pub recurring: RecurringCloseRehearsal,
+    pub drafts: Vec<RehearsedCloseDraft>,
+    pub trial_balance: fa_registers::TrialBalance,
+}
 
 /// Build an ISO Monday–Friday business calendar with explicit holiday dates.
 pub fn weekday_business_calendar(
@@ -177,6 +195,63 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         )
         .await?
         .map(|(_, rehearsal)| rehearsal))
+    }
+
+    /// Preview due recurring entries followed by the named drafts, in the
+    /// supplied order, at one recorded source prefix. The trial balance is
+    /// computed from the same scratch book after every effect succeeds.
+    pub async fn rehearse_recurring_close_with_drafts(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        period: &str,
+        known_at: CommitSeq,
+        draft_names: Vec<String>,
+    ) -> Outcome<RecurringDraftCloseReport> {
+        let commit = cx.commit();
+        commit.checkpoint().map_err(crate::BookError::Context)?;
+        let keys = BookKeys::generate(&Entropy::production())?;
+        let target = Database::open_memory(&commit, keys.inner).await?;
+        let (scratch, rehearsal) = match fa_journal::draft::rehearse_recurring_and_drafts_into(
+            &mut self.db,
+            target,
+            cx,
+            &self.context,
+            capability,
+            period,
+            DraftSequenceRehearsalRequest {
+                names: draft_names,
+                known_at,
+            },
+        )
+        .await?
+        {
+            Ok(result) => result,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let query = cx.query();
+        let trial_balance = query.with_restriction(|| {
+            fa_registers::trial_balance_at_with_context(
+                &scratch,
+                &query,
+                &self.context,
+                std::slice::from_ref(&rehearsal.recurring.inputs.period),
+                None,
+            )
+        })?;
+        let drafts = rehearsal
+            .drafts
+            .into_iter()
+            .map(|step| RehearsedCloseDraft {
+                source: step.source,
+                batch: step.batch,
+            })
+            .collect();
+        Ok(Ok(RecurringDraftCloseReport {
+            recurring: rehearsal.recurring,
+            drafts,
+            trial_balance,
+        }))
     }
 
     /// Cancel future occurrences by an immutable ScheduleCancelled control.

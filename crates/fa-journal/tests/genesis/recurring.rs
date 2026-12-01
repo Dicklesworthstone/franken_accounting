@@ -1,4 +1,7 @@
 use super::*;
+use fa_journal::draft::{
+    DraftSequenceRehearsalRequest, RecurringDraftRehearsal, rehearse_recurring_and_drafts_into,
+};
 use fa_journal::recurring::*;
 use fa_journal::refusal::code;
 use fa_time::MonthEndPolicy;
@@ -119,16 +122,157 @@ fn rehearse_close(
     // creator has posting authority in the copied prefix.
     let reviewer = Capability::embedded(VId(73), &["read"]).unwrap();
     let ctx = h.ctx();
-    let keys = DatabaseKeys::new([62; 32], DatabaseSecurityNamespaceId([63; 32]), [64; 32]);
-    let target = h
-        .runtime
-        .block_on(Database::open_memory(&ctx.commit(), keys))
-        .unwrap();
+    let target = scratch_target(h);
     h.runtime
         .block_on(rehearse_recurring_close_into(
             &mut h.db, target, &ctx, &h.book, &reviewer, period, at,
         ))
         .expect("rehearsal kernel")
+}
+
+fn scratch_target(h: &Harness) -> Database<MemVfs> {
+    let keys = DatabaseKeys::new([62; 32], DatabaseSecurityNamespaceId([63; 32]), [64; 32]);
+    h.runtime
+        .block_on(Database::open_memory(&h.ctx().commit(), keys))
+        .unwrap()
+}
+
+fn rehearsal_rent_draft(h: &mut Harness, name: &str, cents: i128) -> EntryRef {
+    let planner = h.agent_capability();
+    h.open_draft(planner.clone(), name).unwrap();
+    let proposal = h.agent_rent(cents, name.as_bytes());
+    let entry = h.member_ref(&proposal);
+    h.plan_draft(planner, name, proposal).unwrap();
+    entry
+}
+
+fn mixed_rehearsal(
+    h: &mut Harness,
+    at: CommitSeq,
+    names: &[&str],
+) -> Result<(Database<MemVfs>, RecurringDraftRehearsal), Refusal> {
+    let target = scratch_target(h);
+    let ctx = h.ctx();
+    let reviewer = Capability::embedded(VId(73), &["read"])
+        .unwrap()
+        .known_at_most(at);
+    h.runtime
+        .block_on(rehearse_recurring_and_drafts_into(
+            &mut h.db,
+            target,
+            &ctx,
+            &h.book,
+            &reviewer,
+            &h.march,
+            DraftSequenceRehearsalRequest {
+                names: names.iter().map(|name| (*name).to_string()).collect(),
+                known_at: at,
+            },
+        ))
+        .expect("mixed rehearsal kernel")
+}
+
+#[test]
+fn recurring_close_rehearsal_applies_drafts_after_occurrences_in_the_requested_order() {
+    let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+    let definition = spec(&h, "month-rent", "2026-03-31", "2026-03-31");
+    let schedule = approved(&mut h, definition, &capability());
+    let first = rehearsal_rent_draft(&mut h, "z-first", 3_456);
+    let second = rehearsal_rent_draft(&mut h, "a-second", 789);
+    tick_on(&mut h, "2026-03-31");
+    let at = h.db.frontier().unwrap();
+    let source_rows = h.db.vertices().unwrap();
+    let (scratch, mixed) = mixed_rehearsal(&mut h, at, &["z-first", "a-second"]).unwrap();
+    assert_eq!(mixed.recurring.inputs.known_at, at);
+    assert_eq!(mixed.recurring.seq_map.translate(at), Some(at));
+    assert_eq!(mixed.recurring.entries.len(), 1);
+    assert_eq!(
+        mixed.recurring.inputs.occurrences[0].creation,
+        schedule.control_entry
+    );
+    assert_eq!(mixed.drafts.len(), 2);
+    for (i, (step, (name, expected))) in mixed
+        .drafts
+        .iter()
+        .zip([("z-first", first), ("a-second", second)])
+        .enumerate()
+    {
+        let previous = at.0 + 1 + u64::try_from(i).unwrap();
+        assert_eq!(step.source.body.name, name);
+        assert_eq!(step.source.known_at, CommitSeq(previous));
+        assert_eq!(step.batch.recorded_at, CommitSeq(previous + 1));
+        assert_eq!(step.batch.entries.as_slice(), &[expected]);
+    }
+    assert_eq!(scratch.frontier().unwrap(), CommitSeq(at.0 + 3));
+    for entry in mixed.recurring.entries.iter().chain([&first, &second]) {
+        assert!(read_entry(&scratch, entry.vid).unwrap().is_some());
+        assert!(read_entry(&h.db, entry.vid).unwrap().is_none());
+    }
+    assert_eq!(h.db.frontier().unwrap(), at);
+    assert_eq!(h.db.vertices().unwrap(), source_rows);
+}
+
+#[test]
+fn recurring_close_rehearsal_rechecks_draft_limits_after_the_recurring_effect() {
+    let mut h = harness_configured(
+        Vec::new(),
+        Some(TimeZonePolicy::Utc),
+        Some(BalanceLimit {
+            lower: Some(-15_000),
+            upper: None,
+            scope: LimitScope::Lifetime,
+        }),
+    );
+    let definition = spec(&h, "limited-rent", "2026-03-31", "2026-03-31");
+    let schedule = approved(&mut h, definition, &capability());
+    let draft = rehearsal_rent_draft(&mut h, "limited-draft", 3_456);
+    tick_on(&mut h, "2026-03-31");
+    let at = h.db.frontier().unwrap();
+    let rows = h.db.vertices().unwrap();
+    let period = h.march.clone();
+    assert_eq!(
+        rehearse_close(&mut h, &period, at).unwrap().1.entries.len(),
+        1
+    );
+    let target = scratch_target(&h);
+    let ctx = h.ctx();
+    let standalone_reader = Capability::embedded(VId(73), &["read"]).unwrap();
+    let (_, standalone) = h
+        .runtime
+        .block_on(rehearse_draft_into(
+            &mut h.db,
+            target,
+            &ctx,
+            &h.book,
+            &standalone_reader,
+            DraftRehearsalRequest {
+                name: "limited-draft".into(),
+                known_at: at,
+            },
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(standalone.batch.entries, vec![draft]);
+
+    let refusal = mixed_rehearsal(&mut h, at, &["limited-draft"])
+        .err()
+        .expect("the combined effect exceeds availability");
+    assert_eq!(refusal.code, code::AVAILABILITY_LOWER);
+    assert!(
+        refusal
+            .detail
+            .unwrap()
+            .at
+            .contains(&("draft_index", 0u64.into()))
+    );
+    assert!(read_entry(&h.db, draft.vid).unwrap().is_none());
+    assert!(
+        read_entry(&h.db, recurring_occurrence_vid(schedule.schedule, 0))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(h.db.frontier().unwrap(), at);
+    assert_eq!(h.db.vertices().unwrap(), rows);
 }
 
 #[test]

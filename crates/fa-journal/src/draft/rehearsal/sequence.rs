@@ -3,6 +3,7 @@
 //! the older hypothetical database as though that were the authority frontier.
 
 use super::*;
+use crate::recurring::{RecurringCloseRehearsal, rehearse_recurring_close_into};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftSequenceRehearsalRequest {
@@ -26,6 +27,14 @@ pub struct DraftSequenceRehearsal {
     pub steps: Vec<DraftRehearsalStep>,
 }
 
+/// The ordered recurring effects and draft publications on the same replay
+/// of the original prefix. The recurring rehearsal carries their shared map.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecurringDraftRehearsal {
+    pub recurring: RecurringCloseRehearsal,
+    pub drafts: Vec<DraftRehearsalStep>,
+}
+
 fn at_draft(index: usize, name: &str, refusal: Refusal) -> Refusal {
     Refusal {
         message: format!("draft sequence `{name}`: {}", refusal.message),
@@ -33,6 +42,21 @@ fn at_draft(index: usize, name: &str, refusal: Refusal) -> Refusal {
     }
     .at("draft", name)
     .at("draft_index", index)
+}
+
+fn check_sequence(names: &[String]) -> Result<(), Refusal> {
+    if names.len() > fa_model::limits::MAX_CLOSE_RUN_TASKS
+        || names.iter().collect::<BTreeSet<_>>().len() != names.len()
+    {
+        return Err(usage(
+            "a combined rehearsal requires a bounded sequence of distinct drafts",
+            "select each open draft at most once in dependency order",
+        ));
+    }
+    for name in names {
+        check_name(name)?;
+    }
+    Ok(())
 }
 
 /// Rehearse a bounded sequence of distinct open drafts. Each uses its original
@@ -47,24 +71,18 @@ pub async fn rehearse_drafts_into<V: Vfs + Clone>(
     reviewer: &Capability,
     request: DraftSequenceRehearsalRequest,
 ) -> Outcome<(Database<MemVfs>, DraftSequenceRehearsal)> {
-    if request.names.is_empty()
-        || request.names.len() > fa_model::limits::MAX_CLOSE_RUN_TASKS
-        || request.names.iter().collect::<BTreeSet<_>>().len() != request.names.len()
-    {
+    let Some(first_name) = request.names.first() else {
         return Ok(Err(usage(
             "a combined rehearsal requires a bounded nonempty sequence of distinct drafts",
             "select each open draft at most once in dependency order",
         )));
-    }
-    for name in &request.names {
-        if let Err(refusal) = check_name(name) {
-            return Ok(Err(refusal));
-        }
+    };
+    if let Err(refusal) = check_sequence(&request.names) {
+        return Ok(Err(refusal));
     }
     // This existing factory owns and checks the empty target, admits current
     // original-source reads, validates all first-draft history, replays exactly
     // one source prefix and runs the unchanged native atomic posting path.
-    let first_name = &request.names[0];
     let (mut target, first) = match rehearse_draft_into(
         source,
         target,
@@ -89,7 +107,63 @@ pub async fn rehearse_drafts_into<V: Vfs + Clone>(
             batch: first.batch,
         }],
     };
-    for (index, name) in request.names.iter().enumerate().skip(1) {
+    match apply_draft_sequence(source, &mut target, cx, book, &request, 1).await? {
+        Ok(steps) => sequence.steps.extend(steps),
+        Err(refusal) => return Ok(Err(refusal)),
+    }
+    Ok(Ok((target, sequence)))
+}
+
+/// Replay one recorded prefix, post the native occurrences due through the
+/// close period, then apply the named drafts in order. Every draft observes
+/// the recurring entries and all preceding draft effects. The source's
+/// current reader authorizes the original prefix, and the retained planners
+/// authorize their hypothetical effects under the native posting laws.
+pub async fn rehearse_recurring_and_drafts_into<V: Vfs + Clone>(
+    source: &mut Database<V>,
+    target: Database<MemVfs>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    reviewer: &Capability,
+    period: &str,
+    request: DraftSequenceRehearsalRequest,
+) -> Outcome<(Database<MemVfs>, RecurringDraftRehearsal)> {
+    if let Err(refusal) = check_sequence(&request.names) {
+        return Ok(Err(refusal));
+    }
+    let (mut target, recurring) = match rehearse_recurring_close_into(
+        source,
+        target,
+        cx,
+        book,
+        reviewer,
+        period,
+        request.known_at,
+    )
+    .await?
+    {
+        Ok(rehearsed) => rehearsed,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let drafts = match apply_draft_sequence(source, &mut target, cx, book, &request, 0).await? {
+        Ok(steps) => steps,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    Ok(Ok((target, RecurringDraftRehearsal { recurring, drafts })))
+}
+
+/// Both callers own the replay and have already admitted the original
+/// source. They return the target only if every ordered effect succeeds.
+async fn apply_draft_sequence<V: Vfs + Clone>(
+    source: &Database<V>,
+    target: &mut Database<MemVfs>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    request: &DraftSequenceRehearsalRequest,
+    start: usize,
+) -> Outcome<Vec<DraftRehearsalStep>> {
+    let mut steps = Vec::with_capacity(request.names.len() - start);
+    for (index, name) in request.names.iter().enumerate().skip(start) {
         // Original history is validated before looking at a copied draft. A
         // removed/restored source mirror cannot be hidden by scratch filtering.
         let original_request = DraftRehearsalRequest {
@@ -105,7 +179,7 @@ pub async fn rehearse_drafts_into<V: Vfs + Clone>(
             name: name.clone(),
             known_at: before,
         };
-        let (copied_source, copied_view) = match capture(&target, cx, book, &current_request)? {
+        let (copied_source, copied_view) = match capture(target, cx, book, &current_request)? {
             Ok(captured) => captured,
             Err(refusal) => return Ok(Err(at_draft(index, name, refusal))),
         };
@@ -116,15 +190,15 @@ pub async fn rehearse_drafts_into<V: Vfs + Clone>(
                 "combined scratch draft differs from its complete original source",
             ));
         }
-        let batch = match apply_reviewed_draft(&mut target, cx, book, &copied_view, before).await? {
+        let batch = match apply_reviewed_draft(target, cx, book, &copied_view, before).await? {
             Ok(batch) => batch,
             Err(refusal) => return Ok(Err(at_draft(index, name, refusal))),
         };
-        sequence.steps.push(DraftRehearsalStep {
+        steps.push(DraftRehearsalStep {
             source: copied_source,
             view: copied_view,
             batch,
         });
     }
-    Ok(Ok((target, sequence)))
+    Ok(Ok(steps))
 }

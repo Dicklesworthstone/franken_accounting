@@ -1255,6 +1255,21 @@ impl Book {
         ))
     }
 
+    /// Rehearse due recurring entries, apply the named drafts in order in the
+    /// same scratch book, and return the resulting native trial balance.
+    pub fn rehearse_recurring_close_with_drafts(
+        &mut self,
+        capability: &fa_policy::Capability,
+        period: &str,
+        known_at: CommitSeq,
+        draft_names: Vec<String>,
+    ) -> Outcome<crate::recurring::RecurringDraftCloseReport> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.rehearse_recurring_close_with_drafts(&purposes, capability, period, known_at, draft_names)
+        ))
+    }
+
     /// Stop future recurring effects with a journaled cancellation.
     pub fn cancel_recurring(
         &mut self,
