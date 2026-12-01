@@ -86,14 +86,22 @@ fn round_unsigned_ratio(
     } else {
         let twice_r = r.mul(&Int::from_u128(2));
         let cmp = twice_r.cmp(div);
-        let q_odd = q.to_u128().is_some_and(|v| (v & 1) == 1);
+        let q_odd = q
+            .div_rem(&Int::from_u128(2))
+            .is_some_and(|(_, rem2)| !rem2.is_zero());
         match rounding {
             RefRounding::Down => false,
             RefRounding::Up => true,
             RefRounding::Floor => negative,
             RefRounding::Ceiling => !negative,
-            RefRounding::HalfUp => cmp != core::cmp::Ordering::Less,
-            RefRounding::HalfDown => cmp == core::cmp::Ordering::Greater,
+            RefRounding::HalfUp => {
+                cmp == core::cmp::Ordering::Greater
+                    || (cmp == core::cmp::Ordering::Equal && !negative)
+            }
+            RefRounding::HalfDown => {
+                cmp == core::cmp::Ordering::Greater
+                    || (cmp == core::cmp::Ordering::Equal && negative)
+            }
             RefRounding::HalfEven => {
                 cmp == core::cmp::Ordering::Greater || (cmp == core::cmp::Ordering::Equal && q_odd)
             }
@@ -479,5 +487,18 @@ mod tests {
             ),
             Err("overflow".into())
         );
+    }
+
+    #[test]
+    fn half_up_and_half_down_follow_signed_infinity_tie_semantics() {
+        // Registries define HalfUp as ties toward +inf and HalfDown as ties toward -inf.
+        assert_eq!(mul_div_round_int(5, 1, 2, RefRounding::HalfUp), Ok(3));
+        assert_eq!(mul_div_round_int(-5, 1, 2, RefRounding::HalfUp), Ok(-2));
+        assert_eq!(mul_div_round_int(5, 1, 2, RefRounding::HalfDown), Ok(2));
+        assert_eq!(mul_div_round_int(-5, 1, 2, RefRounding::HalfDown), Ok(-3));
+        assert_eq!(mul_div_round_int(5, 1, 2, RefRounding::HalfEven), Ok(2));
+        assert_eq!(mul_div_round_int(-5, 1, 2, RefRounding::HalfEven), Ok(-2));
+        assert_eq!(mul_div_round_int(7, 1, 2, RefRounding::HalfEven), Ok(4));
+        assert_eq!(mul_div_round_int(-7, 1, 2, RefRounding::HalfEven), Ok(-4));
     }
 }
