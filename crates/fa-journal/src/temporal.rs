@@ -48,7 +48,12 @@ impl InstantSelection {
 
 fn day_start_utc_ns(day: fa_time::DateDay) -> u64 {
     const NS_PER_DAY: i128 = 86_400_000_000_000;
-    u64::try_from(i128::from(day.0).saturating_mul(NS_PER_DAY)).unwrap_or(0)
+    let ns = i128::from(day.0).saturating_mul(NS_PER_DAY);
+    if ns <= 0 {
+        0
+    } else {
+        u64::try_from(ns).unwrap_or(u64::MAX)
+    }
 }
 
 fn unavailable(error: InstantResolutionError) -> Refusal {
@@ -246,4 +251,22 @@ pub fn resolve_instant_at<V: asupersync::fs::Vfs + Clone>(
         lower_entry,
         upper_entry,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fa_time::DateDay;
+
+    #[test]
+    fn day_start_utc_ns_clamps_pre_epoch_to_zero_and_far_future_to_u64_max() {
+        assert_eq!(day_start_utc_ns(DateDay(i32::MIN)), 0);
+        assert_eq!(day_start_utc_ns(DateDay(-1)), 0);
+        assert_eq!(day_start_utc_ns(DateDay(0)), 0);
+        assert_eq!(day_start_utc_ns(DateDay(1)), 86_400_000_000_000);
+        // Any date past 2554-07-21 exceeds u64::MAX nanoseconds and must
+        // saturate to u64::MAX rather than wrapping back to 0 (1970-01-01).
+        assert_eq!(day_start_utc_ns(DateDay(300_000)), u64::MAX);
+        assert_eq!(day_start_utc_ns(DateDay(i32::MAX)), u64::MAX);
+    }
 }
