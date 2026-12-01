@@ -202,3 +202,17 @@ fn lot_partitions_pair_reordered_costs_and_plan_only_the_complete_dimension_set(
         fold_lots_from_open_items_with_dimensions(&items, &digests, UnitId(1), &wrong).is_err()
     );
 }
+
+#[test]
+fn lot_fold_refuses_missing_entry_digest_instead_of_synthesizing_zeros() {
+    let items = vec![item(1, 0, 2, 10, vec![]), item(1, 1, 1, 100, vec![])];
+    let present = BTreeMap::from([(VId(1), [7u8; 32])]);
+    let lots = fold_lots_from_open_items(&items, &present, UnitId(1)).unwrap();
+    assert_eq!(lots.len(), 1);
+    assert_eq!(lots[0].entry_digest, [7u8; 32]);
+
+    let empty = BTreeMap::new();
+    let err = fold_lots_from_open_items(&items, &empty, UnitId(1))
+        .expect_err("missing source entry digest must fail closed");
+    assert!(matches!(err, RegisterError::InvalidSelection(_)), "{err:?}");
+}

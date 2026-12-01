@@ -404,7 +404,12 @@ pub fn fold_lots_from_open_items_with_dimensions(
                 cost_legs.len()
             )));
         }
-        let entry_digest = entry_digests.get(&entry_vid).copied().unwrap_or([0u8; 32]);
+        let entry_digest = entry_digests.get(&entry_vid).copied().ok_or_else(|| {
+            RegisterError::InvalidSelection(format!(
+                "lot source entry digest is absent for entry {:032x}",
+                entry_vid.0
+            ))
+        })?;
         for (qty_leg, cost_leg) in qty_legs.into_iter().zip(cost_legs) {
             if qty_leg.side != cost_leg.side {
                 return Err(RegisterError::InvalidSelection(format!(
