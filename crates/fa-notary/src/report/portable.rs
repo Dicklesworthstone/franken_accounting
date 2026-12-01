@@ -258,8 +258,8 @@ fn verify_receipt(
     Ok(receipt)
 }
 
-/// Authenticate a portable `fa:report-bundle:v1` (`major` 1 or 2, `minor` 0 or
-/// 1) against independently trusted Ed25519 public keys, an optional expected
+/// Authenticate a portable `fa:report-bundle:v1` (`major` 1 or 2, `minor` 0 or 1)
+/// against independently trusted Ed25519 public keys, an optional expected
 /// checkpoint anchor, and an optional detached [`ProductionReceipt`].
 pub fn authenticate_report_bundle(
     bundle: &[u8],

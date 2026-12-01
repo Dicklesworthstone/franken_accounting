@@ -25,6 +25,12 @@ const MAX_CODE_BYTES: usize = 64;
 const LEGAL_ENTITY_DIMENSION: u32 = 1;
 const PARTY_DIMENSION: u32 = 12;
 
+type AccountDimensionKey = (u128, u32);
+type DimensionConstraintLists = (Option<Vec<String>>, Vec<String>);
+type DimensionTag = (u32, u128);
+type PrefixAssociation = (u64, [u8; 32], u16, Vec<DimensionTag>);
+type PlanAssociation = (u128, u16, Vec<DimensionTag>);
+
 /// One authenticated dimensional tag verified on a selected Plan leg.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedScenarioDimensionTag {
@@ -101,9 +107,8 @@ pub(super) fn verify(
         ));
     }
     let mut history = dimension::History::default();
-    let mut requirements: BTreeSet<(u128, u32)> = BTreeSet::new();
-    let mut constraints: BTreeMap<(u128, u32), (Option<Vec<String>>, Vec<String>)> =
-        BTreeMap::new();
+    let mut requirements: BTreeSet<AccountDimensionKey> = BTreeSet::new();
+    let mut constraints: BTreeMap<AccountDimensionKey, DimensionConstraintLists> = BTreeMap::new();
     let mut parties: BTreeMap<String, (u128, u128)> = BTreeMap::new();
     let mut party_vids = BTreeSet::new();
     let mut party_by_value_vid: BTreeMap<u128, String> = BTreeMap::new();
@@ -266,7 +271,7 @@ pub(super) fn verify(
 
     // Verify every monetary entry leg in the selected native prefix (<= fork_at)
     // and collect all non-empty prefix dimensional associations.
-    let mut prefix_associations: Vec<(u64, [u8; 32], u16, Vec<(u32, u128)>)> = Vec::new();
+    let mut prefix_associations: Vec<PrefixAssociation> = Vec::new();
     for &index in historical_infos.keys() {
         let envelope = &envelopes[index];
         if envelope.class >= 16 {
@@ -322,12 +327,12 @@ pub(super) fn verify(
             ));
         }
     }
-    prefix_associations.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    prefix_associations.sort_by_key(|a| (a.0, a.1, a.2));
 
     // Verify every selected hypothetical Plan's legs against the exact fork
     // dimension history, effectivity windows, requirements, subledger controls
     // and account value constraints, and collect exact dimensional coordinates.
-    let mut plan_associations: Vec<(u128, u16, Vec<(u32, u128)>)> = Vec::new();
+    let mut plan_associations: Vec<PlanAssociation> = Vec::new();
     let mut plan_dimensions: Vec<VerifiedScenarioPlanLegDimensions> = Vec::new();
     for assumption in assumed {
         if assumption.legs.len() != assumption.leg_dimensions.len() {
