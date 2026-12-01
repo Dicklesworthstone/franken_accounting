@@ -1425,6 +1425,14 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             // earlier cash legs sharing the same EntryRef.
             let mut selected = BTreeMap::new();
             if let Some(ordinal) = proposal.matched_entry_ordinal {
+                let [line_id] = proposal.bank_line_ids.as_slice() else {
+                    return Err(corrupt(
+                        "a one-to-one proposal must name exactly one bank line",
+                    ));
+                };
+                let line = bank_by_id
+                    .get(line_id)
+                    .ok_or_else(|| corrupt("missing source for the selected bank line"))?;
                 let candidate = candidates
                     .get(
                         usize::try_from(ordinal)
@@ -1433,7 +1441,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     .ok_or_else(|| corrupt("missing selected candidate"))?;
                 fa_policy::bank_matching::verify_match_preserves_committed_amounts(
                     &candidate.candidate,
-                    candidate.candidate.amount,
+                    line.amount,
                     &proposal.decision_card,
                 )
                 .map_err(|e| corrupt(e.to_string()))?;
