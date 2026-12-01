@@ -309,17 +309,44 @@ impl FslxSegment {
         }
         let term_count = r.count(MAX_TERMS, "postings")?;
         let mut postings = BTreeMap::new();
+        let mut prev_term: Option<String> = None;
         for _ in 0..term_count {
             let term = r.str(256, "term")?.to_string();
+            if prev_term.as_ref().is_some_and(|prev| prev >= &term) {
+                return Err(r.invalid("FSLX segment terms must be strictly ascending and unique"));
+            }
             let p_count = r.count(MAX_POSTINGS_PER_TERM, "posting_list")?;
+            if p_count == 0 {
+                return Err(r.invalid("FSLX posting list must be non-empty"));
+            }
             let mut list = Vec::with_capacity(p_count);
+            let mut prev_doc_ordinal: Option<u32> = None;
             for _ in 0..p_count {
+                let doc_ordinal = r.u32("doc_ordinal")?;
+                let Some(doc) = docs.get(doc_ordinal as usize) else {
+                    return Err(r.invalid("FSLX posting doc_ordinal out of bounds"));
+                };
+                if prev_doc_ordinal.is_some_and(|prev| prev >= doc_ordinal) {
+                    return Err(r.invalid(
+                        "FSLX posting doc_ordinals must be strictly ascending and unique",
+                    ));
+                }
+                let term_freq = r.u32("term_freq")?;
+                if term_freq == 0 {
+                    return Err(r.invalid("FSLX posting term_freq must be non-zero"));
+                }
+                let first_char_offset = r.u32("first_char_offset")?;
+                if (first_char_offset as usize) > doc.text.len() {
+                    return Err(r.invalid("FSLX posting first_char_offset out of bounds"));
+                }
+                prev_doc_ordinal = Some(doc_ordinal);
                 list.push(FslxPosting {
-                    doc_ordinal: r.u32("doc_ordinal")?,
-                    term_freq: r.u32("term_freq")?,
-                    first_char_offset: r.u32("first_char_offset")?,
+                    doc_ordinal,
+                    term_freq,
+                    first_char_offset,
                 });
             }
+            prev_term = Some(term.clone());
             postings.insert(term, list);
         }
         r.finish()?;
@@ -753,7 +780,7 @@ fn build_snippet(text: &str, first_offset: usize, matched_terms: &[String]) -> S
     let end = text
         .char_indices()
         .map(|(i, _)| i)
-        .find(|&i| i >= (first_offset + 96).min(text.len()))
+        .find(|&i| i >= first_offset.saturating_add(96).min(text.len()))
         .unwrap_or(text.len());
     let window = text[start..end].trim();
     let mut out = String::with_capacity(window.len() + 16);
@@ -940,5 +967,72 @@ mod tests {
 
         // Empty results return empty Vec (exit 0)
         assert!(idx.search("nonexistent_token_xyz987", None).is_empty());
+    }
+
+    #[test]
+    fn fslx_segment_decode_refuses_corrupt_ordinals_duplicate_terms_and_invalid_offsets() {
+        let doc = FslxDocEntry {
+            id: SearchRecordId::Entry(VId(1)),
+            recorded_at: 1,
+            subject_ref: None,
+            token_len: 1,
+            text: "invoice".into(),
+        };
+        let encode_raw = |docs: &[FslxDocEntry], terms: &[(&str, &[(u32, u32, u32)])]| -> Vec<u8> {
+            let mut w = Writer::new();
+            w.fixed(FSLX_SEGMENT_FORMAT)
+                .u64(0)
+                .u64(1)
+                .list(docs, |w, d| {
+                    d.id.write_to(w);
+                    w.u64(d.recorded_at)
+                        .opt(d.subject_ref.as_ref(), |w, subj| {
+                            w.fixed(&subj.0);
+                        })
+                        .u32(d.token_len)
+                        .str(&d.text);
+                })
+                .list(terms, |w, (term, list)| {
+                    w.str(term).list(list, |w, &(ord, tf, off)| {
+                        w.u32(ord).u32(tf).u32(off);
+                    });
+                });
+            w.finish().unwrap()
+        };
+
+        // Valid baseline decodes cleanly.
+        let valid = encode_raw(std::slice::from_ref(&doc), &[("invoice", &[(0, 1, 0)])]);
+        assert!(FslxSegment::decode(&valid).is_ok());
+
+        // Out-of-bounds doc_ordinal must be refused at decode, never panic in search().
+        let oob_ord = encode_raw(std::slice::from_ref(&doc), &[("invoice", &[(1, 1, 0)])]);
+        assert!(FslxSegment::decode(&oob_ord).is_err());
+
+        // Duplicate doc_ordinal in a single term posting list must be refused.
+        let dup_ord = encode_raw(
+            std::slice::from_ref(&doc),
+            &[("invoice", &[(0, 1, 0), (0, 1, 0)])],
+        );
+        assert!(FslxSegment::decode(&dup_ord).is_err());
+
+        // Out-of-order / duplicate terms must be refused (canonical BTreeMap order).
+        let dup_term = encode_raw(
+            std::slice::from_ref(&doc),
+            &[("invoice", &[(0, 1, 0)]), ("invoice", &[(0, 1, 0)])],
+        );
+        assert!(FslxSegment::decode(&dup_term).is_err());
+        let unsorted_term = encode_raw(
+            std::slice::from_ref(&doc),
+            &[("zeta", &[(0, 1, 0)]), ("alpha", &[(0, 1, 0)])],
+        );
+        assert!(FslxSegment::decode(&unsorted_term).is_err());
+
+        // Zero term_freq, empty posting list, or offset past document length must be refused.
+        let zero_tf = encode_raw(std::slice::from_ref(&doc), &[("invoice", &[(0, 0, 0)])]);
+        assert!(FslxSegment::decode(&zero_tf).is_err());
+        let empty_list = encode_raw(std::slice::from_ref(&doc), &[("invoice", &[])]);
+        assert!(FslxSegment::decode(&empty_list).is_err());
+        let oob_off = encode_raw(std::slice::from_ref(&doc), &[("invoice", &[(0, 1, 99)])]);
+        assert!(FslxSegment::decode(&oob_off).is_err());
     }
 }
