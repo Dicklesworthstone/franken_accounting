@@ -373,6 +373,41 @@ fn deny_list_entry_in_clear_is_refused() {
 }
 
 #[test]
+fn ok_source_requires_retrieved_sha256() {
+    let digest = SOURCES
+        .lines()
+        .find(|line| line.starts_with("sha256 = \"cd6a4daf"))
+        .unwrap();
+    let mut files = edited(SOURCES_FILE, digest, "sha256 = \"\"");
+    let line = row_line(text_of(&files, SOURCES_FILE), "source", 1);
+    let error = refused(
+        load_files("worldcom", &files, CASE_EXTENSIONS),
+        SOURCES_FILE,
+        LoadErrorKind::NotSha256Hex,
+        line,
+    );
+    assert_eq!(error.row.as_deref(), Some("SRC-WC-401"));
+
+    let (_, sources) = files
+        .iter_mut()
+        .find(|(file, _)| *file == SOURCES_FILE)
+        .unwrap();
+    *sources = sources.replacen(
+        "status = \"OK\"\nfiled_on = \"2001-03-30\"",
+        "status = \"BLOCKED\"\nstatus_reason = \"fixture source unavailable\"\nfiled_on = \"2001-03-30\"",
+        1,
+    );
+    let case = load_files("worldcom", &files, CASE_EXTENSIONS).unwrap();
+    let blocked = case
+        .sources
+        .iter()
+        .find(|source| source.id == "SRC-WC-401")
+        .unwrap();
+    assert_eq!(blocked.status, SourceStatus::Blocked);
+    assert!(blocked.sha256.is_empty());
+}
+
+#[test]
 fn receipt_missing_a_binding_boolean_is_refused() {
     let mut files = pilot();
     files[3].1 = files[3].1.replacen("scope_ok = true\n", "", 1);

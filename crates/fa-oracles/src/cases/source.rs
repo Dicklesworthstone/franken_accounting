@@ -215,7 +215,7 @@ pub(crate) fn parse_rows(
                 anchor_scheme.push(k);
             }
         }
-        if !sha256.is_empty() && !is_sha256_hex(&sha256) {
+        if (status == SourceStatus::Ok || !sha256.is_empty()) && !is_sha256_hex(&sha256) {
             errs.push(r.err(
                 LoadErrorKind::NotSha256Hex,
                 "`sha256` must be 64 lower-case hex characters",
