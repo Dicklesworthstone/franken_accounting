@@ -204,7 +204,18 @@ pub fn write_beancount(journal: &FormatJournal) -> Result<String, FormatError> {
             ));
         }
         if !acct.roles.is_empty() {
-            out.push_str(&format!("  fa_roles_v1: \"{}\"\n", acct.roles.join(",")));
+            for role in &acct.roles {
+                if role.is_empty() || role.contains(',') || role.chars().any(char::is_control) {
+                    return Err(FormatError::Parse {
+                        format: "beancount_v3",
+                        detail: format!("invalid account role {role:?} on account {}", acct.code),
+                    });
+                }
+            }
+            out.push_str(&format!(
+                "  fa_roles_v1: \"{}\"\n",
+                escape_quotes(&acct.roles.join(","))
+            ));
         }
     }
     out.push('\n');
@@ -668,7 +679,13 @@ pub fn read_beancount(text: &str, units: &UnitCatalog) -> Result<FormatJournal, 
                     let (side, mag) = if signed > 0 {
                         (Side::Debit, signed)
                     } else {
-                        (Side::Credit, -signed)
+                        (
+                            Side::Credit,
+                            signed.checked_neg().ok_or_else(|| FormatError::Overflow {
+                                format: FMT,
+                                detail: format!("posting magnitude overflow for account {acct_code}"),
+                            })?,
+                        )
                     };
                     legs.push(FormatLeg {
                         account_code: acct_code,
@@ -776,6 +793,17 @@ pub fn write_hledger(journal: &FormatJournal) -> Result<String, FormatError> {
                 format: "hledger_journal",
                 detail: format!("duplicate account code {:?} in the chart", acct.code),
             });
+        }
+        for role in &acct.roles {
+            if role.is_empty()
+                || role.contains([',', ';'])
+                || role.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(FormatError::Parse {
+                    format: "hledger_journal",
+                    detail: format!("invalid account role {role:?} on account {}", acct.code),
+                });
+            }
         }
         let hl_acct = to_beancount_account_name(acct.account_type, &acct.code);
         names.declare("hledger_journal", &hl_acct, &acct.code)?;
@@ -1020,7 +1048,13 @@ pub fn read_hledger(text: &str, units: &UnitCatalog) -> Result<FormatJournal, Fo
                 let (side, mag) = if signed > 0 {
                     (Side::Debit, signed)
                 } else {
-                    (Side::Credit, -signed)
+                    (
+                        Side::Credit,
+                        signed.checked_neg().ok_or_else(|| FormatError::Overflow {
+                            format: FMT,
+                            detail: format!("posting magnitude overflow for account {acct_code}"),
+                        })?,
+                    )
                 };
                 legs.push(FormatLeg {
                     account_code: acct_code,
@@ -1152,4 +1186,89 @@ fn decode_text_hex(format: &'static str, text: &str) -> Result<String, FormatErr
 
 fn unquote(format: &'static str, text: &str) -> Result<String, FormatError> {
     text::unquote(text).map_err(|detail| FormatError::Parse { format, detail })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beancount_and_hledger_readers_refuse_i128_min_posting_without_panicking() {
+        let units = UnitCatalog::embedded().unwrap();
+        // i128::MIN at scale 2 is -1701411834604692317316873037158841057.28.
+        let bc = "\
+; fa_book_name: edge
+; fa_base_unit: USD@2
+; fa_effective_through: 2026-01-31
+; fa_known_at_seq: 1
+; fa_content_digest: 0000000000000000000000000000000000000000000000000000000000000000
+; fa_certificate_digest: 0000000000000000000000000000000000000000000000000000000000000000
+2026-01-01 open Assets:A1000
+  fa_code: \"1000\"
+  fa_name: \"Cash\"
+  fa_type: \"Asset\"
+2026-01-10 * \"overflow\"
+  Assets:A1000  -1701411834604692317316873037158841057.28 USD
+";
+        assert!(matches!(
+            read_beancount(bc, &units),
+            Err(FormatError::ExactDecimal {
+                format: "beancount_v3",
+                ..
+            } | FormatError::Overflow {
+                format: "beancount_v3",
+                ..
+            })
+        ));
+
+        let hl = "\
+account Assets:A1000  ; fa_code:1000 fa_type:Asset fa_name:Cash
+2026-01-10 * overflow
+    Assets:A1000    -1701411834604692317316873037158841057.28 USD
+";
+        assert!(matches!(
+            read_hledger(hl, &units),
+            Err(FormatError::ExactDecimal {
+                format: "hledger_journal",
+                ..
+            } | FormatError::Overflow {
+                format: "hledger_journal",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn beancount_and_hledger_writers_refuse_malformed_account_roles() {
+        let base_journal = |role: &str| {
+            let mut j = FormatJournal::new(
+                "roles-test",
+                "USD",
+                2,
+                DateDay::from_ymd(2026, 1, 31).unwrap(),
+                1,
+                vec![FormatAccount {
+                    code: "3100".into(),
+                    name: "NCI".into(),
+                    account_type: AccountType::EQUITY,
+                    normal_side: Side::Credit,
+                    roles: Vec::new(),
+                }],
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+            j.accounts[0].roles.push(role.to_owned());
+            j
+        };
+        for bad in ["", "a,b", "a\nb"] {
+            let j = base_journal(bad);
+            assert!(write_beancount(&j).is_err(), "beancount admitted {bad:?}");
+            assert!(write_hledger(&j).is_err(), "hledger admitted {bad:?}");
+        }
+        for bad_hl in ["a b", "a;b"] {
+            let j = base_journal(bad_hl);
+            assert!(write_hledger(&j).is_err(), "hledger admitted {bad_hl:?}");
+        }
+    }
 }

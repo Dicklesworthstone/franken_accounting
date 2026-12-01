@@ -151,7 +151,9 @@ fn escape_toml(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c if u32::from(c) < 0x20 || c == '\x7f' => {
+                out.push_str(&format!("\\u{:04x}", u32::from(c)))
+            }
             c => out.push(c),
         }
     }
@@ -166,7 +168,7 @@ mod tests {
     fn conformance_toml_and_markdown_escape_control_and_table_delimiters() {
         let matrix = ConformanceMatrix {
             schema_version: 1,
-            oracle: "oracle\nline2".into(),
+            oracle: "oracle\nline2\x7f".into(),
             proof_class: "differential".into(),
             no_claim_boundary: "bound \"quoted\"\tvalue".into(),
             notes: String::new(),
@@ -179,6 +181,7 @@ mod tests {
             }],
         };
         let toml_text = matrix.to_toml();
+        assert!(toml_text.contains("\\u007f"), "{toml_text}");
         assert!(fa_registry::toml::parse(&toml_text).is_ok(), "{toml_text}");
         let md = matrix.to_markdown("Test");
         let row_line = md.lines().find(|l| l.starts_with("| `fx")).unwrap();

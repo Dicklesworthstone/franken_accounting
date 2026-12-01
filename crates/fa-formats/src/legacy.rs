@@ -595,15 +595,40 @@ impl LegacyColumnMap {
 }
 
 fn unquote_toml_str(format: &'static str, line_no: usize, s: &str) -> Result<String, FormatError> {
-    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
-        Ok(s[1..s.len() - 1].replace("\\\"", "\""))
+    let invalid = || FormatError::Parse {
+        format,
+        detail: format!("line {line_no}: invalid string literal {s:?}"),
+    };
+    if let Some(rest) = s.strip_prefix('"') {
+        let mut out = String::with_capacity(rest.len());
+        let mut chars = rest.chars();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => return Err(invalid()),
+                },
+                '"' => {
+                    closed = true;
+                    break;
+                }
+                other => out.push(other),
+            }
+        }
+        if !closed || chars.next().is_some() {
+            return Err(invalid());
+        }
+        Ok(out)
     } else if !s.contains(' ') && !s.contains('"') {
         Ok(s.to_owned())
     } else {
-        Err(FormatError::Parse {
-            format,
-            detail: format!("line {line_no}: invalid string literal {s:?}"),
-        })
+        Err(invalid())
     }
 }
 
@@ -2923,7 +2948,27 @@ fn beancount_posting(
                     "`{number}` is an arithmetic amount; write it as one decimal"
                 )));
             }
-            let signed = parse_exact_decimal(FMT, &number.replace(',', ""), scale)?;
+            let (negative, unsigned) = match number.as_bytes().first() {
+                Some(b'-') => (true, &number[1..]),
+                Some(b'+') => (false, &number[1..]),
+                _ => (false, number),
+            };
+            if unsigned.is_empty() || unsigned.contains(['+', '-']) {
+                return Err(refuse(format!(
+                    "`{number}` is an arithmetic amount; write it as one decimal"
+                )));
+            }
+            let plain = hledger_number(unsigned, false).ok_or_else(|| {
+                refuse(format!(
+                    "`{number}`: invalid digit groups or decimal mark; Beancount requires `.` decimal and 3-digit `,` groups"
+                ))
+            })?;
+            let signed_plain = if negative {
+                format!("-{plain}")
+            } else {
+                plain
+            };
+            let signed = parse_exact_decimal(FMT, &signed_plain, scale)?;
             let (side, mantissa) = match signed.cmp(&0) {
                 std::cmp::Ordering::Equal => return Ok(()),
                 std::cmp::Ordering::Greater => (Side::Debit, signed),
@@ -5141,6 +5186,19 @@ poptag #migration
             ),
             (ledger.replace("40.25 USD\n  Assets", "(40 + 0.25) USD\n  Assets"), "not `account amount unit`"),
             (ledger.replace("-40.25 USD", "-40*1 USD"), "arithmetic amount"),
+            (ledger.replace("-40.25 USD", "40-1 USD"), "arithmetic amount"),
+            (
+                ledger.replace("1,000.00 USD", "10,50 USD"),
+                "invalid digit groups or decimal mark",
+            ),
+            (
+                ledger.replace("1,000.00 USD", "1,5 USD"),
+                "invalid digit groups or decimal mark",
+            ),
+            (
+                ledger.replace("1,000.00 USD", "1.00,50 USD"),
+                "invalid digit groups or decimal mark",
+            ),
             (ledger.replace("2025-12-20 balance", "2025-12-20 frobnicate"), "unsupported directive"),
             (ledger.replace("\"Fuel and a sale\"", "\"Fuel and a sale"), "unterminated string"),
             (ledger.replace("-40.25 USD", "-40.20 USD"), "unbalanced"),
@@ -6145,6 +6203,19 @@ SAP-501,12/11/2025,2025-11-12T20:00:00Z,0000800000,-1900.25,Year-end AR billing,
                     Err(FormatError::Parse { .. })
                 ),
                 "hledger must refuse double-signed amount {bad_amt:?} with Parse error"
+            );
+        }
+
+        // 4. LegacyColumnMap::parse_toml must reject unterminated escaped quotes
+        //    and unescaped interior quotes, while preserving escaped backslashes.
+        let escaped_bs = unquote_toml_str("test.toml", 1, r#""dir\\""#).unwrap();
+        assert_eq!(escaped_bs, r"dir\");
+        let escaped_q = unquote_toml_str("test.toml", 1, r#""col\"name""#).unwrap();
+        assert_eq!(escaped_q, r#"col"name"#);
+        for bad_lit in [r#""unterminated\""#, r#""a" "b""#, r#""trailing"x"#] {
+            assert!(
+                unquote_toml_str("test.toml", 1, bad_lit).is_err(),
+                "unquote_toml_str admitted malformed literal {bad_lit}"
             );
         }
     }

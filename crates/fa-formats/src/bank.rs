@@ -970,7 +970,13 @@ fn parse_bai2_legacy(text: &str, units: &UnitCatalog) -> Result<BankStatementExt
                 let booking_date = parse_date_iso(FMT, fields[3])?;
                 let reference = fields[4].to_owned();
                 let counterparty = fields.get(5).copied().unwrap_or("").to_owned();
-                let ordinal = (lines.len() as u32) + 1;
+                let ordinal = u32::try_from(lines.len())
+                    .ok()
+                    .and_then(|count| count.checked_add(1))
+                    .ok_or_else(|| FormatError::Overflow {
+                        format: FMT,
+                        detail: "BAI2 line ordinal overflow".to_owned(),
+                    })?;
                 let amount = Amount::new(unit_id, mantissa);
                 let line_digest = compute_bank_line_digest(
                     &instrument_id,
@@ -1378,10 +1384,10 @@ fn bai2_funds(fields: &[String], next: &mut usize) -> Result<Option<DateDay>, Fo
     let funds = fields.get(*next).map_or("", |s| s.trim());
     *next += 1;
     let extra = |next: &mut usize, n: usize| -> Result<(), FormatError> {
-        if fields.len() < *next + n {
+        let Some(end) = next.checked_add(n).filter(|&end| end <= fields.len()) else {
             return Err(camt_error(FMT, "BAI2 funds type ends before its fields"));
-        }
-        *next += n;
+        };
+        *next = end;
         Ok(())
     };
     match funds {
@@ -1392,10 +1398,11 @@ fn bai2_funds(fields: &[String], next: &mut usize) -> Result<Option<DateDay>, Fo
             Ok(Some(date))
         }
         "S" => {
-            for k in 0..3 {
-                bai2_amount(fields.get(*next + k).map_or("", |s| s.trim()), true)?;
-            }
+            let start = *next;
             extra(next, 3)?;
+            for k in 0..3 {
+                bai2_amount(fields[start + k].trim(), true)?;
+            }
             Ok(None)
         }
         "D" => {
@@ -1404,10 +1411,14 @@ fn bai2_funds(fields: &[String], next: &mut usize) -> Result<Option<DateDay>, Fo
                 .and_then(|s| s.trim().parse().ok())
                 .ok_or_else(|| camt_error(FMT, "BAI2 funds type D needs a distribution count"))?;
             extra(next, 1)?;
+            let pair_fields = count
+                .checked_mul(2)
+                .ok_or_else(|| camt_error(FMT, "BAI2 funds type ends before its fields"))?;
+            let start = *next;
+            extra(next, pair_fields)?;
             for k in 0..count {
-                bai2_amount(fields.get(*next + 2 * k + 1).map_or("", |s| s.trim()), true)?;
+                bai2_amount(fields[start + 2 * k + 1].trim(), true)?;
             }
-            extra(next, 2 * count)?;
             Ok(None)
         }
         other => Err(camt_error(
@@ -1721,7 +1732,13 @@ pub fn parse_bank_csv(csv: &str, units: &UnitCatalog) -> Result<BankStatementExt
         }
         let counterparty = fields[10].to_owned();
         let reference = fields[11].to_owned();
-        let ordinal = (idx as u32) + 1;
+        let ordinal = u32::try_from(idx)
+            .ok()
+            .and_then(|count| count.checked_add(1))
+            .ok_or_else(|| FormatError::Overflow {
+                format: FMT,
+                detail: "bank CSV line ordinal overflow".to_owned(),
+            })?;
         let amount = Amount::new(unit_id, mantissa);
         let line_digest = compute_bank_line_digest(
             &instrument_id,
@@ -1978,7 +1995,13 @@ fn parse_mt940_legacy(
             let mantissa = parse_exact_decimal(FMT, parts[2], unit_scale)?;
             let reference = parts[3].to_owned();
             let counterparty = parts.get(4).copied().unwrap_or("").to_owned();
-            let ordinal = (lines.len() as u32) + 1;
+            let ordinal = u32::try_from(lines.len())
+                .ok()
+                .and_then(|count| count.checked_add(1))
+                .ok_or_else(|| FormatError::Overflow {
+                    format: FMT,
+                    detail: "MT940 line ordinal overflow".to_owned(),
+                })?;
             let amount = Amount::new(unit_id, mantissa);
             let line_digest = compute_bank_line_digest(
                 &instrument_id,
@@ -3671,6 +3694,14 @@ Invoice 100
             (
                 "value date",
                 STANDARD_BAI2.replace(",V,260305,", ",V,261305,"),
+            ),
+            (
+                "distribution count overflow u64 max",
+                STANDARD_BAI2.replace(",V,260305,,", ",D,18446744073709551615,0,0,"),
+            ),
+            (
+                "distribution count overflow half usize",
+                STANDARD_BAI2.replace(",V,260305,,", ",D,9223372036854775808,0,0,"),
             ),
             ("closing ledger", STANDARD_BAI2.replace("015,12500,,,", "")),
             (
