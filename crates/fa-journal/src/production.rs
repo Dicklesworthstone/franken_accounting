@@ -270,7 +270,9 @@ pub struct BatesRange {
 impl BatesRange {
     #[must_use]
     pub fn pages(&self) -> u64 {
-        self.end - self.start + 1
+        self.end
+            .checked_sub(self.start)
+            .map_or(0, |span| span.saturating_add(1))
     }
 
     fn encode(&self, w: &mut Writer) {
@@ -1799,6 +1801,24 @@ mod tests {
         let bytes = record.canonical_bytes().unwrap();
         assert_eq!(BatesRecord::decode(&bytes).unwrap(), record);
         assert_eq!(range.pages(), 3);
+        assert_eq!(
+            BatesRange {
+                start: 8,
+                end: 5,
+                ..range.clone()
+            }
+            .pages(),
+            0
+        );
+        assert_eq!(
+            BatesRange {
+                start: 0,
+                end: u64::MAX,
+                ..range.clone()
+            }
+            .pages(),
+            u64::MAX
+        );
         for end in 0..bytes.len() {
             assert!(BatesRecord::decode(&bytes[..end]).is_err(), "{end}");
         }
