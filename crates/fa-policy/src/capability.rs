@@ -456,7 +456,7 @@ impl ProfileTemplate {
                 "known_at" => cap.known_at_pin().is_some(),
                 "branch" => cap.branch().is_some(),
                 "requires_dry_run" => cap.requires_dry_run(),
-                _ => true,
+                _ => false,
             };
             if !present {
                 return Err(CapabilityError::MissingTemplateCaveat {

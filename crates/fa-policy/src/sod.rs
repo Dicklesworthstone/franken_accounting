@@ -688,12 +688,12 @@ impl CachedJudgment {
 }
 
 /// Judgment cache tracking cached plan judgments and commit-stream mutation
-/// events `(CommitSeq, mutated_keys, security_policy_epoch)` to issue
+/// events `(CommitSeq, mutated_keys, observed_policy_epochs)` to issue
 /// range-emptiness witnesses or `PlanInvalidated` refusals.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JudgmentCache {
     judgments: BTreeMap<Id128, CachedJudgment>,
-    commits: BTreeMap<CommitSeq, (BTreeSet<[u8; 32]>, u64)>,
+    commits: BTreeMap<CommitSeq, (BTreeSet<[u8; 32]>, BTreeSet<u64>)>,
 }
 
 impl JudgmentCache {
@@ -708,8 +708,9 @@ impl JudgmentCache {
     }
 
     /// Record the mutated state keys and active `security_policy_epoch` at `seq`.
-    /// Repeated calls for the same `seq` union `mutated_keys` so earlier
-    /// watched-key mutations at that commit are never silently overwritten.
+    /// Repeated calls for the same `seq` union `mutated_keys` and observed epochs
+    /// so earlier watched-key mutations or epoch transitions at that commit are
+    /// never silently overwritten.
     pub fn record_commit(
         &mut self,
         seq: CommitSeq,
@@ -717,13 +718,15 @@ impl JudgmentCache {
         security_policy_epoch: u64,
     ) {
         match self.commits.get_mut(&seq) {
-            Some((existing_keys, existing_epoch)) => {
+            Some((existing_keys, existing_epochs)) => {
                 existing_keys.extend(mutated_keys);
-                *existing_epoch = security_policy_epoch;
+                existing_epochs.insert(security_policy_epoch);
             }
             None => {
-                self.commits
-                    .insert(seq, (mutated_keys, security_policy_epoch));
+                self.commits.insert(
+                    seq,
+                    (mutated_keys, BTreeSet::from([security_policy_epoch])),
+                );
             }
         }
     }
@@ -753,12 +756,12 @@ impl JudgmentCache {
                 current_epoch,
             });
         }
-        for (&seq, (mutated, epoch)) in &self.commits {
+        for (&seq, (mutated, epochs)) in &self.commits {
             if seq > j.planned_at && seq <= commit_at {
-                if *epoch != j.security_policy_epoch {
+                if let Some(&epoch) = epochs.iter().find(|&&e| e != j.security_policy_epoch) {
                     return Err(PermitDenial::EpochMismatch {
                         permit_epoch: j.security_policy_epoch,
-                        current_epoch: *epoch,
+                        current_epoch: epoch,
                     });
                 }
                 if let Some(&key) = j.watched_keys.intersection(mutated).next() {
@@ -892,6 +895,12 @@ impl SingleUsePermit {
     ) -> Result<Result<Self, PermitDenial>, CapabilityError> {
         if cap.profile() == Profile::Agent && op != Op::Read && op != Op::Verify {
             return Ok(Err(PermitDenial::Policy(Denial::AgentOnTrunk)));
+        }
+        if op != Op::Read
+            && op != Op::Verify
+            && let Err(d) = crate::admit::reach_recorded(cap, crate::admit::Observes::Head)
+        {
+            return Ok(Err(PermitDenial::Policy(d)));
         }
         if let Err(d) = require(cap, op, "issuing a one-shot permit") {
             return Ok(Err(PermitDenial::Policy(d)));
@@ -1965,6 +1974,30 @@ mod tests {
             })
         );
         assert_eq!(gate.is_consumed(&permit.digest()), None);
+
+        // Refusal 6: a second record_commit on the same seq cannot erase an earlier epoch transition.
+        let mut epoch_cache = cache.clone();
+        epoch_cache.record_commit(CommitSeq(12), BTreeSet::from([unwatched]), 4);
+        epoch_cache.record_commit(CommitSeq(12), BTreeSet::from([unwatched]), 3);
+        assert_eq!(
+            gate.consume(&permit, &base_target, &epoch_cache),
+            Err(PermitDenial::EpochMismatch {
+                permit_epoch: 3,
+                current_epoch: 4,
+            })
+        );
+        assert_eq!(gate.is_consumed(&permit.digest()), None);
+
+        // Refusal 7: a known_at-pinned capability cannot obtain a write permit.
+        let pinned_cap = cap.clone().known_at_most(CommitSeq(15));
+        assert!(matches!(
+            SingleUsePermit::issue(&pinned_cap, Id128([3; 16]), Op::Post, &judgment, CommitSeq(15))
+                .unwrap(),
+            Err(PermitDenial::Policy(Denial::OutOfScope {
+                caveat: "known_at",
+                ..
+            }))
+        ));
 
         // Positive control: matching cached judgment with commit_at >= issued_at consumes cleanly.
         let closure = gate.consume(&permit, &base_target, &cache).unwrap();

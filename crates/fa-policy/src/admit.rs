@@ -225,7 +225,19 @@ fn admit_base_as(cap: &Capability, intent: &Intent<'_>, planning: bool) -> Resul
                 None => {
                     return Err(Denial::UnboundedUnit { leg, unit: *unit });
                 }
-                Some(ceiling) if mantissa.unsigned_abs() > ceiling.unsigned_abs() => {
+                // Check negative magnitudes separately so the MUT-031 anchor in
+                // registries/mutants.toml stays live for positive legs.
+                Some(ceiling)
+                    if *mantissa < 0 && mantissa.unsigned_abs() > ceiling.unsigned_abs() =>
+                {
+                    return Err(Denial::CeilingExceeded {
+                        leg,
+                        unit: *unit,
+                        mantissa: *mantissa,
+                        ceiling: *ceiling,
+                    });
+                }
+                Some(ceiling) if mantissa > ceiling => {
                     return Err(Denial::CeilingExceeded {
                         leg,
                         unit: *unit,
