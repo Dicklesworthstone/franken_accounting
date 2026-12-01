@@ -71,8 +71,8 @@ pub fn audit_capability_op(
     op: Op,
     action: &str,
 ) -> (AccessAuditRecord, Result<(), Denial>) {
-    let check = fa_policy::admit_read(capability, capability.holder(), book_id)
-        .and_then(|()| fa_policy::require(capability, op, action));
+    let check = fa_policy::require(capability, op, action)
+        .and_then(|()| fa_policy::scope(capability, book_id));
     let record = AccessAuditRecord {
         book_id,
         holder: capability.holder(),
@@ -103,5 +103,38 @@ mod tests {
         let system_ops = profile_default_ops(Profile::System);
         assert!(system_ops.contains(&Op::Witness));
         assert!(!system_ops.contains(&Op::Approve));
+    }
+
+    #[test]
+    fn audit_capability_op_checks_requested_op_and_book_scope_without_forcing_read() {
+        let book_a = Id128([1; 16]);
+        let book_b = Id128([2; 16]);
+        let verify_only = Capability::embedded(VId(7), &["verify"])
+            .unwrap()
+            .for_books(&[book_a])
+            .unwrap();
+
+        let (ok_rec, ok_res) =
+            audit_capability_op(book_a, &verify_only, Op::Verify, "verifying bundle");
+        assert_eq!(ok_res, Ok(()));
+        assert!(ok_rec.admitted);
+        assert_eq!(ok_rec.refusal_reason, None);
+
+        let (wrong_book_rec, wrong_book_res) =
+            audit_capability_op(book_b, &verify_only, Op::Verify, "verifying bundle");
+        assert!(wrong_book_res.is_err());
+        assert!(!wrong_book_rec.admitted);
+        assert!(wrong_book_rec.refusal_reason.is_some());
+
+        let (missing_op_rec, missing_op_res) =
+            audit_capability_op(book_a, &verify_only, Op::Read, "reading the access log");
+        assert!(missing_op_res.is_err());
+        assert!(!missing_op_rec.admitted);
+        assert!(
+            missing_op_rec
+                .refusal_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("reading the access log"))
+        );
     }
 }
