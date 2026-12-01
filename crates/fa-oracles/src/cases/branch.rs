@@ -1013,8 +1013,9 @@ fn leg_cells(
         .and_then(|u| u.into_iter().find(|u| u.code == first.unit))
         .map(|u| u.scale)
         .ok_or_else(|| format!("`{}` is not a registered unit", first.unit))?;
-    let modulus = 10i128
-        .checked_pow(power + u32::from(scale))
+    let modulus = power
+        .checked_add(u32::from(scale))
+        .and_then(|e| 10i128.checked_pow(e))
         .ok_or_else(|| format!("10^{power} units at scale {scale} overflows"))?;
     let mut total = 0i128;
     for l in &legs {

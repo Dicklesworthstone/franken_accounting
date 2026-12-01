@@ -248,6 +248,9 @@ pub fn legs_of(book: &super::book::BookVariant, subject: &str) -> Result<Vec<Rel
             })?;
             let minor = super::amount::parse_amount(&l.amount_literal, scale)
                 .map_err(|e| format!("leg {}#{}: {e:?}", l.intent, l.ordinal))?;
+            let magnitude = minor
+                .checked_abs()
+                .ok_or_else(|| format!("leg {}#{}: magnitude overflows i128", l.intent, l.ordinal))?;
             Ok(RelLeg {
                 ordinal: l.ordinal,
                 account: l.account.clone(),
@@ -259,7 +262,7 @@ pub fn legs_of(book: &super::book::BookVariant, subject: &str) -> Result<Vec<Rel
                     .filter(|r| !r.is_empty()),
                 debit: l.side == "Dr",
                 unit: l.unit.clone(),
-                magnitude: minor.abs(),
+                magnitude,
             })
         })
         .collect()

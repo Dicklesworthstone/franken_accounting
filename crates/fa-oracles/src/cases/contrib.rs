@@ -124,12 +124,25 @@ pub fn cross_check(publications: &[Publication], contributions: &[Contribution])
     nets.retain(|_, net| *net != 0);
     let mut traced = BTreeSet::new();
     for p in publications {
-        let listed: Vec<&str> = p
-            .entries
-            .iter()
-            .map(String::as_str)
-            .filter(|e| nets.contains_key(e))
-            .collect();
+        let mut seen_in_pub = BTreeSet::new();
+        let mut listed = Vec::new();
+        for e in &p.entries {
+            let entry = e.as_str();
+            if !seen_in_pub.insert(entry) {
+                return ContribVerdict::disagree(format!(
+                    "publication at {} lists entry {entry} more than once",
+                    p.recorded_at
+                ));
+            }
+            if nets.contains_key(entry) {
+                if !traced.insert(entry) {
+                    return ContribVerdict::disagree(format!(
+                        "explained entry {entry} appears in more than one publication"
+                    ));
+                }
+                listed.push(entry);
+            }
+        }
         let explained = listed
             .iter()
             .try_fold(0_i128, |acc, e| acc.checked_add(nets[e]));
@@ -141,7 +154,6 @@ pub fn cross_check(publications: &[Publication], contributions: &[Contribution])
                 explained.map_or_else(|| "an overflow".to_string(), |x| x.to_string())
             ));
         }
-        traced.extend(listed);
     }
     match nets.keys().find(|e| !traced.contains(*e)) {
         Some(e) => ContribVerdict::disagree(format!("explained entry {e} is in no publication")),
@@ -343,8 +355,14 @@ pub fn union(
     excluded: &[String],
     posted_by: &BTreeMap<String, String>,
 ) -> Result<Union, String> {
-    if let Some(e) = explained.iter().find(|e| !periods.contains(&e.period)) {
-        return Err(format!("explanation of {} outside the fold", e.period));
+    let mut seen_periods = BTreeSet::new();
+    for e in explained {
+        if !periods.contains(&e.period) {
+            return Err(format!("explanation of {} outside the fold", e.period));
+        }
+        if !seen_periods.insert(e.period.as_str()) {
+            return Err(format!("duplicate explanation of {}", e.period));
+        }
     }
     let mut out = Union::default();
     for period in periods {
@@ -967,6 +985,31 @@ mod tests {
                 p(7, &["d"], -10_000)
             ]),
             "publication at 6 changes the line by 500 and its explained entries by 0"
+        );
+        assert_eq!(
+            disagreeing(&[p(5, &["a", "a"], 200_000), p(7, &["d"], -10_000)]),
+            "publication at 5 lists entry a more than once"
+        );
+        assert_eq!(
+            disagreeing(&[
+                p(5, &["a"], 100_000),
+                p(6, &["a"], 100_000),
+                p(7, &["d"], -10_000)
+            ]),
+            "explained entry a appears in more than one publication"
+        );
+        assert_eq!(
+            union(
+                "1100",
+                &["2026Q1".to_string()],
+                &[
+                    explanation("2026Q1", 100_000, vec![leg("a", "Original", 100_000)]),
+                    explanation("2026Q1", 0, vec![]),
+                ],
+                &[],
+                &posted_by(&[("a", "A-1")]),
+            ),
+            Err("duplicate explanation of 2026Q1".to_string())
         );
         assert_eq!(
             ContribVerdict::Disagree {

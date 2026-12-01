@@ -118,7 +118,15 @@ pub fn net(rows: &[Json], unit: &str, scale: u8) -> Result<i128, String> {
 
 /// Exact decimal text without trailing zeros (`500`, `0.5`) at `scale`.
 fn minor_units(text: &str, scale: u8) -> Result<i128, String> {
-    let (whole, frac) = text.split_once('.').unwrap_or((text, ""));
+    let (whole, frac) = match text.split_once('.') {
+        Some((w, f)) => {
+            if f.is_empty() {
+                return Err(format!("`{text}` has a trailing decimal point"));
+            }
+            (w, f)
+        }
+        None => (text, ""),
+    };
     if frac.len() > usize::from(scale) {
         return Err(format!("`{text}` is finer than the unit's scale {scale}"));
     }
@@ -201,6 +209,8 @@ mod tests {
         assert_eq!(net(&r, "EUR", 2), Ok(700));
         assert_eq!(net(&r, "GBP", 2), Ok(0));
         assert!(net(&rows(r#"[["USD",0,"1.005"]]"#), "USD", 2).is_err());
+        assert!(net(&rows(r#"[["USD",0,"1."]]"#), "USD", 2).is_err());
+        assert!(net(&rows(r#"[["JPY",0,"1."]]"#), "JPY", 0).is_err());
         assert!(net(&rows(r#"[["USD",2,"1"]]"#), "USD", 2).is_err());
         assert!(net(&rows(r#"[["USD",0]]"#), "USD", 2).is_err());
     }

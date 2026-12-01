@@ -241,7 +241,16 @@ fn mutate(
         "acting_principal" => it.principal = v.to_string(),
         "evidence_attached" => it.evidence = (v != "none").then(|| v.to_string()),
         "amount_precision" => {
-            if !v.chars().all(|c| c.is_ascii_digit() || c == '.') || v.is_empty() {
+            let valid_amount = match v.split_once('.') {
+                Some((whole, frac)) => {
+                    !whole.is_empty()
+                        && !frac.is_empty()
+                        && whole.bytes().all(|b| b.is_ascii_digit())
+                        && frac.bytes().all(|b| b.is_ascii_digit())
+                }
+                None => !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()),
+            };
+            if !valid_amount {
                 return Err(bad(format!(
                     "`twin_value = \"{v}\"` for amount_precision is one amount literal"
                 )));
@@ -435,6 +444,17 @@ mod tests {
             e.detail.contains("<account code>:<account type>[:<role>]"),
             "{e}"
         );
+        // amount_precision rejects malformed dot-only, multi-dot, or empty-side literals
+        set(&mut n, "twin_attribute", "amount_precision");
+        for malformed in ["", ".", "1..2", ".5", "5.", "1.2.3"] {
+            set(&mut n, "twin_value", malformed);
+            assert!(
+                twin_of(&case, &n).is_err(),
+                "malformed amount_precision `{malformed}` must be refused"
+            );
+        }
+        set(&mut n, "twin_value", "1000.00");
+        assert!(twin_of(&case, &n).is_ok(), "valid decimal amount_precision");
     }
 
     #[test]

@@ -167,9 +167,10 @@ pub fn recomputed(
         .and_then(Json::as_array)
         .unwrap_or_default();
     let named = |name: &'static str| {
-        checks
-            .iter()
-            .filter(move |c| c.get("check").and_then(Json::as_str) == Some(name))
+        checks.iter().filter(move |c| {
+            c.get("check").and_then(Json::as_str) == Some(name)
+                && c.get("result").and_then(Json::as_str) == Some("pass")
+        })
     };
     let detail = |c: &Json, key: &str| c.get("detail").and_then(|d| d.get(key)).cloned();
     let text = |c: &Json, key: &str| detail(c, key).and_then(|v| v.as_str().map(str::to_string));
@@ -322,6 +323,38 @@ mod tests {
                 1
             ),
             Err("expected fa-verify report verified observed failed".into())
+        );
+        // A failing check row inside a claimed verified report is never accepted.
+        let failing_row = [
+            r#"{"check":"trial_balance_row","scope":"recomputation","result":"fail","detail":{"code":"1100","unit":1,"debits":"125000","credits":"0"},"reason":"mismatch"}"#,
+            CANONICAL,
+        ]
+        .join(",");
+        assert!(
+            recomputed(
+                &report("verified", &failing_row),
+                Recomputed::TrialBalanceRow,
+                "1100",
+                1
+            )
+            .is_err()
+        );
+        let failing_canonical = [
+            check(
+                "trial_balance_row",
+                r#""code":"1100","unit":1,"debits":"125000","credits":"0""#,
+            ),
+            r#"{"check":"canonical_report","scope":"trial_balance","result":"fail","detail":{"output_digest":"ab12"},"reason":"digest mismatch"}"#.to_string(),
+        ]
+        .join(",");
+        assert!(
+            recomputed(
+                &report("verified", &failing_canonical),
+                Recomputed::TrialBalanceRow,
+                "1100",
+                1
+            )
+            .is_err()
         );
     }
 }
