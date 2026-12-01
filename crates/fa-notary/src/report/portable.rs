@@ -676,13 +676,14 @@ pub fn authenticate_report_bundle(
 mod tests {
     use super::*;
     use crate::bundle::ReceiptBody;
-    use crate::checkpoint::{CheckpointBody, checkpoint_oid};
+    use crate::checkpoint::{CheckpointBody, checkpoint_oid, checkpoint_vid};
     use crate::journal::Journal;
     use crate::report::assemble;
     use crate::sign::SigningKey;
     use crate::state::StoredCheckpoint;
     use fa_model::{
-        ControlKind, Entry, EntryOrigin, EntryProposal, Erasable, Id128, Oid, Writer, domain_digest,
+        ControlKind, EntryOrigin, EntryPayload, Erasable, Id128, Oid, SealKey, Writer,
+        domain_digest,
     };
     use fa_time::DateDay;
     use fgdb_types::CommitSeq;
@@ -692,14 +693,21 @@ mod tests {
     ) -> (Vec<u8>, Vec<u8>, StoredCheckpoint, [u8; 32]) {
         let book = Id128([0x41; 16]);
         let schema_body = b"fa:test-schema".to_vec();
-        let proposal = EntryProposal {
+        let entry = EntryPayload {
+            schema_minor: fa_model::entry::EXTENSIONS_MINOR,
             book_id: book,
             branch_id: Id128::TRUNK,
             class: EntryClass::SCHEMA_CONTROL,
             effective_date: DateDay(0),
             document_date: None,
-            description: Erasable::Plain("test schema".into()),
-            period_ref: None,
+            description: Erasable::seal(
+                &"test schema".to_string(),
+                None,
+                &SealKey([0x42; 32]),
+                [1; 32],
+                [2; 24],
+            ),
+            effective_period: None,
             legs: Vec::new(),
             control: Some(ControlPayload::SchemaChange {
                 kind: 1,
@@ -717,10 +725,12 @@ mod tests {
             evidence: Vec::new(),
             supersession: Vec::new(),
             pending: None,
+            external_ids: Vec::new(),
             tags: Vec::new(),
             extensions: Vec::new(),
-        };
-        let entry = Entry::new(proposal, Vec::new(), None).expect("entry");
+        }
+        .seal(Vec::new(), None)
+        .expect("entry");
         let journal =
             Journal::from_records(book, CommitSeq(2), vec![(VId(1), entry, CommitSeq(2))])
                 .expect("journal");
@@ -736,6 +746,7 @@ mod tests {
         let cp_bytes = checkpoint.canonical_bytes().expect("cp bytes");
         let stored = StoredCheckpoint {
             oid: checkpoint_oid(&cp_bytes),
+            vid: checkpoint_vid(&checkpoint.body.state_oid),
             checkpoint,
             bytes: cp_bytes,
         };
@@ -773,8 +784,8 @@ mod tests {
 
     #[test]
     fn authenticates_valid_portable_bundle_and_refuses_untrusted_or_tampered_packages() {
-        let trusted = SigningKey::from_seed([0x21; 32]);
-        let attacker = SigningKey::from_seed([0x99; 32]);
+        let trusted = SigningKey::from_seed(&[0x21; 32]);
+        let attacker = SigningKey::from_seed(&[0x99; 32]);
         let (bundle, receipt, stored, pubkey) = sample_journal_and_bundle(&trusted);
 
         // Valid with independent public key, receipt, and both checkpoint anchor encodings.
