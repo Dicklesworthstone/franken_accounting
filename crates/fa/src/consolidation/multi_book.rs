@@ -1,0 +1,830 @@
+//! Shared multi-book consolidation, including current-rate translation.
+//!
+//! The source adapter supplies complete, authenticated member folds and the
+//! historical equity layers and opening translation it retained. This module
+//! checks that those layers reconcile to the supplied source, delegates FX to
+//! the existing registered current-rate calculator, then invokes Concordat's
+//! mapped multi-book engine. It performs no I/O and grants no posting authority.
+//! In particular, its report-only CTA row is not an admissible journal entry.
+//!
+//! Assets and liabilities use closing rates, income uses the period average,
+//! equity/dividends use their historical rate documents, and opening retained
+//! earnings retain their reporting-currency carrying value. Both unclosed and
+//! fully closed income populations are supported. Previously unclosed earnings
+//! must reconcile to the authenticated opening carry; fully closed populations
+//! must have zero stock on every income account. Intercompany contributions are
+//! translated separately from the remainder of their account, so rounding is
+//! explicit at each named contribution and each contribution is consumed once.
+//!
+//! Foreign revenue/expense pairs have a narrower supported scope: each pair's
+//! cumulative stock must equal its current-interval income contribution when
+//! income is unclosed, and must be zero when income is fully closed. Retained
+//! opening attribution for prior-period pairs is not implemented; requests
+//! needing that carry, including incompatible cross-period reversals, refuse.
+
+#![deny(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use fa_journal::{FxLawId, FxRateDocument};
+use fa_model::{EncodeError, Id128, Oid, Writer, domain_digest};
+use fa_money::rate::ArithmeticBudget;
+use fa_money::unit::UnitKind;
+use fa_money::{Amount, Side, UnitId, UnitRegistry};
+use fa_registers::{TranslatedStatement, TranslationInputLine, TranslationItemKind};
+use fa_statements::concordat::ConcordatError;
+use fa_statements::{Account, AccountBalance};
+use fa_time::DateDay;
+use fgdb_types::VId;
+
+pub use fa_statements::concordat::multi_book::{
+    AccountMapping, BookMemberInput, BookSnapshot, ChartMapping, MemberBinding,
+    MemberIntercompanyContribution, MultiBookConsolidationInput, MultiBookConsolidationRun,
+    consolidate_multi_book, verify_multi_book_run,
+};
+
+pub const TRANSLATED_MULTI_BOOK_FORMAT: &[u8] = b"fa:translated-multi-book-consolidation:v1";
+const TRANSLATION_PLAN_FORMAT: &[u8] = b"fa:multi-book-translation-plan:v1";
+const CTA_ACCOUNT_DOMAIN: &[u8] = b"fa:multi-book-cta-report-account:v1";
+const MAX_TRANSLATION_LAYERS: usize = 65_536;
+const MAX_TRANSLATION_RECORDS: usize = 131_072;
+
+/// Whether the member's selected income has already been closed to retained
+/// earnings in its stock fold. Closing entries never enter the income fold.
+/// Prior unclosed earnings join the opening carrying value and are presented
+/// as retained earnings, keeping the reported income specific to its interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IncomeCloseState {
+    Unclosed,
+    Closed,
+}
+
+/// A historical equity or dividend component, in the member's functional unit.
+/// Signed amounts are debit-positive. The adapter must authenticate the layer's
+/// historical date; the engine proves its amount against the member's stock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EquityTranslationLayer {
+    pub account_id: u128,
+    pub historical_date: DateDay,
+    pub net: i128,
+    pub dividend: bool,
+}
+
+/// Prior translated carrying amounts. `source_digest` commits to the opening
+/// evidence, not a newly asserted rate. At inception all three amounts are zero
+/// and the digest identifies the authenticated opening source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranslationOpening {
+    pub source_digest: Oid,
+    pub retained_earnings_functional_credit: i128,
+    pub retained_earnings_reporting_credit: i128,
+    pub cumulative_cta_credit: i128,
+}
+
+/// Translation instructions for exactly one foreign-functional member.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CurrentRateMemberTranslation {
+    pub entity_id: Id128,
+    /// Member-local retained earnings leaf, explicitly mapped to the group.
+    pub retained_earnings_account_id: u128,
+    /// Group-chart equity leaf receiving the report's cumulative CTA.
+    pub cta_account_id: u128,
+    pub income_close_state: IncomeCloseState,
+    pub opening: TranslationOpening,
+    pub equity_layers: Vec<EquityTranslationLayer>,
+    pub closing_rate: FxRateDocument,
+    pub average_rate: FxRateDocument,
+    pub historical_rates: Vec<FxRateDocument>,
+}
+
+/// Member-specific FX result and the functional carrying amount needed for
+/// the next period. All rate selections and the full CTA roll-forward remain
+/// visible alongside the consolidated result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemberTranslationResult {
+    pub entity_id: Id128,
+    pub ending_retained_earnings_functional_credit: i128,
+    pub statement: TranslatedStatement,
+}
+
+/// A replayable computation over supplied source evidence. This is not a
+/// retained native-book certificate and cannot authorize a journal posting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranslatedMultiBookRun {
+    pub source_input_digest: Oid,
+    pub translation_plan_digest: Oid,
+    pub translations: Vec<MemberTranslationResult>,
+    pub group: MultiBookConsolidationRun,
+}
+
+fn invalid(message: impl Into<String>) -> ConcordatError {
+    ConcordatError::Input(format!("multi-book translation: {}", message.into()))
+}
+
+fn add(left: i128, right: i128, what: &'static str) -> Result<i128, ConcordatError> {
+    left.checked_add(right)
+        .ok_or(ConcordatError::Overflow(what))
+}
+
+fn sub(left: i128, right: i128, what: &'static str) -> Result<i128, ConcordatError> {
+    left.checked_sub(right)
+        .ok_or(ConcordatError::Overflow(what))
+}
+
+fn magnitude(net: i128) -> Result<i128, ConcordatError> {
+    net.checked_abs()
+        .ok_or(ConcordatError::Overflow("translation amount magnitude"))
+}
+
+fn nets(rows: &[AccountBalance]) -> Result<BTreeMap<u128, i128>, ConcordatError> {
+    rows.iter()
+        .map(|row| {
+            Ok((
+                row.account_id,
+                sub(row.debits, row.credits, "source account net")?,
+            ))
+        })
+        .collect()
+}
+
+fn append_line(
+    lines: &mut Vec<TranslationInputLine>,
+    account: u128,
+    kind: TranslationItemKind,
+    net: i128,
+    functional_unit: UnitId,
+    current: bool,
+) -> Result<(), ConcordatError> {
+    if net != 0 {
+        lines.push(TranslationInputLine {
+            account: VId(account),
+            kind,
+            side: if net > 0 { Side::Debit } else { Side::Credit },
+            functional_amount: Amount::new(functional_unit, magnitude(net)?),
+            is_current_period_activity: current,
+        });
+    }
+    Ok(())
+}
+
+fn append_balance(
+    balances: &mut BTreeMap<u128, (i128, i128)>,
+    account: u128,
+    net: i128,
+) -> Result<(), ConcordatError> {
+    if net == 0 {
+        return Ok(());
+    }
+    let row = balances.entry(account).or_default();
+    let column = if net > 0 { &mut row.0 } else { &mut row.1 };
+    *column = add(*column, magnitude(net)?, "translated account gross")?;
+    Ok(())
+}
+
+fn balances(rows: BTreeMap<u128, (i128, i128)>, unit_id: u32) -> Vec<AccountBalance> {
+    rows.into_iter()
+        .map(|(account_id, (debits, credits))| AccountBalance {
+            account_id,
+            unit_id,
+            debits,
+            credits,
+        })
+        .collect()
+}
+
+fn translated_net(amount: Amount, side: Side) -> Result<i128, ConcordatError> {
+    match side {
+        Side::Debit => Ok(amount.mantissa),
+        Side::Credit => sub(0, amount.mantissa, "translated credit sign"),
+    }
+}
+
+fn require_currency(units: &UnitRegistry, id: u32) -> Result<(), ConcordatError> {
+    match units.get(UnitId(id)) {
+        Some(unit) if matches!(unit.kind, UnitKind::Currency { .. }) => Ok(()),
+        _ => Err(invalid(format!("unit {id} is not a registered currency"))),
+    }
+}
+
+/// Translate foreign members, map local charts, match exact reciprocal pairs,
+/// and derive shared elimination/NCI/statement results. A plan is required for
+/// every foreign member and forbidden for a reporting-currency member.
+///
+/// The input digest binds ORIGINAL functional-currency folds, while the nested
+/// group digest binds their derived reporting-currency population. Replaying
+/// requires the same source evidence, mappings, opening amounts and rate docs.
+pub fn consolidate_multi_book_with_translation(
+    budget: &mut ArithmeticBudget<'_, impl Sized>,
+    input: &MultiBookConsolidationInput,
+    plans: &[CurrentRateMemberTranslation],
+    units: &UnitRegistry,
+) -> Result<TranslatedMultiBookRun, ConcordatError> {
+    input.validate_sources()?;
+    require_currency(units, input.reporting_unit)?;
+    if plans.len() > input.members.len() {
+        return Err(invalid("more translation plans than group members"));
+    }
+    let mut by_entity = BTreeMap::new();
+    let mut records = 0usize;
+    for plan in plans {
+        records = records
+            .checked_add(plan.equity_layers.len())
+            .and_then(|count| count.checked_add(plan.historical_rates.len()))
+            .and_then(|count| count.checked_add(2))
+            .ok_or_else(|| invalid("translation population exceeds bound"))?;
+        if plan.equity_layers.len() > MAX_TRANSLATION_LAYERS
+            || plan.historical_rates.len() > MAX_TRANSLATION_LAYERS
+            || records > MAX_TRANSLATION_RECORDS
+        {
+            return Err(invalid("historical translation population exceeds bound"));
+        }
+        if by_entity.insert(plan.entity_id, plan).is_some() {
+            return Err(invalid("duplicate translation plan for a member"));
+        }
+    }
+    let source_input_digest = input.digest()?;
+    let translation_plan_digest = plan_digest(input, plans, units)?;
+    let mut prepared = input.clone();
+    // Normalize traversal before spending the caller's shared arithmetic
+    // budget: an equivalent request must fail or finish at the same boundary.
+    prepared
+        .members
+        .sort_by_key(|member| (member.snapshot.book_id, member.entity_id));
+    let mut translations = Vec::new();
+    for member in &mut prepared.members {
+        require_currency(units, member.functional_unit)?;
+        let plan = by_entity.remove(&member.entity_id);
+        if member.functional_unit == input.reporting_unit {
+            if plan.is_some() {
+                return Err(invalid(
+                    "a reporting-currency member must not be translated",
+                ));
+            }
+            continue;
+        }
+        let plan = plan.ok_or_else(|| {
+            invalid(format!(
+                "foreign member {} has no translation plan",
+                member.entity_id.to_hex()
+            ))
+        })?;
+        translations.push(translate_member(budget, input, member, plan, units)?);
+    }
+    if !by_entity.is_empty() {
+        return Err(invalid(
+            "translation plan names an entity outside the group",
+        ));
+    }
+    translations.sort_by_key(|result| result.entity_id);
+    let group = consolidate_multi_book(&prepared)?;
+    Ok(TranslatedMultiBookRun {
+        source_input_digest,
+        translation_plan_digest,
+        translations,
+        group,
+    })
+}
+
+fn translate_member(
+    budget: &mut ArithmeticBudget<'_, impl Sized>,
+    input: &MultiBookConsolidationInput,
+    member: &mut BookMemberInput,
+    plan: &CurrentRateMemberTranslation,
+    units: &UnitRegistry,
+) -> Result<MemberTranslationResult, ConcordatError> {
+    let local: BTreeMap<_, _> = member
+        .accounts
+        .iter()
+        .map(|account| (account.id, account))
+        .collect();
+    let retained = local
+        .get(&plan.retained_earnings_account_id)
+        .filter(|account| account.is_leaf && account.account_type == 3)
+        .ok_or_else(|| invalid("retained earnings must name a member-local equity leaf"))?;
+    let retained_target = member
+        .mapping
+        .entries
+        .iter()
+        .find(|entry| entry.source_account_id == retained.id)
+        .ok_or_else(|| invalid("retained earnings needs an explicit group mapping"))?
+        .group_account_id;
+    if input.ownership.iter().any(|owner| {
+        owner.nci_equity_account_id == Some(retained_target)
+            || owner
+                .subsidiary_equity_account_ids
+                .contains(&retained_target)
+    }) {
+        return Err(invalid(
+            "retained earnings must be distinct from eliminated capital and NCI",
+        ));
+    }
+    let cta = input
+        .accounts
+        .iter()
+        .find(|account| account.id == plan.cta_account_id)
+        .filter(|account| account.is_leaf && account.account_type == 3)
+        .ok_or_else(|| invalid("CTA must name a group-chart equity leaf"))?;
+    if retained_target == cta.id
+        || member
+            .mapping
+            .entries
+            .iter()
+            .any(|entry| entry.group_account_id == cta.id)
+        || input.ownership.iter().any(|owner| {
+            owner.nci_equity_account_id == Some(cta.id)
+                || owner.subsidiary_equity_account_ids.contains(&cta.id)
+        })
+    {
+        return Err(invalid(
+            "CTA must be distinct from mapped source equity, eliminated capital and NCI",
+        ));
+    }
+    if plan.opening.source_digest == Oid([0; 32]) {
+        return Err(invalid(
+            "opening translation needs its retained source commitment",
+        ));
+    }
+    let stock = nets(&member.stock)?;
+    let stock_rows: BTreeMap<_, _> = member
+        .stock
+        .iter()
+        .map(|row| (row.account_id, row))
+        .collect();
+    let income = nets(&member.income)?;
+    let functional = UnitId(member.functional_unit);
+    let mut lines = Vec::new();
+    let mut income_credit = 0;
+    let mut stock_earnings_credit = 0;
+    let mut dividend_debit = 0;
+    let mut pairs: Vec<_> = member.intercompany.iter().collect();
+    pairs.sort_by(|a, b| a.pair_key.cmp(&b.pair_key));
+    let mut pairs_by_account: BTreeMap<u128, Vec<_>> = BTreeMap::new();
+    for pair in pairs {
+        pairs_by_account
+            .entry(pair.account_id)
+            .or_default()
+            .push(pair);
+    }
+    for (&account_id, account) in &local {
+        if !account.is_leaf {
+            continue;
+        }
+        let stock_net = stock.get(&account_id).copied().unwrap_or(0);
+        let income_net = income.get(&account_id).copied().unwrap_or(0);
+        let (kind, source, flow) = match account.account_type {
+            1 => (TranslationItemKind::Asset, stock_net, false),
+            2 => (TranslationItemKind::Liability, stock_net, false),
+            4 | 5 => {
+                if plan.income_close_state == IncomeCloseState::Closed && stock_net != 0 {
+                    return Err(invalid(format!(
+                        "account {} has nonzero stock {stock_net} in a declared fully closed income population",
+                        account.code
+                    )));
+                }
+                stock_earnings_credit = sub(
+                    stock_earnings_credit,
+                    stock_net,
+                    "functional stock earnings",
+                )?;
+                income_credit = sub(income_credit, income_net, "functional net income")?;
+                (
+                    if account.account_type == 4 {
+                        TranslationItemKind::Revenue
+                    } else {
+                        TranslationItemKind::Expense
+                    },
+                    income_net,
+                    true,
+                )
+            }
+            3 => continue,
+            _ if stock_net == 0 && income_net == 0 => continue,
+            _ => {
+                return Err(invalid(
+                    "current-rate translation does not translate memo/statistical balances",
+                ));
+            }
+        };
+        let mut residual = source;
+        for pair in pairs_by_account.get(&account_id).into_iter().flatten() {
+            let contribution = if flow {
+                pair.income_net
+            } else {
+                pair.stock_net
+            };
+            if flow {
+                let expected = if plan.income_close_state == IncomeCloseState::Closed {
+                    0
+                } else {
+                    pair.income_net
+                };
+                if pair.stock_net != expected {
+                    return Err(invalid(format!(
+                        "pair {} has stock/income scopes incompatible with the member's closing state",
+                        pair.pair_key
+                    )));
+                }
+            }
+            append_line(&mut lines, account_id, kind, contribution, functional, flow)?;
+            residual = sub(residual, contribution, "translation pair remainder")?;
+        }
+        append_line(&mut lines, account_id, kind, residual, functional, flow)?;
+    }
+    let mut layers: Vec<_> = plan.equity_layers.iter().collect();
+    layers.sort_by_key(|layer| {
+        (
+            layer.account_id,
+            layer.historical_date,
+            layer.dividend,
+            layer.net,
+        )
+    });
+    let mut layer_nets = BTreeMap::new();
+    let mut layer_gross = BTreeMap::<u128, (i128, i128)>::new();
+    for layer in layers {
+        if layer.account_id == retained.id
+            || !local
+                .get(&layer.account_id)
+                .is_some_and(|account| account.is_leaf && account.account_type == 3)
+            || layer.net == 0
+            || layer.historical_date > input.effective_through
+            || (layer.dividend && layer.historical_date < input.effective_from)
+        {
+            return Err(invalid(
+                "equity layers require nonzero amounts on distinct equity leaves with applicable historical dates",
+            ));
+        }
+        let net = layer_nets.entry(layer.account_id).or_insert(0);
+        *net = add(*net, layer.net, "historical equity layers")?;
+        append_balance(&mut layer_gross, layer.account_id, layer.net)?;
+        let kind = if layer.dividend {
+            dividend_debit = add(dividend_debit, layer.net, "functional dividends")?;
+            TranslationItemKind::Dividend {
+                declaration_date: layer.historical_date,
+            }
+        } else {
+            TranslationItemKind::ContributedEquity {
+                originating_date: layer.historical_date,
+            }
+        };
+        append_line(
+            &mut lines,
+            layer.account_id,
+            kind,
+            layer.net,
+            functional,
+            layer.historical_date >= input.effective_from,
+        )?;
+    }
+    for (&account_id, account) in &local {
+        if account.account_type != 3 || account_id == retained.id {
+            continue;
+        }
+        if layer_nets.get(&account_id).copied().unwrap_or(0)
+            != stock.get(&account_id).copied().unwrap_or(0)
+        {
+            return Err(invalid(format!(
+                "historical equity layers do not cover stock account {}",
+                account.code
+            )));
+        }
+        let supplied = layer_gross.get(&account_id).copied().unwrap_or_default();
+        let available = stock_rows.get(&account_id);
+        if supplied.0 != available.map_or(0, |row| row.debits)
+            || supplied.1 != available.map_or(0, |row| row.credits)
+        {
+            return Err(invalid(
+                "historical equity layers must cover the member's complete gross stock population",
+            ));
+        }
+    }
+    let stock_retained_credit = sub(
+        0,
+        stock.get(&retained.id).copied().unwrap_or(0),
+        "functional retained earnings sign",
+    )?;
+    let derived_opening_credit = sub(
+        add(
+            stock_retained_credit,
+            stock_earnings_credit,
+            "functional earned equity",
+        )?,
+        income_credit,
+        "functional opening earned equity",
+    )?;
+    if derived_opening_credit != plan.opening.retained_earnings_functional_credit {
+        return Err(invalid(
+            "retained earnings and prior unclosed income do not reconcile to the opening carry",
+        ));
+    }
+    let statement = fa_registers::translate_current_rate(
+        budget,
+        &input.period,
+        input.effective_through,
+        functional,
+        UnitId(input.reporting_unit),
+        &lines,
+        &plan.closing_rate,
+        &plan.average_rate,
+        &plan.historical_rates,
+        plan.opening.retained_earnings_functional_credit,
+        plan.opening.retained_earnings_reporting_credit,
+        plan.opening.cumulative_cta_credit,
+        units,
+    )
+    .map_err(|error| invalid(error.to_string()))?;
+    let ending_retained_earnings_functional_credit = sub(
+        add(
+            plan.opening.retained_earnings_functional_credit,
+            income_credit,
+            "functional retained earnings roll-forward",
+        )?,
+        dividend_debit,
+        "functional retained earnings after dividends",
+    )?;
+    let mut reporting_stock = BTreeMap::new();
+    let mut reporting_income = BTreeMap::new();
+    for line in &statement.lines {
+        let net = translated_net(line.reporting_amount, line.side)?;
+        if matches!(
+            line.kind,
+            TranslationItemKind::Revenue | TranslationItemKind::Expense
+        ) {
+            append_balance(&mut reporting_income, line.account.0, net)?;
+            if plan.income_close_state == IncomeCloseState::Closed {
+                continue;
+            }
+        }
+        append_balance(&mut reporting_stock, line.account.0, net)?;
+    }
+    let retained_reporting = if plan.income_close_state == IncomeCloseState::Closed {
+        add(
+            plan.opening.retained_earnings_reporting_credit,
+            statement.translated_net_income_reporting,
+            "closed reporting retained earnings",
+        )?
+    } else {
+        plan.opening.retained_earnings_reporting_credit
+    };
+    append_balance(
+        &mut reporting_stock,
+        retained.id,
+        sub(0, retained_reporting, "reporting retained earnings sign")?,
+    )?;
+    let cta_digest = domain_digest(
+        CTA_ACCOUNT_DOMAIN,
+        &[
+            &member.snapshot.book_id.0,
+            &member.entity_id.0,
+            &cta.id.to_be_bytes(),
+        ],
+    );
+    let mut cta_id_bytes = [0; 16];
+    cta_id_bytes.copy_from_slice(&cta_digest[..16]);
+    let local_cta_id = u128::from_be_bytes(cta_id_bytes);
+    if local.contains_key(&local_cta_id) {
+        return Err(invalid(
+            "derived CTA report account collides with the member chart",
+        ));
+    }
+    append_balance(
+        &mut reporting_stock,
+        local_cta_id,
+        sub(
+            0,
+            statement.cta_schedule.ending_cumulative_cta_credit,
+            "CTA credit sign",
+        )?,
+    )?;
+    member.accounts.push(Account {
+        id: local_cta_id,
+        code: format!("CTA-{local_cta_id:032x}"),
+        name: "Cumulative translation adjustment (report only)".into(),
+        account_type: 3,
+        is_leaf: true,
+    });
+    member.mapping.entries.push(AccountMapping {
+        source_account_id: local_cta_id,
+        group_account_id: cta.id,
+    });
+    member.stock = balances(reporting_stock, input.reporting_unit);
+    member
+        .intercompany
+        .sort_by(|left, right| left.pair_key.cmp(&right.pair_key));
+    for pair in &mut member.intercompany {
+        let rate_doc = match pair.kind {
+            fa_statements::concordat::IntercompanyPairKind::ReciprocalReceivablePayable => {
+                &plan.closing_rate
+            }
+            fa_statements::concordat::IntercompanyPairKind::ReciprocalRevenueExpense => {
+                &plan.average_rate
+            }
+        };
+        let rate = rate_doc
+            .to_rate(budget)
+            .map_err(|error| invalid(error.to_string()))?;
+        for net in [&mut pair.stock_net, &mut pair.income_net] {
+            let side = if *net >= 0 { Side::Debit } else { Side::Credit };
+            let amount = Amount::new(functional, magnitude(*net)?)
+                .convert(
+                    budget,
+                    UnitId(input.reporting_unit),
+                    &rate,
+                    rate_doc.rounding,
+                    units,
+                )
+                .map_err(|error| invalid(error.to_string()))?;
+            *net = translated_net(amount, side)?;
+        }
+        if pair.kind == fa_statements::concordat::IntercompanyPairKind::ReciprocalReceivablePayable
+        {
+            // Optional non-income rows preserve the declared period
+            // contribution for exact cross-book matching. They do not enter
+            // the income statement, and no balancing counterpart is invented.
+            append_balance(&mut reporting_income, pair.account_id, pair.income_net)?;
+        }
+    }
+    member.income = balances(reporting_income, input.reporting_unit);
+    member.functional_unit = input.reporting_unit;
+    Ok(MemberTranslationResult {
+        entity_id: member.entity_id,
+        ending_retained_earnings_functional_credit,
+        statement,
+    })
+}
+
+fn plan_digest(
+    input: &MultiBookConsolidationInput,
+    plans: &[CurrentRateMemberTranslation],
+    units: &UnitRegistry,
+) -> Result<Oid, ConcordatError> {
+    let mut w = Writer::new();
+    w.fixed(TRANSLATION_PLAN_FORMAT)
+        .fixed(&FxLawId::TranslationCurrentRate.oid().0);
+    let mut unit_ids = BTreeSet::from([input.reporting_unit]);
+    unit_ids.extend(input.members.iter().map(|member| member.functional_unit));
+    w.u32(u32::try_from(unit_ids.len()).map_err(|_| invalid("unit count exceeds format"))?);
+    for id in unit_ids {
+        require_currency(units, id)?;
+        let unit = units
+            .get(UnitId(id))
+            .ok_or_else(|| invalid("unknown unit"))?;
+        let UnitKind::Currency { iso4217 } = unit.kind else {
+            return Err(invalid("non-currency unit"));
+        };
+        w.u32(id)
+            .str(&unit.code)
+            .u8(unit.scale)
+            .u16(unit.version)
+            .u16(iso4217)
+            .u16(unit.rounding_default.id());
+    }
+    let mut plans: Vec<_> = plans.iter().collect();
+    plans.sort_by_key(|plan| plan.entity_id);
+    w.u32(u32::try_from(plans.len()).map_err(|_| invalid("plan count exceeds format"))?);
+    for plan in plans {
+        w.fixed(&plan.entity_id.0)
+            .u128(plan.retained_earnings_account_id)
+            .u128(plan.cta_account_id)
+            .u8(match plan.income_close_state {
+                IncomeCloseState::Unclosed => 0,
+                IncomeCloseState::Closed => 1,
+            })
+            .fixed(&plan.opening.source_digest.0)
+            .i128(plan.opening.retained_earnings_functional_credit)
+            .i128(plan.opening.retained_earnings_reporting_credit)
+            .i128(plan.opening.cumulative_cta_credit);
+        let mut layers: Vec<_> = plan.equity_layers.iter().collect();
+        layers.sort_by_key(|layer| {
+            (
+                layer.account_id,
+                layer.historical_date,
+                layer.dividend,
+                layer.net,
+            )
+        });
+        w.list(&layers, |w, layer| {
+            w.u128(layer.account_id)
+                .i32(layer.historical_date.0)
+                .i128(layer.net)
+                .bool(layer.dividend);
+        });
+        w.bytes(
+            &plan
+                .closing_rate
+                .canonical_bytes()
+                .map_err(|error| invalid(error.to_string()))?,
+        )
+        .bytes(
+            &plan
+                .average_rate
+                .canonical_bytes()
+                .map_err(|error| invalid(error.to_string()))?,
+        );
+        let mut historical = plan
+            .historical_rates
+            .iter()
+            .map(|rate| {
+                rate.canonical_bytes()
+                    .map_err(|error| invalid(error.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        historical.sort();
+        w.list(&historical, |w, bytes| {
+            w.bytes(bytes);
+        });
+    }
+    let bytes = w.finish().map_err(|error| invalid(error.to_string()))?;
+    Ok(Oid(domain_digest(TRANSLATION_PLAN_FORMAT, &[&bytes])))
+}
+
+impl TranslatedMultiBookRun {
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, EncodeError> {
+        let mut w = Writer::new();
+        w.fixed(TRANSLATED_MULTI_BOOK_FORMAT)
+            .fixed(&self.source_input_digest.0)
+            .fixed(&self.translation_plan_digest.0)
+            .list(&self.translations, |w, result| {
+                w.fixed(&result.entity_id.0)
+                    .i128(result.ending_retained_earnings_functional_credit);
+                let statement = &result.statement;
+                w.str(&statement.period)
+                    .i32(statement.period_end.0)
+                    .u32(statement.functional_unit.0)
+                    .u32(statement.reporting_unit.0)
+                    .fixed(&statement.certificate_digest)
+                    .list(&statement.lines, |w, line| {
+                        let (tag, date) = match line.kind {
+                            TranslationItemKind::Asset => (1, None),
+                            TranslationItemKind::Liability => (2, None),
+                            TranslationItemKind::ContributedEquity { originating_date } => {
+                                (3, Some(originating_date))
+                            }
+                            TranslationItemKind::Revenue => (4, None),
+                            TranslationItemKind::Expense => (5, None),
+                            TranslationItemKind::Dividend { declaration_date } => {
+                                (6, Some(declaration_date))
+                            }
+                        };
+                        w.u128(line.account.0)
+                            .u8(tag)
+                            .opt(date.as_ref(), |w, date| {
+                                w.i32(date.0);
+                            })
+                            .u8(if line.side == Side::Debit { 0 } else { 1 })
+                            .u32(line.functional_amount.unit.0)
+                            .i128(line.functional_amount.mantissa)
+                            .u32(line.reporting_amount.unit.0)
+                            .i128(line.reporting_amount.mantissa)
+                            .fixed(&line.rate_doc_commit)
+                            .u8(line.rate_purpose.tag());
+                    });
+                for amount in [
+                    statement.total_assets_reporting,
+                    statement.total_liabilities_reporting,
+                    statement.total_contributed_equity_reporting,
+                    statement.total_revenue_reporting,
+                    statement.total_expense_reporting,
+                    statement.translated_net_income_reporting,
+                    statement.total_dividends_reporting,
+                    statement.prior_retained_earnings_reporting,
+                    statement.ending_retained_earnings_reporting,
+                    statement.cta_schedule.prior_cumulative_cta_credit,
+                    statement.cta_schedule.opening_net_assets_retranslation,
+                    statement.cta_schedule.period_net_income_spread,
+                    statement.cta_schedule.equity_and_dividend_spread,
+                    statement.cta_schedule.delta_cta_credit,
+                    statement.cta_schedule.ending_cumulative_cta_credit,
+                ] {
+                    w.i128(amount);
+                }
+            });
+        w.bytes(&self.group.canonical_bytes()?);
+        w.finish()
+    }
+
+    pub fn digest(&self) -> Result<Oid, EncodeError> {
+        Ok(Oid(domain_digest(
+            TRANSLATED_MULTI_BOOK_FORMAT,
+            &[&self.canonical_bytes()?],
+        )))
+    }
+}
+
+/// Recompute every normalized amount, source binding and FX schedule before
+/// comparing the complete result. A digest copied onto changed output fails.
+pub fn verify_translated_multi_book_run(
+    budget: &mut ArithmeticBudget<'_, impl Sized>,
+    input: &MultiBookConsolidationInput,
+    plans: &[CurrentRateMemberTranslation],
+    units: &UnitRegistry,
+    claimed: &TranslatedMultiBookRun,
+) -> Result<(), ConcordatError> {
+    let replayed = consolidate_multi_book_with_translation(budget, input, plans, units)?;
+    if replayed != *claimed {
+        return Err(invalid(
+            "translated multi-book run differs from its replayed sources",
+        ));
+    }
+    Ok(())
+}

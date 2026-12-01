@@ -1483,9 +1483,8 @@ pub fn translate_current_rate(
             "functional_unit and reporting_unit must be distinct currencies",
         ));
     }
-    if lines.is_empty() {
-        return Err(fx_refusal("translation input lines must not be empty"));
-    }
+    // An inactive member has an empty population. Its rate evidence and
+    // opening carry still undergo the same validation and balance checks.
     if closing_rate_doc.base_unit != reporting_unit
         || closing_rate_doc.quote_unit != functional_unit
         || closing_rate_doc.purpose != FxRatePurpose::PeriodClose
@@ -2733,6 +2732,26 @@ mod tests {
         assert_eq!(refusal.exit, exit::REFUSAL);
         assert!(refusal.cite.contains("FA-INV-06"));
         assert!(refusal.message.contains(accumulator), "{refusal}");
+    }
+
+    #[test]
+    fn inactive_translation_preserves_rate_and_opening_balance_validation() {
+        let mut fixture = FxFixture::new(1);
+        let inactive = fixture.translate(&[], 0).unwrap();
+        assert!(inactive.lines.is_empty());
+        assert_eq!(inactive.total_assets_reporting, 0);
+        assert_eq!(inactive.total_liabilities_reporting, 0);
+        assert_eq!(inactive.translated_net_income_reporting, 0);
+        assert_eq!(inactive.ending_retained_earnings_reporting, 0);
+        assert_eq!(inactive.cta_schedule.ending_cumulative_cta_credit, 0);
+        assert_ne!(inactive.certificate_digest, [0; 32]);
+        assert_eq!(
+            fixture.translate(&[], 1).unwrap_err().code,
+            code::UNBALANCED
+        );
+
+        fixture.close.as_of = DateDay::from_ymd(2026, 1, 30).unwrap();
+        assert_eq!(fixture.translate(&[], 0).unwrap_err().code, code::STRUCTURE);
     }
 
     #[test]

@@ -18,9 +18,12 @@
 //! bytes. Single-parent ownership forests include partly owned intermediates:
 //! only each child's controlling earnings and reserves flow up to its parent,
 //! with exact minority residuals at every registered rounding boundary.
-//! Consolidation across books (an entity per book, translation and
-//! CTA) and posting the eliminations on a consolidation branch stay with
-//! fa-76hy.
+//! [`multi_book`] supplies the shared engine for independently pinned books,
+//! local chart mappings, current-rate translation and CTA. Its callers supply
+//! authenticated source folds; journal admission and promotion of the derived
+//! eliminations remain separate governed operations.
+
+pub mod multi_book;
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -1,0 +1,932 @@
+//! Shared USD/CAD consolidation over supplied, explicitly pinned source folds.
+#![forbid(unsafe_code)]
+
+use fa::consolidation::multi_book::*;
+use fa_journal::{FxRateDocument, FxRatePurpose, FxRateTerms};
+use fa_model::{Id128, Oid};
+use fa_money::rate::{ArithmeticBudget, BudgetLimits};
+use fa_money::{RoundingLaw, UnitId, UnitRegistry};
+use fa_statements::concordat::{IntercompanyPairKind, OwnershipSpec};
+use fa_statements::{Account, AccountBalance, Statement};
+use fa_time::DateDay;
+
+fn id(byte: u8) -> Id128 {
+    Id128([byte; 16])
+}
+fn account(id: u128, code: &str, kind: u8) -> Account {
+    Account {
+        id,
+        code: code.into(),
+        name: code.into(),
+        account_type: kind,
+        is_leaf: true,
+    }
+}
+fn row(account_id: u128, unit_id: u32, debits: i128, credits: i128) -> AccountBalance {
+    AccountBalance {
+        account_id,
+        unit_id,
+        debits,
+        credits,
+    }
+}
+fn mapping(pairs: &[(u128, u128)]) -> ChartMapping {
+    ChartMapping {
+        version: 1,
+        entries: pairs
+            .iter()
+            .map(|&(source_account_id, group_account_id)| AccountMapping {
+                source_account_id,
+                group_account_id,
+            })
+            .collect(),
+    }
+}
+fn date(month: u8, day: u8) -> DateDay {
+    DateDay::from_ymd(2026, month, day).unwrap()
+}
+fn rate(
+    units: &UnitRegistry,
+    num: u128,
+    den: u128,
+    at: DateDay,
+    purpose: FxRatePurpose,
+) -> FxRateDocument {
+    FxRateDocument::new(
+        FxRateTerms {
+            base_unit: units.lookup("USD").unwrap(),
+            quote_unit: units.lookup("CAD").unwrap(),
+            rate_num: num,
+            rate_den: den,
+            rounding: RoundingLaw::HalfEven,
+        },
+        at,
+        1,
+        purpose,
+        "fixture-source",
+    )
+    .unwrap()
+}
+fn snapshot(book: u8, seq: u64) -> BookSnapshot {
+    BookSnapshot {
+        book_id: id(book),
+        branch_id: Id128::TRUNK,
+        known_at: seq,
+        period: "2026-01".into(),
+        effective_from: date(1, 1),
+        effective_through: date(1, 31),
+        source_digest: Oid([book; 32]),
+    }
+}
+fn fixture() -> (
+    UnitRegistry,
+    MultiBookConsolidationInput,
+    CurrentRateMemberTranslation,
+) {
+    let units = UnitRegistry::embedded().unwrap();
+    let usd = units.lookup("USD").unwrap().0;
+    let cad = units.lookup("CAD").unwrap().0;
+    // USD parent owns 80% of CAD10,000 capital acquired at USD0.70/CAD.
+    // CAD subsidiary has net assets12,000 and profit2,000. At closing0.75,
+    // average0.72, historical0.70: net assets9,000 = capital7,000 + NI1,440 + CTA560.
+    let input = MultiBookConsolidationInput {
+        consolidation_book_id: id(9),
+        branch_id: Id128::TRUNK,
+        known_at: 25,
+        period: "2026-01".into(),
+        effective_from: date(1, 1),
+        effective_through: date(1, 31),
+        reporting_unit: usd,
+        accounts: vec![
+            account(1000, "Cash", 1),
+            account(1300, "DueFrom", 1),
+            account(1500, "Investment", 1),
+            account(2000, "Payables", 2),
+            account(2300, "DueTo", 2),
+            account(3000, "Capital", 3),
+            account(3100, "Retained", 3),
+            account(3200, "NCI", 3),
+            account(3300, "CTA", 3),
+            account(3400, "Dividends", 3),
+            account(4000, "Revenue", 4),
+            account(5000, "Expense", 5),
+            account(5900, "NCIIncome", 5),
+        ],
+        members: vec![
+            BookMemberInput {
+                entity_id: id(1),
+                snapshot: snapshot(10, 120),
+                functional_unit: usd,
+                accounts: vec![
+                    account(1, "Bank", 1),
+                    account(2, "Investment", 1),
+                    account(3, "Capital", 3),
+                    account(7, "Loan", 1),
+                ],
+                mapping: mapping(&[(1, 1000), (2, 1500), (3, 3000), (7, 1300)]),
+                stock: vec![
+                    row(1, usd, 10000, 0),
+                    row(2, usd, 5600, 0),
+                    row(3, usd, 0, 15600),
+                ],
+                income: vec![],
+                intercompany: vec![],
+            },
+            BookMemberInput {
+                entity_id: id(2),
+                snapshot: snapshot(20, 87),
+                functional_unit: cad,
+                accounts: vec![
+                    account(1, "CAD-Bank", 1),
+                    account(2, "AP", 2),
+                    account(3, "Shares", 3),
+                    account(4, "Retained", 3),
+                    account(5, "Sales", 4),
+                    account(6, "Costs", 5),
+                    account(7, "Borrowing", 2),
+                    account(8, "Dividends", 3),
+                ],
+                mapping: mapping(&[
+                    (1, 1000),
+                    (2, 2000),
+                    (3, 3000),
+                    (4, 3100),
+                    (5, 4000),
+                    (6, 5000),
+                    (7, 2300),
+                    (8, 3400),
+                ]),
+                stock: vec![
+                    row(1, cad, 14000, 0),
+                    row(2, cad, 0, 2000),
+                    row(3, cad, 0, 10000),
+                    row(5, cad, 0, 3000),
+                    row(6, cad, 1000, 0),
+                ],
+                income: vec![row(5, cad, 0, 3000), row(6, cad, 1000, 0)],
+                intercompany: vec![],
+            },
+        ],
+        ownership: vec![OwnershipSpec {
+            parent_entity: id(1),
+            subsidiary_entity: id(2),
+            ownership_bps: 8000,
+            investment_account_id: 1500,
+            subsidiary_equity_account_ids: vec![3000],
+            nci_equity_account_id: Some(3200),
+            nci_income_account_id: Some(5900),
+            rounding_law: RoundingLaw::HalfEven,
+        }],
+    };
+    let plan = CurrentRateMemberTranslation {
+        entity_id: id(2),
+        retained_earnings_account_id: 4,
+        cta_account_id: 3300,
+        income_close_state: IncomeCloseState::Unclosed,
+        opening: TranslationOpening {
+            source_digest: Oid([31; 32]),
+            retained_earnings_functional_credit: 0,
+            retained_earnings_reporting_credit: 0,
+            cumulative_cta_credit: 0,
+        },
+        equity_layers: vec![EquityTranslationLayer {
+            account_id: 3,
+            historical_date: date(1, 1),
+            net: -10000,
+            dividend: false,
+        }],
+        closing_rate: rate(&units, 3, 4, date(1, 31), FxRatePurpose::PeriodClose),
+        average_rate: rate(&units, 18, 25, date(1, 31), FxRatePurpose::PeriodAverage),
+        historical_rates: vec![rate(&units, 7, 10, date(1, 1), FxRatePurpose::SpotClose)],
+    };
+    (units, input, plan)
+}
+fn run(
+    units: &UnitRegistry,
+    input: &MultiBookConsolidationInput,
+    plans: &[CurrentRateMemberTranslation],
+) -> Result<TranslatedMultiBookRun, fa_statements::concordat::ConcordatError> {
+    let cx = asupersync::Cx::detached_cancel_context();
+    let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
+    consolidate_multi_book_with_translation(&mut budget, input, plans, units)
+}
+fn value(statement: &Statement, code: &str) -> i128 {
+    statement
+        .lines
+        .iter()
+        .find(|line| line.code == code)
+        .unwrap()
+        .amounts[0]
+}
+
+#[test]
+fn usd_cad_group_translates_before_eliminations_and_allocates_cta_to_nci() {
+    let (units, input, plan) = fixture();
+    let result = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    let foreign = &result.translations[0];
+    assert_eq!(foreign.statement.translated_net_income_reporting, 1440);
+    assert_eq!(
+        foreign.statement.cta_schedule.ending_cumulative_cta_credit,
+        560
+    );
+    assert_eq!(foreign.statement.cta_schedule.period_net_income_spread, 60);
+    assert_eq!(
+        foreign.statement.cta_schedule.equity_and_dividend_spread,
+        500
+    );
+    assert_eq!(foreign.ending_retained_earnings_functional_credit, 2000);
+    assert_eq!(value(&result.group.run.balance_sheet, "assets"), 20500);
+    assert_eq!(value(&result.group.run.balance_sheet, "liabilities"), 1500);
+    assert_eq!(
+        value(&result.group.run.balance_sheet, "total_equity"),
+        19000
+    );
+    assert_eq!(
+        value(&result.group.run.income_statement, "net_income"),
+        1152
+    );
+    assert_eq!(
+        result.group.run.equity_reconciliations[0].non_controlling_interest_equity,
+        1800
+    );
+    assert!(
+        result
+            .group
+            .run
+            .eliminations
+            .iter()
+            .all(|entry| entry.is_balanced())
+    );
+    assert_eq!(result.source_input_digest, input.digest().unwrap());
+    let cx = asupersync::Cx::detached_cancel_context();
+    let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
+    verify_translated_multi_book_run(&mut budget, &input, &[plan], &units, &result).unwrap();
+}
+
+#[test]
+fn translation_carries_retained_earnings_and_reports_delta_cumulative_cta() {
+    let (units, mut input, mut plan) = fixture();
+    let first = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    let cad = units.lookup("CAD").unwrap().0;
+    input.period = "2026-02".into();
+    input.effective_from = date(2, 1);
+    input.effective_through = date(2, 28);
+    for member in &mut input.members {
+        member.snapshot.period = "Feb".into();
+        member.snapshot.effective_from = input.effective_from;
+        member.snapshot.effective_through = input.effective_through;
+        member.snapshot.known_at += 1;
+    }
+    input.members[1].stock = vec![
+        row(1, cad, 16000, 0),
+        row(2, cad, 0, 2000),
+        row(3, cad, 0, 10000),
+        row(4, cad, 0, 2000),
+        row(5, cad, 0, 4000),
+        row(6, cad, 2000, 0),
+    ];
+    input.members[1].income = vec![row(5, cad, 0, 4000), row(6, cad, 2000, 0)];
+    plan.opening = TranslationOpening {
+        source_digest: first.digest().unwrap(),
+        retained_earnings_functional_credit: 2000,
+        retained_earnings_reporting_credit: 1440,
+        cumulative_cta_credit: 560,
+    };
+    plan.closing_rate = rate(&units, 4, 5, date(2, 28), FxRatePurpose::PeriodClose);
+    plan.average_rate = rate(&units, 39, 50, date(2, 28), FxRatePurpose::PeriodAverage);
+    let second = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    let cta = &second.translations[0].statement.cta_schedule;
+    assert_eq!(cta.ending_cumulative_cta_credit, 1200);
+    assert_eq!(cta.delta_cta_credit, 640);
+    assert_eq!(cta.opening_net_assets_retranslation, 600);
+    assert_eq!(cta.period_net_income_spread, 40);
+    assert_eq!(
+        second.translations[0]
+            .statement
+            .ending_retained_earnings_reporting,
+        3000
+    );
+    assert_eq!(
+        second.translations[0].ending_retained_earnings_functional_credit,
+        4000
+    );
+    // The same complete history after Closing gives the same total equity and
+    // income. Closing changes the equity/unclosed-earnings presentation only.
+    input.members[1].stock = vec![
+        row(1, cad, 16000, 0),
+        row(2, cad, 0, 2000),
+        row(3, cad, 0, 10000),
+        row(4, cad, 0, 4000),
+        row(5, cad, 4000, 4000),
+        row(6, cad, 2000, 2000),
+    ];
+    plan.income_close_state = IncomeCloseState::Closed;
+    let closed = run(&units, &input, &[plan]).unwrap();
+    assert_eq!(
+        value(&closed.group.run.balance_sheet, "total_equity"),
+        value(&second.group.run.balance_sheet, "total_equity")
+    );
+    assert_eq!(
+        closed.group.run.income_statement,
+        second.group.run.income_statement
+    );
+    assert_eq!(closed.translations[0].statement.cta_schedule, *cta);
+}
+
+#[test]
+fn monthly_translation_carries_prior_unclosed_earnings_at_their_reporting_value() {
+    let (units, mut input, mut plan) = fixture();
+    let cad = units.lookup("CAD").unwrap().0;
+    input.period = "2026-02".into();
+    input.effective_from = date(2, 1);
+    input.effective_through = date(2, 28);
+    for member in &mut input.members {
+        member.snapshot.effective_from = input.effective_from;
+        member.snapshot.effective_through = input.effective_through;
+    }
+    // January never closed: stock carries both months, income only February.
+    input.members[1].stock = vec![
+        row(1, cad, 16000, 0),
+        row(2, cad, 0, 2000),
+        row(3, cad, 0, 10000),
+        row(5, cad, 0, 7000),
+        row(6, cad, 3000, 0),
+    ];
+    input.members[1].income = vec![row(5, cad, 0, 4000), row(6, cad, 2000, 0)];
+    plan.opening.retained_earnings_functional_credit = 2000;
+    plan.opening.retained_earnings_reporting_credit = 1440;
+    plan.opening.cumulative_cta_credit = 560;
+    plan.closing_rate = rate(&units, 4, 5, date(2, 28), FxRatePurpose::PeriodClose);
+    plan.average_rate = rate(&units, 39, 50, date(2, 28), FxRatePurpose::PeriodAverage);
+    let output = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    assert_eq!(
+        output.translations[0]
+            .statement
+            .translated_net_income_reporting,
+        1560
+    );
+    assert_eq!(
+        output.translations[0]
+            .statement
+            .ending_retained_earnings_reporting,
+        3000
+    );
+    assert_eq!(
+        output.translations[0]
+            .statement
+            .cta_schedule
+            .ending_cumulative_cta_credit,
+        1200
+    );
+    plan.opening.retained_earnings_functional_credit = 0;
+    assert!(run(&units, &input, &[plan]).is_err());
+}
+
+#[test]
+fn inactive_foreign_member_still_retains_its_snapshot_mapping_and_rate_evidence() {
+    let (units, mut input, mut plan) = fixture();
+    input.ownership.clear();
+    input.members[1].stock.clear();
+    input.members[1].income.clear();
+    plan.equity_layers.clear();
+    let output = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    assert_eq!(
+        output.translations[0]
+            .statement
+            .cta_schedule
+            .ending_cumulative_cta_credit,
+        0
+    );
+    assert_eq!(
+        output.translations[0]
+            .statement
+            .translated_net_income_reporting,
+        0
+    );
+    assert_eq!(output.group.members.len(), 2);
+    let mut changed = input.clone();
+    changed.members[1].snapshot.known_at += 1;
+    assert_ne!(
+        output.digest().unwrap(),
+        run(&units, &changed, &[plan]).unwrap().digest().unwrap()
+    );
+}
+
+#[test]
+fn translated_cross_book_pairs_share_accounts_and_preserve_only_external_balances() {
+    let (units, mut input, plan) = fixture();
+    let usd = units.lookup("USD").unwrap().0;
+    let cad = units.lookup("CAD").unwrap().0;
+    input.members[0].stock[0].debits = 9250;
+    input.members[0].stock.push(row(7, usd, 750, 0));
+    input.members[1].stock[0].debits = 15000;
+    input.members[1].stock.push(row(7, cad, 0, 1000));
+    // Period A/R and A/P movements are valid source counterpart activity;
+    // translation's income projection intentionally retains only P&L.
+    input.members[0].income.push(row(7, usd, 750, 0));
+    input.members[1].income.push(row(7, cad, 0, 1000));
+    for (key, us, ca) in [("loan-a", 450, 600), ("loan-b", 300, 400)] {
+        input.members[0]
+            .intercompany
+            .push(MemberIntercompanyContribution {
+                pair_key: key.into(),
+                kind: IntercompanyPairKind::ReciprocalReceivablePayable,
+                account_id: 7,
+                counterparty_entity: id(2),
+                stock_net: us,
+                income_net: us,
+            });
+        input.members[1]
+            .intercompany
+            .push(MemberIntercompanyContribution {
+                pair_key: key.into(),
+                kind: IntercompanyPairKind::ReciprocalReceivablePayable,
+                account_id: 7,
+                counterparty_entity: id(1),
+                stock_net: -ca,
+                income_net: -ca,
+            });
+    }
+    let result = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    assert_eq!(result.group.run.matched_pairs.len(), 2);
+    assert_eq!(value(&result.group.run.balance_sheet, "assets"), 20500);
+    assert_eq!(value(&result.group.run.balance_sheet, "liabilities"), 1500);
+    input.members[0].intercompany[0].stock_net -= 1;
+    assert!(
+        run(&units, &input, &[plan])
+            .unwrap_err()
+            .to_string()
+            .contains("loan-a")
+    );
+}
+
+#[test]
+fn fx_source_mapping_rate_and_opening_bindings_are_order_independent_and_tamper_sensitive() {
+    let (units, input, plan) = fixture();
+    let base = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    let mut reordered = input.clone();
+    reordered.members.reverse();
+    reordered.accounts.reverse();
+    for member in &mut reordered.members {
+        member.accounts.reverse();
+        member.mapping.entries.reverse();
+        member.stock.reverse();
+        member.income.reverse();
+    }
+    assert_eq!(
+        run(&units, &reordered, std::slice::from_ref(&plan)).unwrap(),
+        base
+    );
+    let mut changed = input.clone();
+    changed.members[1].snapshot.known_at += 1;
+    assert_ne!(
+        run(&units, &changed, std::slice::from_ref(&plan))
+            .unwrap()
+            .digest()
+            .unwrap(),
+        base.digest().unwrap()
+    );
+    let mut revised = plan.clone();
+    revised.closing_rate.source = "same-price-new-source".into();
+    let new_source = run(&units, &input, &[revised]).unwrap();
+    assert_eq!(
+        new_source.group.run.balance_sheet,
+        base.group.run.balance_sheet
+    );
+    assert_ne!(new_source.digest().unwrap(), base.digest().unwrap());
+    let mut tampered = base.clone();
+    tampered.translations[0]
+        .statement
+        .cta_schedule
+        .delta_cta_credit += 1;
+    assert_ne!(tampered.digest().unwrap(), base.digest().unwrap());
+    let cx = asupersync::Cx::detached_cancel_context();
+    let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
+    assert!(
+        verify_translated_multi_book_run(&mut budget, &input, &[plan], &units, &tampered).is_err()
+    );
+}
+
+#[test]
+fn incomplete_equity_history_cannot_hide_offsetting_historical_layers() {
+    let (units, mut input, mut plan) = fixture();
+    let cad = units.lookup("CAD").unwrap().0;
+    input.members[1]
+        .stock
+        .iter_mut()
+        .find(|row| row.account_id == 3)
+        .map(|row| {
+            row.debits = 100;
+            row.credits = 10100;
+        })
+        .unwrap();
+    assert!(
+        run(&units, &input, std::slice::from_ref(&plan))
+            .unwrap_err()
+            .to_string()
+            .contains("complete gross")
+    );
+    plan.equity_layers.push(EquityTranslationLayer {
+        account_id: 3,
+        historical_date: date(1, 20),
+        net: 100,
+        dividend: false,
+    });
+    plan.equity_layers.push(EquityTranslationLayer {
+        account_id: 3,
+        historical_date: date(1, 1),
+        net: -100,
+        dividend: false,
+    });
+    plan.historical_rates
+        .push(rate(&units, 4, 5, date(1, 20), FxRatePurpose::SpotClose));
+    // Decrease and reissue100 at different historical rates changes capital
+    // from7,000 to6,990. Adjust the parent's measured80% investment to5,592.
+    input.members[0]
+        .stock
+        .iter_mut()
+        .find(|row| row.account_id == 2)
+        .unwrap()
+        .debits = 5592;
+    input.members[0].stock[0].debits = 10008;
+    let result = run(&units, &input, &[plan]).unwrap();
+    assert_eq!(
+        result.translations[0]
+            .statement
+            .total_contributed_equity_reporting,
+        6990
+    );
+    assert_eq!(
+        result.translations[0]
+            .statement
+            .cta_schedule
+            .ending_cumulative_cta_credit,
+        570
+    );
+    assert_eq!(
+        result.translations[0].statement.functional_unit,
+        UnitId(cad)
+    );
+}
+
+#[test]
+fn missing_foreign_evidence_wrong_classification_and_stale_scope_refuse() {
+    let (units, input, plan) = fixture();
+    assert!(run(&units, &input, &[]).is_err());
+    assert!(run(&units, &input, &[plan.clone(), plan.clone()]).is_err());
+    let mut bad = plan.clone();
+    bad.entity_id = id(1);
+    assert!(run(&units, &input, &[bad]).is_err());
+    let mut bad = plan.clone();
+    bad.historical_rates.clear();
+    assert!(run(&units, &input, &[bad]).is_err());
+    let mut bad = plan.clone();
+    bad.closing_rate.as_of = date(1, 30);
+    assert!(run(&units, &input, &[bad]).is_err());
+    let mut bad = plan.clone();
+    bad.average_rate.purpose = FxRatePurpose::PeriodClose;
+    assert!(run(&units, &input, &[bad]).is_err());
+    let mut bad = plan.clone();
+    bad.equity_layers[0].account_id = 5;
+    assert!(run(&units, &input, &[bad]).is_err());
+    let mut bad = plan.clone();
+    bad.opening.retained_earnings_functional_credit = 1;
+    assert!(run(&units, &input, &[bad]).is_err());
+    let mut bad = plan.clone();
+    bad.income_close_state = IncomeCloseState::Closed;
+    assert!(run(&units, &input, &[bad]).is_err());
+    let mut bad = plan.clone();
+    bad.cta_account_id = 3000;
+    assert!(run(&units, &input, &[bad]).is_err());
+    let mut source = input.clone();
+    source.members[1]
+        .mapping
+        .entries
+        .retain(|map| map.source_account_id != 6);
+    assert!(run(&units, &source, std::slice::from_ref(&plan)).is_err());
+    let cx = asupersync::Cx::detached_cancel_context();
+    let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(0, 0), 4096);
+    assert!(consolidate_multi_book_with_translation(&mut budget, &input, &[plan], &units).is_err());
+}
+
+#[test]
+fn translated_pair_and_external_remainder_round_separately_before_elimination() {
+    let (units, mut input, mut plan) = fixture();
+    let usd = units.lookup("USD").unwrap().0;
+    let cad = units.lookup("CAD").unwrap().0;
+    input.ownership.clear();
+    plan.equity_layers.clear();
+    input.members[0].stock = vec![row(1, usd, 0, 1), row(7, usd, 1, 0)];
+    input.members[0].income.clear();
+    input.members[1].stock = vec![row(1, cad, 3, 0), row(7, cad, 0, 3)];
+    input.members[1].income.clear();
+    input.members[0].intercompany = vec![MemberIntercompanyContribution {
+        pair_key: "rounded-loan".into(),
+        kind: IntercompanyPairKind::ReciprocalReceivablePayable,
+        account_id: 7,
+        counterparty_entity: id(2),
+        stock_net: 1,
+        income_net: 0,
+    }];
+    input.members[1].intercompany = vec![MemberIntercompanyContribution {
+        pair_key: "rounded-loan".into(),
+        kind: IntercompanyPairKind::ReciprocalReceivablePayable,
+        account_id: 7,
+        counterparty_entity: id(1),
+        stock_net: -1,
+        income_net: 0,
+    }];
+
+    // At USD0.75/CAD, the one-unit loan rounds to USD1 and the independent
+    // two-unit external payable rounds to USD2. Rounding the whole CAD3 to
+    // USD2 before subtracting the USD1 loan would lose one external unit.
+    let result = run(&units, &input, &[plan]).unwrap();
+    let translated = &result.translations[0].statement;
+    assert_eq!(translated.total_assets_reporting, 2);
+    assert_eq!(translated.total_liabilities_reporting, 3);
+    assert_eq!(translated.translated_net_income_reporting, 0);
+    assert_eq!(translated.cta_schedule.ending_cumulative_cta_credit, -1);
+    assert_eq!(translated.cta_schedule.delta_cta_credit, -1);
+    assert_eq!(result.group.run.matched_pairs.len(), 1);
+    assert_eq!(result.group.run.eliminations.len(), 1);
+    assert!(result.group.run.eliminations[0].is_balanced());
+    assert_eq!(
+        result.group.run.eliminations[0]
+            .legs
+            .iter()
+            .map(|leg| (leg.account_id, leg.debits, leg.credits))
+            .collect::<Vec<_>>(),
+        vec![(1300, 0, 1), (2300, 1, 0)]
+    );
+    assert_eq!(value(&result.group.run.balance_sheet, "assets"), 1);
+    assert_eq!(value(&result.group.run.balance_sheet, "liabilities"), 2);
+    assert_eq!(value(&result.group.run.balance_sheet, "total_equity"), -1);
+    assert_eq!(value(&result.group.run.balance_sheet, "balance_check"), 0);
+}
+
+#[test]
+fn translated_retained_earnings_cannot_map_to_nci_or_eliminated_capital_even_when_opening_is_zero()
+{
+    let (units, input, plan) = fixture();
+    assert_eq!(plan.opening.retained_earnings_functional_credit, 0);
+    assert_eq!(plan.opening.retained_earnings_reporting_credit, 0);
+    for target in [3200, 3000] {
+        let mut changed = input.clone();
+        changed.members[1]
+            .mapping
+            .entries
+            .iter_mut()
+            .find(|entry| entry.source_account_id == plan.retained_earnings_account_id)
+            .unwrap()
+            .group_account_id = target;
+        let error = run(&units, &changed, std::slice::from_ref(&plan))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("retained earnings"), "{error}");
+        assert!(
+            error.contains("NCI") && error.contains("capital"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn foreign_unmapped_gross_activity_cannot_disappear_when_normalization_nets_it_to_zero() {
+    let (units, input, plan) = fixture();
+    let cad = units.lookup("CAD").unwrap().0;
+    for stock in [true, false] {
+        let mut changed = input.clone();
+        let foreign = &mut changed.members[1];
+        foreign.accounts.push(account(9, "UNMAPPED-FOREIGN", 1));
+        let rows = if stock {
+            &mut foreign.stock
+        } else {
+            &mut foreign.income
+        };
+        rows.push(row(9, cad, 7, 7));
+        let error = run(&units, &changed, std::slice::from_ref(&plan))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unmapped"), "stock={stock}: {error}");
+        assert!(error.contains("gross"), "stock={stock}: {error}");
+    }
+}
+
+#[test]
+fn dividends_use_their_historical_rate_and_reduce_retained_earnings_without_changing_income() {
+    let (units, mut input, mut plan) = fixture();
+    let cad = units.lookup("CAD").unwrap().0;
+    input.members[1].stock[0].debits = 13000;
+    input.members[1].stock.push(row(8, cad, 1000, 0));
+    plan.equity_layers.push(EquityTranslationLayer {
+        account_id: 8,
+        historical_date: date(1, 20),
+        net: 1000,
+        dividend: true,
+    });
+    plan.historical_rates
+        .push(rate(&units, 37, 50, date(1, 20), FxRatePurpose::SpotClose));
+
+    // Functional net assets are CAD11,000: USD8,250 at closing. Historical
+    // capital is USD7,000, income USD1,440, dividend USD740. Hence retained
+    // earnings are USD700 and CTA is 8,250 - 7,000 - 700 = USD550.
+    let result = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    let foreign = &result.translations[0];
+    assert_eq!(foreign.statement.total_dividends_reporting, 740);
+    assert_eq!(foreign.statement.translated_net_income_reporting, 1440);
+    assert_eq!(foreign.statement.ending_retained_earnings_reporting, 700);
+    assert_eq!(foreign.ending_retained_earnings_functional_credit, 1000);
+    assert_eq!(
+        foreign.statement.cta_schedule.ending_cumulative_cta_credit,
+        550
+    );
+    assert_eq!(foreign.statement.cta_schedule.delta_cta_credit, 550);
+    assert_eq!(foreign.statement.cta_schedule.period_net_income_spread, 60);
+    assert_eq!(
+        foreign.statement.cta_schedule.equity_and_dividend_spread,
+        490
+    );
+    assert_eq!(value(&result.group.run.balance_sheet, "assets"), 19750);
+    assert_eq!(value(&result.group.run.balance_sheet, "liabilities"), 1500);
+    assert_eq!(
+        value(&result.group.run.balance_sheet, "total_equity"),
+        18250
+    );
+    assert_eq!(
+        value(&result.group.run.income_statement, "net_income"),
+        1152
+    );
+    assert_eq!(
+        result.group.run.equity_reconciliations[0].non_controlling_interest_equity,
+        1650
+    );
+    assert_eq!(value(&result.group.run.balance_sheet, "balance_check"), 0);
+
+    // Closing and average rates cannot substitute for the dividend's date.
+    plan.historical_rates.pop();
+    assert!(run(&units, &input, &[plan]).is_err());
+}
+
+#[test]
+fn translated_receivable_payable_period_mismatch_refuses_even_when_stock_matches() {
+    let (units, mut input, plan) = fixture();
+    let usd = units.lookup("USD").unwrap().0;
+    let cad = units.lookup("CAD").unwrap().0;
+    input.members[0].stock[0].debits = 9250;
+    input.members[0].stock.push(row(7, usd, 750, 0));
+    input.members[1].stock[0].debits = 15000;
+    input.members[1].stock.push(row(7, cad, 0, 1000));
+    input.members[0].income.push(row(7, usd, 750, 0));
+    input.members[1].income.push(row(7, cad, 0, 1000));
+    input.members[0].intercompany = vec![MemberIntercompanyContribution {
+        pair_key: "timing-loan".into(),
+        kind: IntercompanyPairKind::ReciprocalReceivablePayable,
+        account_id: 7,
+        counterparty_entity: id(2),
+        stock_net: 750,
+        income_net: 750,
+    }];
+    input.members[1].intercompany = vec![MemberIntercompanyContribution {
+        pair_key: "timing-loan".into(),
+        kind: IntercompanyPairKind::ReciprocalReceivablePayable,
+        account_id: 7,
+        counterparty_entity: id(1),
+        stock_net: -1000,
+        income_net: -1000,
+    }];
+    let matching = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    assert_eq!(matching.group.run.matched_pairs.len(), 1);
+    assert_eq!(
+        value(&matching.group.run.balance_sheet, "liabilities"),
+        1500
+    );
+
+    // The cumulative CAD1,000 and USD750 still match exactly. Only CAD900
+    // occurred in this period, however: its translated USD675 must not be
+    // dropped merely because this account is outside the income statement.
+    input.members[1]
+        .income
+        .iter_mut()
+        .find(|row| row.account_id == 7)
+        .unwrap()
+        .credits = 900;
+    input.members[1].intercompany[0].income_net = -900;
+    let error = run(&units, &input, &[plan]).unwrap_err().to_string();
+    assert!(error.contains("timing-loan"), "{error}");
+    assert!(error.contains("750") && error.contains("675"), "{error}");
+}
+
+#[test]
+fn foreign_revenue_expense_pairs_use_average_rates_and_refuse_mismatched_or_prior_period_contributions()
+ {
+    let (units, mut input, plan) = fixture();
+    let usd = units.lookup("USD").unwrap().0;
+    let cad = units.lookup("CAD").unwrap().0;
+    input.members[0].accounts.push(account(8, "ServiceFee", 4));
+    input.members[0].mapping.entries.push(AccountMapping {
+        source_account_id: 8,
+        group_account_id: 4000,
+    });
+    input.members[0].stock[0].debits = 10720;
+    input.members[0].stock.push(row(8, usd, 0, 720));
+    input.members[0].income.push(row(8, usd, 0, 720));
+    input.members[1].stock[0].debits = 13000;
+    input.members[1]
+        .stock
+        .iter_mut()
+        .find(|row| row.account_id == 6)
+        .unwrap()
+        .debits = 2000;
+    input.members[1]
+        .income
+        .iter_mut()
+        .find(|row| row.account_id == 6)
+        .unwrap()
+        .debits = 2000;
+    input.members[0].intercompany = vec![MemberIntercompanyContribution {
+        pair_key: "service-fee".into(),
+        kind: IntercompanyPairKind::ReciprocalRevenueExpense,
+        account_id: 8,
+        counterparty_entity: id(2),
+        stock_net: -720,
+        income_net: -720,
+    }];
+    input.members[1].intercompany = vec![MemberIntercompanyContribution {
+        pair_key: "service-fee".into(),
+        kind: IntercompanyPairKind::ReciprocalRevenueExpense,
+        account_id: 6,
+        counterparty_entity: id(1),
+        stock_net: 1000,
+        income_net: 1000,
+    }];
+
+    // The CAD1,000 fee translates to USD720 at the average0.72, not USD750
+    // at closing0.75. Sub's remaining external profit is CAD2,000; after its
+    // fee it earns CAD1,000 (USD720), of which NCI receives USD144. Group
+    // external revenue2160 - external costs720 - NCI144 = income1296.
+    let output = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    let translated = &output.translations[0].statement;
+    assert_eq!(translated.functional_unit, UnitId(cad));
+    assert_eq!(translated.translated_net_income_reporting, 720);
+    assert_eq!(translated.cta_schedule.ending_cumulative_cta_credit, 530);
+    let pair = &output.group.run.matched_pairs[0];
+    assert_eq!(pair.pair_code, "service-fee");
+    assert_eq!((pair.entity_a_net, pair.entity_b_net), (-720, 720));
+    assert!(pair.difference_leg.is_none());
+    let elimination = output
+        .group
+        .run
+        .income_eliminations
+        .iter()
+        .find(|entry| entry.code.contains("service-fee"))
+        .unwrap();
+    assert_eq!(
+        elimination
+            .legs
+            .iter()
+            .map(|leg| (leg.account_id, leg.debits, leg.credits))
+            .collect::<Vec<_>>(),
+        vec![(4000, 720, 0), (5000, 0, 720)]
+    );
+    assert!(elimination.is_balanced());
+    assert_eq!(value(&output.group.run.income_statement, "revenue"), 2160);
+    assert_eq!(value(&output.group.run.income_statement, "expense"), 864);
+    assert_eq!(
+        value(&output.group.run.income_statement, "net_income"),
+        1296
+    );
+    assert_eq!(value(&output.group.run.balance_sheet, "assets"), 20470);
+    assert_eq!(value(&output.group.run.balance_sheet, "liabilities"), 1500);
+    assert_eq!(
+        value(&output.group.run.balance_sheet, "total_equity"),
+        18970
+    );
+    assert_eq!(value(&output.group.run.balance_sheet, "balance_check"), 0);
+
+    // A fully balanced parent source measured at the closing equivalent
+    // cannot make a revenue/expense pair match at the wrong registered rate.
+    let mut wrong_rate = input.clone();
+    wrong_rate.members[0].stock[0].debits = 10750;
+    wrong_rate.members[0]
+        .stock
+        .iter_mut()
+        .find(|row| row.account_id == 8)
+        .unwrap()
+        .credits = 750;
+    wrong_rate.members[0].income[0].credits = 750;
+    wrong_rate.members[0].intercompany[0].stock_net = -750;
+    wrong_rate.members[0].intercompany[0].income_net = -750;
+    let error = run(&units, &wrong_rate, std::slice::from_ref(&plan))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("service-fee"), "{error}");
+    assert!(error.contains("750") && error.contains("720"), "{error}");
+
+    // A contribution carried from an earlier period cannot inherit this
+    // period's average rate. Gross stock covers2,000, but the period's
+    // contribution covers only1,000; the unsupported scope must be explicit.
+    input.members[1].intercompany[0].stock_net = 2000;
+    let error = run(&units, &input, &[plan]).unwrap_err().to_string();
+    assert!(error.contains("service-fee"), "{error}");
+    assert!(error.contains("stock/income scopes"), "{error}");
+}
