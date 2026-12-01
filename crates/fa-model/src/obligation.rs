@@ -264,7 +264,7 @@ pub fn validate_terms(
                 "names a debit leg; an obligation is booked on a credit leg",
             ));
         }
-        if version == RECEIVABLE_TERMS_VERSION && leg.amount.mantissa <= 0 {
+        if leg.amount.mantissa <= 0 {
             return Err((
                 "extensions.obligation_maturity",
                 "maturity terms require a positive target leg amount",
@@ -305,7 +305,7 @@ pub fn validate_terms(
                 "installments overflow their total",
             ))?;
         }
-        if Some(total) != leg.amount.mantissa.checked_abs() {
+        if total != leg.amount.mantissa {
             return Err((
                 "extensions.obligation_maturity",
                 "installments must total exactly the leg's amount",
@@ -568,6 +568,34 @@ mod tests {
         .unwrap();
         assert!(InlineObligationTerms::decode_list(&zero).is_err());
         assert!(validate_terms(&zero, &legs()).is_err());
+
+        // v1 credit-only terms also refuse zero or negative target legs,
+        // whether scheduled (where abs() must not mask a negative target) or
+        // unscheduled (MissingMaturity).
+        let v1_contractual = InlineObligationTerms::encode_list(&[term(
+            1,
+            ObligationStatus::Contractual,
+            vec![installment(100, 300)],
+        )])
+        .unwrap();
+        let v1_missing = InlineObligationTerms::encode_list(&[term(
+            1,
+            ObligationStatus::MissingMaturity,
+            Vec::new(),
+        )])
+        .unwrap();
+        assert_eq!(validate_terms(&v1_contractual, &legs()), Ok(()));
+        assert_eq!(validate_terms(&v1_missing, &legs()), Ok(()));
+        for bad_amount in [0, -300] {
+            let mut bad_legs = legs();
+            bad_legs[1].amount.mantissa = bad_amount;
+            for payload in [&v1_contractual, &v1_missing] {
+                assert!(
+                    validate_terms(payload, &bad_legs)
+                        .is_err_and(|(_, why)| why.contains("positive target"))
+                );
+            }
+        }
     }
 
     #[test]

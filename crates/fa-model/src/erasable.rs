@@ -217,7 +217,7 @@ impl<T> Erasable<T> {
     /// The largest sealed length a value of at most `max_plain` canonical
     /// bytes can have (salt, length prefix, and tag around it).
     const fn sealed_bound(max_plain: usize) -> usize {
-        SALT_BYTES + 4 + max_plain + TAG_BYTES
+        max_plain.saturating_add(SALT_BYTES + 4 + TAG_BYTES)
     }
 
     /// True iff this field decodes under `max_plain`: the bound the decoder
@@ -273,6 +273,11 @@ mod tests {
         assert_eq!(d.open(&KEY, 1024).unwrap(), "Rent — March");
         assert_eq!(d.subject_ref(), Some(VId(5)));
         assert!(!format!("{e:?}").contains("Rent"));
+        // Unbounded caller limits must saturate rather than overflow or wrap.
+        assert!(e.fits(usize::MAX));
+        let mut r_max = Reader::new(&b);
+        assert_eq!(Erasable::<String>::decode(&mut r_max, usize::MAX).unwrap(), e);
+        r_max.finish().unwrap();
     }
 
     #[test]

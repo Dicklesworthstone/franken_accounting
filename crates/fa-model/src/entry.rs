@@ -1841,10 +1841,13 @@ impl EntryPayload {
                     }
                     if source_ordinals.len() != self.legs.len()
                         || !strictly_ascending(source_ordinals, |o| *o)
+                        || source_ordinals
+                            .iter()
+                            .any(|o| usize::from(*o) >= MAX_LEGS_PER_ENTRY)
                     {
                         return Err(invalid(
                             "pending.disposition",
-                            "source_ordinals is parallel to legs and strictly ascending",
+                            "source_ordinals is parallel to legs, in range, and strictly ascending",
                         ));
                     }
                 }
@@ -2269,21 +2272,30 @@ impl EntryPayload {
             return Err(invalid("tags.value", "exceeds max_tag_bytes_value"));
         }
         if let EntryOrigin::Migration {
+            source_system,
             source_id,
             source_entered_by,
             source_approved_by,
             ..
         } = &self.origin
-            && (!source_id.fits(MAX_EXTERNAL_ID_BYTES)
+        {
+            if source_system.len() > MAX_SYSTEM_BYTES {
+                return Err(invalid(
+                    "origin.migration",
+                    "source_system exceeds max_system_bytes",
+                ));
+            }
+            if !source_id.fits(MAX_EXTERNAL_ID_BYTES)
                 || [source_entered_by, source_approved_by]
                     .into_iter()
                     .flatten()
-                    .any(|e| !e.fits(MAX_EXTERNAL_ID_BYTES)))
-        {
-            return Err(invalid(
-                "origin.migration",
-                "a migrated source field exceeds max_external_id_bytes",
-            ));
+                    .any(|e| !e.fits(MAX_EXTERNAL_ID_BYTES))
+            {
+                return Err(invalid(
+                    "origin.migration",
+                    "a migrated source field exceeds max_external_id_bytes",
+                ));
+            }
         }
         if let Some(b) = &self.base_totals {
             if b.rate_doc_oids.len() > MAX_RATE_DOCS
@@ -2331,11 +2343,10 @@ impl EntryPayload {
                 "must be strictly ascending by (system, id digest) and within bounds",
             ));
         }
-        let tag_bytes: usize = self
-            .tags
-            .iter()
-            .map(|t| t.key.len() + t.value.wire_len())
-            .sum();
+        let tag_bytes: usize = self.tags.iter().fold(0usize, |acc, t| {
+            acc.saturating_add(t.key.len())
+                .saturating_add(t.value.wire_len())
+        });
         if self.tags.len() > MAX_TAGS
             || tag_bytes > MAX_TAGS_BYTES
             || self
@@ -3723,6 +3734,29 @@ mod tests {
                 ..
             }
         ));
+
+        let mut bad_source_system = proposal(two_legs());
+        bad_source_system.origin = EntryOrigin::Migration {
+            run_ref: VId(1),
+            source_system: "s".repeat(MAX_SYSTEM_BYTES + 1),
+            source_id: desc("JE-1"),
+            source_recorded_at_ns: None,
+            source_entered_by: None,
+            source_approved_by: None,
+            batch_oid: Oid([9; 32]),
+        };
+        assert!(matches!(
+            bad_source_system.validate().unwrap_err(),
+            EntryError::Invalid {
+                what: "origin.migration",
+                ..
+            }
+        ));
+        if let EntryOrigin::Migration { source_system, .. } = &mut bad_source_system.origin {
+            *source_system = "s".repeat(MAX_SYSTEM_BYTES);
+        }
+        let sealed = bad_source_system.seal(vec![], None).unwrap();
+        assert_eq!(Entry::decode(&sealed.encode().unwrap()).unwrap(), sealed);
     }
 
     #[test]
@@ -4368,6 +4402,21 @@ mod tests {
         });
         assert!(matches!(
             bad.validate().unwrap_err(),
+            EntryError::Invalid {
+                what: "pending.disposition",
+                ..
+            }
+        ));
+        let mut out_of_range = posts.clone();
+        out_of_range.pending = Some(Pending {
+            timeout_ns: None,
+            resolution_of: Some(target),
+            disposition: Some(Disposition::Posts {
+                source_ordinals: vec![0, MAX_LEGS_PER_ENTRY as u16],
+            }),
+        });
+        assert!(matches!(
+            out_of_range.validate().unwrap_err(),
             EntryError::Invalid {
                 what: "pending.disposition",
                 ..

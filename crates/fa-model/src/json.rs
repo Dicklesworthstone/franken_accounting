@@ -626,7 +626,14 @@ pub mod toon {
         if first_fields.is_empty() {
             return None;
         }
-        let header: Vec<String> = first_fields.iter().map(|(k, _)| k.clone()).collect();
+        let mut header = Vec::with_capacity(first_fields.len());
+        let mut seen_header = std::collections::BTreeSet::new();
+        for (k, _) in first_fields {
+            if !seen_header.insert(k.as_str()) {
+                return None;
+            }
+            header.push(k.clone());
+        }
         for row in rows {
             let Json::Obj(fields) = row else {
                 return None;
@@ -634,9 +641,12 @@ pub mod toon {
             if fields.len() != header.len() {
                 return None;
             }
-            for key in &header {
-                let (_, val) = fields.iter().find(|(k, _)| k == key)?;
-                if !val.is_primitive() {
+            let mut seen_row = std::collections::BTreeSet::new();
+            for (k, val) in fields {
+                if !val.is_primitive()
+                    || !seen_header.contains(k.as_str())
+                    || !seen_row.insert(k.as_str())
+                {
                     return None;
                 }
             }
@@ -794,5 +804,36 @@ pub mod toon {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toon_tabular_requires_distinct_matching_keys_across_rows() {
+        let uniform = Json::Arr(vec![
+            Json::Obj(vec![("a".into(), Json::Int(1)), ("b".into(), Json::Int(2))]),
+            Json::Obj(vec![("b".into(), Json::Int(4)), ("a".into(), Json::Int(3))]),
+        ]);
+        assert_eq!(uniform.render_toon(), "[2]{a,b}:\n  1,2\n  3,4");
+
+        // Duplicate keys in the first object or a later row must not masquerade
+        // as a uniform tabular schema and silently drop another key.
+        let dup_header = Json::Arr(vec![
+            Json::Obj(vec![("a".into(), Json::Int(1)), ("a".into(), Json::Int(2))]),
+            Json::Obj(vec![("a".into(), Json::Int(3)), ("b".into(), Json::Int(4))]),
+        ]);
+        let rendered = dup_header.render_toon();
+        assert!(!rendered.starts_with("[2]{"), "got: {rendered}");
+        assert!(rendered.contains("b: 4"), "got: {rendered}");
+
+        let dup_row = Json::Arr(vec![
+            Json::Obj(vec![("a".into(), Json::Int(1)), ("b".into(), Json::Int(2))]),
+            Json::Obj(vec![("a".into(), Json::Int(3)), ("a".into(), Json::Int(4))]),
+        ]);
+        let rendered_row = dup_row.render_toon();
+        assert!(!rendered_row.starts_with("[2]{"), "got: {rendered_row}");
     }
 }
