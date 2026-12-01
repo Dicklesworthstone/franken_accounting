@@ -50,7 +50,7 @@ impl PeriodDef {
 
     /// Last civil day (inclusive).
     pub fn last_day(&self) -> DateDay {
-        DateDay(self.end.0 - 1)
+        DateDay(self.end.0.saturating_sub(1))
     }
 }
 

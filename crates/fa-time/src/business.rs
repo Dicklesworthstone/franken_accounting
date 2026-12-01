@@ -191,8 +191,9 @@ impl BusinessCalendar {
                 {
                     return Ok(candidate);
                 }
-                let candidate = self.add_business_days(date, -direction)?;
-                if same_month(candidate) {
+                if let Ok(candidate) = self.add_business_days(date, -direction)
+                    && same_month(candidate)
+                {
                     Ok(candidate)
                 } else {
                     Err(BusinessDayError::NoBusinessDayInMonth { year, month })
@@ -484,6 +485,39 @@ mod tests {
             Ok(first.succ().unwrap())
         );
         assert_eq!(calendar.business_days_between(first, last), 4_294_967_294);
+
+        // When the entire boundary month is closed, ModifiedFollowing/ModifiedPreceding
+        // must report NoBusinessDayInMonth rather than leaking OutOfRange from the fallback.
+        let (first_y, first_m, _) = first.ymd();
+        let mut first_month_holidays = Vec::new();
+        let mut cur = first;
+        while cur.ymd().0 == first_y && cur.ymd().1 == first_m {
+            first_month_holidays.push(cur);
+            cur = cur.succ().unwrap();
+        }
+        let closed_first = BusinessCalendar::new(&WEEK, first_month_holidays).unwrap();
+        assert_eq!(
+            closed_first.adjust(first, BusinessDayConvention::ModifiedFollowing),
+            Err(BusinessDayError::NoBusinessDayInMonth {
+                year: first_y,
+                month: first_m,
+            })
+        );
+        let (last_y, last_m, _) = last.ymd();
+        let mut last_month_holidays = Vec::new();
+        let mut cur = last;
+        while cur.ymd().0 == last_y && cur.ymd().1 == last_m {
+            last_month_holidays.push(cur);
+            cur = cur.pred().unwrap();
+        }
+        let closed_last = BusinessCalendar::new(&WEEK, last_month_holidays).unwrap();
+        assert_eq!(
+            closed_last.adjust(last, BusinessDayConvention::ModifiedPreceding),
+            Err(BusinessDayError::NoBusinessDayInMonth {
+                year: last_y,
+                month: last_m,
+            })
+        );
     }
 
     #[test]

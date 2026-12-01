@@ -74,6 +74,12 @@ impl CustomYear {
         fiscal_year: i32,
         periods: &[(DateDay, DateDay)],
     ) -> Result<Self, DateError> {
+        if !(1..=MAX_CUSTOM_PERIODS).contains(&periods.len()) {
+            return Err(DateError::InvalidCalendar(format!(
+                "fiscal year {fiscal_year} declares {} periods; a custom year holds 1..={MAX_CUSTOM_PERIODS}",
+                periods.len()
+            )));
+        }
         let mut bounds: Vec<DateDay> = Vec::with_capacity(periods.len() + 1);
         for (i, (start, end)) in periods.iter().enumerate() {
             if let Some(last) = bounds.last()
