@@ -421,3 +421,174 @@ fn historical_query_tokens_keep_the_same_authority_over_the_real_daemon_socket()
     assert_eq!(exit, 0, "{stdout}{stderr}");
     assert_eq!(daemon_exit, 0, "{rest}");
 }
+
+#[test]
+fn resident_scoped_period_activity_certifies_and_replays_only_the_selected_root() {
+    use fa_cli::json::{self, Json};
+
+    let dir = tmp("scoped-period-activity");
+    let (book_dir, _) = book(&dir);
+    let b = book_dir.to_str().unwrap();
+    let head = || {
+        let info = json::parse(&ok(&["book", "info", "--book", b, "--json"])).unwrap();
+        match info.get("coordinate").unwrap().get("known_at").unwrap() {
+            Json::Int(seq) => *seq,
+            other => panic!("known_at: {other:?}"),
+        }
+    };
+    let pin = head();
+    let at = pin.to_string();
+    let issue = |holder: &str, root: &str| {
+        let path = dir.join(format!("{holder}.token"));
+        let file = path.to_str().unwrap();
+        ok(&[
+            "capability",
+            "issue",
+            "--book",
+            b,
+            "--holder",
+            holder,
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--op",
+            "produce",
+            "--account",
+            root,
+            "--period",
+            "FY2026-P03",
+            "--known-at-most",
+            &at,
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+            "--grant",
+            "produce",
+            "--out",
+            file,
+            "--json",
+        ]);
+        file.to_owned()
+    };
+    let cash = issue("cash-auditor", "1000");
+    let rent = issue("rent-auditor", "6000");
+    let read = [
+        "tb",
+        "--period",
+        "FY2026-P03",
+        "--activity",
+        "--as-known-at",
+        &at,
+        "--token",
+        &cash,
+        "--book",
+        b,
+        "--json",
+    ];
+    let mut direct_argv = read.to_vec();
+    direct_argv.extend(["--via", "direct"]);
+    let direct = json::parse(&ok(&direct_argv)).unwrap();
+    let mut daemon = start(&book_dir);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut certify_argv = read.to_vec();
+        certify_argv.extend(["--certify", "--via", "fad"]);
+        let stdout = ok(&certify_argv);
+        assert_eq!(checked(&stdout), ["trial_balance", "report_certificate"]);
+        let mut events = stdout.lines().map(|line| json::parse(line).unwrap());
+        let served = events.next().unwrap();
+        let certificate = events.next().unwrap();
+        assert_eq!(served.get("coordinate"), direct.get("coordinate"));
+        assert_eq!(served.get("authority"), direct.get("authority"));
+        let served_data = served.get("data").unwrap();
+        assert_eq!(
+            served_data.get("mode").and_then(Json::as_str),
+            Some("scoped_activity")
+        );
+        let rows = served_data.get("rows").unwrap().as_arr().unwrap();
+        assert_eq!(
+            served_data.get("rows"),
+            direct.get("data").unwrap().get("rows")
+        );
+        let [cash_row] = rows else {
+            panic!("expected only the visible cash leg: {rows:?}");
+        };
+        assert_eq!(cash_row.get("code").and_then(Json::as_str), Some("1000"));
+        assert_eq!(
+            cash_row.get("debits").and_then(Json::as_str),
+            Some("0.00 USD")
+        );
+        assert_eq!(
+            cash_row.get("credits").and_then(Json::as_str),
+            Some("10.00 USD")
+        );
+        let oid = certificate
+            .get("data")
+            .unwrap()
+            .get("oid")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        let locator = format!("C:{oid}");
+        let replay = ok(&[
+            "replay", &locator, "--token", &cash, "--book", b, "--via", "fad", "--json",
+        ]);
+        assert_eq!(checked(&replay), ["trial_balance", "report_replayed"]);
+        let replayed = json::parse(replay.lines().next().unwrap()).unwrap();
+        assert_eq!(
+            replayed.get("data").unwrap().get("rows"),
+            served_data.get("rows")
+        );
+        assert_eq!(replayed.get("coordinate"), served.get("coordinate"));
+
+        let before_refusals = head();
+        for (argv, expected, refusal) in [
+            (
+                vec![
+                    "tb",
+                    "--period",
+                    "FY2026-P03",
+                    "--activity",
+                    "--certify",
+                    "--token",
+                    &cash,
+                ],
+                7,
+                "FA-REF-011",
+            ),
+            (
+                vec!["replay", &locator, "--token", &rent],
+                8,
+                fa::certificate::code::CERTIFICATE_INVALID,
+            ),
+        ] {
+            let mut argv = argv;
+            argv.extend(["--book", b, "--via", "fad", "--json"]);
+            let (status, stdout, stderr) = fa(&argv);
+            assert_eq!(status, expected, "{argv:?}\n{stdout}\n{stderr}");
+            let denied = json::parse(stdout.trim()).unwrap();
+            assert_eq!(denied.get("book"), Some(&Json::Null));
+            assert_eq!(denied.get("coordinate"), Some(&Json::Null));
+            assert_eq!(
+                denied
+                    .get("data")
+                    .unwrap()
+                    .get("refusal_id")
+                    .and_then(Json::as_str),
+                Some(refusal),
+            );
+            assert_eq!(head(), before_refusals);
+        }
+    }));
+    let (exit, stdout, stderr) = fad(&["stop", "--book", b, "--json"]);
+    if exit != 0 && daemon.child.try_wait().ok().flatten().is_none() {
+        let _ = daemon.child.kill();
+    }
+    let (daemon_exit, rest) = daemon.finish();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+    assert_eq!(exit, 0, "{stdout}{stderr}");
+    assert_eq!(daemon_exit, 0, "{rest}");
+}

@@ -1211,7 +1211,7 @@ fn scoped_period_activity_folds_posting_resolution_legs_and_releases_pending_hol
     // Compare against whole-book period activity projected onto subtree `1000` (`1010`, `1020`).
     let whole = h
         .book
-        .period_activity_at(&h.cx(), &periods, Some(head))
+        .period_activity(&h.cx(), &periods, Some(head))
         .unwrap();
     let expected_rows: Vec<_> = whole
         .rows
