@@ -126,10 +126,11 @@ impl TbCorpus {
             .root
             .get("schema_version")
             .and_then(Value::as_int)
+            .and_then(|v| u32::try_from(v).ok())
             .ok_or_else(|| FormatError::Parse {
                 format: FMT,
-                detail: "missing schema_version".to_owned(),
-            })? as u32;
+                detail: "missing or out-of-range schema_version".to_owned(),
+            })?;
         if schema_version != 1 {
             return Err(FormatError::Parse {
                 format: FMT,
@@ -256,11 +257,24 @@ fn known(
 /// Evaluate a single [`TbScenario`] under FrankenAccounting's two-phase hold and
 /// worst-case reservation limit semantics.
 pub fn evaluate_scenario(scenario: &TbScenario) -> Result<TbScenarioResult, FormatError> {
-    let mut accounts: BTreeMap<String, TbAccountState> = scenario
-        .accounts
-        .iter()
-        .map(|a| (a.code.clone(), a.clone()))
-        .collect();
+    let mut accounts: BTreeMap<String, TbAccountState> = BTreeMap::new();
+    for acct in &scenario.accounts {
+        if acct.max_debit_net < 0 {
+            return Err(FormatError::TigerBeetleViolation {
+                scenario: scenario.id.clone(),
+                detail: format!(
+                    "account {} has negative max_debit_net {}",
+                    acct.code, acct.max_debit_net
+                ),
+            });
+        }
+        if accounts.insert(acct.code.clone(), acct.clone()).is_some() {
+            return Err(FormatError::TigerBeetleViolation {
+                scenario: scenario.id.clone(),
+                detail: format!("duplicate account code {}", acct.code),
+            });
+        }
+    }
     let mut holds: BTreeMap<String, PendingHold> = BTreeMap::new();
     let mut outcomes = Vec::with_capacity(scenario.steps.len());
 
@@ -273,6 +287,12 @@ pub fn evaluate_scenario(scenario: &TbScenario) -> Result<TbScenarioResult, Form
                 amount,
                 ..
             } => {
+                if *amount <= 0 {
+                    return Err(FormatError::TigerBeetleViolation {
+                        scenario: scenario.id.clone(),
+                        detail: format!("post step {id} requires positive amount, got {amount}"),
+                    });
+                }
                 let dr_acct = accounts.get(debit_account).ok_or_else(|| {
                     FormatError::TigerBeetleViolation {
                         scenario: scenario.id.clone(),
@@ -315,6 +335,18 @@ pub fn evaluate_scenario(scenario: &TbScenario) -> Result<TbScenarioResult, Form
                 expiry_day,
                 ..
             } => {
+                if *amount <= 0 {
+                    return Err(FormatError::TigerBeetleViolation {
+                        scenario: scenario.id.clone(),
+                        detail: format!("pending step {id} requires positive amount, got {amount}"),
+                    });
+                }
+                if holds.contains_key(id) {
+                    return Err(FormatError::TigerBeetleViolation {
+                        scenario: scenario.id.clone(),
+                        detail: format!("duplicate pending hold id {id}"),
+                    });
+                }
                 let dr_acct = accounts.get(debit_account).ok_or_else(|| {
                     FormatError::TigerBeetleViolation {
                         scenario: scenario.id.clone(),
@@ -608,4 +640,50 @@ fn parse_kv_i32(part: &str, prefix: &str) -> Result<i32, FormatError> {
         format: "tigerbeetle_corpus_v1",
         detail: format!("invalid integer in {part:?}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tigerbeetle_refuses_nonpositive_amounts_duplicate_pending_ids_and_truncating_version() {
+        let truncated_ver = TIGERBEETLE_CORPUS_TOML.replace(
+            "schema_version = 1",
+            "schema_version = 4294967297",
+        );
+        assert!(TbCorpus::parse(&truncated_ver).is_err());
+
+        let base = TbCorpus::embedded().unwrap().scenarios[0].clone();
+        let mut neg_post = base.clone();
+        neg_post.steps = vec![TbStep::Post {
+            id: "T_NEG".into(),
+            debit_account: "1000".into(),
+            credit_account: "2000".into(),
+            amount: -100,
+            day: 10,
+        }];
+        assert!(evaluate_scenario(&neg_post).is_err());
+
+        let mut dup_pending = base;
+        dup_pending.steps = vec![
+            TbStep::Pending {
+                id: "P1".into(),
+                debit_account: "1000".into(),
+                credit_account: "2000".into(),
+                amount: 100,
+                day: 10,
+                expiry_day: 20,
+            },
+            TbStep::Pending {
+                id: "P1".into(),
+                debit_account: "1000".into(),
+                credit_account: "2000".into(),
+                amount: 200,
+                day: 11,
+                expiry_day: 20,
+            },
+        ];
+        assert!(evaluate_scenario(&dup_pending).is_err());
+    }
 }

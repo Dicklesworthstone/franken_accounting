@@ -1441,7 +1441,16 @@ fn parse_iif_with_timestamps(
                 let (side, mantissa) = if signed > 0 {
                     (Side::Debit, signed)
                 } else {
-                    (Side::Credit, -signed)
+                    (
+                        Side::Credit,
+                        signed.checked_neg().ok_or_else(|| FormatError::Overflow {
+                            format: FMT,
+                            detail: format!(
+                                "line {}: TRNS AMOUNT magnitude overflows i128",
+                                line_idx + 1
+                            ),
+                        })?,
+                    )
                 };
                 let memo = get("MEMO");
                 let ts_ns = timestamps.parse(FMT, get("TIMESTAMP"))?;
@@ -1482,30 +1491,22 @@ fn parse_iif_with_timestamps(
                     });
                 };
                 row_count += 1;
-                let get = |col: &str| -> &str {
-                    spl_cols
-                        .get(col)
-                        .or_else(|| trns_cols.get(col))
-                        .and_then(|&i| fields.get(i))
-                        .map(|s| s.trim())
-                        .unwrap_or("")
-                };
                 // SPL headers can have a different shape from TRNS. An absent
-                // metadata column in a declared SPL header is not permission to
+                // column in a declared SPL header is not permission to
                 // reinterpret an unrelated field at the TRNS column's offset.
-                let metadata_cols = if spl_cols.is_empty() {
+                let row_cols = if spl_cols.is_empty() {
                     &trns_cols
                 } else {
                     &spl_cols
                 };
-                let metadata = |col: &str| -> &str {
-                    metadata_cols
+                let get = |col: &str| -> &str {
+                    row_cols
                         .get(col)
                         .and_then(|&i| fields.get(i))
                         .map(|s| s.trim())
                         .unwrap_or("")
                 };
-                let split_date = metadata("DATE");
+                let split_date = get("DATE");
                 if !split_date.is_empty()
                     && parse_date_flexible(FMT, split_date)? != entry.effective_date
                 {
@@ -1519,7 +1520,7 @@ fn parse_iif_with_timestamps(
                 }
                 merge_provenance_field(
                     &mut entry.provenance.source_recorded_at_ns,
-                    timestamps.parse(FMT, metadata("TIMESTAMP"))?,
+                    timestamps.parse(FMT, get("TIMESTAMP"))?,
                     FMT,
                     line_idx + 1,
                     "recorded timestamp",
@@ -1536,7 +1537,16 @@ fn parse_iif_with_timestamps(
                 let (side, mantissa) = if signed > 0 {
                     (Side::Debit, signed)
                 } else {
-                    (Side::Credit, -signed)
+                    (
+                        Side::Credit,
+                        signed.checked_neg().ok_or_else(|| FormatError::Overflow {
+                            format: FMT,
+                            detail: format!(
+                                "line {}: SPL AMOUNT magnitude overflows i128",
+                                line_idx + 1
+                            ),
+                        })?,
+                    )
                 };
                 let memo = get("MEMO");
                 entry.legs.push(FormatLeg {
@@ -3288,12 +3298,12 @@ fn hledger_posting(
             "the posting on {account} has a cost or price, which converts between units; a legacy leg carries one unit"
         )));
     }
-    let (negative, unsigned) = match amount.strip_prefix('-') {
-        Some(rest) => (true, rest.trim_start()),
-        None => (
-            false,
-            amount.strip_prefix('+').unwrap_or(amount).trim_start(),
-        ),
+    let (has_leading_sign, negative, unsigned) = match amount.strip_prefix('-') {
+        Some(rest) => (true, true, rest.trim_start()),
+        None => match amount.strip_prefix('+') {
+            Some(rest) => (true, false, rest.trim_start()),
+            None => (false, false, amount),
+        },
     };
     let numeric = |c: char| c.is_ascii_digit() || c == '.' || c == ',';
     let (commodity, number) = if unsigned.starts_with(|c: char| c.is_ascii_digit()) {
@@ -3307,9 +3317,14 @@ fn hledger_posting(
             .unwrap_or(unsigned.len());
         (unsigned[..start].trim(), unsigned[start..].trim())
     };
-    let (negative, number) = match number.strip_prefix('-') {
-        Some(rest) if !negative => (true, rest),
-        _ => (negative, number.strip_prefix('+').unwrap_or(number)),
+    let (negative, number) = if has_leading_sign {
+        (negative, number)
+    } else if let Some(rest) = number.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = number.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (negative, number)
     };
     let commodity = commodity.trim_matches('"');
     if commodity.is_empty() {
@@ -6052,5 +6067,85 @@ SAP-501,12/11/2025,2025-11-12T20:00:00Z,0000800000,-1900.25,Year-end AR billing,
             parse_sage_trial_balance_csv(float_tb, &units, &map, "USD"),
             Err(FormatError::FloatForbidden { .. })
         ));
+    }
+
+    #[test]
+    fn iif_overflow_and_spl_column_isolation_and_hledger_double_signs_refuse_cleanly() {
+        let units = UnitCatalog::embedded().unwrap();
+        let map = test_account_map();
+
+        // 1. i128::MIN in QuickBooks IIF TRNS/SPL AMOUNT is refused cleanly without panicking,
+        //    while -i128::MAX balances and parses cleanly as a positive control.
+        let iif_trns_min = concat!(
+            "!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tAMOUNT\tMEMO\n",
+            "!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tAMOUNT\tMEMO\n",
+            "!ENDTRNS\n",
+            "TRNS\t1\tGENERAL JOURNAL\t2026-01-05\t1000\t-1701411834604692317316873037158841057.28\tbad\n",
+            "SPL\t2\tGENERAL JOURNAL\t2026-01-05\t3000\t100.00\tbad\n",
+            "ENDTRNS\n",
+        );
+        assert!(matches!(
+            parse_quickbooks_iif(iif_trns_min, &units, &map, "USD"),
+            Err(FormatError::ExactDecimal { .. } | FormatError::Overflow { .. })
+        ));
+
+        let iif_spl_min = concat!(
+            "!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tAMOUNT\tMEMO\n",
+            "!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tAMOUNT\tMEMO\n",
+            "!ENDTRNS\n",
+            "TRNS\t1\tGENERAL JOURNAL\t2026-01-05\t1000\t100.00\tok\n",
+            "SPL\t2\tGENERAL JOURNAL\t2026-01-05\t3000\t-1701411834604692317316873037158841057.28\tbad\n",
+            "ENDTRNS\n",
+        );
+        assert!(matches!(
+            parse_quickbooks_iif(iif_spl_min, &units, &map, "USD"),
+            Err(FormatError::ExactDecimal { .. } | FormatError::Overflow { .. })
+        ));
+
+        let iif_max_balanced = concat!(
+            "!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tAMOUNT\tMEMO\n",
+            "!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tAMOUNT\tMEMO\n",
+            "!ENDTRNS\n",
+            "TRNS\t1\tGENERAL JOURNAL\t2026-01-05\t1000\t1701411834604692317316873037158841057.27\tmax\n",
+            "SPL\t2\tGENERAL JOURNAL\t2026-01-05\t3000\t-1701411834604692317316873037158841057.27\tmax\n",
+            "ENDTRNS\n",
+        );
+        let max_batch = parse_quickbooks_iif(iif_max_balanced, &units, &map, "USD").unwrap();
+        assert_eq!(max_batch.chunks[0].legs[0].amount.mantissa, i128::MAX);
+        assert_eq!(max_batch.chunks[0].legs[1].amount.mantissa, i128::MAX);
+
+        // 2. When !SPL declares its own columns without MEMO, SPL must not borrow
+        //    an unrelated field at TRNS's MEMO column offset.
+        let iif_distinct_spl_cols = concat!(
+            "!TRNS\tTRNSID\tDATE\tACCNT\tAMOUNT\tMEMO\n",
+            "!SPL\tSPLID\tDATE\tACCNT\tAMOUNT\tCLASS\n",
+            "!ENDTRNS\n",
+            "TRNS\t1\t2026-01-05\t1000\t100.00\tTRNS memo\n",
+            "SPL\t2\t2026-01-05\t3000\t-100.00\tNOT_A_MEMO_CLASS\n",
+            "ENDTRNS\n",
+        );
+        let parsed = parse_quickbooks_iif(iif_distinct_spl_cols, &units, &map, "USD").unwrap();
+        assert_eq!(parsed.chunks[0].legs[0].memo.as_deref(), Some("TRNS memo"));
+        assert_eq!(parsed.chunks[0].legs[1].memo, None);
+
+        // 3. hledger postings must refuse double-sign forms (-USD+100, +USD-100, +USD+100)
+        //    with FormatError::Parse (never silently accepting or hitting UnknownUnit),
+        //    while accepting the single-sign positive control.
+        let valid_ledger = "2026-01-05 Single sign test\n  1000  -USD 100.00\n  3000\n";
+        let ok_batch = parse_hledger_journal(valid_ledger, &units, &map).unwrap();
+        assert_eq!(ok_batch.chunks[0].legs[0].amount.mantissa, 10_000);
+        assert_eq!(ok_batch.chunks[0].legs[0].side, Side::Credit);
+        for bad_amt in ["-USD+100.00", "+USD-100.00", "+USD+100.00", "-USD-100.00"] {
+            let ledger = format!(
+                "2026-01-05 Double sign test\n  1000  {bad_amt}\n  3000\n"
+            );
+            assert!(
+                matches!(
+                    parse_hledger_journal(&ledger, &units, &map),
+                    Err(FormatError::Parse { .. })
+                ),
+                "hledger must refuse double-signed amount {bad_amt:?} with Parse error"
+            );
+        }
     }
 }

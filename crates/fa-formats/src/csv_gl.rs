@@ -228,6 +228,7 @@ fn read_csv_gl_records(
     let mut expected_content: Option<[u8; 32]> = None;
     let mut expected_cert: Option<[u8; 32]> = None;
     let mut expected_entry_count = None;
+    let mut saw_coord_meta = false;
     let mut saw_header = false;
     let mut escaped_metadata = false;
     let mut metadata_seen = false;
@@ -278,18 +279,29 @@ fn read_csv_gl_records(
             continue;
         }
         if let Some(meta) = line.strip_prefix("# fa_csv_gl_v1|") {
+            if saw_coord_meta || saw_header {
+                return Err(FormatError::Parse {
+                    format: FMT_CSV,
+                    detail: "CSV coordinate header must be declared once before data".into(),
+                });
+            }
+            saw_coord_meta = true;
             metadata_seen = true;
             for kv in meta.split('|') {
                 if let Some(v) = kv.strip_prefix("book=") {
                     book_name = text(v)?;
                 } else if let Some(v) = kv.strip_prefix("base=") {
-                    if let Some((c, s)) = v.split_once('@') {
-                        base_unit_code = text(c)?;
-                        base_unit_scale = s.parse().map_err(|_| FormatError::Parse {
+                    let Some((c, s)) = v.split_once('@') else {
+                        return Err(FormatError::Parse {
                             format: FMT_CSV,
-                            detail: format!("invalid base scale in {kv:?}"),
-                        })?;
-                    }
+                            detail: format!("invalid base unit declaration in {kv:?}"),
+                        });
+                    };
+                    base_unit_code = text(c)?;
+                    base_unit_scale = s.parse().map_err(|_| FormatError::Parse {
+                        format: FMT_CSV,
+                        detail: format!("invalid base scale in {kv:?}"),
+                    })?;
                 } else if let Some(v) = kv.strip_prefix("effective_through=") {
                     effective_through = parse_date_iso(FMT_CSV, v)?;
                     declared_effective_through = true;
@@ -782,36 +794,49 @@ pub fn verify_ndjson_gl_stream(ndjson: &str) -> Result<usize, FormatError> {
             detail: "stream must contain at least header and footer rows".to_owned(),
         });
     }
-    if !lines[0].contains("\"event\":\"gl_stream_header\"") {
+    let parse_record = |line: &str, context: &str| -> Result<fa_model::json::Json, FormatError> {
+        let value = fa_model::json::parse(line).map_err(|e| FormatError::Parse {
+            format: FMT_NDJSON,
+            detail: format!("invalid JSON in {context}: {e}"),
+        })?;
+        if !matches!(value, fa_model::json::Json::Obj(_)) {
+            return Err(FormatError::Parse {
+                format: FMT_NDJSON,
+                detail: format!("{context} must be a JSON object"),
+            });
+        }
+        Ok(value)
+    };
+
+    let header = parse_record(lines[0], "header row")?;
+    if header.get("event").and_then(fa_model::json::Json::as_str) != Some("gl_stream_header") {
         return Err(FormatError::Parse {
             format: FMT_NDJSON,
             detail: "first line is not gl_stream_header".to_owned(),
         });
     }
-    let last = lines[lines.len() - 1];
-    if !last.contains("\"event\":\"gl_stream_footer\"") {
+    let footer = parse_record(lines[lines.len() - 1], "footer row")?;
+    if footer.get("event").and_then(fa_model::json::Json::as_str) != Some("gl_stream_footer") {
         return Err(FormatError::Parse {
             format: FMT_NDJSON,
             detail: "last line is not gl_stream_footer".to_owned(),
         });
     }
     let detail_rows = lines.len() - 2;
-    for row in &lines[1..lines.len() - 1] {
-        if !row.contains("\"event\":\"gl_detail_row\"") {
+    for (idx, row) in lines[1..lines.len() - 1].iter().enumerate() {
+        let parsed = parse_record(row, &format!("detail row {}", idx + 1))?;
+        if parsed.get("event").and_then(fa_model::json::Json::as_str) != Some("gl_detail_row") {
             return Err(FormatError::Parse {
                 format: FMT_NDJSON,
                 detail: format!("unexpected middle row {row:?}"),
             });
         }
     }
-    // The whole declared number, not a prefix of it: a footer of 12 does not
-    // count a stream of 1.
-    let declared = last.split_once("\"row_count\":").map(|(_, rest)| {
-        rest.split(|c: char| !c.is_ascii_digit())
-            .next()
-            .unwrap_or("")
+    let declared = footer.get("row_count").and_then(|value| match value {
+        fa_model::json::Json::Int(count) => usize::try_from(*count).ok(),
+        _ => None,
     });
-    if declared != Some(detail_rows.to_string().as_str()) {
+    if declared != Some(detail_rows) {
         return Err(FormatError::Parse {
             format: FMT_NDJSON,
             detail: format!("footer row_count does not match {detail_rows} detail rows"),
@@ -840,7 +865,7 @@ fn json_escape(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::json_escape;
+    use super::{json_escape, verify_ndjson_gl_stream};
 
     /// A control character in a streamed name never splits the record or
     /// leaves invalid JSON; ordinary text is unchanged byte for byte.
@@ -851,5 +876,40 @@ mod tests {
         assert_eq!(json_escape("a\nb\rc\td"), r"a\nb\rc\td");
         assert_eq!(json_escape("\u{1}\u{1f}"), r"\u0001\u001f");
         assert!(!json_escape("x\ny\u{0}z").chars().any(char::is_control));
+    }
+
+    #[test]
+    fn verify_ndjson_gl_stream_parses_json_records_strictly() {
+        let valid_spaced = concat!(
+            "{\"event\": \"gl_stream_header\"}\n",
+            "{\"event\": \"gl_detail_row\", \"ordinal\": 1}\n",
+            "{\"event\": \"gl_stream_footer\", \"row_count\": 1}\n",
+        );
+        assert_eq!(verify_ndjson_gl_stream(valid_spaced).unwrap(), 1);
+
+        let spoofed_middle = concat!(
+            "{\"event\":\"gl_stream_header\"}\n",
+            "{\"event\":\"other\",\"note\":\"\\\"event\\\":\\\"gl_detail_row\\\"\"}\n",
+            "{\"event\":\"gl_stream_footer\",\"row_count\":1}\n",
+        );
+        assert!(verify_ndjson_gl_stream(spoofed_middle).is_err());
+
+        let invalid_json_header = concat!(
+            "not json \"event\":\"gl_stream_header\"\n",
+            "{\"event\":\"gl_stream_footer\",\"row_count\":0}\n",
+        );
+        assert!(verify_ndjson_gl_stream(invalid_json_header).is_err());
+
+        let string_row_count = concat!(
+            "{\"event\":\"gl_stream_header\"}\n",
+            "{\"event\":\"gl_stream_footer\",\"row_count\":\"0\"}\n",
+        );
+        assert!(verify_ndjson_gl_stream(string_row_count).is_err());
+
+        let spoofed_footer_count = concat!(
+            "{\"event\":\"gl_stream_header\"}\n",
+            "{\"event\":\"gl_stream_footer\",\"note\":\"\\\"row_count\\\":0\",\"row_count\":9}\n",
+        );
+        assert!(verify_ndjson_gl_stream(spoofed_footer_count).is_err());
     }
 }

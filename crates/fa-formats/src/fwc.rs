@@ -220,6 +220,12 @@ impl WarehouseExportReceipt {
         let connector_tag = r.u8("connector").map_err(map_dec)?;
         let connector = WarehouseConnector::from_tag(connector_tag, &r).map_err(map_dec)?;
         let destination_ref = r.str(256, "destination_ref").map_err(map_dec)?.to_string();
+        if destination_ref.trim().is_empty() {
+            return Err(FormatError::Parse {
+                format: "fwc_warehouse_export_v1",
+                detail: "destination_ref must not be empty".into(),
+            });
+        }
         let report_digest = r.fixed::<32>("report_digest").map_err(map_dec)?;
         let report_certificate_digest = r
             .fixed::<32>("report_certificate_digest")
@@ -230,6 +236,14 @@ impl WarehouseExportReceipt {
             .str(64, "robot_schema_version")
             .map_err(map_dec)?
             .to_string();
+        if robot_schema_version != FWC_ROBOT_SCHEMA_VERSION {
+            return Err(FormatError::Parse {
+                format: "fwc_warehouse_export_v1",
+                detail: format!(
+                    "unsupported robot_schema_version {robot_schema_version:?}; expected {FWC_ROBOT_SCHEMA_VERSION:?}"
+                ),
+            });
+        }
         r.finish().map_err(map_dec)?;
         Ok(Self {
             connector,
@@ -1328,5 +1342,34 @@ mod tests {
                 "accepted invalid warehouse response {index}"
             );
         }
+
+        // Canonical decoder must enforce the same blank-destination and
+        // schema-version boundaries as build_warehouse_export_receipt.
+        let mut blank_dest = build_warehouse_export_receipt(
+            WarehouseConnector::Snowflake,
+            "AUDIT.REPORTS",
+            b"certified-report-bytes",
+            [0x42; 32],
+            valid,
+        )
+        .unwrap();
+        blank_dest.destination_ref = "   ".into();
+        assert!(matches!(
+            WarehouseExportReceipt::decode_canonical(&blank_dest.canonical_bytes().unwrap()),
+            Err(FormatError::Parse { .. })
+        ));
+        let mut wrong_schema = build_warehouse_export_receipt(
+            WarehouseConnector::Snowflake,
+            "AUDIT.REPORTS",
+            b"certified-report-bytes",
+            [0x42; 32],
+            valid,
+        )
+        .unwrap();
+        wrong_schema.robot_schema_version = "fwc.robot.v2".into();
+        assert!(matches!(
+            WarehouseExportReceipt::decode_canonical(&wrong_schema.canonical_bytes().unwrap()),
+            Err(FormatError::Parse { .. })
+        ));
     }
 }

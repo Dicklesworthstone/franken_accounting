@@ -127,13 +127,62 @@ impl ConformanceMatrix {
         for row in &self.rows {
             md.push_str(&format!(
                 "| `{}` | `{}` | `{}` | `{}` | {} |\n",
-                row.fixture, row.expected, row.observed, row.divergence, row.reason
+                md_cell(&row.fixture),
+                md_cell(&row.expected),
+                md_cell(&row.observed),
+                md_cell(&row.divergence),
+                md_cell(&row.reason),
             ));
         }
         md
     }
 }
 
+fn md_cell(s: &str) -> String {
+    s.replace('|', "\\|").replace(['\n', '\r'], " ")
+}
+
 fn escape_toml(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conformance_toml_and_markdown_escape_control_and_table_delimiters() {
+        let matrix = ConformanceMatrix {
+            schema_version: 1,
+            oracle: "oracle\nline2".into(),
+            proof_class: "differential".into(),
+            no_claim_boundary: "bound \"quoted\"\tvalue".into(),
+            notes: String::new(),
+            rows: vec![ConformanceRow {
+                fixture: "fx|1".into(),
+                expected: "100".into(),
+                observed: "100".into(),
+                divergence: "none".into(),
+                reason: "ok | exact\nchecked".into(),
+            }],
+        };
+        let toml_text = matrix.to_toml();
+        assert!(fa_registry::toml::parse(&toml_text).is_ok(), "{toml_text}");
+        let md = matrix.to_markdown("Test");
+        let row_line = md.lines().find(|l| l.starts_with("| `fx")).unwrap();
+        assert!(!row_line.contains('\n'));
+        assert!(row_line.contains("ok \\| exact checked"), "{row_line}");
+    }
 }

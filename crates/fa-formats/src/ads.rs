@@ -52,6 +52,11 @@ pub fn write_ads_package(journal: &FormatJournal) -> Result<AdsPackage, FormatEr
         || unsafe_text(&journal.coordinate.book_name)
         || unsafe_text(&journal.coordinate.base_unit_code)
         || journal
+            .coordinate
+            .account_scope
+            .as_deref()
+            .is_some_and(unsafe_text)
+        || journal
             .accounts
             .iter()
             .any(|a| unsafe_text(&a.code) || unsafe_text(&a.name))
