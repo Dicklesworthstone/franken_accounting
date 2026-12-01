@@ -225,7 +225,7 @@ fn admit_base_as(cap: &Capability, intent: &Intent<'_>, planning: bool) -> Resul
                 None => {
                     return Err(Denial::UnboundedUnit { leg, unit: *unit });
                 }
-                Some(ceiling) if mantissa > ceiling => {
+                Some(ceiling) if mantissa.unsigned_abs() > ceiling.unsigned_abs() => {
                     return Err(Denial::CeilingExceeded {
                         leg,
                         unit: *unit,
@@ -743,6 +743,17 @@ mod tests {
             }
         );
         assert_eq!(d.code(), "FA-REF-015");
+        for negative in [-101, i128::MIN] {
+            assert_eq!(
+                admit(&cap, &intent(VId(1), &[(USD, negative)])).unwrap_err(),
+                Denial::CeilingExceeded {
+                    leg: 0,
+                    unit: USD,
+                    mantissa: negative,
+                    ceiling: 100
+                }
+            );
+        }
         assert_eq!(
             admit(&cap, &intent(VId(1), &[(EUR, 1), (EUR, 1)])).unwrap_err(),
             Denial::UnboundedUnit { leg: 0, unit: EUR }

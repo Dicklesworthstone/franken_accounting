@@ -65,6 +65,9 @@ impl Approval {
         if let Err(d) = crate::require(cap, op, "recording an approval") {
             return Ok(Err(d));
         }
+        if let Err(d) = crate::scope(cap, book_id) {
+            return Ok(Err(d));
+        }
         Ok(Ok(Self {
             book_id,
             principal: cap.holder(),
@@ -394,6 +397,19 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(d.code(), "FA-REF-011");
+        let book_scoped = Capability::embedded(VId(9), &["approve"])
+            .unwrap()
+            .for_books(&[Id128([4; 16])])
+            .unwrap();
+        assert_eq!(
+            Approval::by(&book_scoped, Op::Approve, Id128([5; 16]), [7; 32], 0, 0)
+                .unwrap()
+                .unwrap_err(),
+            Denial::OutOfScope {
+                caveat: "books",
+                value: Id128([5; 16]).to_hex(),
+            }
+        );
         let a = sample();
         assert_eq!(
             a.check_binding(0, &[7; 32], &[7; 32], Id128([4; 16]), 3),

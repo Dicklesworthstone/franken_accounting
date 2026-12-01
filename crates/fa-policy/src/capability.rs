@@ -1197,7 +1197,10 @@ impl Capability {
     /// Confine the capability to the entry classes in `classes`; a second call
     /// intersects, and an empty intersection is refused.
     pub fn for_classes(mut self, classes: &[EntryClass]) -> Result<Self, CapabilityError> {
-        if classes.is_empty() || classes.len() > MAX_CLASSES {
+        if classes.is_empty()
+            || classes.len() > MAX_CLASSES
+            || classes.iter().any(|c| c.name().is_none())
+        {
             return Err(CapabilityError::BadClasses);
         }
         let named: BTreeSet<EntryClass> = classes.iter().copied().collect();
@@ -2671,5 +2674,10 @@ mod tests {
             Capability::decode(&caveat(CAVEAT_KNOWN_AT, &[1, 0, 0])),
             Err(CapabilityError::Decode(_))
         ));
+        // An unregistered EntryClass tag is refused at construction as well as decode.
+        assert_eq!(
+            plain.for_classes(&[EntryClass(u16::MAX)]),
+            Err(CapabilityError::BadClasses)
+        );
     }
 }

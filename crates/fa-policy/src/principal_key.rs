@@ -304,6 +304,9 @@ impl PrincipalKey {
         let book_id = Id128(r.fixed("principal_key.book_id")?);
         let principal = VId(r.u128("principal_key.principal")?);
         let generation = r.u32("principal_key.generation")?;
+        if generation >= MAX_KEY_GENERATIONS {
+            return Err(r.invalid("principal_key.generation"));
+        }
         if r.u16("principal_key.scheme")? != SCHEME_ED25519 {
             return Err(r.invalid("principal_key.scheme"));
         }
@@ -393,6 +396,9 @@ impl PrincipalKeyRetirement {
         let book_id = Id128(r.fixed("principal_key_retirement.book_id")?);
         let principal = VId(r.u128("principal_key_retirement.principal")?);
         let generation = r.u32("principal_key_retirement.generation")?;
+        if generation >= MAX_KEY_GENERATIONS {
+            return Err(r.invalid("principal_key_retirement.generation"));
+        }
         if r.u16("principal_key_retirement.scheme")? != SCHEME_ED25519 {
             return Err(r.invalid("principal_key_retirement.scheme"));
         }
@@ -557,6 +563,8 @@ mod tests {
         let mut endorsed_first = generation(0, [1; 32], None);
         endorsed_first.endorsement = Some([5; 64]);
         assert!(PrincipalKey::decode(&endorsed_first.canonical_bytes().unwrap()).is_err());
+        let over_cap = generation(MAX_KEY_GENERATIONS, [2; 32], Some([1; 32]));
+        assert!(PrincipalKey::decode(&over_cap.canonical_bytes().unwrap()).is_err());
     }
 
     #[test]
@@ -664,6 +672,11 @@ mod tests {
         let mut trailing = bytes;
         trailing.push(0);
         assert!(PrincipalKeyRetirement::decode(&trailing).is_err());
+        let over_cap = PrincipalKeyRetirement {
+            generation: MAX_KEY_GENERATIONS,
+            ..retirement
+        };
+        assert!(PrincipalKeyRetirement::decode(&over_cap.canonical_bytes().unwrap()).is_err());
     }
 
     #[test]
