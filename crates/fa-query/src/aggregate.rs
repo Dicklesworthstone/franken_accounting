@@ -278,7 +278,7 @@ pub(crate) fn plan_with_amount_aliases(
         columns.push(Column { name, value });
     }
     let mut order = Vec::new();
-    let mut skip = 0;
+    let mut skip: Option<u64> = None;
     let mut limit = None;
     for (n, &c) in clauses.iter().enumerate() {
         let stop = clauses.get(n + 1).copied().unwrap_or(lexed.tokens.len());
@@ -348,8 +348,8 @@ pub(crate) fn plan_with_amount_aliases(
                 }
                 order.push((index, descending));
             }
-        } else if lexed.word(c, "SKIP") && skip == 0 {
-            skip = number()?;
+        } else if lexed.word(c, "SKIP") && skip.is_none() {
+            skip = Some(number()?);
         } else if lexed.word(c, "LIMIT") && limit.is_none() {
             limit = Some(number()?);
         } else {
@@ -376,7 +376,7 @@ pub(crate) fn plan_with_amount_aliases(
         Aggregation {
             columns,
             order,
-            skip,
+            skip: skip.unwrap_or(0),
             limit,
         },
     ))

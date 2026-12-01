@@ -1631,3 +1631,48 @@ fn a_backtick_quoted_name_is_refused_rather_than_read_unchecked() {
     // A backtick inside a quoted string is just a character.
     native("MATCH (a:Account) WHERE a.code = 'a`b' RETURN a.code");
 }
+
+#[test]
+fn empty_selectors_nested_writes_nested_system_time_and_duplicate_zero_skip_are_refused() {
+    for (text, needle) in [
+        ("MATCH (l:Leg) RETURN l FOR PERIOD ''", "not a period code"),
+        (
+            "MATCH (l:Leg) RETURN l FOR PERIOD 'FY2026-P01'..''",
+            "not a period code",
+        ),
+        (
+            "MATCH (l:Leg) RETURN l FOR PERIOD ''..'FY2026-P03'",
+            "not a period code",
+        ),
+        ("MATCH (a:Account) RETURN a AS KNOWN AT ''", "nonempty"),
+        (
+            "MATCH (e:Entry) FOR PERIOD 'FY2026-P03' RETURN e AS ISSUED TO ''",
+            "nonempty",
+        ),
+        (
+            "MATCH (e:Entry) FOR PERIOD 'FY2026-P03' RETURN e AS REPORTED IN '   '",
+            "nonempty",
+        ),
+        (
+            "MATCH (a:Account) WHERE EXISTS { CREATE (x:Account) } RETURN a.code",
+            "read-only",
+        ),
+        (
+            "MATCH (a:Account) WHERE EXISTS { MATCH (l:Leg) FOR SYSTEM_TIME AS OF SEQ 1 RETURN l } RETURN a.code",
+            "recorded coordinate",
+        ),
+        (
+            "MATCH (l:Leg)-[:IN_UNIT]->(u:Unit {code: 'USD'}) RETURN u.code, SUM(l.amount) AS total SKIP 0 SKIP 5",
+            "SKIP",
+        ),
+    ] {
+        let refusal = refused(text);
+        assert!(
+            refusal.message.contains(needle),
+            "{text}: expected `{needle}`, got {refusal:?}"
+        );
+    }
+
+    // Property accesses, map keys, and aliases named after write keywords remain valid.
+    native("MATCH (a:Account {set: 'ok'}) RETURN a.set AS delete");
+}

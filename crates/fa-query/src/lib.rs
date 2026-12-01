@@ -462,7 +462,18 @@ fn selectors(lexed: &Lexed<'_>) -> Result<Selectors, Refusal> {
                     )
                 })?),
                 Some(Kind::Word) if lexed.word(j, "HEAD") => KnownAt::Head,
-                Some(Kind::Quoted) => KnownAt::Instant(lexed.unquoted(j)),
+                Some(Kind::Quoted) => {
+                    let instant = lexed.unquoted(j);
+                    if instant.trim().is_empty() {
+                        return Err(Refusal::new(
+                            Law::Profile,
+                            at(j),
+                            "AS KNOWN AT takes a nonempty RFC3339 instant",
+                            KNOWN_AT_FIX,
+                        ));
+                    }
+                    KnownAt::Instant(instant)
+                }
                 _ => {
                     return Err(Refusal::new(
                         Law::Profile,
@@ -497,6 +508,14 @@ fn selectors(lexed: &Lexed<'_>) -> Result<Selectors, Refusal> {
                 ));
             }
             let named = lexed.unquoted(j);
+            if named.trim().is_empty() {
+                return Err(Refusal::new(
+                    Law::Profile,
+                    at(j),
+                    "AS ISSUED TO and AS REPORTED IN require a nonempty quoted identifier",
+                    REPORTED_FIX,
+                ));
+            }
             let view = if lexed.word(i + 1, "ISSUED") {
                 Reported::IssuedTo(named)
             } else {
@@ -529,9 +548,10 @@ fn selectors(lexed: &Lexed<'_>) -> Result<Selectors, Refusal> {
                     "FOR PERIOD 'FY2026-P03' (fa period list --json names every code)",
                 )
             })?;
-            if !code
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            if code.is_empty()
+                || !code
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
             {
                 return Err(Refusal::new(
                     Law::Profile,
@@ -549,9 +569,10 @@ fn selectors(lexed: &Lexed<'_>) -> Result<Selectors, Refusal> {
                 };
                 let (through, after) = literal_run(lexed, end + 2)
                     .ok_or_else(|| bad(end + 2, "a period range names its last period"))?;
-                if !through
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                if through.is_empty()
+                    || !through
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
                 {
                     return Err(bad(end + 2, &format!("`{through}` is not a period code")));
                 }
@@ -774,8 +795,11 @@ fn reserved(lexed: &Lexed<'_>) -> Result<(), Refusal> {
                 ));
             }
             Kind::Word
-                if token.depth == 0
-                    && !(i > 0 && (lexed.punct(i - 1, '.') || lexed.punct(i - 1, ':')))
+                if !(i > 0
+                    && (lexed.punct(i - 1, '.')
+                        || lexed.punct(i - 1, ':')
+                        || lexed.word(i - 1, "AS")))
+                    && !lexed.punct(i + 1, ':')
                     && WRITES.iter().any(|w| text.eq_ignore_ascii_case(w)) =>
             {
                 return Err(Refusal::new(
@@ -788,7 +812,7 @@ fn reserved(lexed: &Lexed<'_>) -> Result<(), Refusal> {
                 ));
             }
             Kind::Word
-                if token.depth == 0
+                if !(i > 0 && (lexed.punct(i - 1, '.') || lexed.punct(i - 1, ':')))
                     && text.eq_ignore_ascii_case("FOR")
                     && lexed.word(i + 1, "SYSTEM_TIME") =>
             {
