@@ -1430,6 +1430,18 @@ fn rows(document: &str, entry: &str) -> Vec<Row> {
         row(
             &[
                 "close",
+                "fx-rates",
+                "--period",
+                "FY2026-P03",
+                "--as-known-at",
+                "1",
+            ],
+            &[Op::Read, Op::Post],
+            Reaches,
+        ),
+        row(
+            &[
+                "close",
                 "map",
                 "--route",
                 "4000:3000",
