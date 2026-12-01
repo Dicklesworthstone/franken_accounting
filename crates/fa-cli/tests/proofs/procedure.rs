@@ -54,6 +54,53 @@ fn certified(fixture: &Fixture, arguments: &[&str]) -> (Json, Json) {
 }
 
 #[test]
+fn human_procedure_statistics_use_the_declared_scale_on_run_and_replay() {
+    let fixture = Fixture::new();
+    let evidence = fixture.chart_and_evidence();
+    fixture.post("one-first-digit", "2026-03-29", "1000.00", &evidence);
+
+    let procedure = ["procedure", "run", "benford.first_digit"];
+    let mut run = procedure.to_vec();
+    run.extend(["--param", "min_population=1"]);
+    let certificate = fixture.dir.join("benford.certificate");
+    let mut save = run.clone();
+    save.extend(["--certificate-out", certificate.to_str().unwrap()]);
+    let (robot, _) = certified(&fixture, &save);
+    let Json::Arr(findings) = get(&robot, "findings") else {
+        panic!("expected findings: {robot:?}");
+    };
+    assert_eq!(findings.len(), 1);
+    let statistic = get(&findings[0], "statistic");
+    assert_eq!(text(statistic, "name"), "mad");
+    // All observed mass is in digit one: floor(2 * (10^9 - 301029996) / 9).
+    assert_eq!(integer(statistic, "value"), 155_326_667);
+    assert_eq!(integer(statistic, "scale"), 9);
+
+    let replay = ["replay", certificate.to_str().unwrap()];
+    let replayed = ok(&fixture.book, &replay);
+    assert_eq!(get(&replayed, "findings"), get(&robot, "findings"));
+
+    for (args, expected) in [
+        (procedure.as_slice(), "benford.first_digit population=1 "),
+        (run.as_slice(), "benford.first_digit mad=0.155326667 "),
+        (replay.as_slice(), "benford.first_digit mad=0.155326667 "),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_fa"))
+            .arg("--book")
+            .arg(&fixture.book)
+            .args(args)
+            .env_remove("FA_BOOK")
+            .env_remove("FA_TOKEN")
+            .output()
+            .expect("run the human procedure workflow");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{args:?}: {stdout}\n{stderr}");
+        assert!(stdout.contains(expected), "{args:?}: {stdout}");
+    }
+}
+
+#[test]
 fn direct_procedure_certificates_replay_and_verify_without_recording_findings() {
     let fixture = Fixture::new();
     let evidence = fixture.chart_and_evidence();
