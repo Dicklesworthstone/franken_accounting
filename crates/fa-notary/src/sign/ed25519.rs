@@ -398,6 +398,7 @@ fn conditional_sub_l(r: &mut [u64; 4]) {
     for i in 0..4 {
         r[i] = (r[i] & keep) | (d[i] & !keep);
     }
+    scrub_words(&mut d);
 }
 
 fn limbs(b: &[u8]) -> [u64; 4] {
@@ -633,9 +634,13 @@ impl SigningKey {
         prefix.copy_from_slice(&h[32..]);
         scrub_slice(&mut h);
         let public = mul_base(&s).encode();
+        let scalar = Secret::new(s);
+        let prefix_secret = Secret::new(prefix);
+        scrub_slice(&mut s);
+        scrub_slice(&mut prefix);
         Self {
-            scalar: Secret::new(s),
-            prefix: Secret::new(prefix),
+            scalar,
+            prefix: prefix_secret,
             public,
         }
     }
@@ -649,13 +654,16 @@ impl SigningKey {
     #[must_use]
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
         let mut rh = sha512(&[self.prefix.expose(), message]);
-        let r = reduce_512(&rh);
+        let mut r = reduce_512(&rh);
         scrub_slice(&mut rh);
         let mut r_bytes = le_bytes(&r);
         let big_r = mul_base(&r_bytes).encode();
         scrub_slice(&mut r_bytes);
         let k = reduce_512(&sha512(&[&big_r, &self.public, message]));
-        let s = mul_add_mod_l(&r, &k, &limbs(self.scalar.expose()));
+        let mut scalar = limbs(self.scalar.expose());
+        let s = mul_add_mod_l(&r, &k, &scalar);
+        scrub_words(&mut r);
+        scrub_words(&mut scalar);
         let mut sig = [0u8; 64];
         sig[..32].copy_from_slice(&big_r);
         sig[32..].copy_from_slice(&le_bytes(&s));

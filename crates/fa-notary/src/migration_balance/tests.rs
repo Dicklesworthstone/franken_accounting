@@ -568,8 +568,8 @@ fn run_bodies_rejects_foreign_book_body() {
         .block_on(Database::open_memory(&ctx.commit(), keys))
         .expect("open memory db");
 
-    let local_run = run(RunMode::BalancesOnly, false);
-    let mut foreign_run = run(RunMode::BalancesOnly, false);
+    let local_run = run(RunMode::OpeningOnly, false);
+    let mut foreign_run = run(RunMode::OpeningOnly, false);
     foreign_run.book_id = Id128([0x99; 16]);
 
     for body in [&local_run, &foreign_run] {
@@ -587,7 +587,7 @@ fn run_bodies_rejects_foreign_book_body() {
             ),
             (
                 property::CODE,
-                CanonicalScalar::string(body.run_key.clone()).unwrap(),
+                CanonicalScalar::ucs_basic_text(&body.run_key).unwrap(),
             ),
         ];
         props.sort_by_key(|(k, _)| k.0);
