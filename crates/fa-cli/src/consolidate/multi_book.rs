@@ -8,24 +8,28 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use fa::consolidation::native_multi_book::{
-    NativeConsolidationMember, NativeCurrentRateSelection, NativeMultiBookConsolidation,
+    NativeConsolidationMember, NativeConsolidationSelection, NativeCurrentRateSelection,
+    NativeIntercompanySelection, NativeMultiBookConsolidation,
 };
 use fa::{Book, BookKeys, Entropy};
 use fa_journal::{Refusal, exit};
-use fa_model::{Id128, Oid};
+use fa_model::{EntryRef, Id128, Oid};
 use fa_money::UnitId;
 use fa_policy::Capability;
 use fgdb_types::{CommitSeq, VId};
 
 use crate::args::Args;
-use crate::cli::{Ctx, Fail, Files, admit_whole_book_read, known_at_flag, parse_json, usage};
+use crate::cli::{
+    Ctx, Fail, Files, admit_whole_book_read, known_at_flag, parse_json, parse_vid, usage,
+};
 use crate::json::Json;
 use crate::lease::{Lease, LeaseError};
 
-const HELP: &str = "fa consolidate --period FY2026-P03 --input members.json [--as-known-at <group-seq>] [--functional] --book <group-dir> --json; each member names entity, book, period, positive known_at, positive mapping_version and accounts mapping local codes to group codes; foreign members also name translation {cta_account, closing_rate, average_rate, historical_rates} using retained Rate OIDs; optional history contains prior {period, known_at, members} manifests in contiguous chronological order; book paths resolve against the command working directory";
+const HELP: &str = "fa consolidate --period FY2026-P03 --input members.json [--as-known-at <group-seq>] [--functional] --book <group-dir> --json; each member names entity, book, period, positive known_at, positive mapping_version and accounts mapping local codes to group codes; optional intercompany selects exact reciprocal entry/digest/leg and counterparty book/entry/digest/leg endpoints without supplying amounts; foreign members also name translation {cta_account, closing_rate, average_rate, historical_rates} using retained Rate OIDs; optional history contains prior {period, known_at, members} manifests in contiguous chronological order; book paths resolve against the command working directory";
 const MAX_MEMBERS: usize = 1024;
 const MAX_HISTORY: usize = 120;
 const MAX_HISTORICAL_RATES: usize = 65_536;
+const MAX_INTERCOMPANY_PAIRS: usize = 4096;
 
 struct TranslationSpec {
     cta_account: String,
@@ -43,6 +47,7 @@ struct MemberSpec {
     accounts: Vec<(String, String)>,
     expected_book: Option<Id128>,
     translation: Option<TranslationSpec>,
+    intercompany: Vec<NativeIntercompanySelection>,
 }
 
 struct HistoricalPeriod {
@@ -240,6 +245,109 @@ fn translation(value: &Json) -> Result<TranslationSpec, Fail> {
     })
 }
 
+fn selected_entry(value: &Json, entry: &str, digest: &str) -> Result<EntryRef, Fail> {
+    let raw = text(value, entry)?;
+    let raw = raw.strip_prefix("E:").unwrap_or(raw);
+    if raw.len() != 32 || !raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(usage(
+            format!("intercompany {entry} must be a 32-hex entry identity"),
+            HELP,
+        ));
+    }
+    let digest_text = text(value, digest)?;
+    if digest_text.len() != 64 || !digest_text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(usage(
+            format!("intercompany {digest} must be a 64-hex entry digest"),
+            HELP,
+        ));
+    }
+    Ok(EntryRef {
+        vid: parse_vid(raw, entry)?,
+        entry_digest: crate::document::hex32(digest_text, digest)?,
+    })
+}
+
+fn selected_leg(value: &Json, field: &str) -> Result<u16, Fail> {
+    let Some(Json::Int(ordinal)) = value.get(field) else {
+        return Err(usage(
+            format!("intercompany {field} must be a zero-based integer leg ordinal"),
+            HELP,
+        ));
+    };
+    u16::try_from(*ordinal).map_err(|_| {
+        usage(
+            format!("intercompany {field} must fit an unsigned 16-bit leg ordinal"),
+            HELP,
+        )
+    })
+}
+
+fn intercompany(value: &Json) -> Result<Vec<NativeIntercompanySelection>, Fail> {
+    let Json::Arr(pairs) = value else {
+        return Err(usage(
+            "member intercompany must be an array of reciprocal source selections",
+            HELP,
+        ));
+    };
+    if pairs.len() > MAX_INTERCOMPANY_PAIRS {
+        return Err(usage("member intercompany exceeds 4096 pairs", HELP));
+    }
+    let mut keys = BTreeSet::new();
+    let mut roots = BTreeSet::new();
+    let mut selections = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        fields(
+            pair,
+            &[
+                "pair_key",
+                "entry",
+                "entry_digest",
+                "leg",
+                "counterparty_book_id",
+                "counterparty_entry",
+                "counterparty_entry_digest",
+                "counterparty_leg",
+            ],
+            "intercompany source selection",
+        )?;
+        let pair_key = text(pair, "pair_key")?;
+        if pair_key.trim() != pair_key
+            || pair_key.len() > fa_model::limits::MAX_IDEMPOTENCY_KEY_BYTES
+            || !keys.insert(pair_key.to_string())
+        {
+            return Err(usage(
+                "intercompany pair keys must be unique, bounded and without surrounding whitespace",
+                HELP,
+            ));
+        }
+        let entry = selected_entry(pair, "entry", "entry_digest")?;
+        let leg_ordinal = selected_leg(pair, "leg")?;
+        if !roots.insert((entry.vid, leg_ordinal)) {
+            return Err(usage(
+                "an intercompany source entry/leg may be selected only once",
+                HELP,
+            ));
+        }
+        selections.push(NativeIntercompanySelection {
+            pair_key: pair_key.to_string(),
+            entry,
+            leg_ordinal,
+            counterparty_book: super::parse_id128_hex(
+                text(pair, "counterparty_book_id")?,
+                "counterparty_book_id",
+            )?,
+            counterparty_entry: selected_entry(
+                pair,
+                "counterparty_entry",
+                "counterparty_entry_digest",
+            )?,
+            counterparty_leg_ordinal: selected_leg(pair, "counterparty_leg")?,
+        });
+    }
+    selections.sort_by(|left, right| left.pair_key.cmp(&right.pair_key));
+    Ok(selections)
+}
+
 fn parse_members(value: &Json) -> Result<Vec<MemberSpec>, Fail> {
     let Some(Json::Arr(members)) = value.get("members") else {
         return Err(usage("multi-book input requires a members array", HELP));
@@ -264,6 +372,7 @@ fn parse_members(value: &Json) -> Result<Vec<MemberSpec>, Fail> {
                 "accounts",
                 "book_id",
                 "translation",
+                "intercompany",
             ],
             "member",
         )?;
@@ -322,6 +431,11 @@ fn parse_members(value: &Json) -> Result<Vec<MemberSpec>, Fail> {
             accounts,
             expected_book,
             translation: member.get("translation").map(translation).transpose()?,
+            intercompany: member
+                .get("intercompany")
+                .map(intercompany)
+                .transpose()?
+                .unwrap_or_default(),
         });
     }
     Ok(specs)
@@ -488,8 +602,10 @@ fn source(
             HELP,
         ));
     }
-    let source = if let Some(translation) = &spec.translation {
-        let selection = NativeCurrentRateSelection {
+    let translation = spec
+        .translation
+        .as_ref()
+        .map(|translation| NativeCurrentRateSelection {
             reporting_unit: reader.reporting_unit,
             cta_account: translation.cta_account.clone(),
             closing_rate: translation.closing_rate,
@@ -498,22 +614,18 @@ fn source(
             opening: reader
                 .previous
                 .and_then(|report| report.translation_carry(actual)),
-        };
-        book.consolidation_source_with_translation(
-            reader.principal,
-            reader.capability,
-            &spec.period,
-            Some(spec.known_at),
-            &selection,
-        )??
-    } else {
-        book.consolidation_source(
-            reader.principal,
-            reader.capability,
-            &spec.period,
-            Some(spec.known_at),
-        )??
+        });
+    let selection = NativeConsolidationSelection {
+        intercompany: spec.intercompany.clone(),
+        translation,
     };
+    let source = book.consolidation_source_selected(
+        reader.principal,
+        reader.capability,
+        &spec.period,
+        Some(spec.known_at),
+        &selection,
+    )??;
     // The source owns its authenticated immutable fold; the member handle and
     // lease can close before the next independent snapshot is loaded.
     Ok(NativeConsolidationMember {

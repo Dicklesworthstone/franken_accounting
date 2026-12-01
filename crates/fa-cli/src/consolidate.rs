@@ -469,6 +469,7 @@ fn render_consolidation_view(
     } else {
         Json::Null
     };
+    let intercompany_pairs = native_intercompany_presentation(book, native, &mut human)?;
     fields.extend([
         ("multi_book", Json::Bool(native.is_some())),
         (
@@ -477,9 +478,89 @@ fn render_consolidation_view(
         ),
         ("member_sources", member_sources),
         ("member_translations", member_translations),
+        ("intercompany_pairs", intercompany_pairs),
     ]);
     out.event_with_certificate("consolidation_run", fields, &human.join("\n"), certificate);
     Ok(())
+}
+
+fn native_intercompany_presentation(
+    book: &Book,
+    native: Option<&fa::consolidation::native_multi_book::NativeMultiBookConsolidation>,
+    human: &mut Vec<String>,
+) -> Result<Json, Fail> {
+    let Some(report) = native else {
+        return Ok(Json::Null);
+    };
+    let units = &book.context().units;
+    let mut pairs = Vec::with_capacity(report.intercompany.len());
+    for pair in &report.intercompany {
+        let kind = match pair.kind {
+            fa::consolidation::native_multi_book::IntercompanyPairKind::ReciprocalReceivablePayable => {
+                "receivable_payable"
+            }
+            fa::consolidation::native_multi_book::IntercompanyPairKind::ReciprocalRevenueExpense => {
+                "revenue_expense"
+            }
+        };
+        human.push(format!(
+            "intercompany selection {} ({kind}):",
+            pair.pair_key
+        ));
+        let mut endpoint =
+            |side: &str,
+             contribution: &fa::consolidation::native_multi_book::NativeIntercompanyContribution|
+             -> Result<Json, Fail> {
+                let stock = render_amount(
+                    Amount::new(contribution.functional_unit, contribution.stock_net),
+                    units,
+                )?;
+                let activity = render_amount(
+                    Amount::new(contribution.functional_unit, contribution.income_net),
+                    units,
+                )?;
+                let entry = format!("{:032x}", contribution.entry.vid.0);
+                human.push(format!(
+                    "  {side}: {} {} entry {} leg {}; ending stock {}; period activity {}",
+                    contribution.entity_code,
+                    contribution.account_code,
+                    entry,
+                    contribution.leg_ordinal,
+                    stock,
+                    activity,
+                ));
+                human.push(format!(
+                    "    book {}; entry digest {}; source {}",
+                    contribution.book_id.to_hex(),
+                    hex(&contribution.entry.entry_digest),
+                    hex(&contribution.source_digest.0),
+                ));
+                Ok(obj(vec![
+                    ("book_id", s(contribution.book_id.to_hex())),
+                    ("entity", s(&contribution.entity_code)),
+                    ("entry", s(entry)),
+                    ("entry_digest", s(hex(&contribution.entry.entry_digest))),
+                    ("leg", Json::Int(i128::from(contribution.leg_ordinal))),
+                    ("account", s(&contribution.account_code)),
+                    (
+                        "functional_unit",
+                        s(registered_unit_code(contribution.functional_unit, units)?),
+                    ),
+                    ("stock_net", s(stock)),
+                    ("income_net", s(activity)),
+                    ("source_digest", s(hex(&contribution.source_digest.0))),
+                ]))
+            };
+        let left = endpoint("left", &pair.left)?;
+        let right = endpoint("right", &pair.right)?;
+        pairs.push(obj(vec![
+            ("pair_key", s(&pair.pair_key)),
+            ("kind", s(kind)),
+            ("left", left),
+            ("right", right),
+        ]));
+    }
+    Ok(Json::Arr(pairs))
 }
 
 fn native_translation_presentation(
