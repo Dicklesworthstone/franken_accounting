@@ -2641,6 +2641,15 @@ pub(crate) async fn commit_batch_with_crash<V: Vfs + Clone>(
                 "re-plan and retry the batch; if a close or a policy activation won, the period-law or stale-approval refusal will say so",
             )))
         }
+        Err(WriteTxnError::Write(fgdb::WriteError::CompareAndSetMismatch(_))) => {
+            Ok(Err(Refusal::new(
+                code::CONFLICT,
+                exit::CONFLICT,
+                "a concurrent commit modified a guarded state before this batch committed; nothing in the batch was recorded",
+                "FG-LAW-FCW-01 (first committer wins)",
+                "re-plan and retry the batch against the current frontier",
+            )))
+        }
         Err(WriteTxnError::Write(
             fgdb::WriteError::AlreadyLive { .. } | fgdb::WriteError::IdentitySpent { .. },
         )) => {
