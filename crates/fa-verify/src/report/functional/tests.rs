@@ -151,6 +151,35 @@ fn book(entities: &[&str]) -> Vec<u8> {
     }
     w.buf
 }
+
+#[test]
+fn book_parameters_accept_canonical_fixed_offsets() {
+    let base = book(&[]);
+    for minutes in [-1439i32, -300, 330, 1439] {
+        let mut encoded = base.clone();
+        encoded.push(2);
+        encoded.extend_from_slice(&minutes.to_le_bytes());
+        assert!(BookParameters::read(&encoded, &BOOK).is_ok());
+        assert!(BookParameters::read(&encoded[..encoded.len() - 1], &BOOK).is_err());
+    }
+    for minutes in [-1440i32, 0, 1440] {
+        let mut encoded = base.clone();
+        encoded.push(2);
+        encoded.extend_from_slice(&minutes.to_le_bytes());
+        assert!(BookParameters::read(&encoded, &BOOK).is_err());
+    }
+    let with_entities = book(&["PARENT"]);
+    let mut encoded = base.clone();
+    encoded.push(2);
+    encoded.extend_from_slice(&(-300i32).to_le_bytes());
+    encoded.extend_from_slice(&with_entities[base.len() + 1..]);
+    let decoded = BookParameters::read(&encoded, &BOOK).unwrap();
+    assert_eq!(
+        decoded.entity_names.get("PARENT").map(String::as_str),
+        Some("PARENT")
+    );
+}
+
 fn rate_fixture(num: u128, den: u128, purpose: u8, date: i32) -> RateFixture {
     let mut rate = Writer::default();
     rate.fixed(b"FA-FX-RATE\0")

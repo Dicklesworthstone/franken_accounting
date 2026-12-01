@@ -169,7 +169,13 @@ impl BookParameters {
         let fiscal_calendar = calendar::Calendar::read(&mut r)?;
         if r.remaining() > 0 {
             let zone = r.u8("book.time_zone")?;
-            if zone > 1 || zone == 0 && r.remaining() == 0 {
+            let valid = match zone {
+                0 => r.remaining() > 0,
+                1 => true,
+                2 => matches!(r.i32("book.time_zone.offset_minutes")?, -1439..=-1 | 1..=1439),
+                _ => false,
+            };
+            if !valid {
                 return Err(failed(
                     "functional_book",
                     "noncanonical time-zone parameter",
