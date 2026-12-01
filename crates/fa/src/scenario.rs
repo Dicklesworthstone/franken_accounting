@@ -316,9 +316,7 @@ impl Book {
         // Current planner authority was admitted on source. As in scenario
         // replay, the isolated store uses an embedded rehearsal capability;
         // a delegation issued after the fork need not exist in old history.
-        let scratch_capability =
-            fa_journal::Capability::embedded(capability.holder(), &["read", "post"])
-                .map_err(|error| fa_journal::KernelError::Corrupt(error.to_string()))?;
+        let scratch_capability = scratch_capability(capability, &[Op::Read, Op::Post])?;
         let prepared =
             match scenario
                 .book
@@ -586,9 +584,9 @@ impl Book {
 /// intent was recorded, as a dry run of it is. The scratch book is the
 /// scenario's review copy, where an Agent's trunk-write denial (a rule about
 /// the real trunk) does not apply; every posting law does, and the intent's
-/// own approvals are evaluated there. Not re-applied: profile-dependent
-/// separation of duties (an Agent preparer's extra Human approver on
-/// trunk), since the embedded capability is a Human one.
+/// own approvals are evaluated there, including the original preparer's
+/// profile-dependent separation of duties and an Agent's extra Human
+/// approver requirement.
 fn scratch_request(
     intent: fa_journal::PostIntent,
     planner: &fa_journal::Capability,
@@ -612,7 +610,7 @@ fn scratch_request(
     // posting classes and a Revision case's Revision entries (`restate`).
     // A dedicated Closing scenario is a Locked-period case rehearsal. It
     // retains Read/Restate, never Close or permission to publish on trunk.
-    let mut ops: Vec<&str> = [
+    let mut ops: Vec<fa_policy::Op> = [
         fa_policy::Op::Post,
         fa_policy::Op::PostSoftclosed,
         fa_policy::Op::PostClosed,
@@ -621,13 +619,11 @@ fn scratch_request(
     ]
     .into_iter()
     .filter(|op| planner.ops().contains(op))
-    .map(fa_policy::Op::name)
     .collect();
     if observes_roles {
-        ops.push(fa_policy::Op::Read.name());
+        ops.push(fa_policy::Op::Read);
     }
-    let capability = fa_journal::Capability::embedded(principal, &ops)
-        .map_err(|e| BookError::Kernel(fa_journal::KernelError::Corrupt(e.to_string())))?;
+    let capability = scratch_capability(planner, &ops)?;
     let approvals = intent.approvals().to_vec();
     Ok(Ok(PostRequest {
         proposal: intent.proposal().clone(),
@@ -635,6 +631,30 @@ fn scratch_request(
         capability,
         plan_certificate: None,
     }))
+}
+
+/// Rehearse authority already admitted on the source book without losing
+/// the preparer's identity for separation of duties. An Agent may write
+/// only this isolated store under a Human capability with an Agent operator;
+/// its effective SoD profile remains Agent. System capabilities keep their
+/// own profile and operations.
+fn scratch_capability(
+    planner: &fa_journal::Capability,
+    ops: &[fa_policy::Op],
+) -> Result<fa_journal::Capability, fa_journal::KernelError> {
+    let profile = match planner.profile() {
+        fa_policy::Profile::Agent => fa_policy::Profile::Human,
+        profile => profile,
+    };
+    fa_journal::Capability::new(planner.holder(), profile, ops, planner.holder())
+        .and_then(|capability| {
+            if profile == fa_policy::Profile::Human {
+                capability.with_operator_kind(planner.operator_kind())
+            } else {
+                Ok(capability)
+            }
+        })
+        .map_err(|error| fa_journal::KernelError::Corrupt(error.to_string()))
 }
 
 /// Every (account, unit) whose debits or credits differ, by account code

@@ -268,6 +268,178 @@ fn verify(
 }
 
 #[test]
+fn scenario_scratch_preserves_human_agent_and_system_sod_identity() {
+    use fa_policy::{Op, OperatorKind, Party, Profile};
+
+    let f = Fixture::new();
+    let human = cap(&["read", "post", "post_closed", "restate"]);
+    let agent_operator = cap(&["read", "post", "post_closed"])
+        .with_operator_kind(OperatorKind::Agent)
+        .unwrap();
+    let agent_profile =
+        Capability::new(PRINCIPAL, Profile::Agent, &[Op::Read, Op::Post], PRINCIPAL).unwrap();
+    let system = Capability::new(
+        PRINCIPAL,
+        Profile::System,
+        &[Op::Read, Op::Post, Op::PostClosed, Op::Restate],
+        PRINCIPAL,
+    )
+    .unwrap();
+    let intent = fa_intents::PostIntent::new(
+        f.proposal("profile", day(1, 10), "1000", "4000", f.usd, 100),
+        Vec::new(),
+    )
+    .unwrap();
+    for planner in [human, agent_operator, agent_profile, system] {
+        let request = crate::scenario::scratch_request(intent.clone(), &planner)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            Party::for_capability(PRINCIPAL, &request.capability),
+            Party::for_capability(PRINCIPAL, &planner),
+            "scratch preparation must retain the profile the SoD evaluator uses"
+        );
+        assert_eq!(request.capability.operator_kind(), planner.operator_kind());
+        assert!(request.capability.ops().is_subset(planner.ops()));
+        assert_eq!(
+            request.capability.profile(),
+            if planner.profile() == Profile::Agent {
+                Profile::Human
+            } else {
+                planner.profile()
+            },
+            "only source-trunk confinement is relaxed inside the isolated scratch store"
+        );
+    }
+}
+
+#[test]
+fn closed_period_scenario_reversal_keeps_agent_preparer_approval_requirement() {
+    let mut f = Fixture::new();
+    let source_vid = fa_model::entry_vid(BOOK, &PRINCIPAL.0.to_le_bytes(), b"source-sale");
+    let (source, _) = f.book.read_entry(source_vid).unwrap().unwrap();
+    let source_ref = fa_model::EntryRef {
+        vid: source_vid,
+        entry_digest: source.entry_digest,
+    };
+    let mut proposal = source.proposal.clone();
+    proposal.class = EntryClass::REVERSAL;
+    proposal.effective_date = day(1, 15);
+    proposal.idempotency_key = b"assumed-reversal".to_vec();
+    proposal.supersession = vec![fa_model::Supersession {
+        target: source_ref,
+        kind: fa_model::SupersessionKind::Reverses,
+        reason_code: 1,
+    }];
+    for leg in &mut proposal.legs {
+        leg.side = match leg.side {
+            Side::Debit => Side::Credit,
+            Side::Credit => Side::Debit,
+        };
+    }
+    proposal.unit_totals = EntryPayload::fold_unit_totals(&proposal.legs).unwrap();
+    let approval = f
+        .book
+        .approve(
+            Capability::embedded(VId(PRINCIPAL.0 + 1), &["approve"]).unwrap(),
+            proposal.proposal_digest().unwrap(),
+        )
+        .unwrap()
+        .unwrap()
+        .approval();
+    f.book
+        .transition_period(
+            JAN,
+            PeriodTransition::Close,
+            PRINCIPAL,
+            1,
+            b"closed-for-scenario",
+            &cap(&["close"]),
+        )
+        .unwrap()
+        .unwrap();
+    let fork_at = f.book.head().unwrap();
+    let human = cap(&["post", "post_closed"]);
+    let agent = human
+        .clone()
+        .with_operator_kind(fa_policy::OperatorKind::Agent)
+        .unwrap();
+    assert_eq!(agent.sod_profile(), fa_policy::Profile::Agent);
+    let original_fold = f.book.fold_period(JAN).unwrap();
+    for (name, planner) in [("human-reversal", human.clone()), (NAME, agent.clone())] {
+        f.book
+            .open_scenario(
+                planner,
+                name,
+                ScenarioFork {
+                    at: Some(fork_at),
+                    from: Some(day(1, 10)),
+                    assumptions: vec![f.assumption.oid()],
+                },
+                day(1, 10),
+                "Assume the source receipt is reversed",
+            )
+            .unwrap()
+            .unwrap();
+    }
+    let without_approval = fa_intents::PostIntent::new(proposal.clone(), Vec::new()).unwrap();
+    let before = f.book.head().unwrap();
+    let refused = f
+        .book
+        .run_in_scenario(agent.clone(), NAME, without_approval.clone())
+        .unwrap()
+        .expect_err("scratch rehearsal must not turn an AI preparer into a Human");
+    assert_eq!(refused.code, "FA-REF-008", "{refused:?}");
+    assert_eq!(f.book.head().unwrap(), before);
+    assert!(f.book.scenario(NAME).unwrap().unwrap().intents.is_empty());
+    assert_eq!(f.book.fold_period(JAN).unwrap().cells, original_fold.cells);
+
+    // The registered Closed reversal rule permits a Human's own posting,
+    // while an AI-prepared posting needs the independent Human approval.
+    let human_run = f
+        .book
+        .run_in_scenario(human, "human-reversal", without_approval)
+        .unwrap()
+        .unwrap();
+    assert!(human_run.rehearsed.is_some());
+    let approved_intent = fa_intents::PostIntent::new(proposal, vec![approval]).unwrap();
+    let agent_run = f
+        .book
+        .run_in_scenario(agent.clone(), NAME, approved_intent.clone())
+        .unwrap()
+        .unwrap();
+    assert!(agent_run.rehearsed.is_some());
+    assert_eq!(f.book.fold_period(JAN).unwrap().cells, original_fold.cells);
+    let certified = f.certify(false);
+    let replayed = f
+        .book
+        .replay_scenario_diff(
+            PRINCIPAL,
+            &cap(&["read", "produce"]),
+            &certified.certificate,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        output_bytes(&replayed).unwrap(),
+        output_bytes(&certified.report).unwrap()
+    );
+    let before_retry = f.book.head().unwrap();
+    let retry = f
+        .book
+        .run_in_scenario(agent, NAME, approved_intent)
+        .unwrap()
+        .unwrap();
+    assert!(retry.recorded.already_recorded);
+    assert!(retry.rehearsed.is_none());
+    assert_eq!(
+        retry.recorded.control_entry,
+        agent_run.recorded.control_entry
+    );
+    assert_eq!(f.book.head().unwrap(), before_retry);
+}
+
+#[test]
 fn signed_scenario_checks_declared_planner_scope_even_outside_report_period() {
     let mut f = Fixture::new();
     f.open();
