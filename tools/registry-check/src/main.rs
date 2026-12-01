@@ -1356,6 +1356,23 @@ pub fn check_operation_costs_derived_objects(
     Ok(checked)
 }
 
+fn is_valid_bead_suffix(suffix: &str) -> bool {
+    let mut parts = suffix.split('.');
+    let Some(root) = parts.next() else {
+        return false;
+    };
+    if !(3..=6).contains(&root.len())
+        || !root
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return false;
+    }
+    parts.all(|child| {
+        (1..=4).contains(&child.len()) && child.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
 fn scan_text_for_bead_ids(text: &str, ids: &mut BTreeSet<String>) {
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -1366,14 +1383,19 @@ fn scan_text_for_bead_ids(text: &str, ids: &mut BTreeSet<String>) {
                     || bytes[i - 1] == b'_'
                     || bytes[i - 1] == b'-'))
         {
-            let len = text[i + 3..]
+            let run_len = text[i + 3..]
                 .bytes()
                 .take_while(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'.')
                 .count();
-            if (3..=6).contains(&len) {
-                let next = bytes.get(i + 3 + len).copied();
-                if !next.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-                    ids.insert(text[i..i + 3 + len].to_string());
+            let raw = &text[i + 3..i + 3 + run_len];
+            let suffix = raw.trim_end_matches('.');
+            let had_trailing_dot = suffix.len() < raw.len();
+            if is_valid_bead_suffix(suffix) {
+                let next = bytes.get(i + 3 + run_len).copied();
+                let boundary_ok = had_trailing_dot
+                    || !next.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+                if boundary_ok {
+                    ids.insert(format!("fa-{suffix}"));
                 }
             }
         }
@@ -1528,15 +1550,16 @@ pub fn check_readme_agents_sync(
     let mut aliases: Vec<(Vec<String>, Vec<String>)> = Vec::new();
     if let Some(alias_rows) = verbs_doc.arrays.get("alias") {
         for a in alias_rows {
-            let name = req_str("verbs.toml", a, "name")?.to_string();
+            let name = req_str("verbs.toml", a, "name")?;
+            let from: Vec<String> = name.split_whitespace().map(str::to_string).collect();
             let expands = req_str_array("verbs.toml", a, "expands")?;
-            aliases.push((vec![name], expands));
+            aliases.push((from, expands));
         }
     }
     aliases.sort_by_key(|b| std::cmp::Reverse(b.0.len()));
     // The global flags (`[global]`), which the CLI parser accepts before the
     // verb as anywhere else (`fa --token t --book ./b period close …`).
-    let (global_value_flags, global_switches): (BTreeSet<String>, BTreeSet<String>) =
+    let (mut global_value_flags, mut global_switches): (BTreeSet<String>, BTreeSet<String>) =
         match verbs_doc.tables.get("global") {
             Some(global) => (
                 req_str_array("verbs.toml", global, "flags")?
@@ -1548,6 +1571,19 @@ pub fn check_readme_agents_sync(
             ),
             None => (BTreeSet::new(), BTreeSet::new()),
         };
+    if let Some(global) = verbs_doc.tables.get("global")
+        && global.contains_key("flag_aliases")
+    {
+        for pair in req_str_array("verbs.toml", global, "flag_aliases")? {
+            if let Some((alias, target)) = pair.split_once('=') {
+                if global_value_flags.contains(target) {
+                    global_value_flags.insert(alias.to_string());
+                } else if global_switches.contains(target) {
+                    global_switches.insert(alias.to_string());
+                }
+            }
+        }
+    }
 
     let (above_tldr, _) = readme_text
         .split_once("\n## TL;DR\n")
@@ -1859,6 +1895,22 @@ fn default_workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
     let mut root = default_workspace_root();
@@ -1899,7 +1951,10 @@ fn run() -> Result<(), String> {
                 };
                 rows_json.push_str(&format!(
                     "{{\"path\":\"{}\",\"kind\":\"{}\",\"owner_bead\":\"{}\",\"status\":\"{}\"}}",
-                    r.path, r.kind, r.owner_bead, status_str
+                    escape_json_str(&r.path),
+                    escape_json_str(&r.kind),
+                    escape_json_str(&r.owner_bead),
+                    escape_json_str(&status_str)
                 ));
             }
             println!(
@@ -2828,5 +2883,86 @@ per_procedure_confusion = ["jet.round_amounts:90:0:0:1200"]
             );
         }
         assert!(parse_iso_date_days("2024-02-29").is_ok());
+    }
+
+    #[test]
+    fn readme_sync_handles_multiword_aliases_flag_aliases_and_sub_bead_ids() {
+        let root = default_workspace_root();
+        let readme_text = fs::read_to_string(root.join("README.md")).expect("README.md");
+        let agents_text = fs::read_to_string(root.join("AGENTS.md")).expect("AGENTS.md");
+        let check_sh_text =
+            fs::read_to_string(root.join("scripts/check.sh")).expect("scripts/check.sh");
+        let verbs_text =
+            fs::read_to_string(root.join("registries/verbs.toml")).expect("verbs.toml");
+        let claims_config = ClaimsLintConfig::embedded().expect("claims_lint.toml");
+        let prefixes: Vec<String> = claims_config
+            .marker_families
+            .iter()
+            .map(|f| f.prefix.clone())
+            .collect();
+        let mut known_markers = BTreeSet::new();
+        for entry in fs::read_dir(root.join("registries")).expect("read registries") {
+            let path = entry.expect("entry").path();
+            if path.extension().and_then(|s| s.to_str()) == Some("toml")
+                && let Ok(text) = fs::read_to_string(&path)
+            {
+                for m in extract_markers(&text, &prefixes) {
+                    known_markers.insert(m);
+                }
+            }
+        }
+
+        // Registered multi-word aliases and global flag aliases must pass above TL;DR.
+        let with_aliases = readme_text.replacen(
+            "\n## TL;DR\n",
+            "\n```bash\nfa book verify --json\nfa import qbo statement.qbo\nfa --robot tb\n```\n\n## TL;DR\n",
+            1,
+        );
+        check_readme_agents_sync(
+            &with_aliases,
+            &agents_text,
+            &check_sh_text,
+            &verbs_text,
+            &known_markers,
+            &prefixes,
+        )
+        .expect("multi-word verb aliases and global flag aliases must be accepted");
+
+        // Unregistered second words on `book` still fail.
+        let bad_sub = readme_text.replacen(
+            "\n## TL;DR\n",
+            "\n```bash\nfa book nonexistent --json\n```\n\n## TL;DR\n",
+            1,
+        );
+        assert!(
+            check_readme_agents_sync(
+                &bad_sub,
+                &agents_text,
+                &check_sh_text,
+                &verbs_text,
+                &known_markers,
+                &prefixes,
+            )
+            .is_err()
+        );
+
+        // Hierarchical bead IDs and sentence-ending punctuation.
+        let mut ids = BTreeSet::new();
+        scan_text_for_bead_ids(
+            "See fa-szi. Also fa-0hs4.28, fa-txgy.10, fa-abcd.1.2; ignore fa-0hs4..1 and fa-12.",
+            &mut ids,
+        );
+        assert!(ids.contains("fa-szi"), "{ids:?}");
+        assert!(ids.contains("fa-0hs4.28"), "{ids:?}");
+        assert!(ids.contains("fa-txgy.10"), "{ids:?}");
+        assert!(ids.contains("fa-abcd.1.2"), "{ids:?}");
+        assert!(!ids.contains("fa-szi."), "{ids:?}");
+        assert!(!ids.contains("fa-0hs4..1"), "{ids:?}");
+        assert!(!ids.contains("fa-12"), "{ids:?}");
+
+        assert_eq!(
+            escape_json_str("a\"b\\c\nd\x01"),
+            "a\\\"b\\\\c\\nd\\u0001"
+        );
     }
 }
