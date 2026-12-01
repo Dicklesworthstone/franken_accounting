@@ -97,11 +97,18 @@ pub fn balancing_bytes(leg: u16, requested: i128) -> Vec<u8> {
 }
 
 /// The balancing request an entry carries: `Ok(None)` without the
-/// extension, `Err(why)` when its bytes are malformed.
+/// extension, `Err(why)` when its bytes are malformed or duplicated.
 pub fn balancing_request(p: &EntryPayload) -> Result<Option<(u16, i128)>, String> {
-    let Some((_, b)) = p.extensions.iter().find(|(t, _)| *t == BALANCING_EXTENSION) else {
+    let mut matches = p
+        .extensions
+        .iter()
+        .filter(|(t, _)| *t == BALANCING_EXTENSION);
+    let Some((_, b)) = matches.next() else {
         return Ok(None);
     };
+    if matches.next().is_some() {
+        return Err("duplicate fa:balancing:v1 extension".into());
+    }
     let (Ok(leg), Ok(req)) = (
         <[u8; 2]>::try_from(b.get(..2).unwrap_or_default()),
         <[u8; 16]>::try_from(b.get(2..).unwrap_or_default()),
@@ -177,19 +184,27 @@ pub fn admissible_balancing_amount(
 
 /// Inflow capacity under an upper bound, with nonnegative reservations.
 /// Combine net and reservations before subtracting from the bound: an
-/// occupied sum above `i128::MAX` has no capacity under any valid bound.
+/// occupied sum above `i128::MAX` (or an invalid negative reservation)
+/// fails closed with zero capacity.
 /// Clamp only the final capacity to the domain of one requested amount.
 #[must_use]
 pub fn inflow_room(upper: i128, net: i128, pending_in: i128) -> i128 {
+    if pending_in < 0 {
+        return 0;
+    }
     net.checked_add(pending_in)
         .map_or(0, |occupied| upper.saturating_sub(occupied).max(0))
 }
 
 /// Outflow capacity under a lower bound, with nonnegative reservations.
-/// A net less reservations below `i128::MIN` lies below every valid bound;
-/// a capacity above `i128::MAX` admits every representable request.
+/// A net less reservations below `i128::MIN` (or an invalid negative
+/// reservation) fails closed with zero capacity; a capacity above
+/// `i128::MAX` admits every representable request.
 #[must_use]
 pub fn outflow_room(lower: i128, net: i128, pending_out: i128) -> i128 {
+    if pending_out < 0 {
+        return 0;
+    }
     net.checked_sub(pending_out)
         .map_or(0, |available| available.saturating_sub(lower).max(0))
 }
@@ -315,6 +330,21 @@ mod tests {
             let error = balancing_request(&proposal).expect_err("malformed extension refused");
             assert!(error.contains(&format!("{len} bytes, not 18")), "{error}");
         }
+        proposal.extensions = vec![
+            (BALANCING_EXTENSION, balancing_bytes(0, 100)),
+            (BALANCING_EXTENSION, balancing_bytes(1, 200)),
+        ];
+        let dup = balancing_request(&proposal).expect_err("duplicate extension refused");
+        assert!(dup.contains("duplicate"), "{dup}");
+    }
+
+    #[test]
+    fn negative_reservations_fail_closed_with_zero_room() {
+        assert_eq!(inflow_room(1_000, 100, -50), 0);
+        assert_eq!(outflow_room(0, 500, -50), 0);
+        // Positive control: zero reservation preserves full headroom.
+        assert_eq!(inflow_room(1_000, 100, 0), 900);
+        assert_eq!(outflow_room(0, 500, 0), 500);
     }
 
     #[test]
