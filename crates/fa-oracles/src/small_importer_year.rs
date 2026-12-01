@@ -1449,9 +1449,59 @@ fn compare_aging(
             });
         }
     }
+    for (key, ev, av) in [
+        ("total_debits", expected.total_debits, actual.total_debits),
+        ("total_credits", expected.total_credits, actual.total_credits),
+        (
+            "total_items",
+            i128::from(expected.total_items),
+            i128::from(actual.total_items),
+        ),
+    ] {
+        if ev != av {
+            out.push(TieOutVariance {
+                month,
+                period_code: period_code.to_owned(),
+                category: category.to_owned(),
+                key: key.to_owned(),
+                expected: ev,
+                actual: av,
+            });
+        }
+    }
 }
 
 fn tie_out_month(exp: &MonthSnapshot, act: &MonthSnapshot, out: &mut Vec<TieOutVariance>) {
+    if exp.month != act.month {
+        out.push(TieOutVariance {
+            month: exp.month,
+            period_code: exp.period_code.clone(),
+            category: "month_metadata".into(),
+            key: "month".into(),
+            expected: i128::from(exp.month),
+            actual: i128::from(act.month),
+        });
+    }
+    if exp.period_code != act.period_code {
+        out.push(TieOutVariance {
+            month: exp.month,
+            period_code: exp.period_code.clone(),
+            category: "month_metadata".into(),
+            key: format!("period_code({}!={})", exp.period_code, act.period_code),
+            expected: 1,
+            actual: 0,
+        });
+    }
+    if exp.month_end != act.month_end {
+        out.push(TieOutVariance {
+            month: exp.month,
+            period_code: exp.period_code.clone(),
+            category: "month_metadata".into(),
+            key: "month_end".into(),
+            expected: i128::from(exp.month_end.0),
+            actual: i128::from(act.month_end.0),
+        });
+    }
     compare_balance_maps(
         exp.month,
         &exp.period_code,
@@ -1495,7 +1545,27 @@ fn tie_out_month(exp: &MonthSnapshot, act: &MonthSnapshot, out: &mut Vec<TieOutV
             actual: i128::try_from(act.lots.len()).expect("fits i128"),
         });
     } else {
-        for (el, al) in exp.lots.iter().zip(act.lots.iter()) {
+        for (idx, (el, al)) in exp.lots.iter().zip(act.lots.iter()).enumerate() {
+            if el.lot_code != al.lot_code {
+                out.push(TieOutVariance {
+                    month: exp.month,
+                    period_code: exp.period_code.clone(),
+                    category: "lots".into(),
+                    key: format!("lot[{idx}].lot_code({}!={})", el.lot_code, al.lot_code),
+                    expected: 1,
+                    actual: 0,
+                });
+            }
+            if el.effective_date != al.effective_date {
+                out.push(TieOutVariance {
+                    month: exp.month,
+                    period_code: exp.period_code.clone(),
+                    category: "lots".into(),
+                    key: format!("{}.effective_date", el.lot_code),
+                    expected: i128::from(el.effective_date.0),
+                    actual: i128::from(al.effective_date.0),
+                });
+            }
             for (field, ev, av) in [
                 ("original_qty", el.original_qty, al.original_qty),
                 ("relieved_qty", el.relieved_qty, al.relieved_qty),
@@ -1534,4 +1604,68 @@ fn tie_out_month(exp: &MonthSnapshot, act: &MonthSnapshot, out: &mut Vec<TieOutV
         &act.ap_aging,
         out,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tie_out_catches_lot_identity_date_aging_total_and_metadata_drift() {
+        let scenario = generate_small_importer_year(DEFAULT_SEED);
+        let summary = evaluate_independent_oracle(&scenario);
+        assert!(tie_out_year(&summary.months, &summary.months).is_exact());
+
+        // 1. Swapped/mismatched lot_code must surface a variance even when qty/cost match.
+        let mut wrong_lot_code = summary.months.clone();
+        wrong_lot_code[0].lots[0].lot_code = "WRONG-LOT".into();
+        let report = tie_out_year(&summary.months, &wrong_lot_code);
+        assert!(!report.is_exact());
+        assert!(
+            report
+                .variances
+                .iter()
+                .any(|v| v.category == "lots" && v.key.contains("lot_code"))
+        );
+
+        // 2. Changed lot effective_date must surface a variance.
+        let mut wrong_lot_date = summary.months.clone();
+        wrong_lot_date[0].lots[0].effective_date =
+            DateDay(wrong_lot_date[0].lots[0].effective_date.0 + 1);
+        let report = tie_out_year(&summary.months, &wrong_lot_date);
+        assert!(!report.is_exact());
+        assert!(
+            report
+                .variances
+                .iter()
+                .any(|v| v.category == "lots" && v.key.ends_with(".effective_date"))
+        );
+
+        // 3. Aging total drift with matching bands must surface a variance.
+        let mut wrong_aging_total = summary.months.clone();
+        wrong_aging_total[0].ar_aging.total_debits += 1;
+        let report = tie_out_year(&summary.months, &wrong_aging_total);
+        assert!(!report.is_exact());
+        assert!(
+            report
+                .variances
+                .iter()
+                .any(|v| v.category == "ar_aging" && v.key == "total_debits")
+        );
+
+        // 4. Month metadata drift (period_code / month_end) must surface a variance.
+        let mut wrong_meta = summary.months.clone();
+        wrong_meta[0].period_code = "WRONG-P01".into();
+        wrong_meta[0].month_end = DateDay(wrong_meta[0].month_end.0 + 1);
+        let report = tie_out_year(&summary.months, &wrong_meta);
+        assert!(!report.is_exact());
+        assert!(
+            report
+                .variances
+                .iter()
+                .filter(|v| v.category == "month_metadata")
+                .count()
+                == 2
+        );
+    }
 }
