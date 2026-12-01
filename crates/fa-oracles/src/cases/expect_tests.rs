@@ -1029,3 +1029,21 @@ fn mechanism_refuses_zero_inverted_and_multi_dash_line_ranges() {
         );
     }
 }
+
+#[test]
+fn branch_cell_reference_verdict_must_be_refusal_admit_or_not_modelled() {
+    let cell = "expectation = \"W-P-02\"\ntarget = \"F4\"\ncell = [\"none\"]\nexpect = \"FA-REF-080\"\nrecord_consistent = true";
+    for ok in ["not_modelled", "admit", "FA-REF-080"] {
+        loads(
+            &edited(cell, &format!("{cell}\nreference_verdict = \"{ok}\"")),
+            &format!("valid branch_cell reference_verdict `{ok}`"),
+        );
+    }
+    for bad in ["not_modeled", "FA-REF-999", ""] {
+        refused_exp(
+            &edited(cell, &format!("{cell}\nreference_verdict = \"{bad}\"")),
+            LoadErrorKind::UnknownValue,
+            "is a refusal id, admit or not_modelled",
+        );
+    }
+}

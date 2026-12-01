@@ -499,3 +499,21 @@ fn cf_adding_period_state_on_unbranched_parent_uses_changed_state() {
         "CF-added period_state_at_commit must override the book's default Open state"
     );
 }
+
+#[test]
+fn state_at_ignores_batch_range_with_missing_start_intent() {
+    let case =
+        crate::cases::load(&crate::cases::embedded::WORLDCOM.case_files()).expect("worldcom loads");
+    let mut book = case.books["native"].clone();
+    let target = book.intents[0].id.clone();
+    let expected = state_at(&book, &target);
+    assert_eq!(expected, PeriodState::Open);
+    // Prepend a bogus batch range whose start intent does not exist (`None <= Some(0)`
+    // must NOT prematurely terminate the state walk before the period opens).
+    let mut bogus = book.steps[0].clone();
+    bogus.seq = 0;
+    bogus.kind = "batch".into();
+    bogus.reference = format!("NO_SUCH_INTENT..{target}");
+    book.steps.insert(0, bogus);
+    assert_eq!(state_at(&book, &target), PeriodState::Open);
+}

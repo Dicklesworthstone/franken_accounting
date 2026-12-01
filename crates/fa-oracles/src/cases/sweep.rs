@@ -179,8 +179,7 @@ fn state_at(book: &BookVariant, intent: &str) -> PeriodState {
             Some(StepKind::Intent | StepKind::Allocate) => s.reference == intent,
             Some(StepKind::Batch) => s.reference.split_once("..").is_some_and(|(a, b)| {
                 let pos = |id: &str| book.intents.iter().position(|i| i.id == id);
-                let me = pos(intent);
-                me.is_some() && pos(a) <= me && me <= pos(b)
+                matches!((pos(a), pos(intent), pos(b)), (Some(a), Some(me), Some(b)) if a <= me && me <= b)
             }),
             _ => false,
         };

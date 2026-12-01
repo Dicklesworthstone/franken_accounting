@@ -2285,6 +2285,16 @@ impl<'a> Check<'a, '_> {
                 ),
             );
         }
+        if let Some(v) = f.str("reference_verdict")
+            && !self.refusal_or(v, &["admit", "not_modelled"])
+        {
+            self.push(
+                f.line,
+                row,
+                LoadErrorKind::UnknownValue,
+                format!("`reference_verdict = \"{v}\"` is a refusal id, admit or not_modelled"),
+            );
+        }
         if let Some(p) = f.str("pending").filter(|p| !p.is_empty()) {
             let ok = p
                 .split_once(": ")

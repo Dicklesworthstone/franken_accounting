@@ -53,6 +53,10 @@ impl<'a> Row<'a> {
         self.table.contains_key(key)
     }
 
+    pub(crate) fn has_string_value(&self, key: &str) -> bool {
+        matches!(self.table.get(key), Some(Value::Str(_) | Value::Array(_)))
+    }
+
     fn take(&mut self, key: &str) -> Option<&'a Value> {
         self.used.insert(key.to_string());
         let table: &'a Table = self.table;

@@ -296,7 +296,9 @@ pub(crate) fn parse_rows(
     out
 }
 
-/// Parses a closed-set value, refusing an unknown one as `UnknownValue`.
+/// Parses a closed-set value, refusing an unknown one (including an explicit
+/// empty string outside the enum) as `UnknownValue`, while suppressing a
+/// duplicate error when the field was already missing or wrong-typed.
 pub(crate) fn closed<T>(
     r: &Row<'_>,
     key: &str,
@@ -305,7 +307,7 @@ pub(crate) fn closed<T>(
     errs: &mut Vec<LoadError>,
 ) -> Option<T> {
     let parsed = parse(raw);
-    if parsed.is_none() && !raw.is_empty() {
+    if parsed.is_none() && (!raw.is_empty() || r.has_string_value(key)) {
         errs.push(r.err(
             LoadErrorKind::UnknownValue,
             format!("`{key} = \"{raw}\"` is outside its closed set"),

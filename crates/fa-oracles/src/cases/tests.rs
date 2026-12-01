@@ -998,3 +998,36 @@ fn every_error_is_reported_not_only_the_first() {
     sorted.sort_unstable();
     assert_eq!(files_in_order, sorted, "errors are sorted by file");
 }
+
+#[test]
+fn empty_string_closed_set_values_are_refused_unless_enum_admits_empty() {
+    // Positive control: `assurance = ""` maps to `Assurance::NotApplicable`.
+    let with_na = edited(
+        SOURCES_FILE,
+        "assertion_status = \"investigative_finding\"",
+        "assertion_status = \"investigative_finding\"\nassurance = \"\"",
+    );
+    let case = load_files("worldcom", &with_na, CASE_EXTENSIONS).expect("empty assurance is valid");
+    assert_eq!(case.sources[0].assurance, Some(Assurance::NotApplicable));
+
+    // Negative controls: explicit empty strings on closed-set fields that do
+    // not admit `""` must be refused as UnknownValue, never coerced to defaults.
+    for (old, new, row_idx) in [
+        ("format = \"txt\"", "format = \"\"", 1),
+        (
+            "redistribution_basis = \"company-commissioned/edgar-exhibit\"",
+            "redistribution_basis = \"\"",
+            0,
+        ),
+        ("anchor_scheme = [\"page\"]", "anchor_scheme = [\"\"]", 0),
+    ] {
+        let files = edited(SOURCES_FILE, old, new);
+        let line = row_line(text_of(&files, SOURCES_FILE), "source", row_idx);
+        refused(
+            load_files("worldcom", &files, CASE_EXTENSIONS),
+            SOURCES_FILE,
+            LoadErrorKind::UnknownValue,
+            line,
+        );
+    }
+}
