@@ -221,9 +221,12 @@ fn check_nested_schema(file: &str, text: &str) -> Result<(), String> {
     if req_int(file, &doc.root, "schema_version")? != 1 {
         return Err(format!("{file}: schema_version must be 1"));
     }
-    let Some(major) = doc.root.get("major").and_then(Value::as_int) else {
+    let Some(raw_major) = doc.root.get("major") else {
         return Ok(());
     };
+    let major = raw_major
+        .as_int()
+        .ok_or_else(|| format!("{file}: `major` must be an integer"))?;
     if major < 1 {
         return Err(format!("{file}: major version must be at least 1"));
     }
@@ -498,12 +501,15 @@ pub fn check_verbs(text: &str, exits: &ExitCodes) -> Result<(usize, usize, usize
                     "{F}: [[dangerous]] references unknown verb `{verb}`"
                 ));
             };
-            if let Some(sub) = d.get("subcommand").and_then(Value::as_str)
-                && !declared_subs.iter().any(|s| s == sub)
-            {
-                return Err(format!(
-                    "{F}: [[dangerous]] references unknown subcommand `{verb} {sub}`"
-                ));
+            if let Some(raw_sub) = d.get("subcommand") {
+                let sub = raw_sub
+                    .as_str()
+                    .ok_or_else(|| format!("{F}: [[dangerous]] on `{verb}` has non-string `subcommand`"))?;
+                if !declared_subs.iter().any(|s| s == sub) {
+                    return Err(format!(
+                        "{F}: [[dangerous]] references unknown subcommand `{verb} {sub}`"
+                    ));
+                }
             }
             let cond = req_str(F, d, "condition")?;
             let _safe = req_str(F, d, "safe")?;
@@ -527,6 +533,16 @@ pub fn check_verbs(text: &str, exits: &ExitCodes) -> Result<(usize, usize, usize
     // Plan §15.4: at most 40 tools are exposed by default; an on-demand
     // cluster (`on_demand = true`, `fa-mcp --cluster <name>`) is outside
     // the default surface.
+    let declared_clusters: BTreeSet<&str> = doc
+        .arrays
+        .get("mcp.cluster")
+        .map(|clusters| {
+            clusters
+                .iter()
+                .filter_map(|c| c.get("name").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
     let on_demand: BTreeSet<&str> = doc
         .arrays
         .get("mcp.cluster")
@@ -551,8 +567,18 @@ pub fn check_verbs(text: &str, exits: &ExitCodes) -> Result<(usize, usize, usize
             "{F}: mcp.tool count {default_tools} on the default surface exceeds plan §15.4 limit of 40"
         ));
     }
+    let mut seen_tools = BTreeSet::new();
     for t in tools {
+        let cluster = req_str(F, t, "cluster")?;
+        if !declared_clusters.contains(cluster) {
+            return Err(format!(
+                "{F}: mcp.tool references unknown mcp.cluster `{cluster}`"
+            ));
+        }
         let tool_name = req_str(F, t, "name")?;
+        if !seen_tools.insert((cluster, tool_name)) {
+            return Err(format!("{F}: duplicate mcp.tool `{cluster}.{tool_name}`"));
+        }
         let verb = req_str(F, t, "verb")?;
         let Some(declared_subs) = verb_subs.get(verb) else {
             return Err(format!(
@@ -1422,7 +1448,14 @@ pub fn check_fuzz_targets_cite_existing_beads(
 
 fn parse_iso_date_days(ymd: &str) -> Result<i64, String> {
     let parts: Vec<&str> = ymd.split('-').collect();
-    if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 {
+    if parts.len() != 3
+        || parts[0].len() != 4
+        || parts[1].len() != 2
+        || parts[2].len() != 2
+        || !parts
+            .iter()
+            .all(|part| part.bytes().all(|b| b.is_ascii_digit()))
+    {
         return Err(format!("invalid ISO date `{ymd}`"));
     }
     let y: i64 = parts[0]
@@ -1434,7 +1467,16 @@ fn parse_iso_date_days(ymd: &str) -> Result<i64, String> {
     let d: i64 = parts[2]
         .parse()
         .map_err(|_| format!("invalid day in `{ymd}`"))?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    let max_day = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+            if leap { 29 } else { 28 }
+        }
+        _ => 0,
+    };
+    if y < 1 || d < 1 || d > max_day {
         return Err(format!("out-of-range month/day in `{ymd}`"));
     }
     // Howard Hinnant civil-from-days formula (exact day difference for ISO dates).
@@ -2734,5 +2776,57 @@ per_procedure_confusion = ["jet.round_amounts:90:0:0:1200"]
                 "unexpected error: {err}"
             );
         }
+    }
+
+    #[test]
+    fn nested_schema_verbs_and_iso_dates_refuse_malformed_inputs() {
+        assert!(
+            check_nested_schema("x.toml", "schema_version = 1\nmajor = \"2\"\n")
+                .expect_err("non-integer major must fail")
+                .contains("`major` must be an integer")
+        );
+
+        let exits = ExitCodes::embedded().expect("exits");
+        let root = default_workspace_root();
+        let verbs_text =
+            fs::read_to_string(root.join("registries/verbs.toml")).expect("read verbs.toml");
+        let dup_tool = format!(
+            "{verbs_text}\n[[mcp.tool]]\ncluster = \"fa.post\"\nname = \"post\"\nverb = \"post\"\nsubcommands = []\n"
+        );
+        assert!(
+            check_verbs(&dup_tool, &exits)
+                .expect_err("duplicate mcp.tool must fail")
+                .contains("duplicate mcp.tool `fa.post.post`")
+        );
+        let bad_cluster = format!(
+            "{verbs_text}\n[[mcp.tool]]\ncluster = \"fa.nonexistent\"\nname = \"probe\"\nverb = \"post\"\nsubcommands = []\n"
+        );
+        assert!(
+            check_verbs(&bad_cluster, &exits)
+                .expect_err("unknown mcp.cluster must fail")
+                .contains("unknown mcp.cluster `fa.nonexistent`")
+        );
+        let bad_danger_sub = format!(
+            "{verbs_text}\n[[dangerous]]\nverb = \"post\"\nsubcommand = 7\ncondition = \"always\"\nsafe = \"preview\"\n"
+        );
+        assert!(
+            check_verbs(&bad_danger_sub, &exits)
+                .expect_err("non-string dangerous subcommand must fail")
+                .contains("non-string `subcommand`")
+        );
+
+        for bad_date in [
+            "2026-02-29",
+            "2026-04-31",
+            "2026-+2-01",
+            "0000-01-01",
+            "2026-00-10",
+        ] {
+            assert!(
+                parse_iso_date_days(bad_date).is_err(),
+                "expected invalid date to fail: {bad_date}"
+            );
+        }
+        assert!(parse_iso_date_days("2024-02-29").is_ok());
     }
 }
