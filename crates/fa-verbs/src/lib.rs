@@ -69,17 +69,26 @@ pub enum Type {
     Nullable(Box<Type>),
 }
 
+const MAX_TYPE_DEPTH: usize = 16;
+
 impl Type {
     pub fn parse(text: &str) -> Result<Self, String> {
+        Self::parse_depth(text, 0)
+    }
+
+    fn parse_depth(text: &str, depth: usize) -> Result<Self, String> {
+        if depth > MAX_TYPE_DEPTH {
+            return Err(format!("type `{text}` exceeds maximum nesting depth"));
+        }
         if let Some(inner) = text.strip_suffix('?') {
-            let t = Self::parse(inner)?;
+            let t = Self::parse_depth(inner, depth + 1)?;
             if matches!(t, Self::Nullable(_)) {
                 return Err(format!("type `{text}` is doubly nullable"));
             }
             return Ok(Self::Nullable(Box::new(t)));
         }
         if let Some(inner) = text.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
-            return Ok(Self::Array(Box::new(Self::parse(inner)?)));
+            return Ok(Self::Array(Box::new(Self::parse_depth(inner, depth + 1)?)));
         }
         if let Some((_, s)) = SCALARS.iter().find(|(n, _)| *n == text) {
             return Ok(Self::Scalar(*s));
@@ -945,21 +954,28 @@ impl Registry {
             }
         }
         let d = &self.daemon;
+        let plain_filename = |name: &str| {
+            !name.is_empty()
+                && name != "."
+                && name != ".."
+                && !name.contains(['/', '\\', '\0'])
+        };
         if d.protocol < 1
             || d.max_frame_bytes == 0
             || u32::try_from(d.max_frame_bytes).is_err()
             || d.idle_timeout_ms == 0
+            || d.idle_timeout_ms.checked_mul(1_000_000).is_none()
             || d.request_timeout_ms == 0
             || d.request_timeout_ms.checked_mul(1_000_000).is_none()
             || d.tick_ns == 0
             || d.sweep_batch == 0
             || d.sweep_batch > fa_model::limits::MAX_BATCH_ENTRIES
-            || d.socket.contains('/')
-            || d.lease.contains('/')
+            || !plain_filename(&d.socket)
+            || !plain_filename(&d.lease)
             || d.socket == d.lease
         {
             return Err(
-                "verbs.toml: daemon: protocol ≥ 1, a frame limit that fits the 4-byte prefix, non-zero idle, request and tick intervals (request milliseconds must fit nanoseconds), sweep_batch within the model batch limit, and two distinct plain file names".into(),
+                "verbs.toml: daemon: protocol ≥ 1, a frame limit that fits the 4-byte prefix, non-zero idle, request and tick intervals (idle/request milliseconds must fit nanoseconds), sweep_batch within the model batch limit, and two distinct plain file names".into(),
             );
         }
         for e in &self.events {
@@ -1030,7 +1046,13 @@ impl Registry {
             .collect();
         let mut seen_aliases = BTreeSet::new();
         for (alias, flag) in &self.global.flag_aliases {
-            if !alias.starts_with("--") || registered.contains(alias.as_str()) {
+            let alias_body = alias.strip_prefix("--").unwrap_or("");
+            if alias_body.is_empty()
+                || !alias_body
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b == b'-')
+                || registered.contains(alias.as_str())
+            {
                 return Err(format!(
                     "verbs.toml: global: flag alias `{alias}` must be a new `--` spelling, not a registered flag"
                 ));
@@ -1449,14 +1471,36 @@ fn scalar_admits(s: Scalar, v: &Json) -> bool {
         }
         (Scalar::Date, Json::Str(t)) => {
             let b = t.as_bytes();
-            b.len() == 10
-                && b.iter().enumerate().all(|(i, c)| {
+            if b.len() != 10
+                || !b.iter().enumerate().all(|(i, c)| {
                     if i == 4 || i == 7 {
                         *c == b'-'
                     } else {
                         c.is_ascii_digit()
                     }
                 })
+            {
+                return false;
+            }
+            let Ok(year) = t[0..4].parse::<u16>() else {
+                return false;
+            };
+            let Ok(month) = t[5..7].parse::<u8>() else {
+                return false;
+            };
+            let Ok(day) = t[8..10].parse::<u8>() else {
+                return false;
+            };
+            let max_day = match month {
+                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                4 | 6 | 9 | 11 => 30,
+                2 => {
+                    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+                    if leap { 29 } else { 28 }
+                }
+                _ => 0,
+            };
+            year >= 1 && day >= 1 && day <= max_day
         }
         (Scalar::Amount, Json::Str(t)) => {
             let Some((number, unit)) = t.split_once(' ') else {
@@ -1722,6 +1766,27 @@ mod tests {
                 "a correction distance past 2",
                 with(|s| s.replace("correction_distance = 1", "correction_distance = 3")),
             ),
+            (
+                "a daemon socket path traversal",
+                with(|s| s.replace("socket = \"fad.sock\"", "socket = \"..\"")),
+            ),
+            (
+                "an empty daemon lease filename",
+                with(|s| s.replace("lease = \"fad.lease\"", "lease = \"\"")),
+            ),
+            (
+                "a daemon idle timeout overflowing nanoseconds",
+                with(|s| {
+                    s.replace(
+                        "idle_timeout_ms = 30000",
+                        "idle_timeout_ms = 18446744073709551615",
+                    )
+                }),
+            ),
+            (
+                "a malformed flag alias spelling",
+                with(|s| s.replace("\"--robot=--json\"", "\"--=--json\"")),
+            ),
         ];
         for (what, result) in cases {
             assert!(result.is_err(), "{what} was accepted");
@@ -1901,10 +1966,25 @@ mod tests {
             );
         }
         assert!(scalar_admits(Scalar::Date, &Json::Str("2026-03-15".into())));
-        assert!(!scalar_admits(
-            Scalar::Date,
-            &Json::Str("2026-03-15T00:00".into())
-        ));
+        assert!(scalar_admits(Scalar::Date, &Json::Str("2024-02-29".into())));
+        assert!(scalar_admits(Scalar::Date, &Json::Str("2000-02-29".into())));
+        for bad_date in [
+            "2026-03-15T00:00",
+            "0000-01-01",
+            "2026-00-10",
+            "2026-13-01",
+            "2026-02-29",
+            "1900-02-29",
+            "2026-04-31",
+            "2026-01-00",
+        ] {
+            assert!(
+                !scalar_admits(Scalar::Date, &Json::Str(bad_date.into())),
+                "accepted invalid date {bad_date}"
+            );
+        }
+        let deep = format!("{}string{}", "[".repeat(MAX_TYPE_DEPTH + 2), "]".repeat(MAX_TYPE_DEPTH + 2));
+        assert!(Type::parse(&deep).is_err());
     }
 }
 
