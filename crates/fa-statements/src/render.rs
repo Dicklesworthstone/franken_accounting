@@ -1580,6 +1580,7 @@ pub fn render_lineage_diagram(
             .cmp(&b.from_entry_vid_hex)
             .then_with(|| a.to_entry_vid_hex.cmp(&b.to_entry_vid_hex))
             .then_with(|| a.kind.label().cmp(b.kind.label()))
+            .then_with(|| a.detail.cmp(&b.detail))
     });
 
     let mut md = format!(
@@ -1762,6 +1763,8 @@ pub fn render_flow_of_funds_diagram(
         a.from_code
             .cmp(&b.from_code)
             .then_with(|| a.to_code.cmp(&b.to_code))
+            .then_with(|| a.amount_mantissa.cmp(&b.amount_mantissa))
+            .then_with(|| a.entry_count.cmp(&b.entry_count))
     });
     let unit_code_md = escape_mermaid_label(unit_code);
     let unit_code_svg = escape_html(unit_code);
