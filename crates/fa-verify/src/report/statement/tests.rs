@@ -34,6 +34,7 @@ fn info(identity: u128, target: Option<(u128, [u8; 32], u8)>) -> metadata::Entry
         fx_settlement_terms: None,
         year_end_close_basis: None,
         obligation_maturity: None,
+        valuation_terms: None,
         case_member: None,
         prior_period_adjustment: None,
         external_subledger: None,
