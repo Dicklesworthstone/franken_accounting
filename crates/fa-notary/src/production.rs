@@ -295,6 +295,13 @@ impl PrivilegeLog {
                 let withheld_chunks = count_withheld_chunks(view);
                 if withheld_chunks > 0 {
                     let meta = metadata.get(oid);
+                    if let Some(m) = meta
+                        && (m.document_oid != *oid || m.doc_commit != view.doc_commit)
+                    {
+                        return Err(ProductionError::InvalidField(
+                            "redacted document PrivilegeMetadata does not match document identity",
+                        ));
+                    }
                     let bates_range = assignments
                         .iter()
                         .find(|a| a.matter_id == matter_id && &a.document_oid == oid)
@@ -332,11 +339,21 @@ impl PrivilegeLog {
             if rows.iter().any(|r| r.document_oid == oid) {
                 continue;
             }
+            if reads.contains_key(&oid) {
+                return Err(ProductionError::InvalidField(
+                    "withheld_in_full document was produced in full",
+                ));
+            }
             let Some(meta) = metadata.get(&oid) else {
                 return Err(ProductionError::InvalidField(
                     "withheld_in_full document missing PrivilegeMetadata",
                 ));
             };
+            if meta.document_oid != oid {
+                return Err(ProductionError::InvalidField(
+                    "withheld_in_full PrivilegeMetadata document_oid mismatch",
+                ));
+            }
             rows.push(PrivilegeLogRow {
                 document_oid: oid,
                 doc_commit: meta.doc_commit,
@@ -434,6 +451,29 @@ impl Fre902Package {
         document_kinds: &BTreeMap<Oid, u8>,
     ) -> Result<Self, ProductionError> {
         let matter_id = matter_id.into();
+        if matter_id.trim().is_empty() {
+            return Err(ProductionError::InvalidField("matter_id"));
+        }
+        if receipt.body.bundle_digest != bundle.digest {
+            return Err(ProductionError::InvalidField(
+                "receipt bundle_digest does not match bundle",
+            ));
+        }
+        if crate::checkpoint::signer_key_id(signer_public_key) != receipt.signer_key_id {
+            return Err(ProductionError::InvalidField(
+                "signer_public_key does not match receipt signer_key_id",
+            ));
+        }
+        if !checkpoint
+            .checkpoint
+            .signatures
+            .iter()
+            .any(|s| s.signer_key_id == receipt.signer_key_id)
+        {
+            return Err(ProductionError::InvalidField(
+                "checkpoint is not signed by signer_public_key",
+            ));
+        }
         let stmt = &checkpoint.checkpoint.body.statement;
         let book_id_hex = hex(&stmt.book_id.0);
         let branch_id_hex = hex(&stmt.branch_id.0);
@@ -451,6 +491,11 @@ impl Fre902Package {
         let mut document_commitments: Vec<(Oid, u8, [u8; 32], Option<String>)> = assignments
             .iter()
             .map(|a| {
+                if a.matter_id != matter_id {
+                    return Err(ProductionError::InvalidField(
+                        "assignment matter_id does not match matter_id",
+                    ));
+                }
                 let kind = document_kinds
                     .get(&a.document_oid)
                     .copied()
@@ -893,5 +938,207 @@ mod tests {
         for row in rows {
             assert_eq!(row.matches('|').count(), columns, "{row}");
         }
+    }
+
+    #[test]
+    fn privilege_log_and_fre902_refuse_inconsistent_production_inputs() {
+        let doc_a = Oid([0xAA; 32]);
+        let doc_b = Oid([0xBB; 32]);
+        let full_doc = fa_journal::Document {
+            book_id: Id128([1; 16]),
+            kind: 1,
+            mime: "application/pdf".into(),
+            grade: 3,
+            retrieved_by: VId(1),
+            bytes: b"full document".to_vec(),
+        };
+        let redacted_view = RedactedView {
+            original: doc_a,
+            doc_commit: [0x11; 32],
+            kind: 1,
+            size: 8192,
+            contract: 1,
+            chunks: vec![
+                ViewChunk::Disclosed(vec![b'a'; 4096]),
+                ViewChunk::Withheld([0x22; 32]),
+            ],
+        };
+        let mut reads = BTreeMap::new();
+        reads.insert(doc_a, DocumentRead::Redacted(redacted_view));
+        reads.insert(doc_b, DocumentRead::Full(full_doc));
+
+        let mut metadata = BTreeMap::new();
+        metadata.insert(
+            doc_b,
+            PrivilegeMetadata {
+                document_oid: doc_b,
+                doc_commit: [0x33; 32],
+                date: DateDay::from_ymd(2026, 3, 20).unwrap(),
+                author: "GC".into(),
+                recipients: vec!["CFO".into()],
+                description: "memo".into(),
+                basis: "Privilege".into(),
+            },
+        );
+        // A document already produced in full cannot be logged as WithheldInFull.
+        assert!(matches!(
+            PrivilegeLog::build("MATTER-SEC", &reads, &[doc_b], &metadata, &[]),
+            Err(ProductionError::InvalidField(_))
+        ));
+
+        // Mismatched redacted metadata doc_commit is refused.
+        let mut bad_redacted_meta = BTreeMap::new();
+        bad_redacted_meta.insert(
+            doc_a,
+            PrivilegeMetadata {
+                document_oid: doc_a,
+                doc_commit: [0x99; 32],
+                date: DateDay::from_ymd(2026, 3, 15).unwrap(),
+                author: "Controller".into(),
+                recipients: vec![],
+                description: "packet".into(),
+                basis: "Privilege".into(),
+            },
+        );
+        assert!(matches!(
+            PrivilegeLog::build("MATTER-SEC", &reads, &[], &bad_redacted_meta, &[]),
+            Err(ProductionError::InvalidField(_))
+        ));
+
+        // Mismatched withheld metadata document_oid is refused.
+        let doc_c = Oid([0xCC; 32]);
+        let mut bad_withheld_meta = BTreeMap::new();
+        bad_withheld_meta.insert(
+            doc_c,
+            PrivilegeMetadata {
+                document_oid: doc_b,
+                doc_commit: [0x44; 32],
+                date: DateDay::from_ymd(2026, 3, 15).unwrap(),
+                author: "GC".into(),
+                recipients: vec![],
+                description: "memo".into(),
+                basis: "Privilege".into(),
+            },
+        );
+        assert!(matches!(
+            PrivilegeLog::build("MATTER-SEC", &reads, &[doc_c], &bad_withheld_meta, &[]),
+            Err(ProductionError::InvalidField(_))
+        ));
+
+        // FRE 902 refuses blank matter, bundle/receipt mismatch, key mismatch,
+        // unsigned checkpoint, and cross-matter Bates assignments.
+        let key_a = SigningKey::from_seed(&[7; 32]);
+        let key_b = SigningKey::from_seed(&[8; 32]);
+        let cp_body = CheckpointBody {
+            statement: Statement {
+                book_id: Id128([1; 16]),
+                branch_id: Id128([2; 16]),
+                through_seq: CommitSeq(50),
+                leaf_count: 12,
+                root: [3; 32],
+            },
+            state_oid: Oid([9; 32]),
+            scope_index_root: [4; 32],
+            substrate_chain_commitment: [5; 32],
+            witness_policy_oid: None,
+            time_evidence_oid: None,
+        };
+        let cp_a = TransparencyCheckpoint::sign(cp_body.clone(), &[&key_a as &dyn CheckpointSigner])
+            .unwrap();
+        let stored_cp_a = StoredCheckpoint {
+            vid: VId(900),
+            oid: cp_a.oid().unwrap(),
+            bytes: cp_a.canonical_bytes().unwrap(),
+            checkpoint: cp_a,
+        };
+        let cp_b = TransparencyCheckpoint::sign(cp_body, &[&key_b as &dyn CheckpointSigner]).unwrap();
+        let stored_cp_b = StoredCheckpoint {
+            vid: VId(901),
+            oid: cp_b.oid().unwrap(),
+            bytes: cp_b.canonical_bytes().unwrap(),
+            checkpoint: cp_b,
+        };
+        let bundle = Bundle {
+            bytes: b"bundle".to_vec(),
+            digest: [6; 32],
+        };
+        let receipt = ProductionReceipt::sign(
+            ReceiptBody {
+                bundle_digest: bundle.digest,
+                producer_principal: VId(42),
+                produced_at_seq: CommitSeq(55),
+                capability_commitment: [8; 32],
+                time_evidence_oid: None,
+            },
+            &key_a,
+        )
+        .unwrap();
+        let mut kinds = BTreeMap::new();
+        kinds.insert(doc_a, 1);
+        let other_matter_assignment = vec![BatesAssignment {
+            document_oid: doc_a,
+            doc_commit: [0x11; 32],
+            matter_id: "MATTER-OTHER".into(),
+            bates_prefix: "OTHER".into(),
+            start_number: 1,
+            end_number: 1,
+            page_count: 1,
+            designation: ConfidentialityDesignation::Confidential,
+        }];
+        let wrong_bundle = Bundle {
+            bytes: b"other".to_vec(),
+            digest: [0xEE; 32],
+        };
+
+        assert!(Fre902Package::generate(
+            "   ",
+            &bundle,
+            &stored_cp_a,
+            &receipt,
+            &key_a.public_key(),
+            &[],
+            &kinds,
+        )
+        .is_err());
+        assert!(Fre902Package::generate(
+            "MATTER-SEC",
+            &wrong_bundle,
+            &stored_cp_a,
+            &receipt,
+            &key_a.public_key(),
+            &[],
+            &kinds,
+        )
+        .is_err());
+        assert!(Fre902Package::generate(
+            "MATTER-SEC",
+            &bundle,
+            &stored_cp_a,
+            &receipt,
+            &key_b.public_key(),
+            &[],
+            &kinds,
+        )
+        .is_err());
+        assert!(Fre902Package::generate(
+            "MATTER-SEC",
+            &bundle,
+            &stored_cp_b,
+            &receipt,
+            &key_a.public_key(),
+            &[],
+            &kinds,
+        )
+        .is_err());
+        assert!(Fre902Package::generate(
+            "MATTER-SEC",
+            &bundle,
+            &stored_cp_a,
+            &receipt,
+            &key_a.public_key(),
+            &other_matter_assignment,
+            &kinds,
+        )
+        .is_err());
     }
 }

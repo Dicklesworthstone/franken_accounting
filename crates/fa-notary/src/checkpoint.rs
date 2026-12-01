@@ -219,12 +219,20 @@ impl TransparencyCheckpoint {
         body: CheckpointBody,
         signers: &[&dyn CheckpointSigner],
     ) -> Result<Self, SignError> {
+        let mut distinct: Vec<([u8; 32], u16)> = Vec::with_capacity(signers.len());
         for s in signers {
             let key = s.public_key();
+            let id = signer_key_id(&key);
             check_public_key(&key).map_err(|reason| SignError::UntrustableKey {
-                signer_key_id: signer_key_id(&key),
+                signer_key_id: id,
                 reason,
             })?;
+            distinct.push((id, s.scheme()));
+        }
+        distinct.sort_unstable();
+        distinct.dedup();
+        if distinct.len() > MAX_SIGNATURES {
+            return Err(SignError::Full);
         }
         let message = body.signed_message()?;
         let mut signatures: Vec<CheckpointSignature> = signers
@@ -415,6 +423,24 @@ mod tests {
         let full = TransparencyCheckpoint::sign(body(), &signers).unwrap();
         assert_eq!(full.signatures.len(), MAX_SIGNATURES);
         assert!(matches!(full.cosign(&witness), Err(SignError::Full)));
+        // Signing with more than MAX_SIGNATURES distinct keys must also refuse
+        // with Full rather than emitting an undecodable checkpoint, whereas
+        // duplicates of the same 64 signers still succeed.
+        let mut over = signers.clone();
+        over.push(&witness);
+        assert!(matches!(
+            TransparencyCheckpoint::sign(body(), &over),
+            Err(SignError::Full)
+        ));
+        let mut with_dup = signers;
+        with_dup.push(&keys[0]);
+        assert_eq!(
+            TransparencyCheckpoint::sign(body(), &with_dup)
+                .unwrap()
+                .signatures
+                .len(),
+            MAX_SIGNATURES
+        );
     }
 
     /// A signer reporting `public` and signing every message with `sig`.
