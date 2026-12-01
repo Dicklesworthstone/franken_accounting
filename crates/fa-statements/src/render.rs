@@ -302,6 +302,7 @@ pub fn render_semantic_diff_html(
     }
     if originally_reported.definition_name != currently_stated.definition_name
         || originally_reported.definition_version != currently_stated.definition_version
+        || originally_reported.definition_digest != currently_stated.definition_digest
     {
         return Err(StatementError::Input(format!(
             "semantic diff requires matching statement definitions (`{}` v{} vs `{}` v{})",
@@ -309,6 +310,19 @@ pub fn render_semantic_diff_html(
             originally_reported.definition_version,
             currently_stated.definition_name,
             currently_stated.definition_version
+        )));
+    }
+    if originally_reported.compared_known_at.is_some()
+        || currently_stated.compared_known_at.is_some()
+    {
+        return Err(StatementError::Input(
+            "semantic diff requires single-snapshot statement IRs, not restatement diff IRs".into(),
+        ));
+    }
+    if originally_reported.known_at > currently_stated.known_at {
+        return Err(StatementError::Input(format!(
+            "originally_reported known_at ({}) cannot exceed currently_stated known_at ({})",
+            originally_reported.known_at, currently_stated.known_at
         )));
     }
     for orig_table in &originally_reported.tables {
@@ -409,8 +423,18 @@ pub fn render_semantic_diff_html(
                         curr_row.line_code, curr_table.unit_id
                     ))
                 })?;
-            let curr_val = curr_row.cells.get(2).map(String::as_str).unwrap_or("0");
-            let orig_val = orig_row.cells.get(2).map(String::as_str).unwrap_or("0");
+            let curr_val = curr_row.cells.get(2).map(String::as_str).ok_or_else(|| {
+                StatementError::Input(format!(
+                    "currently_stated IR line `{}` in unit_id {} missing primary amount cell",
+                    curr_row.line_code, curr_table.unit_id
+                ))
+            })?;
+            let orig_val = orig_row.cells.get(2).map(String::as_str).ok_or_else(|| {
+                StatementError::Input(format!(
+                    "originally_reported IR line `{}` in unit_id {} missing primary amount cell",
+                    orig_row.line_code, curr_table.unit_id
+                ))
+            })?;
             let changed = orig_val != curr_val;
             let (status, row_cls, cell_html) = if changed {
                 (
@@ -2876,10 +2900,21 @@ mod tests {
         let restated_ir = render_statement_ir(&restated, &def, &units).unwrap();
         let epoch = 1_792_454_400;
 
-        // 1. Semantic diff refuses definition mismatch, scale mismatch, dropped unit, and dropped line.
+        // 1. Semantic diff refuses definition mismatch (version or digest), reversed known_at,
+        //    already-diffed IR, scale mismatch, dropped unit, dropped line, and missing amount cell.
         let mut wrong_def = restated_ir.clone();
         wrong_def.definition_version = 2;
         assert!(render_semantic_diff_html(&orig_ir, &wrong_def, epoch).is_err());
+
+        let mut wrong_digest = restated_ir.clone();
+        wrong_digest.definition_digest = Oid([0xaa; 32]);
+        assert!(render_semantic_diff_html(&orig_ir, &wrong_digest, epoch).is_err());
+
+        assert!(render_semantic_diff_html(&restated_ir, &orig_ir, epoch).is_err());
+
+        let mut already_diff = restated_ir.clone();
+        already_diff.compared_known_at = Some(orig_ir.known_at);
+        assert!(render_semantic_diff_html(&orig_ir, &already_diff, epoch).is_err());
 
         let mut wrong_scale = restated_ir.clone();
         wrong_scale.tables[0].unit_scale = 3;
@@ -2888,6 +2923,10 @@ mod tests {
         let mut dropped_unit = restated_ir.clone();
         dropped_unit.tables.clear();
         assert!(render_semantic_diff_html(&orig_ir, &dropped_unit, epoch).is_err());
+
+        let mut truncated_row = restated_ir.clone();
+        truncated_row.tables[0].rows[0].cells.truncate(2);
+        assert!(render_semantic_diff_html(&orig_ir, &truncated_row, epoch).is_err());
 
         let mut dropped_line = restated_ir;
         dropped_line.tables[0].rows.pop();

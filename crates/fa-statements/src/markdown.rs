@@ -18,6 +18,7 @@ pub const MARKDOWN_IR_FORMAT: &[u8] = b"fa:statement-markdown-ir:v1";
 const MAX_IR_TABLES: usize = 64;
 const MAX_IR_COLS: usize = 16;
 const MAX_IR_ROWS: usize = 4096;
+const MAX_DEFINITION_NAME_BYTES: usize = 80; // "open-items:" (11) + MAX_ACCOUNT_CODE_BYTES (64) = 75
 const MAX_LINE_CODE_BYTES: usize = 129; // 64 (line code) + 1 ('_') + 64 (residual code)
 const MAX_CELL_BYTES: usize = 512;
 const MAX_SCALE: u8 = 38;
@@ -352,7 +353,9 @@ impl StatementMarkdownIr {
         let branch_id = Id128(r.fixed::<16>("branch_id")?);
         let known_at = r.u64("known_at")?;
         let compared_known_at = r.opt("compared_known_at", |r| r.u64("compared_known_at"))?;
-        let definition_name = r.str(64, "definition_name")?.to_string();
+        let definition_name = r
+            .str(MAX_DEFINITION_NAME_BYTES, "definition_name")?
+            .to_string();
         let definition_version = r.u32("definition_version")?;
         let definition_digest = Oid(r.fixed::<32>("definition_digest")?);
         let table_count = r.count(MAX_IR_TABLES, "tables")?;
@@ -2052,5 +2055,46 @@ mod tests {
         long_code_ir.tables[0].rows[0].line_code = format!("{}_{}", "a".repeat(50), "b".repeat(50));
         let encoded = long_code_ir.canonical_bytes().unwrap();
         assert_eq!(StatementMarkdownIr::decode(&encoded).unwrap(), long_code_ir);
+
+        // Register and open-items IRs for a legal 64-byte account code must round-trip through decode.
+        let max_account_code = "A".repeat(64);
+        let reg_ir = render_register_ir(
+            &RegisterIrInput {
+                book_id: Id128([0x44; 16]),
+                branch_id: Id128::TRUNK,
+                known_at: 10,
+                account_code: max_account_code.clone(),
+                account_name: "Long Code Account".into(),
+                unit_id: 1,
+                opening_balance: 0,
+                rows: Vec::new(),
+            },
+            &units[..1],
+        )
+        .unwrap();
+        let reg_bytes = reg_ir.canonical_bytes().unwrap();
+        assert_eq!(StatementMarkdownIr::decode(&reg_bytes).unwrap(), reg_ir);
+
+        let oi_ir = render_open_items_ir(
+            &OpenItemsIrInput {
+                book_id: Id128([0x44; 16]),
+                branch_id: Id128::TRUNK,
+                known_at: 10,
+                account_code: max_account_code,
+                account_name: "Long Code Account".into(),
+                unit_id: 1,
+                items: Vec::new(),
+            },
+            &units[..1],
+        )
+        .unwrap();
+        let oi_bytes = oi_ir.canonical_bytes().unwrap();
+        assert_eq!(StatementMarkdownIr::decode(&oi_bytes).unwrap(), oi_ir);
+
+        // Negative control: definition_name strictly above MAX_DEFINITION_NAME_BYTES still fails decode.
+        let mut oversized_name_ir = oi_ir;
+        oversized_name_ir.definition_name = "x".repeat(MAX_DEFINITION_NAME_BYTES + 1);
+        let oversized_bytes = oversized_name_ir.canonical_bytes().unwrap();
+        assert!(StatementMarkdownIr::decode(&oversized_bytes).is_err());
     }
 }
