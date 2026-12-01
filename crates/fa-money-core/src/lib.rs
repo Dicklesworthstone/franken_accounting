@@ -191,10 +191,9 @@ pub fn step_round(
     min_mantissa: u128,
     law: RoundingLaw,
 ) -> Result<Amount, AmountError> {
+    let invalid_step = AmountError::InvariantViolation("billing step must be nonzero");
     if step_mantissa == 0 {
-        return Err(AmountError::InvariantViolation(
-            "billing step must be nonzero",
-        ));
+        return Err(invalid_step);
     }
     if qty.mantissa < 0 {
         return Err(AmountError::InvariantViolation(
@@ -202,13 +201,19 @@ pub fn step_round(
         ));
     }
     let magnitude = qty.mantissa as u128;
-    let quotient = magnitude / step_mantissa;
-    let remainder = magnitude % step_mantissa;
+    let quotient = magnitude.checked_div(step_mantissa).ok_or(invalid_step)?;
+    let remainder = magnitude.checked_rem(step_mantissa).ok_or(invalid_step)?;
     let rounded_steps = law
         .apply_magnitude(quotient, remainder, step_mantissa, false)
         .ok_or(AmountError::Overflow)?;
-    let minimum_steps = (min_mantissa / step_mantissa)
-        .checked_add(u128::from(min_mantissa % step_mantissa != 0))
+    let minimum_quotient = min_mantissa
+        .checked_div(step_mantissa)
+        .ok_or(invalid_step)?;
+    let minimum_remainder = min_mantissa
+        .checked_rem(step_mantissa)
+        .ok_or(invalid_step)?;
+    let minimum_steps = minimum_quotient
+        .checked_add(u128::from(minimum_remainder != 0))
         .ok_or(AmountError::Overflow)?;
     let steps = rounded_steps.max(minimum_steps);
     let rounded = steps
