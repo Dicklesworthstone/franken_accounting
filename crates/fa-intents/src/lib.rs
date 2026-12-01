@@ -375,6 +375,7 @@ impl PostPlan {
             || proposal.principal_ref != certificate.principal
             || request.idempotency_key != proposal.idempotency_key
             || request.class != proposal.class
+            || request.origin != proposal.origin
         {
             return Err(IntentError::Invalid(
                 "intent and certificate coordinates differ",
@@ -1133,6 +1134,7 @@ impl BatchPlan {
                 || request.principal_ref != proposal.principal_ref
                 || request.idempotency_key != proposal.idempotency_key
                 || request.class != proposal.class
+                || request.origin != proposal.origin
                 || entry.approvals != intent.approvals()
                 || entry.plan_certificate.is_some()
                 || Entry::decode(&entry.encode()?)? != *entry
@@ -2207,6 +2209,54 @@ mod tests {
         assert!(matches!(
             PostPlan::decode(&too_large),
             Err(IntentError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn post_plan_and_batch_plan_reject_prepared_origin_mismatch() {
+        let entry = legacy_entry();
+        let intent = PostIntent::new(entry.proposal.clone(), entry.approvals.clone()).unwrap();
+        let mut altered_proposal = rule_proposal();
+        altered_proposal.idempotency_key = entry.proposal.idempotency_key.clone();
+        let altered_entry = altered_proposal.seal(Vec::new(), None).unwrap();
+
+        let mut cert = certificate();
+        cert.book_id = intent.proposal().book_id;
+        cert.branch_id = intent.proposal().branch_id;
+        cert.principal = intent.proposal().principal_ref;
+        cert.intent_digest = intent.digest().unwrap();
+        cert.proposal_digest = altered_entry.proposal_digest;
+        assert!(matches!(
+            PostPlan::new(intent.clone(), altered_entry.clone(), cert),
+            Err(IntentError::Invalid(
+                "intent and certificate coordinates differ"
+            ))
+        ));
+
+        let batch = PostBatch::new(b"origin-check".to_vec(), vec![intent]).unwrap();
+        let periods = vec!["FY2026-P03".to_string()];
+        let batch_cert = BatchPlanCertificate {
+            book_id: batch.book_id(),
+            branch_id: batch.branch_id(),
+            principal: batch.principal(),
+            capability_commitment: [4; 32],
+            intent_digest: batch.digest().unwrap(),
+            prepared_digest: BatchPlan::prepared_digest(
+                std::slice::from_ref(&altered_entry),
+                &periods,
+            )
+            .unwrap(),
+            effects_digest: [7; 32],
+            snapshot_seq: CommitSeq(8),
+            security_policy_epoch: 9,
+            expires_at: Some(CommitSeq(10)),
+            authentication: [11; 32],
+        };
+        assert!(matches!(
+            BatchPlan::new(batch, vec![altered_entry], periods, batch_cert),
+            Err(IntentError::Invalid(
+                "batch member preview differs from its request"
+            ))
         ));
     }
 }
