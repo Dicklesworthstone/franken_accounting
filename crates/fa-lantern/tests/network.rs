@@ -771,3 +771,218 @@ fn commingled_journal_network_distinguishes_all_four_laws_exactly() {
         );
     }
 }
+
+/// Multi-seed differential verification of multi-hop network tracing against
+/// `fa_reference::lantern::network_libr_min_cut` (exact layered `s-t` min-cut
+/// subset DP) and `fa_reference::lantern::network_pro_rata_held` (exact
+/// reduced-rational path propagation with single final Hamilton largest-remainder
+/// rounding), plus conservation across all four network laws over 24 seeded
+/// 3-asset commingled networks with branches, merges, cycles, and overdrafts.
+#[test]
+fn seeded_multi_hop_network_tracing_agrees_with_min_cut_and_rational_oracles() {
+    use std::collections::BTreeSet;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        fn range(&mut self, lo: i128, hi_inclusive: i128) -> i128 {
+            let span = u64::try_from(hi_inclusive - lo + 1).unwrap();
+            lo + i128::from(self.next() % span)
+        }
+        fn pick(&mut self, len: usize) -> usize {
+            usize::try_from(self.next() % u64::try_from(len).unwrap()).unwrap()
+        }
+    }
+
+    const SEEDS: u64 = 24;
+    let assets = ["1000", "1010", "1020"];
+
+    let mut libr_multi_hop_hits = 0usize;
+    let mut pr_reached_1020 = 0usize;
+    let mut overdraft_repaid_hits = 0usize;
+    let mut law_divergence_seeds = 0usize;
+
+    for seed in 1..=SEEDS {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut f = Fixture::new(u8::try_from(0x80 + seed).unwrap());
+        let mut rows: Vec<fa_reference::lantern::Row> = Vec::new();
+
+        let mut push_transfer =
+            |day_num: u8, from: &str, to: &str, mantissa: i128| -> (usize, VId) {
+                let vid = f.transfer("A", f.usd, day_num, from, to, mantissa);
+                let index = rows.len();
+                rows.push(fa_reference::lantern::Row {
+                    index,
+                    date: day(day_num),
+                    document_date: None,
+                    period: "FY2026-P01".into(),
+                    period_start: Some(day(1)),
+                    period_end: DateDay::from_ymd(2026, 2, 1).unwrap(),
+                    legs: vec![
+                        fa_reference::lantern::Leg {
+                            account: to.into(),
+                            debit: true,
+                            unit: f.usd.0,
+                            scale: 2,
+                            mantissa,
+                        },
+                        fa_reference::lantern::Leg {
+                            account: from.into(),
+                            debit: false,
+                            unit: f.usd.0,
+                            scale: 2,
+                            mantissa,
+                        },
+                    ],
+                    preparer: "P1".into(),
+                    approvers: Vec::new(),
+                    description_chars: Some(12),
+                    external_ids: Vec::new(),
+                    recorded_after_close: false,
+                    reverses: None,
+                    replaces: None,
+                });
+                (index, vid)
+            };
+
+        // Pre-source activity on day 1: seed clean balances or an initial overdraft.
+        if seed % 4 == 0 {
+            // Put 1000 into a partial overdraft so the source deposit repays part of it.
+            let od = rng.range(17, 97);
+            push_transfer(1, "1000", "6000", od);
+            let clean_1010 = rng.range(41, 211);
+            push_transfer(1, "3000", "1010", clean_1010);
+        } else {
+            let clean_1000 = rng.range(53, 277);
+            push_transfer(1, "3000", "1000", clean_1000);
+            let clean_1010 = rng.range(41, 211);
+            push_transfer(1, "3000", "1010", clean_1010);
+            if seed % 3 == 0 {
+                // Put 1020 into overdraft so a multi-hop transfer repays destination overdraft.
+                let od_1020 = rng.range(19, 89);
+                push_transfer(1, "1020", "6000", od_1020);
+            } else {
+                let clean_1020 = rng.range(37, 173);
+                push_transfer(1, "3000", "1020", clean_1020);
+            }
+        }
+
+        // Source deposit on day 2 into 1000.
+        let source_amt = rng.range(199, 499);
+        let (source_idx, source) = push_transfer(2, "4000", "1000", source_amt);
+
+        // Post-source multi-hop transfers on strictly increasing days 3..=11 so
+        // `network_libr_min_cut` and `network_pro_rata_held` stay well inside
+        // reduced-i128 rational headroom while exercising multi-hop splits,
+        // merges, cycles (1000->1010->1020->1000), external spends, and clean inflows.
+        for step in 0..9u8 {
+            let day_num = 3 + step;
+            let (from, to, amt) = match step {
+                0 => ("1000", "1010", rng.range(71, 311)),
+                1 => ("1010", "1020", rng.range(61, 281)),
+                2 => ("1000", "6000", rng.range(53, 251)),
+                _ => match rng.pick(6) {
+                    0 => ("1000", "1010", rng.range(37, 223)),
+                    1 => ("1010", "1020", rng.range(37, 223)),
+                    2 => ("1020", "1000", rng.range(29, 191)),
+                    3 => ("1000", "1020", rng.range(31, 197)),
+                    4 => (assets[rng.pick(assets.len())], "6000", rng.range(41, 239)),
+                    _ => ("3000", assets[rng.pick(assets.len())], rng.range(43, 229)),
+                },
+            };
+            push_transfer(day_num, from, to, amt);
+        }
+
+        // 1. Multi-hop LIBR (`max_flow`) must equal `network_libr_min_cut` (`min_cut`).
+        let libr_run = f.run("trace.network_libr", source, 31, None, &[]).unwrap();
+        let libr_held_by_acct: [i128; 3] = [
+            f.amount(&libr_run, "1000", "held_mantissa"),
+            f.amount(&libr_run, "1010", "held_mantissa"),
+            f.amount(&libr_run, "1020", "held_mantissa"),
+        ];
+        let libr_held_total: i128 = libr_held_by_acct.iter().sum();
+        let expected_min_cut = fa_reference::lantern::network_libr_min_cut(
+            &rows,
+            &assets,
+            "1000",
+            source_idx,
+            day(31),
+        );
+        assert_eq!(
+            libr_held_total, expected_min_cut,
+            "seed={seed}: network_libr max-flow {libr_held_total} != min-cut {expected_min_cut}"
+        );
+        if libr_held_by_acct[1] > 0 || libr_held_by_acct[2] > 0 {
+            libr_multi_hop_hits += 1;
+        }
+
+        // 2. Multi-hop Pro-Rata must match `network_pro_rata_held` account-by-account.
+        let pr_run = f
+            .run("trace.network_pro_rata", source, 31, None, &[])
+            .unwrap();
+        let pr_oracle = fa_reference::lantern::network_pro_rata_held(
+            &rows,
+            &assets,
+            "1000",
+            source_idx,
+            day(31),
+        );
+        for code in assets {
+            let actual = f.amount(&pr_run, code, "held_mantissa");
+            let expected = pr_oracle.get(code).copied().unwrap_or(0);
+            assert_eq!(
+                actual, expected,
+                "seed={seed}: network_pro_rata account {code} got {actual}, oracle {expected}"
+            );
+        }
+        if f.amount(&pr_run, "1020", "held_mantissa") > 0 {
+            pr_reached_1020 += 1;
+        }
+
+        // 3. Exact source conservation across all four network laws + law-divergence check.
+        let mut held_totals: BTreeSet<i128> = BTreeSet::new();
+        for id in IDS {
+            let run = f.run(id, source, 31, None, &[]).unwrap();
+            let total: i128 = run.findings.iter().map(|row| row.statistic.value).sum();
+            assert_eq!(
+                total, source_amt,
+                "seed={seed}/{id}: findings sum {total} != source deposit {source_amt}"
+            );
+            let held: i128 = assets
+                .iter()
+                .map(|code| f.amount(&run, code, "held_mantissa"))
+                .sum();
+            held_totals.insert(held);
+            if run.findings.iter().any(|row| {
+                row.statistic.name == "overdraft_repaid_mantissa" && row.statistic.value > 0
+            }) {
+                overdraft_repaid_hits += 1;
+            }
+        }
+        if held_totals.len() >= 3 {
+            law_divergence_seeds += 1;
+        }
+    }
+
+    assert!(
+        libr_multi_hop_hits > 0,
+        "non-vacuity guard: LIBR never held tainted funds beyond the source account"
+    );
+    assert!(
+        pr_reached_1020 > 0,
+        "non-vacuity guard: Pro-Rata never traced 2-hop tainted funds into 1020"
+    );
+    assert!(
+        overdraft_repaid_hits > 0,
+        "non-vacuity guard: multi-hop tracing never exercised overdraft repayment"
+    );
+    assert!(
+        law_divergence_seeds > 0,
+        "non-vacuity guard: network laws never diverged into >= 3 distinct held totals"
+    );
+}
