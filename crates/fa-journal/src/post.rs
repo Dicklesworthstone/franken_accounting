@@ -733,6 +733,20 @@ impl PreparedPost {
                     "re-plan and retry; if a close or a policy activation won, the period-law or stale-approval refusal will say so",
                 )))
             }
+            Err(WriteTxnError::Write(fgdb::WriteError::CompareAndSetMismatch(_))) => {
+                if let Some(changed) =
+                    period_state_changed(db, period_vertex, &period, prepared_at)?
+                {
+                    return Ok(Err(changed));
+                }
+                Ok(Err(Refusal::new(
+                    code::CONFLICT,
+                    exit::CONFLICT,
+                    "a concurrent commit modified a guarded ledger state (limit, applied balance, or schedule cursor) before this post committed",
+                    "FG-LAW-FCW-01 (first committer wins)",
+                    "re-plan and retry against the current frontier",
+                )))
+            }
             Err(WriteTxnError::Write(
                 fgdb::WriteError::AlreadyLive { .. } | fgdb::WriteError::IdentitySpent { .. },
             )) => {
