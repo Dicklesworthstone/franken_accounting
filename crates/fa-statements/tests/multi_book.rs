@@ -1,0 +1,861 @@
+//! Economic and refusal fixtures for the shared multi-book consolidation boundary.
+//! These supplied folds are test inputs, not evidence of journal admission.
+
+#![forbid(unsafe_code)]
+
+use fa_model::{Id128, Oid};
+use fa_money::rounding::RoundingLaw;
+use fa_statements::concordat::multi_book::{
+    AccountMapping, BookMemberInput, BookSnapshot, ChartMapping, MemberIntercompanyContribution,
+    MultiBookConsolidationInput, consolidate_multi_book, verify_multi_book_run,
+};
+use fa_statements::concordat::{
+    ConcordatError, ConsolidationInput, EntityMemberInput, IncomeInput, IntercompanyPairKind,
+    MatchedIntercompanyPair, OwnershipSpec, consolidate_declared,
+};
+use fa_statements::{Account, AccountBalance, Statement};
+use fa_time::DateDay;
+
+const USD: u32 = 1;
+
+#[test]
+fn replay_rejects_changed_source_bindings_and_modified_elimination_amounts() {
+    let input = fixture();
+    let run = consolidate_multi_book(&input).unwrap();
+    verify_multi_book_run(&input, &run).unwrap();
+    let mut changed = run.clone();
+    changed.members[0].snapshot.known_at += 1;
+    assert!(verify_multi_book_run(&input, &changed).is_err());
+    let mut changed = run.clone();
+    changed.run.eliminations[0].legs[0].debits += 1;
+    assert!(verify_multi_book_run(&input, &changed).is_err());
+    let mut new_input = input;
+    new_input.members[0].snapshot.known_at += 1;
+    assert!(verify_multi_book_run(&new_input, &run).is_err());
+}
+
+fn id(byte: u8) -> Id128 {
+    Id128([byte; 16])
+}
+
+fn account(id: u128, code: &str, kind: u8) -> Account {
+    Account {
+        id,
+        code: code.into(),
+        name: code.into(),
+        account_type: kind,
+        is_leaf: true,
+    }
+}
+
+fn balance(account_id: u128, debits: i128, credits: i128) -> AccountBalance {
+    AccountBalance {
+        account_id,
+        unit_id: USD,
+        debits,
+        credits,
+    }
+}
+
+fn chart() -> Vec<Account> {
+    vec![
+        account(1000, "Cash", 1),
+        account(1010, "RestrictedCash", 1),
+        account(1300, "IntercompanyReceivable", 1),
+        account(1500, "Investment", 1),
+        account(2300, "IntercompanyPayable", 2),
+        account(3000, "Capital", 3),
+        account(3200, "NCI", 3),
+        account(4000, "Revenue", 4),
+        account(4300, "IntercompanyRevenue", 4),
+        account(5000, "Expense", 5),
+        account(5300, "IntercompanyExpense", 5),
+        account(5900, "NCIIncome", 5),
+    ]
+}
+
+fn mapping(entries: &[(u128, u128)]) -> ChartMapping {
+    ChartMapping {
+        version: 1,
+        entries: entries
+            .iter()
+            .map(|&(source_account_id, group_account_id)| AccountMapping {
+                source_account_id,
+                group_account_id,
+            })
+            .collect(),
+    }
+}
+
+fn contribution(
+    key: &str,
+    kind: IntercompanyPairKind,
+    account_id: u128,
+    counterparty: u8,
+    stock_net: i128,
+    income_net: i128,
+) -> MemberIntercompanyContribution {
+    MemberIntercompanyContribution {
+        pair_key: key.into(),
+        kind,
+        account_id,
+        counterparty_entity: id(counterparty),
+        stock_net,
+        income_net,
+    }
+}
+
+fn ownership() -> OwnershipSpec {
+    OwnershipSpec {
+        parent_entity: id(1),
+        subsidiary_entity: id(2),
+        ownership_bps: 8000,
+        investment_account_id: 1500,
+        subsidiary_equity_account_ids: vec![3000],
+        nci_equity_account_id: Some(3200),
+        nci_income_account_id: Some(5900),
+        rounding_law: RoundingLaw::HalfEven,
+    }
+}
+
+fn snapshot(book: u8, prefix: u64, period: &str) -> BookSnapshot {
+    BookSnapshot {
+        book_id: id(book),
+        branch_id: Id128::TRUNK,
+        known_at: prefix,
+        period: period.into(),
+        effective_from: DateDay(100),
+        effective_through: DateDay(129),
+        source_digest: Oid([book; 32]),
+    }
+}
+
+fn fixture() -> MultiBookConsolidationInput {
+    // Parent: capital 1,000; investment in 80% of Sub's 500 capital = 400.
+    // It lends Sub 100 and earns 20 in management fees from Sub.
+    // External income is 200 - 50 = 150; standalone profit is 170.
+    let parent = BookMemberInput {
+        entity_id: id(1),
+        snapshot: snapshot(10, 120, "P-2026-11"),
+        functional_unit: USD,
+        accounts: vec![
+            account(1, "BANK", 1),
+            account(2, "DUEFROM", 1),
+            account(3, "SUBINV", 1),
+            account(4, "PAIDIN", 3),
+            account(5, "SALES", 4),
+            account(6, "FEES", 4),
+            account(7, "COST", 5),
+        ],
+        mapping: mapping(&[
+            (1, 1000),
+            (2, 1300),
+            (3, 1500),
+            (4, 3000),
+            (5, 4000),
+            (6, 4300),
+            (7, 5000),
+        ]),
+        stock: vec![
+            balance(1, 670, 0),
+            balance(2, 100, 0),
+            balance(3, 400, 0),
+            balance(4, 0, 1000),
+            balance(5, 0, 200),
+            balance(6, 0, 20),
+            balance(7, 50, 0),
+        ],
+        income: vec![
+            balance(1, 70, 0),
+            balance(2, 100, 0),
+            balance(5, 0, 200),
+            balance(6, 0, 20),
+            balance(7, 50, 0),
+        ],
+        intercompany: vec![
+            contribution(
+                "loan",
+                IntercompanyPairKind::ReciprocalReceivablePayable,
+                2,
+                2,
+                100,
+                0,
+            ),
+            contribution(
+                "fee",
+                IntercompanyPairKind::ReciprocalRevenueExpense,
+                6,
+                2,
+                -20,
+                -20,
+            ),
+        ],
+    };
+    // Local account 2 is a liability here and an asset in Parent's chart.
+    // Local IDs are scoped by their book; neither account may overwrite the other.
+    // Standalone profit = 150 external revenue - 40 costs - 20 management fee = 90.
+    let subsidiary = BookMemberInput {
+        entity_id: id(2),
+        snapshot: snapshot(11, 87, "LEGACY-M11"),
+        functional_unit: USD,
+        accounts: vec![
+            account(1, "101", 1),
+            account(2, "201", 2),
+            account(3, "301", 3),
+            account(4, "401", 4),
+            account(5, "501", 5),
+            account(6, "502", 5),
+        ],
+        mapping: mapping(&[
+            (1, 1000),
+            (2, 2300),
+            (3, 3000),
+            (4, 4000),
+            (5, 5000),
+            (6, 5300),
+        ]),
+        stock: vec![
+            balance(1, 690, 0),
+            balance(2, 0, 100),
+            balance(3, 0, 500),
+            balance(4, 0, 150),
+            balance(5, 40, 0),
+            balance(6, 20, 0),
+        ],
+        income: vec![
+            balance(1, 190, 0),
+            balance(2, 0, 100),
+            balance(4, 0, 150),
+            balance(5, 40, 0),
+            balance(6, 20, 0),
+        ],
+        intercompany: vec![
+            contribution(
+                "loan",
+                IntercompanyPairKind::ReciprocalReceivablePayable,
+                2,
+                1,
+                -100,
+                0,
+            ),
+            contribution(
+                "fee",
+                IntercompanyPairKind::ReciprocalRevenueExpense,
+                6,
+                1,
+                20,
+                20,
+            ),
+        ],
+    };
+    MultiBookConsolidationInput {
+        consolidation_book_id: id(20),
+        branch_id: Id128::TRUNK,
+        known_at: 42,
+        period: "GROUP-2026-11".into(),
+        effective_from: DateDay(100),
+        effective_through: DateDay(129),
+        reporting_unit: USD,
+        accounts: chart(),
+        members: vec![parent, subsidiary],
+        ownership: vec![ownership()],
+    }
+}
+
+fn line(statement: &Statement, code: &str) -> i128 {
+    statement
+        .lines
+        .iter()
+        .find(|line| line.code == code && line.unit_id == USD)
+        .unwrap()
+        .amounts[0]
+}
+
+fn single_book_member(entity: u8, balances: Vec<AccountBalance>) -> EntityMemberInput {
+    EntityMemberInput {
+        entity_id: id(entity),
+        book_id: id(20),
+        known_at: 42,
+        balances,
+    }
+}
+
+fn single_book_fixture() -> ConsolidationInput {
+    // Explicit group-chart encodings of the same transactions. Do not derive
+    // these through the multi-book mapping implementation being tested.
+    ConsolidationInput {
+        consolidation_book_id: id(20),
+        branch_id: Id128::TRUNK,
+        known_at: 42,
+        period: "GROUP-2026-11".into(),
+        effective_through: DateDay(129),
+        accounts: chart(),
+        units: vec![USD],
+        members: vec![
+            single_book_member(
+                1,
+                vec![
+                    balance(1000, 670, 0),
+                    balance(1300, 100, 0),
+                    balance(1500, 400, 0),
+                    balance(3000, 0, 1000),
+                    balance(4000, 0, 200),
+                    balance(4300, 0, 20),
+                    balance(5000, 50, 0),
+                ],
+            ),
+            single_book_member(
+                2,
+                vec![
+                    balance(1000, 690, 0),
+                    balance(2300, 0, 100),
+                    balance(3000, 0, 500),
+                    balance(4000, 0, 150),
+                    balance(5000, 40, 0),
+                    balance(5300, 20, 0),
+                ],
+            ),
+        ],
+        intercompany_pairs: vec![],
+        intercompany_accounts: vec![],
+        ownership: vec![ownership()],
+        income: IncomeInput {
+            periods: vec!["GROUP-2026-11".into()],
+            effective_from: DateDay(100),
+            members: vec![
+                single_book_member(
+                    1,
+                    vec![
+                        balance(1000, 70, 0),
+                        balance(1300, 100, 0),
+                        balance(4000, 0, 200),
+                        balance(4300, 0, 20),
+                        balance(5000, 50, 0),
+                    ],
+                ),
+                single_book_member(
+                    2,
+                    vec![
+                        balance(1000, 190, 0),
+                        balance(2300, 0, 100),
+                        balance(4000, 0, 150),
+                        balance(5000, 40, 0),
+                        balance(5300, 20, 0),
+                    ],
+                ),
+            ],
+        },
+    }
+}
+
+fn matched(
+    key: &str,
+    kind: IntercompanyPairKind,
+    a: u128,
+    b: u128,
+    net: i128,
+) -> MatchedIntercompanyPair {
+    MatchedIntercompanyPair {
+        pair_code: key.into(),
+        kind,
+        unit_id: USD,
+        entity_a: id(1),
+        account_a: a,
+        entity_a_net: net,
+        entity_b: id(2),
+        account_b: b,
+        entity_b_net: net.checked_neg().unwrap(),
+        difference_leg: None,
+    }
+}
+
+#[test]
+fn split_books_equal_single_book_statements_eliminations_and_eighty_percent_nci() {
+    let run = consolidate_multi_book(&fixture()).unwrap();
+    let loan = matched(
+        "loan",
+        IntercompanyPairKind::ReciprocalReceivablePayable,
+        1300,
+        2300,
+        100,
+    );
+    let fee = matched(
+        "fee",
+        IntercompanyPairKind::ReciprocalRevenueExpense,
+        4300,
+        5300,
+        -20,
+    );
+    let single =
+        consolidate_declared(&single_book_fixture(), &[loan, fee.clone()], &[fee]).unwrap();
+    assert_eq!(run.run, single);
+    assert_eq!(line(&run.run.balance_sheet, "assets"), 1360);
+    assert_eq!(line(&run.run.balance_sheet, "liabilities"), 0);
+    assert_eq!(line(&run.run.balance_sheet, "equity"), 1118);
+    assert_eq!(line(&run.run.balance_sheet, "unclosed_earnings"), 242);
+    assert_eq!(line(&run.run.balance_sheet, "total_equity"), 1360);
+    assert_eq!(line(&run.run.balance_sheet, "balance_check"), 0);
+    assert_eq!(line(&run.run.income_statement, "revenue"), 350);
+    assert_eq!(line(&run.run.income_statement, "expense"), 108);
+    assert_eq!(line(&run.run.income_statement, "net_income"), 242);
+    let equity = &run.run.equity_reconciliations[0];
+    assert_eq!(equity.non_controlling_interest_equity, 118);
+    assert_eq!(equity.controlling_interest_equity, 1242);
+    assert_eq!(equity.consolidated_total_equity, 1360);
+    assert_eq!(run.run.eliminations.len(), 4);
+    assert_eq!(run.run.income_eliminations.len(), 2);
+    assert!(run.run.eliminations.iter().all(|entry| entry.is_balanced()));
+    assert_eq!(run.members.len(), 2);
+    assert_eq!(run.members[0].snapshot.known_at, 120);
+    assert_eq!(run.members[1].snapshot.known_at, 87);
+}
+
+#[test]
+fn local_chart_ids_are_scoped_and_many_to_one_mapping_conserves_amounts() {
+    let original = fixture();
+    assert_eq!(
+        original.members[0].accounts[1].id,
+        original.members[1].accounts[1].id
+    );
+    assert_ne!(
+        original.members[0].accounts[1].account_type,
+        original.members[1].accounts[1].account_type
+    );
+    let baseline = consolidate_multi_book(&original).unwrap();
+    let mut split_cash = original.clone();
+    let parent = &mut split_cash.members[0];
+    parent.accounts.push(account(8, "SECOND-BANK", 1));
+    parent.mapping.entries.push(AccountMapping {
+        source_account_id: 8,
+        group_account_id: 1000,
+    });
+    parent.stock[0].debits = 620;
+    parent.stock.push(balance(8, 50, 0));
+    let split = consolidate_multi_book(&split_cash).unwrap();
+    assert_eq!(split.run, baseline.run);
+    assert_eq!(line(&split.run.balance_sheet, "assets"), 1360);
+    assert_ne!(split.digest().unwrap(), baseline.digest().unwrap());
+}
+
+#[test]
+fn income_accepts_complete_profit_and_loss_projection_without_balance_sheet_counterlegs() {
+    let full = fixture();
+    let mut projected = full.clone();
+    for member in &mut projected.members {
+        member.income.retain(|row| {
+            member.accounts.iter().any(|account| {
+                account.id == row.account_id && matches!(account.account_type, 4 | 5)
+            })
+        });
+    }
+    assert_eq!(
+        consolidate_multi_book(&projected).unwrap().run,
+        consolidate_multi_book(&full).unwrap().run
+    );
+}
+
+#[test]
+fn collection_order_does_not_change_input_or_result_commitments() {
+    let input = fixture();
+    let mut permuted = input.clone();
+    permuted.accounts.reverse();
+    permuted.members.reverse();
+    permuted.ownership.reverse();
+    for member in &mut permuted.members {
+        member.accounts.reverse();
+        member.mapping.entries.reverse();
+        member.stock.reverse();
+        member.income.reverse();
+        member.intercompany.reverse();
+    }
+    assert_eq!(
+        input.canonical_bytes().unwrap(),
+        permuted.canonical_bytes().unwrap()
+    );
+    assert_eq!(input.digest().unwrap(), permuted.digest().unwrap());
+    let original = consolidate_multi_book(&input).unwrap();
+    let reordered = consolidate_multi_book(&permuted).unwrap();
+    assert_eq!(
+        original.canonical_bytes().unwrap(),
+        reordered.canonical_bytes().unwrap()
+    );
+    assert_eq!(original.digest().unwrap(), reordered.digest().unwrap());
+}
+
+#[test]
+fn every_source_coordinate_and_mapping_version_is_bound_even_when_amounts_do_not_move() {
+    let original = fixture();
+    let baseline = consolidate_multi_book(&original).unwrap();
+    for mutation in 0..8 {
+        let mut changed = original.clone();
+        match mutation {
+            0 => changed.members[1].snapshot.known_at = 88,
+            1 => changed.members[1].snapshot.source_digest = Oid([99; 32]),
+            2 => changed.members[1].snapshot.branch_id = id(99),
+            3 => changed.members[1].snapshot.book_id = id(99),
+            4 => changed.members[1].snapshot.period = "OTHER-LEGACY-CODE".into(),
+            5 => changed.members[1].mapping.version = 2,
+            6 => {
+                changed.members[1].mapping.version = 2;
+                changed.members[1].mapping.entries[0].group_account_id = 1010;
+            }
+            _ => changed.members[0].snapshot.book_id = id(99),
+        }
+        let rerun = consolidate_multi_book(&changed).unwrap();
+        assert_eq!(rerun.run, baseline.run, "mutation {mutation}");
+        assert_ne!(
+            rerun.input_digest, baseline.input_digest,
+            "mutation {mutation}"
+        );
+        assert_ne!(
+            rerun.digest().unwrap(),
+            baseline.digest().unwrap(),
+            "mutation {mutation}"
+        );
+    }
+    // A new version does not mutate the source inputs used to reproduce v1.
+    assert_eq!(consolidate_multi_book(&original).unwrap(), baseline);
+}
+
+#[test]
+fn unmapped_gross_activity_refuses_even_when_the_account_nets_to_zero() {
+    let input = fixture();
+    for stock in [true, false] {
+        let mut changed = input.clone();
+        let parent = &mut changed.members[0];
+        parent.accounts.push(account(9, "UNMAPPED", 1));
+        let rows = if stock {
+            &mut parent.stock
+        } else {
+            &mut parent.income
+        };
+        rows.push(balance(9, 7, 7));
+        assert!(
+            consolidate_multi_book(&changed).is_err(),
+            "unmapped gross activity in stock={stock}"
+        );
+        let parent = &mut changed.members[0];
+        let rows = if stock {
+            &mut parent.stock
+        } else {
+            &mut parent.income
+        };
+        *rows.last_mut().unwrap() = balance(9, 0, 0);
+        assert_eq!(
+            consolidate_multi_book(&changed).unwrap().run,
+            consolidate_multi_book(&input).unwrap().run
+        );
+    }
+}
+
+fn shared_pair_fixture() -> MultiBookConsolidationInput {
+    let mut input = fixture();
+    input.ownership.clear();
+    input.members[0].stock = vec![balance(1, 0, 250), balance(2, 250, 0)];
+    input.members[1].stock = vec![balance(1, 250, 0), balance(2, 0, 250)];
+    for (index, member) in input.members.iter_mut().enumerate() {
+        member.income = member.stock.clone();
+        let (counterparty, amount) = if index == 0 { (2, 100) } else { (1, -100) };
+        member.intercompany = vec![
+            contribution(
+                "first",
+                IntercompanyPairKind::ReciprocalReceivablePayable,
+                2,
+                counterparty,
+                amount,
+                0,
+            ),
+            contribution(
+                "second",
+                IntercompanyPairKind::ReciprocalReceivablePayable,
+                2,
+                counterparty,
+                amount,
+                0,
+            ),
+        ];
+    }
+    input
+}
+
+#[test]
+fn multiple_pair_keys_share_an_account_without_erasing_external_residual_activity() {
+    let input = shared_pair_fixture();
+    let run = consolidate_multi_book(&input).unwrap();
+    assert_eq!(run.run.matched_pairs.len(), 2);
+    assert_eq!(run.run.eliminations.len(), 2);
+    assert!(run.run.income_eliminations.is_empty());
+    assert_eq!(line(&run.run.balance_sheet, "assets"), 50);
+    assert_eq!(line(&run.run.balance_sheet, "liabilities"), 50);
+    assert_eq!(line(&run.run.balance_sheet, "balance_check"), 0);
+    assert_eq!(
+        run.run
+            .eliminations
+            .iter()
+            .flat_map(|entry| &entry.legs)
+            .filter(|leg| leg.account_id == 1300)
+            .map(|leg| leg.credits)
+            .sum::<i128>(),
+        200
+    );
+
+    let mut overconsumed = input;
+    for member in &mut overconsumed.members {
+        let mut third = member.intercompany[0].clone();
+        third.pair_key = "third".into();
+        member.intercompany.push(third);
+    }
+    assert!(
+        consolidate_multi_book(&overconsumed).is_err(),
+        "three 100-unit pairs cannot consume a 250-unit source population"
+    );
+}
+
+#[test]
+fn many_to_one_mapping_cannot_hide_overconsumption_of_a_local_pair_endpoint() {
+    let mut input = shared_pair_fixture();
+    let parent = &mut input.members[0];
+    parent.accounts.push(account(8, "EXTERNAL-RECEIVABLE", 1));
+    parent.mapping.entries.push(AccountMapping {
+        source_account_id: 8,
+        group_account_id: 1300,
+    });
+    parent.stock[1].debits = 150;
+    parent.stock.push(balance(8, 100, 0));
+    // The group account still has 250, but the two 100-unit declarations
+    // consume local account 2, which now contains only 150. Account 8's
+    // external activity must not be used to make this declaration admissible.
+    assert!(consolidate_multi_book(&input).is_err());
+}
+
+#[test]
+fn missing_counterpart_and_timing_differences_refuse_without_a_plug() {
+    let input = shared_pair_fixture();
+    let mut absent = input.clone();
+    absent.members[1].intercompany.pop();
+    let error = consolidate_multi_book(&absent).unwrap_err().to_string();
+    assert!(error.contains("second"), "{error}");
+
+    let mut timing = input.clone();
+    timing.members[1].intercompany[0].stock_net = -99;
+    let error = consolidate_multi_book(&timing).unwrap_err().to_string();
+    assert!(error.contains("first"), "{error}");
+    assert!(
+        error.contains("100") && error.contains("99"),
+        "both contributions must be visible: {error}"
+    );
+
+    let mut outside = input;
+    outside.members[0].intercompany[0].counterparty_entity = id(99);
+    assert!(consolidate_multi_book(&outside).is_err());
+}
+
+#[test]
+fn later_income_reversal_is_eliminated_even_when_the_cumulative_pair_is_zero() {
+    let mut input = fixture();
+    input.ownership.clear();
+    for member in &mut input.members {
+        member.stock = vec![balance(1, 80, 80), balance(6, 80, 80)];
+    }
+    input.members[0].income = vec![balance(1, 0, 80), balance(6, 80, 0)];
+    input.members[1].income = vec![balance(1, 80, 0), balance(6, 0, 80)];
+    input.members[0].intercompany = vec![contribution(
+        "prior-fee",
+        IntercompanyPairKind::ReciprocalRevenueExpense,
+        6,
+        2,
+        0,
+        80,
+    )];
+    input.members[1].intercompany = vec![contribution(
+        "prior-fee",
+        IntercompanyPairKind::ReciprocalRevenueExpense,
+        6,
+        1,
+        0,
+        -80,
+    )];
+    let run = consolidate_multi_book(&input).unwrap();
+    assert!(run.run.eliminations.is_empty());
+    assert!(run.run.matched_pairs.is_empty());
+    assert_eq!(run.run.income_eliminations.len(), 1);
+    let legs = &run.run.income_eliminations[0].legs;
+    assert_eq!(
+        legs.iter()
+            .map(|leg| (leg.account_id, leg.debits, leg.credits))
+            .collect::<Vec<_>>(),
+        vec![(4300, 0, 80), (5300, 80, 0)]
+    );
+    assert_eq!(line(&run.run.income_statement, "revenue"), 0);
+    assert_eq!(line(&run.run.income_statement, "expense"), 0);
+    assert_eq!(line(&run.run.income_statement, "net_income"), 0);
+}
+
+#[test]
+fn malformed_members_snapshots_charts_mappings_and_populations_refuse() {
+    let input = fixture();
+    for plant in 0..24 {
+        let mut changed = input.clone();
+        match plant {
+            0 => changed.members.push(changed.members[0].clone()),
+            1 => changed.members[1].entity_id = changed.members[0].entity_id,
+            2 => changed.members[1].snapshot.book_id = changed.members[0].snapshot.book_id,
+            3 => changed.members[0].snapshot.effective_from = DateDay(101),
+            4 => changed.members[0].snapshot.effective_through = DateDay(128),
+            5 => changed.members[0].functional_unit = 2,
+            6 => changed.members[0].stock[0].unit_id = 2,
+            7 => changed.members[0].stock[0].debits = -1,
+            8 => changed.members[0].stock[0].account_id = 999,
+            9 => {
+                let duplicate = changed.members[0].stock[0].clone();
+                changed.members[0].stock.push(duplicate);
+            }
+            10 => {
+                let duplicate = changed.members[0].mapping.entries[0].clone();
+                changed.members[0].mapping.entries.push(duplicate);
+            }
+            11 => changed.members[0].mapping.entries[0].group_account_id = 999,
+            12 => changed.accounts[0].is_leaf = false,
+            13 => changed.members[0].mapping.entries[0].group_account_id = 3000,
+            14 => changed.members[0].mapping.version = 0,
+            15 => changed.members[0].snapshot.known_at = 0,
+            16 => changed.members[0].snapshot.source_digest = Oid([0; 32]),
+            17 => changed.members[0].entity_id = id(0),
+            18 => changed.members[0].snapshot.book_id = id(0),
+            19 => changed.members[0].stock[0].debits = 671,
+            20 => changed.members[0].income[0].unit_id = 2,
+            21 => {
+                let duplicate = changed.members[0].accounts[0].clone();
+                changed.members[0].accounts.push(duplicate);
+            }
+            22 => changed.accounts.push(changed.accounts[0].clone()),
+            _ => changed.members[0].mapping.entries[0].source_account_id = 999,
+        }
+        assert!(
+            consolidate_multi_book(&changed).is_err(),
+            "accepted malformed plant {plant}"
+        );
+    }
+}
+
+#[test]
+fn invalid_pair_declarations_refuse_before_any_elimination() {
+    let input = shared_pair_fixture();
+    for plant in 0..7 {
+        let mut changed = input.clone();
+        match plant {
+            0 => changed.members[0].intercompany[1].pair_key = "first".into(),
+            1 => changed.members[0].intercompany[0].counterparty_entity = id(1),
+            2 => {
+                changed.members[0].intercompany[0].kind =
+                    IntercompanyPairKind::ReciprocalRevenueExpense
+            }
+            3 => changed.members[0].intercompany[0].account_id = 1,
+            4 => changed.members[0].intercompany[0].pair_key = " ".into(),
+            5 => changed.members[0].intercompany[0].stock_net = i128::MIN,
+            _ => changed.members[0].intercompany[0].income_net = 1,
+        }
+        assert!(
+            consolidate_multi_book(&changed).is_err(),
+            "accepted invalid pair plant {plant}"
+        );
+    }
+}
+
+#[test]
+fn ownership_routes_require_real_distinct_accounts_of_the_registered_kind() {
+    let input = fixture();
+    for plant in 0..10 {
+        let mut changed = input.clone();
+        let owner = &mut changed.ownership[0];
+        match plant {
+            0 => {
+                // Neither missing ID carries a balance: a zero lookup must
+                // not turn required investment/capital elimination into a no-op.
+                owner.investment_account_id = 999;
+                owner.subsidiary_equity_account_ids = vec![998];
+            }
+            1 => owner.investment_account_id = 4000,
+            2 => owner.subsidiary_equity_account_ids = vec![1000],
+            3 => owner.subsidiary_equity_account_ids.push(3000),
+            4 => owner.nci_equity_account_id = Some(5900),
+            5 => owner.nci_income_account_id = Some(4000),
+            6 => owner.nci_equity_account_id = Some(3000),
+            7 => owner.nci_income_account_id = Some(999),
+            8 => {
+                changed
+                    .accounts
+                    .iter_mut()
+                    .find(|account| account.id == 3200)
+                    .unwrap()
+                    .is_leaf = false;
+            }
+            _ => owner.subsidiary_equity_account_ids.clear(),
+        }
+        assert!(
+            consolidate_multi_book(&changed).is_err(),
+            "accepted invalid ownership route plant {plant}"
+        );
+    }
+}
+
+#[test]
+fn cyclic_duplicate_or_external_ownership_is_refused() {
+    let input = fixture();
+    for plant in 0..4 {
+        let mut changed = input.clone();
+        match plant {
+            0 => {
+                let mut back_edge = ownership();
+                back_edge.parent_entity = id(2);
+                back_edge.subsidiary_entity = id(1);
+                changed.ownership.push(back_edge);
+            }
+            1 => changed.ownership.push(ownership()),
+            2 => changed.ownership[0].subsidiary_entity = id(99),
+            _ => changed.ownership[0].parent_entity = id(1),
+        }
+        if plant == 3 {
+            changed.ownership[0].subsidiary_entity = id(1);
+        }
+        assert!(
+            consolidate_multi_book(&changed).is_err(),
+            "accepted invalid ownership graph plant {plant}"
+        );
+    }
+}
+
+#[test]
+fn exact_mapping_and_consolidated_totals_refuse_overflow() {
+    let mut input = fixture();
+    input.ownership.clear();
+    for member in &mut input.members {
+        member.intercompany.clear();
+        member.income.clear();
+    }
+    input.members[0].stock = vec![balance(1, i128::MAX, 0), balance(4, 0, i128::MAX)];
+    input.members[1].stock = vec![balance(1, 1, 0), balance(3, 0, 1)];
+    assert!(matches!(
+        consolidate_multi_book(&input),
+        Err(ConcordatError::Overflow(_)) | Err(ConcordatError::Statement(_))
+    ));
+
+    let mut input = fixture();
+    input.ownership.clear();
+    for member in &mut input.members {
+        member.intercompany.clear();
+        member.stock.clear();
+        member.income.clear();
+    }
+    let parent = &mut input.members[0];
+    parent.accounts.push(account(8, "SECOND-BANK", 1));
+    parent.mapping.entries.push(AccountMapping {
+        source_account_id: 8,
+        group_account_id: 1000,
+    });
+    parent.stock = vec![balance(1, i128::MAX, i128::MAX), balance(8, 1, 1)];
+    assert!(matches!(
+        consolidate_multi_book(&input),
+        Err(ConcordatError::Overflow(_))
+    ));
+}

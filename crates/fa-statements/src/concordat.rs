@@ -6,6 +6,8 @@
 //! registered `RoundingLaw` rules for non-controlling interest allocation).
 //! No floating-point type enters any amount or ownership path.
 
+pub mod multi_book;
+
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
