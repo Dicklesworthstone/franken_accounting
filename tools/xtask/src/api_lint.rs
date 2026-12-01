@@ -236,7 +236,7 @@ fn mask_non_code(src: &str) -> String {
                 continue;
             }
             if i + 3 < bytes.len() && bytes[i + 1] == b'\\' {
-                let mut k = i + 2;
+                let mut k = i + 3;
                 while k < bytes.len() && bytes[k] != b'\'' && bytes[k] != b'\n' {
                     k += 1;
                 }
@@ -643,5 +643,27 @@ impl Book {
         assert_eq!(methods[0].name, "scoped_read");
         assert!(methods[0].has_context_param());
         assert!(methods[0].has_capability_param());
+    }
+
+    #[test]
+    fn mask_non_code_handles_escaped_single_quote_char_literal() {
+        let src = r#"
+impl Book {
+    pub fn scoped_before(&self, cx: &Cx, cap: &Capability) -> Result<(), BookError> {
+        let _pair = ('\'', '"');
+        Ok(())
+    }
+
+    pub fn rogue_after_escaped_quote(&self) -> Result<(), BookError> {
+        Ok(())
+    }
+}
+"#;
+        let errs = check_book_source(src, "crates/fa/src/book.rs");
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("rogue_after_escaped_quote") && e.contains("Capability")),
+            "escaped single-quote char literal must not hide later unscoped reads: {errs:?}"
+        );
     }
 }
