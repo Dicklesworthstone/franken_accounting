@@ -31,6 +31,115 @@ fn refused(book: &Path, step: &str, args: &[&str], exit: i32, refusal: &str) {
 }
 
 #[test]
+fn cli_retires_principal_key_and_returns_original_receipt() -> std::io::Result<()> {
+    let dir = tmp("principal-key-retirement")?;
+    let book = dir.join("book");
+    ok(
+        &book,
+        "create",
+        &["book", "create", "--name", "Retirement Co"],
+    );
+    let active = dir.join("active.key").display().to_string();
+    let wrong = dir.join("wrong.key").display().to_string();
+    for path in [&active, &wrong] {
+        ok(
+            &book,
+            "new key",
+            &["principal", "key", "new", "--out", path],
+        );
+    }
+    let registered = ok(
+        &book,
+        "register",
+        &[
+            "principal",
+            "key",
+            "add",
+            "--sign-key",
+            &active,
+            "--as",
+            "controller",
+        ],
+    );
+    refused(
+        &book,
+        "automatic daemon signing without a scoped token",
+        &[
+            "principal",
+            "key",
+            "retire",
+            "--sign-key",
+            &active,
+            "--via",
+            "fad",
+        ],
+        2,
+        "requires an issued token confined to this book",
+    );
+    refused(
+        &book,
+        "wrong key cannot retire",
+        &[
+            "principal",
+            "key",
+            "retire",
+            "--sign-key",
+            &wrong,
+            "--as",
+            "controller",
+        ],
+        2,
+        "FA-REF-204",
+    );
+    let args = [
+        "principal",
+        "key",
+        "retire",
+        "--sign-key",
+        &active,
+        "--as",
+        "controller",
+    ];
+    let (exit, output) = run(&book, "retire", &args);
+    assert_eq!(exit, 0, "{output}");
+    assert_eq!(field(&output, "event"), Some("principal_key_retired"));
+    let retired = doc(output.lines().next().unwrap_or_default());
+    assert_eq!(text(&retired, "key_id"), text(&registered, "key_id"));
+    assert_eq!(int(&retired, "generation"), Some(0));
+    assert_eq!(retired.get("already_recorded"), Some(&Json::Bool(false)));
+    let repeated = ok(&book, "retry retirement", &args);
+    assert_eq!(repeated.get("already_recorded"), Some(&Json::Bool(true)));
+    assert_eq!(
+        text(&repeated, "control_entry"),
+        text(&retired, "control_entry")
+    );
+    assert_eq!(int(&repeated, "recorded_at"), int(&retired, "recorded_at"));
+
+    let digest = "4a".repeat(32);
+    let approval = [
+        "approve",
+        "--proposal",
+        digest.as_str(),
+        "--as",
+        "controller",
+    ];
+    for extra in [
+        &[][..],
+        &["--sign-key", active.as_str()][..],
+        &["--prepare-signature"][..],
+    ] {
+        let args = [approval.as_slice(), extra].concat();
+        refused(&book, "retired key cannot approve", &args, 7, "FA-REF-205");
+    }
+    let after_refusals = ok(&book, "retry after refusals", &args);
+    assert_eq!(
+        int(&after_refusals, "recorded_at"),
+        int(&retired, "recorded_at")
+    );
+    Ok(())
+}
+
+#[test]
 fn a_keyed_principal_signs_its_approvals_and_rotates_only_with_endorsement() -> std::io::Result<()>
 {
     let dir = tmp("principal-key")?;

@@ -269,3 +269,51 @@ fn refused_preparation_never_reads_a_key_or_submits_a_signature() {
     assert_eq!(response.exit, 7);
     assert_eq!(response.stdout, "the daemon's admission refusal\n");
 }
+
+#[test]
+fn a_retirement_request_for_another_book_or_holder_never_reads_the_client_key() {
+    let token = token(Some(&[BOOK]));
+    let principal = token.capability().holder();
+    let public_key = fa::SigningKey::from_seed(&SEED).public_key();
+    let key_id = fa_policy::principal_key::key_id(&public_key);
+    let mut args = arguments("/no-client-key-may-be-read");
+    args.positional = ["principal", "key", "retire"].map(str::to_owned).to_vec();
+    args.flags.remove("--proposal");
+
+    for (book, holder) in [
+        (Id128([0x51; 16]), principal),
+        (BOOK, principal_vid("other")),
+    ] {
+        let mut sent = 0;
+        let result = retire(&args, Some(&token), &Files::default(), |forwarded| {
+            sent += 1;
+            assert_eq!(sent, 1, "a substituted retirement must never be submitted");
+            assert!(forwarded.flag("--sign-key").is_none());
+            assert!(forwarded.switch("--prepare-retirement"));
+            let at = crate::cli::At {
+                book: book.to_hex(),
+                branch: "00".repeat(16),
+                known_at: CommitSeq(12),
+                effective: "all".into(),
+            };
+            let data = json::obj(vec![
+                ("principal", json::s(format!("{:032x}", holder.0))),
+                ("generation", Json::Int(0)),
+                ("key_id", json::s(hex(&key_id))),
+                ("public_key", json::s(hex(&public_key))),
+            ]);
+            let line =
+                crate::cli::robot_line("principal_key_retirement_request", data, Some(&at), &[]);
+            Ok(Response {
+                op: crate::wire::Op::Run,
+                exit: 0,
+                stdout: format!("{}\n", line.render()),
+                stderr: String::new(),
+            })
+        });
+        assert!(
+            matches!(result, Err(Fail::Internal(reason)) if reason.contains("different book or principal"))
+        );
+        assert_eq!(sent, 1);
+    }
+}

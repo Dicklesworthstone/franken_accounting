@@ -24,10 +24,12 @@ use crate::tree::Digest;
 
 pub(crate) const KEY_ID_DOMAIN: &[u8] = b"fa:principal-key-id:v1";
 const REGISTRATION_DOMAIN: &[u8] = b"fa:principal-key-registration:v1";
+const RETIREMENT_DOMAIN: &[u8] = b"fa:principal-key-retirement:v1";
 const ATTESTATION_SIGNATURE_DOMAIN: &[u8] = b"fa:attestation-signature:v1";
 /// Appendix A `signature.scheme`: Ed25519, the one scheme.
 pub(crate) const SCHEME_ED25519: u16 = 1;
 pub(crate) const KEY_VERSION: u16 = 1;
+const RETIREMENT_VERSION: u16 = 1;
 /// The kernel walks at most this many generations of one chain.
 pub(crate) const MAX_KEY_GENERATIONS: usize = 64;
 
@@ -159,6 +161,73 @@ impl KeyGeneration {
             (None, Some(_)) => Err("generation 0 carries an endorsement".to_string()),
             (Some(_), None) => Err(format!("generation {expected} carries no endorsement")),
         }
+    }
+}
+
+/// The independent decoder for the signed retirement record, PolicyControl
+/// SchemaChange kind 27. The active generation supplies the public key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeyRetirement {
+    pub book_id: [u8; 16],
+    pub principal: u128,
+    generation: u32,
+    pub key_id: Digest,
+    signature: [u8; 64],
+}
+
+impl KeyRetirement {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(bytes);
+        let version = r.u16("principal_key_retirement.version")?;
+        if version != RETIREMENT_VERSION {
+            return Err(r.error(
+                "principal_key_retirement.version",
+                Reason::BadTag(version.to_le_bytes()[0]),
+            ));
+        }
+        let book_id = r.fixed("principal_key_retirement.book_id")?;
+        let principal = r.u128("principal_key_retirement.principal")?;
+        let generation = r.u32("principal_key_retirement.generation")?;
+        let scheme = r.u16("principal_key_retirement.scheme")?;
+        if scheme != SCHEME_ED25519 {
+            return Err(r.error(
+                "principal_key_retirement.scheme",
+                Reason::BadTag(scheme.to_le_bytes()[0]),
+            ));
+        }
+        let key_id = r.fixed("principal_key_retirement.key_id")?;
+        let signature = r.fixed("principal_key_retirement.signature")?;
+        r.finish("principal key retirement")?;
+        Ok(Self {
+            book_id,
+            principal,
+            generation,
+            key_id,
+            signature,
+        })
+    }
+
+    pub(crate) fn admit(&self, current: &KeyGeneration) -> Result<(), String> {
+        if self.book_id != current.book_id
+            || self.principal != current.principal
+            || self.generation != current.generation
+            || !same_digest(&self.key_id, &current.key_id())
+        {
+            return Err("retirement does not name the current key generation".into());
+        }
+        let mut message = RETIREMENT_DOMAIN.to_vec();
+        message.extend_from_slice(&framed(
+            RETIREMENT_DOMAIN,
+            &[
+                &self.book_id,
+                &self.principal.to_le_bytes(),
+                &self.generation.to_le_bytes(),
+                &SCHEME_ED25519.to_le_bytes(),
+                &self.key_id,
+            ],
+        ));
+        ed25519::verify(&current.public_key, &message, &self.signature)
+            .map_err(|e| format!("retirement is not signed by the current key: {e}"))
     }
 }
 

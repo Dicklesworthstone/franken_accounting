@@ -145,6 +145,11 @@ consumer = "crates/fa-journal/tests/bank_matches/outstanding.rs"
 reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-journal/tests/bank_matches/outstanding.rs."
 
 [[verification_item]]
+path = "fa_journal::revaluation::prepare_fx_revaluation"
+consumer = "crates/fa-journal/tests/genesis/carrying/revaluation.rs"
+reason = "Verification/test-harness convenience wrapper (fn) over prepare_fx_revaluation_at exercised by crates/fa-journal/tests/genesis/carrying/revaluation.rs, fx_purchase_tests.rs, fx_law/admission.rs, and crates/fa-registers/tests/fx_revaluation.rs."
+
+[[verification_item]]
 path = "fa_journal::scratch::replay_batches"
 consumer = "crates/fa-journal/tests/scratch_order.rs"
 reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-journal/tests/scratch_order.rs."

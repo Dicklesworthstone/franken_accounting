@@ -243,12 +243,92 @@ fn retained_sources_match_without_writes_or_upgrading_agent_evidence() {
 }
 
 #[test]
+fn historical_matching_refuses_later_intake_before_reading_its_blob() {
+    let mut h = Harness::new();
+    let mut request = h.sources(true);
+    let matched = h.compare(&reader(), request.clone()).unwrap();
+    assert_eq!(matched.result.verdict, ThreeWayMatchVerdict::Matched);
+    let cutoff = matched.purchase_order_source.recorded_at;
+    let head = h.head();
+    assert!(cutoff < matched.receiving_report_source.recorded_at);
+
+    // Keep the genuine external source stored and mount a separate empty
+    // store. The purchase order is visible but unavailable. The other two
+    // documents were received later, and their prefix refusal must come first.
+    let cx = h.cx();
+    let empty = h
+        .runtime
+        .block_on(fa_journal::blob::DurableDirectory::create(
+            &cx.commit(),
+            h.vfs.clone(),
+            Path::new("three-way-empty-store"),
+        ))
+        .unwrap();
+    h.book.blobs = fa_journal::BlobStore::open(h.book.blobs.id(), empty).unwrap();
+    assert_eq!(
+        h.compare(&reader(), request.clone()).unwrap_err().code,
+        code::BLOB_MISSING
+    );
+    request.known_at = Some(cutoff);
+    assert_eq!(
+        h.compare(&reader(), request.clone()).unwrap_err().code,
+        code::COORDINATE
+    );
+
+    let all = ThreeWayDocumentMatchRequest {
+        purchase_order_oid: request.purchase_order_oid,
+        receiving_report_oid: request.receiving_report_oid,
+        invoice_oid: request.invoice_oid,
+        known_at: Some(cutoff),
+        expected_digest: None,
+    };
+    let refusal = h
+        .runtime
+        .block_on(h.book.match_three_way_documents(&cx, &reader(), all))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refusal.code, code::COORDINATE);
+    assert_eq!(h.head(), head);
+}
+
+#[test]
 fn external_source_replays_after_compaction_reopen_and_later_intake() {
     let mut h = Harness::new();
     let mut request = h.sources(true);
     let original = h.compare(&reader(), request.clone()).unwrap();
     request.known_at = Some(original.known_at);
     request.expected_digest = Some(original.result_digest);
+    let cx = h.cx();
+    let moved = h
+        .runtime
+        .block_on(h.book.transfer_custody(
+            &cx,
+            &human_upload(),
+            &request.purchase_order_oid,
+            VId(44),
+        ))
+        .unwrap()
+        .unwrap();
+    assert!(moved.recorded_at > original.known_at);
+    assert_eq!(
+        h.book
+            .custody_chain(&cx, &request.purchase_order_oid)
+            .unwrap()
+            .len(),
+        2
+    );
+    let historical = h
+        .book
+        .query(&cx, |db, _| {
+            Ok(fa_journal::custody::custody_chain_at(
+                db,
+                &request.purchase_order_oid,
+                original.known_at,
+            )?)
+        })
+        .unwrap();
+    assert_eq!(historical.len(), 1);
+    assert_eq!(historical[0].1, original.purchase_order_source.recorded_at);
     h.upload(
         &human_upload(),
         "Invoice",

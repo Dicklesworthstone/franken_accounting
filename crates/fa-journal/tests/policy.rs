@@ -46,6 +46,28 @@ const BOB: VId = VId(22);
 const CAROL: VId = VId(23);
 const AGENT: VId = VId(31);
 
+#[test]
+fn calendar_policy_recognizes_signed_custom_fiscal_year_labels() {
+    let mut book = harness().book;
+    let start = DateDay::from_ymd(2026, 1, 1).unwrap();
+    let end = DateDay::from_ymd(2026, 3, 31).unwrap();
+    let year = fa_time::CustomYear::from_periods(-1, &[(start, end)]).unwrap();
+    book.calendar = FiscalCalendar::custom("signed-labels", vec![year], 1).unwrap();
+
+    let periods = book.calendar.periods_for_year(-1).unwrap();
+    assert_eq!(periods[0].code, "FY-1-P01");
+    assert_eq!(periods.last().unwrap().code, "FY-1-CLOSE");
+    for period in periods {
+        assert_eq!(
+            fa_journal::policy::calendar_period(&book, &period.code),
+            Some(period)
+        );
+    }
+    for code in ["FY-01-P01", "FY-2-P01", "FY-1-P02", "FY-1-P01-extra"] {
+        assert_eq!(fa_journal::policy::calendar_period(&book, code), None);
+    }
+}
+
 #[path = "policy/capability_retries.rs"]
 mod capability_retries;
 

@@ -245,3 +245,141 @@ fn client_signs_approval_while_fad_keeps_the_writer_lease_and_cannot_read_key_fi
     );
     assert_eq!(field(&reopened, "recorded_at"), Some(recorded_at.as_str()));
 }
+
+#[test]
+fn client_retires_key_while_fad_keeps_the_writer_lease() {
+    let dir = tmp("client-retirement");
+    let (book, _) = book(&dir);
+    let b = book.display().to_string();
+    let key = dir.join("controller.key").display().to_string();
+    let token_path = dir.join("controller.token").display().to_string();
+    let registered = {
+        ok(&["principal", "key", "new", "--out", &key, "--json"]);
+        ok(&[
+            "principal",
+            "key",
+            "add",
+            "--sign-key",
+            &key,
+            "--as",
+            "controller",
+            "--book",
+            &b,
+            "--via",
+            "direct",
+            "--json",
+        ])
+    };
+    ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "controller",
+        "--profile",
+        "human",
+        "--op",
+        "approve",
+        "--book-scope",
+        "--out",
+        &token_path,
+        "--grant",
+        "issue_capability",
+        "--grant",
+        "approve",
+        "--book",
+        &b,
+        "--json",
+    ]);
+    let token = std::fs::read(&token_path).expect("issued holder token");
+    let reg = registry().expect("verbs.toml");
+    let socket = book.join(&reg.daemon.socket);
+    let mut daemon = start_without_files_root(&book);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let original_lease = Lease::holder(&book, &reg.daemon.lease).expect("daemon writer lease");
+        let before = daemon_head(&b);
+        let flags = [
+            "--token",
+            token_path.as_str(),
+            "--book",
+            b.as_str(),
+            "--via",
+            "fad",
+            "--json",
+        ];
+        let command = ["principal", "key", "retire"];
+        let prepared = ok(&[command.as_slice(), &["--prepare-retirement"], &flags].concat());
+        assert_eq!(checked(&prepared), vec!["principal_key_retirement_request"]);
+        assert_eq!(
+            field(&prepared, "principal"),
+            field(&registered, "principal")
+        );
+        assert_eq!(field(&prepared, "key_id"), field(&registered, "key_id"));
+        assert_eq!(daemon_head(&b), before);
+
+        // A raw request still cannot cause fad to load the client-held key.
+        let raw = client::call(
+            &socket,
+            &Request {
+                op: Op::Run,
+                argv: [
+                    command.as_slice(),
+                    &["--sign-key", key.as_str(), "--book", b.as_str(), "--json"],
+                ]
+                .concat()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+                cwd: None,
+                stdin: None,
+                token: Some(token),
+            },
+            &reg.daemon,
+        )
+        .unwrap();
+        assert_ne!(raw.exit, 0, "{}{}", raw.stdout, raw.stderr);
+        assert_eq!(daemon_head(&b), before);
+
+        let args = [command.as_slice(), &["--sign-key", key.as_str()], &flags].concat();
+        let retired = ok(&args);
+        assert_eq!(checked(&retired), vec!["principal_key_retired"]);
+        assert_eq!(field(&retired, "already_recorded"), Some("false"));
+        assert_eq!(field(&retired, "key_id"), field(&registered, "key_id"));
+        assert_eq!(daemon_head(&b), before + 1);
+        let replayed = ok(&args);
+        assert_eq!(checked(&replayed), vec!["principal_key_retired"]);
+        assert_eq!(field(&replayed, "already_recorded"), Some("true"));
+        for name in ["control_entry", "recorded_at"] {
+            assert_eq!(field(&replayed, name), field(&retired, name));
+        }
+
+        let digest = "42".repeat(32);
+        let (exit, out, error) = fa(&[
+            &[
+                "approve",
+                "--proposal",
+                digest.as_str(),
+                "--prepare-signature",
+            ][..],
+            &flags,
+        ]
+        .concat());
+        assert_eq!(exit, 7, "{out}{error}");
+        assert!(out.contains("FA-REF-205"), "{out}{error}");
+        assert_eq!(daemon_head(&b), before + 1);
+        assert_eq!(
+            Lease::holder(&book, &reg.daemon.lease),
+            Some(original_lease)
+        );
+    }));
+    let (stop_exit, stopped, stop_error) = fad(&["stop", "--book", &b, "--json"]);
+    if stop_exit != 0 && daemon.child.try_wait().ok().flatten().is_none() {
+        let _ = daemon.child.kill();
+    }
+    let (exit, rest) = daemon.finish();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+    assert_eq!(stop_exit, 0, "{stopped}{stop_error}");
+    assert_eq!(exit, 0, "{rest}");
+    assert_eq!(Lease::holder(&book, &reg.daemon.lease), None);
+}

@@ -6249,6 +6249,220 @@ fn bundles_judge_current_integrity_reach_before_selecting_historical_states() {
 }
 
 #[test]
+fn retiring_an_embedded_signing_key_refuses_prepared_and_new_signatures() {
+    let (mut book, _, day, _) = certified_fixture();
+    let holder = VId(1);
+    let capability = Capability::embedded(holder, &["approve"]).unwrap();
+    let key = fa_notary::SigningKey::from_seed(&[234; 32]);
+    let wrong_key = fa_notary::SigningKey::from_seed(&[235; 32]);
+    book.register_principal_key(
+        capability.clone(),
+        &key,
+        None,
+        day,
+        b"embedded-principal-key",
+        "Register the embedded approver's key",
+    )
+    .unwrap()
+    .unwrap();
+    let proposal = [79; 32];
+    let prepared = book
+        .prepare_approval_signature(&capability, proposal)
+        .unwrap()
+        .unwrap();
+    assert_eq!(prepared.public_key, key.public_key());
+    let digest = prepared.approval.digest().unwrap();
+    let signature = fa_policy::PrincipalSignature {
+        scheme: fa_policy::principal_key::SCHEME_ED25519,
+        generation: prepared.generation,
+        key_id: prepared.key_id,
+        bytes: key.sign(&fa_policy::principal_key::approval_message(&digest)),
+    };
+
+    let before = book.head().unwrap();
+    let retire = |book: &mut Book, signer: &fa_notary::SigningKey| {
+        book.retire_principal_key(
+            capability.clone(),
+            signer,
+            day,
+            b"retire-embedded-principal-key",
+            "Retire the embedded approver's key",
+        )
+        .unwrap()
+    };
+    let refusal = retire(&mut book, &wrong_key).unwrap_err();
+    assert_eq!(refusal.code, fa_journal::refusal::code::PRINCIPAL_KEY);
+    assert_eq!(book.head().unwrap(), before);
+
+    let retired = retire(&mut book, &key).unwrap();
+    assert!(!retired.already_recorded);
+    assert_eq!(retired.key_id, prepared.key_id);
+    let replayed = retire(&mut book, &key).unwrap();
+    assert!(replayed.already_recorded);
+    assert_eq!(replayed.control_entry, retired.control_entry);
+    assert_eq!(replayed.recorded_at, retired.recorded_at);
+
+    let prepare_refusal = book
+        .prepare_approval_signature(&capability, proposal)
+        .unwrap()
+        .unwrap_err();
+    let detached_refusal = book
+        .approve_detached(capability.clone(), proposal, signature)
+        .unwrap()
+        .unwrap_err();
+    let direct_refusal = book
+        .approve_signed(capability.clone(), proposal, &key)
+        .unwrap()
+        .unwrap_err();
+    let unsigned_refusal = book.approve(capability, proposal).unwrap().unwrap_err();
+    for refusal in [
+        prepare_refusal,
+        detached_refusal,
+        direct_refusal,
+        unsigned_refusal,
+    ] {
+        assert_eq!(refusal.code, fa_journal::refusal::code::APPROVAL_SIGNATURE);
+        assert!(refusal.message.contains("retired"));
+    }
+    assert_eq!(book.head().unwrap(), retired.recorded_at);
+}
+
+#[test]
+fn principal_key_history_applies_the_same_admission_to_async_and_sync_reads() {
+    let (mut book, _, day, _) = certified_fixture();
+    let principal = VId(1);
+    let approver = Capability::embedded(principal, &["approve"]).unwrap();
+    let other_approver = Capability::embedded(VId(2), &["approve"]).unwrap();
+    let reader = Capability::embedded(VId(2), &["read"]).unwrap();
+    let unrelated = Capability::embedded(principal, &["post"]).unwrap();
+    let signer = fa_notary::SigningKey::from_seed(&[232; 32]);
+    let registered = book
+        .register_principal_key(
+            approver.clone(),
+            &signer,
+            None,
+            day,
+            b"principal-key-history-admission",
+            "Register the principal's signing key",
+        )
+        .unwrap()
+        .unwrap();
+    let pinned_reader = reader.clone().known_at_most(registered.recorded_at);
+    let pinned_approver = approver.clone().known_at_most(registered.recorded_at);
+    let purposes = book.purposes();
+
+    for allowed in [&approver, &reader] {
+        let synchronous = book.principal_keys(allowed, principal).unwrap().unwrap();
+        let asynchronous =
+            with_store!(&book.store, core => core.principal_keys(&purposes, allowed, principal))
+                .unwrap()
+                .unwrap();
+        assert_eq!(synchronous, asynchronous);
+        assert_eq!(asynchronous.len(), 1);
+        assert_eq!(asynchronous[0].control_entry, registered.control_entry);
+        assert_eq!(asynchronous[0].key.public_key, signer.public_key());
+    }
+
+    for denied in [
+        &other_approver,
+        &unrelated,
+        &pinned_reader,
+        &pinned_approver,
+    ] {
+        let synchronous = book.principal_keys(denied, principal).unwrap().unwrap_err();
+        let asynchronous =
+            with_store!(&book.store, core => core.principal_keys(&purposes, denied, principal))
+                .unwrap()
+                .unwrap_err();
+        assert_eq!(synchronous.code, asynchronous.code);
+        assert_eq!(asynchronous.exit, fa_journal::exit::SAFETY);
+    }
+    assert_eq!(book.head().unwrap(), registered.recorded_at);
+}
+
+#[test]
+fn portable_trial_balance_replays_across_principal_key_retirement() {
+    let (mut book, _, day, _) = certified_fixture();
+    let principal = VId(1);
+    let approver = Capability::embedded(principal, &["approve"]).unwrap();
+    let producer = Capability::embedded(principal, &["read", "produce"]).unwrap();
+    let witness = Capability::embedded(principal, &["witness"]).unwrap();
+    let signer = fa_notary::SigningKey::from_seed(&[234; 32]);
+    book.register_principal_key(
+        approver.clone(),
+        &signer,
+        None,
+        day,
+        b"report-key-registration",
+        "Register the report fixture's approval key",
+    )
+    .unwrap()
+    .unwrap();
+
+    let selection = crate::TrialBalanceSelection::AsOf(day);
+    let before = book
+        .certify_trial_balance(selection.clone(), None)
+        .unwrap()
+        .unwrap();
+    let retired = book
+        .retire_principal_key(
+            approver,
+            &signer,
+            day,
+            b"report-key-retirement",
+            "Retire the report fixture's approval key",
+        )
+        .unwrap()
+        .unwrap();
+    let after = book
+        .certify_trial_balance(selection, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.certificate.known_at, retired.recorded_at);
+    assert!(after.certificate.known_at > before.certificate.known_at);
+    assert_eq!(
+        after.certificate.journal_leaves,
+        before.certificate.journal_leaves + 1
+    );
+    assert_eq!(after.report.rows, before.report.rows);
+
+    let checkpoint = book.checkpoint(principal, &witness).unwrap().unwrap();
+    let trusted_keys = [book.checkpoint_public_key()];
+    let produced = book
+        .produce_report_bundle(
+            principal,
+            &producer,
+            Some(checkpoint.stored.oid),
+            &after.certificate,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let verified = fa_verify::report::verify_report(
+        &produced.bundle.bytes,
+        &trusted_keys,
+        None,
+        Some(&produced.receipt),
+    )
+    .unwrap();
+    assert_eq!(verified.known_at, retired.recorded_at.0);
+    assert_eq!(verified.certificate_digest, after.certificate.digest);
+    assert_eq!(verified.output_digest, after.certificate.output_digest);
+
+    let parent = crate::consolidation::ReplayedParentTrialBalance::verify_portable_parent(
+        &crate::consolidation::PortableParentBundle {
+            bundle: &produced.bundle.bytes,
+            trusted_keys: &trusted_keys,
+            expected_checkpoint: None,
+            receipt: Some(&produced.receipt),
+            expected_certificate: Some(&after.certificate.digest),
+        },
+    )
+    .unwrap();
+    assert_eq!(parent.trial_balance(), &after.report);
+}
+
+#[test]
 fn production_format_refusals_assign_no_bates_and_preserve_the_journal() {
     let (mut book, _, day, _) = certified_fixture();
     let principal = VId(1);

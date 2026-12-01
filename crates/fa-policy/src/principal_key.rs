@@ -27,8 +27,10 @@ pub const SCHEME_ED25519: u16 = 1;
 pub const MAX_KEY_GENERATIONS: u32 = 64;
 
 const KEY_VERSION: u16 = 1;
+const RETIREMENT_VERSION: u16 = 1;
 const KEY_ID_DOMAIN: &[u8] = b"fa:principal-key-id:v1";
 const REGISTRATION_DOMAIN: &[u8] = b"fa:principal-key-registration:v1";
+const RETIREMENT_DOMAIN: &[u8] = b"fa:principal-key-retirement:v1";
 const APPROVAL_SIGNATURE_DOMAIN: &[u8] = b"fa:approval-signature:v1";
 const ATTESTATION_SIGNATURE_DOMAIN: &[u8] = b"fa:attestation-signature:v1";
 
@@ -94,6 +96,28 @@ pub fn registration_message(
     message
 }
 
+/// The statement the current key signs to end its own active generation.
+#[must_use]
+pub fn retirement_message(
+    book_id: Id128,
+    principal: VId,
+    generation: u32,
+    key_id: &[u8; 32],
+) -> Vec<u8> {
+    let mut message = RETIREMENT_DOMAIN.to_vec();
+    message.extend_from_slice(&domain_digest(
+        RETIREMENT_DOMAIN,
+        &[
+            &book_id.0,
+            &principal.0.to_le_bytes(),
+            &generation.to_le_bytes(),
+            &SCHEME_ED25519.to_le_bytes(),
+            key_id,
+        ],
+    ));
+    message
+}
+
 /// One generation of a principal's key chain: the body of its
 /// PolicyControl record (extension `fa:principal-key:v1`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,6 +146,14 @@ pub enum KeyError {
     Possession,
     /// The previous generation's endorsement does not verify.
     EndorsementSignature,
+    /// A retirement targets another book or principal.
+    RetirementTarget,
+    /// A retirement names a key ID other than the current key's.
+    RetirementKey,
+    /// The current key did not sign the retirement statement.
+    RetirementSignature,
+    /// The current generation has already been retired.
+    Retired,
     /// A keyed principal's approval carries no signature.
     Unsigned,
     /// An unkeyed principal's approval carries a signature.
@@ -157,6 +189,19 @@ impl std::fmt::Display for KeyError {
                 f,
                 "the endorsement is not the current key's signature of the registration statement"
             ),
+            Self::RetirementTarget => write!(
+                f,
+                "the retirement statement names another book or principal"
+            ),
+            Self::RetirementKey => write!(
+                f,
+                "the retirement statement does not name the current key ID"
+            ),
+            Self::RetirementSignature => write!(
+                f,
+                "the retirement proof is not the current key's signature of the retirement statement"
+            ),
+            Self::Retired => write!(f, "the principal's signing key has been retired"),
             Self::Unsigned => write!(
                 f,
                 "the approving principal has a registered signing key, so its approval must be signed"
@@ -282,6 +327,84 @@ impl PrincipalKey {
             public_key,
             possession,
             endorsement,
+        })
+    }
+}
+
+/// A signed request to retire one active principal-key generation. Key bytes
+/// and recording time are resolved by the journal at admission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrincipalKeyRetirement {
+    pub book_id: Id128,
+    pub principal: VId,
+    pub generation: u32,
+    pub key_id: [u8; 32],
+    /// The generation's Ed25519 signature over [`retirement_message`].
+    pub signature: [u8; 64],
+}
+
+impl PrincipalKeyRetirement {
+    /// Check against the still-active generation selected by the caller.
+    pub fn check(
+        &self,
+        current: &PrincipalKey,
+        verifier: &dyn SignatureVerifier,
+    ) -> Result<(), KeyError> {
+        if self.book_id != current.book_id || self.principal != current.principal {
+            return Err(KeyError::RetirementTarget);
+        }
+        if self.generation != current.generation {
+            return Err(KeyError::NotCurrent {
+                generation: self.generation,
+                current: current.generation,
+            });
+        }
+        if self.key_id != current.key_id() {
+            return Err(KeyError::RetirementKey);
+        }
+        let message =
+            retirement_message(self.book_id, self.principal, self.generation, &self.key_id);
+        if verifier.verify_ed25519(&current.public_key, &message, &self.signature) {
+            Ok(())
+        } else {
+            Err(KeyError::RetirementSignature)
+        }
+    }
+
+    /// `u16 version ‖ id128 book ‖ u128 principal ‖ u32 generation ‖ u16
+    /// scheme ‖ [32] key_id ‖ [64] signature`.
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, EncodeError> {
+        let mut w = Writer::with_capacity(2 + 16 + 16 + 4 + 2 + 32 + 64);
+        w.u16(RETIREMENT_VERSION)
+            .fixed(&self.book_id.0)
+            .u128(self.principal.0)
+            .u32(self.generation)
+            .u16(SCHEME_ED25519)
+            .fixed(&self.key_id)
+            .fixed(&self.signature);
+        w.finish()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(bytes);
+        if r.u16("principal_key_retirement.version")? != RETIREMENT_VERSION {
+            return Err(r.invalid("principal_key_retirement.version"));
+        }
+        let book_id = Id128(r.fixed("principal_key_retirement.book_id")?);
+        let principal = VId(r.u128("principal_key_retirement.principal")?);
+        let generation = r.u32("principal_key_retirement.generation")?;
+        if r.u16("principal_key_retirement.scheme")? != SCHEME_ED25519 {
+            return Err(r.invalid("principal_key_retirement.scheme"));
+        }
+        let key_id = r.fixed("principal_key_retirement.key_id")?;
+        let signature = r.fixed("principal_key_retirement.signature")?;
+        r.finish()?;
+        Ok(Self {
+            book_id,
+            principal,
+            generation,
+            key_id,
+            signature,
         })
     }
 }
@@ -434,6 +557,113 @@ mod tests {
         let mut endorsed_first = generation(0, [1; 32], None);
         endorsed_first.endorsement = Some([5; 64]);
         assert!(PrincipalKey::decode(&endorsed_first.canonical_bytes().unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_retirement_is_signed_by_the_generation_it_ends() {
+        let old = generation(0, [1; 32], None);
+        let current = generation(1, [2; 32], Some(old.public_key));
+        let key_id = current.key_id();
+        let message = retirement_message(BOOK, WHO, current.generation, &key_id);
+        let retirement = PrincipalKeyRetirement {
+            book_id: BOOK,
+            principal: WHO,
+            generation: current.generation,
+            key_id,
+            signature: sign(&current.public_key, &message),
+        };
+        assert_eq!(retirement.check(&current, &Stand), Ok(()));
+        let old_id = old.key_id();
+        let stale = PrincipalKeyRetirement {
+            generation: old.generation,
+            key_id: old_id,
+            signature: sign(
+                &old.public_key,
+                &retirement_message(BOOK, WHO, old.generation, &old_id),
+            ),
+            ..retirement.clone()
+        };
+        assert_eq!(stale.check(&old, &Stand), Ok(()));
+        assert_eq!(
+            stale.check(&current, &Stand),
+            Err(KeyError::NotCurrent {
+                generation: 0,
+                current: 1,
+            })
+        );
+        let wrong_key_id = PrincipalKeyRetirement {
+            key_id: old_id,
+            ..retirement.clone()
+        };
+        assert_eq!(
+            wrong_key_id.check(&current, &Stand),
+            Err(KeyError::RetirementKey)
+        );
+        let wrong_key = PrincipalKeyRetirement {
+            signature: sign(&old.public_key, &message),
+            ..retirement.clone()
+        };
+        assert_eq!(
+            wrong_key.check(&current, &Stand),
+            Err(KeyError::RetirementSignature)
+        );
+        let registration_proof = PrincipalKeyRetirement {
+            signature: current.possession,
+            ..retirement.clone()
+        };
+        assert_eq!(
+            registration_proof.check(&current, &Stand),
+            Err(KeyError::RetirementSignature)
+        );
+
+        for (book_id, principal) in [(Id128([4; 16]), WHO), (BOOK, VId(78))] {
+            let moved = PrincipalKeyRetirement {
+                book_id,
+                principal,
+                ..retirement.clone()
+            };
+            assert_eq!(
+                moved.check(&current, &Stand),
+                Err(KeyError::RetirementTarget)
+            );
+
+            let other_chain = PrincipalKey {
+                book_id,
+                principal,
+                ..current.clone()
+            };
+            assert_eq!(
+                moved.check(&other_chain, &Stand),
+                Err(KeyError::RetirementSignature)
+            );
+        }
+    }
+
+    #[test]
+    fn retirement_records_decode_only_at_the_registered_version_and_scheme() {
+        let retirement = PrincipalKeyRetirement {
+            book_id: BOOK,
+            principal: WHO,
+            generation: 3,
+            key_id: [7; 32],
+            signature: [8; 64],
+        };
+        let bytes = retirement.canonical_bytes().unwrap();
+        assert_eq!(bytes.len(), 136);
+        assert_eq!(PrincipalKeyRetirement::decode(&bytes).unwrap(), retirement);
+        for end in 0..bytes.len() {
+            assert!(PrincipalKeyRetirement::decode(&bytes[..end]).is_err());
+        }
+        let mut unknown_version = bytes.clone();
+        unknown_version[0] = 2;
+        assert!(PrincipalKeyRetirement::decode(&unknown_version).is_err());
+        let mut unknown_scheme = bytes.clone();
+        let scheme = 2 + 16 + 16 + 4;
+        unknown_scheme[scheme] = 2;
+        assert!(PrincipalKeyRetirement::decode(&unknown_scheme).is_err());
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(PrincipalKeyRetirement::decode(&trailing).is_err());
     }
 
     #[test]
