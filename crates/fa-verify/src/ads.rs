@@ -464,15 +464,65 @@ impl Units {
         self.by_code.get(code).is_none_or(|i| *i == id)
             && self.by_id.get(&id).is_none_or(|c| c == code)
     }
+
+    /// Whether every leg's `(row.unit, id)` pair is consistent both with
+    /// previously bound units and with one another within this entry, keeping
+    /// the code-to-id mapping strictly one to one.
+    fn admits_entry(&self, rows: &[Row], ids: &[u32]) -> bool {
+        if rows.len() != ids.len() {
+            return false;
+        }
+        let mut first_new: Option<(&str, u32)> = None;
+        let mut extra_by_code: Option<BTreeMap<&str, u32>> = None;
+        let mut extra_by_id: Option<BTreeMap<u32, &str>> = None;
+        for (row, &id) in rows.iter().zip(ids) {
+            let code = row.unit.as_str();
+            if !self.admits(code, id) {
+                return false;
+            }
+            if self.by_code.contains_key(code) && self.by_id.contains_key(&id) {
+                continue;
+            }
+            match first_new {
+                None => first_new = Some((code, id)),
+                Some((first_code, first_id)) if first_code == code && first_id == id => {}
+                Some((first_code, first_id)) if first_code == code || first_id == id => {
+                    return false;
+                }
+                Some((first_code, first_id)) => {
+                    let by_code = extra_by_code.get_or_insert_with(|| {
+                        let mut m = BTreeMap::new();
+                        m.insert(first_code, first_id);
+                        m
+                    });
+                    let by_id = extra_by_id.get_or_insert_with(|| {
+                        let mut m = BTreeMap::new();
+                        m.insert(first_id, first_code);
+                        m
+                    });
+                    if by_code.get(code).is_some_and(|&prev| prev != id)
+                        || by_id.get(&id).is_some_and(|&prev| prev != code)
+                    {
+                        return false;
+                    }
+                    by_code.insert(code, id);
+                    by_id.insert(id, code);
+                }
+            }
+        }
+        true
+    }
 }
 
 /// Whether `extract` is exactly `proven`: same class and date, and legs in
 /// order with each row's account, side, amount and (consistent) unit.
 #[cfg(test)]
 fn same(extract: &Extracted, proven: &Proven, book: &[u8; 16], units: &Units) -> bool {
+    let unit_ids: Vec<u32> = proven.legs.iter().map(|leg| leg.unit).collect();
     extract.class == proven.class
         && extract.date == proven.date
         && extract.rows.len() == proven.legs.len()
+        && units.admits_entry(&extract.rows, &unit_ids)
         && extract
             .rows
             .iter()
@@ -482,7 +532,6 @@ fn same(extract: &Extracted, proven: &Proven, book: &[u8; 16], units: &Units) ->
                 account_vid(book, &row.account) == leg.account
                     && row.debit == leg.debit
                     && row.mantissa == leg.mantissa
-                    && units.admits(&row.unit, leg.unit)
                     && row
                         .dimensions
                         .as_ref()
@@ -592,12 +641,7 @@ impl MatchCandidates {
         visit: &mut impl FnMut(MatchVisit),
     ) -> Option<usize> {
         visit(MatchVisit::UnitGroup);
-        if !extract
-            .rows
-            .iter()
-            .zip(ids.iter())
-            .all(|(row, id)| units.admits(&row.unit, *id))
-        {
+        if !units.admits_entry(&extract.rows, ids) {
             return None;
         }
         Self::first_in(
@@ -1538,6 +1582,19 @@ pub(crate) fn balance_rows(
     scope: Option<&str>,
     parts: &Parts,
 ) -> Result<u64, String> {
+    let mut unit_scales: BTreeMap<&str, u32> = BTreeMap::new();
+    for row in extract.iter().flat_map(|entry| &entry.rows) {
+        if let Some(&prev_scale) = unit_scales.get(row.unit.as_str()) {
+            if prev_scale != row.scale {
+                return Err(format!(
+                    "{} states two scales for {}",
+                    parts.entries, row.unit
+                ));
+            }
+        } else {
+            unit_scales.insert(row.unit.as_str(), row.scale);
+        }
+    }
     let mut folded: BTreeMap<(&str, &str), (i128, u32)> = BTreeMap::new();
     for row in extract
         .iter()
@@ -1547,12 +1604,6 @@ pub(crate) fn balance_rows(
         let cell = folded
             .entry((row.account.as_str(), row.unit.as_str()))
             .or_insert((0, row.scale));
-        if cell.1 != row.scale {
-            return Err(format!(
-                "{} states two scales for {}",
-                parts.entries, row.unit
-            ));
-        }
         let moved = if row.debit {
             cell.0.checked_add(row.mantissa)
         } else {
@@ -2856,5 +2907,68 @@ mod tests {
         assert!(!units.admits("USD", 2), "one code, two ids");
         assert!(!units.admits("EUR", 1), "two codes, one id");
         assert!(units.admits("EUR", 2));
+    }
+
+    #[test]
+    fn intra_entry_unit_mapping_stays_one_to_one() {
+        let book = [0x91; 16];
+        // A single-unit proven entry cannot be labeled with two distinct currency codes.
+        let single_unit = matching_record(&book, 100, [9, 9], 11);
+        let forged_two_codes = matching_extract(&single_unit, 7, ["USD", "EUR"], 0);
+        assert!(!same(&forged_two_codes, &single_unit, &book, &Units::default()));
+        let mut matcher = ProvenMatcher::new([(7, single_unit.clone())], book);
+        assert!(matcher.take(&forged_two_codes, &Units::default(), |_| {}).is_none());
+
+        // A two-unit proven entry cannot collapse both units onto one currency code.
+        let two_units = matching_record(&book, 100, [4, 5], 11);
+        let forged_one_code = matching_extract(&two_units, 7, ["USD", "USD"], 0);
+        assert!(!same(&forged_one_code, &two_units, &book, &Units::default()));
+        let mut matcher = ProvenMatcher::new([(7, two_units.clone())], book);
+        assert!(matcher.take(&forged_one_code, &Units::default(), |_| {}).is_none());
+
+        // Multi-currency entries spilling past two distinct units still reject
+        // late collisions and accept bijective mappings.
+        let multi = balanced_matching_record(&book, &[1, 2, 3, 4]);
+        let late_code_collision =
+            balanced_matching_extract(&multi, &["USD", "EUR", "GBP", "EUR"], false);
+        assert!(!same(&late_code_collision, &multi, &book, &Units::default()));
+        let mut matcher = ProvenMatcher::new([(7, multi.clone())], book);
+        assert!(matcher.take(&late_code_collision, &Units::default(), |_| {}).is_none());
+
+        let repeated_id = balanced_matching_record(&book, &[1, 2, 3, 3]);
+        let late_id_collision =
+            balanced_matching_extract(&repeated_id, &["USD", "EUR", "GBP", "CHF"], false);
+        assert!(!same(&late_id_collision, &repeated_id, &book, &Units::default()));
+        let mut matcher = ProvenMatcher::new([(7, repeated_id.clone())], book);
+        assert!(matcher.take(&late_id_collision, &Units::default(), |_| {}).is_none());
+
+        let valid_multi =
+            balanced_matching_extract(&repeated_id, &["USD", "EUR", "GBP", "GBP"], false);
+        assert!(same(&valid_multi, &repeated_id, &book, &Units::default()));
+        let mut matcher = ProvenMatcher::new([(7, repeated_id)], book);
+        assert!(matcher.take(&valid_multi, &Units::default(), |_| {}).is_some());
+    }
+
+    #[test]
+    fn balance_rows_refuses_inconsistent_unit_scale_across_accounts() {
+        let inconsistent_gl = format!(
+            "{GL_HEADER}\n\
+             aa|1|2026-03-10|7|1|6000|D|15.00|USD|2|Rent||\n\
+             aa|2|2026-03-10|7|1|1000|C|1.500|USD|3|Rent||\n"
+        );
+        let extract = extracted(&inconsistent_gl, false, false).unwrap();
+        let tb = format!(
+            "{TB_HEADER}\n\
+             1000|2026-03-31|C|1.500|USD|3\n\
+             6000|2026-03-31|D|15.00|USD|2\n"
+        );
+        let err = trial_balance_rows(&tb, &extract, "2026-03-31", false, None)
+            .expect_err("different scales for USD across accounts must be refused");
+        assert!(err.contains("two scales for USD"), "{err}");
+
+        let scoped_tb = format!("{TB_HEADER}\n6000|2026-03-31|D|15.00|USD|2\n");
+        let err = trial_balance_rows(&scoped_tb, &extract, "2026-03-31", false, Some("6000"))
+            .expect_err("inconsistent scale on a context leg must also be refused");
+        assert!(err.contains("two scales for USD"), "{err}");
     }
 }
