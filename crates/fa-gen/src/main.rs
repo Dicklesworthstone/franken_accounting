@@ -26,9 +26,15 @@ fn main() -> ExitCode {
     if args.is_empty() {
         return usage("missing subcommand (`scenarios` or `book`)");
     }
-    let json = args.iter().any(|a| a == "--json");
     match args[0].as_str() {
         "scenarios" => {
+            let mut json = false;
+            for flag in &args[1..] {
+                match flag.as_str() {
+                    "--json" => json = true,
+                    other => return usage(&format!("unknown flag `{other}`")),
+                }
+            }
             if json {
                 print!("{{\"event\":\"scenarios\",\"scenarios\":[");
                 for (i, s) in ScenarioKind::ALL.iter().enumerate() {
@@ -56,6 +62,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "book" => {
+            let mut json = false;
             let mut scenario_name: Option<String> = None;
             let mut seed: u64 = 7;
             let mut scale: usize = 1;
@@ -64,6 +71,7 @@ fn main() -> ExitCode {
             while i < args.len() {
                 match args[i].as_str() {
                     "--json" => {
+                        json = true;
                         i += 1;
                     }
                     "--scenario" => {
