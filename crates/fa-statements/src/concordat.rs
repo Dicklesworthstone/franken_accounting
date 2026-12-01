@@ -16,7 +16,7 @@ use fa_money::wide::U256;
 
 use crate::{
     Account, AccountBalance, ColumnInput, Statement, StatementDefinition, StatementError,
-    StatementInput, evaluate,
+    StatementInput, Sum, evaluate,
 };
 
 pub const BOOK_TO_BOOK_BRIDGE_FORMAT: &[u8] = b"fa:book-to-book-bridge:v1";
@@ -259,7 +259,7 @@ impl BookToBookBridge {
             let layered_net = r.i128("row.layered_net")?;
             let exp_count = r.count(MAX_BRIDGE_ENTRIES, "row.explanations")?;
             let mut explanations: Vec<BridgeExplanation> = Vec::with_capacity(exp_count);
-            let mut exp_sum = 0i128;
+            let mut exp_sum = Sum::ZERO;
             for _ in 0..exp_count {
                 let entry_id = r.u128("exp.entry_id")?;
                 let rule_version_oid = Oid(r.fixed::<32>("exp.rule_version_oid")?);
@@ -269,8 +269,8 @@ impl BookToBookBridge {
                 if net_delta == 0 {
                     return Err(r.invalid("book-to-book bridge explanation net_delta cannot be zero"));
                 }
-                exp_sum = exp_sum
-                    .checked_add(net_delta)
+                exp_sum
+                    .add(net_delta, false)
                     .ok_or_else(|| r.invalid("book-to-book bridge explanation sum overflow"))?;
                 let exp = BridgeExplanation {
                     entry_id,
@@ -299,7 +299,7 @@ impl BookToBookBridge {
                 }
                 explanations.push(exp);
             }
-            if exp_sum != adjustments_net {
+            if exp_sum.value() != Some(adjustments_net) {
                 return Err(r.invalid(
                     "book-to-book bridge row adjustments_net does not match explanation sum",
                 ));
@@ -1010,12 +1010,15 @@ pub fn reconcile_book_to_book(input: &BookToBookInput) -> Result<BookToBookBridg
                 .then(a.reason_code.cmp(&b.reason_code))
                 .then(a.net_delta.cmp(&b.net_delta))
         });
-        let mut adjustments_net = 0i128;
+        let mut adjustments_sum = Sum::ZERO;
         for exp in &explanations {
-            adjustments_net = adjustments_net
-                .checked_add(exp.net_delta)
+            adjustments_sum
+                .add(exp.net_delta, false)
                 .ok_or(ConcordatError::Overflow("adjustments_net sum"))?;
         }
+        let adjustments_net = adjustments_sum
+            .value()
+            .ok_or(ConcordatError::Overflow("adjustments_net sum"))?;
         let expected_layered = parent_net
             .checked_add(adjustments_net)
             .ok_or(ConcordatError::Overflow("parent_net + adjustments_net"))?;
@@ -1113,6 +1116,7 @@ pub fn match_intercompany_pairs(
     sorted_units.sort_unstable();
     sorted_units.dedup();
 
+    let mut seen_endpoints: BTreeSet<(Id128, u128)> = BTreeSet::new();
     let mut matched = Vec::new();
     for spec in sorted_pairs {
         if spec.pair_code.trim().is_empty() {
@@ -1129,6 +1133,14 @@ pub fn match_intercompany_pairs(
         if !known_entities.contains(&spec.entity_a) || !known_entities.contains(&spec.entity_b) {
             return Err(ConcordatError::Input(format!(
                 "intercompany pair `{}` references an entity outside the consolidation group",
+                spec.pair_code
+            )));
+        }
+        if !seen_endpoints.insert((spec.entity_a, spec.account_a))
+            || !seen_endpoints.insert((spec.entity_b, spec.account_b))
+        {
+            return Err(ConcordatError::Input(format!(
+                "intercompany pair `{}` reuses an (entity, account) endpoint already claimed by another pair",
                 spec.pair_code
             )));
         }
@@ -4190,5 +4202,126 @@ mod tests {
             err.to_string().contains("both a group account and a declared pair's account"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn duplicate_intercompany_pair_endpoint_is_refused_and_wide_bridge_deltas_cancel() {
+        // Two pairs claiming the same (parent, 1300) endpoint must never double-eliminate
+        // or mask an unmatched balance on a third entity (FA-INV-13).
+        let parent = Id128([1; 16]);
+        let sub1 = Id128([2; 16]);
+        let sub2 = Id128([3; 16]);
+        let sub3 = Id128([4; 16]);
+        let members = vec![
+            EntityMemberInput {
+                entity_id: parent,
+                book_id: Id128([11; 16]),
+                known_at: 1,
+                balances: vec![AccountBalance {
+                    account_id: 1300,
+                    unit_id: 1,
+                    debits: 100,
+                    credits: 0,
+                }],
+            },
+            EntityMemberInput {
+                entity_id: sub1,
+                book_id: Id128([12; 16]),
+                known_at: 1,
+                balances: vec![AccountBalance {
+                    account_id: 2300,
+                    unit_id: 1,
+                    debits: 0,
+                    credits: 100,
+                }],
+            },
+            EntityMemberInput {
+                entity_id: sub2,
+                book_id: Id128([13; 16]),
+                known_at: 1,
+                balances: vec![AccountBalance {
+                    account_id: 2300,
+                    unit_id: 1,
+                    debits: 0,
+                    credits: 100,
+                }],
+            },
+            EntityMemberInput {
+                entity_id: sub3,
+                book_id: Id128([14; 16]),
+                known_at: 1,
+                balances: vec![AccountBalance {
+                    account_id: 1300,
+                    unit_id: 1,
+                    debits: 100,
+                    credits: 0,
+                }],
+            },
+        ];
+        let pairs = vec![
+            IntercompanyPairSpec {
+                pair_code: "IC-1".into(),
+                kind: IntercompanyPairKind::ReciprocalReceivablePayable,
+                entity_a: parent,
+                account_a: 1300,
+                entity_b: sub1,
+                account_b: 2300,
+                difference_account: None,
+                max_fx_residual: 0,
+            },
+            IntercompanyPairSpec {
+                pair_code: "IC-2".into(),
+                kind: IntercompanyPairKind::ReciprocalReceivablePayable,
+                entity_a: parent,
+                account_a: 1300,
+                entity_b: sub2,
+                account_b: 2300,
+                difference_account: None,
+                max_fx_residual: 0,
+            },
+        ];
+        let err = match_intercompany_pairs(&members, &pairs, &[1]).unwrap_err();
+        assert!(
+            err.to_string().contains("reuses an (entity, account) endpoint"),
+            "unexpected error: {err}"
+        );
+
+        // Wide cancelling explanations [i128::MAX, i128::MAX, -i128::MAX] must round-trip.
+        let bridge = BookToBookBridge {
+            parent_book_id: Id128([1; 16]),
+            parent_known_at: 1,
+            layered_book_id: Id128([2; 16]),
+            layered_known_at: 2,
+            rows: vec![BookToBookBridgeRow {
+                account_id: 1000,
+                account_code: "1000".into(),
+                unit_id: 1,
+                parent_net: 0,
+                adjustments_net: i128::MAX,
+                layered_net: i128::MAX,
+                explanations: vec![
+                    BridgeExplanation {
+                        entry_id: 1,
+                        rule_version_oid: Oid([1; 32]),
+                        reason_code: BookToBookReasonCode::M1TemporaryDepreciation,
+                        net_delta: i128::MAX,
+                    },
+                    BridgeExplanation {
+                        entry_id: 2,
+                        rule_version_oid: Oid([1; 32]),
+                        reason_code: BookToBookReasonCode::M1TemporaryDepreciation,
+                        net_delta: i128::MAX,
+                    },
+                    BridgeExplanation {
+                        entry_id: 3,
+                        rule_version_oid: Oid([1; 32]),
+                        reason_code: BookToBookReasonCode::M1TemporaryDepreciation,
+                        net_delta: -i128::MAX,
+                    },
+                ],
+            }],
+        };
+        let encoded = bridge.canonical_bytes().unwrap();
+        assert_eq!(BookToBookBridge::decode(&encoded).unwrap(), bridge);
     }
 }

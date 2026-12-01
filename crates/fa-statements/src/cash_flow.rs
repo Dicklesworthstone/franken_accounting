@@ -1189,7 +1189,13 @@ fn evaluate_equity(
                 | EquityActivityKind::Distribution
                 | EquityActivityKind::OtherEquity,
                 3,
-            ) => {}
+            ) => {
+                if mov.class == EntryClass::CLOSING {
+                    return Err(input(
+                        "EntryClass::CLOSING equity movement must use EquityActivityKind::ClosingTransfer",
+                    ));
+                }
+            }
             (EquityActivityKind::PriorPeriodAdjustment, 3)
                 if separate_prior_period_adjustments
                     && matches!(
@@ -1907,6 +1913,23 @@ mod tests {
         source.equity_movements[0].credits = 1;
         source.opening_balances[0].credits = i128::MAX;
         assert!(evaluate_equity_roll_forward(&source).is_err());
+
+        // EntryClass::CLOSING on an equity account cannot be misclassified as Issuance/Distribution/OtherEquity.
+        for kind in [
+            EquityActivityKind::Issuance,
+            EquityActivityKind::Distribution,
+            EquityActivityKind::OtherEquity,
+        ] {
+            let mut source = prior_period_equity_input();
+            source.equity_movements[0].class = EntryClass::CLOSING;
+            source.equity_movements[0].kind = kind;
+            source.equity_movements[0].case_ordinal = None;
+            source.equity_movements[0].relates_to = None;
+            assert!(
+                evaluate_equity_roll_forward(&source).is_err(),
+                "Closing class must not be accepted as {kind:?}"
+            );
+        }
     }
 
     #[test]

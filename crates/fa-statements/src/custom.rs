@@ -1178,6 +1178,23 @@ pub fn apply_presentation_rounding(
     let divisor =
         i128::try_from(divisor_u128).map_err(|_| input("presentation divisor overflows i128"))?;
 
+    let def_codes: BTreeSet<&str> = definition.lines.iter().map(|l| l.code.as_str()).collect();
+    let mut seen_stmt_lines: BTreeSet<(&str, u32)> = BTreeSet::new();
+    for line in &statement.lines {
+        if !seen_stmt_lines.insert((line.code.as_str(), line.unit_id)) {
+            return Err(input(format!(
+                "statement repeats line `{}` in unit {}",
+                line.code, line.unit_id
+            )));
+        }
+        if !def_codes.contains(line.code.as_str()) {
+            return Err(input(format!(
+                "statement line `{}` in unit {} is not in the supplied definition",
+                line.code, line.unit_id
+            )));
+        }
+    }
+
     let mut units: Vec<u32> = statement.lines.iter().map(|l| l.unit_id).collect();
     units.sort_unstable();
     units.dedup();
@@ -2008,11 +2025,42 @@ mod tests {
         assert!(apply_presentation_rounding(&stmt, &bad_def, &spec).is_err());
 
         // 2. Statement line with mismatched column count refuses cleanly (no panic).
-        let mut bad_stmt = stmt;
+        let mut bad_stmt = stmt.clone();
         bad_stmt.lines[0].amounts.push(0);
         assert!(matches!(
             apply_presentation_rounding(&bad_stmt, &def, &spec),
             Err(StatementError::Input(_))
         ));
+
+        // 3. Duplicate or extraneous statement lines are refused rather than silently dropped.
+        let mut dup_stmt = stmt.clone();
+        dup_stmt.lines.push(dup_stmt.lines[0].clone());
+        assert!(matches!(
+            apply_presentation_rounding(&dup_stmt, &def, &spec),
+            Err(StatementError::Input(_))
+        ));
+        let mut extra_stmt = stmt;
+        extra_stmt.lines.push(StatementLine {
+            code: "unexpected_extra_line".into(),
+            label: "Extra".into(),
+            unit_id: 1,
+            amounts: vec![0],
+        });
+        assert!(matches!(
+            apply_presentation_rounding(&extra_stmt, &def, &spec),
+            Err(StatementError::Input(_))
+        ));
+
+        // 4. Scale-back overflow follows native i128 bounds in parity with fa-verify.
+        assert!(round_by_power_of_ten(i128::MAX, 10, RoundingLaw::AwayFromZero).is_none());
+        assert!(round_by_power_of_ten(i128::MIN, 10, RoundingLaw::AwayFromZero).is_none());
+        assert_eq!(
+            round_by_power_of_ten(i128::MIN, 10, RoundingLaw::TowardZero),
+            Some((i128::MIN / 10, 8))
+        );
+        assert_eq!(
+            round_by_power_of_ten(1, 10u128.pow(38), RoundingLaw::HalfEven),
+            Some((0, -1))
+        );
     }
 }

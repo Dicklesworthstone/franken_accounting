@@ -18,6 +18,7 @@ pub const MARKDOWN_IR_FORMAT: &[u8] = b"fa:statement-markdown-ir:v1";
 const MAX_IR_TABLES: usize = 64;
 const MAX_IR_COLS: usize = 16;
 const MAX_IR_ROWS: usize = 4096;
+const MAX_LINE_CODE_BYTES: usize = 129; // 64 (line code) + 1 ('_') + 64 (residual code)
 const MAX_CELL_BYTES: usize = 512;
 const MAX_SCALE: u8 = 38;
 
@@ -382,7 +383,7 @@ impl StatementMarkdownIr {
             let row_count = r.count(MAX_IR_ROWS, "rows")?;
             let mut rows = Vec::with_capacity(row_count);
             for _ in 0..row_count {
-                let line_code = r.str(64, "line_code")?.to_string();
+                let line_code = r.str(MAX_LINE_CODE_BYTES, "line_code")?.to_string();
                 let footing_tag = r.u8("footing")?;
                 let footing = FootingRule::from_tag(footing_tag, &r)?;
                 let cell_count = r.count(MAX_IR_COLS, "cells")?;
@@ -2045,5 +2046,11 @@ mod tests {
                 && err.to_string().contains("unit 2"),
             "unexpected error: {err}"
         );
+
+        // Residual presentation line codes (up to 64 + 1 + 64 = 129 bytes) must decode cleanly.
+        let mut long_code_ir = render_statement_ir(&restated, &def, &units[..1]).unwrap();
+        long_code_ir.tables[0].rows[0].line_code = format!("{}_{}", "a".repeat(50), "b".repeat(50));
+        let encoded = long_code_ir.canonical_bytes().unwrap();
+        assert_eq!(StatementMarkdownIr::decode(&encoded).unwrap(), long_code_ir);
     }
 }
