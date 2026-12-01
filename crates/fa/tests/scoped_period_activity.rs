@@ -1001,6 +1001,22 @@ fn scoped_period_activity_folds_visible_legs_without_disclosing_full_entry() {
         .unwrap()
         .unwrap_err();
     assert_eq!(earlier_read_err.code, "FA-REF-011");
+
+    // A pinned caller must be refused before replay validates the report or
+    // resolves its chart at an excluded frontier.
+    let head_before_replays = h.book.head(&h.cx()).unwrap();
+    let mut damaged_output = certified.certificate.clone();
+    damaged_output.output_digest[0] ^= 0xFF;
+    for certificate in [&certified.certificate, &damaged_output] {
+        let refused = h
+            .book
+            .replay_scoped_period_activity(&h.cx(), VId(49), &earlier_pin_cap, certificate, None)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refused.code, "FA-REF-011");
+        assert!(refused.message.contains("`known_at`"));
+    }
+    assert_eq!(h.book.head(&h.cx()).unwrap(), head_before_replays);
 }
 
 #[test]
