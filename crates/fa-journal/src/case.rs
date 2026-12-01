@@ -1214,6 +1214,10 @@ pub async fn open_case<V: asupersync::fs::Vfs + Clone>(
     in_case.create_vertex(vid, vec![label::RESTATEMENT_CASE], props);
     in_case.add_edge(edge_id(relation::IN_CASE, evid, vid), evid, vid, vec![]);
     txn.write(db, in_case)?;
+    if let Err(d) = fa_policy::current(&req.capability, db.frontier()?) {
+        txn.abort();
+        return Ok(Err(denial(&d)));
+    }
     match txn.commit(db, &ctx.commit()).await {
         Ok(recorded_at) => Ok(Ok(CaseRecorded {
             case: read_case(db, book, ordinal)?.ok_or_else(|| {
@@ -1225,6 +1229,9 @@ pub async fn open_case<V: asupersync::fs::Vfs + Clone>(
         })),
         Err(WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { detail, .. })) => {
             Ok(Err(fcw(&detail)))
+        }
+        Err(WriteTxnError::Write(fgdb::WriteError::CompareAndSetMismatch(_))) => {
+            Ok(Err(fcw("the case state changed concurrently")))
         }
         Err(WriteTxnError::Write(
             fgdb::WriteError::AlreadyLive { .. } | fgdb::WriteError::IdentitySpent { .. },
@@ -1389,6 +1396,10 @@ pub async fn determine_case<V: asupersync::fs::Vfs + Clone>(
     );
     batch.add_edge(edge_id(relation::IN_CASE, evid, vid), evid, vid, vec![]);
     txn.write(db, batch)?;
+    if let Err(d) = fa_policy::current(&req.capability, db.frontier()?) {
+        txn.abort();
+        return Ok(Err(denial(&d)));
+    }
     match txn.commit(db, &ctx.commit()).await {
         Ok(recorded_at) => Ok(Ok(CaseRecorded {
             case: read_case(db, book, ordinal)?
@@ -1400,6 +1411,12 @@ pub async fn determine_case<V: asupersync::fs::Vfs + Clone>(
         Err(WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { detail, .. })) => {
             Ok(Err(fcw(&detail)))
         }
+        Err(WriteTxnError::Write(fgdb::WriteError::CompareAndSetMismatch(_))) => {
+            Ok(Err(fcw("the case state changed concurrently")))
+        }
+        Err(WriteTxnError::Write(
+            fgdb::WriteError::AlreadyLive { .. } | fgdb::WriteError::IdentitySpent { .. },
+        )) => Ok(Err(fcw("this key's case record committed concurrently"))),
         Err(e) => Err(e.into()),
     }
 }
@@ -1668,6 +1685,10 @@ pub async fn rehearse_case<V: asupersync::fs::Vfs + Clone>(
     );
     batch.add_edge(edge_id(relation::IN_CASE, evid, vid), evid, vid, vec![]);
     txn.write(db, batch)?;
+    if let Err(d) = fa_policy::current(&req.capability, db.frontier()?) {
+        txn.abort();
+        return Ok(Err(denial(&d)));
+    }
     match txn.commit(db, &ctx.commit()).await {
         Ok(recorded_at) => Ok(Ok(CaseRecorded {
             case: read_case(db, book, ordinal)?
@@ -1679,6 +1700,12 @@ pub async fn rehearse_case<V: asupersync::fs::Vfs + Clone>(
         Err(WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { detail, .. })) => {
             Ok(Err(fcw(&detail)))
         }
+        Err(WriteTxnError::Write(fgdb::WriteError::CompareAndSetMismatch(_))) => {
+            Ok(Err(fcw("the case state changed concurrently")))
+        }
+        Err(WriteTxnError::Write(
+            fgdb::WriteError::AlreadyLive { .. } | fgdb::WriteError::IdentitySpent { .. },
+        )) => Ok(Err(fcw("this key's case record committed concurrently"))),
         Err(e) => Err(e.into()),
     }
 }
@@ -1946,6 +1973,10 @@ pub async fn approve_case<V: asupersync::fs::Vfs + Clone>(
     );
     batch.add_edge(edge_id(relation::IN_CASE, evid, vid), evid, vid, vec![]);
     txn.write(db, batch)?;
+    if let Err(d) = fa_policy::current(&req.capability, db.frontier()?) {
+        txn.abort();
+        return Ok(Err(denial(&d)));
+    }
     match txn.commit(db, &ctx.commit()).await {
         Ok(recorded_at) => Ok(Ok(CaseRecorded {
             case: read_case(db, book, ordinal)?
@@ -1957,6 +1988,12 @@ pub async fn approve_case<V: asupersync::fs::Vfs + Clone>(
         Err(WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { detail, .. })) => {
             Ok(Err(fcw(&detail)))
         }
+        Err(WriteTxnError::Write(fgdb::WriteError::CompareAndSetMismatch(_))) => {
+            Ok(Err(fcw("the case state changed concurrently")))
+        }
+        Err(WriteTxnError::Write(
+            fgdb::WriteError::AlreadyLive { .. } | fgdb::WriteError::IdentitySpent { .. },
+        )) => Ok(Err(fcw("this key's case record committed concurrently"))),
         Err(e) => Err(e.into()),
     }
 }
@@ -3152,6 +3189,10 @@ where
     );
     batch.add_edge(edge_id(relation::IN_CASE, evid, vid), evid, vid, vec![]);
     txn.write(db, batch)?;
+    if let Err(d) = fa_policy::current(&req.capability, db.frontier()?) {
+        txn.abort();
+        return Ok(Err(denial(&d)));
+    }
     match txn.commit(db, &ctx.commit()).await {
         Ok(recorded_at) => Ok(Ok(CaseRecorded {
             case: read_case(db, book, ordinal)?
@@ -3163,6 +3204,12 @@ where
         Err(WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { detail, .. })) => {
             Ok(Err(fcw(&detail)))
         }
+        Err(WriteTxnError::Write(fgdb::WriteError::CompareAndSetMismatch(_))) => {
+            Ok(Err(fcw("the case state changed concurrently")))
+        }
+        Err(WriteTxnError::Write(
+            fgdb::WriteError::AlreadyLive { .. } | fgdb::WriteError::IdentitySpent { .. },
+        )) => Ok(Err(fcw("this key's case record committed concurrently"))),
         Err(e) => Err(e.into()),
     }
 }
