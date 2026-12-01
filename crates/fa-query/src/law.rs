@@ -28,7 +28,7 @@
 //! since an unmatched row is null-extended, not dropped. Anything the
 //! analysis cannot prove is refused, never admitted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use crate::lex::{Kind, Lexed};
@@ -921,12 +921,32 @@ pub(crate) fn check_with_amount_aliases(
     let regions = clauses(lexed);
     let (scopes, scope_of) = scopes(lexed, &regions);
     let mut sums_amounts = false;
-    // Amount-valued aliases a RETURN or WITH item defines, with the unit
-    // pin its source carries.
+    // Amount-valued aliases in the current scope, with the unit pin their
+    // source carries. Cleared on UNION, scoped across WITH, and updated only
+    // after all items of a projection clause are analyzed against the incoming
+    // scope.
     let mut aliases: BTreeMap<String, Option<Pin>> = BTreeMap::new();
+    // Alias names that hold amounts entering RETURN or aggregated in WITH,
+    // retained for exact aggregation planning even if RETURN rebinds the name.
+    let mut aggregated_aliases: BTreeSet<String> = BTreeSet::new();
     for (n, &(start, end)) in regions.iter().enumerate() {
+        if lexed.word(start, "UNION") {
+            aliases.clear();
+            continue;
+        }
         let facts = &scopes[scope_of[n]];
-        let projection = lexed.word(start, "RETURN") || lexed.word(start, "WITH");
+        let is_return = lexed.word(start, "RETURN");
+        let is_with = lexed.word(start, "WITH");
+        let projection = is_return || is_with;
+        if is_return {
+            aggregated_aliases.extend(aliases.keys().cloned());
+        }
+        let mut out_aliases = if is_return {
+            aliases.clone()
+        } else {
+            BTreeMap::new()
+        };
+        let mut with_removed: BTreeSet<String> = BTreeSet::new();
         let pattern = lexed.word(start, "MATCH") || lexed.word(start, "OPTIONAL");
         if pattern {
             for node in nodes(lexed, start, end) {
@@ -959,6 +979,11 @@ pub(crate) fn check_with_amount_aliases(
         }
         let mut clause_pins: Vec<(usize, Option<Pin>)> = Vec::new();
         for item in &items {
+            let expr_start = if projection && lexed.word(item.start, "DISTINCT") {
+                item.start + 1
+            } else {
+                item.start
+            };
             let expression_end = if item.len() >= 3
                 && lexed.word(item.end - 2, "AS")
                 && lexed.kind(item.end - 1) == Some(Kind::Word)
@@ -967,6 +992,14 @@ pub(crate) fn check_with_amount_aliases(
             } else {
                 item.end
             };
+            if is_with && expression_end == expr_start + 1 && lexed.punct(expr_start, '*') {
+                for (name, pin) in &aliases {
+                    if !with_removed.contains(name) {
+                        out_aliases.insert(name.clone(), pin.clone());
+                    }
+                }
+                continue;
+            }
             if item.clone().any(|k| {
                 lexed.punct(k, '.')
                     && lexed.punct(k + 1, '*')
@@ -975,16 +1008,16 @@ pub(crate) fn check_with_amount_aliases(
                 // A complete raw RETURN n{.*} only renders properties. Keep
                 // a named result conservative so a later ORDER BY row.field
                 // cannot use it as an untyped amount carrier.
-                if lexed.word(start, "RETURN")
-                    && expression_end == item.start + 5
-                    && lexed.kind(item.start) == Some(Kind::Word)
-                    && lexed.punct(item.start + 1, '{')
-                    && lexed.punct(item.start + 2, '.')
-                    && lexed.punct(item.start + 3, '*')
-                    && lexed.punct(item.start + 4, '}')
+                if is_return
+                    && expression_end == expr_start + 5
+                    && lexed.kind(expr_start) == Some(Kind::Word)
+                    && lexed.punct(expr_start + 1, '{')
+                    && lexed.punct(expr_start + 2, '.')
+                    && lexed.punct(expr_start + 3, '*')
+                    && lexed.punct(expr_start + 4, '}')
                 {
                     if expression_end < item.end {
-                        aliases.insert(lexed.str(item.end - 1).to_string(), None);
+                        out_aliases.insert(lexed.str(item.end - 1).to_string(), None);
                     }
                     continue;
                 }
@@ -1074,7 +1107,10 @@ pub(crate) fn check_with_amount_aliases(
                     }
                     // `WITH l.amount AS x ... MAX(x)` aggregates an amount
                     // as `MAX(l.amount)` does.
-                    sums_amounts |= aggregated(lexed, k);
+                    if aggregated(lexed, k) {
+                        sums_amounts = true;
+                        aggregated_aliases.insert(name.to_string());
+                    }
                     references.push(Reference {
                         var: None,
                         pin: pin.clone(),
@@ -1086,12 +1122,10 @@ pub(crate) fn check_with_amount_aliases(
             if references.is_empty() {
                 // Rebinding an amount alias to a count or another scalar
                 // ends the old provenance; do not retain a stale unit pin.
-                if projection
-                    && item.len() >= 3
-                    && lexed.word(item.end - 2, "AS")
-                    && lexed.kind(item.end - 1) == Some(Kind::Word)
-                {
-                    aliases.remove(lexed.str(item.end - 1));
+                if projection && expression_end < item.end {
+                    let alias = lexed.str(item.end - 1);
+                    out_aliases.remove(alias);
+                    with_removed.insert(alias.to_string());
                 }
                 continue;
             }
@@ -1113,13 +1147,13 @@ pub(crate) fn check_with_amount_aliases(
             // arbitrary container, map comparison or alias named IN does not.
             let scalar_membership = !has_map
                 && !word_predicates.is_empty()
-                && scalar_projection(lexed, item.start, expression_end)
+                && scalar_projection(lexed, expr_start, expression_end)
                 && references.iter().all(|r| {
                     word_predicates
                         .iter()
                         .any(|p| p.complete && p.span.start <= r.start && r.end <= p.span.end)
                 });
-            if lexed.word(start, "WITH") && (has_map || has_list) && !scalar_membership {
+            if is_with && (has_map || has_list) && !scalar_membership {
                 return Err(refused(
                     lexed,
                     references[0].start,
@@ -1246,19 +1280,29 @@ pub(crate) fn check_with_amount_aliases(
                     clause_pins.push((r.start, r.pin.clone()));
                 }
             }
-            if projection
-                && item.len() >= 2
-                && lexed.word(item.end - 2, "AS")
-                && lexed.kind(item.end - 1) == Some(Kind::Word)
-            {
+            if projection && expression_end < item.end {
                 // Two or more bindings in one item were proved pinned alike.
                 let alias = lexed.str(item.end - 1).to_string();
-                if scalar_projection(lexed, item.start, item.end - 2) {
-                    aliases.remove(&alias);
+                if scalar_projection(lexed, expr_start, expression_end) {
+                    out_aliases.remove(&alias);
+                    with_removed.insert(alias);
                 } else {
-                    aliases.insert(alias, distinct[0].pin.clone());
+                    with_removed.remove(&alias);
+                    out_aliases.insert(alias, distinct[0].pin.clone());
+                }
+            } else if is_with
+                && expression_end == expr_start + 1
+                && lexed.kind(expr_start) == Some(Kind::Word)
+            {
+                let name = lexed.str(expr_start);
+                if let Some(pin) = aliases.get(name) {
+                    with_removed.remove(name);
+                    out_aliases.insert(name.to_string(), pin.clone());
                 }
             }
+        }
+        if projection {
+            aliases = out_aliases;
         }
         if let Some((first, pin)) = clause_pins.first()
             && clause_pins.iter().any(|(_, other)| other != pin)
@@ -1273,6 +1317,6 @@ pub(crate) fn check_with_amount_aliases(
     }
     Ok(Amounts {
         aggregated: sums_amounts,
-        aliases: aliases.into_keys().collect(),
+        aliases: aggregated_aliases.into_iter().collect(),
     })
 }
