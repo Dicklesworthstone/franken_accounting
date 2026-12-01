@@ -845,3 +845,97 @@ fn chart_rule_role_must_admit_its_type() {
         "{errs:?}"
     );
 }
+
+#[test]
+fn extreme_exponents_dates_and_domain_violations_return_errors_not_panics() {
+    let min_i128 = i128::MIN.to_string();
+    let max_i128 = i128::MAX.to_string();
+    let max_i64 = i64::MAX.to_string();
+
+    // scale: unchecked negation of precision == i128::MIN or exponent overflow
+    assert_eq!(
+        eval("scale", &[("k", "0"), ("precision", &min_i128)], &["1"]),
+        Err(DeriveError::Overflow)
+    );
+    assert_eq!(
+        eval("scale", &[("k", &max_i128), ("precision", &min_i128)], &["1"]),
+        Err(DeriveError::Overflow)
+    );
+    assert_eq!(
+        eval("scale", &[("k", &min_i128), ("precision", "0")], &["1"]),
+        Err(DeriveError::Overflow)
+    );
+
+    // round_residue: power + scale overflow
+    assert_eq!(
+        eval("round_residue", &[("power", &max_i128), ("unit", "USD")], &["100"]),
+        Err(DeriveError::Overflow)
+    );
+
+    // date_offset and day_in_period: checked calendar bounds
+    assert_eq!(
+        eval("date_offset", &[("days", &max_i64)], &["2001-08-22"]),
+        Err(DeriveError::Overflow)
+    );
+    assert_eq!(
+        eval(
+            "day_in_period",
+            &[("day", "--04-20"), ("after_days", &max_i64)],
+            &["2001Q1"]
+        ),
+        Err(DeriveError::Overflow)
+    );
+
+    // round_density_z2: impossible domain (big_x > big_n or negative counts) is refused,
+    // never falsely flagged.
+    assert!(matches!(
+        eval(
+            "round_density_z2",
+            &[("min_legs", "1"), ("z_squared", "9")],
+            &["1", "1", "5", "2"]
+        ),
+        Err(DeriveError::BadParam(_))
+    ));
+    assert!(matches!(
+        eval(
+            "round_density_z2",
+            &[("min_legs", "1"), ("z_squared", "9")],
+            &["-1", "1", "1", "2"]
+        ),
+        Err(DeriveError::BadParam(_))
+    ));
+    assert_eq!(
+        eval(
+            "round_density_z2",
+            &[("min_legs", "0"), ("z_squared", "9")],
+            &["0", "0", "0", "0"]
+        ),
+        Ok("untested".into())
+    );
+
+    // benford_mad: negative counts refused; zero population with min_population=0 is untested
+    // instead of dividing by zero; overflowing bands return Overflow.
+    assert!(matches!(
+        benford_mad(&[-1, 1, 0, 0, 0, 0, 0, 0, 0], &BENFORD_1E9, 0, [6, 12, 15]),
+        Err(DeriveError::BadParam(_))
+    ));
+    assert_eq!(
+        benford_mad(&[0; 9], &BENFORD_1E9, 0, [6, 12, 15]),
+        Ok("untested population=0".into())
+    );
+    assert_eq!(
+        benford_mad(
+            &[600, 0, 0, 0, 0, 0, 0, 0, 0],
+            &BENFORD_1E9,
+            10,
+            [i128::MAX, 12, 15]
+        ),
+        Err(DeriveError::Overflow)
+    );
+
+    // check_benford_table: overflow returns Err(i128::MAX) instead of panicking.
+    assert_eq!(
+        check_benford_table(&[i128::MAX, 1, 0, 0, 0, 0, 0, 0, 0]),
+        Err(i128::MAX)
+    );
+}

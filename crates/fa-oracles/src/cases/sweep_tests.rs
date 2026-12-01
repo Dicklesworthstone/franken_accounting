@@ -441,3 +441,61 @@ fn allocation_cells_are_planned_on_the_allocation_entry() {
         "only the two Open cells are the record's"
     );
 }
+
+#[test]
+fn cf_adding_period_state_on_unbranched_parent_uses_changed_state() {
+    let mut case =
+        crate::cases::load(&crate::cases::embedded::WORLDCOM.case_files()).expect("worldcom loads");
+    let set = case.expectations.as_mut().expect("expectations");
+    // W-P-01 on F6a branches approval and evidence only (not period_state_at_commit),
+    // and its book state for F6a is Open. Retarget its CF to add period_state_at_commit = Closed.
+    let cf = set
+        .expectations
+        .iter_mut()
+        .find(|e| e.id == "W-P-01-CF-01")
+        .expect("W-P-01-CF-01");
+    cf.fields.map.insert(
+        "changed_attribute".into(),
+        crate::cases::expect::Field::Str("period_state_at_commit".into()),
+    );
+    cf.fields.map.insert(
+        "changed_value".into(),
+        crate::cases::expect::Field::Str("Closed".into()),
+    );
+
+    let set = case.expectations.as_ref().expect("expectations");
+    let e = set.get("W-P-01").expect("W-P-01");
+    let t = set
+        .targets_of("W-P-01")
+        .find(|t| t.fact == "F6a")
+        .expect("F6a");
+    let table = enumerate(&case, e, t).expect("F6a's table");
+    assert!(
+        !table
+            .attrs
+            .contains(&BranchAttribute::PeriodStateAtCommit),
+        "parent table must not branch period_state_at_commit"
+    );
+
+    let plan = sweep_plan(&case, "native", &[table]).expect("a plan");
+    let group = plan
+        .groups
+        .iter()
+        .find(|g| g.intent == "F6a")
+        .expect("F6a's group");
+    let cf_cell = group
+        .cells
+        .iter()
+        .find(|c| c.expectation == "W-P-01-CF-01")
+        .expect("CF cell");
+    assert_eq!(
+        cf_cell.attrs.last(),
+        Some(&BranchAttribute::PeriodStateAtCommit)
+    );
+    assert_eq!(cf_cell.key.last().map(String::as_str), Some("Closed"));
+    assert_eq!(
+        cf_cell.state,
+        PeriodState::Closed,
+        "CF-added period_state_at_commit must override the book's default Open state"
+    );
+}

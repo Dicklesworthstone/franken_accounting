@@ -386,8 +386,7 @@ pub fn sweep_plan(
             }) else {
                 continue;
             };
-            let state = match table
-                .attrs
+            let state = match attrs
                 .iter()
                 .position(|a| a.as_str() == "period_state_at_commit")
             {

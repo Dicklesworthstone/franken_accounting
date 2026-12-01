@@ -497,7 +497,9 @@ impl Rules {
                 let day = Day::parse(&inputs[0])
                     .ok_or_else(|| bad(format!("`{}` is not a valid date", inputs[0])))?;
                 let days = i64::try_from(int("days", 0)?).map_err(|_| DeriveError::Overflow)?;
-                Ok(day.add_days(days).to_string())
+                day.checked_add_days(days)
+                    .ok_or(DeriveError::Overflow)
+                    .map(|d| d.to_string())
             }
             "remainder" => {
                 let mut rest = integer(&inputs[0])?;
@@ -512,7 +514,10 @@ impl Rules {
             "legacy_tb_from_chunks" => legacy_tb(inputs, &text("periods")),
             "round_residue" => {
                 let scale = self.scale_of(&text("unit"))?;
-                let modulus = pow10(int("power", 0)? + i128::from(scale))?;
+                let exponent = int("power", 0)?
+                    .checked_add(i128::from(scale))
+                    .ok_or(DeriveError::Overflow)?;
+                let modulus = pow10(exponent)?;
                 Ok(integer(&inputs[0])?.rem_euclid(modulus).to_string())
             }
             "weekday_of" => Day::parse(&inputs[0])
@@ -521,12 +526,12 @@ impl Rules {
             "same_leg_multiset_same_day" | "same_leg_multiset_within" => {
                 let a = Entry::parse(&inputs[0])?;
                 let b = Entry::parse(&inputs[1])?;
-                let gap = (a.day.to_days() - b.day.to_days()).abs();
+                let gap = i128::from(a.day.to_days().abs_diff(b.day.to_days()));
                 let same = a.legs == b.legs;
                 let verdict = if id == "same_leg_multiset_same_day" {
                     same && gap == 0
                 } else {
-                    same && gap > 0 && i128::from(gap) <= int("window_days", 30)?
+                    same && gap > 0 && gap <= int("window_days", 30)?
                 };
                 Ok(verdict.to_string())
             }
@@ -711,21 +716,29 @@ impl Rules {
                 .map_or(Ok(0), |v| v.parse().map_err(|_| bad("`k` is an integer")))?,
         };
         let target_scale = if unitless {
-            -params.get("precision").map_or(Ok(0), |v| {
-                v.parse::<i128>()
-                    .map_err(|_| bad("`precision` is an integer"))
-            })?
+            params
+                .get("precision")
+                .map_or(Ok(0), |v| {
+                    v.parse::<i128>()
+                        .map_err(|_| bad("`precision` is an integer"))
+                })?
+                .checked_neg()
+                .ok_or(DeriveError::Overflow)?
         } else {
             i128::from(self.scale_of(&unit)?)
         };
-        let exponent = k + target_scale - i128::from(frac_digits);
+        let exponent = k
+            .checked_add(target_scale)
+            .and_then(|e| e.checked_sub(i128::from(frac_digits)))
+            .ok_or(DeriveError::Overflow)?;
         if exponent >= 0 {
             number
                 .checked_mul(pow10(exponent)?)
                 .ok_or(DeriveError::Overflow)
                 .map(|v| v.to_string())
         } else {
-            let divisor = pow10(-exponent)?;
+            let neg_exp = exponent.checked_neg().ok_or(DeriveError::Overflow)?;
+            let divisor = pow10(neg_exp)?;
             if number % divisor != 0 {
                 return Err(bad(format!(
                     "`{literal}` is finer than its target scale; a scale result is never rounded"
@@ -1309,7 +1322,8 @@ fn day_in_period(month_day: &str, period: &str, after_days: i128) -> Result<Stri
     }
     let last = span
         .last
-        .add_days(i64::try_from(after_days).map_err(|_| DeriveError::Overflow)?);
+        .checked_add_days(i64::try_from(after_days).map_err(|_| DeriveError::Overflow)?)
+        .ok_or(DeriveError::Overflow)?;
     let found: Vec<Day> = (span.first.year..=last.year)
         .filter_map(|y| Day::parse(&format!("{y:04}-{m:02}-{d:02}")))
         .filter(|day| span.first <= *day && *day <= last)
@@ -1576,7 +1590,20 @@ fn round_density(
     min_legs: i128,
     z_squared: i128,
 ) -> Result<String, DeriveError> {
-    if n < min_legs {
+    if x < 0
+        || n < 0
+        || big_x < 0
+        || big_n < 0
+        || x > n
+        || big_x > big_n
+        || n > big_n
+        || z_squared < 0
+    {
+        return Err(bad(
+            "round_density_z2 counts must satisfy 0 <= x <= n <= N, 0 <= X <= N, and z_squared >= 0",
+        ));
+    }
+    if n < min_legs || big_n == 0 {
         return Ok("untested".into());
     }
     let mul = |a: i128, b: i128| a.checked_mul(b).ok_or(DeriveError::Overflow);
@@ -1606,35 +1633,43 @@ fn round_density(
 ///
 /// # Errors
 ///
-/// `Overflow`.
+/// `Overflow`, or `BadParam` when a digit count is negative.
 pub fn benford_mad(
     counts: &[i128; 9],
     table: &[i128; 9],
     min_population: i128,
     bands: [i128; 3],
 ) -> Result<String, DeriveError> {
+    if counts.iter().any(|c| *c < 0) {
+        return Err(bad("benford counts must be non-negative"));
+    }
     let total: i128 = counts
         .iter()
         .try_fold(0i128, |a, c| a.checked_add(*c))
         .ok_or(DeriveError::Overflow)?;
-    if total < min_population {
+    if total == 0 || total < min_population {
         return Ok(format!("untested population={total}"));
     }
     let mut sum: i128 = 0;
     for (c, p) in counts.iter().zip(table) {
         let observed = c.checked_mul(1_000_000_000).ok_or(DeriveError::Overflow)?;
         let expected = total.checked_mul(*p).ok_or(DeriveError::Overflow)?;
-        sum = sum
-            .checked_add(
-                observed
-                    .checked_sub(expected)
-                    .ok_or(DeriveError::Overflow)?
-                    .abs(),
-            )
+        let diff = observed
+            .checked_sub(expected)
+            .and_then(i128::checked_abs)
             .ok_or(DeriveError::Overflow)?;
+        sum = sum.checked_add(diff).ok_or(DeriveError::Overflow)?;
     }
     let mad = sum / total.checked_mul(9).ok_or(DeriveError::Overflow)?;
-    let [close, acceptable, marginal] = bands.map(|b| b * 1_000_000);
+    let close = bands[0]
+        .checked_mul(1_000_000)
+        .ok_or(DeriveError::Overflow)?;
+    let acceptable = bands[1]
+        .checked_mul(1_000_000)
+        .ok_or(DeriveError::Overflow)?;
+    let marginal = bands[2]
+        .checked_mul(1_000_000)
+        .ok_or(DeriveError::Overflow)?;
     let band = if mad <= close {
         "close"
     } else if mad <= acceptable {
@@ -1651,9 +1686,12 @@ pub fn benford_mad(
 ///
 /// # Errors
 ///
-/// The sum it reaches instead.
+/// The sum it reaches instead (or `i128::MAX` on overflow).
 pub fn check_benford_table(table: &[i128; 9]) -> Result<(), i128> {
-    let sum: i128 = table.iter().sum();
+    let sum = table
+        .iter()
+        .try_fold(0i128, |a, b| a.checked_add(*b))
+        .ok_or(i128::MAX)?;
     if sum == 1_000_000_000 {
         Ok(())
     } else {

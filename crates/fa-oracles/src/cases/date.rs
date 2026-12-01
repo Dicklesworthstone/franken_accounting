@@ -100,6 +100,30 @@ impl Day {
         Self::from_days(self.to_days() + days)
     }
 
+    /// Checked calendar addition within the 4-digit `YYYY-MM-DD` range (`0000-01-01`..=`9999-12-31`).
+    #[must_use]
+    pub const fn checked_add_days(self, days: i64) -> Option<Self> {
+        const MIN_DAYS: i64 = Day {
+            year: 0,
+            month: 1,
+            day: 1,
+        }
+        .to_days();
+        const MAX_DAYS: i64 = Day {
+            year: 9999,
+            month: 12,
+            day: 31,
+        }
+        .to_days();
+        let Some(sum) = self.to_days().checked_add(days) else {
+            return None;
+        };
+        if sum < MIN_DAYS || sum > MAX_DAYS {
+            return None;
+        }
+        Some(Self::from_days(sum))
+    }
+
     /// The weekday, 0 = Monday … 6 = Sunday.
     #[must_use]
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -192,5 +216,22 @@ mod tests {
                 (Day::from_days(n).weekday_index() + 1) % 7
             );
         }
+    }
+
+    #[test]
+    fn checked_add_days_guards_overflow_and_four_digit_year_bounds() {
+        let max_day = Day::parse("9999-12-31").expect("max day");
+        let min_day = Day::parse("0000-01-01").expect("min day");
+        assert_eq!(max_day.checked_add_days(0), Some(max_day));
+        assert_eq!(max_day.checked_add_days(1), None);
+        assert_eq!(min_day.checked_add_days(0), Some(min_day));
+        assert_eq!(min_day.checked_add_days(-1), None);
+        let mid = Day::parse("2001-08-22").expect("mid");
+        assert_eq!(mid.checked_add_days(i64::MAX), None);
+        assert_eq!(mid.checked_add_days(i64::MIN), None);
+        assert_eq!(
+            mid.checked_add_days(3).map(|d| d.to_string()).as_deref(),
+            Some("2001-08-25")
+        );
     }
 }
