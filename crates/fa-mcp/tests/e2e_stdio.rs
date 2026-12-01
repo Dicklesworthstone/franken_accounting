@@ -6354,6 +6354,22 @@ fn scoped_agent_draft_and_human_promotion_roundtrip() {
     let (is_error, text, _) = call_tool(
         &mut mcp,
         "fa_draft_manage",
+        json!({"action": "show", "name": draft_name}),
+    );
+    assert!(is_error, "the confined draft has yet to be opened: {text}");
+    let missing = structured_error(&text);
+    assert_eq!(missing["refusal_id"], "FA-REF-157");
+    let calls = missing["suggested_tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1, "{missing}");
+    assert_eq!(calls[0]["tool"], "fa_draft_manage");
+    assert_eq!(
+        calls[0]["arguments"],
+        json!({"action": "new", "name": draft_name})
+    );
+
+    let (is_error, text, _) = call_tool(
+        &mut mcp,
+        "fa_draft_manage",
         json!({"action": "new", "name": draft_name}),
     );
     assert!(
@@ -6517,4 +6533,40 @@ fn scoped_agent_draft_and_human_promotion_roundtrip() {
     ]))
     .unwrap();
     assert_eq!(promoted["entries"], json!([planned_entry]));
+
+    let mut mcp = Mcp::start_with(
+        &book,
+        &["--cluster", "fa.draft", "--token", &agent_token_str],
+    );
+    mcp.discover();
+    let (is_error, text, _) = call_tool(
+        &mut mcp,
+        "fa_post_post",
+        json!({
+            "draft": draft_name,
+            "evidence": [evidence],
+            "intent": {
+                "class": "Original",
+                "effective_date": "2026-03-15",
+                "description": "Revenue after draft promotion",
+                "idempotency_key": "mcp-sale-after-promotion",
+                "legs": [
+                    {"side": "debit", "account": "1000", "amount": "1.00 USD"},
+                    {"side": "credit", "account": "4000", "amount": "1.00 USD"}
+                ]
+            }
+        }),
+    );
+    assert!(is_error, "a promoted draft is closed: {text}");
+    let refusal = structured_error(&text);
+    assert_eq!(refusal["refusal_id"], "FA-REF-158");
+    assert!(
+        refusal["fix_hint"]
+            .as_str()
+            .unwrap()
+            .contains("obtain a capability for a new draft"),
+        "{refusal}"
+    );
+    assert_eq!(refusal["suggested_tool_calls"], json!([]), "{refusal}");
+    assert_eq!(mcp.finish(), 0);
 }
