@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use crate::lex::{Kind, Lexed};
-use crate::{Law, Refusal, clause_word};
+use crate::{Law, Refusal, clause_word, is_name_position};
 
 /// The properties that hold an amount, in any label.
 pub(crate) const AMOUNTS: &[&str] = &[
@@ -409,21 +409,48 @@ impl Facts {
 
     /// A `WHERE` at tokens `[start, end)`: the unit keys its top-level
     /// equality conjuncts fix, when it has no root `OR`.
+    /// `AND` inside a `CASE ... END` expression or a `BETWEEN ... AND ...`
+    /// predicate is never a top-level `WHERE` conjunct.
     fn where_pins(&mut self, lexed: &Lexed<'_>, start: usize, end: usize) {
         let body = start + 1..end;
-        if body
-            .clone()
-            .any(|k| lexed.root(k) && (lexed.word(k, "OR") || lexed.word(k, "XOR")))
-        {
-            return;
-        }
         let mut conjuncts = Vec::new();
         let mut from = body.start;
+        let mut case_depth = 0usize;
+        let mut expect_between_and = false;
         for k in body.clone() {
-            if lexed.root(k) && lexed.word(k, "AND") {
-                conjuncts.push(from..k);
-                from = k + 1;
+            if !lexed.root(k) || is_name_position(lexed, k) {
+                continue;
             }
+            if lexed.word(k, "CASE") {
+                case_depth += 1;
+                continue;
+            }
+            if lexed.word(k, "END") {
+                if case_depth == 0 {
+                    return;
+                }
+                case_depth -= 1;
+                continue;
+            }
+            if case_depth > 0 {
+                continue;
+            }
+            if lexed.word(k, "OR") || lexed.word(k, "XOR") {
+                return;
+            }
+            if lexed.word(k, "BETWEEN") {
+                expect_between_and = true;
+            } else if lexed.word(k, "AND") {
+                if expect_between_and {
+                    expect_between_and = false;
+                } else {
+                    conjuncts.push(from..k);
+                    from = k + 1;
+                }
+            }
+        }
+        if case_depth != 0 {
+            return;
         }
         conjuncts.push(from..body.end);
         for c in conjuncts {

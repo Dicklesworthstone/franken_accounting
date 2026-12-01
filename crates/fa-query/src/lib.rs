@@ -1116,8 +1116,17 @@ pub(crate) const CLAUSES: &[&str] = &[
     "CALL", "YIELD",
 ];
 
+/// A word immediately following `.`, `:` or an alias `AS` (not a property `.as`)
+/// is a property, label, or alias name, never a root clause keyword.
+pub(crate) fn is_name_position(lexed: &Lexed<'_>, i: usize) -> bool {
+    i > 0
+        && (lexed.punct(i - 1, '.')
+            || lexed.punct(i - 1, ':')
+            || (lexed.word(i - 1, "AS") && !(i >= 2 && lexed.punct(i - 2, '.'))))
+}
+
 pub(crate) fn clause_word(lexed: &Lexed<'_>, i: usize) -> bool {
-    lexed.root(i) && CLAUSES.iter().any(|c| lexed.word(i, c))
+    lexed.root(i) && !is_name_position(lexed, i) && CLAUSES.iter().any(|c| lexed.word(i, c))
 }
 
 fn native(lexed: &Lexed<'_>, selectors: &Selectors) -> Result<Native, Refusal> {
@@ -1132,12 +1141,12 @@ fn native(lexed: &Lexed<'_>, selectors: &Selectors) -> Result<Native, Refusal> {
             "MATCH (l:Leg)-[:POSTS_TO]->(a:Account) RETURN a.code, COUNT(*) AS legs",
         ));
     }
-    if let Some(call) = (1..lexed.tokens.len()).find(|&i| lexed.root(i) && lexed.word(i, "CALL")) {
+    if let Some(call) = (1..lexed.tokens.len()).find(|&i| clause_word(lexed, i) && lexed.word(i, "CALL")) {
         return pipeline::compile(lexed, selectors, call);
     }
     let tail = (1..lexed.tokens.len())
         .find(|&i| {
-            lexed.root(i)
+            clause_word(lexed, i)
                 && ["WHERE", "OPTIONAL", "WITH", "RETURN"]
                     .iter()
                     .any(|w| lexed.word(i, w))
@@ -1164,7 +1173,7 @@ fn native(lexed: &Lexed<'_>, selectors: &Selectors) -> Result<Native, Refusal> {
     let mut rest = squeezed(lexed.text, tail_at, cut, spans);
     let mut filters = Vec::new();
     if selectors.period.is_some() || selectors.effective.is_some() {
-        if (0..lexed.tokens.len()).any(|i| lexed.root(i) && lexed.word(i, "UNION")) {
+        if (0..lexed.tokens.len()).any(|i| clause_word(lexed, i) && lexed.word(i, "UNION")) {
             return Err(Refusal::new(
                 Law::Profile,
                 0,

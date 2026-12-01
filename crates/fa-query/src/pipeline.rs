@@ -128,7 +128,9 @@ pub(crate) fn compile(
     for i in after..lexed.tokens.len() {
         // A nested graph read after the fold would need a separate reach and
         // binding analysis. Keep this continuation purely row relational.
-        if lexed.word(i, "MATCH") || lexed.word(i, "CALL") || lexed.word(i, "EXISTS") {
+        if !crate::is_name_position(lexed, i)
+            && (lexed.word(i, "MATCH") || lexed.word(i, "CALL") || lexed.word(i, "EXISTS"))
+        {
             return Err(refused(
                 lexed,
                 i,
@@ -307,11 +309,37 @@ fn carry(
     let mut rewritten = String::new();
     let mut copied = 0;
     let mut i = 0;
+    let mut in_order_by = false;
     while i < lexed.tokens.len() {
+        if clause_word(&lexed, i) {
+            in_order_by = lexed.word(i, "ORDER");
+            i += 1;
+            continue;
+        }
         let name = lexed.str(i);
+        let order_keyword = in_order_by
+            && lexed.root(i)
+            && !lexed.punct(i + 1, '.')
+            && ((i > 0 && lexed.word(i - 1, "ORDER") && lexed.word(i, "BY"))
+                || ((lexed.word(i, "DESC")
+                    || lexed.word(i, "DESCENDING")
+                    || lexed.word(i, "ASC")
+                    || lexed.word(i, "ASCENDING"))
+                    && i > 0
+                    && !lexed.punct(i - 1, ',')
+                    && !lexed.word(i - 1, "BY")
+                    && (i + 1 == lexed.tokens.len()
+                        || lexed.punct(i + 1, ',')
+                        || clause_word(&lexed, i + 1))));
+        let keyword_pos = order_keyword
+            || (i > 0 && lexed.word(i - 1, "RETURN") && lexed.word(i, "DISTINCT"))
+            || (lexed.word(i, "AS")
+                && !lexed.punct(i + 1, '.')
+                && lexed.kind(i + 1) == Some(Kind::Word));
         if lexed.kind(i) != Some(Kind::Word)
             || !bindings.contains(name)
-            || i > 0 && (lexed.punct(i - 1, '.') || lexed.word(i - 1, "AS"))
+            || crate::is_name_position(&lexed, i)
+            || keyword_pos
             || lexed.punct(i + 1, ':')
             || lexed.punct(i + 1, '(')
         {

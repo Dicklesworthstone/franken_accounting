@@ -1718,3 +1718,58 @@ fn amount_aliases_are_scoped_across_with_union_and_same_clause_rebind() {
     let r = refused("MATCH (l:Leg {unit_id: 1}) WITH l.amount AS x WITH SUM(x) AS total RETURN total");
     assert_eq!(r.law, Law::Profile, "{r:?}");
 }
+
+#[test]
+fn clause_words_in_names_and_case_where_cannot_bypass_amount_law() {
+    // Regression: a property named like a clause keyword (order, limit, match)
+    // must NOT split WHERE before a trailing OR, and an AND inside CASE..END or
+    // BETWEEN..AND must NOT synthesize a top-level unit pin.
+    for bypass in [
+        "MATCH (l:Leg)-[:IN_UNIT]->(u:Unit) WHERE u.code = 'USD' AND l.order = 1 OR u.code = 'EUR' RETURN SUM(l.amount)",
+        "MATCH (l:Leg)-[:IN_UNIT]->(u:Unit) WHERE u.code = 'USD' AND u.limit IS NULL OR u.code = 'EUR' RETURN SUM(l.amount)",
+        "MATCH (l:Leg)-[:IN_UNIT]->(u:Unit) WHERE CASE WHEN l.side = 'Debit' AND u.code = 'USD' AND l.side = 'Credit' THEN true ELSE true END RETURN SUM(l.amount)",
+        "MATCH (l:Leg)-[:IN_UNIT]->(u:Unit) WHERE l.day BETWEEN 1 AND u.code = 'USD' RETURN SUM(l.amount)",
+    ] {
+        let r = refused(bypass);
+        assert_eq!(r.law, Law::Amount, "{bypass}: {r:?}");
+    }
+
+    // Positive controls: genuine top-level unit pins alongside CASE, BETWEEN,
+    // and clause-named properties/aliases remain valid and keep exact syntax.
+    let (_, n) = native(
+        "MATCH (l:Leg)-[:IN_UNIT]->(u:Unit) WHERE u.code = 'USD' AND l.order = 1 RETURN u.code AS unit, SUM(l.amount) AS limit",
+    );
+    let plan = n.aggregation().expect("exact aggregation plan");
+    assert_eq!(plan.columns[1].name, "limit");
+
+    let (_, n) = native(
+        "MATCH (l:Leg)-[:IN_UNIT]->(u:Unit) WHERE u.code = 'USD' AND CASE WHEN l.side = 'Debit' THEN true ELSE false END RETURN SUM(l.amount) AS total",
+    );
+    assert!(n.aggregation().is_some());
+
+    let (_, n) = native(
+        "MATCH (l:Leg)-[:IN_UNIT]->(u:Unit) WHERE l.day BETWEEN 1 AND 31 AND u.code = 'USD' RETURN SUM(l.amount) AS total",
+    );
+    assert!(n.aggregation().is_some());
+
+    let (_, n) = native(
+        "MATCH (l:Leg) WHERE l.order = 1 RETURN l.union, l.call AS return FOR PERIOD 'FY2026-P03'",
+    );
+    assert!(
+        n.statement(5)
+            .ends_with("WHERE __fa_period.code = 'FY2026-P03' AND (l.order = 1) RETURN l.union, l.call AS return"),
+        "{}",
+        n.statement(5)
+    );
+
+    // Pipeline carry preserves ORDER BY direction keywords even when a MATCH
+    // variable is named `desc`, and allows property accesses named `exists`.
+    let (_, n) = native(
+        "MATCH (l:Leg)-[:POSTS_TO]->(desc:Account) CALL fa.open_amount(l) YIELD open, age_days RETURN desc.code, desc.exists, age_days ORDER BY age_days desc EFFECTIVE AT '2026-03-31'",
+    );
+    let cont = n.open_amount().expect("open_amount").statement(5);
+    assert!(
+        cont.contains("ORDER BY age_days desc"),
+        "expected sort direction preserved, got: {cont}"
+    );
+}

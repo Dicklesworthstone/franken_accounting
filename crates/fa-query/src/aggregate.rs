@@ -106,7 +106,7 @@ pub(crate) fn plan_with_amount_aliases(
     amounts: &[&str],
 ) -> Result<(usize, String, Aggregation), Refusal> {
     let returns: Vec<usize> = (0..lexed.tokens.len())
-        .filter(|&i| lexed.root(i) && lexed.word(i, "RETURN"))
+        .filter(|&i| clause_word(lexed, i) && lexed.word(i, "RETURN"))
         .collect();
     let [r] = returns.as_slice() else {
         return Err(refused(
