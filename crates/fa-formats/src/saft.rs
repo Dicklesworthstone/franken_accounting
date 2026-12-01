@@ -197,7 +197,7 @@ pub fn write_saft_xml(journal: &FormatJournal) -> Result<String, FormatError> {
 /// coordinate certificate.
 pub fn read_saft_xml(xml: &str, units: &UnitCatalog) -> Result<FormatJournal, FormatError> {
     let header_block = extract_first_block(FMT, xml, "Header")?;
-    let encoding = extract_all_blocks(header_block, "fa:DimensionEncoding");
+    let encoding = extract_all_blocks(FMT, header_block, "fa:DimensionEncoding")?;
     let dimensions = match encoding.as_slice() {
         [] => false,
         [value] if *value == DIMENSION_ENCODING => true,
@@ -306,7 +306,7 @@ pub fn read_saft_xml(xml: &str, units: &UnitCatalog) -> Result<FormatJournal, Fo
     let master_block = extract_first_block(FMT, xml, "MasterFiles")?;
     let gl_accts_block = extract_first_block(FMT, master_block, "GeneralLedgerAccounts")?;
     let mut accounts = Vec::new();
-    for acct_block in extract_all_blocks(gl_accts_block, "Account") {
+    for acct_block in extract_all_blocks(FMT, gl_accts_block, "Account")? {
         let code = xml_unescape(extract_first_block(FMT, acct_block, "AccountID")?);
         let name = xml_unescape(extract_first_block(FMT, acct_block, "AccountDescription")?);
         let account_type =
@@ -326,7 +326,7 @@ pub fn read_saft_xml(xml: &str, units: &UnitCatalog) -> Result<FormatJournal, Fo
             name,
             account_type,
             normal_side,
-            roles: extract_all_blocks(acct_block, "AccountRolesV1")
+            roles: extract_all_blocks(FMT, acct_block, "AccountRolesV1")?
                 .into_iter()
                 .flat_map(|text| text.split(',').map(xml_unescape))
                 .collect(),
@@ -334,8 +334,8 @@ pub fn read_saft_xml(xml: &str, units: &UnitCatalog) -> Result<FormatJournal, Fo
     }
 
     let mut assertions = Vec::new();
-    if let Ok(asrt_parent) = extract_first_block(FMT, master_block, "BalanceAssertions") {
-        for ab in extract_all_blocks(asrt_parent, "Assertion") {
+    if let Some(asrt_parent) = extract_optional_block(FMT, master_block, "BalanceAssertions")? {
+        for ab in extract_all_blocks(FMT, asrt_parent, "Assertion")? {
             let account_code = xml_unescape(extract_first_block(FMT, ab, "AccountID")?);
             let as_of = parse_date_iso(FMT, extract_first_block(FMT, ab, "AsOfDate")?.trim())?;
             let side = match extract_first_block(FMT, ab, "Side")?.trim() {
@@ -378,7 +378,7 @@ pub fn read_saft_xml(xml: &str, units: &UnitCatalog) -> Result<FormatJournal, Fo
             detail: "invalid NumberOfEntries".to_owned(),
         })?;
     let mut entries = Vec::new();
-    for tx_block in extract_all_blocks(gl_entries_block, "Transaction") {
+    for tx_block in extract_all_blocks(FMT, gl_entries_block, "Transaction")? {
         let entry_id = xml_unescape(extract_first_block(FMT, tx_block, "TransactionID")?);
         let effective_date = parse_date_iso(
             FMT,
@@ -399,12 +399,11 @@ pub fn read_saft_xml(xml: &str, units: &UnitCatalog) -> Result<FormatJournal, Fo
                 detail: "invalid EntryClass".to_owned(),
             })?;
         let description = xml_unescape(extract_first_block(FMT, tx_block, "Description")?);
-        let migrated_from = extract_first_block(FMT, tx_block, "MigratedFrom")
-            .ok()
-            .map(xml_unescape);
+        let migrated_from =
+            extract_optional_block(FMT, tx_block, "MigratedFrom")?.map(xml_unescape);
 
         let mut legs = Vec::new();
-        for line_block in extract_all_blocks(tx_block, "Line") {
+        for line_block in extract_all_blocks(FMT, tx_block, "Line")? {
             let account_code = xml_unescape(extract_first_block(FMT, line_block, "AccountID")?);
             let unit_code = xml_unescape(extract_first_block(FMT, line_block, "CurrencyCode")?);
             let (unit_id, unit_scale) =
@@ -414,22 +413,29 @@ pub fn read_saft_xml(xml: &str, units: &UnitCatalog) -> Result<FormatJournal, Fo
                         format: FMT,
                         unit: unit_code.clone(),
                     })?;
-            let (side, amt_str) =
-                if let Ok(dr) = extract_first_block(FMT, line_block, "DebitAmount") {
-                    (Side::Debit, dr)
-                } else if let Ok(cr) = extract_first_block(FMT, line_block, "CreditAmount") {
-                    (Side::Credit, cr)
-                } else {
+            let dr = extract_optional_block(FMT, line_block, "DebitAmount")?;
+            let cr = extract_optional_block(FMT, line_block, "CreditAmount")?;
+            let (side, amt_str) = match (dr, cr) {
+                (Some(dr), None) => (Side::Debit, dr),
+                (None, Some(cr)) => (Side::Credit, cr),
+                (Some(_), Some(_)) => {
+                    return Err(FormatError::Parse {
+                        format: FMT,
+                        detail: format!(
+                            "Line on {account_code} carries both DebitAmount and CreditAmount"
+                        ),
+                    });
+                }
+                (None, None) => {
                     return Err(FormatError::Parse {
                         format: FMT,
                         detail: format!("Line on {account_code} missing DebitAmount/CreditAmount"),
                     });
-                };
+                }
+            };
             let mantissa = parse_exact_decimal(FMT, amt_str, unit_scale)?;
-            let memo = extract_first_block(FMT, line_block, "Memo")
-                .ok()
-                .map(xml_unescape);
-            let dimension_fields = extract_all_blocks(line_block, "fa:DimensionSetV1");
+            let memo = extract_optional_block(FMT, line_block, "Memo")?.map(xml_unescape);
+            let dimension_fields = extract_all_blocks(FMT, line_block, "fa:DimensionSetV1")?;
             let dimension_set = match (dimensions, dimension_fields.as_slice()) {
                 (false, []) => Vec::new(),
                 (true, [value]) => parse_dimension_set(value)?,
@@ -551,23 +557,58 @@ pub(crate) fn extract_first_block<'a>(
             format,
             detail: format!("missing closing tag </{tag}>"),
         })?;
-    Ok(&src[start..start + end_rel])
+    let body = &src[start..start + end_rel];
+    if body.contains(&open) {
+        return Err(FormatError::Parse {
+            format,
+            detail: format!("nested opening tag <{tag}>"),
+        });
+    }
+    Ok(body)
 }
 
-pub(crate) fn extract_all_blocks<'a>(src: &'a str, tag: &str) -> Vec<&'a str> {
+fn extract_optional_block<'a>(
+    format: &'static str,
+    src: &'a str,
+    tag: &str,
+) -> Result<Option<&'a str>, FormatError> {
+    let mut blocks = extract_all_blocks(format, src, tag)?;
+    match blocks.len() {
+        0 => Ok(None),
+        1 => Ok(Some(blocks.remove(0))),
+        _ => Err(FormatError::Parse {
+            format,
+            detail: format!("duplicate tag <{tag}>"),
+        }),
+    }
+}
+
+pub(crate) fn extract_all_blocks<'a>(
+    format: &'static str,
+    src: &'a str,
+    tag: &str,
+) -> Result<Vec<&'a str>, FormatError> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let mut out = Vec::new();
     let mut rest = src;
     while let Some(s) = rest.find(&open) {
         let after_open = &rest[s + open.len()..];
-        let Some(e) = after_open.find(&close) else {
-            break;
-        };
-        out.push(&after_open[..e]);
+        let e = after_open.find(&close).ok_or_else(|| FormatError::Parse {
+            format,
+            detail: format!("unclosed tag <{tag}>"),
+        })?;
+        let body = &after_open[..e];
+        if body.contains(&open) {
+            return Err(FormatError::Parse {
+                format,
+                detail: format!("nested opening tag <{tag}>"),
+            });
+        }
+        out.push(body);
         rest = &after_open[e + close.len()..];
     }
-    out
+    Ok(out)
 }
 
 pub(crate) fn xml_escape(s: &str) -> String {
@@ -584,4 +625,138 @@ pub(crate) fn xml_unescape(s: &str) -> String {
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&amp;", "&")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fa_money::UnitId;
+    use fa_time::DateDay;
+
+    fn sample_saft() -> (FormatJournal, UnitCatalog, String) {
+        let units = UnitCatalog::embedded().unwrap();
+        let (usd, scale) = units.lookup_code("USD").unwrap();
+        let accounts = vec![
+            FormatAccount {
+                code: "1000".into(),
+                name: "Cash".into(),
+                account_type: fa_model::AccountType(1),
+                normal_side: Side::Debit,
+                roles: Vec::new(),
+            },
+            FormatAccount {
+                code: "4000".into(),
+                name: "Revenue".into(),
+                account_type: fa_model::AccountType(4),
+                normal_side: Side::Credit,
+                roles: Vec::new(),
+            },
+        ];
+        let entries = vec![FormatEntry {
+            entry_id: "E-1".into(),
+            effective_date: DateDay::from_ymd(2026, 3, 15).unwrap(),
+            recorded_seq: 1,
+            class: EntryClass::ORIGINAL,
+            description: "Sale".into(),
+            migrated_from: Some("legacy-1".into()),
+            legs: vec![
+                FormatLeg {
+                    account_code: "1000".into(),
+                    side: Side::Debit,
+                    amount: Amount::new(usd, 10_000),
+                    unit_code: "USD".into(),
+                    unit_scale: scale,
+                    memo: Some("cash leg".into()),
+                    dimensions: Vec::new(),
+                },
+                FormatLeg {
+                    account_code: "4000".into(),
+                    side: Side::Credit,
+                    amount: Amount::new(usd, 10_000),
+                    unit_code: "USD".into(),
+                    unit_scale: scale,
+                    memo: None,
+                    dimensions: Vec::new(),
+                },
+            ],
+        }];
+        let journal = FormatJournal::new(
+            "TestBook",
+            "USD",
+            scale,
+            DateDay::from_ymd(2026, 3, 31).unwrap(),
+            1,
+            accounts,
+            entries,
+            vec![FormatAssertion {
+                account_code: "1000".into(),
+                as_of: DateDay::from_ymd(2026, 3, 31).unwrap(),
+                side: Side::Debit,
+                amount: Amount::new(UnitId(usd.0), 10_000),
+                unit_code: "USD".into(),
+                unit_scale: scale,
+            }],
+        )
+        .unwrap();
+        let xml = write_saft_xml(&journal).unwrap();
+        (journal, units, xml)
+    }
+
+    #[test]
+    fn saft_refuses_ambiguous_debit_credit_lines_and_unclosed_or_duplicate_tags() {
+        let (journal, units, xml) = sample_saft();
+        assert_eq!(read_saft_xml(&xml, &units).unwrap(), journal);
+
+        // A Line carrying both DebitAmount and CreditAmount must be refused.
+        let both_sides = xml.replacen(
+            "<DebitAmount>100.00</DebitAmount>",
+            "<DebitAmount>100.00</DebitAmount><CreditAmount>50.00</CreditAmount>",
+            1,
+        );
+        assert!(matches!(
+            read_saft_xml(&both_sides, &units),
+            Err(FormatError::Parse { ref detail, .. }) if detail.contains("both DebitAmount and CreditAmount")
+        ));
+
+        // Duplicate DebitAmount on a single Line must be refused.
+        let dup_debit = xml.replacen(
+            "<DebitAmount>100.00</DebitAmount>",
+            "<DebitAmount>100.00</DebitAmount><DebitAmount>10.00</DebitAmount>",
+            1,
+        );
+        assert!(matches!(
+            read_saft_xml(&dup_debit, &units),
+            Err(FormatError::Parse { ref detail, .. }) if detail.contains("duplicate tag <DebitAmount>")
+        ));
+
+        // Unclosed DebitAmount beside CreditAmount must not silently fall through to CreditAmount.
+        let unclosed_debit = xml.replacen(
+            "<CreditAmount>100.00</CreditAmount>",
+            "<DebitAmount>50.00<CreditAmount>100.00</CreditAmount>",
+            1,
+        );
+        assert!(matches!(
+            read_saft_xml(&unclosed_debit, &units),
+            Err(FormatError::Parse { ref detail, .. }) if detail.contains("unclosed tag <DebitAmount>")
+        ));
+
+        // Unclosed optional or repeated elements must fail instead of silently truncating.
+        for (needle, expected_tag) in [
+            ("</Memo>", "Memo"),
+            ("</MigratedFrom>", "MigratedFrom"),
+            ("</BalanceAssertions>", "BalanceAssertions"),
+            ("</Line>", "Line"),
+            ("</Account>", "Account"),
+            ("</Transaction>", "Transaction"),
+        ] {
+            let unclosed = xml.replacen(needle, "", 1);
+            assert!(
+                matches!(
+                    read_saft_xml(&unclosed, &units),
+                    Err(FormatError::Parse { ref detail, .. }) if detail.contains(expected_tag)
+                ),
+                "removing {needle} must report unclosed/nested {expected_tag}"
+            );
+        }
+    }
 }
