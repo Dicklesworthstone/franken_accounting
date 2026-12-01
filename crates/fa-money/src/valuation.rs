@@ -177,13 +177,13 @@ pub fn value_legs(
         }
         let deficient = if diff > 0 { Side::Credit } else { Side::Debit };
         // Base-unit legs stay at par, and zero-amount foreign legs convert
-        // exactly to zero with zero rounding error. Among nonzero converted
-        // legs on the deficient side, choose the largest base amount; ties by
-        // lowest original ordinal.
+        // exactly to zero with zero rounding error. Keep the base-unit filter
+        // standalone so the MUT-010 anchor in registries/mutants.toml matches.
         let target = legs
             .iter()
             .enumerate()
-            .filter(|(_, l)| l.side == deficient && l.amount.unit != base && l.amount.mantissa > 0)
+            .filter(|(_, l)| l.side == deficient && l.amount.unit != base)
+            .filter(|(_, l)| l.amount.mantissa > 0)
             .max_by(|(ia, _), (ib, _)| {
                 base_amounts[*ia]
                     .mantissa
