@@ -916,6 +916,7 @@ impl Journal {
         work.vertices_read = work.vertices_read.saturating_add(rows.len());
         let mut records = Vec::new();
         for row in rows {
+            check_record_labels(&row)?;
             let entry = row.labels.contains(&label::ENTRY);
             let boundary = if row.labels.contains(&label::ACCESS_EVENT) {
                 access_after
@@ -1808,5 +1809,55 @@ mod tests {
             .extend_with_records(CommitSeq(6), vec![(VId(31), review(), CommitSeq(6))])
             .expect("distinct vid extends cleanly");
         assert_eq!(journal.leaves.len(), 2);
+    }
+
+    #[test]
+    fn from_native_rows_rejects_access_label_masking_earlier_evidence_record() {
+        let runtime = asupersync::runtime::RuntimeBuilder::new()
+            .build()
+            .expect("runtime");
+        let root = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        let ctx = fgdb_types::context::PurposeContexts::narrow_runtime_root(&root);
+        let db = runtime
+            .block_on(Database::open_memory(
+                &ctx.commit(),
+                fgdb::DatabaseKeys::new(
+                    [0x41; 32],
+                    fgdb_types::ids::DatabaseSecurityNamespaceId([0x42; 32]),
+                    [0x43; 32],
+                ),
+            ))
+            .expect("db");
+        let book = BookContext {
+            book_id: BOOK,
+            calendar: fa_time::FiscalCalendar::monthly("cal", 1, 1).expect("cal"),
+            units: fa_money::UnitRegistry::with_defaults(),
+            seal_key: fa_model::SealKey([0x44; 32]),
+            symbols: fa_model::SymbolTable::compiled(),
+        };
+        let tampered = VertexRow {
+            vid: VId(55),
+            birth_ordinal: 0,
+            created_at: CommitSeq(5),
+            retired_at: None,
+            labels: vec![label::ATTESTATION, label::ACCESS_EVENT],
+            props: Vec::new(),
+        };
+        // Even though created_at (5) <= access_after (10), adding ACCESS_EVENT
+        // to an ATTESTATION created after evidence_after (1) must be refused as
+        // corrupt rather than silently skipped under the access boundary.
+        let result = Journal::from_native_rows(
+            &db,
+            &book,
+            CommitSeq(12),
+            Some(CommitSeq(1)),
+            Some(CommitSeq(10)),
+            vec![tampered],
+            &mut JournalReadWork::default(),
+        );
+        assert!(
+            matches!(&result, Err(KernelError::Corrupt(why)) if why.contains("carries other labels")),
+            "{result:?}"
+        );
     }
 }
