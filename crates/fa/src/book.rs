@@ -1565,6 +1565,37 @@ impl Book {
         ))
     }
 
+    /// Load an authenticated, complete native member book at an independently
+    /// pinned recorded frontier for mapped multi-book consolidation.
+    pub fn consolidation_source(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        period: &str,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::consolidation::native_multi_book::NativeConsolidationSource> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.consolidation_source(
+            &purposes, principal, capability, period, known_at,
+        )))
+    }
+
+    /// Apply this group's native chart, roles and ownership graph to complete
+    /// independently pinned member books. No elimination or approval is posted.
+    pub fn consolidate_member_books(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        period: &str,
+        known_at: Option<CommitSeq>,
+        members: &[crate::consolidation::native_multi_book::NativeConsolidationMember],
+    ) -> Outcome<crate::consolidation::native_multi_book::NativeMultiBookConsolidation> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.consolidate_member_books(
+            &purposes, principal, capability, period, known_at, members,
+        )))
+    }
+
     /// Consolidate in the historical book's shared functional currency,
     /// using independently verified retained valuations. Whole-book Read
     /// authority is required before loading complete source history.

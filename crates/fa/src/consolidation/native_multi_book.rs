@@ -1,0 +1,702 @@
+//! Authenticated native-book inputs for mapped multi-book consolidation.
+//!
+//! Each source is a complete functional stock and income fold at its own
+//! independently selected recorded prefix. Private source fields distinguish
+//! this native read from the public engine's caller-supplied rows. The group
+//! chart, membership, ownership and roles come from the consolidation book.
+//! No row, elimination or approval is posted, and the returned commitment is
+//! an in-process replay identity, not a portable certificate.
+//!
+//! This first native profile requires primary single-entity member books and
+//! a shared functional currency with identical complete unit definitions.
+//! Native cross-book pair attribution, translation openings, adjustment-layer
+//! composition and consolidation-book top-side postings are not supplied by
+//! this reader; relevant unsupported populations are refused explicitly.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use asupersync::fs::Vfs;
+use fa_journal::genesis::BookContext;
+use fa_journal::rows::PeriodRow;
+use fa_journal::{KernelError, Refusal};
+use fa_model::symbols::label;
+use fa_model::{Id128, Oid, RelationshipKind, Writer, domain_digest, legal_entity_vid, period_vid};
+use fa_money::{UnitId, UnitRegistry};
+use fa_policy::Capability;
+use fa_statements::concordat::OwnershipSpec;
+use fa_statements::{Account, AccountBalance};
+use fa_time::{DateDay, PeriodKind};
+use fgdb::Database;
+use fgdb_types::context::PurposeContexts;
+use fgdb_types::{CommitSeq, VId};
+
+use super::multi_book::{
+    AccountMapping, BookMemberInput, BookSnapshot, ChartMapping, MemberBinding,
+    MultiBookConsolidationInput, consolidate_multi_book,
+};
+use super::{BookKind, CONSOLIDATION_ROUNDING, Consolidation, GroupMember};
+use crate::{AsyncBook, BookError, Outcome};
+
+const SOURCE_DOMAIN: &[u8] = b"fa:native-consolidation-source:v1";
+const RUN_DOMAIN: &[u8] = b"fa:native-multi-book-consolidation:v1";
+
+/// A complete source obtained from an authorized native book read. It cannot
+/// be constructed by decoding an untrusted envelope or by supplying balances.
+#[derive(Clone, Debug)]
+pub struct NativeConsolidationSource {
+    snapshot: BookSnapshot,
+    functional_unit: UnitId,
+    accounts: Vec<Account>,
+    stock: Vec<AccountBalance>,
+    income: Vec<AccountBalance>,
+    units: UnitRegistry,
+}
+
+impl NativeConsolidationSource {
+    #[must_use]
+    pub fn book_id(&self) -> Id128 {
+        self.snapshot.book_id
+    }
+
+    #[must_use]
+    pub fn known_at(&self) -> CommitSeq {
+        CommitSeq(self.snapshot.known_at)
+    }
+
+    #[must_use]
+    pub fn period(&self) -> &str {
+        &self.snapshot.period
+    }
+
+    #[must_use]
+    pub fn effective_from(&self) -> DateDay {
+        self.snapshot.effective_from
+    }
+
+    #[must_use]
+    pub fn effective_through(&self) -> DateDay {
+        self.snapshot.effective_through
+    }
+
+    #[must_use]
+    pub fn functional_unit(&self) -> UnitId {
+        self.functional_unit
+    }
+
+    #[must_use]
+    pub fn accounts(&self) -> &[Account] {
+        &self.accounts
+    }
+
+    #[must_use]
+    pub fn source_digest(&self) -> Oid {
+        self.snapshot.source_digest
+    }
+}
+
+/// Bind one complete native member book to a declared entity of the group.
+/// Chart mappings are explicit source-code/group-code pairs at those books'
+/// independently pinned historical charts; their version must be nonzero.
+#[derive(Clone, Debug)]
+pub struct NativeConsolidationMember {
+    pub entity_code: String,
+    pub source: NativeConsolidationSource,
+    pub mapping_version: u64,
+    pub account_mapping: Vec<(String, String)>,
+}
+
+/// A native multi-book computation. The run digest binds the full snapshot
+/// vector and chart mappings as well as the financial output. The existing
+/// group field retains its ordinary accounting-run digest for rendering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeMultiBookConsolidation {
+    pub base_unit: UnitId,
+    pub group: Consolidation,
+    pub members: Vec<MemberBinding>,
+    pub input_digest: Oid,
+    pub run_digest: Oid,
+}
+
+fn refused(message: impl Into<String>) -> Refusal {
+    super::refusal(
+        message,
+        "select one primary book per group entity, aligned normal periods and a shared functional currency; supply an explicit versioned chart mapping for every account with gross activity",
+    )
+}
+
+fn encoding(error: fa_model::EncodeError) -> BookError {
+    KernelError::Model(error.into()).into()
+}
+
+fn period_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    code: &str,
+    at: CommitSeq,
+) -> Outcome<PeriodRow> {
+    let Some(row) = db
+        .vertex_at(period_vid(&book.calendar.id, code), at)
+        .map_err(KernelError::from)?
+        .filter(|row| row.labels.contains(&label::PERIOD))
+    else {
+        return Ok(Err(refused(format!(
+            "unknown consolidation period {code} at sequence {}",
+            at.0,
+        ))));
+    };
+    let row = PeriodRow::decode(&row)?;
+    if row.kind != PeriodKind::Normal {
+        return Ok(Err(refused(
+            "native multi-book consolidation selects a normal period, not a special or historical period",
+        )));
+    }
+    let definitions = book
+        .calendar
+        .periods_for_year(row.fiscal_year)
+        .map_err(|error| KernelError::Corrupt(format!("consolidation calendar: {error}")))?;
+    if row.calendar_id != book.calendar.id
+        || row.code != code
+        || !definitions.iter().any(|definition| {
+            definition.code == row.code
+                && definition.kind == row.kind
+                && definition.ordinal == row.ordinal
+                && definition.start == row.start
+                && definition.end == row.end
+        })
+    {
+        return Err(KernelError::Corrupt(
+            "consolidation period differs from its immutable calendar".into(),
+        )
+        .into());
+    }
+    Ok(Ok(row))
+}
+
+fn through(period: &PeriodRow) -> Result<DateDay, BookError> {
+    period
+        .end
+        .0
+        .checked_sub(1)
+        .map(DateDay)
+        .filter(|day| *day >= period.start)
+        .ok_or_else(|| KernelError::Corrupt("invalid consolidation period interval".into()).into())
+}
+
+fn chart_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    at: CommitSeq,
+) -> Result<Vec<Account>, BookError> {
+    let chart = fa_journal::chart::read_at(db, book, at)?;
+    Ok(chart
+        .accounts()
+        .values()
+        .map(|account| Account {
+            id: account.vid.0,
+            code: account.code.clone(),
+            name: account.name.clone(),
+            account_type: account.account_type,
+            is_leaf: account.is_leaf,
+        })
+        .collect())
+}
+
+fn source_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    period: &str,
+    at: CommitSeq,
+) -> Outcome<NativeConsolidationSource> {
+    crate::certificate::context_at(db, book, at)?;
+    if let Err(refusal) = crate::certificate::verify_functional_sources(db, cx, book, at)? {
+        return Ok(Err(refusal));
+    }
+    if !matches!(super::book_kind_at_db(db, book, at)?, BookKind::Primary) {
+        return Ok(Err(refused(
+            "an adjustment-layer member contains only its own journal; native multi-book consolidation requires complete inherited stock and income before it can include that member",
+        )));
+    }
+    let spec = fa_journal::genesis::read_book_spec_at(db, at)?.ok_or(BookError::NoBook)?;
+    if spec.entities.len() > 1 {
+        return Ok(Err(refused(
+            "a native multi-book member must contain one legal entity; selecting one entity from a multi-entity book would omit the other entities",
+        )));
+    }
+    if let Err(refusal) = spec.validate_functional_units(&book.units) {
+        return Ok(Err(refusal));
+    }
+    let period_row = match period_at(db, book, period, at)? {
+        Ok(period) => period,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let end = through(&period_row)?;
+    let accounts = chart_at(db, book, at)?;
+    let stock = fa_registers::fold_functional_stock(db, book, end, Some(at))?;
+    let income_definition = fa_statements::StatementDefinition::embedded("income-statement")
+        .map_err(|error| KernelError::Corrupt(format!("income definition: {error}")))?;
+    let income = fa_registers::fold_period_functional_excluding_classes(
+        db,
+        book,
+        period,
+        Some(at),
+        income_definition.excluded_classes(),
+    )?;
+    if stock.base_unit != spec.base_unit || income.base_unit != spec.base_unit {
+        return Err(KernelError::Corrupt("native member functional unit drift".into()).into());
+    }
+    let expected_entity = spec.entities.first().map(|entity| entity.code.as_str());
+    if stock
+        .cells
+        .iter()
+        .chain(&stock.pending)
+        .any(|cell| cell.key.entity.as_deref() != expected_entity)
+        || income
+            .cells
+            .iter()
+            .chain(&income.pending)
+            .any(|cell| cell.key.entity.as_deref() != expected_entity)
+    {
+        return Err(KernelError::Corrupt(
+            "native member fold names an undeclared legal entity".into(),
+        )
+        .into());
+    }
+    let roles = fa_journal::account_roles_at(db, book, at)?;
+    let unsupported_account = |account: VId| {
+        roles.holds(account, "intercompany") || roles.holds(account, "intercompany_activity")
+    };
+    if stock.cells.iter().any(|cell| {
+        (cell.debits != 0 || cell.credits != 0) && unsupported_account(cell.key.account)
+    }) || income.cells.iter().any(|cell| {
+        (cell.debits != 0 || cell.credits != 0) && unsupported_account(cell.key.account)
+    }) {
+        return Ok(Err(refused(
+            "a member has gross activity on an intercompany-role account; native cross-book pair endpoints must be authenticated before that activity can be consolidated",
+        )));
+    }
+    for (_, entry, _) in fa_registers::entries_at(db, book, at)? {
+        if entry.proposal.effective_date <= end
+            && entry
+                .proposal
+                .intercompany_pairs()
+                .map_err(|error| KernelError::Corrupt(error.to_string()))?
+                .is_some()
+        {
+            return Ok(Err(refused(
+                "native same-book intercompany declarations cannot be reinterpreted as cross-book pair endpoints",
+            )));
+        }
+    }
+    let mut writer = Writer::new();
+    writer
+        .bytes(&spec.canonical_bytes()?)
+        .str(period)
+        .i32(period_row.start.0)
+        .i32(end.0)
+        .u64(at.0)
+        .fixed(&fa_model::unit::unit_table_digest(&book.units).map_err(encoding)?)
+        .fixed(&stock.fold_digest)
+        .fixed(&income.fold_digest)
+        .list(&accounts, |writer, account| {
+            writer
+                .u128(account.id)
+                .str(&account.code)
+                .str(&account.name)
+                .u8(account.account_type)
+                .bool(account.is_leaf);
+        });
+    let source_digest = Oid(domain_digest(
+        SOURCE_DOMAIN,
+        &[&writer.finish().map_err(encoding)?],
+    ));
+    Ok(Ok(NativeConsolidationSource {
+        snapshot: BookSnapshot {
+            book_id: book.book_id,
+            branch_id: Id128::TRUNK,
+            known_at: at.0,
+            period: period.to_string(),
+            effective_from: period_row.start,
+            effective_through: end,
+            source_digest,
+        },
+        functional_unit: spec.base_unit,
+        accounts,
+        stock: stock
+            .cells
+            .into_iter()
+            .map(|cell| AccountBalance {
+                account_id: cell.key.account.0,
+                unit_id: cell.key.unit_id,
+                debits: cell.debits,
+                credits: cell.credits,
+            })
+            .collect(),
+        income: income
+            .cells
+            .into_iter()
+            .map(|cell| AccountBalance {
+                account_id: cell.key.account.0,
+                unit_id: cell.key.unit_id,
+                debits: cell.debits,
+                credits: cell.credits,
+            })
+            .collect(),
+        units: book.units.clone(),
+    }))
+}
+
+fn single_role(
+    roles: &fa_journal::account_role::AccountRoles,
+    name: &str,
+) -> Result<Option<u128>, Refusal> {
+    match roles.accounts_with(name).as_slice() {
+        [] => Ok(None),
+        [account] => Ok(Some(account.0)),
+        _ => Err(refused(format!(
+            "native multi-book consolidation requires at most one {name} account"
+        ))),
+    }
+}
+
+fn group_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    period: &str,
+    at: CommitSeq,
+    selected: &[NativeConsolidationMember],
+) -> Outcome<NativeMultiBookConsolidation> {
+    crate::certificate::context_at(db, book, at)?;
+    if let Err(refusal) = crate::certificate::verify_functional_sources(db, cx, book, at)? {
+        return Ok(Err(refusal));
+    }
+    if !matches!(super::book_kind_at_db(db, book, at)?, BookKind::Primary) {
+        return Ok(Err(refused(
+            "a consolidation book cannot be an adjustment layer",
+        )));
+    }
+    let spec = fa_journal::genesis::read_book_spec_at(db, at)?.ok_or(BookError::NoBook)?;
+    if spec.entities.len() < 2 || selected.len() != spec.entities.len() {
+        return Ok(Err(refused(
+            "supply exactly one native member book for every declared group entity, with at least two entities in the group",
+        )));
+    }
+    if let Err(refusal) = spec.validate_functional_units(&book.units) {
+        return Ok(Err(refusal));
+    }
+    let period_row = match period_at(db, book, period, at)? {
+        Ok(period) => period,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let end = through(&period_row)?;
+    let local = fa_registers::fold_functional_stock(db, book, end, Some(at))?;
+    if local
+        .cells
+        .iter()
+        .chain(&local.pending)
+        .any(|cell| cell.debits != 0 || cell.credits != 0)
+    {
+        return Ok(Err(refused(
+            "the consolidation book has its own posted or pending activity through the selected period; native member consolidation cannot omit top-side postings",
+        )));
+    }
+    let chart = chart_at(db, book, at)?;
+    let account_codes: BTreeMap<_, _> = chart
+        .iter()
+        .map(|account| (account.code.as_str(), account))
+        .collect();
+    let account_names: BTreeMap<_, _> = chart
+        .iter()
+        .map(|account| (account.id, (account.code.clone(), account.name.clone())))
+        .collect();
+    let entity_codes: BTreeMap<_, _> = spec
+        .entities
+        .iter()
+        .map(|entity| (super::entity_id(book, &entity.code), entity.code.clone()))
+        .collect();
+    let entity_by_code: BTreeMap<_, _> = entity_codes
+        .iter()
+        .map(|(id, code)| (code.as_str(), *id))
+        .collect();
+    let roles = fa_journal::account_roles_at(db, book, at)?;
+    let mut seen = BTreeSet::new();
+    let mut members = Vec::with_capacity(selected.len());
+    let mut mapped_stock = BTreeMap::<(Id128, u128), i128>::new();
+    for member in selected {
+        let Some(&entity_id) = entity_by_code.get(member.entity_code.as_str()) else {
+            return Ok(Err(refused(format!(
+                "unknown group entity {} at the group prefix",
+                member.entity_code,
+            ))));
+        };
+        if !seen.insert(entity_id) {
+            return Ok(Err(refused("a group entity occurs more than once")));
+        }
+        let source = &member.source;
+        if source.functional_unit != spec.base_unit
+            || source.units.get(source.functional_unit) != book.units.get(spec.base_unit)
+        {
+            return Ok(Err(refused(format!(
+                "member {} has a different functional currency or complete unit definition; native translation evidence and openings are required before combining its amounts",
+                source.book_id().to_hex(),
+            ))));
+        }
+        let source_by_code: BTreeMap<_, _> = source
+            .accounts
+            .iter()
+            .map(|account| (account.code.as_str(), account))
+            .collect();
+        let mut mapping = Vec::with_capacity(member.account_mapping.len());
+        let mut destinations = BTreeMap::new();
+        for (local_code, group_code) in &member.account_mapping {
+            let (Some(local_account), Some(group_account)) = (
+                source_by_code.get(local_code.as_str()),
+                account_codes.get(group_code.as_str()),
+            ) else {
+                return Ok(Err(refused(format!(
+                    "mapping {local_code} -> {group_code} does not name both historical charts"
+                ))));
+            };
+            mapping.push(AccountMapping {
+                source_account_id: local_account.id,
+                group_account_id: group_account.id,
+            });
+            destinations.insert(local_account.id, group_account.id);
+        }
+        for row in &source.stock {
+            if let Some(&destination) = destinations.get(&row.account_id) {
+                let net = row
+                    .debits
+                    .checked_sub(row.credits)
+                    .ok_or(fa_registers::RegisterError::Overflow)?;
+                let total = mapped_stock.entry((entity_id, destination)).or_default();
+                *total = total
+                    .checked_add(net)
+                    .ok_or(fa_registers::RegisterError::Overflow)?;
+            }
+        }
+        for row in source.stock.iter().chain(&source.income) {
+            if (row.debits != 0 || row.credits != 0)
+                && destinations.get(&row.account_id).is_some_and(|account| {
+                    roles.holds(VId(*account), "intercompany")
+                        || roles.holds(VId(*account), "intercompany_activity")
+                })
+            {
+                return Ok(Err(refused(
+                    "mapped member activity reaches a group intercompany-role account without authenticated native cross-book pair endpoints",
+                )));
+            }
+        }
+        members.push(BookMemberInput {
+            entity_id,
+            snapshot: source.snapshot.clone(),
+            functional_unit: source.functional_unit.0,
+            accounts: source.accounts.clone(),
+            mapping: ChartMapping {
+                version: member.mapping_version,
+                entries: mapping,
+            },
+            stock: source.stock.clone(),
+            income: source.income.clone(),
+            intercompany: Vec::new(),
+        });
+    }
+    let entity_vertices: BTreeMap<_, _> = spec
+        .entities
+        .iter()
+        .map(|entity| {
+            (
+                legal_entity_vid(book.book_id, &entity.code),
+                entity.code.as_str(),
+            )
+        })
+        .collect();
+    let rea = fa_journal::rea::read_rea_at(db, book, at)?;
+    let investments = roles.accounts_with("investment_in_subsidiary");
+    let capital: Vec<_> = roles
+        .accounts_with("contributed_capital")
+        .into_iter()
+        .map(|id| id.0)
+        .collect();
+    let (nci, nci_income) = match (
+        single_role(&roles, "noncontrolling_interest"),
+        single_role(&roles, "noncontrolling_interest_income"),
+    ) {
+        (Ok(equity), Ok(income)) => (equity, income),
+        (Err(refusal), _) | (_, Err(refusal)) => return Ok(Err(refusal)),
+    };
+    let mut ownership = Vec::new();
+    let mut parents = BTreeMap::new();
+    for edge in &rea.relationships {
+        let RelationshipKind::Owns { pct } = edge.spec.kind else {
+            continue;
+        };
+        if !edge.spec.is_active_on(end) {
+            continue;
+        }
+        let (Some(&parent), Some(&child)) = (
+            entity_vertices.get(&edge.spec.from),
+            entity_vertices.get(&edge.spec.to),
+        ) else {
+            continue;
+        };
+        if investments.is_empty() || capital.is_empty() {
+            return Ok(Err(refused(
+                "the group has an ownership relationship but no investment_in_subsidiary or contributed_capital role",
+            )));
+        }
+        let basis_points = match super::stake_bps(pct.num(), pct.den(), parent, child) {
+            Ok(value) => value,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let parent_id = entity_by_code[parent];
+        let carried: Vec<_> = investments
+            .iter()
+            .filter(|id| {
+                mapped_stock
+                    .get(&(parent_id, id.0))
+                    .is_some_and(|net| *net != 0)
+            })
+            .collect();
+        let investment = match carried.as_slice() {
+            [] => investments[0].0,
+            [only] => only.0,
+            _ => {
+                return Ok(Err(refused(format!(
+                    "group parent {parent} carries investments on several investment_in_subsidiary accounts; select one investment account for that parent"
+                ))));
+            }
+        };
+        ownership.push(OwnershipSpec {
+            parent_entity: parent_id,
+            subsidiary_entity: entity_by_code[child],
+            ownership_bps: basis_points,
+            investment_account_id: investment,
+            subsidiary_equity_account_ids: capital.clone(),
+            nci_equity_account_id: nci,
+            nci_income_account_id: nci_income,
+            rounding_law: CONSOLIDATION_ROUNDING,
+        });
+        parents.insert(child.to_string(), (parent.to_string(), basis_points));
+    }
+    let input = MultiBookConsolidationInput {
+        consolidation_book_id: book.book_id,
+        branch_id: Id128::TRUNK,
+        known_at: at.0,
+        period: period.to_string(),
+        effective_from: period_row.start,
+        effective_through: end,
+        reporting_unit: spec.base_unit.0,
+        accounts: chart,
+        members,
+        ownership,
+    };
+    let run = match consolidate_multi_book(&input) {
+        Ok(run) => run,
+        Err(error) => {
+            return Ok(Err(super::concordat_refusal(
+                &error,
+                &entity_codes,
+                &account_names,
+                &book.units,
+            )));
+        }
+    };
+    let shared_digest = run.digest().map_err(encoding)?;
+    let financial_digest = run.run.digest().map_err(encoding)?.0;
+    let mut group_members: Vec<_> = spec
+        .entities
+        .iter()
+        .map(|entity| GroupMember {
+            code: entity.code.clone(),
+            name: entity.name.clone(),
+            parent: parents.get(&entity.code).map(|(parent, _)| parent.clone()),
+            ownership_bps: parents.get(&entity.code).map(|(_, stake)| *stake),
+        })
+        .collect();
+    group_members.sort_by(|left, right| left.code.cmp(&right.code));
+    let group = Consolidation {
+        period: period.to_string(),
+        known_at: at,
+        effective_through: end,
+        members: group_members,
+        rounding_law: CONSOLIDATION_ROUNDING,
+        run: run.run,
+        run_digest: financial_digest,
+        entity_codes,
+        accounts: account_names,
+    };
+    let run_digest = Oid(domain_digest(
+        RUN_DOMAIN,
+        &[
+            &shared_digest.0,
+            &spec.canonical_bytes()?,
+            &group.canonical_bytes().map_err(encoding)?,
+        ],
+    ));
+    Ok(Ok(NativeMultiBookConsolidation {
+        base_unit: spec.base_unit,
+        group,
+        members: run.members,
+        input_digest: run.input_digest,
+        run_digest,
+    }))
+}
+
+impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
+    /// Load a complete native member source under current whole-book Read
+    /// authority. Original history and retained FX valuations are verified;
+    /// authority is rechecked after hydration and before returning the source.
+    pub async fn consolidation_source(
+        &mut self,
+        cx: &PurposeContexts,
+        principal: VId,
+        capability: &Capability,
+        period: &str,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<NativeConsolidationSource> {
+        let at = match self
+            .prepare_functional_report(cx, principal, capability, known_at, false)
+            .await?
+        {
+            Ok(at) => at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let result = self.query(cx, |db, book| source_at(db, cx, book, period, at))?;
+        if let Err(refusal) =
+            self.admit_functional_report(cx, principal, capability, Some(at), false)?
+        {
+            return Ok(Err(refusal));
+        }
+        Ok(result)
+    }
+
+    /// Consolidate complete native member sources against this group's
+    /// historical chart and ownership graph. Source prefixes remain independent
+    /// and no posting, certification or production authority is inferred.
+    pub async fn consolidate_member_books(
+        &mut self,
+        cx: &PurposeContexts,
+        principal: VId,
+        capability: &Capability,
+        period: &str,
+        known_at: Option<CommitSeq>,
+        members: &[NativeConsolidationMember],
+    ) -> Outcome<NativeMultiBookConsolidation> {
+        let at = match self
+            .prepare_functional_report(cx, principal, capability, known_at, false)
+            .await?
+        {
+            Ok(at) => at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let result = self.query(cx, |db, book| group_at(db, cx, book, period, at, members))?;
+        if let Err(refusal) =
+            self.admit_functional_report(cx, principal, capability, Some(at), false)?
+        {
+            return Ok(Err(refusal));
+        }
+        Ok(result)
+    }
+}

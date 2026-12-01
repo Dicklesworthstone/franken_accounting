@@ -24,6 +24,7 @@
 //! eliminations remain separate governed operations.
 
 pub mod multi_book;
+pub mod native_multi_book;
 
 use std::collections::{BTreeMap, BTreeSet};
 
