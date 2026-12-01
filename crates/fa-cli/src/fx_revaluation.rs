@@ -7,7 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fa::{
-    Book, FxCloseRateBinding, FxCloseScope, FxRevaluationRequest, PostIntent, PreparedFxRevaluation,
+    Book, FxCloseRateBinding, FxCloseScope, FxRevaluationRequest, PostBatch, PostIntent,
+    PreparedFxRevaluation,
 };
 use fa_model::entry::FX_REVALUATION_EXTENSION;
 use fa_model::{
@@ -21,14 +22,15 @@ use fgdb_types::{CommitSeq, VId};
 
 use crate::args::Args;
 use crate::cli::{
-    Ctx, Fail, check_post_planning_options, emit_post_plan, emit_posted, hex, known_at_read_flag,
-    parse_digest, parse_vid, plan_intent_into_draft, read_review_bytes, render_amount, usage,
-    write_review_file,
+    Ctx, Fail, Out, check_post_planning_options, emit_post_plan, emit_posted, hex,
+    known_at_read_flag, parse_digest, parse_vid, plan_batch_into_draft, plan_intent_into_draft,
+    read_review_bytes, render_amount, usage, write_review_file,
 };
 use crate::json::{Json, obj, s};
 
 const EXAMPLE: &str = "fa fx revalue --period FY2026-P03 --account 1200 --rate D:<oid> --key revalue-2026-03 --review-only";
 const STAGE_EXAMPLE: &str = "fa close stage-fx --period FY2026-P03 --account 1200 --rate D:<oid> --as-known-at <seq> --key revalue-2026-03 --draft <owned-draft>";
+const STAGE_BATCH_EXAMPLE: &str = "fa close stage-fx --period FY2026-P03 --as-known-at <seq> --key <batch-key> --draft <owned-draft> --rate-binding <account-vid>[/<entity-vid>]=D:<oid> ...";
 const CLOSE_RATES_EXAMPLE: &str = "fa close fx-rates --period FY2026-P03 --as-known-at <seq> [--rate-binding <account-vid>[/<entity-vid>]=D:<oid>]...";
 const GLOBAL_FLAGS: &[&str] = &[
     "--book", "--keys", "--as", "--via", "--format", "--token", "--grant",
@@ -203,40 +205,9 @@ pub(crate) fn closing_rates(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
         &["--allocate-open-items"],
     )?;
     let period = required(args, "--period")?;
-    let at = required(args, "--as-known-at")?
-        .parse::<u64>()
-        .ok()
-        .filter(|value| *value > 0)
-        .map(CommitSeq)
-        .ok_or_else(|| {
-            usage(
-                "--as-known-at requires a positive recorded sequence",
-                CLOSE_RATES_EXAMPLE,
-            )
-        })?;
-    let item_allocation = args.switch("--allocate-open-items");
-    let mut bindings = Vec::new();
-    for binding in args.flag_all("--rate-binding") {
-        let (coordinate, rate) = binding
-            .split_once("=D:")
-            .ok_or_else(|| usage("invalid --rate-binding", CLOSE_RATES_EXAMPLE))?;
-        let (account, entity) = coordinate
-            .split_once('/')
-            .map_or((coordinate, None), |(account, entity)| {
-                (account, Some(entity))
-            });
-        bindings.push(FxCloseRateBinding {
-            scope: FxCloseScope {
-                source_account: parse_vid(account, "FX closing account")?,
-                entity: entity
-                    .map(|vid| parse_vid(vid, "FX closing entity"))
-                    .transpose()?,
-            },
-            rate_document: Oid(parse_digest(rate, "FX closing Rate")?),
-            item_allocation,
-        });
-    }
-    if bindings.is_empty() && item_allocation {
+    let at = closing_sequence(args, CLOSE_RATES_EXAMPLE)?;
+    let bindings = closing_rate_bindings(args, CLOSE_RATES_EXAMPLE)?;
+    if bindings.is_empty() && args.switch("--allocate-open-items") {
         return Err(usage(
             "--allocate-open-items requires rate bindings",
             CLOSE_RATES_EXAMPLE,
@@ -255,37 +226,114 @@ pub(crate) fn closing_rates(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
         }
         Ok(())
     })?;
-    let (date, rows) = if bindings.is_empty() {
+    if bindings.is_empty() {
         let inventory = book.fx_close_inventory_at(period, at, &capability)??;
-        let rows = inventory
-            .scopes
-            .into_iter()
-            .map(|(scope, unit)| (scope, unit, None))
-            .collect::<Vec<_>>();
-        (Some(inventory.closing_date), rows)
+        render_closing_rates(
+            &ctx.out,
+            &book,
+            &capability,
+            period,
+            at,
+            inventory.closing_date,
+            inventory
+                .scopes
+                .into_iter()
+                .map(|(scope, unit)| (scope, unit, None)),
+        )
     } else {
         let prepared = book.prepare_fx_close_at(period, at, &bindings, &capability)??;
-        let date = prepared.first().map(PreparedFxRevaluation::closing_date);
-        let rows = prepared
-            .into_iter()
-            .map(|item| {
-                let scope = FxCloseScope {
-                    source_account: item.request().source_account,
-                    entity: item.request().entity,
-                };
-                (scope, item.native_unit(), Some(item))
-            })
-            .collect();
-        (date, rows)
-    };
-    let date = date.ok_or_else(|| Fail::Internal("FX close omitted its period-end date".into()))?;
+        render_prepared_closing_rates(&ctx.out, &book, &capability, period, at, &prepared)
+    }
+}
+
+fn closing_sequence(args: &Args, example: &str) -> Result<CommitSeq, Fail> {
+    required(args, "--as-known-at")?
+        .parse::<u64>()
+        .ok()
+        .filter(|value| *value > 0)
+        .map(CommitSeq)
+        .ok_or_else(|| {
+            usage(
+                "--as-known-at requires a positive recorded sequence",
+                example,
+            )
+        })
+}
+
+fn closing_rate_bindings(args: &Args, example: &str) -> Result<Vec<FxCloseRateBinding>, Fail> {
+    let item_allocation = args.switch("--allocate-open-items");
+    let mut bindings = Vec::new();
+    for binding in args.flag_all("--rate-binding") {
+        let (coordinate, rate) = binding
+            .split_once("=D:")
+            .ok_or_else(|| usage("invalid --rate-binding", example))?;
+        let (account, entity) = coordinate
+            .split_once('/')
+            .map_or((coordinate, None), |(account, entity)| {
+                (account, Some(entity))
+            });
+        bindings.push(FxCloseRateBinding {
+            scope: FxCloseScope {
+                source_account: parse_vid(account, "FX closing account")?,
+                entity: entity
+                    .map(|vid| parse_vid(vid, "FX closing entity"))
+                    .transpose()?,
+            },
+            rate_document: Oid(parse_digest(rate, "FX closing Rate")?),
+            item_allocation,
+        });
+    }
+    Ok(bindings)
+}
+
+fn render_prepared_closing_rates(
+    out: &Out,
+    book: &Book,
+    capability: &Capability,
+    period: &str,
+    at: CommitSeq,
+    prepared: &[PreparedFxRevaluation],
+) -> Result<(), Fail> {
+    let date = prepared
+        .first()
+        .map(PreparedFxRevaluation::closing_date)
+        .ok_or_else(|| Fail::Internal("FX close omitted its period-end date".into()))?;
+    let rows = prepared.iter().map(|item| {
+        (
+            FxCloseScope {
+                source_account: item.request().source_account,
+                entity: item.request().entity,
+            },
+            item.native_unit(),
+            Some(item),
+        )
+    });
+    render_closing_rates(out, book, capability, period, at, date, rows)
+}
+
+fn render_closing_rates<'a>(
+    out: &Out,
+    book: &Book,
+    capability: &Capability,
+    period: &str,
+    at: CommitSeq,
+    date: DateDay,
+    rows: impl IntoIterator<
+        Item = (
+            FxCloseScope,
+            fa_money::UnitId,
+            Option<&'a PreparedFxRevaluation>,
+        ),
+    >,
+) -> Result<(), Fail> {
     let accounts: BTreeMap<_, _> = book
-        .accounts_at(at, &capability)??
+        .accounts_at(at, capability)??
         .into_iter()
         .map(|account| (account.vid, account.code))
         .collect();
     let mut rendered = Vec::new();
     let mut human = format!("FX closing rates for {period} at sequence {}", at.0);
+    let mut evaluated = false;
     for (scope, unit, prepared) in rows {
         let account = accounts
             .get(&scope.source_account)
@@ -302,6 +350,7 @@ pub(crate) fn closing_rates(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             |entity| format!("{account_vid}/{entity}"),
         );
         let (rate, digest, delta, noop) = if let Some(item) = prepared {
+            evaluated = true;
             let rate = hex(&item.request().rate_document.0);
             let delta = render_amount(item.delta(), &book.context().units)?;
             human.push_str(&format!("\n{account}  {coordinate}=D:{rate}  {delta}"));
@@ -326,15 +375,15 @@ pub(crate) fn closing_rates(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             ("noop", noop),
         ]));
     }
-    ctx.out.at_prefix(&book, at);
-    ctx.out.effective(format!("period:{period}"));
-    ctx.out.event(
+    out.at_prefix(book, at);
+    out.effective(format!("period:{period}"));
+    out.event(
         "close_fx_rates",
         vec![
             ("period", s(period)),
             ("known_at", Json::Int(i128::from(at.0))),
             ("closing_date", s(date.to_string())),
-            ("prepared", Json::Bool(!bindings.is_empty())),
+            ("prepared", Json::Bool(evaluated)),
             ("scopes", Json::Arr(rendered)),
         ],
         &human,
@@ -515,16 +564,15 @@ fn supplemental_evidence(
 }
 
 fn proposal(
-    book: &mut Book,
-    args: &Args,
+    book: &Book,
     prepared: &PreparedFxRevaluation,
     principal: VId,
-    known_at: Option<CommitSeq>,
+    key: &[u8],
+    description: Option<&str>,
+    evidence: Vec<EvidenceRef>,
 ) -> Result<EntryPayload, Fail> {
-    let key = required(args, "--key")?;
-    let evidence = supplemental_evidence(book, args, known_at)?;
     let book_id = book.context().book_id;
-    let description = args.flag("--description").map_or_else(
+    let description = description.map_or_else(
         || format!("Period-end FX revaluation {}", prepared.request().period),
         str::to_string,
     );
@@ -544,11 +592,11 @@ fn proposal(
         control: None,
         unit_totals: Vec::new(),
         base_totals: None,
-        idempotency_key: key.as_bytes().to_vec(),
+        idempotency_key: key.to_vec(),
         origin: EntryOrigin::Intent {
             intent_oid: Oid(domain_digest(
                 b"fa:intent:v1",
-                &[&book_id.0, &principal.0.to_le_bytes(), key.as_bytes()],
+                &[&book_id.0, &principal.0.to_le_bytes(), key],
             )),
             intent_kind: 1,
         },
@@ -699,6 +747,7 @@ pub(crate) fn stage(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "--period",
             "--account",
             "--rate",
+            "--rate-binding",
             "--key",
             "--entity",
             "--description",
@@ -711,7 +760,96 @@ pub(crate) fn stage(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if args.switch("--yes") {
         return Err(usage("stage-fx does not take --yes", STAGE_EXAMPLE));
     }
+    if args.flag("--rate-binding").is_some() {
+        return stage_closing_inventory(ctx, args);
+    }
     revalue_mode(ctx, args, true)
+}
+
+fn stage_closing_inventory(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    if ["--account", "--entity", "--rate"]
+        .into_iter()
+        .any(|flag| args.flag(flag).is_some())
+    {
+        return Err(usage(
+            "use account, entity and rate selectors for one scope, or rate bindings for the complete inventory",
+            STAGE_BATCH_EXAMPLE,
+        ));
+    }
+    let period = required(args, "--period")?;
+    let at = closing_sequence(args, STAGE_BATCH_EXAMPLE)?;
+    let name = required(args, "--draft")?;
+    let key = required(args, "--key")?.as_bytes();
+    let bindings = closing_rate_bindings(args, STAGE_BATCH_EXAMPLE)?;
+    let principal = ctx.principal(args);
+    let capability = ctx.capability(args, &["read", "post"])?;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        fa_policy::admit_direct_write(&capability)
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        admit_current(book, &capability, Op::Post)?;
+        book.read_scope(principal, &capability)??
+            .admit_whole_book(Some(at))??;
+        if at > book.head()? {
+            return Err(usage(
+                "--as-known-at must name an already recorded sequence",
+                STAGE_BATCH_EXAMPLE,
+            ));
+        }
+        Ok(())
+    })?;
+    let prepared = book.prepare_fx_close_at(period, at, &bindings, &capability)??;
+    let evidence = supplemental_evidence(&mut book, args, Some(at))?;
+    let mut intents = Vec::new();
+    for item in prepared.iter().filter(|item| !item.is_noop()) {
+        let entity = item.basis().entity.map(|id| id.0.to_le_bytes());
+        let member_key = domain_digest(
+            b"fa:close-fx-member:v1",
+            &[
+                name.as_bytes(),
+                key,
+                &item.basis().source_account.0.to_le_bytes(),
+                entity.as_ref().map_or(&[], |bytes| bytes.as_slice()),
+            ],
+        );
+        let proposal = proposal(
+            &book,
+            item,
+            principal,
+            &member_key,
+            args.flag("--description"),
+            evidence.clone(),
+        )?;
+        intents
+            .push(PostIntent::new(proposal, Vec::new()).map_err(|error| {
+                usage(format!("FX batch member: {error}"), STAGE_BATCH_EXAMPLE)
+            })?);
+    }
+    if intents.is_empty() {
+        let current_at = book.head()?;
+        let current = book.prepare_fx_close_at(period, current_at, &bindings, &capability)??;
+        if current
+            .iter()
+            .zip(&prepared)
+            .any(|(now, old)| !now.is_noop() || !now.reproduces_basis(old.basis()))
+        {
+            return Err(stale_fx_noop());
+        }
+        return render_prepared_closing_rates(&ctx.out, &book, &capability, period, at, &prepared);
+    }
+    let batch = PostBatch::new(key.to_vec(), intents)
+        .map_err(|error| usage(format!("FX batch: {error}"), STAGE_BATCH_EXAMPLE))?;
+    ctx.out.effective(format!("period:{period}"));
+    plan_batch_into_draft(&ctx.out, &mut book, capability, name, batch)
+}
+
+fn stale_fx_noop() -> Fail {
+    Fail::Refusal(fa_journal::Refusal::new(
+        fa_journal::refusal::code::PLAN_INVALIDATED,
+        fa_journal::refusal::exit::CONFLICT,
+        "the FX no-op no longer reproduces its selected exposure, rate and routes",
+        "plan §5.10 / §12.4 (source-bound revaluation)",
+        "refresh the period checklist and select its recorded sequence",
+    ))
 }
 
 fn revalue_mode(ctx: &mut Ctx<'_>, args: &Args, stage_only: bool) -> Result<(), Fail> {
@@ -907,13 +1045,7 @@ fn revalue_mode(ctx: &mut Ctx<'_>, args: &Args, stage_only: bool) -> Result<(), 
         if stage_only {
             let current = book.prepare_fx_revaluation(prepared.request(), &capability)??;
             if !current.is_noop() || !current.reproduces_basis(prepared.basis()) {
-                return Err(Fail::Refusal(fa_journal::Refusal::new(
-                    fa_journal::refusal::code::PLAN_INVALIDATED,
-                    fa_journal::refusal::exit::CONFLICT,
-                    "the FX no-op no longer reproduces its selected exposure, rate and routes",
-                    "plan §5.10 / §12.4 (source-bound revaluation)",
-                    "refresh the period checklist and select its recorded sequence",
-                )));
+                return Err(stale_fx_noop());
             }
         }
         let render = |amount| render_amount(amount, &book.context().units).map(s);
@@ -939,7 +1071,15 @@ fn revalue_mode(ctx: &mut Ctx<'_>, args: &Args, stage_only: bool) -> Result<(), 
         );
         return Ok(());
     }
-    let proposal = proposal(&mut book, args, &prepared, principal, known_at)?;
+    let evidence = supplemental_evidence(&mut book, args, known_at)?;
+    let proposal = proposal(
+        &book,
+        &prepared,
+        principal,
+        required(args, "--key")?.as_bytes(),
+        args.flag("--description"),
+        evidence,
+    )?;
     let intent = PostIntent::new(proposal, Vec::new())
         .map_err(|error| usage(format!("FX proposal: {error}"), EXAMPLE))?;
     if let Some(name) = draft {

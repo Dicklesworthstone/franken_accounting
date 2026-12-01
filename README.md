@@ -966,6 +966,15 @@ call. The command verifies the entire selection and returns each native source
 digest, delta and no-op status. It also runs over MCP as
 `fa_draft_close_fx_rates`.
 
+Pass the complete set of `--rate-binding` values to `fa close stage-fx` with
+the same period and recorded sequence, a batch `--key`, and an owned
+`--draft`. All nonzero adjustments share one draft Plan, including
+different legal entities on the same source account. Each `draft_planned`
+event names that Plan, and a missing, duplicate, or extra scope refuses the
+request. An unchanged all-zero inventory returns `close_fx_rates` without
+creating a Plan. Over MCP pass the same binding array as `rate_binding` to
+`fa_draft_stage_fx`.
+
 For a foreign-currency source with a registered revaluation route, use
 `fa close stage-fx` with `--period`, `--account`, `--rate D:<oid>`, a `--key`,
 the same `--as-known-at` sequence, and an owned `--draft` for the FX adjustment.

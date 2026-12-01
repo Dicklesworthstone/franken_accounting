@@ -169,7 +169,7 @@ example = "fa calendar periods --fiscal-year 2026 --book ./books/myco --json"
 
 [[verb]]
 name = "close"
-summary = "Discover due asset charges with close dry-run --period PERIOD. Discover and validate retained closing FX rates with close fx-rates --period PERIOD --as-known-at SEQ. Stage asset or FX drafts from the same prefix with close stage-assets and close stage-fx. Use stage-assets --schedule-entry to select one due charge. Rehearse reviewed drafts and close runs, then execute reviewed tasks with durable dependency readiness and atomic completion. Prepare year-end closes and inspect routes."
+summary = "Discover due asset charges with close dry-run --period PERIOD. Discover and validate closing FX rates with close fx-rates --period PERIOD --as-known-at SEQ. Stage from the same prefix. Use close stage-assets with --schedule-entry to select one due charge, or close stage-fx with one --rate-binding per discovered account/entity to stage all nonzero FX adjustments. Rehearse reviewed drafts and close runs, then execute reviewed tasks in dependency order with atomic completion. Prepare year-end closes and inspect routes."
 writes = true
 subcommands = ["map","routes","year-end","dry-run","stage-assets","stage-fx","fx-rates","bank-coverage","start","status","step","run"]
 flags = ["--route","--effective-from","--as-of","--as-known-at","--fiscal-year","--period","--account","--rate","--rate-binding","--entity","--key","--description","--evidence","--schedule-entry","--approval","--review","--review-out","--digest","--plan-out","--grant","--draft","--scenario","--certificate-out","--run","--tasks","--task","--plan","--reason","--rehearsal","--statement","--comparative"]
@@ -5703,11 +5703,11 @@ name = "stage_fx"
 verb = "close"
 subcommands = ["stage-fx"]
 positionals = []
-flags = ["--period", "--account", "--rate", "--entity", "--key", "--description", "--evidence", "--as-known-at", "--draft"]
+flags = ["--period", "--account", "--rate", "--entity", "--rate-binding", "--key", "--description", "--evidence", "--as-known-at", "--draft"]
 switches = ["--allocate-open-items"]
-required = ["--period", "--account", "--rate", "--as-known-at", "--key", "--draft"]
-dont = ["Use a registered foreign-currency source account and the exact retained PeriodClose Rate. The asset checklist's as_known_at can pin both workflows. All cited evidence must have existed by that sequence.", "The native planner rechecks current source, routes, period and authority, then appends only to the owned draft. An independent Human still promotes the proposal. Use fa_fx_revalue with review_only and as_known_at to inspect the historical calculation."]
-mistakes = ["Selecting HEAD by omitting as_known_at, supplying a Rate imported after the chosen sequence, or trying to stage after contributing exposure changed."]
+required = ["--period", "--as-known-at", "--key", "--draft"]
+dont = ["For one scope supply account and rate, plus entity when required. For the complete FX inventory pass rate_binding as an array containing exactly one account_vid[/entity]=D:oid per row of fa_draft_close_fx_rates at the same period and sequence.", "All evidence must have existed at the selected sequence. The inventory form stages all nonzero adjustments in one atomic Plan. Each draft_planned event names the same Plan control. If every scope is still unchanged, close_fx_rates reports the all-zero inventory without creating a Plan.", "The native planner rechecks current source, routes, period and authority for every adjustment. An independent Human promotes the draft. Use fa_draft_close_fx_rates or fa_fx_revalue with review_only to inspect the calculation."]
+mistakes = ["Mixing single-scope selectors with rate_binding, omitting a discovered scope, selecting a late Rate, or staging after contributing exposure changed."]
 
 [[mcp.tool]]
 cluster = "fa.draft"
@@ -5718,7 +5718,7 @@ positionals = []
 flags = ["--period", "--as-known-at", "--rate-binding"]
 switches = ["--allocate-open-items"]
 required = ["--period", "--as-known-at"]
-dont = ["Omit rate_binding to list the routed accounts and legal entities with journal activity at the selected sequence. Then pass one rate_binding per row as account_vid[/entity]=D:oid and the same period and sequence.", "Use retained PeriodClose Rates in the specified currencies. Preparation derives native source digests and deltas. Stage reviewed effects separately through fa_draft_stage_fx under current authority."]
+dont = ["Omit rate_binding to list the routed accounts and legal entities with journal activity at the selected sequence. Then pass one rate_binding per row as account_vid[/entity]=D:oid and the same period and sequence.", "Use retained PeriodClose Rates in the specified currencies. Preparation derives native source digests and deltas. Pass those same bindings to fa_draft_stage_fx to stage the complete inventory's nonzero adjustments in one owned draft under current authority."]
 mistakes = ["Selecting HEAD, guessing the closing Rate, or omitting an entity returned by discovery."]
 
 [[mcp.tool]]

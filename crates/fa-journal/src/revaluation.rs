@@ -5,10 +5,10 @@
 //! the original committed functional carrying amount plus prior adjustments.
 //! Every fresh posting reproduces the original and current source populations;
 //! its complete preparation frontier remains guarded until publication. Atomic
-//! batches and drafts compose intrinsic revaluations only across independent
-//! source accounts and dedicated valuation leaves. Planning, scratch rehearsal
-//! and independent promotion reuse these same source laws; mixed batches and
-//! overlapping source populations remain unsupported.
+//! batches and drafts compose revaluations of independent source populations.
+//! Disjoint legal entities may share an account and its dedicated valuation
+//! leaf for one period, route and valuation mode. Planning, scratch rehearsal and promotion
+//! all reproduce the same source laws before publishing an adjustment.
 
 mod history;
 mod items;
@@ -1371,11 +1371,25 @@ fn observe_verified<V: Vfs + Clone>(
         adjustments.push((*recorded_at, *vid, &entry.proposal, basis));
     }
     adjustments.sort_by_key(|(created_at, vid, _, _)| (*created_at, *vid));
-    if adjustments.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-        return Err(KernelError::Corrupt(
-            "multiple adjustments of one FX source were published in a single unguarded batch"
-                .into(),
-        ));
+    for publication in adjustments.chunk_by(|left, right| left.0 == right.0) {
+        if publication.len() == 1 {
+            continue;
+        }
+        let first = &publication[0].3;
+        let mut entities = BTreeSet::new();
+        if publication.iter().any(|(_, _, _, basis)| {
+            basis.period != first.period
+                || basis.closing_date != first.closing_date
+                || basis.routes_entry != first.routes_entry
+                || basis.routes_digest != first.routes_digest
+                || basis.item_allocation.is_some() != first.item_allocation.is_some()
+                || basis.entity.is_none_or(|entity| !entities.insert(entity))
+        }) {
+            return Err(KernelError::Corrupt(
+                "same-publication adjustments of an FX account do not partition one period, route and valuation mode by entity"
+                    .into(),
+            ));
+        }
     }
     for (recorded_at, _, proposal, basis) in adjustments {
         let prior_request = FxRevaluationRequest {
@@ -1474,7 +1488,7 @@ pub(crate) fn is_source_bound(proposal: &EntryPayload) -> bool {
 
 pub(crate) fn unsupported_batch() -> Refusal {
     unsupported(
-        "source-bound revaluations compose only in native batches or drafts of intrinsic Revaluation entries with distinct source and valuation accounts, optionally with nonapplying Original or Adjusting companions; keep companions outside every source and valuation account and revaluation offsets outside other members' protected accounts; dependent effects and other execution modes remain unsupported",
+        "source-bound revaluations compose only in native batches or drafts of independent intrinsic Revaluation entries; a shared source and valuation account require distinct legal entities under one period, route and valuation mode; nonapplying Original or Adjusting companions must stay outside every source and valuation account, and revaluation offsets must stay outside other sources' protected accounts",
     )
 }
 

@@ -97,10 +97,11 @@ pub(crate) struct SingletonClosingDraft(());
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SingletonCaseClosing(());
 
-/// Every intrinsic revaluation names a different source account. Native
-/// preparation proves each original and current basis; fresh batches also
-/// prove that no sibling or ordinary companion affects a source or dedicated
-/// valuation leaf. Companions carry no other aggregate or lifecycle effect.
+/// Every intrinsic revaluation names a distinct account and entity scope.
+/// A shared account and its dedicated valuation leaf may be used only by
+/// revaluations of disjoint legal entities for one period, route and mode.
+/// Ordinary companions carry no aggregate or lifecycle effect and stay
+/// outside every protected account.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IndependentRevaluationBatch(());
 
@@ -243,7 +244,7 @@ fn independent_revaluation_batch(
             Err(refusal) => return Ok(Err(member_refusal(index, refusal))),
         };
         if proposal.class != EntryClass::REVALUATION
-            || basis.is_none_or(|basis| !sources.insert(basis.source_account))
+            || basis.is_none_or(|basis| !sources.insert((basis.source_account, basis.entity)))
         {
             return Ok(Err(member_refusal(
                 index,
@@ -291,8 +292,10 @@ fn authorize_revaluation_batch<V: Vfs + Clone>(
 /// Authenticate each protected population only after every member has passed
 /// native source authority and law. Revaluations share the committed prefix,
 /// so staging a sibling must leave both its exposure and its adjustment
-/// history unchanged. Distinct valuation leaves also keep later historical
-/// replay unambiguous when every entry has the same publication sequence.
+/// history unchanged. Siblings sharing a valuation leaf must select distinct
+/// entities under the same period, route and valuation mode. The carrying
+/// law requires the shared account to have an entirely allocated history.
+/// Native preparation checks each adjustment's legs against its entity.
 fn admit_revaluation_batch_accounts<V: Vfs + Clone>(
     db: &Database<V>,
     ctx: &PurposeContexts,
@@ -305,6 +308,8 @@ fn admit_revaluation_batch_accounts<V: Vfs + Clone>(
         .map_err(WriteTxnError::Interrupted)?;
     let chart = crate::chart::read_at(db, book, at)?;
     let mut protected = BTreeMap::new();
+    let mut groups = BTreeMap::new();
+    let mut sources = vec![None; entries.len()];
     for (index, entry) in entries.iter().enumerate() {
         let basis = match crate::revaluation::admit(&entry.proposal) {
             Ok(Some(basis)) => basis,
@@ -328,8 +333,29 @@ fn admit_revaluation_batch_accounts<V: Vfs + Clone>(
                 crate::revaluation::unsupported_batch(),
             )));
         };
+        let group = (
+            basis.period,
+            basis.closing_date,
+            basis.routes_entry,
+            basis.entity.is_some(),
+            basis.item_allocation.is_some(),
+        );
+        if let Some(previous) = groups.get(&basis.source_account) {
+            if !group.3 || *previous != group {
+                return Ok(Err(member_refusal(
+                    index,
+                    crate::revaluation::unsupported_batch(),
+                )));
+            }
+        } else {
+            groups.insert(basis.source_account, group);
+        }
+        sources[index] = Some(basis.source_account);
         for account in [basis.source_account, route.valuation_account] {
-            if protected.insert(account, index).is_some() {
+            if protected
+                .insert(account, basis.source_account)
+                .is_some_and(|owner| owner != basis.source_account)
+            {
                 return Ok(Err(member_refusal(
                     index,
                     crate::revaluation::unsupported_batch(),
@@ -341,7 +367,7 @@ fn admit_revaluation_batch_accounts<V: Vfs + Clone>(
         if entry.proposal.legs.iter().any(|leg| {
             protected
                 .get(&leg.account_ref)
-                .is_some_and(|owner| *owner != index)
+                .is_some_and(|owner| Some(*owner) != sources[index])
         }) {
             return Ok(Err(member_refusal(
                 index,

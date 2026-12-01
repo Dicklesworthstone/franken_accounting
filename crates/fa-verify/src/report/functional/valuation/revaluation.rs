@@ -271,6 +271,8 @@ impl Prepared<'_> {
                 .ok_or_else(|| invalid("revaluation has sequence zero"))?;
             let (schema, declarations) = self.snapshot(before)?;
             let mut protected = BTreeMap::new();
+            let mut groups = BTreeMap::new();
+            let mut scopes = BTreeSet::new();
             let mut promotion_seen = false;
             for &index in members {
                 let Some(basis) = self.bases.get(&index) else {
@@ -310,22 +312,42 @@ impl Prepared<'_> {
                     self.registry,
                 )?;
                 self.shape(index, basis, route)?;
+                let group = (
+                    basis.period.as_str(),
+                    basis.date,
+                    basis.routes_entry,
+                    basis.entity.is_some(),
+                    basis.items.is_some(),
+                );
+                if !scopes.insert((basis.source, basis.entity))
+                    || groups
+                        .insert(basis.source, group)
+                        .is_some_and(|previous| !group.3 || previous != group)
+                {
+                    return Err(invalid(
+                        "atomic revaluations of one account require disjoint entities under one period, route and valuation mode",
+                    ));
+                }
                 for account in [basis.source, route.valuation] {
-                    if protected.insert(account, index).is_some() {
+                    if protected
+                        .insert(account, basis.source)
+                        .is_some_and(|owner| owner != basis.source)
+                    {
                         return Err(invalid(
-                            "atomic revaluations require distinct source and valuation accounts",
+                            "different revaluation sources share a protected account",
                         ));
                     }
                 }
             }
             for &index in members {
+                let source = self.bases.get(&index).map(|basis| basis.source);
                 if self.legs[index].iter().any(|leg| {
                     protected
                         .get(&leg.account)
-                        .is_some_and(|owner| *owner != index)
+                        .is_some_and(|owner| Some(*owner) != source)
                 }) {
                     return Err(invalid(
-                        "atomic revaluation effects touch another member's source or valuation account",
+                        "atomic revaluation effects touch another source's protected account",
                     ));
                 }
             }

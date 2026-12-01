@@ -1302,6 +1302,43 @@ fn close_fx_rate_bindings_lower_typed_scopes_under_read_and_post() {
             .collect::<Vec<_>>(),
         ["read", "post"]
     );
+
+    let stage = mcp.tool_for("close", Some("stage-fx")).unwrap();
+    assert_eq!(stage.wire_name(), "fa_draft_stage_fx");
+    let invocation = stage
+        .invocation(
+            &mcp,
+            reg,
+            &json!({
+                "period": "FY2026-P03",
+                "as_known_at": "17",
+                "draft": "march-fx",
+                "key": "march-stage",
+                "rate_binding": [&left, &right],
+                "allocate_open_items": true,
+            }),
+        )
+        .unwrap();
+    let args = fa_cli::args::parse(&invocation.argv, &reg.value_flags(), &reg.switches()).unwrap();
+    assert_eq!(args.positional, ["close", "stage-fx"]);
+    assert_eq!(args.flag("--draft"), Some("march-fx"));
+    assert_eq!(args.flag("--key"), Some("march-stage"));
+    assert_eq!(args.flag("--as-known-at"), Some("17"));
+    assert_eq!(
+        args.flag_all("--rate-binding"),
+        [left.as_str(), right.as_str()]
+    );
+    assert!(args.switch("--allocate-open-items"));
+    assert!(!args.switch("--yes"));
+    assert!(invocation.stdin.is_none());
+    assert_eq!(
+        fa_cli::cli::bound_command_ops("close", &args)
+            .unwrap()
+            .iter()
+            .map(|op| op.name())
+            .collect::<Vec<_>>(),
+        ["read", "post"]
+    );
 }
 
 #[test]

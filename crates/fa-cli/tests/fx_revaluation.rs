@@ -123,6 +123,17 @@ fn fx_agent_with_input(
     args: &[&str],
     input: Option<&str>,
 ) -> (u8, Json) {
+    let (status, mut events) = fx_agent_many_with_input(f, grants, args, input);
+    assert_eq!(events.len(), 1, "args={args:?}: {events:?}");
+    (status, events.pop().unwrap())
+}
+
+fn fx_agent_many_with_input(
+    f: &Fixture,
+    grants: &[&str],
+    args: &[&str],
+    input: Option<&str>,
+) -> (u8, Vec<Json>) {
     let authority = fa_cli::authority::LaunchAuthority::new(
         f.book.clone(),
         None,
@@ -144,15 +155,20 @@ fn fx_agent_with_input(
         &authority,
         true,
     );
-    let lines: Vec<_> = output.stdout.lines().collect();
-    assert_eq!(lines.len(), 1, "args={args:?}: {output:?}");
-    fa_cli::verbs::registry()
-        .expect("registry")
-        .check_line(lines[0])
-        .expect("registered FX Agent result");
-    let event = json::parse(lines[0]).expect("robot line");
-    assert_eq!(event.get("authority"), Some(&authority.envelope_json()));
-    (status, event)
+    let registry = fa_cli::verbs::registry().expect("registry");
+    let events = output
+        .stdout
+        .lines()
+        .map(|line| {
+            registry
+                .check_line(line)
+                .expect("registered FX Agent result");
+            let event = json::parse(line).expect("robot line");
+            assert_eq!(event.get("authority"), Some(&authority.envelope_json()));
+            event
+        })
+        .collect();
+    (status, events)
 }
 
 fn agent_ok(f: &Fixture, args: &[&str]) -> Json {
@@ -1136,61 +1152,256 @@ fn independent_account_revaluations_share_a_draft_and_promote_all_or_none() {
         }
         assert_eq!(head(&f.book), after);
 
-        // Export the actual native batch and its promotion in a signed
-        // functional artifact; the independent verifier replays both sources.
-        let certificate_file = f.dir.join("atomic-fx.cert");
-        let (status, certified) = run_many(
+        verify_atomic_fx_report(&f);
+    }
+}
+
+fn verify_atomic_fx_report(f: &Fixture) {
+    let certificate_file = f.dir.join("atomic-fx.cert");
+    let (status, certified) = run_many(
+        &f.book,
+        &[
+            "tb",
+            "--functional",
+            "--as-of",
+            "2026-01-31",
+            "--certificate-out",
+            certificate_file.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(status, 0, "{certified:?}");
+    assert_eq!(certified.len(), 2);
+    assert_eq!(text(&certified[1], "event"), "report_certificate");
+    let certificate =
+        fa::ReportArtifact::decode(&std::fs::read(&certificate_file).unwrap()).unwrap();
+    let locator = format!("C:{}", text(data(&certified[1]), "oid"));
+    let checkpoint = ok(&f.book, &["checkpoint", "create", "--grant", "witness"]);
+    let signed = ok(
+        &f.book,
+        &[
+            "proof",
+            "signed-checkpoint",
+            "--state",
+            text(data(&checkpoint), "oid"),
+        ],
+    );
+    let key: [u8; 32] = decode_hex(text(data(&signed), "checkpoint_public_key"))
+        .try_into()
+        .unwrap();
+    let exported = ok(
+        &f.book,
+        &[
+            "bundle",
+            "produce",
+            "--certificate",
+            &locator,
+            "--state",
+            text(data(&checkpoint), "oid"),
+        ],
+    );
+    let verified = fa_verify::report::verify_report_expected(
+        &decode_hex(text(data(&exported), "bytes")),
+        &[key],
+        None,
+        Some(&decode_hex(text(data(&exported), "receipt"))),
+        Some(certificate.digest()),
+    )
+    .expect("atomic native FX revaluations reproduce from their signed functional artifact");
+    assert_eq!(verified.output, certificate.output());
+    assert!(verified.functional_trial_balance.is_some());
+}
+
+#[test]
+fn entity_revaluations_share_one_account_batch_and_replay_offline() {
+    const DRAFT: &str = "january-entity-exposures";
+    for allocated in [false, true] {
+        let f = Fixture::with_entities(&["A:Alpha", "B:Beta"]);
+        f.post_source_for("entity-a-receivable", false, "100.00", Some("A"));
+        f.post_source_for("entity-b-receivable", false, "75.00", Some("B"));
+        let closing = f.closing_rate(12);
+        let rate = format!("D:{}", text(data(&closing), "oid"));
+        let at = head(&f.book).to_string();
+        if !allocated {
+            let mixed = "mixed-fx-modes";
+            agent_ok(&f, &["draft", "new", mixed]);
+            let single = |entity, key| {
+                vec![
+                    "close",
+                    "stage-fx",
+                    "--period",
+                    PERIOD,
+                    "--account",
+                    "1200",
+                    "--entity",
+                    entity,
+                    "--key",
+                    key,
+                    "--rate",
+                    rate.as_str(),
+                    "--as-known-at",
+                    at.as_str(),
+                    "--draft",
+                    mixed,
+                ]
+            };
+            agent_ok(&f, &single("A", "entity-a-aggregate"));
+            let mut changed = single("B", "entity-b-allocated");
+            changed.push("--allocate-open-items");
+            let (status, refusal) = fx_agent(&f, &["read", "post"], &changed);
+            assert_eq!(status, 3, "{refusal:?}");
+            assert_eq!(
+                text(data(&refusal), "refusal_id"),
+                code::CLASS_NOT_IMPLEMENTED
+            );
+            let draft = ok(&f.book, &["draft", "show", mixed]);
+            assert_eq!(rows(data(&draft), "intents").len(), 1);
+        }
+        agent_ok(&f, &["draft", "new", DRAFT]);
+        let baseline = ok(&f.book, &["tb", "--period", PERIOD]);
+        let rates = ok(
             &f.book,
             &[
-                "tb",
-                "--functional",
-                "--as-of",
-                "2026-01-31",
-                "--certificate-out",
-                certificate_file.to_str().unwrap(),
+                "close",
+                "fx-rates",
+                "--period",
+                PERIOD,
+                "--as-known-at",
+                &at,
             ],
-            None,
         );
-        assert_eq!(status, 0, "{certified:?}");
-        assert_eq!(certified.len(), 2);
-        assert_eq!(text(&certified[1], "event"), "report_certificate");
-        let certificate =
-            fa::ReportArtifact::decode(&std::fs::read(&certificate_file).unwrap()).unwrap();
-        let locator = format!("C:{}", text(data(&certified[1]), "oid"));
-        let checkpoint = ok(&f.book, &["checkpoint", "create", "--grant", "witness"]);
-        let signed = ok(
+        let scopes = rows(data(&rates), "scopes");
+        assert_eq!(scopes.len(), 2);
+        let bindings: Vec<_> = scopes
+            .iter()
+            .map(|scope| {
+                format!(
+                    "{}/{}={rate}",
+                    text(scope, "account_vid"),
+                    text(scope, "entity")
+                )
+            })
+            .collect();
+        let stage = |at: &str, selected: &[&str]| {
+            let mut args = vec![
+                "close",
+                "stage-fx",
+                "--period",
+                PERIOD,
+                "--as-known-at",
+                at,
+                "--key",
+                "revalue-all-entities",
+                "--draft",
+                DRAFT,
+            ];
+            if allocated {
+                args.push("--allocate-open-items");
+            }
+            for binding in selected {
+                args.extend(["--rate-binding", *binding]);
+            }
+            fx_agent_many_with_input(&f, &["read", "post"], &args, None)
+        };
+        for invalid in [vec![bindings[0].as_str()], vec![&bindings[0], &bindings[0]]] {
+            let (status, refused) = stage(&at, &invalid);
+            assert_eq!(status, 2, "{refused:?}");
+        }
+        let draft = ok(&f.book, &["draft", "show", DRAFT]);
+        assert!(rows(data(&draft), "intents").is_empty());
+        let (status, planned) = stage(&at, &[&bindings[1], &bindings[0]]);
+        assert_eq!(status, 0, "{planned:?}");
+        assert_eq!(planned.len(), 2);
+        let control = text(data(&planned[0]), "control_entry");
+        for event in &planned {
+            assert_eq!(text(event, "event"), "draft_planned");
+            assert_eq!(text(data(event), "control_entry"), control);
+        }
+        let staged: Vec<_> = planned
+            .iter()
+            .map(|event| text(data(event), "entry"))
+            .collect();
+        let (status, retry) = stage(&at, &[&bindings[0], &bindings[1]]);
+        assert_eq!(status, 0, "{retry:?}");
+        assert_eq!(retry.len(), 2);
+        for (event, entry) in retry.iter().zip(&staged) {
+            assert_eq!(text(data(event), "entry"), *entry);
+            assert_eq!(text(data(event), "control_entry"), control);
+            assert_eq!(data(event).get("already_recorded"), Some(&Json::Bool(true)));
+        }
+        let preview = ok(&f.book, &["tb", "--period", PERIOD]);
+        assert_eq!(rows(data(&preview), "rows"), rows(data(&baseline), "rows"));
+
+        let promoted = ok(
             &f.book,
-            &[
-                "proof",
-                "signed-checkpoint",
-                "--state",
-                text(data(&checkpoint), "oid"),
-            ],
+            &["draft", "promote", DRAFT, "--as", "fx-controller", "--yes"],
         );
-        let key: [u8; 32] = decode_hex(text(data(&signed), "checkpoint_public_key"))
-            .try_into()
-            .unwrap();
-        let exported = ok(
-            &f.book,
-            &[
-                "bundle",
-                "produce",
-                "--certificate",
-                &locator,
-                "--state",
-                text(data(&checkpoint), "oid"),
-            ],
+        let entries = rows(data(&promoted), "entries");
+        assert_eq!(
+            entries
+                .iter()
+                .map(|value| value.as_str().unwrap())
+                .collect::<Vec<_>>(),
+            staged
         );
-        let verified = fa_verify::report::verify_report_expected(
-            &decode_hex(text(data(&exported), "bytes")),
-            &[key],
-            None,
-            Some(&decode_hex(text(data(&exported), "receipt"))),
-            Some(certificate.digest()),
-        )
-        .expect("atomic native FX revaluations reproduce from their signed functional artifact");
-        assert_eq!(verified.output, certificate.output());
-        assert!(verified.functional_trial_balance.is_some());
+        {
+            let keys = BookKeys::load(&f.book.join("book.keys")).unwrap();
+            let book = Book::open_dir(&f.book, keys, Entropy::production()).unwrap();
+            let sequence = integer(data(&promoted), "recorded_at");
+            let amounts = BTreeMap::from([("A", 1000), ("B", 750)].map(|(code, delta)| {
+                (
+                    fa_model::entity_value_vid(book.context().book_id, code),
+                    delta,
+                )
+            }));
+            for (entry, scope) in staged.iter().zip(scopes) {
+                let vid = VId(u128::from_str_radix(entry, 16).unwrap());
+                let (posted, recorded_at) = book.read_entry(vid).unwrap().unwrap();
+                assert_eq!(i128::from(recorded_at.0), sequence);
+                let expected = VId(u128::from_str_radix(text(scope, "entity"), 16).unwrap());
+                assert_eq!(posted.proposal.legs[0].amount.mantissa, amounts[&expected]);
+                assert!(posted.proposal.legs.iter().all(|leg| {
+                    leg.dimension_set
+                        .contains(&(fa_model::LEGAL_ENTITY_DIMENSION, expected))
+                }));
+            }
+        }
+        for (entity, carrying) in [("A", "120.00 USD"), ("B", "90.00 USD")] {
+            let review = ok(
+                &f.book,
+                &[
+                    "fx",
+                    "revalue",
+                    "--period",
+                    PERIOD,
+                    "--account",
+                    "1200",
+                    "--entity",
+                    entity,
+                    "--rate",
+                    &rate,
+                    "--key",
+                    "observe-after-promotion",
+                    "--review-only",
+                ],
+            );
+            assert_eq!(text(&review, "event"), "fx_revaluation_noop");
+            assert_eq!(text(data(&review), "current_carrying_net"), carrying);
+        }
+        let after = head(&f.book).to_string();
+        let (status, noop) = stage(&after, &[&bindings[0], &bindings[1]]);
+        assert_eq!(status, 0, "{noop:?}");
+        let [noop] = noop.as_slice() else {
+            panic!("expected the complete zero inventory");
+        };
+        assert_eq!(text(noop, "event"), "close_fx_rates");
+        let zero = rows(data(noop), "scopes");
+        assert_eq!(zero.len(), 2);
+        assert!(
+            zero.iter()
+                .all(|scope| scope.get("noop") == Some(&Json::Bool(true)))
+        );
+        verify_atomic_fx_report(&f);
     }
 }
 
