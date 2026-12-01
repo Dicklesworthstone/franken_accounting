@@ -226,7 +226,7 @@ pub fn same_same_different(rows: &[Row], window: i32) -> Vec<(usize, usize)> {
         let Some(next_day) = later.iter().map(|b| b.date.0).min() else {
             continue;
         };
-        if next_day - a.date.0 > window {
+        if i64::from(next_day) - i64::from(a.date.0) > i64::from(window) {
             continue;
         }
         let b = later
@@ -312,8 +312,11 @@ pub fn first_digit_counts_for(rows: &[Row], unit: u32, debit: bool) -> [u64; 9] 
             if l.debit != debit || l.unit != unit {
                 continue;
             }
+            let Some(min) = 10u128.checked_pow(l.scale) else {
+                continue;
+            };
             let mut m = l.mantissa.unsigned_abs();
-            if m < 10u128.pow(l.scale) {
+            if m < min {
                 continue;
             }
             while m >= 10 {
@@ -368,8 +371,22 @@ pub fn benford_mad_1e9(counts: &[u64; 9]) -> i128 {
 /// naive flow of value from the credited account to the debited one.
 fn transfer(r: &Row) -> Option<(&str, &str, u32, i128)> {
     match r.legs.as_slice() {
-        [a, b] if a.debit && !b.debit => Some((&b.account, &a.account, a.unit, a.mantissa.abs())),
-        [a, b] if !a.debit && b.debit => Some((&a.account, &b.account, a.unit, b.mantissa.abs())),
+        [a, b]
+            if a.debit
+                && !b.debit
+                && a.unit == b.unit
+                && a.mantissa.unsigned_abs() == b.mantissa.unsigned_abs() =>
+        {
+            Some((&b.account, &a.account, a.unit, a.mantissa.checked_abs()?))
+        }
+        [a, b]
+            if !a.debit
+                && b.debit
+                && a.unit == b.unit
+                && a.mantissa.unsigned_abs() == b.mantissa.unsigned_abs() =>
+        {
+            Some((&a.account, &b.account, a.unit, b.mantissa.checked_abs()?))
+        }
         _ => None,
     }
 }
@@ -404,12 +421,12 @@ pub fn round_trips(
             let Some((from_b, to_b, unit_b, m_b)) = transfer(b) else {
                 continue;
             };
-            let gap = b.date.0 - a.date.0;
+            let gap = i64::from(b.date.0) - i64::from(a.date.0);
             if from_a == to_b
                 && to_a == from_b
                 && unit_a == unit_b
                 && m_a == m_b
-                && (0..=window).contains(&gap)
+                && (0..=i64::from(window)).contains(&gap)
             {
                 matched.insert(a.index);
                 matched.insert(b.index);
@@ -462,7 +479,9 @@ pub fn structuring_for_unit(
         let mut start = 0usize;
         while start < seq.len() {
             let mut end = start + 1;
-            while end < seq.len() && seq[end].0 - seq[end - 1].0 <= window {
+            while end < seq.len()
+                && i64::from(seq[end].0) - i64::from(seq[end - 1].0) <= i64::from(window)
+            {
                 end += 1;
             }
             let slice = &seq[start..end];
@@ -1067,10 +1086,13 @@ pub fn network_pro_rata_held(
 /// (`fa-dh9g`). Returns `(quantile_rank_1based, calibrated_threshold)`.
 #[must_use]
 pub fn naive_split_conformal_quantile(clean_scores: &[i128], alpha_bps: u32) -> (usize, i128) {
+    let n = clean_scores.len();
+    if n == 0 {
+        return (1, i128::MAX);
+    }
     let mut s = clean_scores.to_vec();
     s.sort();
-    let n = s.len();
-    let num = ((n as u128) + 1) * (10_000u128 - u128::from(alpha_bps));
+    let num = ((n as u128) + 1) * 10_000u128.saturating_sub(u128::from(alpha_bps));
     let k = num.div_ceil(10_000) as usize;
     if k == 0 {
         (1, s[0])
@@ -1178,7 +1200,11 @@ pub fn naive_stringer_bound_mantissa(
             taints.push((over, bv));
         }
     }
-    taints.sort_by(|a, b| (b.0 * a.1).cmp(&(a.0 * b.1)));
+    taints.sort_by(|a, b| {
+        Int::from_i128(b.0)
+            .mul(&Int::from_i128(a.1))
+            .cmp(&Int::from_i128(a.0).mul(&Int::from_i128(b.1)))
+    });
 
     // Exact common-denominator sum over (10_000 * prod(bv_i)) using Int limbs:
     let mut common_den = Int::from_i128(10_000);
@@ -1217,9 +1243,13 @@ pub fn naive_stringer_bound_mantissa(
         num = num.add(&term);
     }
 
-    let num_i = num.to_i128().expect("fits i128");
-    let den_i = common_den.to_i128().expect("fits i128");
-    (num_i + den_i - 1) / den_i
+    let (q, r) = num.div_rem(&common_den).expect("positive denominator");
+    let ceil = if r.is_zero() {
+        q
+    } else {
+        q.add(&Int::from_i128(1))
+    };
+    ceil.to_i128().expect("fits i128")
 }
 
 /// Independent reference oracle for `jet.unusual_accounts` (`FA-EVID-L24`).
@@ -1301,9 +1331,12 @@ pub fn second_digit_counts_for(rows: &[Row], unit: Option<u32>, debit: bool) -> 
             if l.debit != debit || unit.is_some_and(|u| l.unit != u) {
                 continue;
             }
-            let min = 10i128.pow(l.scale) * 10;
-            if l.mantissa.abs() >= min {
-                let s = l.mantissa.abs().to_string();
+            let Some(min) = l.scale.checked_add(1).and_then(|e| 10u128.checked_pow(e)) else {
+                continue;
+            };
+            let mag = l.mantissa.unsigned_abs();
+            if mag >= min {
+                let s = mag.to_string();
                 let bytes = s.as_bytes();
                 if bytes.len() >= 2 {
                     let d = (bytes[1] - b'0') as usize;
@@ -1324,9 +1357,12 @@ pub fn first_two_digits_counts_for(rows: &[Row], unit: Option<u32>, debit: bool)
             if l.debit != debit || unit.is_some_and(|u| l.unit != u) {
                 continue;
             }
-            let min = 10i128.pow(l.scale) * 10;
-            if l.mantissa.abs() >= min {
-                let s = l.mantissa.abs().to_string();
+            let Some(min) = l.scale.checked_add(1).and_then(|e| 10u128.checked_pow(e)) else {
+                continue;
+            };
+            let mag = l.mantissa.unsigned_abs();
+            if mag >= min {
+                let s = mag.to_string();
                 let bytes = s.as_bytes();
                 if bytes.len() >= 2 {
                     let d1 = (bytes[0] - b'0') as usize;
@@ -1350,28 +1386,32 @@ pub fn relative_size_factor_by_account(
     min_subset_size: usize,
     min_rsf_bps: i128,
 ) -> Vec<(String, u32, i128)> {
-    let mut groups: BTreeMap<(String, u32), Vec<i128>> = BTreeMap::new();
+    let mut groups: BTreeMap<(String, u32), Vec<u128>> = BTreeMap::new();
     for r in live_rows(rows) {
         for l in &r.legs {
-            if l.debit && l.mantissa.abs() > 0 {
-                groups
-                    .entry((l.account.clone(), l.unit))
-                    .or_default()
-                    .push(l.mantissa.abs());
+            let mag = l.mantissa.unsigned_abs();
+            if l.debit && mag > 0 {
+                groups.entry((l.account.clone(), l.unit)).or_default().push(mag);
             }
         }
     }
+    let min_needed = min_subset_size.max(2);
     let mut out = Vec::new();
     for ((acct, unit), mut vals) in groups {
-        if vals.len() < min_subset_size {
+        if vals.len() < min_needed {
             continue;
         }
         vals.sort_by(|a, b| b.cmp(a));
         let largest = vals[0];
         let second = vals[1];
         if second > 0 {
-            let rsf_bps = (largest * 10_000) / second;
-            if rsf_bps >= min_rsf_bps {
+            let (q, _) = crate::Int::from_u128(largest)
+                .mul(&crate::Int::from_u128(10_000))
+                .div_rem(&crate::Int::from_u128(second))
+                .expect("positive second");
+            if let Some(rsf_bps) = q.to_i128()
+                && rsf_bps >= min_rsf_bps
+            {
                 out.push((acct, unit, rsf_bps));
             }
         }
@@ -1426,18 +1466,30 @@ pub fn naive_mad_table_1e9(counts: &[u64], expected_1e9: &[i128]) -> i128 {
 /// an arbitrary expected-proportion table (`fa-vpk`).
 #[must_use]
 pub fn naive_chi_square_table_1e6(counts: &[u64], expected_1e9: &[i128]) -> i128 {
-    let n: i128 = counts.iter().map(|c| i128::from(*c)).sum();
-    if n == 0 {
+    use crate::Int;
+    let n = counts
+        .iter()
+        .fold(Int::zero(), |acc, &c| acc.add(&Int::from_u128(u128::from(c))));
+    if n.is_zero() {
         return 0;
     }
-    let mut sum = 0i128;
+    let scale_1e9 = Int::from_u128(1_000_000_000);
+    let scale_1e6 = Int::from_u128(1_000_000);
+    let mut sum = Int::zero();
     for (&c, &p) in counts.iter().zip(expected_1e9.iter()) {
-        let diff = i128::from(c) * 1_000_000_000 - n * p;
-        let num = diff * diff * 1_000_000;
-        let den = n * p * 1_000_000_000;
-        sum += num / den;
+        if p <= 0 {
+            continue;
+        }
+        let p_int = Int::from_i128(p);
+        let diff = Int::from_u128(u128::from(c))
+            .mul(&scale_1e9)
+            .sub(&n.mul(&p_int));
+        let num = diff.mul(&diff).mul(&scale_1e6);
+        let den = n.mul(&p_int).mul(&scale_1e9);
+        let (q, _) = num.div_rem(&den).expect("positive denominator");
+        sum = sum.add(&q);
     }
-    sum
+    sum.to_i128().expect("fits i128")
 }
 
 /// Independent reference oracle for Kolmogorov-Smirnov supremum distance
@@ -1707,5 +1759,35 @@ mod tests {
         let (tie_traced, tie_carriers) = trace(&tie_rows, "1000", 1, claim, TraceLaw::ProRata);
         assert_eq!(tie_traced, 4);
         assert_eq!(tie_carriers, vec![2]);
+    }
+
+    #[test]
+    fn wide_stringer_chi_square_rsf_and_quantile_edges_do_not_overflow_or_panic() {
+        // 5 taints with bv = 10^9 makes common_den = 10^49 > i128::MAX; Int div_rem succeeds.
+        let pairs = vec![
+            (1_000_000_000, 900_000_000),
+            (1_000_000_001, 900_000_001),
+            (1_000_000_002, 900_000_002),
+            (1_000_000_003, 900_000_003),
+            (1_000_000_004, 900_000_004),
+        ];
+        let bound = naive_stringer_bound_mantissa(2_000_000_000, 9_500, &pairs);
+        assert!(bound > 0);
+
+        // Large population chi-square would overflow i128 without Int limbs.
+        let chi = naive_chi_square_table_1e6(&[10_000_000, 0], &[500_000_000, 500_000_000]);
+        assert_eq!(chi, 10_000_000_000_000);
+
+        // min_subset_size < 2 with a 1-item group must not index-panic.
+        let single = vec![row(0, 1, "1000", "4000", 840, 10_000)];
+        assert!(relative_size_factor_by_account(&single, 1, 10_000).is_empty());
+
+        // Empty clean scores must not panic even at alpha_bps = 10_000.
+        assert_eq!(naive_split_conformal_quantile(&[], 10_000), (1, i128::MAX));
+
+        // Mismatched-unit two-leg row is not treated as a transfer.
+        let mut mismatched = row(0, 1, "1000", "1010", 840, 10_000);
+        mismatched.legs[1].unit = 978;
+        assert!(round_trips(&[mismatched], 7, &|_| true).is_empty());
     }
 }

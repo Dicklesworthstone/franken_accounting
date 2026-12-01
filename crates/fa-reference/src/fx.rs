@@ -954,8 +954,16 @@ pub fn remeasure_temporal_oracle(
             return Err(format!("line {idx} has non-positive record_mantissa"));
         }
         match line.side {
-            Side::Debit => rec_dr += line.record_mantissa,
-            Side::Credit => rec_cr += line.record_mantissa,
+            Side::Debit => {
+                rec_dr = rec_dr
+                    .checked_add(line.record_mantissa)
+                    .ok_or_else(|| "record debit overflow".to_string())?;
+            }
+            Side::Credit => {
+                rec_cr = rec_cr
+                    .checked_add(line.record_mantissa)
+                    .ok_or_else(|| "record credit overflow".to_string())?;
+            }
         }
         let quote = match line.basis {
             OracleRemeasurementBasis::MonetaryClosing => closing_quote,
@@ -979,13 +987,29 @@ pub fn remeasure_temporal_oracle(
 
         if line.is_income_statement {
             match line.side {
-                Side::Credit => pre_fx_pnl_cr_minus_dr += func,
-                Side::Debit => pre_fx_pnl_cr_minus_dr -= func,
+                Side::Credit => {
+                    pre_fx_pnl_cr_minus_dr = pre_fx_pnl_cr_minus_dr
+                        .checked_add(func)
+                        .ok_or_else(|| "pre-fx income overflow".to_string())?;
+                }
+                Side::Debit => {
+                    pre_fx_pnl_cr_minus_dr = pre_fx_pnl_cr_minus_dr
+                        .checked_sub(func)
+                        .ok_or_else(|| "pre-fx income overflow".to_string())?;
+                }
             }
         } else {
             match line.side {
-                Side::Debit => bs_dr_minus_cr += func,
-                Side::Credit => bs_dr_minus_cr -= func,
+                Side::Debit => {
+                    bs_dr_minus_cr = bs_dr_minus_cr
+                        .checked_add(func)
+                        .ok_or_else(|| "remeasured balance sheet overflow".to_string())?;
+                }
+                Side::Credit => {
+                    bs_dr_minus_cr = bs_dr_minus_cr
+                        .checked_sub(func)
+                        .ok_or_else(|| "remeasured balance sheet overflow".to_string())?;
+                }
             }
         }
     }
@@ -1000,8 +1024,11 @@ pub fn remeasure_temporal_oracle(
     // the delta-cumulative remeasurement gain/loss for this period is:
     //   delta_gain = bs_dr_minus_cr - (prior_retained_earnings_functional + pre_fx_pnl_cr_minus_dr)
     // and cumulative_gain = prior_cumulative_remeasurement_gain_credit + delta_gain.
+    let prior_plus_pnl = prior_retained_earnings_functional
+        .checked_add(pre_fx_pnl_cr_minus_dr)
+        .ok_or_else(|| "delta remeasurement gain overflow".to_string())?;
     let delta_gain = bs_dr_minus_cr
-        .checked_sub(prior_retained_earnings_functional + pre_fx_pnl_cr_minus_dr)
+        .checked_sub(prior_plus_pnl)
         .ok_or_else(|| "delta remeasurement gain overflow".to_string())?;
     let cumulative_gain = prior_cumulative_remeasurement_gain_credit
         .checked_add(delta_gain)
@@ -1408,5 +1435,65 @@ mod carrying_tests {
         let cells = fold_functional_period(&entries, 1, "P1").unwrap();
         assert_eq!(cells[&(20, 1, "P1".into(), None)], (0, 0, 2));
         assert_eq!(cells[&(30, 1, "P1".into(), None)], (2, 2, 2));
+    }
+
+    #[test]
+    fn remeasure_temporal_oracle_returns_err_instead_of_panicking_on_overflow() {
+        let par = OracleRateQuote {
+            quote_unit: 1,
+            quote_scale: 2,
+            rate_num: 1,
+            rate_den: 1,
+            rounding_law: "HalfEven".into(),
+        };
+        let lines = vec![
+            OracleRemeasurementLine {
+                account: 1000,
+                is_income_statement: false,
+                basis: OracleRemeasurementBasis::MonetaryClosing,
+                side: Side::Debit,
+                record_mantissa: i128::MAX,
+            },
+            OracleRemeasurementLine {
+                account: 1010,
+                is_income_statement: false,
+                basis: OracleRemeasurementBasis::MonetaryClosing,
+                side: Side::Debit,
+                record_mantissa: 1,
+            },
+        ];
+        let err = remeasure_temporal_oracle(&lines, 2, 2, &par, &par, &BTreeMap::new(), 0, 0, 0)
+            .unwrap_err();
+        assert!(err.contains("overflow"), "{err}");
+
+        let pnl_lines = vec![
+            OracleRemeasurementLine {
+                account: 1000,
+                is_income_statement: false,
+                basis: OracleRemeasurementBasis::MonetaryClosing,
+                side: Side::Debit,
+                record_mantissa: 100,
+            },
+            OracleRemeasurementLine {
+                account: 4000,
+                is_income_statement: true,
+                basis: OracleRemeasurementBasis::FlowAverage,
+                side: Side::Credit,
+                record_mantissa: 100,
+            },
+        ];
+        let err = remeasure_temporal_oracle(
+            &pnl_lines,
+            2,
+            2,
+            &par,
+            &par,
+            &BTreeMap::new(),
+            0,
+            i128::MAX,
+            0,
+        )
+        .unwrap_err();
+        assert!(err.contains("overflow"), "{err}");
     }
 }
