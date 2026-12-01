@@ -866,7 +866,11 @@ fn extreme_exponents_dates_and_domain_violations_return_errors_not_panics() {
         Err(DeriveError::Overflow)
     );
 
-    // round_residue: power + scale overflow
+    // round_residue: negative power is refused; power + scale overflow is refused
+    assert!(matches!(
+        eval("round_residue", &[("power", "-1"), ("unit", "USD")], &["100"]),
+        Err(DeriveError::BadParam(_))
+    ));
     assert_eq!(
         eval("round_residue", &[("power", &max_i128), ("unit", "USD")], &["100"]),
         Err(DeriveError::Overflow)
@@ -886,13 +890,29 @@ fn extreme_exponents_dates_and_domain_violations_return_errors_not_panics() {
         Err(DeriveError::Overflow)
     );
 
-    // round_density_z2: impossible domain (big_x > big_n or negative counts) is refused,
-    // never falsely flagged.
+    // round_density_z2: impossible domain (big_x > big_n, negative counts, or
+    // subset counts exceeding book round/non-round counts) is refused, never falsely flagged.
     assert!(matches!(
         eval(
             "round_density_z2",
             &[("min_legs", "1"), ("z_squared", "9")],
             &["1", "1", "5", "2"]
+        ),
+        Err(DeriveError::BadParam(_))
+    ));
+    assert!(matches!(
+        eval(
+            "round_density_z2",
+            &[("min_legs", "1"), ("z_squared", "9")],
+            &["1", "20", "0", "100"]
+        ),
+        Err(DeriveError::BadParam(_))
+    ));
+    assert!(matches!(
+        eval(
+            "round_density_z2",
+            &[("min_legs", "1"), ("z_squared", "9")],
+            &["0", "20", "90", "100"]
         ),
         Err(DeriveError::BadParam(_))
     ));
@@ -913,10 +933,19 @@ fn extreme_exponents_dates_and_domain_violations_return_errors_not_panics() {
         Ok("untested".into())
     );
 
-    // benford_mad: negative counts refused; zero population with min_population=0 is untested
-    // instead of dividing by zero; overflowing bands return Overflow.
+    // benford_mad: negative counts, invalid tables, and misordered bands refused;
+    // zero population with min_population=0 is untested instead of dividing by zero;
+    // overflowing bands return Overflow.
     assert!(matches!(
         benford_mad(&[-1, 1, 0, 0, 0, 0, 0, 0, 0], &BENFORD_1E9, 0, [6, 12, 15]),
+        Err(DeriveError::BadParam(_))
+    ));
+    assert!(matches!(
+        benford_mad(&[600, 0, 0, 0, 0, 0, 0, 0, 0], &[0; 9], 10, [6, 12, 15]),
+        Err(DeriveError::BadParam(_))
+    ));
+    assert!(matches!(
+        benford_mad(&[600, 0, 0, 0, 0, 0, 0, 0, 0], &BENFORD_1E9, 10, [15, 12, 6]),
         Err(DeriveError::BadParam(_))
     ));
     assert_eq!(
@@ -928,7 +957,7 @@ fn extreme_exponents_dates_and_domain_violations_return_errors_not_panics() {
             &[600, 0, 0, 0, 0, 0, 0, 0, 0],
             &BENFORD_1E9,
             10,
-            [i128::MAX, 12, 15]
+            [6, 12, i128::MAX]
         ),
         Err(DeriveError::Overflow)
     );

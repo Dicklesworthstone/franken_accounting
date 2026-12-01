@@ -113,9 +113,17 @@ pub struct Expected {
     pub ordinals: Vec<i128>,
 }
 
-/// The order the procedure sorts a debit leg by: (account VId, unit,
-/// magnitude).
-type SortKey<'a> = (u128, &'a str, i128);
+/// The order the procedure sorts a debit leg by: (account VId, registered
+/// unit ID, magnitude). Falls back to `u32::MAX` plus code only for synthetic
+/// test units absent from `registries/units.toml`.
+type SortKey<'a> = (u128, u32, &'a str, i128);
+
+fn unit_sort_id(code: &str) -> u32 {
+    fa_registry::units_embedded()
+        .ok()
+        .and_then(|units| units.into_iter().find(|u| u.code == code).map(|u| u.id))
+        .unwrap_or(u32::MAX)
+}
 
 /// The debit legs on accounts holding the rule's role, keyed as the
 /// procedure sorts them, with the account's VId supplied by `vid`.
@@ -129,7 +137,15 @@ fn candidates<'a>(
         .iter()
         .filter(|l| l.debit && l.role.as_deref() == Some(rule.role()))
     {
-        out.push(((vid(&leg.account)?, leg.unit.as_str(), leg.magnitude), leg));
+        out.push((
+            (
+                vid(&leg.account)?,
+                unit_sort_id(&leg.unit),
+                leg.unit.as_str(),
+                leg.magnitude,
+            ),
+            leg,
+        ));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Some(out)
@@ -364,5 +380,23 @@ mod tests {
         let vids: BTreeMap<String, u128> = [("1500".into(), 1)].into();
         let e = expect_rel(&min, &one_account, &vids).unwrap();
         assert_eq!((e.magnitude, e.ordinals), (3, vec![1, 2]));
+    }
+
+    #[test]
+    fn multi_unit_same_account_sorts_by_registered_unit_id_not_code() {
+        // USD has registered id 0 and EUR has id 1, even though "EUR" < "USD"
+        // lexicographically. ExpenseCapitalization sorts by numeric UnitId.
+        let mut eur_leg = leg(0, "1500", Some("fixed_asset"), true, 100);
+        eur_leg.unit = "EUR".into();
+        let usd_leg = leg(1, "1500", Some("fixed_asset"), true, 500);
+        let legs = vec![eur_leg, usd_leg];
+        let min = RelRule::parse("min_vid_debit_leg{fixed_asset}", &ROLES).unwrap();
+        let max = RelRule::parse("max_vid_debit_leg{fixed_asset}", &ROLES).unwrap();
+        let vids: BTreeMap<String, u128> = [("1500".into(), 42)].into();
+
+        let lo = expect_rel(&min, &legs, &vids).unwrap();
+        assert_eq!((lo.unit.as_str(), lo.magnitude, lo.ordinals), ("USD", 500, vec![1]));
+        let hi = expect_rel(&max, &legs, &vids).unwrap();
+        assert_eq!((hi.unit.as_str(), hi.magnitude, hi.ordinals), ("EUR", 100, vec![0]));
     }
 }

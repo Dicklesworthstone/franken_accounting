@@ -67,6 +67,13 @@ pub fn fifo_cohort(
             .get("checks")
             .and_then(Json::as_array)
             .ok_or("missing fa-verify checks")?;
+        if checks.is_empty()
+            || checks
+                .iter()
+                .any(|c| c.get("result").and_then(Json::as_str) != Some("pass"))
+        {
+            return Err("FIFO source report contains a non-passing or empty checks list".into());
+        }
         let detail = |name: &str| {
             let mut rows = checks
                 .iter()
@@ -166,11 +173,17 @@ pub fn recomputed(
         .get("checks")
         .and_then(Json::as_array)
         .unwrap_or_default();
+    if checks.is_empty()
+        || checks
+            .iter()
+            .any(|c| c.get("result").and_then(Json::as_str) != Some("pass"))
+    {
+        return Err("expected every fa-verify report check to pass".into());
+    }
     let named = |name: &'static str| {
-        checks.iter().filter(move |c| {
-            c.get("check").and_then(Json::as_str) == Some(name)
-                && c.get("result").and_then(Json::as_str) == Some("pass")
-        })
+        checks
+            .iter()
+            .filter(move |c| c.get("check").and_then(Json::as_str) == Some(name))
     };
     let detail = |c: &Json, key: &str| c.get("detail").and_then(|d| d.get(key)).cloned();
     let text = |c: &Json, key: &str| detail(c, key).and_then(|v| v.as_str().map(str::to_string));
@@ -199,19 +212,29 @@ pub fn recomputed(
                 })?
         }
         Recomputed::TrialBalanceRow => {
-            let row = named("trial_balance_row")
-                .find(|c| text(c, "code").as_deref() == Some(target) && in_unit(c))
-                .ok_or_else(|| {
-                    format!("expected a recomputed trial-balance row {target} observed none")
-                })?;
+            let mut rows = named("trial_balance_row")
+                .filter(|c| text(c, "code").as_deref() == Some(target) && in_unit(c));
+            let row = rows.next().ok_or_else(|| {
+                format!("expected a recomputed trial-balance row {target} observed none")
+            })?;
+            if rows.next().is_some() {
+                return Err(format!(
+                    "expected exactly one recomputed trial-balance row {target}"
+                ));
+            }
             net(row)?
         }
         Recomputed::StatementLine => {
-            let line = named("statement_line")
-                .find(|c| text(c, "code").as_deref() == Some(target) && in_unit(c))
-                .ok_or_else(|| {
-                    format!("expected a recomputed statement line {target} observed none")
-                })?;
+            let mut lines = named("statement_line")
+                .filter(|c| text(c, "code").as_deref() == Some(target) && in_unit(c));
+            let line = lines.next().ok_or_else(|| {
+                format!("expected a recomputed statement line {target} observed none")
+            })?;
+            if lines.next().is_some() {
+                return Err(format!(
+                    "expected exactly one recomputed statement line {target}"
+                ));
+            }
             let amount = detail(line, "amounts")
                 .and_then(|a| a.as_array().and_then(<[Json]>::first).cloned())
                 .and_then(|a| a.as_str().map(str::to_string))
@@ -350,6 +373,68 @@ mod tests {
         assert!(
             recomputed(
                 &report("verified", &failing_canonical),
+                Recomputed::TrialBalanceRow,
+                "1100",
+                1
+            )
+            .is_err()
+        );
+        // Any failing check anywhere in a claimed verified report (e.g., a
+        // failing checkpoint or a second failing balance_explanation_cell) must
+        // fail closed rather than being skipped.
+        let failing_checkpoint = [
+            r#"{"check":"checkpoint","scope":"checkpoint","result":"fail","detail":{},"reason":"bad sig"}"#.to_string(),
+            check(
+                "trial_balance_row",
+                r#""code":"1100","unit":1,"debits":"125000","credits":"0""#,
+            ),
+            CANONICAL.to_string(),
+        ]
+        .join(",");
+        assert!(
+            recomputed(
+                &report("verified", &failing_checkpoint),
+                Recomputed::TrialBalanceRow,
+                "1100",
+                1
+            )
+            .is_err()
+        );
+        let partial_failing_cell = [
+            check("balance_explanation", r#""period":"FY2026-P01""#),
+            check(
+                "balance_explanation_cell",
+                r#""column":"posted","unit":1,"debits":"100000","credits":"10000""#,
+            ),
+            r#"{"check":"balance_explanation_cell","scope":"recomputation","result":"fail","detail":{"column":"posted","unit":1,"debits":"500","credits":"0"},"reason":"tampered"}"#.to_string(),
+            CANONICAL.to_string(),
+        ]
+        .join(",");
+        assert!(
+            recomputed(
+                &report("verified", &partial_failing_cell),
+                Recomputed::Explanation,
+                "1100",
+                1
+            )
+            .is_err()
+        );
+        // Duplicate matching trial-balance rows or statement lines are refused.
+        let duplicate_tb = [
+            check(
+                "trial_balance_row",
+                r#""code":"1100","unit":1,"debits":"125000","credits":"0""#,
+            ),
+            check(
+                "trial_balance_row",
+                r#""code":"1100","unit":1,"debits":"999999","credits":"0""#,
+            ),
+            CANONICAL.to_string(),
+        ]
+        .join(",");
+        assert!(
+            recomputed(
+                &report("verified", &duplicate_tb),
                 Recomputed::TrialBalanceRow,
                 "1100",
                 1

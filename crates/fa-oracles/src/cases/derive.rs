@@ -514,7 +514,11 @@ impl Rules {
             "legacy_tb_from_chunks" => legacy_tb(inputs, &text("periods")),
             "round_residue" => {
                 let scale = self.scale_of(&text("unit"))?;
-                let exponent = int("power", 0)?
+                let power = int("power", 0)?;
+                if power < 0 {
+                    return Err(bad("`power` must be non-negative"));
+                }
+                let exponent = power
                     .checked_add(i128::from(scale))
                     .ok_or(DeriveError::Overflow)?;
                 let modulus = pow10(exponent)?;
@@ -1597,10 +1601,12 @@ fn round_density(
         || x > n
         || big_x > big_n
         || n > big_n
+        || x > big_x
+        || n - x > big_n - big_x
         || z_squared < 0
     {
         return Err(bad(
-            "round_density_z2 counts must satisfy 0 <= x <= n <= N, 0 <= X <= N, and z_squared >= 0",
+            "round_density_z2 counts must satisfy 0 <= x <= n <= N, 0 <= X <= N, x <= X, n - x <= N - X, and z_squared >= 0",
         ));
     }
     if n < min_legs || big_n == 0 {
@@ -1642,6 +1648,14 @@ pub fn benford_mad(
 ) -> Result<String, DeriveError> {
     if counts.iter().any(|c| *c < 0) {
         return Err(bad("benford counts must be non-negative"));
+    }
+    if table.iter().any(|p| *p < 0) || check_benford_table(table).is_err() {
+        return Err(bad(
+            "benford expected probability table must be non-negative and sum to 1_000_000_000",
+        ));
+    }
+    if bands[0] < 0 || bands[0] > bands[1] || bands[1] > bands[2] {
+        return Err(bad("benford MAD bands must satisfy 0 <= close <= acceptable <= marginal"));
     }
     let total: i128 = counts
         .iter()
