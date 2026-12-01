@@ -1167,6 +1167,13 @@ async fn open_close_run<V: Vfs + Clone>(
         Err(WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { detail, .. })) => {
             return Ok(Err(conflict(detail)));
         }
+        Err(WriteTxnError::Write(
+            fgdb::WriteError::CompareAndSetMismatch(_)
+            | fgdb::WriteError::AlreadyLive { .. }
+            | fgdb::WriteError::IdentitySpent { .. },
+        )) => {
+            return Ok(Err(conflict("close run state changed concurrently")));
+        }
         Err(error) => return Err(error.into()),
     }
     Ok(Ok(Some(
@@ -2773,6 +2780,13 @@ pub async fn execute_close_task<V: Vfs + Clone>(
                     detail, ..
                 })) => {
                     return Ok(Err(conflict(detail)));
+                }
+                Err(WriteTxnError::Write(
+                    fgdb::WriteError::CompareAndSetMismatch(_)
+                    | fgdb::WriteError::AlreadyLive { .. }
+                    | fgdb::WriteError::IdentitySpent { .. },
+                )) => {
+                    return Ok(Err(conflict("close task state changed concurrently")));
                 }
                 Err(error) => return Err(error.into()),
             }
