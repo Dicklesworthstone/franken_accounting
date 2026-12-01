@@ -12,10 +12,11 @@ use fa_model::deposit::SCHEMA_CHANGE_RECORD_DEPOSIT_PROFILE;
 use fa_model::limits::{MAX_EVIDENCE_PER_ENTRY, MAX_EXTERNAL_ID_BYTES};
 use fa_model::rea::{
     MAX_EVENT_PARTICIPANTS, MAX_EVENT_RESOURCE_LABEL_BYTES, MAX_EVENT_RESOURCES,
-    MAX_IDENTIFIER_KEY_BYTES, MAX_JURISDICTION_BYTES, MAX_PARTY_IDENTIFIERS, MAX_REA_CODE_BYTES,
-    MAX_REA_NAME_BYTES, SCHEMA_CHANGE_BIND_EXTERNAL_ID, SCHEMA_CHANGE_CREATE_INSTRUMENT,
-    SCHEMA_CHANGE_CREATE_LEGAL_ENTITY, SCHEMA_CHANGE_CREATE_PARTY, SCHEMA_CHANGE_RECORD_EVENT,
-    SCHEMA_CHANGE_RECORD_RELATIONSHIP, SCHEMA_CHANGE_UPDATE_PARTY_IDENTIFIERS,
+    MAX_IDENTIFIER_KEY_BYTES, MAX_IDENTIFIER_VAL_BYTES, MAX_JURISDICTION_BYTES,
+    MAX_PARTY_IDENTIFIERS, MAX_REA_CODE_BYTES, MAX_REA_NAME_BYTES, SCHEMA_CHANGE_BIND_EXTERNAL_ID,
+    SCHEMA_CHANGE_CREATE_INSTRUMENT, SCHEMA_CHANGE_CREATE_LEGAL_ENTITY, SCHEMA_CHANGE_CREATE_PARTY,
+    SCHEMA_CHANGE_RECORD_EVENT, SCHEMA_CHANGE_RECORD_RELATIONSHIP,
+    SCHEMA_CHANGE_UPDATE_PARTY_IDENTIFIERS,
 };
 use fa_model::symbols::{label, property, relation};
 use fa_model::{
@@ -628,6 +629,51 @@ fn stage_external_id_vertices(
     Ok(())
 }
 
+/// Authenticate a Party value before it can enter either the journal or the
+/// current graph projection. Until subject-key custody is wired in, the
+/// Party readers use the book's seal key. Bound the ciphertext before opening
+/// it with the same limit the projection's decoder uses after commit.
+fn check_party_text(
+    book: &BookContext,
+    field: &Erasable<String>,
+    name: &str,
+    max_bytes: usize,
+) -> Result<(), Refusal> {
+    if !field.fits(max_bytes) {
+        return Err(Refusal::new(
+            code::STRUCTURE,
+            exit::USAGE,
+            format!("{name} exceeds its {max_bytes}-byte limit"),
+            "Appendix A Party, plan §8.5",
+            format!("seal a {name} of at most {max_bytes} bytes"),
+        ));
+    }
+    if field.open(&book.seal_key, max_bytes).is_err() {
+        return Err(Refusal::new(
+            code::STRUCTURE,
+            exit::USAGE,
+            format!("{name} cannot be opened by this book"),
+            "Appendix A Party, plan §8.5",
+            format!("seal the {name} with this book's sealing key"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_party_identifier_values(
+    book: &BookContext,
+    identifiers: &[(String, Erasable<String>)],
+) -> Result<(), Refusal> {
+    identifiers.iter().try_for_each(|(_, value)| {
+        check_party_text(
+            book,
+            value,
+            "party identifier value",
+            MAX_IDENTIFIER_VAL_BYTES,
+        )
+    })
+}
+
 /// Journal and materialize a `Party` vertex (`SchemaChange` `kind = 5`, plan §4.5,
 /// bead `fa-l2h`), its `DimensionValue` vertex (`PARTY_DIMENSION`), `REPRESENTS`
 /// binding edge, and any declared `ExternalId` vertices.
@@ -734,6 +780,13 @@ pub async fn create_party<V: asupersync::fs::Vfs + Clone>(
     if let Some(recorded) = witness_rea_key(&mut txn, db, ctx, book, evid, pvid, &entry).await? {
         txn.abort();
         return Ok(recorded);
+    }
+    // The journaled outcome above governs retries of existing controls.
+    if let Err(refusal) = check_party_text(book, &spec.name, "party name", MAX_REA_NAME_BYTES)
+        .and_then(|()| check_party_identifier_values(book, &spec.identifiers))
+    {
+        txn.abort();
+        return Ok(Err(refusal));
     }
     if txn.vertex(db, pvid)?.is_some() {
         txn.abort();
@@ -1947,6 +2000,10 @@ pub async fn update_party_identifiers<V: asupersync::fs::Vfs + Clone>(
     {
         txn.abort();
         return Ok(recorded);
+    }
+    if let Err(refusal) = check_party_identifier_values(book, &update.identifiers) {
+        txn.abort();
+        return Ok(Err(refusal));
     }
     let Some(party_row) = txn.vertex(db, update.party_vid)? else {
         txn.abort();

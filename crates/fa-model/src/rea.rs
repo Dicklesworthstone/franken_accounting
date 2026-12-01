@@ -952,39 +952,66 @@ impl ReaControlOp {
     }
 
     /// A private plaintext transcript of the operation, for retry
-    /// equivalence (plan §4.9): every sealed field opened under `key`, and
-    /// external ids ordered by their opened value (their wire order follows
-    /// a salted digest, which two seals of one value do not share). Every
-    /// seal draws fresh entropy, so two requests are the same operation iff
-    /// their transcripts are equal. A transcript is compared in memory and
-    /// never persisted or logged; `None` when a field cannot be opened (an
-    /// erased subject), so equivalence is never claimed for it.
+    /// equivalence (plan §4.9). Each sealed field contributes its opened
+    /// value and its subject reference. External ids are ordered by system,
+    /// opened value and subject because their wire order follows salted
+    /// digests. Fresh seals of the same request produce the same transcript.
+    /// The transcript stays in memory. Returns `None` if any field cannot
+    /// be opened, including after subject-key destruction.
     #[must_use]
     pub fn plain_transcript(&self, key: &SealKey) -> Option<Vec<u8>> {
-        fn opened(
-            list: &[(String, Erasable<String>)],
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        struct OpenedText {
+            value: String,
+            subject: Option<VId>,
+        }
+
+        impl OpenedText {
+            fn open(field: &Erasable<String>, key: &SealKey, max_bytes: usize) -> Option<Self> {
+                Some(Self {
+                    value: field.open(key, max_bytes).ok()?,
+                    subject: field.subject_ref(),
+                })
+            }
+
+            fn write(&self, w: &mut Writer) {
+                w.opt(self.subject.as_ref(), |w, subject| {
+                    w.u128(subject.0);
+                })
+                .str(&self.value);
+            }
+        }
+
+        fn opened<'a>(
+            list: &'a [(String, Erasable<String>)],
             key: &SealKey,
-        ) -> Option<Vec<(String, String)>> {
+        ) -> Option<Vec<(&'a str, OpenedText)>> {
             list.iter()
-                .map(|(k, v)| Some((k.clone(), v.open(key, MAX_IDENTIFIER_VAL_BYTES).ok()?)))
+                .map(|(k, v)| {
+                    Some((
+                        k.as_str(),
+                        OpenedText::open(v, key, MAX_IDENTIFIER_VAL_BYTES)?,
+                    ))
+                })
                 .collect()
         }
-        fn ids(list: &[ExternalId], key: &SealKey) -> Option<Vec<(String, String)>> {
+        fn ids<'a>(list: &'a [ExternalId], key: &SealKey) -> Option<Vec<(&'a str, OpenedText)>> {
             let mut opened = list
                 .iter()
                 .map(|x| {
                     Some((
-                        x.system.clone(),
-                        x.id.open(key, MAX_EXTERNAL_ID_BYTES).ok()?,
+                        x.system.as_str(),
+                        OpenedText::open(&x.id, key, MAX_EXTERNAL_ID_BYTES)?,
                     ))
                 })
                 .collect::<Option<Vec<_>>>()?;
             opened.sort();
             Some(opened)
         }
-        fn pairs(w: &mut Writer, list: &[(String, String)]) {
-            w.list(list, |w, (a, b)| {
-                w.str(a).str(b);
+        fn pairs(w: &mut Writer, list: &[(&str, OpenedText)]) {
+            w.list(list, |w, (label, value)| {
+                w.str(label);
+                value.write(w);
             });
         }
         let mut w = Writer::new();
@@ -992,8 +1019,8 @@ impl ReaControlOp {
             Self::CreateParty(s) => {
                 w.u16(SCHEMA_CHANGE_CREATE_PARTY)
                     .str(&s.code)
-                    .u8(s.kind.tag())
-                    .str(&s.name.open(key, MAX_REA_NAME_BYTES).ok()?);
+                    .u8(s.kind.tag());
+                OpenedText::open(&s.name, key, MAX_REA_NAME_BYTES)?.write(&mut w);
                 pairs(&mut w, &opened(&s.identifiers, key)?);
                 pairs(&mut w, &ids(&s.external_ids, key)?);
             }
@@ -1039,22 +1066,22 @@ impl ReaControlOp {
                 w.u16(SCHEMA_CHANGE_RECORD_EVENT)
                     .str(&s.code)
                     .u8(s.kind.tag())
-                    .i32(s.occurred_on.0)
-                    .str(&s.description.open(key, MAX_DESCRIPTION_BYTES).ok()?)
-                    .list(&s.participants, |w, v| {
-                        w.u128(v.0);
-                    })
-                    .list(&s.resources, |w, r| {
-                        w.str(&r.label)
-                            .u32(r.amount.unit.0)
-                            .i128(r.amount.mantissa)
-                            .opt(r.instrument.as_ref(), |w, inst| {
-                                w.u128(inst.0);
-                            });
-                    })
-                    .list(&s.evidence, |w, e| {
-                        w.fixed(&e.document_oid.0).fixed(&e.doc_commit).u8(e.role);
-                    });
+                    .i32(s.occurred_on.0);
+                OpenedText::open(&s.description, key, MAX_DESCRIPTION_BYTES)?.write(&mut w);
+                w.list(&s.participants, |w, v| {
+                    w.u128(v.0);
+                })
+                .list(&s.resources, |w, r| {
+                    w.str(&r.label)
+                        .u32(r.amount.unit.0)
+                        .i128(r.amount.mantissa)
+                        .opt(r.instrument.as_ref(), |w, inst| {
+                            w.u128(inst.0);
+                        });
+                })
+                .list(&s.evidence, |w, e| {
+                    w.fixed(&e.document_oid.0).fixed(&e.doc_commit).u8(e.role);
+                });
                 pairs(&mut w, &ids(&s.external_ids, key)?);
             }
             // No sealed field: its canonical bytes are its transcript.

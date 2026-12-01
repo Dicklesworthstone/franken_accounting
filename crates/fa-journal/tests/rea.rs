@@ -864,6 +864,211 @@ fn rea_objects_party_dimensions_instruments_and_temporal_closure() {
 }
 
 #[test]
+fn party_writes_refuse_unreadable_or_oversized_fields_atomically() {
+    use fa_model::rea::{MAX_IDENTIFIER_VAL_BYTES, MAX_REA_NAME_BYTES};
+
+    let (rt, mut db, ctx, book, _) = setup_book();
+    let who = principal_vid("controller");
+    let cap = Capability::embedded(who, &["schema_change"]).expect("capability");
+    let date = DateDay::from_ymd(2026, 1, 1).unwrap();
+    let foreign_key = SealKey([0xdc; 32]);
+    let hidden = "protected-party-data";
+    let valid_name = "n".repeat(MAX_REA_NAME_BYTES);
+    let valid_id = "i".repeat(MAX_IDENTIFIER_VAL_BYTES);
+    let party = PartySpec {
+        code: "SUBJECT-1".into(),
+        kind: PartyKind::Vendor,
+        name: seal_str(&valid_name, &book.seal_key, 60),
+        identifiers: vec![(
+            "bank_account".into(),
+            seal_str(&valid_id, &book.seal_key, 61),
+        )],
+        external_ids: Vec::new(),
+    };
+    let initial_head = db.frontier().unwrap();
+    let mut wrong_name_key = party.clone();
+    wrong_name_key.name = seal_str(hidden, &foreign_key, 62);
+    let mut oversized_name = party.clone();
+    oversized_name.name = seal_str(&"n".repeat(MAX_REA_NAME_BYTES + 1), &book.seal_key, 63);
+    let mut wrong_identifier_key = party.clone();
+    wrong_identifier_key.identifiers[0].1 = seal_str(hidden, &foreign_key, 64);
+
+    for invalid in [&wrong_name_key, &oversized_name, &wrong_identifier_key] {
+        let refusal = rt
+            .block_on(create_party(
+                &mut db,
+                &ctx,
+                &book,
+                invalid,
+                who,
+                date,
+                b"subject-add",
+                seal_str("create party", &book.seal_key, 65),
+                &cap,
+            ))
+            .expect("kernel result")
+            .expect_err("unreadable party must not commit");
+        assert_eq!(refusal.code, fa_journal::refusal::code::STRUCTURE);
+        assert!(!refusal.message.contains(hidden));
+        assert_eq!(db.frontier().unwrap(), initial_head);
+    }
+
+    let created = rt
+        .block_on(create_party(
+            &mut db,
+            &ctx,
+            &book,
+            &party,
+            who,
+            date,
+            b"subject-add",
+            seal_str("create party", &book.seal_key, 66),
+            &cap,
+        ))
+        .expect("kernel result")
+        .expect("valid party can reuse the refused request key");
+
+    let party_head = db.frontier().unwrap();
+    for invalid in [
+        seal_str(hidden, &foreign_key, 67),
+        seal_str(
+            &"i".repeat(MAX_IDENTIFIER_VAL_BYTES + 1),
+            &book.seal_key,
+            68,
+        ),
+    ] {
+        let update = PartyIdentifierUpdate {
+            party_vid: created.target_vid,
+            identifiers: vec![("bank_account".into(), invalid)],
+        };
+        let refusal = rt
+            .block_on(update_party_identifiers(
+                &mut db,
+                &ctx,
+                &book,
+                &update,
+                who,
+                date,
+                b"subject-update",
+                seal_str("update party", &book.seal_key, 69),
+                &cap,
+            ))
+            .expect("kernel result")
+            .expect_err("unreadable identifiers must not commit");
+        assert_eq!(refusal.code, fa_journal::refusal::code::STRUCTURE);
+        assert!(!refusal.message.contains(hidden));
+        assert_eq!(db.frontier().unwrap(), party_head);
+    }
+    let snapshot = read_rea_at(&db, &book, party_head).expect("Party still decodes");
+    let retained = &snapshot.parties[&created.target_vid];
+    assert_eq!(
+        retained
+            .name
+            .open(&book.seal_key, MAX_REA_NAME_BYTES)
+            .unwrap(),
+        valid_name
+    );
+    assert_eq!(
+        retained.identifiers[0]
+            .1
+            .open(&book.seal_key, MAX_IDENTIFIER_VAL_BYTES)
+            .unwrap(),
+        valid_id
+    );
+}
+
+#[test]
+fn party_retries_bind_each_sealed_field_to_its_subject() {
+    let (rt, mut db, ctx, book, _) = setup_book();
+    let who = principal_vid("controller");
+    let cap = Capability::embedded(who, &["schema_change"]).expect("capability");
+    let date = DateDay::from_ymd(2026, 1, 1).unwrap();
+    let subject = party_vid(book.book_id, "BOUND-PARTY");
+    let other_subject = party_vid(book.book_id, "OTHER-PARTY");
+    let seal = |text: &str, subject, salt: u8| {
+        Erasable::seal(
+            &text.to_string(),
+            subject,
+            &book.seal_key,
+            [salt; 32],
+            [salt; 24],
+        )
+    };
+    let party = |[name, identifier, external_id], salt| PartySpec {
+        code: "BOUND-PARTY".into(),
+        kind: PartyKind::Vendor,
+        name: seal("Bound Party", name, salt),
+        identifiers: vec![("bank_account".into(), seal("001122", identifier, salt + 1))],
+        external_ids: vec![ExternalId {
+            system: "PAYMENT".into(),
+            id: seal("vendor-123", external_id, salt + 2),
+        }],
+    };
+    let create = |db: &mut Database<MemVfs>, party: &PartySpec| {
+        rt.block_on(create_party(
+            db,
+            &ctx,
+            &book,
+            party,
+            who,
+            date,
+            b"bound-party-add",
+            seal_str("create bound party", &book.seal_key, 81),
+            &cap,
+        ))
+        .expect("kernel result")
+    };
+
+    let refs = [Some(subject); 3];
+    let first = create(&mut db, &party(refs, 82)).expect("record party");
+    let created_head = db.frontier().unwrap();
+    let retry = create(&mut db, &party(refs, 85)).expect("same-subject create retry");
+    assert!(retry.already_recorded);
+    assert_eq!(retry.control_entry, first.control_entry);
+    for (index, salt) in [88, 91, 94].into_iter().enumerate() {
+        let mut changed = refs;
+        changed[index] = None;
+        let refusal = create(&mut db, &party(changed, salt))
+            .expect_err("removing the subject changes the request");
+        assert_eq!(
+            refusal.code,
+            fa_journal::refusal::code::IDEMPOTENCY_CONFLICT
+        );
+    }
+    assert_eq!(db.frontier().unwrap(), created_head);
+
+    let update = |db: &mut Database<MemVfs>, reference, salt| {
+        rt.block_on(update_party_identifiers(
+            db,
+            &ctx,
+            &book,
+            &PartyIdentifierUpdate {
+                party_vid: first.target_vid,
+                identifiers: vec![("bank_account".into(), seal("003344", reference, salt))],
+            },
+            who,
+            date,
+            b"bound-party-update",
+            seal_str("update bound party", &book.seal_key, 97),
+            &cap,
+        ))
+        .expect("kernel result")
+    };
+    let changed = update(&mut db, Some(subject), 98).expect("record identifier update");
+    let updated_head = db.frontier().unwrap();
+    let retry = update(&mut db, Some(subject), 99).expect("same-subject update retry");
+    assert!(retry.already_recorded);
+    assert_eq!(retry.control_entry, changed.control_entry);
+    let refusal = update(&mut db, Some(other_subject), 100)
+        .expect_err("switching subjects changes the request");
+    assert_eq!(
+        refusal.code,
+        fa_journal::refusal::code::IDEMPOTENCY_CONFLICT
+    );
+    assert_eq!(db.frontier().unwrap(), updated_head);
+}
+
+#[test]
 fn rea_planted_negatives_agent_trunk_pct_bounds_and_nonexistent_party() {
     let (rt, mut db, ctx, book, _) = setup_book();
     let controller = principal_vid("controller");
