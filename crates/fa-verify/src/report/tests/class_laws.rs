@@ -134,3 +134,95 @@ fn registered_migration_posts_and_legless_lifecycle_controls_remain_supported() 
         );
     }
 }
+
+fn principal_key_record(
+    seq: u64,
+    class: u16,
+    book_id: [u8; 16],
+    key_principal: u128,
+    entry_principal: u128,
+    origin_kind: u16,
+    override_digest: Option<[u8; 32]>,
+) -> Record {
+    let public_key = [0x21u8; 32];
+    let mut body = Writer::default();
+    body.u16(1)
+        .fixed(&book_id)
+        .u128(key_principal)
+        .u32(0)
+        .u16(1)
+        .fixed(&public_key)
+        .fixed(&[0x55u8; 64])
+        .u8(0);
+    let key_id =
+        crate::principal_keys::framed(crate::principal_keys::KEY_ID_DOMAIN, &[&public_key]);
+    let origin_digest = override_digest.unwrap_or(key_id);
+    let mut w = Writer::default();
+    w.u16(1)
+        .u16(0)
+        .fixed(&BOOK)
+        .fixed(&[0; 16])
+        .u16(class)
+        .i32(0)
+        .u8(0);
+    erasable(&mut w);
+    w.u8(0)
+        .count(0)
+        .u8(1)
+        .u8(1)
+        .u16(24)
+        .bytes(&body.buf)
+        .count(0)
+        .u8(0)
+        .bytes(b"principal-key-gen-0")
+        .u8(3)
+        .u16(origin_kind)
+        .fixed(&origin_digest)
+        .u128(entry_principal)
+        .u8(0)
+        .count(0)
+        .count(0)
+        .u8(0)
+        .count(0)
+        .count(0);
+    let len = w.buf.len();
+    let proposal_digest = hash_parts(PROPOSAL_DIGEST_DOMAIN, &[&w.buf]);
+    let entry_digest = hash_parts(ENTRY_DIGEST_DOMAIN, &[&proposal_digest, &[]]);
+    w.fixed(&proposal_digest).fixed(&entry_digest);
+    let envelope = envelope_of_entry(&w.buf, len, seq, 0).unwrap();
+    Record {
+        bytes: w.buf,
+        len,
+        envelope,
+    }
+}
+
+#[test]
+fn policy_control_principal_key_registration_verifies_and_rejects_mismatches() {
+    let mut records = schema();
+    records.push(principal_key_record(
+        3, 18, BOOK, PRINCIPAL, PRINCIPAL, 20, None,
+    ));
+    records.push(record(1, 4, 10, b"posted-after-key", 100, None, None, None));
+    let expected = rows(100, 0);
+    let (bytes, anchor) = bundle(&records, 4, Selection::AsOf(20), &expected);
+    assert_eq!(verify_fixture(&bytes, anchor).unwrap().rows, expected);
+
+    // Negative controls: wrong class (SchemaControl 17), wrong book_id, wrong
+    // principal, wrong control_kind, or mismatched key_id digest MUST fail.
+    let bad_cases = [
+        principal_key_record(3, 17, BOOK, PRINCIPAL, PRINCIPAL, 20, None),
+        principal_key_record(3, 18, [0x99; 16], PRINCIPAL, PRINCIPAL, 20, None),
+        principal_key_record(3, 18, BOOK, PRINCIPAL + 1, PRINCIPAL, 20, None),
+        principal_key_record(3, 18, BOOK, PRINCIPAL, PRINCIPAL, 1, None),
+        principal_key_record(3, 18, BOOK, PRINCIPAL, PRINCIPAL, 20, Some([0xaa; 32])),
+    ];
+    for bad in bad_cases {
+        let mut bad_records = schema();
+        bad_records.push(bad);
+        bad_records.push(record(1, 4, 10, b"posted-after-key", 100, None, None, None));
+        let (bytes, anchor) = bundle(&bad_records, 4, Selection::AsOf(20), &expected);
+        let err = verify_fixture(&bytes, anchor).unwrap_err();
+        assert_eq!(err.predicate, "schema_history", "{err}");
+    }
+}

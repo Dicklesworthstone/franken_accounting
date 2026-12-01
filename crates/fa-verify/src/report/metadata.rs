@@ -172,6 +172,7 @@ fn entry_info_with_shape<'a>(
     };
     let mut r = proposal_after_legs(proposal)?;
     let mut schema = None;
+    let mut principal_key_control = None;
     let mut time_tick = None;
     let mut cash_policy_control = false;
     let has_control = r.present("entry.control")?;
@@ -179,16 +180,18 @@ fn entry_info_with_shape<'a>(
         let mut probe = Reader::new(&proposal[proposal.len() - r.remaining()..]);
         let tag = probe.u8("control.tag")?;
         if tag == 1 {
-            if envelope.class != 17 {
+            let kind = probe.u16("control.kind")?;
+            let body = probe.bytes(MAX_RECORD_BYTES, "control.body")?;
+            if envelope.class == 18 && kind == 24 {
+                principal_key_control = Some(body);
+            } else if envelope.class != 17 || kind == 24 {
                 return Err(failed(
                     "schema_history",
                     "schema payload outside SchemaControl",
                 ));
+            } else {
+                schema = Some((kind, body));
             }
-            schema = Some((
-                probe.u16("control.kind")?,
-                probe.bytes(MAX_RECORD_BYTES, "control.body")?,
-            ));
         } else if tag == 3 && envelope.class == 18 {
             cash_policy_control = cash_policy::has_activation_reason(&mut probe)?;
         } else if tag == 4 {
@@ -298,8 +301,43 @@ fn entry_info_with_shape<'a>(
             ));
         }
     }
+    let principal_key_checked = if let Some(body) = principal_key_control {
+        if !envelope.account_vids.is_empty() || !envelope.unit_ids.is_empty() {
+            return Err(failed(
+                "schema_history",
+                "principal-key control carries monetary legs",
+            ));
+        }
+        let key = crate::principal_keys::KeyGeneration::decode(body).map_err(|error| {
+            failed(
+                "schema_history",
+                format!("malformed principal-key control: {error}"),
+            )
+        })?;
+        if key.book_id != envelope.book_id
+            || origin != 3
+            || probe.u16("origin.control_kind")? != 20
+            || probe.fixed::<32>("origin.spec_body_digest")? != key.key_id()
+        {
+            return Err(failed(
+                "schema_history",
+                "principal-key control has an unrelated book or control origin",
+            ));
+        }
+        Some(key.principal)
+    } else {
+        None
+    };
     skip_origin(&mut r)?;
     let principal = r.u128("entry.principal")?;
+    if let Some(expected_principal) = principal_key_checked
+        && expected_principal != principal
+    {
+        return Err(failed(
+            "schema_history",
+            "principal-key control principal disagrees with entry principal",
+        ));
+    }
     let key_identity = framed_identity(
         b"fa:vid:entry:v1",
         &[&envelope.book_id, &principal.to_le_bytes(), key],
