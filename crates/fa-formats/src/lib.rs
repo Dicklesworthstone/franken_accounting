@@ -956,6 +956,28 @@ pub fn verify_round_trip_identity(
             });
         }
     }
+    if original.coordinate != reimported.coordinate {
+        return Err(FormatError::RoundTripMismatch {
+            format: format_name.to_owned(),
+            detail: format!(
+                "coordinate differs after round-trip: expected {:?} ({}), got {:?} ({})",
+                original.coordinate.book_name,
+                hex_encode(&original.coordinate.certificate_digest),
+                reimported.coordinate.book_name,
+                hex_encode(&reimported.coordinate.certificate_digest),
+            ),
+        });
+    }
+    if original.assertions != reimported.assertions {
+        return Err(FormatError::RoundTripMismatch {
+            format: format_name.to_owned(),
+            detail: format!(
+                "assertions differ after round-trip: expected {}, got {}",
+                original.assertions.len(),
+                reimported.assertions.len()
+            ),
+        });
+    }
     if orig_digest != reimp_digest {
         return Err(FormatError::RoundTripMismatch {
             format: format_name.to_owned(),
@@ -1118,7 +1140,22 @@ pub fn parse_exact_decimal(
                 reason: "fractional part overflows i128".to_owned(),
             })?;
             let pad = u32::from(scale) - (f.len() as u32);
-            raw_frac * 10i128.pow(pad)
+            let pad_factor = 10i128
+                .checked_pow(pad)
+                .ok_or_else(|| FormatError::ExactDecimal {
+                    format,
+                    token: trimmed.to_owned(),
+                    scale,
+                    reason: "fractional padding factor overflows i128".to_owned(),
+                })?;
+            raw_frac
+                .checked_mul(pad_factor)
+                .ok_or_else(|| FormatError::ExactDecimal {
+                    format,
+                    token: trimmed.to_owned(),
+                    scale,
+                    reason: "scaled fractional part overflows i128".to_owned(),
+                })?
         }
     };
     let mag = scaled_whole
@@ -1342,5 +1379,52 @@ mod iso_date_tests {
                 "accepted invalid civil date {token:?}"
             );
         }
+    }
+
+    #[test]
+    fn round_trip_identity_refuses_coordinate_drift() {
+        let accounts = vec![
+            super::FormatAccount {
+                code: "1000".into(),
+                name: "Cash".into(),
+                account_type: super::AccountType::ASSET,
+                normal_side: super::Side::Debit,
+                roles: Vec::new(),
+            },
+            super::FormatAccount {
+                code: "4000".into(),
+                name: "Revenue".into(),
+                account_type: super::AccountType::REVENUE,
+                normal_side: super::Side::Credit,
+                roles: Vec::new(),
+            },
+        ];
+        let cutoff = DateDay::from_ymd(2026, 3, 31).unwrap();
+        let original = super::FormatJournal::new(
+            "BookA",
+            "USD",
+            2,
+            cutoff,
+            10,
+            accounts.clone(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let drifted = super::FormatJournal::new(
+            "BookA",
+            "USD",
+            2,
+            cutoff,
+            11,
+            accounts,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(matches!(
+            super::verify_round_trip_identity("coord-regression", &original, &drifted),
+            Err(FormatError::RoundTripMismatch { ref detail, .. }) if detail.contains("coordinate differs")
+        ));
     }
 }

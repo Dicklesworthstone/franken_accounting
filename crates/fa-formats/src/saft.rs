@@ -326,7 +326,7 @@ pub fn read_saft_xml(xml: &str, units: &UnitCatalog) -> Result<FormatJournal, Fo
             name,
             account_type,
             normal_side,
-            roles: extract_all_blocks(FMT, acct_block, "AccountRolesV1")?
+            roles: extract_optional_block(FMT, acct_block, "AccountRolesV1")?
                 .into_iter()
                 .flat_map(|text| text.split(',').map(xml_unescape))
                 .collect(),
@@ -545,26 +545,18 @@ pub(crate) fn extract_first_block<'a>(
     src: &'a str,
     tag: &str,
 ) -> Result<&'a str, FormatError> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = src.find(&open).ok_or_else(|| FormatError::Parse {
-        format,
-        detail: format!("missing opening tag <{tag}>"),
-    })? + open.len();
-    let end_rel = src[start..]
-        .find(&close)
-        .ok_or_else(|| FormatError::Parse {
+    let mut blocks = extract_all_blocks(format, src, tag)?;
+    match blocks.len() {
+        0 => Err(FormatError::Parse {
             format,
-            detail: format!("missing closing tag </{tag}>"),
-        })?;
-    let body = &src[start..start + end_rel];
-    if body.contains(&open) {
-        return Err(FormatError::Parse {
+            detail: format!("missing opening tag <{tag}>"),
+        }),
+        1 => Ok(blocks.remove(0)),
+        _ => Err(FormatError::Parse {
             format,
-            detail: format!("nested opening tag <{tag}>"),
-        });
+            detail: format!("duplicate tag <{tag}>"),
+        }),
     }
-    Ok(body)
 }
 
 fn extract_optional_block<'a>(
@@ -756,6 +748,34 @@ mod tests {
                     Err(FormatError::Parse { ref detail, .. }) if detail.contains(expected_tag)
                 ),
                 "removing {needle} must report unclosed/nested {expected_tag}"
+            );
+        }
+
+        // Duplicate required singleton tags or AccountRolesV1 must be refused rather than silently ignored/merged.
+        for (needle, replacement, expected_tag) in [
+            (
+                "<CompanyName>TestBook</CompanyName>",
+                "<CompanyName>TestBook</CompanyName><CompanyName>ShadowBook</CompanyName>",
+                "CompanyName",
+            ),
+            (
+                "<Amount>100.00</Amount>",
+                "<Amount>100.00</Amount><Amount>999.00</Amount>",
+                "Amount",
+            ),
+            (
+                "<NormalSide>Debit</NormalSide>",
+                "<NormalSide>Debit</NormalSide><AccountRolesV1>cash</AccountRolesV1><AccountRolesV1>cash</AccountRolesV1>",
+                "AccountRolesV1",
+            ),
+        ] {
+            let duplicated = xml.replacen(needle, replacement, 1);
+            assert!(
+                matches!(
+                    read_saft_xml(&duplicated, &units),
+                    Err(FormatError::Parse { ref detail, .. }) if detail.contains(&format!("duplicate tag <{expected_tag}>"))
+                ),
+                "duplicating {expected_tag} must be refused"
             );
         }
     }

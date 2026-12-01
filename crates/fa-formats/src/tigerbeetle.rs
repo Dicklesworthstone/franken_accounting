@@ -300,6 +300,16 @@ pub fn evaluate_scenario(scenario: &TbScenario) -> Result<TbScenarioResult, Form
                     }
                 })?;
                 known(scenario, &accounts, credit_account, "credit")?;
+                let cr_acct = &accounts[credit_account];
+                if dr_acct.unit != cr_acct.unit {
+                    return Err(FormatError::TigerBeetleViolation {
+                        scenario: scenario.id.clone(),
+                        detail: format!(
+                            "post step {id} unit mismatch: debit account {debit_account} ({}) != credit account {credit_account} ({})",
+                            dr_acct.unit, cr_acct.unit
+                        ),
+                    });
+                }
                 let worst_case_debit = exact(
                     scenario,
                     dr_acct
@@ -354,6 +364,16 @@ pub fn evaluate_scenario(scenario: &TbScenario) -> Result<TbScenarioResult, Form
                     }
                 })?;
                 known(scenario, &accounts, credit_account, "credit")?;
+                let cr_acct = &accounts[credit_account];
+                if dr_acct.unit != cr_acct.unit {
+                    return Err(FormatError::TigerBeetleViolation {
+                        scenario: scenario.id.clone(),
+                        detail: format!(
+                            "pending step {id} unit mismatch: debit account {debit_account} ({}) != credit account {credit_account} ({})",
+                            dr_acct.unit, cr_acct.unit
+                        ),
+                    });
+                }
                 let worst_case_debit = exact(
                     scenario,
                     dr_acct
@@ -685,5 +705,24 @@ mod tests {
             },
         ];
         assert!(evaluate_scenario(&dup_pending).is_err());
+
+        let mut cross_unit = TbCorpus::embedded().unwrap().scenarios[0].clone();
+        cross_unit.accounts[1].unit = "EUR".into();
+        assert!(matches!(
+            evaluate_scenario(&cross_unit),
+            Err(FormatError::TigerBeetleViolation { ref detail, .. }) if detail.contains("unit mismatch")
+        ));
+        cross_unit.steps = vec![TbStep::Pending {
+            id: "P_XCCY".into(),
+            debit_account: "1000".into(),
+            credit_account: "2000".into(),
+            amount: 100,
+            day: 10,
+            expiry_day: 20,
+        }];
+        assert!(matches!(
+            evaluate_scenario(&cross_unit),
+            Err(FormatError::TigerBeetleViolation { ref detail, .. }) if detail.contains("unit mismatch")
+        ));
     }
 }

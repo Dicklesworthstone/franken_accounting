@@ -503,7 +503,11 @@ pub fn write_edrm_xml(
     bundle_digest_hex: &str,
     records: &[LoadFileRecord],
 ) -> Result<String, FormatError> {
-    if batch_id.trim().is_empty() || matter_id.trim().is_empty() || bundle_digest_hex.len() != 64 {
+    if batch_id.trim().is_empty()
+        || matter_id.trim().is_empty()
+        || bundle_digest_hex.len() != 64
+        || !bundle_digest_hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return Err(FormatError::Parse {
             format: "edrm_xml_v1",
             detail: "batch_id and matter_id must be non-empty and bundle_digest_hex must be 64 hex chars".into(),
@@ -854,5 +858,14 @@ mod tests {
         assert!(xml.contains("EndBates\" Value=\"ACME-00000003\""));
         assert!(xml.contains("ConfidentialityDesignation\" Value=\"ATTORNEYS&apos; EYES ONLY\""));
         assert!(xml.contains(&format!("<Hash Type=\"BLAKE3\">{}</Hash>", "aa".repeat(32))));
+
+        let non_hex_digest = "zz".repeat(32);
+        assert!(matches!(
+            write_edrm_xml("BATCH-01", "MATTER-2026-A", &non_hex_digest, &recs),
+            Err(FormatError::Parse {
+                format: "edrm_xml_v1",
+                ..
+            })
+        ));
     }
 }
