@@ -10,6 +10,8 @@
 //! before anything is observed: a token carrying any scope caveat is
 //! refused, never filtered.
 
+mod multi_book;
+
 use fa::Book;
 use fa::consolidation::Consolidation;
 use fa_money::{Amount, UnitId};
@@ -24,6 +26,9 @@ use crate::json::{Json, obj, s};
 const EXAMPLE: &str = "fa consolidate --period FY2026-P03 [--functional] [--branch trunk|draft:<name>|scenario:<name>] [--as-known-at HEAD|<seq>|<RFC3339>] [--certify] [--certificate-out <new-file>] --book <dir> --json";
 
 pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    if args.flag("--input").is_some() {
+        return multi_book::command(ctx, args);
+    }
     if args.positional.len() != 1 {
         return Err(usage(
             "fa consolidate takes no positional argument",
@@ -178,6 +183,35 @@ fn render_consolidation_basis(
     certificate: Option<&str>,
     functional_unit: Option<UnitId>,
 ) -> Result<(), Fail> {
+    render_consolidation_view(out, book, group, certificate, functional_unit, None)
+}
+
+/// Native member sources are loaded under each book's current authority.
+/// This review reports their exact snapshot vector and mappings; it is not
+/// represented as the single-book certificate or as permission to post.
+pub(crate) fn render_native_multi_book(
+    out: &Out,
+    book: &Book,
+    report: &fa::consolidation::native_multi_book::NativeMultiBookConsolidation,
+) -> Result<(), Fail> {
+    render_consolidation_view(
+        out,
+        book,
+        &report.group,
+        None,
+        Some(report.base_unit),
+        Some(report),
+    )
+}
+
+fn render_consolidation_view(
+    out: &Out,
+    book: &Book,
+    group: &Consolidation,
+    certificate: Option<&str>,
+    functional_unit: Option<UnitId>,
+    native: Option<&fa::consolidation::native_multi_book::NativeMultiBookConsolidation>,
+) -> Result<(), Fail> {
     out.known_at(group.known_at);
     let units = &book.context().units;
     let money =
@@ -189,6 +223,7 @@ fn render_consolidation_basis(
             .map_or_else(|| format!("{id:032x}"), |(code, _)| code.clone())
     };
     let entity_code = |id| group.entity_codes.get(&id).cloned().unwrap_or_default();
+    let run_digest = native.map_or(&group.run_digest, |report| &report.run_digest.0);
 
     let mut human = vec![format!(
         "consolidation of {} entities for {} through {} at sequence {} (NCI under {}; run {})",
@@ -197,7 +232,7 @@ fn render_consolidation_basis(
         group.effective_through.render(),
         group.known_at.0,
         group.rounding_law.name(),
-        hex(&group.run_digest),
+        hex(run_digest),
     )];
     let members: Vec<Json> = group
         .members
@@ -315,7 +350,9 @@ fn render_consolidation_basis(
             .map(|(key, value)| match key {
                 "scope" => (
                     key,
-                    s(if functional_unit.is_some() {
+                    s(if native.is_some() {
+                        "multi-book-functional-consolidated"
+                    } else if functional_unit.is_some() {
                         "multi-entity-book-functional-consolidated"
                     } else {
                         "multi-entity-book-consolidated"
@@ -333,7 +370,7 @@ fn render_consolidation_basis(
         ("known_at", Json::Int(i128::from(group.known_at.0))),
         ("effective_through", s(group.effective_through.render())),
         ("rounding_law", s(group.rounding_law.name())),
-        ("run_digest", s(hex(&group.run_digest))),
+        ("run_digest", s(hex(run_digest))),
         ("members", Json::Arr(members)),
         ("eliminations", eliminations),
         ("income_eliminations", income_eliminations),
@@ -355,6 +392,73 @@ fn render_consolidation_basis(
             ("valuation_basis", s("native-amounts")),
         ]),
     }
+    let member_sources = if let Some(report) = native {
+        let mut bindings: Vec<_> = report.members.iter().collect();
+        bindings.sort_by_key(|binding| entity_code(binding.entity_id));
+        Json::Arr(
+            bindings
+                .into_iter()
+                .map(|binding| {
+                    let snapshot = &binding.snapshot;
+                    let entity = entity_code(binding.entity_id);
+                    human.push(format!(
+                        "  source {entity}: book {} at {} for {} (mapping v{}; source {})",
+                        snapshot.book_id.to_hex(),
+                        snapshot.known_at,
+                        snapshot.period,
+                        binding.mapping.version,
+                        hex(&snapshot.source_digest.0),
+                    ));
+                    let mut mapping: Vec<_> = binding.mapping.entries.iter().collect();
+                    mapping.sort_by_key(|entry| entry.source_account_id);
+                    obj(vec![
+                        ("entity", s(entity)),
+                        ("book_id", s(snapshot.book_id.to_hex())),
+                        ("branch_id", s(snapshot.branch_id.to_hex())),
+                        ("known_at", Json::Int(i128::from(snapshot.known_at))),
+                        ("period", s(&snapshot.period)),
+                        ("effective_from", s(snapshot.effective_from.render())),
+                        ("effective_through", s(snapshot.effective_through.render())),
+                        ("source_digest", s(hex(&snapshot.source_digest.0))),
+                        (
+                            "mapping_version",
+                            Json::Int(i128::from(binding.mapping.version)),
+                        ),
+                        (
+                            "account_mapping",
+                            Json::Arr(
+                                mapping
+                                    .into_iter()
+                                    .map(|entry| {
+                                        obj(vec![
+                                            (
+                                                "source_account",
+                                                s(format!("{:032x}", entry.source_account_id)),
+                                            ),
+                                            (
+                                                "group_account",
+                                                s(format!("{:032x}", entry.group_account_id)),
+                                            ),
+                                        ])
+                                    })
+                                    .collect(),
+                            ),
+                        ),
+                    ])
+                })
+                .collect(),
+        )
+    } else {
+        Json::Null
+    };
+    fields.extend([
+        ("multi_book", Json::Bool(native.is_some())),
+        (
+            "input_digest",
+            native.map_or(Json::Null, |report| s(hex(&report.input_digest.0))),
+        ),
+        ("member_sources", member_sources),
+    ]);
     out.event_with_certificate("consolidation_run", fields, &human.join("\n"), certificate);
     Ok(())
 }
