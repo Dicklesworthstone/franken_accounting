@@ -1373,7 +1373,7 @@ fn portable_parent_bundle_reconciles_identically_and_rejects_untrusted_or_incomp
         .book
         .attach_book_to_book_tag(
             &mut adjustment,
-            BookToBookReasonCode::M1PermanentMeals50,
+            BookToBookReasonCode::M1PermanentMealsEntertainment,
             RULE,
         )
         .unwrap();
