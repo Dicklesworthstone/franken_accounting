@@ -1919,11 +1919,24 @@ pub fn plan_cta_deconsolidation_recycling(
     }
     if closing_rate_doc.purpose != FxRatePurpose::PeriodClose
         || closing_rate_doc.as_of != template.effective_date
+        || closing_rate_doc.as_of < statement.period_end
         || closing_rate_doc.base_unit != statement.reporting_unit
+        || closing_rate_doc.quote_unit != statement.functional_unit
     {
         return Err(fx_refusal(
-            "closing_rate_doc must have purpose == PeriodClose, as_of == template.effective_date, and base_unit == statement.reporting_unit",
+            "closing_rate_doc must have purpose == PeriodClose, as_of == template.effective_date >= statement.period_end, base_unit == statement.reporting_unit, and quote_unit == statement.functional_unit",
         ));
+    }
+    if closing_rate_doc.as_of == statement.period_end {
+        let closing_commit = closing_rate_doc.doc_commit()?;
+        if statement.lines.iter().any(|line| {
+            line.rate_purpose == FxRatePurpose::PeriodClose
+                && line.rate_doc_commit != closing_commit
+        }) {
+            return Err(fx_refusal(
+                "closing_rate_doc does not match the PeriodClose rate document committed by the translated statement",
+            ));
+        }
     }
     let cta_credit = statement.cta_schedule.ending_cumulative_cta_credit;
     if cta_credit == 0 {
@@ -2458,6 +2471,62 @@ pub fn plan_remeasurement_entry(
             "remeasurement_adjustment_account and remeasurement_gain_loss_account must be distinct accounts",
         ));
     }
+    if closing_rate_doc.purpose != FxRatePurpose::PeriodClose
+        || closing_rate_doc.as_of != template.effective_date
+        || closing_rate_doc.as_of != run.period_end
+        || closing_rate_doc.base_unit != run.functional_unit
+        || closing_rate_doc.quote_unit != run.record_unit
+    {
+        return Err(fx_refusal(
+            "closing_rate_doc must have purpose == PeriodClose, as_of == template.effective_date == run.period_end, base_unit == run.functional_unit, and quote_unit == run.record_unit",
+        ));
+    }
+    if average_rate_doc.purpose != FxRatePurpose::PeriodAverage
+        || average_rate_doc.as_of != run.period_end
+        || average_rate_doc.base_unit != run.functional_unit
+        || average_rate_doc.quote_unit != run.record_unit
+    {
+        return Err(fx_refusal(
+            "average_rate_doc must have purpose == PeriodAverage, as_of == run.period_end, base_unit == run.functional_unit, and quote_unit == run.record_unit",
+        ));
+    }
+    let closing_commit = closing_rate_doc.doc_commit()?;
+    let average_commit = average_rate_doc.doc_commit()?;
+    let mut hist_commits: BTreeMap<DateDay, [u8; 32]> = BTreeMap::new();
+    for doc in historical_rate_docs {
+        if doc.purpose != FxRatePurpose::SpotClose
+            || doc.base_unit != run.functional_unit
+            || doc.quote_unit != run.record_unit
+        {
+            return Err(fx_refusal(
+                "historical_rate_docs must have purpose == SpotClose, base_unit == run.functional_unit, and quote_unit == run.record_unit",
+            ));
+        }
+        let commit = doc.doc_commit()?;
+        if hist_commits.insert(doc.as_of, commit).is_some() {
+            return Err(fx_refusal(format!(
+                "duplicate historical SpotClose rate document for date {}",
+                doc.as_of.render()
+            )));
+        }
+    }
+    for line in &run.lines {
+        let matches_doc = match line.rate_purpose {
+            FxRatePurpose::PeriodClose => line.rate_doc_commit == closing_commit,
+            FxRatePurpose::PeriodAverage => line.rate_doc_commit == average_commit,
+            FxRatePurpose::SpotClose => line
+                .basis
+                .historical_date()
+                .and_then(|d| hist_commits.get(&d))
+                .is_some_and(|commit| *commit == line.rate_doc_commit),
+            FxRatePurpose::Settlement => false,
+        };
+        if !matches_doc {
+            return Err(fx_refusal(
+                "supplied rate documents do not match the rate document commits bound by the remeasurement run",
+            ));
+        }
+    }
     let delta = run.delta_remeasurement_gain_credit;
     if delta == 0 {
         return Err(fx_refusal(
@@ -2809,5 +2878,289 @@ mod tests {
         )
         .unwrap_err();
         assert_overflow(&error, "remeasurement gain/loss leg");
+    }
+
+    #[test]
+    fn fx_posting_plans_refuse_mismatched_or_wrong_currency_rate_documents() {
+        let fixture = FxFixture::new(2);
+        let gbp = fixture.units.lookup("GBP").unwrap();
+        let other_date = DateDay::from_ymd(2026, 1, 15).unwrap();
+        let hist_doc = FxRateDocument::new(
+            FxRateTerms {
+                base_unit: fixture.target,
+                quote_unit: fixture.source,
+                rate_num: 1,
+                rate_den: 1,
+                rounding: RoundingLaw::HalfEven,
+            },
+            other_date,
+            1,
+            FxRatePurpose::SpotClose,
+            "historical rate",
+        )
+        .unwrap();
+        let wrong_quote_close = FxRateDocument::new(
+            FxRateTerms {
+                base_unit: fixture.target,
+                quote_unit: gbp,
+                rate_num: 2,
+                rate_den: 1,
+                rounding: RoundingLaw::HalfEven,
+            },
+            fixture.date,
+            1,
+            FxRatePurpose::PeriodClose,
+            "wrong quote close",
+        )
+        .unwrap();
+        let wrong_rate_close = FxRateDocument::new(
+            FxRateTerms {
+                base_unit: fixture.target,
+                quote_unit: fixture.source,
+                rate_num: 3,
+                rate_den: 1,
+                rounding: RoundingLaw::HalfEven,
+            },
+            fixture.date,
+            1,
+            FxRatePurpose::PeriodClose,
+            "different rate close",
+        )
+        .unwrap();
+        let wrong_rate_avg = FxRateDocument::new(
+            FxRateTerms {
+                base_unit: fixture.target,
+                quote_unit: fixture.source,
+                rate_num: 3,
+                rate_den: 1,
+                rounding: RoundingLaw::HalfEven,
+            },
+            fixture.date,
+            1,
+            FxRatePurpose::PeriodAverage,
+            "different rate average",
+        )
+        .unwrap();
+
+        // CTA recycling: positive control + wrong quote currency + wrong rate commit.
+        let mut statement = fixture.translate(&fixture.lines(10), 0).unwrap();
+        statement.cta_schedule.ending_cumulative_cta_credit = 5;
+        assert!(
+            plan_cta_deconsolidation_recycling(
+                fixture.template(),
+                &statement,
+                VId(11),
+                VId(12),
+                &fixture.close,
+                Vec::new(),
+            )
+            .is_ok()
+        );
+        assert!(
+            plan_cta_deconsolidation_recycling(
+                fixture.template(),
+                &statement,
+                VId(11),
+                VId(12),
+                &wrong_quote_close,
+                Vec::new(),
+            )
+            .is_err()
+        );
+        assert!(
+            plan_cta_deconsolidation_recycling(
+                fixture.template(),
+                &statement,
+                VId(11),
+                VId(12),
+                &wrong_rate_close,
+                Vec::new(),
+            )
+            .is_err()
+        );
+        // Earlier-than-period_end deconsolidation refuses; later deconsolidation with matching pair succeeds.
+        let earlier_date = DateDay::from_ymd(2026, 1, 20).unwrap();
+        let earlier_close = FxRateDocument::new(
+            FxRateTerms {
+                base_unit: fixture.target,
+                quote_unit: fixture.source,
+                rate_num: 2,
+                rate_den: 1,
+                rounding: RoundingLaw::HalfEven,
+            },
+            earlier_date,
+            1,
+            FxRatePurpose::PeriodClose,
+            "earlier close",
+        )
+        .unwrap();
+        let mut earlier_tpl = fixture.template();
+        earlier_tpl.effective_date = earlier_date;
+        assert!(
+            plan_cta_deconsolidation_recycling(
+                earlier_tpl,
+                &statement,
+                VId(11),
+                VId(12),
+                &earlier_close,
+                Vec::new(),
+            )
+            .is_err()
+        );
+        let later_date = DateDay::from_ymd(2026, 2, 28).unwrap();
+        let later_close = FxRateDocument::new(
+            FxRateTerms {
+                base_unit: fixture.target,
+                quote_unit: fixture.source,
+                rate_num: 3,
+                rate_den: 1,
+                rounding: RoundingLaw::HalfEven,
+            },
+            later_date,
+            1,
+            FxRatePurpose::PeriodClose,
+            "later deconsolidation close",
+        )
+        .unwrap();
+        let mut later_tpl = fixture.template();
+        later_tpl.effective_date = later_date;
+        assert!(
+            plan_cta_deconsolidation_recycling(
+                later_tpl,
+                &statement,
+                VId(11),
+                VId(12),
+                &later_close,
+                Vec::new(),
+            )
+            .is_ok()
+        );
+
+        // Temporal remeasurement: include monetary, non-monetary historical, and average flow lines.
+        let cx = asupersync::Cx::detached_cancel_context();
+        let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(1_000_000, 0), 4096);
+        let remeas_lines = vec![
+            RemeasurementInputLine {
+                account: VId(1),
+                account_type: AccountType::ASSET,
+                basis: RemeasurementBasis::MonetaryClosing,
+                side: Side::Debit,
+                record_amount: Amount::new(fixture.source, 100),
+            },
+            RemeasurementInputLine {
+                account: VId(2),
+                account_type: AccountType::EQUITY,
+                basis: RemeasurementBasis::NonMonetaryHistorical {
+                    acquisition_date: other_date,
+                },
+                side: Side::Credit,
+                record_amount: Amount::new(fixture.source, 80),
+            },
+            RemeasurementInputLine {
+                account: VId(3),
+                account_type: AccountType::REVENUE,
+                basis: RemeasurementBasis::FlowAverage,
+                side: Side::Credit,
+                record_amount: Amount::new(fixture.source, 20),
+            },
+        ];
+        let run = remeasure_temporal(
+            &mut budget,
+            "2026-01",
+            fixture.date,
+            fixture.source,
+            fixture.target,
+            &remeas_lines,
+            &fixture.close,
+            &fixture.average,
+            std::slice::from_ref(&hist_doc),
+            0,
+            0,
+            0,
+            &fixture.units,
+        )
+        .unwrap();
+        assert_ne!(run.delta_remeasurement_gain_credit, 0);
+
+        // Positive control succeeds.
+        assert!(
+            plan_remeasurement_entry(
+                fixture.template(),
+                &run,
+                VId(11),
+                VId(12),
+                &fixture.close,
+                &fixture.average,
+                std::slice::from_ref(&hist_doc),
+                Vec::new(),
+            )
+            .is_ok()
+        );
+        // Wrong quote currency, wrong closing/average commit, missing or duplicate historical docs refuse.
+        assert!(
+            plan_remeasurement_entry(
+                fixture.template(),
+                &run,
+                VId(11),
+                VId(12),
+                &wrong_quote_close,
+                &fixture.average,
+                std::slice::from_ref(&hist_doc),
+                Vec::new(),
+            )
+            .is_err()
+        );
+        assert!(
+            plan_remeasurement_entry(
+                fixture.template(),
+                &run,
+                VId(11),
+                VId(12),
+                &wrong_rate_close,
+                &fixture.average,
+                std::slice::from_ref(&hist_doc),
+                Vec::new(),
+            )
+            .is_err()
+        );
+        assert!(
+            plan_remeasurement_entry(
+                fixture.template(),
+                &run,
+                VId(11),
+                VId(12),
+                &fixture.close,
+                &wrong_rate_avg,
+                std::slice::from_ref(&hist_doc),
+                Vec::new(),
+            )
+            .is_err()
+        );
+        assert!(
+            plan_remeasurement_entry(
+                fixture.template(),
+                &run,
+                VId(11),
+                VId(12),
+                &fixture.close,
+                &fixture.average,
+                &[],
+                Vec::new(),
+            )
+            .is_err()
+        );
+        assert!(
+            plan_remeasurement_entry(
+                fixture.template(),
+                &run,
+                VId(11),
+                VId(12),
+                &fixture.close,
+                &fixture.average,
+                &[hist_doc.clone(), hist_doc],
+                Vec::new(),
+            )
+            .is_err()
+        );
     }
 }
