@@ -462,8 +462,16 @@ pub fn value_entity_legs(
                     .checked_add(adj)
                     .ok_or_else(|| "residual absorption overflow".to_string())?;
                 match deficient {
-                    Side::Debit => u_debits += adj,
-                    Side::Credit => u_credits += adj,
+                    Side::Debit => {
+                        u_debits = u_debits
+                            .checked_add(adj)
+                            .ok_or_else(|| "base debit overflow".to_string())?;
+                    }
+                    Side::Credit => {
+                        u_credits = u_credits
+                            .checked_add(adj)
+                            .ok_or_else(|| "base credit overflow".to_string())?;
+                    }
                 }
                 if recorded_residual.is_some() {
                     return Err(
@@ -519,12 +527,24 @@ pub fn verify_realized_fx(
         let e_slot = base_by_entity.entry(leg.entity.clone()).or_insert((0, 0));
         match leg.side {
             Side::Debit => {
-                u_slot.0 += leg.mantissa;
-                e_slot.0 += leg.base_mantissa;
+                u_slot.0 = u_slot
+                    .0
+                    .checked_add(leg.mantissa)
+                    .ok_or_else(|| "realized FX native debit overflow".to_string())?;
+                e_slot.0 = e_slot
+                    .0
+                    .checked_add(leg.base_mantissa)
+                    .ok_or_else(|| "realized FX base debit overflow".to_string())?;
             }
             Side::Credit => {
-                u_slot.1 += leg.mantissa;
-                e_slot.1 += leg.base_mantissa;
+                u_slot.1 = u_slot
+                    .1
+                    .checked_add(leg.mantissa)
+                    .ok_or_else(|| "realized FX native credit overflow".to_string())?;
+                e_slot.1 = e_slot
+                    .1
+                    .checked_add(leg.base_mantissa)
+                    .ok_or_else(|| "realized FX base credit overflow".to_string())?;
             }
         }
         by_account.entry(leg.account).or_default().push(leg);
@@ -812,19 +832,28 @@ pub fn translate_current_rate_oracle(
         )?;
         reporting_mantissas.push(rep);
 
+        let accum = |slot: &mut i128, add: bool, label: &str| -> Result<(), String> {
+            *slot = if add {
+                slot.checked_add(rep)
+            } else {
+                slot.checked_sub(rep)
+            }
+            .ok_or_else(|| format!("reporting {label} overflow"))?;
+            Ok(())
+        };
         match (line.kind, line.side) {
-            (OracleTranslationKind::Asset, Side::Debit) => total_assets += rep,
-            (OracleTranslationKind::Asset, Side::Credit) => total_assets -= rep,
-            (OracleTranslationKind::Liability, Side::Credit) => total_liabilities += rep,
-            (OracleTranslationKind::Liability, Side::Debit) => total_liabilities -= rep,
-            (OracleTranslationKind::ContributedEquity { .. }, Side::Credit) => total_equity += rep,
-            (OracleTranslationKind::ContributedEquity { .. }, Side::Debit) => total_equity -= rep,
-            (OracleTranslationKind::Revenue, Side::Credit) => total_revenue += rep,
-            (OracleTranslationKind::Revenue, Side::Debit) => total_revenue -= rep,
-            (OracleTranslationKind::Expense, Side::Debit) => total_expense += rep,
-            (OracleTranslationKind::Expense, Side::Credit) => total_expense -= rep,
-            (OracleTranslationKind::Dividend { .. }, Side::Debit) => total_dividends += rep,
-            (OracleTranslationKind::Dividend { .. }, Side::Credit) => total_dividends -= rep,
+            (OracleTranslationKind::Asset, Side::Debit) => accum(&mut total_assets, true, "assets")?,
+            (OracleTranslationKind::Asset, Side::Credit) => accum(&mut total_assets, false, "assets")?,
+            (OracleTranslationKind::Liability, Side::Credit) => accum(&mut total_liabilities, true, "liabilities")?,
+            (OracleTranslationKind::Liability, Side::Debit) => accum(&mut total_liabilities, false, "liabilities")?,
+            (OracleTranslationKind::ContributedEquity { .. }, Side::Credit) => accum(&mut total_equity, true, "equity")?,
+            (OracleTranslationKind::ContributedEquity { .. }, Side::Debit) => accum(&mut total_equity, false, "equity")?,
+            (OracleTranslationKind::Revenue, Side::Credit) => accum(&mut total_revenue, true, "revenue")?,
+            (OracleTranslationKind::Revenue, Side::Debit) => accum(&mut total_revenue, false, "revenue")?,
+            (OracleTranslationKind::Expense, Side::Debit) => accum(&mut total_expense, true, "expense")?,
+            (OracleTranslationKind::Expense, Side::Credit) => accum(&mut total_expense, false, "expense")?,
+            (OracleTranslationKind::Dividend { .. }, Side::Debit) => accum(&mut total_dividends, true, "dividends")?,
+            (OracleTranslationKind::Dividend { .. }, Side::Credit) => accum(&mut total_dividends, false, "dividends")?,
         }
     }
 

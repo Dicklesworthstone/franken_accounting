@@ -51,8 +51,8 @@ pub fn naive_fallback_match(
             if entry.signed_mantissa != line.signed_mantissa {
                 continue;
             }
-            let day_delta = (line.booking_date.0 - entry.effective_date.0).abs();
-            if day_delta > max_date_window_days {
+            let day_delta = i64::from(line.booking_date.0).abs_diff(i64::from(entry.effective_date.0));
+            if max_date_window_days < 0 || day_delta > u64::try_from(max_date_window_days).unwrap_or(0) {
                 continue;
             }
             let entry_ref = entry.reference.trim().to_ascii_lowercase();
@@ -183,15 +183,47 @@ pub fn naive_three_way_match(
             invoice_unit_price,
         };
     }
-    let expected = Int::from_i128(invoice_qty)
-        .mul(&Int::from_i128(invoice_unit_price))
-        .to_i128()
-        .unwrap_or(0);
-    if expected != invoice_total {
+    let expected_int = Int::from_i128(invoice_qty).mul(&Int::from_i128(invoice_unit_price));
+    if expected_int != Int::from_i128(invoice_total) {
         return RefThreeWayVerdict::ExtensionMismatch {
-            expected_total: expected,
+            expected_total: expected_int.to_i128().unwrap_or(0),
             invoice_total,
         };
     }
     RefThreeWayVerdict::Matched
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_match_handles_extreme_date_spans_and_three_way_catches_overflowing_extension() {
+        let bank = vec![RefBankLine {
+            line_id: [1; 32],
+            booking_date: DateDay(i32::MAX),
+            signed_mantissa: 100,
+            reference: "REF-1".into(),
+        }];
+        let book = vec![RefBookEntry {
+            entry_ordinal: 1,
+            effective_date: DateDay(i32::MIN),
+            signed_mantissa: 100,
+            reference: "REF-1".into(),
+        }];
+        assert_eq!(naive_fallback_match(&bank, &book, 5), vec![([1; 32], None)]);
+        assert_eq!(
+            naive_fallback_match(&bank, &book, -1),
+            vec![([1; 32], None)]
+        );
+
+        // Overflowing qty * price must never falsely match invoice_total == 0.
+        assert!(matches!(
+            naive_three_way_match(i128::MAX, 2, i128::MAX, i128::MAX, 2, 0),
+            RefThreeWayVerdict::ExtensionMismatch {
+                invoice_total: 0,
+                ..
+            }
+        ));
+    }
 }

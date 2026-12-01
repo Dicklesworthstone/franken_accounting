@@ -609,7 +609,12 @@ pub fn aging(
             if open.is_zero() || open.is_negative() {
                 continue;
             }
-            let age_days = u32::try_from(effective_through.0 - e.date.0).unwrap_or(0);
+            let day_diff = i64::from(effective_through.0) - i64::from(e.date.0);
+            let age_days = if day_diff <= 0 {
+                0
+            } else {
+                u32::try_from(day_diff).unwrap_or(u32::MAX)
+            };
             let band_idx = bucket_bounds
                 .iter()
                 .position(|&bound| age_days <= bound)

@@ -93,7 +93,13 @@ pub fn round_amounts(rows: &[Row], round_power: u32) -> Vec<(usize, usize)> {
     for r in live_rows(rows) {
         let mut round = 0;
         for l in &r.legs {
-            let base = 10i128.pow(l.scale + round_power);
+            let Some(base) = l
+                .scale
+                .checked_add(round_power)
+                .and_then(|exp| 10i128.checked_pow(exp))
+            else {
+                continue;
+            };
             if l.mantissa != 0 && l.mantissa % base == 0 {
                 round += 1;
             }

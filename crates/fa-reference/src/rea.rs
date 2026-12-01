@@ -168,6 +168,27 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     a
 }
 
+fn gcd_int(mut a: Int, mut b: Int) -> Int {
+    while !b.is_zero() {
+        let (_, r) = a.div_rem(&b).expect("non-zero divisor");
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn reduce_int_fraction(num: &mut Int, den: &mut Int) {
+    if num.is_zero() {
+        *den = Int::from_u128(1);
+        return;
+    }
+    let g = gcd_int(num.clone(), den.clone());
+    if g != Int::from_u128(1) {
+        *num = num.div_rem(&g).expect("gcd non-zero").0;
+        *den = den.div_rem(&g).expect("gcd non-zero").0;
+    }
+}
+
 /// Naive recursive directed `OWNS` path enumeration using [`Int`] limb arithmetic,
 /// returning reduced `(numerator, denominator)` as of `as_of`.
 #[must_use]
@@ -216,8 +237,9 @@ pub fn naive_effective_ownership_as_of(
             let next_den = cur_den.mul(&Int::from_u128(d));
             if v == target {
                 // acc_num / acc_den + next_num / next_den
-                let new_num = acc_num.mul(&next_den).add(&next_num.mul(acc_den));
-                let new_den = acc_den.mul(&next_den);
+                let mut new_num = acc_num.mul(&next_den).add(&next_num.mul(acc_den));
+                let mut new_den = acc_den.mul(&next_den);
+                reduce_int_fraction(&mut new_num, &mut new_den);
                 *acc_num = new_num;
                 *acc_den = new_den;
             } else if rem_depth > 1 {
@@ -474,4 +496,43 @@ pub fn validate_book_entities(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_ownership_reduces_parallel_paths_without_spurious_denominator_overflow() {
+        let day = DateDay::from_ymd(2026, 3, 15).unwrap();
+        let owner = 1u128;
+        let target = 100u128;
+        let mut edges = Vec::new();
+        // 12 parallel 2-hop paths, each 1/2 * 1/500 = 1/1000.
+        // Without intermediate GCD reduction, multiplying 12 denominators of
+        // 1000^2 would overflow u128 even though the sum reduces to 3/250.
+        for mid in 10u128..22u128 {
+            edges.push(RefRelationshipEdge {
+                from: owner,
+                to: mid,
+                kind: RefRelationshipKind::Owns { num: 1, den: 2000 },
+                basis: "equity_shares".into(),
+                valid_from: day,
+                valid_to: None,
+            });
+            edges.push(RefRelationshipEdge {
+                from: mid,
+                to: target,
+                kind: RefRelationshipKind::Owns { num: 2, den: 1000 },
+                basis: "equity_shares".into(),
+                valid_from: day,
+                valid_to: None,
+            });
+        }
+        // Each path contributes (1/2000) * (1/500) = 1/1_000_000; 12 paths = 12/1_000_000 = 3/250_000.
+        assert_eq!(
+            naive_effective_ownership_as_of(&edges, owner, target, day, 4),
+            Some((3, 250_000))
+        );
+    }
 }
