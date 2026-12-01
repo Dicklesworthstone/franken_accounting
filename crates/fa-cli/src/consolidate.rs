@@ -9,6 +9,8 @@
 //! before anything is observed: a token carrying any scope caveat is
 //! refused, never filtered.
 
+use std::borrow::Cow;
+
 use fa::Book;
 use fa::consolidation::Consolidation;
 use fa_money::{Amount, UnitId};
@@ -370,7 +372,7 @@ const RECON_USAGE: &str = "fa recon <anchor|post|book-to-book|intercompany> ..."
 const RECON_INTERCOMPANY_EXAMPLE: &str = "fa recon intercompany [--known-at HEAD|<seq>] [--effective-through YYYY-MM-DD] [--budget <work units>] [--certify | --certificate-out <new-file>] --book <dir> --json";
 const RECON_ANCHOR_EXAMPLE: &str = "fa recon anchor (--parent-book <dir> [--parent-certificate <hex|file> | --parent-known-at HEAD|<seq>] | --parent-book-id <32-hex> --parent-known-at <seq>) --book <layer-dir> --json";
 const RECON_POST_EXAMPLE: &str = "fa recon post --reason-code <M1-TEMP-DEPRECIATION|M1-PERM-MEALS|...> [--rule-oid <64-hex>] --intent <file|-> [--approval <vid>]... [--dry-run [--plan-out <new-file>]] --book <layer-dir> --json";
-const RECON_BRIDGE_EXAMPLE: &str = "fa recon book-to-book (--period <code> | --as-of YYYY-MM-DD) (--parent-book <dir> [--ancestor-book <dir>]... [--parent-certificate <hex|file> | --parent-known-at HEAD|<seq>] | --parent-bundle <hex|file> --parent-key <64-hex>... (--parent-receipt <hex|file> | --parent-expect <64-hex>) [--parent-checkpoint <hex|file>]) [--as-known-at HEAD|<seq>|<RFC3339>] --book <layer-dir> --json";
+const RECON_BRIDGE_EXAMPLE: &str = "fa recon book-to-book (--period <code> | --as-of YYYY-MM-DD) (--parent-book <dir> [--ancestor-book <dir>]... [--parent-certificate <hex|file> | --parent-known-at HEAD|<seq>] | --parent-bundle <hex|file|-> --parent-key <64-hex>... (--parent-receipt <hex|file> | --parent-expect <64-hex>) [--parent-checkpoint <hex|file>]) [--as-known-at HEAD|<seq>|<RFC3339>] --book <layer-dir> --json";
 const PORTABLE_PARENT_FLAGS: &[&str] = &[
     "--parent-bundle",
     "--parent-key",
@@ -1097,8 +1099,22 @@ fn recon_book_to_book(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "--parent-key",
                 )?);
             }
-            let bundle_bytes =
-                read_portable_bytes(&ctx.files, bound_or_daemon, raw_bundle, "--parent-bundle")?;
+            let bundle_bytes = if bound_or_daemon && raw_bundle == "-" {
+                let crate::cli::Stdin::Forwarded(bytes) = &ctx.files.stdin else {
+                    return Err(usage(
+                        "--parent-bundle - requires the caller to forward the binary parent report bundle on stdin",
+                        "pipe the parent bundle into fa recon book-to-book --parent-bundle -, or pass its complete hex inline",
+                    ));
+                };
+                Cow::Borrowed(bytes.as_slice())
+            } else {
+                Cow::Owned(read_portable_bytes(
+                    &ctx.files,
+                    bound_or_daemon,
+                    raw_bundle,
+                    "--parent-bundle",
+                )?)
+            };
             let receipt_bytes = args
                 .flag("--parent-receipt")
                 .map(|raw| {
