@@ -2432,10 +2432,39 @@ impl EntryPayload {
                 }
             }
         }
-        w.list(&self.external_ids, |w, x| {
-            w.str(&x.system);
-            sink.erasable(w, &x.id, MAX_EXTERNAL_ID_BYTES);
-        });
+        match sink {
+            Sink::Wire => {
+                w.list(&self.external_ids, |w, x| {
+                    w.str(&x.system);
+                    x.id.encode(w);
+                });
+            }
+            Sink::Plain { key, failed } => {
+                // External ids are sorted by salted `field_digest` on the wire,
+                // so a retry with fresh salts can swap two ids in the same
+                // system. Sort opened ids by `(system, plaintext, subject)` so
+                // semantic retry equivalence is salt-independent (plan §4.9).
+                let mut opened = Vec::with_capacity(self.external_ids.len());
+                for x in &self.external_ids {
+                    match x.id.open(key, MAX_EXTERNAL_ID_BYTES) {
+                        Ok(value) => opened.push((x.system.as_str(), value, x.id.subject_ref())),
+                        Err(err) => {
+                            if failed.is_none() {
+                                *failed = Some(err);
+                            }
+                        }
+                    }
+                }
+                opened.sort();
+                w.list(&opened, |w, (system, value, subject)| {
+                    w.str(system);
+                    w.u8(1).opt(subject.as_ref(), |w, s| {
+                        w.u128(s.0);
+                    });
+                    value.write_canonical(w);
+                });
+            }
+        }
         w.list(&self.tags, |w, t| {
             w.str(&t.key);
             sink.erasable(w, &t.value, MAX_TAG_BYTES_VALUE + 1);
@@ -3526,6 +3555,80 @@ mod tests {
         assert_ne!(
             a.semantic_digest(&KEY).unwrap(),
             a.proposal_digest().unwrap()
+        );
+    }
+
+    #[test]
+    fn semantic_digest_sees_through_salt_reordered_external_ids_in_same_system() {
+        // Find two pairs of salts for ("erp", "INV-1") and ("erp", "INV-2")
+        // whose `field_digest` ordering reverses, proving wire-order swaps
+        // across retries still produce the same semantic digest.
+        let seal = |val: &str, salt_byte: u8| {
+            Erasable::seal(
+                &val.to_string(),
+                None,
+                &KEY,
+                [salt_byte; 32],
+                [salt_byte; 24],
+            )
+        };
+        let mut forward = None;
+        let mut reversed = None;
+        for s1 in 0u8..=255 {
+            let e1 = seal("INV-1", s1);
+            let e2 = seal("INV-2", s1.wrapping_add(1));
+            if e1.field_digest() < e2.field_digest() && forward.is_none() {
+                forward = Some((e1, e2));
+            } else if e2.field_digest() < e1.field_digest() && reversed.is_none() {
+                reversed = Some((e1, e2));
+            }
+            if forward.is_some() && reversed.is_some() {
+                break;
+            }
+        }
+        let (f1, f2) = forward.expect("found forward digest order");
+        let (r1, r2) = reversed.expect("found reversed digest order");
+        assert!(f1.field_digest() < f2.field_digest());
+        assert!(r2.field_digest() < r1.field_digest());
+
+        let mut p1 = proposal(two_legs());
+        p1.external_ids = vec![
+            ExternalId {
+                system: "erp".into(),
+                id: f1,
+            },
+            ExternalId {
+                system: "erp".into(),
+                id: f2,
+            },
+        ];
+        let mut p2 = proposal(two_legs());
+        p2.external_ids = vec![
+            ExternalId {
+                system: "erp".into(),
+                id: r2,
+            },
+            ExternalId {
+                system: "erp".into(),
+                id: r1,
+            },
+        ];
+        p1.validate().unwrap();
+        p2.validate().unwrap();
+        assert_ne!(p1.proposal_digest().unwrap(), p2.proposal_digest().unwrap());
+        assert_eq!(
+            p1.semantic_digest(&KEY).unwrap(),
+            p2.semantic_digest(&KEY).unwrap()
+        );
+
+        // Changing either external id value or subject breaks equivalence.
+        let mut p3 = p2.clone();
+        p3.external_ids[0].id = seal("INV-3", 7);
+        p3.external_ids
+            .sort_by(|a, b| (&a.system, a.id.field_digest()).cmp(&(&b.system, b.id.field_digest())));
+        assert_ne!(
+            p1.semantic_digest(&KEY).unwrap(),
+            p3.semantic_digest(&KEY).unwrap()
         );
     }
 

@@ -51,7 +51,7 @@ impl YearEndCloseBasis {
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(bytes);
         if r.fixed::<14>("year_end_close.magic")? != *MAGIC {
-            return Err(r.invalid("year_end_close.version"));
+            return Err(r.invalid("year_end_close.magic"));
         }
         let version = r.u16("year_end_close.version")?;
         if !matches!(
@@ -115,8 +115,17 @@ mod tests {
         let fund_bytes = fund.canonical_bytes().unwrap();
         assert_eq!(YearEndCloseBasis::decode(&fund_bytes).unwrap(), fund);
         assert_eq!(&bytes[16..], &fund_bytes[16..]);
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] ^= 1;
+        assert_eq!(
+            YearEndCloseBasis::decode(&bad_magic).unwrap_err().what,
+            "year_end_close.magic"
+        );
         let mut future = bytes;
         future[14] = 4;
-        assert!(YearEndCloseBasis::decode(&future).is_err());
+        assert_eq!(
+            YearEndCloseBasis::decode(&future).unwrap_err().what,
+            "year_end_close.version"
+        );
     }
 }

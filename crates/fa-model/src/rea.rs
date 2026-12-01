@@ -265,10 +265,19 @@ impl OwnershipPct {
         let Some(sum) = lhs.checked_add(rhs_scaled) else {
             return None;
         };
-        if sum > (i128::MAX as u128) {
+        // Reduce before checking the `i128::MAX` ceiling so valid fractions
+        // whose unreduced sum exceeds `i128::MAX` (e.g. `(2^126+1)/2^127 +
+        // (2^126-1)/2^127 = 1/1`) succeed instead of spuriously overflowing.
+        let g2 = gcd_u128(sum, lcm);
+        let rn = sum / g2;
+        let rd = lcm / g2;
+        if rn > (i128::MAX as u128) {
             return None;
         }
-        Self::new(sum as i128, lcm)
+        Some(Self {
+            num: rn as i128,
+            den: rd,
+        })
     }
 }
 
@@ -1185,5 +1194,21 @@ mod tests {
             ReaControlOp::decode(SCHEMA_CHANGE_RECORD_EVENT, &ev_bytes).unwrap(),
             ReaControlOp::RecordEvent(ev)
         );
+    }
+
+    #[test]
+    fn ownership_pct_checked_add_reduces_before_i128_bound_check() {
+        let den: u128 = 1u128 << 127;
+        let half: i128 = 1i128 << 126;
+        let a = OwnershipPct::new(half + 1, den).unwrap();
+        let b = OwnershipPct::new(half - 1, den).unwrap();
+        assert!(a.is_valid_pct() && b.is_valid_pct());
+        assert_eq!(a.checked_add(b), OwnershipPct::new(1, 1));
+
+        // An un-reducible numerator exceeding i128::MAX still refuses cleanly.
+        let big_den = u128::MAX;
+        let big_a = OwnershipPct::new(i128::MAX, big_den).unwrap();
+        let big_b = OwnershipPct::new(i128::MAX, big_den).unwrap();
+        assert_eq!(big_a.checked_add(big_b), None);
     }
 }
