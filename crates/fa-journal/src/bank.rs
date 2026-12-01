@@ -342,6 +342,17 @@ impl PreparedBankMatch {
                     "retry the complete original confirmation under current authority",
                 )))
             }
+            Err(WriteTxnError::Write(
+                fgdb::WriteError::AlreadyLive { .. }
+                | fgdb::WriteError::IdentitySpent { .. }
+                | fgdb::WriteError::CompareAndSetMismatch(_),
+            )) => Ok(Err(Refusal::new(
+                code::CONFLICT,
+                exit::CONFLICT,
+                "a bank confirmation claim or witness changed concurrently before publication",
+                "FG-LAW-FCW-01 (current authority, source and unique line/leg claims)",
+                "retry the complete original confirmation under current authority",
+            ))),
             Err(error) => Err(error.into()),
         }
     }
