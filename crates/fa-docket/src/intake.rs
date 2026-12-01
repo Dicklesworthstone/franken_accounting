@@ -323,7 +323,7 @@ fn read_dynamic_trees(
     let hlit = (reader.read_bits(5)? as usize) + 257;
     let hdist = (reader.read_bits(5)? as usize) + 1;
     let hclen = (reader.read_bits(4)? as usize) + 4;
-    if hlit > 286 || hdist > 30 {
+    if hlit > 286 || hdist > 32 {
         return Err(DeflateError::InvalidHuffmanCode);
     }
     let mut cl_lengths = [0u8; 19];
@@ -913,10 +913,39 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).rposition(|w| w == needle)
+}
+
+fn is_pdf_delimiter(b: u8) -> bool {
+    matches!(
+        b,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
+}
+
+fn has_pdf_name(haystack: &[u8], name: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while let Some(rel) = find_subslice(&haystack[pos..], name) {
+        let after = pos + rel + name.len();
+        if after >= haystack.len()
+            || haystack[after].is_ascii_whitespace()
+            || is_pdf_delimiter(haystack[after])
+        {
+            return true;
+        }
+        pos = after;
+    }
+    false
+}
+
 /// Returns `true` if `pdf_bytes` declares a Standard Security encryption dictionary.
 #[must_use]
 pub fn is_standard_security_encrypted(pdf_bytes: &[u8]) -> bool {
-    find_subslice(pdf_bytes, b"/Encrypt").is_some()
+    has_pdf_name(pdf_bytes, b"/Encrypt")
         && find_subslice(pdf_bytes, b"/Filter /Standard")
             .or_else(|| find_subslice(pdf_bytes, b"/Filter/Standard"))
             .is_some()
@@ -926,7 +955,7 @@ fn parse_int_entry(dict: &[u8], key: &[u8]) -> Option<i32> {
     let mut pos = 0;
     while let Some(rel) = find_subslice(&dict[pos..], key) {
         let after = pos + rel + key.len();
-        if after < dict.len() && dict[after].is_ascii_alphabetic() {
+        if after < dict.len() && !dict[after].is_ascii_whitespace() {
             pos = after;
             continue;
         }
@@ -966,7 +995,10 @@ fn parse_pdf_byte_string_after(dict: &[u8], key: &'static str) -> Result<Vec<u8>
     let mut pos = 0;
     while let Some(rel) = find_subslice(&dict[pos..], kb) {
         let after = pos + rel + kb.len();
-        if after < dict.len() && dict[after].is_ascii_alphabetic() {
+        if after < dict.len()
+            && !dict[after].is_ascii_whitespace()
+            && !matches!(dict[after], b'<' | b'(')
+        {
             pos = after;
             continue;
         }
@@ -977,7 +1009,7 @@ fn parse_pdf_byte_string_after(dict: &[u8], key: &'static str) -> Result<Vec<u8>
         if i >= dict.len() {
             break;
         }
-        if dict[i] == b'<' {
+        if dict[i] == b'<' && dict.get(i + 1) != Some(&b'<') {
             i += 1;
             let mut out = Vec::new();
             let mut high: Option<u8> = None;
@@ -1098,8 +1130,8 @@ pub fn decrypt_pdf_standard_security(pdf_bytes: &[u8]) -> Result<Vec<u8>, PdfCry
         .or_else(|| find_subslice(pdf_bytes, b"/Filter/Standard"))
         .ok_or(PdfCryptoError::NotStandardSecurity)?;
 
-    let win_start = filter_pos.saturating_sub(256);
-    let win_end = (filter_pos + 1024).min(pdf_bytes.len());
+    let win_start = filter_pos.saturating_sub(1024);
+    let win_end = (filter_pos + 1536).min(pdf_bytes.len());
     let dict_window = &pdf_bytes[win_start..win_end];
 
     let v = parse_int_entry(dict_window, b"/V").unwrap_or(0);
@@ -1171,8 +1203,14 @@ pub fn decrypt_pdf_standard_security(pdf_bytes: &[u8]) -> Result<Vec<u8>, PdfCry
         }
     }
 
-    if let Some(enc_pos) = find_subslice(&out, b"/Encrypt") {
-        out[enc_pos..enc_pos + 8].copy_from_slice(b"/EncNull");
+    let mut enc_search = 0usize;
+    while let Some(rel) = find_subslice(&out[enc_search..], b"/Encrypt") {
+        let enc_pos = enc_search + rel;
+        let after = enc_pos + 8;
+        if after >= out.len() || out[after].is_ascii_whitespace() || is_pdf_delimiter(out[after]) {
+            out[enc_pos..after].copy_from_slice(b"/EncNull");
+        }
+        enc_search = after;
     }
     Ok(out)
 }
@@ -1270,6 +1308,39 @@ fn decode_pdf_bytes_to_utf8(raw: &[u8]) -> String {
     }
 }
 
+fn skip_pdf_dict(bytes: &[u8], start_after_open: usize) -> usize {
+    let mut i = start_after_open;
+    let mut depth = 1usize;
+    while i < bytes.len() && depth > 0 {
+        match bytes[i] {
+            b'<' if i + 1 < bytes.len() && bytes[i + 1] == b'<' => {
+                depth += 1;
+                i += 2;
+            }
+            b'>' if i + 1 < bytes.len() && bytes[i + 1] == b'>' => {
+                depth -= 1;
+                i += 2;
+            }
+            b'(' => {
+                let (_, next) = parse_pdf_literal_string(bytes, i + 1);
+                i = next;
+            }
+            b'<' => {
+                let (_, next) = parse_pdf_hex_string(bytes, i + 1);
+                i = next;
+            }
+            b'%' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    i
+}
+
 fn extract_text_from_content_stream(stream: &[u8], out: &mut String) {
     let mut pos = 0usize;
     while let Some(rel_bt) = find_subslice(&stream[pos..], b"BT") {
@@ -1290,7 +1361,9 @@ fn extract_text_from_content_stream(stream: &[u8], out: &mut String) {
                 let (s, next) = parse_pdf_literal_string(stream, bpos + 1);
                 block_text.push_str(&s);
                 bpos = next;
-            } else if b == b'<' && bpos + 1 < stream.len() && stream[bpos + 1] != b'<' {
+            } else if b == b'<' && bpos + 1 < stream.len() && stream[bpos + 1] == b'<' {
+                bpos = skip_pdf_dict(stream, bpos + 2);
+            } else if b == b'<' {
                 let (s, next) = parse_pdf_hex_string(stream, bpos + 1);
                 block_text.push_str(&s);
                 bpos = next;
@@ -1303,11 +1376,21 @@ fn extract_text_from_content_stream(stream: &[u8], out: &mut String) {
                         bpos = next;
                     } else if stream[bpos] == b'<'
                         && bpos + 1 < stream.len()
-                        && stream[bpos + 1] != b'<'
+                        && stream[bpos + 1] == b'<'
                     {
+                        bpos = skip_pdf_dict(stream, bpos + 2);
+                    } else if stream[bpos] == b'<' {
                         let (s, next) = parse_pdf_hex_string(stream, bpos + 1);
                         block_text.push_str(&s);
                         bpos = next;
+                    } else if stream[bpos] == b'%' {
+                        bpos += 1;
+                        while bpos < stream.len()
+                            && stream[bpos] != b'\n'
+                            && stream[bpos] != b'\r'
+                        {
+                            bpos += 1;
+                        }
                     } else {
                         bpos += 1;
                     }
@@ -1391,8 +1474,9 @@ pub fn extract_pdf_text_string(pdf_bytes: &[u8]) -> Result<String, Refusal> {
             cursor = stream_kw + 6;
             continue;
         }
-        let dict_start = stream_kw.saturating_sub(256);
-        let dict_slice = &bytes[dict_start..stream_kw];
+        let obj_header = &bytes[cursor..stream_kw];
+        let dict_offset = rfind_subslice(obj_header, b"endobj").map_or(0, |p| p + 6);
+        let dict_slice = &obj_header[dict_offset..];
         let is_flate = find_subslice(dict_slice, b"/FlateDecode").is_some();
 
         let mut data_start = stream_kw + 6;
@@ -1565,6 +1649,16 @@ fn probe_tool_version(binary_path: &Path, fallback_name: &str) -> String {
     format!("{fallback_name}-unknown")
 }
 
+fn read_hex4(chars: &mut core::str::Chars<'_>) -> Option<u32> {
+    let mut val = 0u32;
+    for _ in 0..4 {
+        let ch = chars.next()?;
+        let digit = ch.to_digit(16)?;
+        val = (val << 4) | digit;
+    }
+    Some(val)
+}
+
 fn extract_json_string_field(line: &str, key: &str) -> Option<String> {
     let pattern = format!("\"{key}\"");
     let bytes = line.as_bytes();
@@ -1610,17 +1704,24 @@ fn extract_json_string_field(line: &str, key: &str) -> Option<String> {
                         '\\' => out.push('\\'),
                         '/' => out.push('/'),
                         'u' => {
-                            let mut hex = String::with_capacity(4);
-                            for _ in 0..4 {
-                                if let Some(h) = chars.next() {
-                                    hex.push(h);
+                            if let Some(code) = read_hex4(&mut chars) {
+                                if (0xD800..=0xDBFF).contains(&code) {
+                                    let mut lookahead = chars.clone();
+                                    if lookahead.next() == Some('\\')
+                                        && lookahead.next() == Some('u')
+                                        && let Some(low) = read_hex4(&mut lookahead)
+                                        && (0xDC00..=0xDFFF).contains(&low)
+                                    {
+                                        chars = lookahead;
+                                        let combined =
+                                            0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                        if let Some(ch) = char::from_u32(combined) {
+                                            out.push(ch);
+                                        }
+                                    }
+                                } else if let Some(ch) = char::from_u32(code) {
+                                    out.push(ch);
                                 }
-                            }
-                            if hex.len() == 4
-                                && let Ok(code) = u32::from_str_radix(&hex, 16)
-                                && let Some(ch) = char::from_u32(code)
-                            {
-                                out.push(ch);
                             }
                         }
                         other => out.push(other),
@@ -2676,9 +2777,62 @@ mod tests {
 
     #[test]
     fn tool_json_extractor_skips_escaped_keys_and_parses_sha256_prefix() {
-        let line = r#"{"event":"run_complete","note":"saw \"text\": \"wrong\"","weights_sha256":" sha256:abababababababababababababababababababababababababababababababab ","text":"REAL\b\fOK"}"#;
+        let line = r#"{"event":"run_complete","note":"saw \"text\": \"wrong\"","weights_sha256":" sha256:abababababababababababababababababababababababababababababababab ","text":"REAL\b\fOK\uD83D\uDCB5"}"#;
         let (text, hash, _) = parse_tool_output_text_and_hash(line, &["text"]);
-        assert_eq!(text, "REAL\u{0008}\u{000c}OK");
+        assert_eq!(text, "REAL\u{0008}\u{000c}OK💵");
         assert_eq!(hash, Some([0xAB; 32]));
+    }
+
+    #[test]
+    fn pdf_text_layer_skips_tagged_dicts_and_isolates_per_object_flate_filter() {
+        // Tagged PDF marked-content dictionaries (`<< /Lang (en-US) /MCID 0 >>`) inside
+        // BT..ET and TJ arrays must not be misparsed as hex strings or literal text.
+        let tagged = b"BT /Span << /Lang (en-US) /MCID 0 >> BDC /F1 12 Tf (INVOICE #42) Tj EMC T* [<< /MCID 1 >> (TOTAL: $50.00) % ] comment\n ] TJ ET";
+        let tagged_pdf = build_plain_pdf(tagged);
+        assert_eq!(
+            extract_pdf_text_string(&tagged_pdf).unwrap(),
+            "INVOICE #42\nTOTAL: $50.00"
+        );
+
+        // A short /FlateDecode object followed within 256 bytes by an uncompressed
+        // stream object must not bleed /FlateDecode into the second object.
+        let part1 = zlib_compress_stored(b"BT (PART ONE) Tj ET");
+        let part2 = b"BT (PART TWO) Tj ET";
+        let mut multi_pdf = Vec::new();
+        multi_pdf.extend_from_slice(b"%PDF-1.7\n1 0 obj\n<< /Filter /FlateDecode /Length ");
+        multi_pdf.extend_from_slice(part1.len().to_string().as_bytes());
+        multi_pdf.extend_from_slice(b" >>\nstream\n");
+        multi_pdf.extend_from_slice(&part1);
+        multi_pdf.extend_from_slice(b"\nendstream\nendobj\n2 0 obj\n<< /Length ");
+        multi_pdf.extend_from_slice(part2.len().to_string().as_bytes());
+        multi_pdf.extend_from_slice(b" >>\nstream\n");
+        multi_pdf.extend_from_slice(part2);
+        multi_pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+        assert_eq!(
+            extract_pdf_text_string(&multi_pdf).unwrap(),
+            "PART ONE\nPART TWO"
+        );
+    }
+
+    #[test]
+    fn pdf_security_dict_parses_exact_name_boundaries_and_clears_all_encrypt_keys() {
+        // /V1 and /U1 are distinct PDF Names, not /V = 1 or /U.
+        assert_eq!(parse_int_entry(b"<< /V1 9 /V 5 /R2 8 /R 5 >>", b"/V"), Some(5));
+        assert_eq!(parse_int_entry(b"<< /V5 >>", b"/V"), None);
+        assert_eq!(
+            parse_pdf_byte_string_after(b"<< /U1 <dead> /U <4142> >>", "/U").unwrap(),
+            b"AB"
+        );
+        // /EncryptMetadata alone must not be misread as standalone /Encrypt.
+        assert!(!is_standard_security_encrypted(
+            b"%PDF-1.7\n<< /EncryptMetadata false /Filter /Standard >>"
+        ));
+
+        // Multiple /Encrypt entries (e.g. incremental update) are all neutralized after decryption.
+        let mut enc = build_encrypted_v5_r5_pdf(b"BT (OK) Tj ET", b"");
+        enc.extend_from_slice(b"trailer << /Encrypt 1 0 R /EncryptMetadata true >>\n%%EOF\n");
+        let dec = decrypt_pdf_standard_security(&enc).unwrap();
+        assert!(!is_standard_security_encrypted(&dec));
+        assert!(find_subslice(&dec, b"/EncryptMetadata").is_some());
     }
 }
