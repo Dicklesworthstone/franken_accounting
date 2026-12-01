@@ -884,3 +884,17 @@ fn a_present_quote_with_another_hash_fails_k_bind() {
     sourced_mut(&mut case, "F2").quote = Some("A different sentence.".into());
     fail_line(&run(&case, "K-BIND"), "F2", "is not the quote's");
 }
+
+#[test]
+fn derived_negate_with_different_unit_fails_k_derive() {
+    let mut case = pilot_case();
+    let book = case.books.get_mut("native").expect("native book");
+    let leg = book
+        .legs
+        .iter_mut()
+        .find(|l| l.amount_rule == "derived:negate")
+        .expect("a derived:negate leg");
+    let row = format!("{}#{}", leg.intent, leg.ordinal);
+    leg.unit = "EUR".into();
+    fail_line(&run(&case, "K-DERIVE"), &row, "the negated leg is in EUR");
+}

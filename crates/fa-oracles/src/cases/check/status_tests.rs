@@ -379,3 +379,35 @@ fn capped_target_with_a_single_status_is_refused() {
         r.render(None)
     );
 }
+
+/// K-JOINT: disjointness established by a known attribute (evidence_attached)
+/// must not depend on attribute ordering when an earlier branched attribute has
+/// no default or admitted_cell entry.
+#[test]
+fn k_joint_disjointness_is_independent_of_branch_attribute_order() {
+    use crate::cases::expect::Field;
+    let mut case = pilot_planted(&[]);
+    let set = case.expectations.as_mut().expect("expectations");
+    // W-P-02 has a refusal cell ["none"] on ["evidence_attached"] for F4.
+    // Prepend an undefaulted attribute (`document_date`) before `evidence_attached`.
+    let pt = set
+        .targets
+        .iter_mut()
+        .find(|t| t.expectation == "W-P-02" && t.fact == "F4")
+        .expect("W-P-02/F4 target");
+    pt.fields.map.insert(
+        "branch_attrs".into(),
+        Field::Strs(vec!["document_date".into(), "evidence_attached".into()]),
+    );
+    for cell in set
+        .branch_cells
+        .iter_mut()
+        .filter(|c| c.expectation == "W-P-02" && c.target == "F4")
+    {
+        cell.cell.insert(0, "2001-07-17".into());
+    }
+    // W-D-01/F4 has `evidence_attached=placeholder_reviewed`, which disagrees
+    // with W-P-02's refusal cell `none`, so disjointness still holds regardless
+    // of `document_date` being first and undefaulted.
+    passes(&case, K_JOINT);
+}

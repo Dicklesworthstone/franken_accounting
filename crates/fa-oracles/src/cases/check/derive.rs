@@ -259,6 +259,12 @@ fn leg_amount(cx: &Context<'_>, stem: &str, leg: &LegDef) -> Result<(), String> 
         .iter()
         .find(|l| l.intent == target && l.ordinal == leg.ordinal)
         .ok_or_else(|| format!("derived:negate: {target} has no leg {}", leg.ordinal))?;
+    if mirror.unit != leg.unit {
+        return Err(format!(
+            "derived:negate: {target}'s leg {} is in {}, the negated leg is in {}",
+            leg.ordinal, mirror.unit, leg.unit
+        ));
+    }
     let want = minor_units(cx, &mirror.amount_literal, &mirror.unit)
         .map_err(|e| format!("{target}'s leg {}: {e}", leg.ordinal))?;
     compare_amounts(

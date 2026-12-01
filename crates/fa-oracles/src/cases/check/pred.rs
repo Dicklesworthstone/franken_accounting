@@ -303,7 +303,9 @@ fn unbranched_round(book: &BookVariant, t: &Target, branched: &[i128], power: u3
             let Ok(minor) = crate::cases::amount::parse_amount(&l.amount_literal, scale) else {
                 return false;
             };
-            let modulus = 10i128.checked_pow(power + u32::from(scale));
+            let modulus = power
+                .checked_add(u32::from(scale))
+                .and_then(|exp| 10i128.checked_pow(exp));
             modulus.is_some_and(|m| minor != 0 && minor % m == 0)
         })
 }

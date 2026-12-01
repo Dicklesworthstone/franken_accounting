@@ -106,7 +106,7 @@ pub fn check(cx: &Context<'_>) -> CheckReport {
                             true
                         }
                     });
-                    if !unknown.is_empty() {
+                    if inside && !unknown.is_empty() {
                         rep.fail(
                             EXPECTATIONS_FILE,
                             line,
