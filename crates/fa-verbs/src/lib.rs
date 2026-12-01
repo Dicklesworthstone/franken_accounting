@@ -2131,6 +2131,10 @@ mod bound_tests {
             // The CLI checks whole-book reach for unbranched readers.
             ("draft", Some("list")),
             ("draft", Some("show")),
+            // An account-subtree reader can replay scoped period-activity
+            // certificates matching its authorized reach. The CLI checks
+            // whole-book reach for non-account-scoped tokens.
+            ("replay", None),
         ] {
             assert_eq!(judged(verb, sub, &[]), Some(true), "{verb} {sub:?}");
         }

@@ -2795,7 +2795,12 @@ fn bound_scope_refusal(
                 .branch()
                 .is_some_and(|b| b != fa_model::Id128::TRUNK)
                 || capability.known_at_pin().is_some());
-        if !unbranched_draft_read && !invalid_draft_promote {
+        // Account-subtree capabilities judge their own scoped period-activity
+        // certificate reach inside `notary::replay`; tokens without an
+        // `accounts` caveat still reach whole-book HEAD and refuse pre-open.
+        let non_account_replay = args.positional.first().map(String::as_str) == Some("replay")
+            && capability.accounts().is_none();
+        if !unbranched_draft_read && !invalid_draft_promote && !non_account_replay {
             return Ok(());
         }
     }
