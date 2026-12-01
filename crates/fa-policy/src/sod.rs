@@ -463,6 +463,11 @@ impl ConservedRightsPool {
         if self.holds.contains_key(&hold_id) {
             return Err(RightViolation::DuplicateHold { hold_id });
         }
+        if self.receipts.contains_key(&hold_id) {
+            return Err(RightViolation::DuplicateReceipt {
+                receipt_id: hold_id,
+            });
+        }
         if amount > self.available {
             return Err(RightViolation::InsufficientAvailable {
                 requested: amount,
@@ -703,14 +708,24 @@ impl JudgmentCache {
     }
 
     /// Record the mutated state keys and active `security_policy_epoch` at `seq`.
+    /// Repeated calls for the same `seq` union `mutated_keys` so earlier
+    /// watched-key mutations at that commit are never silently overwritten.
     pub fn record_commit(
         &mut self,
         seq: CommitSeq,
         mutated_keys: BTreeSet<[u8; 32]>,
         security_policy_epoch: u64,
     ) {
-        self.commits
-            .insert(seq, (mutated_keys, security_policy_epoch));
+        match self.commits.get_mut(&seq) {
+            Some((existing_keys, existing_epoch)) => {
+                existing_keys.extend(mutated_keys);
+                *existing_epoch = security_policy_epoch;
+            }
+            None => {
+                self.commits
+                    .insert(seq, (mutated_keys, security_policy_epoch));
+            }
+        }
     }
 
     /// Verify that the half-open commit interval `(planned_at, commit_at]` is
@@ -887,6 +902,12 @@ impl SingleUsePermit {
         if let Err(d) = current(cap, issued_at) {
             return Ok(Err(PermitDenial::Policy(d)));
         }
+        if issued_at < judgment.planned_at {
+            return Ok(Err(PermitDenial::RegressionAtCommit {
+                planned_at: judgment.planned_at,
+                commit_at: issued_at,
+            }));
+        }
         Ok(Ok(Self {
             permit_id,
             book_id: judgment.book_id,
@@ -1004,6 +1025,30 @@ impl PermitGate {
             return Err(PermitDenial::Expired {
                 expires_at,
                 commit_at: target.commit_at,
+            });
+        }
+        if target.commit_at < permit.issued_at {
+            return Err(PermitDenial::RegressionAtCommit {
+                planned_at: permit.issued_at,
+                commit_at: target.commit_at,
+            });
+        }
+        let cached = cache
+            .judgments
+            .get(&permit.judgment_id)
+            .ok_or(PermitDenial::UnknownJudgment {
+                judgment_id: permit.judgment_id,
+            })?;
+        if cached.book_id != permit.book_id {
+            return Err(PermitDenial::BookMismatch {
+                expected_book: permit.book_id,
+                presented_book: cached.book_id,
+            });
+        }
+        if cached.payload_digest != permit.payload_digest {
+            return Err(PermitDenial::PayloadMismatch {
+                expected_payload: permit.payload_digest,
+                presented_payload: cached.payload_digest,
             });
         }
         let witness =
@@ -1779,5 +1824,151 @@ mod tests {
                 .as_deref(),
             Some("Activate")
         );
+    }
+
+    #[test]
+    fn conserved_rights_reserve_refuses_already_spent_receipt_id() {
+        let mut pool = ConservedRightsPool::new([0x11; 32], UnitId(0), 500).unwrap();
+        let receipt_id = Id128([7; 16]);
+        pool.spend_direct(receipt_id, 120).unwrap();
+        let before = pool.clone();
+
+        // Reusing a spent receipt id as a hold id must be refused upfront without
+        // mutating available/held balances.
+        assert_eq!(
+            pool.reserve(receipt_id, 50),
+            Err(RightViolation::DuplicateReceipt { receipt_id })
+        );
+        assert_eq!(pool, before);
+
+        // Positive control: a fresh hold id succeeds and commits cleanly.
+        let fresh_hold = Id128([8; 16]);
+        pool.reserve(fresh_hold, 80).unwrap();
+        pool.commit_hold(fresh_hold, 50).unwrap();
+        assert_eq!(
+            (pool.held(), pool.available(), pool.spent()),
+            (0, 330, 170)
+        );
+        assert_eq!(
+            pool.reserve(fresh_hold, 10),
+            Err(RightViolation::DuplicateReceipt {
+                receipt_id: fresh_hold
+            })
+        );
+    }
+
+    #[test]
+    fn permit_issue_and_consume_enforce_temporal_order_and_judgment_binding() {
+        let book = Id128([9; 16]);
+        let other_book = Id128([10; 16]);
+        let payload = [0xaa; 32];
+        let other_payload = [0xbb; 32];
+        let watched = [0x33; 32];
+        let unwatched = [0x44; 32];
+        let cap = Capability::embedded(VId(7), &["post"])
+            .unwrap()
+            .for_books(&[book])
+            .unwrap();
+        let judgment = CachedJudgment {
+            judgment_id: Id128([2; 16]),
+            book_id: book,
+            payload_digest: payload,
+            planned_at: CommitSeq(10),
+            security_policy_epoch: 3,
+            watched_keys: BTreeSet::from([watched]),
+        };
+
+        // Refusal 1: cannot issue a permit before the judgment's planned_at.
+        assert_eq!(
+            SingleUsePermit::issue(&cap, Id128([1; 16]), Op::Post, &judgment, CommitSeq(9))
+                .unwrap(),
+            Err(PermitDenial::RegressionAtCommit {
+                planned_at: CommitSeq(10),
+                commit_at: CommitSeq(9),
+            })
+        );
+
+        let permit =
+            SingleUsePermit::issue(&cap, Id128([1; 16]), Op::Post, &judgment, CommitSeq(15))
+                .unwrap()
+                .unwrap();
+        let mut cache = JudgmentCache::new();
+        cache.insert_judgment(judgment.clone());
+
+        let base_target = PermitTarget {
+            book_id: book,
+            actor: VId(7),
+            op: Op::Post,
+            payload_digest: payload,
+            commit_at: CommitSeq(18),
+            current_epoch: 3,
+        };
+        let mut gate = PermitGate::new();
+
+        // Refusal 2: cannot consume a permit before its issued_at even if >= planned_at.
+        assert_eq!(
+            gate.consume(
+                &permit,
+                &PermitTarget {
+                    commit_at: CommitSeq(14),
+                    ..base_target
+                },
+                &cache,
+            ),
+            Err(PermitDenial::RegressionAtCommit {
+                planned_at: CommitSeq(15),
+                commit_at: CommitSeq(14),
+            })
+        );
+        assert_eq!(gate.is_consumed(&permit.digest()), None);
+
+        // Refusal 3: cached judgment under permit.judgment_id with mismatched book_id.
+        let mut wrong_book_cache = JudgmentCache::new();
+        wrong_book_cache.insert_judgment(CachedJudgment {
+            book_id: other_book,
+            ..judgment.clone()
+        });
+        assert_eq!(
+            gate.consume(&permit, &base_target, &wrong_book_cache),
+            Err(PermitDenial::BookMismatch {
+                expected_book: book,
+                presented_book: other_book,
+            })
+        );
+        assert_eq!(gate.is_consumed(&permit.digest()), None);
+
+        // Refusal 4: cached judgment under permit.judgment_id with mismatched payload_digest.
+        let mut wrong_payload_cache = JudgmentCache::new();
+        wrong_payload_cache.insert_judgment(CachedJudgment {
+            payload_digest: other_payload,
+            ..judgment.clone()
+        });
+        assert_eq!(
+            gate.consume(&permit, &base_target, &wrong_payload_cache),
+            Err(PermitDenial::PayloadMismatch {
+                expected_payload: payload,
+                presented_payload: other_payload,
+            })
+        );
+        assert_eq!(gate.is_consumed(&permit.digest()), None);
+
+        // Refusal 5: a second record_commit on the same seq cannot erase an earlier watched-key mutation.
+        let mut merged_cache = cache.clone();
+        merged_cache.record_commit(CommitSeq(12), BTreeSet::from([watched]), 3);
+        merged_cache.record_commit(CommitSeq(12), BTreeSet::from([unwatched]), 3);
+        assert_eq!(
+            gate.consume(&permit, &base_target, &merged_cache),
+            Err(PermitDenial::InvalidatedByMutation {
+                judgment_id: judgment.judgment_id,
+                conflicting_seq: CommitSeq(12),
+                conflicting_key: watched,
+            })
+        );
+        assert_eq!(gate.is_consumed(&permit.digest()), None);
+
+        // Positive control: matching cached judgment with commit_at >= issued_at consumes cleanly.
+        let closure = gate.consume(&permit, &base_target, &cache).unwrap();
+        assert_eq!(closure.permit_digest, permit.digest());
+        assert_eq!(gate.is_consumed(&permit.digest()), Some(CommitSeq(18)));
     }
 }
