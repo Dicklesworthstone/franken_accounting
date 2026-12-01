@@ -104,10 +104,18 @@ pub fn chi_square_1e6(counts: &[u64; 9]) -> Result<i128, LanternError> {
 /// LargestRemainder (ties broken by ascending bucket index) so that
 /// `sum(expected_counts) == n` (`fa-vpk`).
 pub fn expected_counts_1e9(n: u64, expected_1e9: &[i128]) -> Result<Vec<u64>, LanternError> {
+    if expected_1e9.is_empty() {
+        return Err(LanternError::Parameter {
+            procedure: "benford.expected_counts".into(),
+            name: "expected_1e9".into(),
+            message: "expected proportion table must not be empty".into(),
+        });
+    }
     let n_i = i128::from(n);
     let mut floors: Vec<u64> = Vec::with_capacity(expected_1e9.len());
     let mut remainders: Vec<(i128, usize)> = Vec::with_capacity(expected_1e9.len());
     let mut floor_sum: u64 = 0;
+    let mut prop_sum: i128 = 0;
 
     for (idx, &p) in expected_1e9.iter().enumerate() {
         if p < 0 {
@@ -117,6 +125,9 @@ pub fn expected_counts_1e9(n: u64, expected_1e9: &[i128]) -> Result<Vec<u64>, La
                 message: "expected proportion must be non-negative".into(),
             });
         }
+        prop_sum = prop_sum
+            .checked_add(p)
+            .ok_or(LanternError::Overflow("benford expected proportion sum"))?;
         let prod = n_i
             .checked_mul(p)
             .ok_or(LanternError::Overflow("benford expected count product"))?;
@@ -128,6 +139,13 @@ pub fn expected_counts_1e9(n: u64, expected_1e9: &[i128]) -> Result<Vec<u64>, La
             .checked_add(q)
             .ok_or(LanternError::Overflow("benford expected count sum"))?;
         remainders.push((r, idx));
+    }
+    if prop_sum != 1_000_000_000 {
+        return Err(LanternError::Parameter {
+            procedure: "benford.expected_counts".into(),
+            name: "expected_1e9".into(),
+            message: format!("expected proportions must sum to 1_000_000_000, got {prop_sum}"),
+        });
     }
 
     let deficit = usize::try_from(n.saturating_sub(floor_sum))
@@ -526,6 +544,13 @@ pub fn max_z_milli(counts: &[u64], expected_1e9: &[i128]) -> Result<i128, Lanter
     let n = u128::from(total);
     let mut max_z: i128 = 0;
     for (&c, &p_i128) in counts.iter().zip(expected_1e9.iter()) {
+        if p_i128 <= 0 || p_i128 >= 1_000_000_000 {
+            return Err(LanternError::Parameter {
+                procedure: "benford.z_score".into(),
+                name: "expected_1e9".into(),
+                message: "expected proportion must lie strictly in (0, 1_000_000_000)".into(),
+            });
+        }
         let overflow = || LanternError::Overflow("z-score");
         let p = u128::try_from(p_i128).map_err(|_| overflow())?;
         let obs_1e9 = u128::from(c)
@@ -985,7 +1010,31 @@ mod tests {
             Err(LanternError::Parameter { .. })
         ));
         assert!(matches!(
+            expected_counts_1e9(100, &[]),
+            Err(LanternError::Parameter { .. })
+        ));
+        assert!(matches!(
+            expected_counts_1e9(100, &[400_000_000, 400_000_000]),
+            Err(LanternError::Parameter { .. })
+        ));
+        assert!(matches!(
+            expected_counts_1e9(100, &[600_000_000, 600_000_000]),
+            Err(LanternError::Parameter { .. })
+        ));
+        assert!(matches!(
             chi_square_table_1e6(&[10, 10], &[500_000_000, 0]),
+            Err(LanternError::Parameter { .. })
+        ));
+        assert!(matches!(
+            max_z_milli(&[10, 10], &[1_000_000_000, 0]),
+            Err(LanternError::Parameter { .. })
+        ));
+        assert!(matches!(
+            max_z_milli(&[10, 10], &[500_000_000, 0]),
+            Err(LanternError::Parameter { .. })
+        ));
+        assert!(matches!(
+            max_z_milli(&[10, 10], &[500_000_000, -1]),
             Err(LanternError::Parameter { .. })
         ));
     }
