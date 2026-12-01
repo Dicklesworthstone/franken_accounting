@@ -1005,3 +1005,27 @@ fn attestation_or_period_cite_naming_nothing_is_refused() {
         assert_eq!(e.row.as_deref(), Some("D-1"), "{cite}");
     }
 }
+
+#[test]
+fn mechanism_refuses_zero_inverted_and_multi_dash_line_ranges() {
+    for bad in [
+        "crates/fa-lantern/src/cutoff.rs:0",
+        "crates/fa-lantern/src/cutoff.rs:20-10",
+        "crates/fa-lantern/src/cutoff.rs:1-2-3",
+        "crates/fa-lantern/src/cutoff.rs:+10",
+    ] {
+        let text = format!(
+            "{EXPECTATIONS}\n{}",
+            once(
+                EXACT_GAP,
+                "mechanism = \"crates/fa-lantern/src/cutoff.rs:1100\"",
+                &format!("mechanism = \"{bad}\""),
+            )
+        );
+        refused_exp(
+            &with_expectations(&text),
+            LoadErrorKind::WrongType,
+            "is `<path>:<line>`",
+        );
+    }
+}

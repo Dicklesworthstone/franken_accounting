@@ -1596,8 +1596,23 @@ impl<'a> Check<'a, '_> {
             }
         }
         if let Some(m) = f.str("mechanism") {
+            let line_num = |s: &str| -> Option<u32> {
+                (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| s.parse::<u32>().ok())
+                    .flatten()
+                    .filter(|n| *n >= 1)
+            };
             let ok = m.rsplit_once(':').is_some_and(|(path, line)| {
-                !path.is_empty() && line.split('-').all(|n| n.parse::<u32>().is_ok())
+                !path.is_empty()
+                    && match line.split_once('-') {
+                        Some((start, end)) => {
+                            let (Some(a), Some(b)) = (line_num(start), line_num(end)) else {
+                                return false;
+                            };
+                            a <= b
+                        }
+                        None => line_num(line).is_some(),
+                    }
             });
             if !ok {
                 self.push(

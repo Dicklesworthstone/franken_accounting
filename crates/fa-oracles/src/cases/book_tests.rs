@@ -1130,3 +1130,56 @@ fn every_declared_variant_has_its_book_and_every_book_is_declared() {
         "does not declare `migration`",
     );
 }
+
+#[test]
+fn inverted_dates_duplicate_relation_keys_and_duplicate_step_approvers_are_refused() {
+    // Account closed before opened is refused.
+    let bad_closed = NATIVE.replacen(
+        "opened = \"2000-12-31\"",
+        "opened = \"2001-01-01\"\nclosed = \"2000-12-31\"",
+        1,
+    );
+    let errs = refused_native(&bad_closed);
+    native_err(&errs, LoadErrorKind::WrongType, "`closed` cannot precede `opened`");
+
+    // Duplicate relation key and valid_to < valid_from are refused.
+    let dup_rel = PARTIES.replace(
+        "valid_from=1999-06-30;pct=1/2",
+        "valid_from=1999-06-30;valid_from=2000-01-01;pct=1/2",
+    );
+    let errs = refused_native(&format!("{NATIVE}\n{dup_rel}"));
+    native_err(&errs, LoadErrorKind::DuplicateLabel, "duplicate relation key `valid_from`");
+
+    let rev_rel = PARTIES.replace(
+        "valid_from=1999-06-30;pct=1/2",
+        "valid_from=2000-06-30;valid_to=2000-01-01;pct=1/2",
+    );
+    let errs = refused_native(&format!("{NATIVE}\n{rev_rel}"));
+    native_err(&errs, LoadErrorKind::WrongType, "`valid_to` cannot precede `valid_from`");
+
+    // Allocation source side is validated even without explicit allocation_total.
+    let bad_alloc = "[[intent]]\nid = \"ALLOC-BAD\"\nfact = \"synthetic\"\nclass = \"Allocation\"\nprincipal = \"gen-acct-manager-1\"\neffective_date = \"2001-09-30\"\nallocation_law = \"EqualSplitResidualFirst\"\nallocation_targets = [\"1510\"]\nallocation_source = \"1500\"\nallocation_source_side = \"sideways\"\n";
+    let errs = refused_native(&format!("{NATIVE}\n{bad_alloc}"));
+    native_err(&errs, LoadErrorKind::UnknownValue, "`allocation_source_side = \"sideways\"`");
+
+    // Duplicate approvers on a two-approver migration step are refused.
+    let dup_approvers = MIGRATION_MIN.replace(
+        "approvers = [\"case-approver-1\", \"case-approver-2\"]",
+        "approvers = [\"case-approver-1\", \"case-approver-1\"]",
+    );
+    let errs = load(&case_with(&[("books/migration.toml", &dup_approvers)])).expect_err("refused");
+    find(
+        &errs,
+        "books/migration.toml",
+        LoadErrorKind::DuplicateLabel,
+        "approver `case-approver-1` is listed twice",
+    );
+
+    // Inverted rule_backtest from/to and duplicate param keys are refused.
+    let bad_bt = "[[step]]\nseq = 78\nkind = \"rule_propose\"\nref = \"rules/sales.rule\"\nprincipal = \"examiner-1\"\n\n\
+                  [[step]]\nseq = 79\nkind = \"rule_backtest\"\nref = \"rules/sales.rule\"\nprincipal = \"examiner-1\"\nparams = [\"compare=78\", \"from=2001-09-30\", \"to=2001-07-01\"]\n";
+    let mut files = case_with(&[("books/native.toml", &format!("{NATIVE}\n{bad_bt}"))]);
+    files.push(("rules/sales.rule".into(), "rule sales {}\n".into()));
+    let errs = load(&files).expect_err("refused");
+    native_err(&errs, LoadErrorKind::WrongType, "`from=2001-09-30` cannot follow `to=2001-07-01`");
+}

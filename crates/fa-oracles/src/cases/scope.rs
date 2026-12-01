@@ -473,10 +473,8 @@ fn scheme_range(slug: &str) -> Result<Option<(String, Span)>, String> {
     {
         return Ok(Some((t.join("-"), s)));
     }
-    let dated = parts
+    let dated = parts[1.max(n.saturating_sub(4))..]
         .iter()
-        .skip(1)
-        .skip(n.saturating_sub(4))
         .any(|w| w.len() >= 4 && w.bytes().take(4).all(|b| b.is_ascii_digit()));
     if dated {
         return Err(format!(
@@ -704,6 +702,7 @@ mod tests {
             "scheme:x-2001-13",
             "scheme:x-2001-02-30",
             "scheme:x-2001",
+            "scheme:foo-bar-2001-13-bar-baz",
         ] {
             assert!(
                 parse_scope(slug).is_err_and(|e| e.contains("parses as no")),

@@ -1081,7 +1081,7 @@ def _scheme_range(slug):
     t = tail(1)
     if t and quarter_of(t[0]):
         return t[0], quarter_of(t[0])
-    if any(len(w) >= 4 and _digits(w[:4], 4) for w in parts[1:][max(n - 4, 0):]):
+    if any(len(w) >= 4 and _digits(w[:4], 4) for w in parts[max(1, n - 4):]):
         raise ScopeError(f"scheme `{slug}`: its range tail parses as no quarter, month or day form")
     return None
 

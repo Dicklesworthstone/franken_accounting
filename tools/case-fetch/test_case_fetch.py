@@ -1061,6 +1061,10 @@ class FifoWorksheetTests(unittest.TestCase):
                 self.check(self.text.replace("01/02/24", impossible),
                            self.tsv.replace(b"01/02/24", impossible.encode()))
 
+    def test_scheme_range_tail_four_components_from_end_refused(self):
+        with self.assertRaisesRegex(cf.ScopeError, "parses as no"):
+            cf.parse_scope("scheme:foo-bar-2001-13-bar-baz")
+
 
 if __name__ == "__main__":
     unittest.main()

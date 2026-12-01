@@ -1130,6 +1130,14 @@ impl<'a> Parser<'a, '_> {
                     LoadErrorKind::WrongType,
                     "`opened` (and a non-empty `closed`) are YYYY-MM-DD dates",
                 ));
+            } else if closed
+                .as_deref()
+                .is_some_and(|c| !c.is_empty() && c < opened.as_str())
+            {
+                errs.push(r.err(
+                    LoadErrorKind::WrongType,
+                    "`closed` cannot precede `opened`",
+                ));
             }
             out.push(AccountDef {
                 code,
@@ -1622,18 +1630,45 @@ fn parse_relation(token: &str, reg: &Registries) -> Result<Relation, (LoadErrorK
             format!("`{part}` is not `<key>=<value>`"),
         ))?;
         match k {
-            "basis" => basis = Some(v.to_string()),
-            "valid_from" => valid_from = Some(v.to_string()),
-            "valid_to" => valid_to = Some(v.to_string()),
+            "basis" => {
+                if basis.replace(v.to_string()).is_some() {
+                    return Err((
+                        LoadErrorKind::DuplicateLabel,
+                        "duplicate relation key `basis`".into(),
+                    ));
+                }
+            }
+            "valid_from" => {
+                if valid_from.replace(v.to_string()).is_some() {
+                    return Err((
+                        LoadErrorKind::DuplicateLabel,
+                        "duplicate relation key `valid_from`".into(),
+                    ));
+                }
+            }
+            "valid_to" => {
+                if valid_to.replace(v.to_string()).is_some() {
+                    return Err((
+                        LoadErrorKind::DuplicateLabel,
+                        "duplicate relation key `valid_to`".into(),
+                    ));
+                }
+            }
             "pct" => {
                 let parsed = v
                     .split_once('/')
                     .and_then(|(n, d)| Some((n.parse::<u128>().ok()?, d.parse::<u128>().ok()?)))
                     .filter(|(_, d)| *d > 0);
-                pct = Some(parsed.ok_or((
+                let parsed = parsed.ok_or((
                     LoadErrorKind::WrongType,
                     format!("`pct={v}` is not `<num>/<den>`"),
-                ))?);
+                ))?;
+                if pct.replace(parsed).is_some() {
+                    return Err((
+                        LoadErrorKind::DuplicateLabel,
+                        "duplicate relation key `pct`".into(),
+                    ));
+                }
             }
             other => {
                 return Err((
@@ -1661,6 +1696,12 @@ fn parse_relation(token: &str, reg: &Registries) -> Result<Relation, (LoadErrorK
         return Err((
             LoadErrorKind::WrongType,
             "`valid_from` and `valid_to` are YYYY-MM-DD dates".into(),
+        ));
+    }
+    if valid_to.as_deref().is_some_and(|to| to < valid_from.as_str()) {
+        return Err((
+            LoadErrorKind::WrongType,
+            "`valid_to` cannot precede `valid_from`".into(),
         ));
     }
     Ok(Relation {
@@ -2285,22 +2326,25 @@ impl<'a> Check<'a, '_> {
                     format!("`allocation_total`: {e}"),
                 );
             }
-            match it.allocation_source_side.as_deref() {
-                None => self.push(
+            if it.allocation_source_side.is_none() {
+                self.push(
                     it.line,
                     row,
                     LoadErrorKind::MissingField,
                     "an explicit `allocation_total` needs `allocation_source_side` (debit or credit)"
                         .into(),
-                ),
-                Some(side) if AllocationSide::parse(side).is_none() => self.push(
-                    self.key_line("intent", i, "allocation_source_side"),
-                    row,
-                    LoadErrorKind::UnknownValue,
-                    format!("`allocation_source_side = \"{side}\"` is debit or credit"),
-                ),
-                Some(_) => {}
+                );
             }
+        }
+        if let Some(side) = it.allocation_source_side.as_deref()
+            && AllocationSide::parse(side).is_none()
+        {
+            self.push(
+                self.key_line("intent", i, "allocation_source_side"),
+                row,
+                LoadErrorKind::UnknownValue,
+                format!("`allocation_source_side = \"{side}\"` is debit or credit"),
+            );
         }
         let targets = it.allocation_targets.as_deref().unwrap_or(&[]);
         if targets.is_empty() {
@@ -2623,10 +2667,10 @@ impl<'a> Check<'a, '_> {
         }
         for (unit, dr, cr) in totals.unbalanced() {
             let scale = self.reg.unit_scales.get(unit).copied().unwrap_or(0);
-            let gap = dr.checked_sub(cr).map_or_else(
-                || "beyond i128".to_string(),
-                |g| format_amount(g.abs(), scale),
-            );
+            let gap = dr
+                .checked_sub(cr)
+                .and_then(i128::checked_abs)
+                .map_or_else(|| "beyond i128".to_string(), |g| format_amount(g, scale));
             self.push(
                 it.line,
                 Some(&it.id),
@@ -3272,7 +3316,16 @@ impl<'a> Check<'a, '_> {
                         ),
                     );
                 }
+                let mut seen_approvers = BTreeSet::new();
                 for a in approvers {
+                    if !seen_approvers.insert(a.as_str()) {
+                        self.push(
+                            self.key_line("step", i, "approvers"),
+                            row,
+                            LoadErrorKind::DuplicateLabel,
+                            format!("approver `{a}` is listed twice on `{}`", s.kind),
+                        );
+                    }
                     if !self.principal(a) {
                         self.push(
                             self.key_line("step", i, "approvers"),
@@ -3523,6 +3576,8 @@ impl<'a> Check<'a, '_> {
             .reference
             .split_once('@')
             .and_then(|(id, _)| reg.procedures.as_ref()?.get(id));
+        let mut seen = BTreeSet::new();
+        let (mut from_date, mut to_date) = (None, None);
         for p in params {
             let Some((name, value)) = p.split_once('=') else {
                 self.push(
@@ -3533,6 +3588,15 @@ impl<'a> Check<'a, '_> {
                 );
                 continue;
             };
+            if !seen.insert(name) {
+                self.push(
+                    line,
+                    row,
+                    LoadErrorKind::DuplicateLabel,
+                    format!("param `{name}` is set twice"),
+                );
+                continue;
+            }
             let problem = match kind {
                 StepKind::FindingRecord => {
                     if procedure
@@ -3559,7 +3623,16 @@ impl<'a> Check<'a, '_> {
                         format!("`compare={value}` is not the seq of an earlier rule_propose step")
                     }),
                     "from" | "to" => {
-                        (!is_date(value)).then(|| format!("`{name}={value}` is a YYYY-MM-DD date"))
+                        if is_date(value) {
+                            if name == "from" {
+                                from_date = Some(value);
+                            } else {
+                                to_date = Some(value);
+                            }
+                            None
+                        } else {
+                            Some(format!("`{name}={value}` is a YYYY-MM-DD date"))
+                        }
                     }
                     other => Some(format!("`{other}` is compare, from or to")),
                 },
@@ -3567,6 +3640,16 @@ impl<'a> Check<'a, '_> {
             if let Some(detail) = problem {
                 self.push(line, row, LoadErrorKind::UnknownValue, detail);
             }
+        }
+        if let (Some(from), Some(to)) = (from_date, to_date)
+            && from > to
+        {
+            self.push(
+                line,
+                row,
+                LoadErrorKind::WrongType,
+                format!("`from={from}` cannot follow `to={to}`"),
+            );
         }
     }
 
@@ -3686,7 +3769,12 @@ impl<'a> Check<'a, '_> {
                         format!("`ref = \"{r}\"` stages a chunk before its import's prepare step"),
                     ));
                 };
-                let want = last.map_or(0, |l| l + 1);
+                let Some(want) = last.map_or(Some(0), |l| l.checked_add(1)) else {
+                    return Some((
+                        LoadErrorKind::WrongType,
+                        format!("`ref = \"{r}\"`: chunk index exceeds u64::MAX"),
+                    ));
+                };
                 if c != want {
                     return Some((
                         LoadErrorKind::UnknownValue,
