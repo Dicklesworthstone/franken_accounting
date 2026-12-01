@@ -683,7 +683,7 @@ pub fn register_equals<V: asupersync::fs::Vfs + Clone>(
 }
 
 /// Recheck a claim at its own sequence: true iff refolding there yields the
-/// same value and the same fold digest the claim binds.
+/// same value, effective date, and fold digest the claim binds.
 pub fn check_register_equals<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
@@ -695,7 +695,15 @@ pub fn check_register_equals<V: asupersync::fs::Vfs + Clone>(
         &claim.cell_key.period,
         Some(claim.evaluated_known_at),
     )?;
+    let period = period_at(db, book, &claim.cell_key.period, fold.known_at)?;
+    let expected_effective = period
+        .end
+        .0
+        .checked_sub(1)
+        .map(DateDay)
+        .ok_or(RegisterError::Overflow)?;
     Ok(fold.fold_digest == claim.fold_digest
+        && claim.as_of_effective == expected_effective
         && net_of(&fold, &claim.cell_key)? == claim.amount.mantissa
         && claim.amount.unit == UnitId(claim.cell_key.unit_id))
 }
