@@ -260,6 +260,7 @@ impl Record {
         row: &VertexRow,
         at: CommitSeq,
     ) -> Result<Option<Self>, KernelError> {
+        check_record_labels(row)?;
         if row.labels.contains(&label::ENTRY) {
             return Ok(Some(Self::Entry(Box::new(
                 fa_journal::entry_storage::decode_at(db, row, at)?,
@@ -273,14 +274,7 @@ impl Record {
     /// consumers use [`Self::of_row_at`] to authenticate fragmented Entries.
     pub fn of_row(row: &VertexRow) -> Result<Option<Self>, KernelError> {
         let decode = |what: &'static str| bytes(row, property::FA_PAYLOAD, what);
-        if row.labels.contains(&label::ACCESS_EVENT)
-            && row.labels.as_slice() != [label::ACCESS_EVENT]
-        {
-            return Err(corrupt(format!(
-                "access event {:032x} carries other labels",
-                row.vid.0
-            )));
-        }
+        check_record_labels(row)?;
         let record = if row.labels.contains(&label::ENTRY) {
             Self::Entry(Box::new(Entry::decode(&decode("entry.payload")?)?))
         } else if row.labels.contains(&label::ATTESTATION) {
@@ -478,6 +472,37 @@ fn intake_tag(source: &IntakeSource) -> u16 {
     }
 }
 
+const RECORD_LABELS: [fgdb_delta_types::LabelId; 6] = [
+    label::ENTRY,
+    label::ATTESTATION,
+    label::IMPORT_RECEIPT,
+    label::CUSTODY_TRANSFER,
+    label::SUPPLEMENTAL_EVIDENCE,
+    label::ACCESS_EVENT,
+];
+
+/// Refuse a vertex that carries conflicting accumulated record labels or an
+/// `AccessEvent` mixed with any other label (both `of_row` and `of_row_at`).
+fn check_record_labels(row: &VertexRow) -> Result<(), KernelError> {
+    if row.labels.contains(&label::ACCESS_EVENT) && row.labels.as_slice() != [label::ACCESS_EVENT] {
+        return Err(corrupt(format!(
+            "access event {:032x} carries other labels",
+            row.vid.0
+        )));
+    }
+    let matched = RECORD_LABELS
+        .iter()
+        .filter(|candidate| row.labels.contains(candidate))
+        .count();
+    if matched > 1 {
+        return Err(corrupt(format!(
+            "vertex {:032x} carries conflicting record labels",
+            row.vid.0
+        )));
+    }
+    Ok(())
+}
+
 /// Whether `row` carries the label of record `kind`.
 fn has_record_label(row: &VertexRow, kind: u8) -> bool {
     let want = match kind {
@@ -588,17 +613,7 @@ pub(crate) fn protected_record_row(row: &VertexRow) -> bool {
 }
 
 pub(crate) fn has_record_labels(labels: &[fgdb_delta_types::LabelId]) -> bool {
-    labels.iter().any(|candidate| {
-        [
-            label::ENTRY,
-            label::ATTESTATION,
-            label::IMPORT_RECEIPT,
-            label::CUSTODY_TRANSFER,
-            label::SUPPLEMENTAL_EVIDENCE,
-            label::ACCESS_EVENT,
-        ]
-        .contains(candidate)
-    })
+    labels.iter().any(|candidate| RECORD_LABELS.contains(candidate))
 }
 
 fn record_row(row: &VertexRow) -> bool {
@@ -661,10 +676,17 @@ impl Journal {
             return Err(corrupt("invalid access-event accumulation boundary"));
         }
         records.sort_by_key(|(vid, _, seq)| (*seq, vid.0));
+        let mut seen_vids = BTreeSet::new();
         let mut leaves: Vec<Leaf> = Vec::with_capacity(records.len());
         let mut tree = Tree::new();
         let mut ordinal = 0u32;
         for (vid, record, seq) in records {
+            if !seen_vids.insert(vid) {
+                return Err(corrupt(format!(
+                    "duplicate record identity {:032x} in journal prefix",
+                    vid.0
+                )));
+            }
             if record.book_id() != book_id || record.branch_id() != Id128::TRUNK {
                 return Err(corrupt(format!(
                     "record {:032x} does not belong to this book's trunk",
@@ -744,11 +766,18 @@ impl Journal {
             return Err(corrupt("cannot regress accumulator prefix"));
         }
         records.sort_by_key(|(vid, _, seq)| (*seq, vid.0));
+        let mut seen_vids: BTreeSet<VId> = self.leaves.iter().map(|leaf| leaf.vid).collect();
         let mut ordinal = self
             .leaves
             .last()
             .map_or(0u32, |leaf| leaf.envelope.within_commit_ordinal);
         for (vid, record, seq) in records {
+            if !seen_vids.insert(vid) {
+                return Err(corrupt(format!(
+                    "duplicate record identity {:032x} in journal extension",
+                    vid.0
+                )));
+            }
             if record.book_id() != self.book_id || record.branch_id() != Id128::TRUNK {
                 return Err(corrupt(format!(
                     "record {:032x} does not belong to this book's trunk",
@@ -969,6 +998,9 @@ impl Journal {
                 } else {
                     "lost its record label"
                 })));
+            }
+            if check_record_labels(&row).is_err() {
+                return Ok(Err(changed("carries conflicting record labels")));
             }
             if leaf.envelope.kind == KIND_ACCESS_EVENT {
                 if row.labels.as_slice() != [label::ACCESS_EVENT] {
@@ -1719,5 +1751,62 @@ mod tests {
         let mut leaf = journal.leaves[0].clone();
         leaf.payload = receipt(3, 8).payload().unwrap();
         assert_eq!(leaf.authenticated_record().unwrap(), None);
+    }
+
+    #[test]
+    fn conflicting_record_labels_and_duplicate_vids_are_refused() {
+        let make_row = |labels: Vec<fgdb_delta_types::LabelId>| VertexRow {
+            vid: VId(99),
+            birth_ordinal: 0,
+            created_at: CommitSeq(5),
+            retired_at: None,
+            labels,
+            props: Vec::new(),
+        };
+        assert!(check_record_labels(&make_row(vec![label::ENTRY])).is_ok());
+        assert!(check_record_labels(&make_row(vec![label::ACCESS_EVENT])).is_ok());
+        assert!(check_record_labels(&make_row(vec![label::ENTRY, label::ACCESS_EVENT])).is_err());
+        assert!(check_record_labels(&make_row(vec![label::ENTRY, label::ATTESTATION])).is_err());
+        assert!(
+            check_record_labels(&make_row(vec![
+                label::IMPORT_RECEIPT,
+                label::CUSTODY_TRANSFER
+            ]))
+            .is_err()
+        );
+
+        let dup_initial = Journal::from_records_with_evidence(
+            BOOK,
+            CommitSeq(6),
+            Some(CommitSeq(1)),
+            vec![
+                (VId(30), receipt(3, 7), CommitSeq(5)),
+                (VId(30), review(), CommitSeq(6)),
+            ],
+        );
+        assert!(
+            matches!(&dup_initial, Err(KernelError::Corrupt(why)) if why.contains("duplicate record identity")),
+            "{dup_initial:?}"
+        );
+
+        let mut journal = Journal::from_records_with_evidence(
+            BOOK,
+            CommitSeq(5),
+            Some(CommitSeq(1)),
+            vec![(VId(30), receipt(3, 7), CommitSeq(5))],
+        )
+        .unwrap();
+        let dup_ext = journal.extend_with_records(
+            CommitSeq(6),
+            vec![(VId(30), review(), CommitSeq(6))],
+        );
+        assert!(
+            matches!(&dup_ext, Err(KernelError::Corrupt(why)) if why.contains("duplicate record identity")),
+            "{dup_ext:?}"
+        );
+        journal
+            .extend_with_records(CommitSeq(6), vec![(VId(31), review(), CommitSeq(6))])
+            .expect("distinct vid extends cleanly");
+        assert_eq!(journal.leaves.len(), 2);
     }
 }

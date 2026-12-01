@@ -7,7 +7,7 @@
 //! `doc_commit` never changes when a document is Bates-stamped, designated under
 //! a protective order, or marked as an exhibit in one or more matters.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fa_journal::{DocumentRead, KernelError, Produced, ProductionView, RedactedView};
 use fa_model::{DecodeError, EncodeError, Oid};
@@ -150,6 +150,23 @@ impl BatesAssignment {
         profile: &fa_journal::ProductionProfile,
         range: &fa_journal::BatesRange,
     ) -> Result<Self, ProductionError> {
+        if profile.matter.trim().is_empty() {
+            return Err(ProductionError::InvalidField("matter_id"));
+        }
+        if profile.bates_prefix.trim().is_empty() {
+            return Err(ProductionError::InvalidField("bates_prefix"));
+        }
+        if range.start == 0 {
+            return Err(ProductionError::InvalidField("start_number"));
+        }
+        if range.end < range.start {
+            return Err(ProductionError::InvalidField("bates_range"));
+        }
+        let page_count = range
+            .end
+            .checked_sub(range.start)
+            .and_then(|diff| diff.checked_add(1))
+            .ok_or(ProductionError::BatesOverflow)?;
         let designation = ConfidentialityDesignation::from_tag(range.designation)
             .ok_or(ProductionError::InvalidField("designation"))?;
         Ok(Self {
@@ -159,7 +176,7 @@ impl BatesAssignment {
             bates_prefix: profile.bates_prefix.clone(),
             start_number: range.start,
             end_number: range.end,
-            page_count: range.pages(),
+            page_count,
             designation,
         })
     }
@@ -336,12 +353,9 @@ impl PrivilegeLog {
         sorted_withheld.sort();
         sorted_withheld.dedup();
         for oid in sorted_withheld {
-            if rows.iter().any(|r| r.document_oid == oid) {
-                continue;
-            }
             if reads.contains_key(&oid) {
                 return Err(ProductionError::InvalidField(
-                    "withheld_in_full document was produced in full",
+                    "withheld_in_full document was already produced",
                 ));
             }
             let Some(meta) = metadata.get(&oid) else {
@@ -488,12 +502,28 @@ impl Fre902Package {
         let leaf_domain = String::from_utf8_lossy(crate::tree::LEAF_DOMAIN);
         let node_domain = String::from_utf8_lossy(crate::tree::NODE_DOMAIN);
 
+        let mut seen_docs = BTreeSet::new();
         let mut document_commitments: Vec<(Oid, u8, [u8; 32], Option<String>)> = assignments
             .iter()
             .map(|a| {
                 if a.matter_id != matter_id {
                     return Err(ProductionError::InvalidField(
                         "assignment matter_id does not match matter_id",
+                    ));
+                }
+                if a.bates_prefix.trim().is_empty()
+                    || a.start_number == 0
+                    || a.end_number < a.start_number
+                    || a.end_number
+                        .checked_sub(a.start_number)
+                        .and_then(|diff| diff.checked_add(1))
+                        != Some(a.page_count)
+                {
+                    return Err(ProductionError::InvalidField("assignment bates range"));
+                }
+                if !seen_docs.insert(a.document_oid) {
+                    return Err(ProductionError::InvalidField(
+                        "duplicate bates assignment for document_oid",
                     ));
                 }
                 let kind = document_kinds
@@ -666,16 +696,28 @@ pub fn assemble_matter_package(
     )
     .map_err(|e| KernelError::Corrupt(e.to_string()))?;
 
-    let document_kinds: BTreeMap<Oid, u8> = reads
-        .iter()
-        .map(|(oid, read)| {
-            let kind = match read {
-                DocumentRead::Full(doc) => doc.kind,
-                DocumentRead::Redacted(view) => view.kind,
-            };
-            (*oid, kind)
-        })
-        .collect();
+    let mut document_kinds: BTreeMap<Oid, u8> = BTreeMap::new();
+    let mut document_commits: BTreeMap<Oid, [u8; 32]> = BTreeMap::new();
+    for (oid, read) in reads {
+        let (kind, commit) = match read {
+            DocumentRead::Full(doc) => (doc.kind, doc.doc_commit()),
+            DocumentRead::Redacted(view) => (view.kind, view.doc_commit),
+        };
+        document_kinds.insert(*oid, kind);
+        document_commits.insert(*oid, commit);
+    }
+    for assignment in &bates_assignments {
+        let Some(expected_commit) = document_commits.get(&assignment.document_oid) else {
+            return Err(KernelError::Corrupt(
+                "bates assignment references a document not present in reads".into(),
+            ));
+        };
+        if assignment.doc_commit != *expected_commit {
+            return Err(KernelError::Corrupt(
+                "bates assignment doc_commit does not match produced document".into(),
+            ));
+        }
+    }
 
     let fre902 = Fre902Package::generate(
         matter_id,
@@ -1140,5 +1182,112 @@ mod tests {
             &kinds,
         )
         .is_err());
+
+        // Redacted-in-part document cannot also be logged as WithheldInFull.
+        let mut redacted_meta = BTreeMap::new();
+        redacted_meta.insert(
+            doc_a,
+            PrivilegeMetadata {
+                document_oid: doc_a,
+                doc_commit: [0x11; 32],
+                date: DateDay::from_ymd(2026, 3, 15).unwrap(),
+                author: "Controller".into(),
+                recipients: vec![],
+                description: "packet".into(),
+                basis: "Privilege".into(),
+            },
+        );
+        assert!(matches!(
+            PrivilegeLog::build("MATTER-SEC", &reads, &[doc_a], &redacted_meta, &[]),
+            Err(ProductionError::InvalidField(_))
+        ));
+
+        // Inverted or zero Bates ranges and blank profile identifiers refuse cleanly without panicking.
+        let valid_profile = JournalProfile {
+            book_id: Id128([1; 16]),
+            matter: "MATTER-SEC".into(),
+            bates_prefix: "ACME-SEC".into(),
+            first_bates: 1,
+            load_file_format: LoadFileFormat::Both.tag(),
+            protective_order: None,
+        };
+        let mut bad_range = BatesRange {
+            document: doc_a,
+            doc_commit: [0x11; 32],
+            start: 5,
+            end: 3,
+            designation: ConfidentialityDesignation::Confidential.tag(),
+        };
+        assert!(matches!(
+            BatesAssignment::from_journaled(&valid_profile, &bad_range),
+            Err(ProductionError::InvalidField("bates_range"))
+        ));
+        bad_range.start = 0;
+        bad_range.end = 1;
+        assert!(matches!(
+            BatesAssignment::from_journaled(&valid_profile, &bad_range),
+            Err(ProductionError::InvalidField("start_number"))
+        ));
+        let mut blank_prefix_profile = valid_profile;
+        blank_prefix_profile.bates_prefix = "  ".into();
+        bad_range.start = 1;
+        assert!(matches!(
+            BatesAssignment::from_journaled(&blank_prefix_profile, &bad_range),
+            Err(ProductionError::InvalidField("bates_prefix"))
+        ));
+
+        // Duplicate document_oid assignments and mismatched doc_commit in assemble_matter_package are refused.
+        let valid_assignment = BatesAssignment {
+            document_oid: doc_a,
+            doc_commit: [0x11; 32],
+            matter_id: "MATTER-SEC".into(),
+            bates_prefix: "ACME-SEC".into(),
+            start_number: 1,
+            end_number: 2,
+            page_count: 2,
+            designation: ConfidentialityDesignation::Confidential,
+        };
+        assert!(
+            Fre902Package::generate(
+                "MATTER-SEC",
+                &bundle,
+                &stored_cp_a,
+                &receipt,
+                &key_a.public_key(),
+                std::slice::from_ref(&valid_assignment),
+                &kinds,
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            Fre902Package::generate(
+                "MATTER-SEC",
+                &bundle,
+                &stored_cp_a,
+                &receipt,
+                &key_a.public_key(),
+                &[valid_assignment.clone(), valid_assignment.clone()],
+                &kinds,
+            ),
+            Err(ProductionError::InvalidField(
+                "duplicate bates assignment for document_oid"
+            ))
+        ));
+        let mut wrong_commit_assignment = valid_assignment;
+        wrong_commit_assignment.doc_commit = [0x99; 32];
+        assert!(
+            assemble_matter_package(
+                "MATTER-SEC",
+                bundle,
+                &stored_cp_a,
+                receipt,
+                &key_a.public_key(),
+                &reads,
+                vec![wrong_commit_assignment],
+                &[],
+                &redacted_meta,
+            )
+            .is_err()
+        );
     }
 }

@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use fa_journal::migration::{RunBody, SourceManifest, kind as migration_kind};
 use fa_journal::refusal::{Refusal, exit};
-use fa_model::{ControlPayload, EntryClass, Reader};
+use fa_model::{ControlKind, ControlPayload, EntryClass, EntryOrigin, Reader};
 use fgdb_crypto::Hasher;
 use fgdb_types::VId;
 
@@ -540,9 +540,24 @@ pub fn authenticate_report_bundle(
                 "supply a canonical report bundle",
             ));
         };
-        if entry.proposal.class != EntryClass::MIGRATION_CONTROL {
+        if entry.proposal.class != EntryClass::MIGRATION_CONTROL || !entry.proposal.legs.is_empty()
+        {
             return Err(verification_refusal(
                 format!("migration open leaf {open_index} does not have MigrationControl class"),
+                "supply a canonical report bundle",
+            ));
+        }
+        if !matches!(
+            entry.proposal.origin,
+            EntryOrigin::Control {
+                control_kind: ControlKind::MIGRATION_RUN,
+                spec_body_digest,
+            } if spec_body_digest == *tie_out_digest
+        ) {
+            return Err(verification_refusal(
+                format!(
+                    "migration open leaf {open_index} does not carry a matching MIGRATION_RUN control origin"
+                ),
                 "supply a canonical report bundle",
             ));
         }
@@ -568,6 +583,7 @@ pub fn authenticate_report_bundle(
             || body.book_id != statement.book_id
             || body.vid() != *run_ref
             || body_digest != *tie_out_digest
+            || leaf.envelope.effective_day != Some(body.opening_date.0)
         {
             return Err(verification_refusal(
                 format!(
@@ -618,7 +634,8 @@ pub fn authenticate_report_bundle(
                 "supply a canonical report bundle",
             ));
         };
-        if entry.proposal.class != EntryClass::MIGRATION_CONTROL {
+        if entry.proposal.class != EntryClass::MIGRATION_CONTROL || !entry.proposal.legs.is_empty()
+        {
             return Err(verification_refusal(
                 format!("migration bind leaf {bind_index} does not have MigrationControl class"),
                 "supply a canonical report bundle",
@@ -642,7 +659,13 @@ pub fn authenticate_report_bundle(
                 "supply an unmodified report bundle",
             )
         })?;
-        if canonical != manifest_bytes
+        if !matches!(
+            entry.proposal.origin,
+            EntryOrigin::Control {
+                control_kind: ControlKind::MIGRATION_RUN,
+                spec_body_digest,
+            } if spec_body_digest == manifest.run_body_digest
+        ) || canonical != manifest_bytes
             || manifest.book_id != statement.book_id
             || manifest.run_ref != *run_ref
             || manifest_digest != *tie_out_digest
@@ -851,5 +874,117 @@ mod tests {
         let mid = tampered.len() / 2;
         tampered[mid] ^= 0x01;
         assert!(authenticate_report_bundle(&tampered, &[pubkey], None, Some(&receipt)).is_err());
+    }
+
+    #[test]
+    fn migration_open_control_authenticates_origin_digest_and_opening_date() {
+        let signer = SigningKey::from_seed(&[0x31; 32]);
+        let book = Id128([0x41; 16]);
+        let body = RunBody {
+            book_id: book,
+            run_key: "run-1".into(),
+            source_system: "legacy".into(),
+            mode: fa_journal::migration::RunMode::OpeningOnly,
+            trial_balance: Oid([0x77; 32]),
+            opening_date: DateDay(20_000),
+            lines: Vec::new(),
+            periods: Vec::new(),
+            detail_base: Vec::new(),
+            sole_opening_source: false,
+        };
+        let body_bytes = body.canonical_bytes().unwrap();
+        let body_digest = body.digest().unwrap();
+        let run_ref = body.vid();
+
+        let make_bundle = |spec_digest: [u8; 32], effective_day: i32| -> Vec<u8> {
+            let entry = EntryPayload {
+                schema_minor: fa_model::entry::EXTENSIONS_MINOR,
+                book_id: book,
+                branch_id: Id128::TRUNK,
+                class: EntryClass::MIGRATION_CONTROL,
+                effective_date: DateDay(effective_day),
+                document_date: None,
+                description: Erasable::seal(
+                    &"open run".to_string(),
+                    None,
+                    &SealKey([0x42; 32]),
+                    [1; 32],
+                    [2; 24],
+                ),
+                effective_period: None,
+                legs: Vec::new(),
+                control: Some(ControlPayload::MigrationControl {
+                    run_ref,
+                    kind: migration_kind::OPEN,
+                    tie_out_digest: body_digest,
+                }),
+                unit_totals: Vec::new(),
+                base_totals: None,
+                idempotency_key: b"open-1".to_vec(),
+                origin: EntryOrigin::Control {
+                    control_kind: ControlKind::MIGRATION_RUN,
+                    spec_body_digest: spec_digest,
+                },
+                principal_ref: VId(7),
+                session_ref: None,
+                evidence: Vec::new(),
+                supersession: Vec::new(),
+                pending: None,
+                external_ids: Vec::new(),
+                tags: Vec::new(),
+                extensions: Vec::new(),
+            }
+            .seal(Vec::new(), None)
+            .unwrap();
+            let journal =
+                Journal::from_records(book, CommitSeq(2), vec![(VId(1), entry, CommitSeq(2))])
+                    .unwrap();
+            let cp = TransparencyCheckpoint::sign(
+                CheckpointBody {
+                    statement: journal.statement(),
+                    state_oid: Oid([0x11; 32]),
+                    scope_index_root: [0x22; 32],
+                    substrate_chain_commitment: [0x33; 32],
+                    witness_policy_oid: None,
+                    time_evidence_oid: None,
+                },
+                &[&signer],
+            )
+            .unwrap();
+            let cp_bytes = cp.canonical_bytes().unwrap();
+            let prefix_bytes = journal.prefix_proof().unwrap();
+            let leaf = &journal.leaves[0];
+            let mut w = Writer::new();
+            w.bytes(REPORT_BUNDLE_FORMAT)
+                .u16(1)
+                .u16(0)
+                .bytes(b"synthetic-cert")
+                .bytes(&cp_bytes)
+                .bytes(&prefix_bytes)
+                .list(&[leaf], |w, l| {
+                    w.u32(u32::try_from(l.proposal_len).unwrap())
+                        .bytes(&l.payload);
+                })
+                .list(&[(0u64, body_bytes.as_slice())], |w, (idx, bytes)| {
+                    w.u64(*idx).bytes(bytes);
+                });
+            w.finish().unwrap()
+        };
+
+        // Positive control: matching spec_body_digest and opening_date succeeds.
+        let valid = make_bundle(body_digest, 20_000);
+        let auth = authenticate_report_bundle(&valid, &[signer.public_key()], None, None)
+            .expect("matching Open control authenticates");
+        assert_eq!(auth.migration_bodies.get(&0), Some(&body));
+
+        // Mismatched spec_body_digest in EntryOrigin::Control MUST fail.
+        let mut wrong_digest = body_digest;
+        wrong_digest[0] ^= 1;
+        let bad_origin = make_bundle(wrong_digest, 20_000);
+        assert!(authenticate_report_bundle(&bad_origin, &[signer.public_key()], None, None).is_err());
+
+        // Mismatched opening_date vs effective_day MUST fail.
+        let bad_date = make_bundle(body_digest, 20_001);
+        assert!(authenticate_report_bundle(&bad_date, &[signer.public_key()], None, None).is_err());
     }
 }
