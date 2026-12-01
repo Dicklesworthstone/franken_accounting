@@ -289,6 +289,9 @@ impl FslxSegment {
         }
         let from_seq = r.u64("from_seq")?;
         let through_seq = r.u64("through_seq")?;
+        if from_seq > through_seq {
+            return Err(r.invalid("FSLX segment from_seq must not exceed through_seq"));
+        }
         let doc_count = r.count(MAX_DOCS_PER_SEGMENT, "docs")?;
         let mut docs = Vec::with_capacity(doc_count);
         for _ in 0..doc_count {
@@ -746,15 +749,19 @@ fn bm25_idf_micro(total_docs: u128, df: u128) -> u128 {
     let num = (2 * total_docs.saturating_sub(df) + 1) * MICRO;
     let den = 2 * df + 1;
     let ratio_micro = num / den;
-    let arg_micro = MICRO + ratio_micro; // >= 1_000_000
+    let arg_micro = MICRO + ratio_micro; // >= MICRO
 
-    // Integer log2(arg_micro / 1_000_000) in micro-bits, then * ln(2) (693_147 / 1_000_000)
-    let bits = 127u32.saturating_sub(arg_micro.leading_zeros());
-    let base_bits = 127u32.saturating_sub(MICRO.leading_zeros()); // 19
-    let shift = bits.saturating_sub(base_bits);
-    let scaled = arg_micro >> shift;
-    let frac_micro = scaled.saturating_sub(MICRO);
-    let log2_micro = u128::from(shift) * MICRO + frac_micro;
+    // Exact binary exponent k = floor(log2(arg_micro / MICRO)) so that
+    // MICRO <= scaled < 2 * MICRO, making linear mantissa interpolation
+    // continuous and strictly monotonic across powers of 2 * MICRO.
+    let mut k: u32 = 0;
+    let mut scaled = arg_micro;
+    while scaled >= 2 * MICRO {
+        scaled >>= 1;
+        k += 1;
+    }
+    let frac_micro = scaled - MICRO;
+    let log2_micro = u128::from(k) * MICRO + frac_micro;
     ((log2_micro * 693_147) / MICRO).max(1_000)
 }
 
@@ -978,7 +985,8 @@ mod tests {
             token_len: 1,
             text: "invoice".into(),
         };
-        let encode_raw = |docs: &[FslxDocEntry], terms: &[(&str, &[(u32, u32, u32)])]| -> Vec<u8> {
+        type RawTermPostings<'a> = (&'a str, &'a [(u32, u32, u32)]);
+        let encode_raw = |docs: &[FslxDocEntry], terms: &[RawTermPostings<'_>]| -> Vec<u8> {
             let mut w = Writer::new();
             w.fixed(FSLX_SEGMENT_FORMAT)
                 .u64(0)
@@ -1034,5 +1042,28 @@ mod tests {
         assert!(FslxSegment::decode(&empty_list).is_err());
         let oob_off = encode_raw(std::slice::from_ref(&doc), &[("invoice", &[(0, 1, 99)])]);
         assert!(FslxSegment::decode(&oob_off).is_err());
+
+        // Inverted sequence window (from_seq > through_seq) must be refused.
+        let mut inverted = valid;
+        let seq_pos = FSLX_SEGMENT_FORMAT.len();
+        inverted[seq_pos..seq_pos + 8].copy_from_slice(&5u64.to_le_bytes());
+        inverted[seq_pos + 8..seq_pos + 16].copy_from_slice(&1u64.to_le_bytes());
+        assert!(FslxSegment::decode(&inverted).is_err());
+    }
+
+    #[test]
+    fn bm25_idf_micro_is_strictly_monotonic_in_document_frequency() {
+        let total = 100u128;
+        let mut prev = bm25_idf_micro(total, 1);
+        for df in 2..=total {
+            let cur = bm25_idf_micro(total, df);
+            assert!(
+                cur < prev,
+                "IDF must strictly decrease as df increases: df={df}, cur={cur}, prev={prev}"
+            );
+            prev = cur;
+        }
+        // Rarer terms (df=35 vs df=95) must have substantially higher IDF, not collapse to a plateau.
+        assert!(bm25_idf_micro(100, 35) > bm25_idf_micro(100, 95) * 10);
     }
 }

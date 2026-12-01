@@ -995,6 +995,9 @@ fn parse_pdf_byte_string_after(dict: &[u8], key: &'static str) -> Result<Vec<u8>
                 }
                 i += 1;
             }
+            if i >= dict.len() || dict[i] != b'>' {
+                return Err(PdfCryptoError::MalformedEncryptionEntry(key));
+            }
             if let Some(h) = high {
                 out.push(h << 4);
             }
@@ -1015,6 +1018,12 @@ fn parse_pdf_byte_string_after(dict: &[u8], key: &'static str) -> Result<Vec<u8>
                         b'b' => out.push(8),
                         b'f' => out.push(12),
                         b'(' | b')' | b'\\' => out.push(esc),
+                        b'\r' => {
+                            if i + 1 < dict.len() && dict[i + 1] == b'\n' {
+                                i += 1;
+                            }
+                        }
+                        b'\n' => {}
                         b'0'..=b'7' => {
                             let mut val = esc - b'0';
                             for _ in 0..2 {
@@ -1041,6 +1050,9 @@ fn parse_pdf_byte_string_after(dict: &[u8], key: &'static str) -> Result<Vec<u8>
                     out.push(b);
                 }
                 i += 1;
+            }
+            if depth != 0 {
+                return Err(PdfCryptoError::MalformedEncryptionEntry(key));
             }
             return Ok(out);
         }
@@ -1262,51 +1274,61 @@ fn extract_text_from_content_stream(stream: &[u8], out: &mut String) {
     let mut pos = 0usize;
     while let Some(rel_bt) = find_subslice(&stream[pos..], b"BT") {
         let bt_start = pos + rel_bt;
-        let before_ok = bt_start == 0 || !stream[bt_start - 1].is_ascii_alphabetic();
+        let before_ok = bt_start == 0 || !stream[bt_start - 1].is_ascii_alphanumeric();
         let after_bt = bt_start + 2;
-        let after_ok = after_bt >= stream.len() || !stream[after_bt].is_ascii_alphabetic();
+        let after_ok = after_bt >= stream.len() || !stream[after_bt].is_ascii_alphanumeric();
         if !before_ok || !after_ok {
             pos = after_bt;
             continue;
         }
-        let block_end =
-            find_subslice(&stream[after_bt..], b"ET").map_or(stream.len(), |rel| after_bt + rel);
-        let block = &stream[after_bt..block_end];
 
-        let mut bpos = 0usize;
+        let mut bpos = after_bt;
         let mut block_text = String::new();
-        while bpos < block.len() {
-            let b = block[bpos];
+        while bpos < stream.len() {
+            let b = stream[bpos];
             if b == b'(' {
-                let (s, next) = parse_pdf_literal_string(block, bpos + 1);
+                let (s, next) = parse_pdf_literal_string(stream, bpos + 1);
                 block_text.push_str(&s);
                 bpos = next;
-            } else if b == b'<' && bpos + 1 < block.len() && block[bpos + 1] != b'<' {
-                let (s, next) = parse_pdf_hex_string(block, bpos + 1);
+            } else if b == b'<' && bpos + 1 < stream.len() && stream[bpos + 1] != b'<' {
+                let (s, next) = parse_pdf_hex_string(stream, bpos + 1);
                 block_text.push_str(&s);
                 bpos = next;
             } else if b == b'[' {
                 bpos += 1;
-                while bpos < block.len() && block[bpos] != b']' {
-                    if block[bpos] == b'(' {
-                        let (s, next) = parse_pdf_literal_string(block, bpos + 1);
+                while bpos < stream.len() && stream[bpos] != b']' {
+                    if stream[bpos] == b'(' {
+                        let (s, next) = parse_pdf_literal_string(stream, bpos + 1);
                         block_text.push_str(&s);
                         bpos = next;
-                    } else if block[bpos] == b'<'
-                        && bpos + 1 < block.len()
-                        && block[bpos + 1] != b'<'
+                    } else if stream[bpos] == b'<'
+                        && bpos + 1 < stream.len()
+                        && stream[bpos + 1] != b'<'
                     {
-                        let (s, next) = parse_pdf_hex_string(block, bpos + 1);
+                        let (s, next) = parse_pdf_hex_string(stream, bpos + 1);
                         block_text.push_str(&s);
                         bpos = next;
                     } else {
                         bpos += 1;
                     }
                 }
-                if bpos < block.len() && block[bpos] == b']' {
+                if bpos < stream.len() && stream[bpos] == b']' {
                     bpos += 1;
                 }
-            } else if b == b'T' && bpos + 1 < block.len() && block[bpos + 1] == b'*' {
+            } else if b == b'%' {
+                bpos += 1;
+                while bpos < stream.len() && stream[bpos] != b'\n' && stream[bpos] != b'\r' {
+                    bpos += 1;
+                }
+            } else if b == b'E'
+                && bpos + 1 < stream.len()
+                && stream[bpos + 1] == b'T'
+                && (bpos == 0 || !stream[bpos - 1].is_ascii_alphanumeric())
+                && (bpos + 2 >= stream.len() || !stream[bpos + 2].is_ascii_alphanumeric())
+            {
+                bpos += 2;
+                break;
+            } else if b == b'T' && bpos + 1 < stream.len() && stream[bpos + 1] == b'*' {
                 if !block_text.is_empty() && !block_text.ends_with('\n') {
                     block_text.push('\n');
                 }
@@ -1328,7 +1350,7 @@ fn extract_text_from_content_stream(stream: &[u8], out: &mut String) {
             }
             out.push_str(trimmed);
         }
-        pos = (block_end + 2).min(stream.len());
+        pos = bpos;
     }
 }
 
@@ -1545,9 +1567,21 @@ fn probe_tool_version(binary_path: &Path, fallback_name: &str) -> String {
 
 fn extract_json_string_field(line: &str, key: &str) -> Option<String> {
     let pattern = format!("\"{key}\"");
+    let bytes = line.as_bytes();
     let mut search_from = 0usize;
     while let Some(rel) = line[search_from..].find(&pattern) {
-        let after_key = search_from + rel + pattern.len();
+        let match_start = search_from + rel;
+        let after_key = match_start + pattern.len();
+        let mut backslashes = 0usize;
+        let mut back = match_start;
+        while back > 0 && bytes[back - 1] == b'\\' {
+            backslashes += 1;
+            back -= 1;
+        }
+        if !backslashes.is_multiple_of(2) {
+            search_from = after_key;
+            continue;
+        }
         let rest = line[after_key..].trim_start();
         let Some(after_colon) = rest.strip_prefix(':') else {
             search_from = after_key;
@@ -1570,6 +1604,8 @@ fn extract_json_string_field(line: &str, key: &str) -> Option<String> {
                         'n' => out.push('\n'),
                         'r' => out.push('\r'),
                         't' => out.push('\t'),
+                        'b' => out.push('\u{0008}'),
+                        'f' => out.push('\u{000c}'),
                         '"' => out.push('"'),
                         '\\' => out.push('\\'),
                         '/' => out.push('/'),
@@ -1580,7 +1616,8 @@ fn extract_json_string_field(line: &str, key: &str) -> Option<String> {
                                     hex.push(h);
                                 }
                             }
-                            if let Ok(code) = u32::from_str_radix(&hex, 16)
+                            if hex.len() == 4
+                                && let Ok(code) = u32::from_str_radix(&hex, 16)
                                 && let Some(ch) = char::from_u32(code)
                             {
                                 out.push(ch);
@@ -1599,7 +1636,12 @@ fn extract_json_string_field(line: &str, key: &str) -> Option<String> {
 }
 
 fn parse_hex_32(s: &str) -> Option<[u8; 32]> {
-    let trimmed = s.strip_prefix("blake3:").unwrap_or(s).trim();
+    let trimmed = s.trim();
+    let trimmed = trimmed
+        .strip_prefix("blake3:")
+        .or_else(|| trimmed.strip_prefix("sha256:"))
+        .unwrap_or(trimmed)
+        .trim();
     if trimmed.len() != 64 {
         return None;
     }
@@ -2603,5 +2645,40 @@ mod tests {
         assert_eq!(parent_summary.doc_commit, added_src.doc_commit);
         assert_eq!(parent_summary.grade, GRADE_HUMAN_UPLOAD);
         assert!(parent_summary.edge_recorded);
+    }
+
+    #[test]
+    fn pdf_text_layer_does_not_truncate_on_et_inside_strings_or_comments() {
+        let stream = b"BT /F1 12 Tf (NET 30 BUDGET ASSET SETTLEMENT) Tj % ET comment\n T* [(PETTY ) -10 (CASH ET AL)] TJ ET BT (TOTAL: $99.00) Tj ET";
+        let pdf = build_plain_pdf(stream);
+        let text = extract_pdf_text_string(&pdf).unwrap();
+        assert_eq!(
+            text,
+            "NET 30 BUDGET ASSET SETTLEMENT\nPETTY CASH ET AL\nTOTAL: $99.00"
+        );
+    }
+
+    #[test]
+    fn pdf_byte_string_refuses_unterminated_hex_and_literal_and_handles_line_continuation() {
+        assert_eq!(
+            parse_pdf_byte_string_after(b"<< /U <4142", "/U"),
+            Err(PdfCryptoError::MalformedEncryptionEntry("/U"))
+        );
+        assert_eq!(
+            parse_pdf_byte_string_after(b"<< /U (unterminated", "/U"),
+            Err(PdfCryptoError::MalformedEncryptionEntry("/U"))
+        );
+        assert_eq!(
+            parse_pdf_byte_string_after(b"<< /U (ab\\\ncd\\\r\nef)", "/U").unwrap(),
+            b"abcdef"
+        );
+    }
+
+    #[test]
+    fn tool_json_extractor_skips_escaped_keys_and_parses_sha256_prefix() {
+        let line = r#"{"event":"run_complete","note":"saw \"text\": \"wrong\"","weights_sha256":" sha256:abababababababababababababababababababababababababababababababab ","text":"REAL\b\fOK"}"#;
+        let (text, hash, _) = parse_tool_output_text_and_hash(line, &["text"]);
+        assert_eq!(text, "REAL\u{0008}\u{000c}OK");
+        assert_eq!(hash, Some([0xAB; 32]));
     }
 }
