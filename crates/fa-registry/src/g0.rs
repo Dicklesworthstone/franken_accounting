@@ -1326,8 +1326,9 @@ impl SloRegistry {
             }
             // Derivability law (§17 & Appendix G Law 1): a gate below
             // `barrier_count * pinned_fsync_p50_us` is a registry error.
-            let barrier_floor = op_class.barrier_count.saturating_mul(pinned_fsync_p50_us);
-            if target_p50_us < barrier_floor {
+            let barrier_floor = u128::from(op_class.barrier_count)
+                * u128::from(pinned_fsync_p50_us);
+            if u128::from(target_p50_us) < barrier_floor {
                 return Err(invalid(
                     R,
                     format!(
@@ -1529,10 +1530,7 @@ impl LotLaws {
                     ));
                 }
             }
-            let refusal_citation = t
-                .get("refusal_citation")
-                .and_then(Value::as_str)
-                .map(str::to_string);
+            let refusal_citation = opt_str_field(R, t, "refusal_citation")?;
             if !refused_regimes.is_empty() && refusal_citation.is_none() {
                 return Err(invalid(
                     R,
@@ -3529,5 +3527,28 @@ mod tests {
         }
         let err = Constitution::parse(&huge).expect_err("256 constraints must fail cleanly");
         assert!(err.to_string().contains("too many rows"), "{err}");
+
+        // Exact u128 barrier floor check refuses u64 overflow even when target_p50_us == u64::MAX.
+        let max = u64::MAX;
+        let overflow_slo = SLO_TOML.replacen(
+            "pinned_fsync_p50_us = 1000\ntarget_p50_us = 2000\ntarget_p99_us = 15000",
+            &format!("pinned_fsync_p50_us = {max}\ntarget_p50_us = {max}\ntarget_p99_us = {max}"),
+            1,
+        );
+        assert_ne!(overflow_slo, SLO_TOML);
+        let err = SloRegistry::parse(&overflow_slo, &op_costs)
+            .expect_err("u64 overflow in barrier_count * pinned_fsync_p50_us must fail");
+        assert!(err.to_string().contains("derivability law violation"), "{err}");
+
+        // Non-string refusal_citation in lot_laws.toml must be rejected.
+        let bad_ref_cit = LOT_LAWS_TOML.replacen(
+            "refused_regimes = []\n",
+            "refused_regimes = []\nrefusal_citation = 123\n",
+            1,
+        );
+        assert_ne!(bad_ref_cit, LOT_LAWS_TOML);
+        let err = LotLaws::parse(&bad_ref_cit)
+            .expect_err("non-string refusal_citation must fail");
+        assert!(err.to_string().contains("refusal_citation"), "{err}");
     }
 }

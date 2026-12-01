@@ -291,9 +291,21 @@ fn parse_plan_cell(
         for part in raw.split(';') {
             let p = part.trim();
             if p.starts_with("`Posts`") {
+                if posts_dec.is_some() {
+                    return Err(format!(
+                        "duplicate `Posts` clause in ({class}, {})",
+                        state.name()
+                    ));
+                }
                 let spec = p.trim_start_matches("`Posts`").trim();
                 posts_dec = Some(parse_single_decision(class, state, spec)?.0);
             } else if p.starts_with("`Voids`/`Expires`") {
+                if releases_dec.is_some() {
+                    return Err(format!(
+                        "duplicate `Voids`/`Expires` clause in ({class}, {})",
+                        state.name()
+                    ));
+                }
                 let spec = p.trim_start_matches("`Voids`/`Expires`").trim();
                 releases_dec = Some(parse_single_decision(class, state, spec)?.0);
             } else {
@@ -343,9 +355,9 @@ fn parse_single_decision(
         let mut parts = inside.split(',');
         let op_raw = parts
             .next()
-            .ok_or_else(|| format!("empty W() in ({class}, {})", state.name()))?
-            .trim()
-            .trim_matches('`');
+            .map(|s| s.trim().trim_matches('`'))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("empty W() in ({class}, {})", state.name()))?;
         let approvals = match parts.next() {
             Some(n_str) => n_str.trim().parse::<u8>().map_err(|_| {
                 format!(
@@ -355,6 +367,12 @@ fn parse_single_decision(
             })?,
             None => 0,
         };
+        if let Some(extra) = parts.next() {
+            return Err(format!(
+                "unexpected extra W(...) argument `{extra}` in ({class}, {})",
+                state.name()
+            ));
+        }
         let qual = if rest.contains("inside an `Approved` case")
             || rest.contains("inside a `Revision` case")
         {
@@ -376,4 +394,36 @@ fn parse_single_decision(
         "unrecognized Appendix C decision `{raw}` in ({class}, {})",
         state.name()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_with_and_duplicate_resolution_cells_are_refused() {
+        let err = parse_single_decision("Original", PeriodState::Closed, "W()")
+            .expect_err("empty W() must fail");
+        assert!(err.contains("empty W()"), "{err}");
+
+        let err = parse_single_decision("Original", PeriodState::Closed, "W(post_closed, 1, extra)")
+            .expect_err("extra W() argument must fail");
+        assert!(err.contains("unexpected extra"), "{err}");
+
+        let err = parse_plan_cell(
+            "Resolution",
+            PeriodState::Closed,
+            "`Posts` Refuse; `Posts` Admit; `Voids`/`Expires` Admit",
+        )
+        .expect_err("duplicate Posts clause must fail");
+        assert!(err.contains("duplicate `Posts`"), "{err}");
+
+        let err = parse_plan_cell(
+            "Resolution",
+            PeriodState::Closed,
+            "`Posts` Refuse; `Voids`/`Expires` Admit; `Voids`/`Expires` Refuse",
+        )
+        .expect_err("duplicate Voids/Expires clause must fail");
+        assert!(err.contains("duplicate `Voids`/`Expires`"), "{err}");
+    }
 }

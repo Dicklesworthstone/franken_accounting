@@ -142,16 +142,21 @@ impl Ledger {
                     )));
                 }
             }
+            let tracking = match t.get("tracking") {
+                None => None,
+                Some(v) => Some(
+                    v.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| bad(format!("{row}: `tracking` must be a string")))?,
+                ),
+            };
             let c = Capability {
                 capability: get("capability")?,
                 status: get("status")?,
                 posture: get("posture")?,
                 switch_over: get("switch_over")?,
                 foundation: get("foundation")?,
-                tracking: t
-                    .get("tracking")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                tracking,
                 upstream,
                 fa_status,
                 row,
@@ -438,7 +443,7 @@ impl FoundationPin {
     pub fn short_pin(&self) -> String {
         match &self.rev {
             Some(rev) => {
-                let short = &rev[..rev.len().min(8)];
+                let short: String = rev.chars().take(8).collect();
                 format!("{}@{short}", self.name)
             }
             None => format!("{}@{}", self.name, self.version),
@@ -520,11 +525,23 @@ impl FoundationStack {
             let source = req("source")?;
             let version = req("version")?;
             let role = req("role")?;
-            let rev = f.get("rev").and_then(Value::as_str).map(str::to_string);
-            let checksum = f
-                .get("checksum")
-                .and_then(Value::as_str)
-                .map(str::to_string);
+            let opt_non_empty = |key: &str| -> Result<Option<String>, RegistryError> {
+                match f.get(key) {
+                    None => Ok(None),
+                    Some(v) => v
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| Some(s.to_string()))
+                        .ok_or_else(|| RegistryError::Invalid {
+                            registry: R,
+                            message: format!(
+                                "foundation `{name}`: `{key}` must be a non-empty string"
+                            ),
+                        }),
+                }
+            };
+            let rev = opt_non_empty("rev")?;
+            let checksum = opt_non_empty("checksum")?;
             if rev.is_none() && checksum.is_none() {
                 return Err(RegistryError::Invalid {
                     registry: R,
@@ -817,5 +834,36 @@ mod tests {
         assert!(FoundationStack::parse(&missing_pin).is_err());
         let dup_name = STACK_LOCK.replacen("name = \"frankengraphdb\"", "name = \"asupersync\"", 1);
         assert!(FoundationStack::parse(&dup_name).is_err());
+
+        // Non-ASCII rev must not panic on UTF-8 byte boundary in short_pin.
+        let utf8_pin = FoundationPin {
+            name: "demo".into(),
+            source: "git+example".into(),
+            rev: Some("abcdefgé0123".into()),
+            version: "0.1.0".into(),
+            checksum: None,
+            role: "test".into(),
+        };
+        assert_eq!(utf8_pin.short_pin(), "demo@abcdefgé");
+
+        // Empty or non-string rev/checksum must be rejected instead of silently dropped.
+        let empty_rev = STACK_LOCK.replacen(
+            "rev = \"78b64636e99fea4ea2d868096576021dd3b8e519\"",
+            "rev = \"   \"\nchecksum = \"abc\"",
+            1,
+        );
+        assert!(FoundationStack::parse(&empty_rev).is_err());
+        let non_str_rev = STACK_LOCK.replacen(
+            "rev = \"78b64636e99fea4ea2d868096576021dd3b8e519\"",
+            "rev = 42\nchecksum = \"abc\"",
+            1,
+        );
+        assert!(FoundationStack::parse(&non_str_rev).is_err());
+
+        // Non-string tracking field on a capability row must be rejected.
+        let bad_tracking = LEDGER.replacen("tracking = \"fa-z5u\"", "tracking = 42", 1);
+        assert_ne!(bad_tracking, LEDGER);
+        let err = Ledger::parse(&bad_tracking).expect_err("non-string tracking must fail");
+        assert!(err.to_string().contains("`tracking` must be a string"), "{err}");
     }
 }
