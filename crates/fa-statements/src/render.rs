@@ -110,6 +110,24 @@ fn escape_html(raw: &str) -> String {
     out
 }
 
+fn escape_mermaid_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("&quot;"),
+            '\r' | '\n' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn short_prefix(raw: &str, max_chars: usize) -> &str {
+    raw.char_indices()
+        .nth(max_chars)
+        .map_or(raw, |(idx, _)| &raw[..idx])
+}
+
 fn escape_pdf_string(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -282,6 +300,29 @@ pub fn render_semantic_diff_html(
             "semantic diff requires both Markdown IRs to share book_id and branch_id".into(),
         ));
     }
+    if originally_reported.definition_name != currently_stated.definition_name
+        || originally_reported.definition_version != currently_stated.definition_version
+    {
+        return Err(StatementError::Input(format!(
+            "semantic diff requires matching statement definitions (`{}` v{} vs `{}` v{})",
+            originally_reported.definition_name,
+            originally_reported.definition_version,
+            currently_stated.definition_name,
+            currently_stated.definition_version
+        )));
+    }
+    for orig_table in &originally_reported.tables {
+        if !currently_stated
+            .tables
+            .iter()
+            .any(|t| t.unit_id == orig_table.unit_id)
+        {
+            return Err(StatementError::Input(format!(
+                "currently_stated IR missing table for unit_id {}",
+                orig_table.unit_id
+            )));
+        }
+    }
     let orig_digest = hex_bytes(&originally_reported.digest()?.0);
     let curr_digest = hex_bytes(&currently_stated.digest()?.0);
     let created_iso = format_utc_epoch_iso8601(creation_epoch_secs);
@@ -329,6 +370,24 @@ pub fn render_semantic_diff_html(
                     curr_table.unit_id
                 ))
             })?;
+        if orig_table.unit_scale != curr_table.unit_scale {
+            return Err(StatementError::Input(format!(
+                "unit_id {} scale mismatch between originally_reported ({}) and currently_stated ({})",
+                curr_table.unit_id, orig_table.unit_scale, curr_table.unit_scale
+            )));
+        }
+        for orig_row in &orig_table.rows {
+            if !curr_table
+                .rows
+                .iter()
+                .any(|r| r.line_code == orig_row.line_code)
+            {
+                return Err(StatementError::Input(format!(
+                    "currently_stated IR missing line `{}` in unit_id {}",
+                    orig_row.line_code, curr_table.unit_id
+                )));
+            }
+        }
         html.push_str(&format!(
             "<h2>Unit: {} (scale={})</h2>\n<table>\n<thead>\n<tr>\
              <th class=\"align-left\">Code</th>\
@@ -343,12 +402,15 @@ pub fn render_semantic_diff_html(
             let orig_row = orig_table
                 .rows
                 .iter()
-                .find(|r| r.line_code == curr_row.line_code);
+                .find(|r| r.line_code == curr_row.line_code)
+                .ok_or_else(|| {
+                    StatementError::Input(format!(
+                        "originally_reported IR missing line `{}` in unit_id {}",
+                        curr_row.line_code, curr_table.unit_id
+                    ))
+                })?;
             let curr_val = curr_row.cells.get(2).map(String::as_str).unwrap_or("0");
-            let orig_val = orig_row
-                .and_then(|r| r.cells.get(2))
-                .map(String::as_str)
-                .unwrap_or("0");
+            let orig_val = orig_row.cells.get(2).map(String::as_str).unwrap_or("0");
             let changed = orig_val != curr_val;
             let (status, row_cls, cell_html) = if changed {
                 (
@@ -1503,6 +1565,15 @@ pub fn render_lineage_diagram(
             .cmp(&b.recorded_at)
             .then_with(|| a.entry_vid_hex.cmp(&b.entry_vid_hex))
     });
+    let mut seen_nodes = std::collections::BTreeSet::new();
+    for node in &sorted_nodes {
+        if !seen_nodes.insert(node.entry_vid_hex.as_str()) {
+            return Err(StatementError::Input(format!(
+                "duplicate lineage node `{}`",
+                node.entry_vid_hex
+            )));
+        }
+    }
     let mut sorted_edges = edges.to_vec();
     sorted_edges.sort_by(|a, b| {
         a.from_entry_vid_hex
@@ -1516,15 +1587,15 @@ pub fn render_lineage_diagram(
         book_id.to_hex()
     );
     for (idx, n) in sorted_nodes.iter().enumerate() {
-        let short_id = if n.entry_vid_hex.len() > 8 {
-            &n.entry_vid_hex[..8]
-        } else {
-            &n.entry_vid_hex
-        };
+        let short_id = short_prefix(&n.entry_vid_hex, 8);
         let status = if n.live { "LIVE" } else { "SUPERSEDED" };
         md.push_str(&format!(
-            "  N{idx}[\"{short_id} ({}) | {} | seq {} | {} | {status}\"]\n",
-            n.entry_class, n.effective_date, n.recorded_at, n.amount_summary
+            "  N{idx}[\"{} ({}) | {} | seq {} | {} | {status}\"]\n",
+            escape_mermaid_label(short_id),
+            escape_mermaid_label(&n.entry_class),
+            escape_mermaid_label(&n.effective_date),
+            n.recorded_at,
+            escape_mermaid_label(&n.amount_summary)
         ));
     }
     for e in &sorted_edges {
@@ -1549,7 +1620,7 @@ pub fn render_lineage_diagram(
         md.push_str(&format!(
             "  N{from_idx} -->|\"{} ({})\"| N{to_idx}\n",
             e.kind.label(),
-            e.detail
+            escape_mermaid_label(&e.detail)
         ));
     }
     md.push_str("```\n");
@@ -1569,11 +1640,7 @@ pub fn render_lineage_diagram(
         let y: i64 = 70;
         let stroke = if n.live { "#006400" } else { "#b00020" };
         let fill = if n.live { "#f0fff4" } else { "#fff5f5" };
-        let short_id = if n.entry_vid_hex.len() > 8 {
-            &n.entry_vid_hex[..8]
-        } else {
-            &n.entry_vid_hex
-        };
+        let short_id = short_prefix(&n.entry_vid_hex, 8);
         let status = if n.live { "LIVE" } else { "SUPERSEDED" };
         svg.push_str(&format!(
             "  <g class=\"lineage-node\" data-entry=\"{}\">\n\
@@ -1684,12 +1751,20 @@ pub fn render_flow_of_funds_diagram(
     }
     let mut sorted_nodes = nodes.to_vec();
     sorted_nodes.sort_by(|a, b| a.code.cmp(&b.code));
+    if let Some(pair) = sorted_nodes.windows(2).find(|w| w[0].code == w[1].code) {
+        return Err(StatementError::Input(format!(
+            "duplicate flow-of-funds node `{}`",
+            pair[0].code
+        )));
+    }
     let mut sorted_edges = edges.to_vec();
     sorted_edges.sort_by(|a, b| {
         a.from_code
             .cmp(&b.from_code)
             .then_with(|| a.to_code.cmp(&b.to_code))
     });
+    let unit_code_md = escape_mermaid_label(unit_code);
+    let unit_code_svg = escape_html(unit_code);
 
     let mut md = format!(
         "# Flow-of-Funds Exhibit ({unit_code}, scale={unit_scale})\n\n- Book: `{}`\n- Known-At Sequence: `{known_at}`\n\n```mermaid\nflowchart LR\n",
@@ -1699,8 +1774,9 @@ pub fn render_flow_of_funds_diagram(
         let inflow_str = crate::markdown::format_scaled_i128(n.total_inflow, unit_scale)?;
         let outflow_str = crate::markdown::format_scaled_i128(n.total_outflow, unit_scale)?;
         md.push_str(&format!(
-            "  F{idx}[\"{} ({}) | In: {inflow_str} {unit_code} | Out: {outflow_str} {unit_code}\"]\n",
-            n.code, n.label
+            "  F{idx}[\"{} ({}) | In: {inflow_str} {unit_code_md} | Out: {outflow_str} {unit_code_md}\"]\n",
+            escape_mermaid_label(&n.code),
+            escape_mermaid_label(&n.label)
         ));
     }
     for e in &sorted_edges {
@@ -1729,7 +1805,7 @@ pub fn render_flow_of_funds_diagram(
             })?;
         let amt_str = crate::markdown::format_scaled_i128(e.amount_mantissa, unit_scale)?;
         md.push_str(&format!(
-            "  F{from_idx} -->|\"{amt_str} {unit_code} ({} entries)\"| F{to_idx}\n",
+            "  F{from_idx} -->|\"{amt_str} {unit_code_md} ({} entries)\"| F{to_idx}\n",
             e.entry_count
         ));
     }
@@ -1741,7 +1817,7 @@ pub fn render_flow_of_funds_diagram(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\">\n\
          <defs><marker id=\"fof-arrow\" viewBox=\"0 0 10 10\" refX=\"10\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M 0 0 L 10 5 L 0 10 z\" fill=\"#003366\"/></marker></defs>\n\
          <rect x=\"0\" y=\"0\" width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>\n\
-         <text x=\"24\" y=\"32\" font-family=\"monospace\" font-size=\"14\" font-weight=\"bold\">Flow-of-Funds Exhibit ({unit_code}, known_at={known_at})</text>\n"
+         <text x=\"24\" y=\"32\" font-family=\"monospace\" font-size=\"14\" font-weight=\"bold\">Flow-of-Funds Exhibit ({unit_code_svg}, known_at={known_at})</text>\n"
     );
     for (idx, n) in sorted_nodes.iter().enumerate() {
         let x: i64 = 24 + (idx as i64) * 250;
@@ -1752,8 +1828,8 @@ pub fn render_flow_of_funds_diagram(
             "  <g class=\"fof-node\" data-code=\"{}\">\n\
                <rect x=\"{x}\" y=\"{y}\" width=\"190\" height=\"76\" rx=\"6\" fill=\"#f4f8fb\" stroke=\"#003366\" stroke-width=\"2\"/>\n\
                <text x=\"{}\" y=\"{}\" font-family=\"monospace\" font-size=\"11\" font-weight=\"bold\">{} · {}</text>\n\
-               <text x=\"{}\" y=\"{}\" font-family=\"monospace\" font-size=\"10\">In:  {inflow_str} {unit_code}</text>\n\
-               <text x=\"{}\" y=\"{}\" font-family=\"monospace\" font-size=\"10\">Out: {outflow_str} {unit_code}</text>\n\
+               <text x=\"{}\" y=\"{}\" font-family=\"monospace\" font-size=\"10\">In:  {inflow_str} {unit_code_svg}</text>\n\
+               <text x=\"{}\" y=\"{}\" font-family=\"monospace\" font-size=\"10\">Out: {outflow_str} {unit_code_svg}</text>\n\
              </g>\n",
             escape_html(&n.code),
             x + 10,
@@ -1782,7 +1858,7 @@ pub fn render_flow_of_funds_diagram(
         svg.push_str(&format!(
             "  <g class=\"fof-edge\">\n\
                <line x1=\"{x1}\" y1=\"108\" x2=\"{x2}\" y2=\"108\" stroke=\"#003366\" stroke-width=\"2\" marker-end=\"url(#fof-arrow)\"/>\n\
-               <text x=\"{mid_x}\" y=\"100\" text-anchor=\"middle\" font-family=\"monospace\" font-size=\"9\">{amt_str} {unit_code}</text>\n\
+               <text x=\"{mid_x}\" y=\"100\" text-anchor=\"middle\" font-family=\"monospace\" font-size=\"9\">{amt_str} {unit_code_svg}</text>\n\
              </g>\n"
         ));
     }
@@ -2786,5 +2862,103 @@ mod tests {
                 validate_pdfa2b(&bytes).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn semantic_diff_lineage_and_flow_diagrams_harden_utf8_escaping_and_mismatched_inputs() {
+        let (def, orig) = sample_bs(10, 50_025, 12_005);
+        let (_, restated) = sample_bs(25, 50_025, 18_505);
+        let units = sample_units();
+        let orig_ir = render_statement_ir(&orig, &def, &units).unwrap();
+        let restated_ir = render_statement_ir(&restated, &def, &units).unwrap();
+        let epoch = 1_792_454_400;
+
+        // 1. Semantic diff refuses definition mismatch, scale mismatch, dropped unit, and dropped line.
+        let mut wrong_def = restated_ir.clone();
+        wrong_def.definition_version = 2;
+        assert!(render_semantic_diff_html(&orig_ir, &wrong_def, epoch).is_err());
+
+        let mut wrong_scale = restated_ir.clone();
+        wrong_scale.tables[0].unit_scale = 3;
+        assert!(render_semantic_diff_html(&orig_ir, &wrong_scale, epoch).is_err());
+
+        let mut dropped_unit = restated_ir.clone();
+        dropped_unit.tables.clear();
+        assert!(render_semantic_diff_html(&orig_ir, &dropped_unit, epoch).is_err());
+
+        let mut dropped_line = restated_ir;
+        dropped_line.tables[0].rows.pop();
+        assert!(render_semantic_diff_html(&orig_ir, &dropped_line, epoch).is_err());
+
+        // 2. Lineage diagram handles multi-byte UTF-8 IDs without panicking, escapes Mermaid quotes,
+        //    and refuses duplicate node IDs.
+        let utf8_node = LineageDiagramNode {
+            entry_vid_hex: "ééééééééé".into(),
+            entry_class: "Journal \"A\"\nLine".into(),
+            effective_date: "2026-03-10".into(),
+            recorded_at: 1,
+            live: true,
+            amount_summary: "10.00 USD".into(),
+        };
+        let diagram = render_lineage_diagram(
+            Id128([0x44; 16]),
+            1,
+            "ééééééééé",
+            std::slice::from_ref(&utf8_node),
+            &[],
+        )
+        .unwrap();
+        assert!(diagram.markdown.contains("éééééééé"));
+        assert!(diagram.markdown.contains("&quot;A&quot; Line"));
+        assert!(
+            render_lineage_diagram(
+                Id128([0x44; 16]),
+                1,
+                "ééééééééé",
+                &[utf8_node.clone(), utf8_node],
+                &[],
+            )
+            .is_err()
+        );
+
+        // 3. Flow-of-funds diagram escapes XML-special unit_code in SVG and refuses duplicate nodes.
+        let fof_nodes = vec![
+            FlowOfFundsNode {
+                code: "1000".into(),
+                label: "Cash \"Main\"".into(),
+                total_inflow: 10_000,
+                total_outflow: 5_000,
+            },
+            FlowOfFundsNode {
+                code: "2000".into(),
+                label: "AP".into(),
+                total_inflow: 5_000,
+                total_outflow: 0,
+            },
+        ];
+        let fof_edges = vec![FlowOfFundsEdge {
+            from_code: "1000".into(),
+            to_code: "2000".into(),
+            amount_mantissa: 5_000,
+            entry_count: 1,
+        }];
+        let exhibit = render_flow_of_funds_diagram(
+            Id128([0x44; 16]),
+            5,
+            "A&B<1>",
+            2,
+            &fof_nodes,
+            &fof_edges,
+        )
+        .unwrap();
+        assert!(!exhibit.svg.contains("A&B<1>"));
+        assert!(exhibit.svg.contains("A&amp;B&lt;1&gt;"));
+        assert!(exhibit.markdown.contains("Cash &quot;Main&quot;"));
+
+        let mut dup_fof = fof_nodes;
+        dup_fof[1].code = "1000".into();
+        assert!(
+            render_flow_of_funds_diagram(Id128([0x44; 16]), 5, "USD", 2, &dup_fof, &[]).is_err()
+        );
     }
 }

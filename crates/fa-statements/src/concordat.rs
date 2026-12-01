@@ -1826,6 +1826,60 @@ pub fn consolidate(input: &ConsolidationInput) -> Result<ConsolidationRun, Conco
         ));
     }
 
+    let mut pair_accounts = BTreeSet::new();
+    for pair in &input.intercompany_pairs {
+        let acct_a = accounts.get(&pair.account_a).ok_or_else(|| {
+            ConcordatError::Input(format!(
+                "intercompany pair `{}` account_a {:032x} is unknown",
+                pair.pair_code, pair.account_a
+            ))
+        })?;
+        if !acct_a.is_leaf {
+            return Err(ConcordatError::Input(format!(
+                "intercompany pair `{}` account_a `{}` is a summary account",
+                pair.pair_code, acct_a.code
+            )));
+        }
+        let acct_b = accounts.get(&pair.account_b).ok_or_else(|| {
+            ConcordatError::Input(format!(
+                "intercompany pair `{}` account_b {:032x} is unknown",
+                pair.pair_code, pair.account_b
+            ))
+        })?;
+        if !acct_b.is_leaf {
+            return Err(ConcordatError::Input(format!(
+                "intercompany pair `{}` account_b `{}` is a summary account",
+                pair.pair_code, acct_b.code
+            )));
+        }
+        let kind_ok = match pair.kind {
+            IntercompanyPairKind::ReciprocalReceivablePayable => {
+                matches!(acct_a.account_type, 1 | 2) && matches!(acct_b.account_type, 1 | 2)
+            }
+            IntercompanyPairKind::ReciprocalRevenueExpense => {
+                matches!(acct_a.account_type, 4 | 5) && matches!(acct_b.account_type, 4 | 5)
+            }
+        };
+        if !kind_ok {
+            return Err(ConcordatError::Input(format!(
+                "intercompany pair `{}` account types (`{}` / `{}`) do not match {:?}",
+                pair.pair_code, acct_a.code, acct_b.code, pair.kind
+            )));
+        }
+        pair_accounts.insert(pair.account_a);
+        pair_accounts.insert(pair.account_b);
+        if let Some(diff_acct) = pair.difference_account {
+            leaf_account(&accounts, diff_acct, "intercompany difference")?;
+            if diff_acct == pair.account_a || diff_acct == pair.account_b {
+                return Err(ConcordatError::Input(format!(
+                    "intercompany pair `{}` difference account cannot equal account_a or account_b",
+                    pair.pair_code
+                )));
+            }
+            pair_accounts.insert(diff_acct);
+        }
+    }
+
     let matched_pairs =
         match_intercompany_pairs(&input.members, &input.intercompany_pairs, &units)?;
     let member_nets = nets_of(&input.members, &accounts, &units, "the stock")?;
@@ -1865,6 +1919,94 @@ pub fn consolidate(input: &ConsolidationInput) -> Result<ConsolidationRun, Conco
         }
     }
 
+    // Validate the ownership graph upfront before running eliminations so
+    // malformed account types or ownership/intercompany overlaps report
+    // configuration errors rather than misleading elimination mismatches.
+    let mut sorted_ownership: Vec<&OwnershipSpec> = input.ownership.iter().collect();
+    sorted_ownership.sort_by(|a, b| {
+        a.parent_entity
+            .0
+            .cmp(&b.parent_entity.0)
+            .then(a.subsidiary_entity.0.cmp(&b.subsidiary_entity.0))
+    });
+    let attribution_order = ownership_attribution_order(&sorted_ownership, &known_entities)?;
+    for spec in &sorted_ownership {
+        leaf_account(&accounts, spec.investment_account_id, "investment")?;
+        if accounts[&spec.investment_account_id].account_type != 1 {
+            return Err(ConcordatError::Input(format!(
+                "investment account `{}` must be an Asset account",
+                accounts[&spec.investment_account_id].code
+            )));
+        }
+        if group_accounts.contains(&spec.investment_account_id)
+            || pair_accounts.contains(&spec.investment_account_id)
+        {
+            return Err(ConcordatError::Input(format!(
+                "investment account `{}` cannot also be an intercompany account",
+                accounts[&spec.investment_account_id].code
+            )));
+        }
+        let mut seen_eq = BTreeSet::new();
+        for &eq_acct in &spec.subsidiary_equity_account_ids {
+            if !seen_eq.insert(eq_acct) {
+                return Err(ConcordatError::Input(format!(
+                    "duplicate subsidiary equity account {:032x} for subsidiary {}",
+                    eq_acct,
+                    spec.subsidiary_entity.to_hex()
+                )));
+            }
+            leaf_account(&accounts, eq_acct, "subsidiary equity")?;
+            if accounts[&eq_acct].account_type != 3 {
+                return Err(ConcordatError::Input(format!(
+                    "subsidiary equity account `{}` must be an Equity account",
+                    accounts[&eq_acct].code
+                )));
+            }
+            if group_accounts.contains(&eq_acct) || pair_accounts.contains(&eq_acct) {
+                return Err(ConcordatError::Input(format!(
+                    "subsidiary equity account `{}` cannot also be an intercompany account",
+                    accounts[&eq_acct].code
+                )));
+            }
+        }
+        if let Some(nci_acct) = spec.nci_equity_account_id {
+            leaf_account(&accounts, nci_acct, "NCI equity")?;
+            if accounts[&nci_acct].account_type != 3 {
+                return Err(ConcordatError::Input(format!(
+                    "NCI equity account `{}` must be an Equity account",
+                    accounts[&nci_acct].code
+                )));
+            }
+            if seen_eq.contains(&nci_acct) {
+                return Err(ConcordatError::Input(format!(
+                    "NCI equity account `{}` cannot also be in subsidiary_equity_account_ids",
+                    accounts[&nci_acct].code
+                )));
+            }
+            if group_accounts.contains(&nci_acct) || pair_accounts.contains(&nci_acct) {
+                return Err(ConcordatError::Input(format!(
+                    "NCI equity account `{}` cannot also be an intercompany account",
+                    accounts[&nci_acct].code
+                )));
+            }
+        }
+        if let Some(income_acct) = spec.nci_income_account_id {
+            leaf_account(&accounts, income_acct, "NCI income")?;
+            if !is_earnings(accounts[&income_acct]) {
+                return Err(ConcordatError::Input(format!(
+                    "NCI income account `{}` must be a Revenue or Expense account",
+                    accounts[&income_acct].code
+                )));
+            }
+            if group_accounts.contains(&income_acct) || pair_accounts.contains(&income_acct) {
+                return Err(ConcordatError::Input(format!(
+                    "NCI income account `{}` cannot also be an intercompany account",
+                    accounts[&income_acct].code
+                )));
+            }
+        }
+    }
+
     // The balance sheet's eliminations, from the members' stock.
     let mut eliminations = Vec::new();
     for pair in &matched_pairs {
@@ -1880,16 +2022,7 @@ pub fn consolidate(input: &ConsolidationInput) -> Result<ConsolidationRun, Conco
         )?);
     }
 
-    // Validate the ownership graph and derive investment-vs-capital
-    // eliminations and the NCI's shares.
-    let mut sorted_ownership: Vec<&OwnershipSpec> = input.ownership.iter().collect();
-    sorted_ownership.sort_by(|a, b| {
-        a.parent_entity
-            .0
-            .cmp(&b.parent_entity.0)
-            .then(a.subsidiary_entity.0.cmp(&b.subsidiary_entity.0))
-    });
-    let attribution_order = ownership_attribution_order(&sorted_ownership, &known_entities)?;
+    // Derive investment-vs-capital eliminations and the NCI's shares.
     let mut attribution_remaining = MAX_NCI_ATTRIBUTION_CELLS;
     let stock_attribution = attribute_nci(
         &member_nets,
@@ -1967,7 +2100,7 @@ pub fn consolidate(input: &ConsolidationInput) -> Result<ConsolidationRun, Conco
                     recognize(unit_id, share, share)?;
                 }
             }
-            if sub_equity_credit == 0 {
+            if legs.is_empty() {
                 eliminations.extend(allocations);
                 continue;
             }
@@ -3630,6 +3763,374 @@ mod tests {
             assert!(
                 BookToBookBridge::decode(&bytes).is_err(),
                 "BookToBookBridge::decode must refuse {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn offsetting_subsidiary_capital_accounts_still_eliminate_to_zero() {
+        let (p, s) = (Id128([0x71; 16]), Id128([0x72; 16]));
+        let mut chart = consolidation_chart();
+        chart.push(account(3105, "3105", "Subsidiary Treasury Stock", 3));
+        let member = |entity_id, balances| EntityMemberInput {
+            entity_id,
+            book_id: Id128([0x70; 16]),
+            known_at: 5,
+            balances,
+        };
+        // Subsidiary has 500 Cr Common Stock (3100) and 500 Dr Treasury Stock (3105):
+        // net capital is 0 (so parent carries 0 investment), yet both capital accounts
+        // are non-zero and must still eliminate to zero on the consolidated balance sheet.
+        let members = vec![
+            member(p, vec![bal(1000, 1, 1_000, 0), bal(3000, 1, 0, 1_000)]),
+            member(s, vec![bal(3100, 1, 0, 500), bal(3105, 1, 500, 0)]),
+        ];
+        let input = ConsolidationInput {
+            consolidation_book_id: Id128([0x73; 16]),
+            branch_id: Id128::TRUNK,
+            known_at: 5,
+            period: "FY2026-P03".into(),
+            effective_through: DateDay(90),
+            accounts: chart,
+            units: vec![1],
+            members: members.clone(),
+            intercompany_pairs: vec![],
+            intercompany_accounts: vec![],
+            ownership: vec![OwnershipSpec {
+                parent_entity: p,
+                subsidiary_entity: s,
+                ownership_bps: 8_000,
+                investment_account_id: 1500,
+                subsidiary_equity_account_ids: vec![3100, 3105],
+                nci_equity_account_id: Some(3200),
+                nci_income_account_id: Some(5900),
+                rounding_law: RoundingLaw::HalfEven,
+            }],
+            income: IncomeInput {
+                periods: vec!["FY2026-P03".into()],
+                effective_from: DateDay(60),
+                members,
+            },
+        };
+        let run = consolidate(&input).expect("offsetting capital accounts consolidate");
+        let eq_elim = run
+            .eliminations
+            .iter()
+            .find(|e| e.code == format!("ELIM-EQ-{}-U1", s.to_hex()))
+            .expect("must emit balanced ELIM-EQ even when subsidiary capital nets to zero");
+        assert!(eq_elim.is_balanced());
+        assert_eq!(
+            eq_elim
+                .legs
+                .iter()
+                .map(|l| (l.account_id, l.debits, l.credits))
+                .collect::<Vec<_>>(),
+            vec![(3100, 500, 0), (3105, 0, 500)]
+        );
+        let totals = totals_with(&input.members, &run.eliminations).unwrap();
+        for acct in [3100_u128, 3105_u128] {
+            let (d, c) = totals.get(&(acct, 1)).copied().unwrap_or((0, 0));
+            assert_eq!(d, c, "subsidiary capital account {acct} must net to zero");
+        }
+        assert_eq!(group_line(&run.balance_sheet, "balance_check"), 0);
+        assert_eq!(
+            run.equity_reconciliations[0].consolidated_total_equity,
+            1_000
+        );
+    }
+
+    #[test]
+    fn consolidate_refuses_malformed_ownership_and_pair_account_configurations() {
+        let base = tiered_input();
+        assert!(consolidate(&base).is_ok());
+
+        // 1. Duplicate account in subsidiary_equity_account_ids
+        let mut dup_eq = base.clone();
+        dup_eq.ownership[0].subsidiary_equity_account_ids = vec![3100, 3100];
+        assert!(matches!(
+            consolidate(&dup_eq),
+            Err(ConcordatError::Input(ref m)) if m.contains("duplicate subsidiary equity account")
+        ));
+
+        // 2. Non-Equity account in subsidiary_equity_account_ids
+        let mut non_eq = base.clone();
+        non_eq.ownership[0].subsidiary_equity_account_ids = vec![1000];
+        assert!(matches!(
+            consolidate(&non_eq),
+            Err(ConcordatError::Input(ref m)) if m.contains("must be an Equity account")
+        ));
+
+        // 3. Non-Asset investment account
+        let mut non_asset_inv = base.clone();
+        non_asset_inv.ownership[0].investment_account_id = 3000;
+        assert!(matches!(
+            consolidate(&non_asset_inv),
+            Err(ConcordatError::Input(ref m)) if m.contains("must be an Asset account")
+        ));
+
+        // 4. nci_equity_account_id colliding with subsidiary_equity_account_ids
+        let mut nci_overlap = base.clone();
+        nci_overlap.ownership[0].nci_equity_account_id = Some(3100);
+        assert!(matches!(
+            consolidate(&nci_overlap),
+            Err(ConcordatError::Input(ref m)) if m.contains("subsidiary_equity_account_ids")
+        ));
+
+        // 5. Unknown nci_equity_account_id caught upfront even when NCI share is 0
+        let mut unknown_nci = base.clone();
+        unknown_nci.ownership[0].nci_equity_account_id = Some(9999);
+        assert!(matches!(
+            consolidate(&unknown_nci),
+            Err(ConcordatError::Input(ref m)) if m.contains("is unknown")
+        ));
+
+        // 6. Non-earnings nci_income_account_id
+        let mut bad_nci_inc = base.clone();
+        bad_nci_inc.ownership[0].nci_income_account_id = Some(1000);
+        assert!(matches!(
+            consolidate(&bad_nci_inc),
+            Err(ConcordatError::Input(ref m)) if m.contains("must be a Revenue or Expense account")
+        ));
+
+        // 7. Investment account overlapping intercompany_accounts
+        let mut inv_ic = base.clone();
+        inv_ic.intercompany_accounts = vec![1500];
+        assert!(matches!(
+            consolidate(&inv_ic),
+            Err(ConcordatError::Input(ref m)) if m.contains("cannot also be an intercompany account")
+        ));
+
+        // 8. Pair kind mismatched with account types (Balance Sheet accounts in ReciprocalRevenueExpense)
+        let mut bad_pair_kind = base.clone();
+        bad_pair_kind.intercompany_pairs = vec![IntercompanyPairSpec {
+            pair_code: "IC-BAD-KIND".into(),
+            kind: IntercompanyPairKind::ReciprocalRevenueExpense,
+            entity_a: Id128([1; 16]),
+            account_a: 1300,
+            entity_b: Id128([9; 16]),
+            account_b: 2300,
+            difference_account: None,
+            max_fx_residual: 0,
+        }];
+        assert!(matches!(
+            consolidate(&bad_pair_kind),
+            Err(ConcordatError::Input(ref m)) if m.contains("do not match")
+        ));
+
+        // 9. Difference account equal to account_a
+        let mut bad_diff = base;
+        bad_diff.intercompany_pairs = vec![IntercompanyPairSpec {
+            pair_code: "IC-BAD-DIFF".into(),
+            kind: IntercompanyPairKind::ReciprocalReceivablePayable,
+            entity_a: Id128([1; 16]),
+            account_a: 1300,
+            entity_b: Id128([9; 16]),
+            account_b: 2300,
+            difference_account: Some(1300),
+            max_fx_residual: 5,
+        }];
+        assert!(matches!(
+            consolidate(&bad_diff),
+            Err(ConcordatError::Input(ref m)) if m.contains("cannot equal account_a or account_b")
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::arithmetic_side_effects)]
+    fn multi_seed_tiered_consolidation_differential_preserves_equity_conservation_and_determinism() {
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let laws = [
+            RoundingLaw::HalfEven,
+            RoundingLaw::HalfUp,
+            RoundingLaw::Floor,
+            RoundingLaw::Ceiling,
+        ];
+        let mut chart = consolidation_chart();
+        chart.push(account(3300, "3300", "Retained Earnings", 3));
+        let (p, s, t) = (Id128([0x11; 16]), Id128([0x22; 16]), Id128([0x33; 16]));
+
+        for seed in 0..16_usize {
+            let p_bps = match seed % 4 {
+                0 => 10_000_u16,
+                _ => ((next_u64() % 4_900) as u16) + 5_001,
+            };
+            let s_bps = match (seed / 4) % 4 {
+                0 => 10_000_u16,
+                _ => ((next_u64() % 4_900) as u16) + 5_001,
+            };
+            let p_law = laws[seed % laws.len()];
+            let s_law = laws[(seed / 2) % laws.len()];
+
+            let s_cap = i128::from((next_u64() % 50_000) + 10_000);
+            let t_cap = i128::from((next_u64() % 30_000) + 5_000);
+            let p_inv = round_bps_share(s_cap, p_bps, p_law).unwrap();
+            let s_inv = round_bps_share(t_cap, s_bps, s_law).unwrap();
+            let p_cap = p_inv + 20_000 + i128::from(next_u64() % 10_000);
+
+            let s_res = i128::from(next_u64() % 4_000) - 1_500;
+            let t_res = i128::from(next_u64() % 4_000) - 1_500;
+            let s_rev = i128::from(next_u64() % 8_000);
+            let s_exp = i128::from(next_u64() % 8_000);
+            let t_rev = i128::from(next_u64() % 8_000);
+            let t_exp = i128::from(next_u64() % 8_000);
+            let ic_bal = i128::from(next_u64() % 500);
+            let ic_fee = i128::from(next_u64() % 500);
+
+            // Construct balanced stock trial balances for P, S, and T.
+            let p_cash = p_cap - p_inv - ic_bal + ic_fee;
+            let s_cash = s_cap + s_res + s_rev - s_exp - s_inv + ic_bal - ic_fee;
+            let t_cash = t_cap + t_res + t_rev - t_exp;
+            let mut s_bals = vec![
+                bal(1000, 1, s_cash.max(0), (-s_cash).max(0)),
+                bal(1500, 1, s_inv, 0),
+                bal(2300, 1, 0, ic_bal),
+                bal(3100, 1, 0, s_cap),
+                bal(3300, 1, (-s_res).max(0), s_res.max(0)),
+                bal(4000, 1, 0, s_rev),
+                bal(5000, 1, s_exp, 0),
+                bal(5300, 1, ic_fee, 0),
+            ];
+            s_bals.retain(|b| b.debits != 0 || b.credits != 0);
+            let mut t_bals = vec![
+                bal(1000, 1, t_cash.max(0), (-t_cash).max(0)),
+                bal(3100, 1, 0, t_cap),
+                bal(3300, 1, (-t_res).max(0), t_res.max(0)),
+                bal(4000, 1, 0, t_rev),
+                bal(5000, 1, t_exp, 0),
+            ];
+            t_bals.retain(|b| b.debits != 0 || b.credits != 0);
+            let mut p_bals = vec![
+                bal(1000, 1, p_cash.max(0), (-p_cash).max(0)),
+                bal(1300, 1, ic_bal, 0),
+                bal(1500, 1, p_inv, 0),
+                bal(3000, 1, 0, p_cap),
+                bal(4300, 1, 0, ic_fee),
+            ];
+            p_bals.retain(|b| b.debits != 0 || b.credits != 0);
+
+            let members = vec![
+                EntityMemberInput {
+                    entity_id: p,
+                    book_id: Id128([0x41; 16]),
+                    known_at: 20,
+                    balances: p_bals,
+                },
+                EntityMemberInput {
+                    entity_id: s,
+                    book_id: Id128([0x41; 16]),
+                    known_at: 20,
+                    balances: s_bals,
+                },
+                EntityMemberInput {
+                    entity_id: t,
+                    book_id: Id128([0x41; 16]),
+                    known_at: 20,
+                    balances: t_bals,
+                },
+            ];
+            let input = ConsolidationInput {
+                consolidation_book_id: Id128([0x42; 16]),
+                branch_id: Id128::TRUNK,
+                known_at: 20,
+                period: "FY2026-P03".into(),
+                effective_through: DateDay(90),
+                accounts: chart.clone(),
+                units: vec![1],
+                members: members.clone(),
+                intercompany_pairs: vec![],
+                intercompany_accounts: vec![1300, 2300, 4300, 5300],
+                ownership: vec![
+                    OwnershipSpec {
+                        parent_entity: s,
+                        subsidiary_entity: t,
+                        ownership_bps: s_bps,
+                        investment_account_id: 1500,
+                        subsidiary_equity_account_ids: vec![3100],
+                        nci_equity_account_id: Some(3200),
+                        nci_income_account_id: Some(5900),
+                        rounding_law: s_law,
+                    },
+                    OwnershipSpec {
+                        parent_entity: p,
+                        subsidiary_entity: s,
+                        ownership_bps: p_bps,
+                        investment_account_id: 1500,
+                        subsidiary_equity_account_ids: vec![3100],
+                        nci_equity_account_id: Some(3200),
+                        nci_income_account_id: Some(5900),
+                        rounding_law: p_law,
+                    },
+                ],
+                income: IncomeInput {
+                    periods: vec!["FY2026-P03".into()],
+                    effective_from: DateDay(60),
+                    members,
+                },
+            };
+
+            let run = consolidate(&input).expect("multi-seed consolidation must succeed");
+            assert!(run.eliminations.iter().all(EliminationEntry::is_balanced));
+            assert!(
+                run.income_eliminations
+                    .iter()
+                    .all(EliminationEntry::is_balanced)
+            );
+            assert_eq!(group_line(&run.balance_sheet, "balance_check"), 0);
+
+            // Independent oracle check of tiered NCI equity and consolidated total equity.
+            let t_earn = t_rev - t_exp;
+            let s_own_earn = s_rev - s_exp - ic_fee;
+            let t_ctrl_res = round_bps_share(t_res, s_bps, s_law).unwrap();
+            let t_nci_res = t_res - t_ctrl_res;
+            let t_ctrl_earn = round_bps_share(t_earn, s_bps, s_law).unwrap();
+            let t_nci_earn = t_earn - t_ctrl_earn;
+            let s_comb_res = s_res + t_ctrl_res;
+            let s_comb_earn = s_own_earn + t_ctrl_earn;
+            let s_ctrl_res = round_bps_share(s_comb_res, p_bps, p_law).unwrap();
+            let s_nci_res = s_comb_res - s_ctrl_res;
+            let s_ctrl_earn = round_bps_share(s_comb_earn, p_bps, p_law).unwrap();
+            let s_nci_earn = s_comb_earn - s_ctrl_earn;
+            let expected_nci = (t_cap - s_inv)
+                + (s_cap - p_inv)
+                + t_nci_res
+                + s_nci_res
+                + t_nci_earn
+                + s_nci_earn;
+            let expected_total_eq = p_cap + (s_cap - p_inv) + (t_cap - s_inv) + s_res + t_res
+                + (s_rev - s_exp)
+                + (t_rev - t_exp);
+            let eq = &run.equity_reconciliations[0];
+            assert_eq!(
+                eq.non_controlling_interest_equity, expected_nci,
+                "seed {seed}: NCI mismatch"
+            );
+            assert_eq!(
+                eq.consolidated_total_equity, expected_total_eq,
+                "seed {seed}: total equity mismatch"
+            );
+            assert_eq!(
+                eq.controlling_interest_equity + eq.non_controlling_interest_equity,
+                eq.consolidated_total_equity
+            );
+
+            // Permutation invariance across member, ownership, and balance orderings.
+            let mut permuted = input;
+            permuted.members.reverse();
+            permuted.ownership.reverse();
+            permuted.income.members.reverse();
+            for m in &mut permuted.members {
+                m.balances.reverse();
+            }
+            assert_eq!(
+                run.canonical_bytes().unwrap(),
+                consolidate(&permuted).unwrap().canonical_bytes().unwrap(),
+                "seed {seed}: canonical bytes drifted under permutation"
             );
         }
     }
