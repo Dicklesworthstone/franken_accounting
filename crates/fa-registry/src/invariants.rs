@@ -390,9 +390,16 @@ impl Invariants {
                 return Err(bad(format!("{id} has no clause")));
             }
         }
-        // Dependencies: existing clauses, acyclic, and the activation closure.
+        // Dependencies: existing clauses, duplicate-free, acyclic, and the activation closure.
         for c in &clauses {
+            let mut seen_deps = BTreeSet::new();
             for d in &c.depends {
+                if !seen_deps.insert(d.as_str()) {
+                    return Err(bad(format!(
+                        "`{}` lists dependency `{d}` more than once",
+                        c.full_id()
+                    )));
+                }
                 let Some(dep) = by_id.get(d) else {
                     return Err(bad(format!(
                         "`{}` depends on unknown clause `{d}`",
@@ -629,11 +636,12 @@ impl Invariants {
     }
 
     fn acyclic(clauses: &[Clause]) -> Result<(), RegistryError> {
-        // Kahn's algorithm over depends edges.
+        // Kahn's algorithm over unique depends edges.
         let mut indegree: BTreeMap<String, usize> =
             clauses.iter().map(|c| (c.full_id(), 0)).collect();
         for c in clauses {
-            *indegree.entry(c.full_id()).or_default() += c.depends.len();
+            let unique_deps: BTreeSet<&str> = c.depends.iter().map(String::as_str).collect();
+            *indegree.entry(c.full_id()).or_default() += unique_deps.len();
         }
         let mut ready: Vec<String> = indegree
             .iter()
@@ -1127,5 +1135,14 @@ mod tests {
         clauses[0].depends = vec![b.clone()];
         clauses[1].depends = vec![a.clone()];
         assert!(Invariants::acyclic(&clauses).is_err(), "{a} <-> {b}");
+        // Duplicate dependency in a clause is refused explicitly rather than
+        // misreported as a dependency cycle.
+        let dup_dep = text.replacen(
+            &anchor,
+            &format!("{anchor}depends = [\"FA-INV-01.per-unit\", \"FA-INV-01.per-unit\"]\n"),
+            1,
+        );
+        let err = Invariants::parse(&dup_dep).expect_err("duplicate dependency must fail");
+        assert!(err.to_string().contains("more than once"), "{err}");
     }
 }

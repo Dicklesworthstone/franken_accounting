@@ -163,8 +163,8 @@ pub fn parse(text: &str) -> Result<Document, TomlError> {
         }
         if let Some(inner) = line.strip_prefix("[[").and_then(|l| l.strip_suffix("]]")) {
             let name = inner.trim();
-            if name.is_empty() {
-                return Err(err(line_no, "empty array-of-tables name"));
+            if !is_valid_table_name(name) {
+                return Err(err(line_no, "invalid array-of-tables name"));
             }
             doc.arrays
                 .entry(name.to_string())
@@ -175,8 +175,8 @@ pub fn parse(text: &str) -> Result<Document, TomlError> {
         }
         if let Some(inner) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             let name = inner.trim();
-            if name.is_empty() {
-                return Err(err(line_no, "empty table name"));
+            if !is_valid_table_name(name) {
+                return Err(err(line_no, "invalid table name"));
             }
             doc.tables.entry(name.to_string()).or_default();
             target = Target::Table(name.to_string());
@@ -186,7 +186,7 @@ pub fn parse(text: &str) -> Result<Document, TomlError> {
             .split_once('=')
             .ok_or_else(|| err(line_no, "expected `key = value`"))?;
         let key = key.trim();
-        if key.is_empty() || key.contains('.') || key.contains(' ') {
+        if !is_valid_bare_key(key) {
             return Err(err(
                 line_no,
                 "unsupported key (dotted or quoted keys are not allowed)",
@@ -239,7 +239,18 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
-fn parse_value(text: &str, line: usize) -> Result<Value, TomlError> {
+fn is_valid_bare_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_valid_table_name(name: &str) -> bool {
+    !name.is_empty() && name.split('.').all(is_valid_bare_key)
+}
+
+fn parse_scalar(text: &str, line: usize) -> Result<Value, TomlError> {
     if let Some(rest) = text.strip_prefix('"') {
         let (s, remainder) = parse_string(rest, line)?;
         if !remainder.trim().is_empty() {
@@ -253,20 +264,30 @@ fn parse_value(text: &str, line: usize) -> Result<Value, TomlError> {
     if text == "false" {
         return Ok(Value::Bool(false));
     }
-    if let Some(inner) = text.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
-        return parse_array(inner, line);
-    }
     parse_int(text, line).map(Value::Int)
 }
 
+fn parse_value(text: &str, line: usize) -> Result<Value, TomlError> {
+    if let Some(inner) = text.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+        return parse_array(inner, line);
+    }
+    parse_scalar(text, line)
+}
+
 fn parse_int(text: &str, line: usize) -> Result<i128, TomlError> {
-    let cleaned: String = text.chars().filter(|c| *c != '_').collect();
-    if cleaned.is_empty() || cleaned.contains('.') {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if digits.is_empty()
+        || digits.starts_with('_')
+        || digits.ends_with('_')
+        || digits.contains("__")
+        || digits.contains('.')
+    {
         return Err(err(
             line,
             &format!("unsupported value `{text}` (floats and dates are not allowed)"),
         ));
     }
+    let cleaned: String = text.chars().filter(|c| *c != '_').collect();
     cleaned
         .parse::<i128>()
         .map_err(|_| err(line, &format!("unsupported value `{text}`")))
@@ -313,7 +334,7 @@ fn parse_array(inner: &str, line: usize) -> Result<Value, TomlError> {
             if token.is_empty() {
                 return Err(err(line, "empty array element"));
             }
-            items.push(parse_value(token, line)?);
+            items.push(parse_scalar(token, line)?);
             rest = &rest[end..];
         }
         rest = rest.trim_start();
@@ -476,5 +497,16 @@ name = "neg"
         assert!(parse("k = [1,,2]").is_err());
         assert!(parse("k = [,1]").is_err());
         assert!(parse("[t]\n[[t]]\n").is_ok());
+        assert!(parse("[[a.b]]\nk = 1\n").is_ok());
+        // Quoted/whitespace keys, malformed table brackets, nested arrays, and bad int underscores.
+        assert_eq!(parse("\"k\" = 1").unwrap_err().line, 1);
+        assert_eq!(parse("a\tb = 1").unwrap_err().line, 1);
+        assert_eq!(parse("[[foo]\nk = 1").unwrap_err().line, 1);
+        assert_eq!(parse("[foo]]\nk = 1").unwrap_err().line, 1);
+        assert_eq!(parse("[a] [b]\nk = 1").unwrap_err().line, 1);
+        assert_eq!(parse("k = [[1]]").unwrap_err().line, 1);
+        assert_eq!(parse("k = 1__0").unwrap_err().line, 1);
+        assert_eq!(parse("k = _1").unwrap_err().line, 1);
+        assert_eq!(parse("k = 1_").unwrap_err().line, 1);
     }
 }

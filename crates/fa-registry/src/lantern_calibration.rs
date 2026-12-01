@@ -227,7 +227,7 @@ fn parse_row(t: &Table) -> Result<CalibrationRow, RegistryError> {
     let evidence = req_str(R, t, "evidence")?.to_string();
     let true_positives = count(t, "true_positives", &id)?;
     let false_negatives = count(t, "false_negatives", &id)?;
-    if true_positives + false_negatives == 0 {
+    if true_positives.saturating_add(false_negatives) == 0 {
         return Err(invalid(
             R,
             format!("{id}: no labeled entry was planted for it, so it has no recall to report"),
@@ -255,9 +255,16 @@ fn parse_row(t: &Table) -> Result<CalibrationRow, RegistryError> {
             format!("{id}: the clean scenario contributed no entries"),
         ));
     }
+    let clean_flagged = count(t, "clean_flagged", &id)?;
+    if clean_flagged > clean_entries {
+        return Err(invalid(
+            R,
+            format!("{id}: clean_flagged ({clean_flagged}) exceeds clean_entries ({clean_entries})"),
+        ));
+    }
     Ok(CalibrationRow {
         false_positives: count(t, "false_positives", &id)?,
-        clean_flagged: count(t, "clean_flagged", &id)?,
+        clean_flagged,
         id,
         evidence,
         true_positives,
@@ -386,6 +393,10 @@ mod tests {
             (
                 format!("{HEAD}{}", all_rows(Some(first.id.as_str()))),
                 "no row measures it",
+            ),
+            (
+                good.replacen("clean_flagged = 0", "clean_flagged = 601", 1),
+                "exceeds clean_entries",
             ),
         ];
         if corpus.len() > 1 {

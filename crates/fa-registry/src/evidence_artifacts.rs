@@ -352,8 +352,26 @@ pub fn verify_manifest_text(
     if produced_by.trim().is_empty() {
         return Err(invalid(R, "manifest produced_by must not be empty"));
     }
+    if produced_by != ledger_row.produced_by {
+        return Err(invalid(
+            R,
+            format!(
+                "{artifact_id}: manifest produced_by `{produced_by}` does not match ledger produced_by `{}`",
+                ledger_row.produced_by
+            ),
+        ));
+    }
     let git_commit = req_str(R, &doc.root, "git_commit")?;
     check_git_commit(R, artifact_id, git_commit)?;
+    if git_commit != ledger_row.git_commit {
+        return Err(invalid(
+            R,
+            format!(
+                "{artifact_id}: manifest git_commit `{git_commit}` does not match ledger git_commit `{}`",
+                ledger_row.git_commit
+            ),
+        ));
+    }
 
     let witness = parse_witness(R, artifact_id, kind, &doc.root, Some(&doc))?;
     if witness != ledger_row.witness {
@@ -726,11 +744,9 @@ pub fn verify_claim_artifact_cross_refs(
                     ),
                 ));
             };
-            if !cal
-                .per_procedure_confusion
-                .iter()
-                .any(|c| c.procedure == proc.id && c.true_positives + c.false_negatives >= 1)
-            {
+            if !cal.per_procedure_confusion.iter().any(|c| {
+                c.procedure == proc.id && c.true_positives.saturating_add(c.false_negatives) >= 1
+            }) {
                 return Err(invalid(
                     "procedures.toml",
                     format!(
@@ -931,7 +947,11 @@ fn contains_phrase_word_bounded(haystack_lower: &str, phrase: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        pos = start + 1;
+        let step = haystack_lower[start..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        pos = start + step;
     }
     false
 }
@@ -1242,7 +1262,7 @@ fn parse_witness(
                     ));
                 }
                 for ax in &thm.axioms_used {
-                    if matches!(ax.as_str(), "sorryAx" | "Classical.choice") {
+                    if matches!(ax.trim(), "sorryAx" | "Classical.choice") {
                         return Err(invalid(
                             registry,
                             format!(
@@ -1374,7 +1394,7 @@ fn parse_witness(
                         format!("{id}: calibration procedure name must not be empty"),
                     ));
                 }
-                if row.true_positives + row.false_negatives == 0 {
+                if row.true_positives.saturating_add(row.false_negatives) == 0 {
                     return Err(invalid(
                         registry,
                         format!(
@@ -1436,7 +1456,10 @@ fn parse_lean_theorems(
         let axioms_used = if parts[3].trim().is_empty() {
             Vec::new()
         } else {
-            parts[3].split('|').map(str::to_string).collect()
+            parts[3]
+                .split('|')
+                .map(|ax| ax.trim().to_string())
+                .collect()
         };
         out.push(LeanTheoremWitness {
             name: parts[0].to_string(),
@@ -1963,5 +1986,33 @@ mod tests {
             assert_eq!(log.verdict, "PASS");
             assert!(log.witness_fields_checked >= 3);
         }
+
+        // Manifest provenance drift (produced_by or git_commit) must be refused.
+        let cal = artifacts.get("FA-ART-CAL-01").expect("FA-ART-CAL-01");
+        let manifest_text =
+            std::fs::read_to_string(repo_root.join(&cal.manifest_path)).expect("manifest");
+        let drifted_commit =
+            manifest_text.replace(&cal.git_commit, "0000000000000000000000000000000000000000");
+        assert_ne!(drifted_commit, manifest_text);
+        let err = verify_manifest_text(&drifted_commit, cal)
+            .expect_err("git_commit drift between ledger and manifest must fail");
+        assert!(err.to_string().contains("git_commit"), "{err}");
+
+        let drifted_prod = manifest_text.replace(&cal.produced_by, "cargo test -p fake");
+        assert_ne!(drifted_prod, manifest_text);
+        let err = verify_manifest_text(&drifted_prod, cal)
+            .expect_err("produced_by drift between ledger and manifest must fail");
+        assert!(err.to_string().contains("produced_by"), "{err}");
+
+        // Whitespace-padded forbidden Lean axiom must not bypass the check.
+        let padded_axiom = EVIDENCE_ARTIFACTS_TOML.replacen(
+            ":0:propext|Quot.sound\"",
+            ":0:propext| Classical.choice \"",
+            1,
+        );
+        assert_ne!(padded_axiom, EVIDENCE_ARTIFACTS_TOML);
+        let err = EvidenceArtifacts::from_text(&padded_axiom)
+            .expect_err("whitespace-padded Classical.choice must fail");
+        assert!(err.to_string().contains("forbidden axiom"), "{err}");
     }
 }

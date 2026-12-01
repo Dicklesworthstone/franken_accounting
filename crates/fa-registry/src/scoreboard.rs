@@ -283,6 +283,20 @@ fn req_str_array(t: &Table, key: &str, what: &str) -> Result<Vec<String>, Regist
     Ok(out)
 }
 
+fn opt_str_field<'a>(
+    t: &'a Table,
+    key: &str,
+    what: &str,
+) -> Result<Option<&'a str>, RegistryError> {
+    match t.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| invalid(REGISTRY, format!("{what}: `{key}` must be a string"))),
+    }
+}
+
 fn parse_expectation(
     t: &Table,
     what: &str,
@@ -298,8 +312,8 @@ fn parse_expectation(
         ));
     }
     let exp = req_str(REGISTRY, t, "expected")?;
-    let refusal_id = t.get("refusal_id").and_then(Value::as_str);
-    let bead = t.get("bead").and_then(Value::as_str);
+    let refusal_id = opt_str_field(t, "refusal_id", what)?;
+    let bead = opt_str_field(t, "bead", what)?;
     match exp {
         "works" => {
             if expected_exit != 0 {
@@ -772,10 +786,7 @@ impl Scoreboard {
             let probe_kind = EvidenceClass::parse(pk_raw).ok_or_else(|| {
                 invalid(REGISTRY, format!("{what}: unknown probe_kind `{pk_raw}`"))
             })?;
-            let artifact = t
-                .get("artifact")
-                .and_then(Value::as_str)
-                .map(str::to_string);
+            let artifact = opt_str_field(t, "artifact", &what)?.map(str::to_string);
             let argv = req_str_array(t, "argv", &what)?;
             let exit_raw = req_int(REGISTRY, t, "expected_exit")?;
             let expected_exit = u8::try_from(exit_raw).map_err(|_| {
@@ -863,10 +874,7 @@ impl Scoreboard {
             let probe_kind = EvidenceClass::parse(pk_raw).ok_or_else(|| {
                 invalid(REGISTRY, format!("{what}: unknown probe_kind `{pk_raw}`"))
             })?;
-            let artifact = t
-                .get("artifact")
-                .and_then(Value::as_str)
-                .map(str::to_string);
+            let artifact = opt_str_field(t, "artifact", &what)?.map(str::to_string);
             let argv = req_str_array(t, "argv", &what)?;
             let exit_raw = req_int(REGISTRY, t, "expected_exit")?;
             let expected_exit = u8::try_from(exit_raw).map_err(|_| {
@@ -1224,5 +1232,24 @@ mod tests {
             .expect_err("proxy cli probe for lab-campaign must fail")
             .to_string();
         assert!(err.contains("proxy probe"), "{err}");
+
+        // Non-string optional fields (bead, artifact) must be refused instead of silently ignored.
+        let non_str_bead = SCOREBOARD.replacen("expected = \"works\"\n", "expected = \"works\"\nbead = 123\n", 1);
+        assert_ne!(non_str_bead, SCOREBOARD);
+        let err = Scoreboard::parse(&non_str_bead, &exits, &refusals)
+            .expect_err("non-string bead must fail")
+            .to_string();
+        assert!(err.contains("`bead` must be a string"), "{err}");
+
+        let non_str_artifact = SCOREBOARD.replacen(
+            "artifact = \"FA-ART-LAB-01\"",
+            "artifact = 42",
+            1,
+        );
+        assert_ne!(non_str_artifact, SCOREBOARD);
+        let err = Scoreboard::parse(&non_str_artifact, &exits, &refusals)
+            .expect_err("non-string artifact must fail")
+            .to_string();
+        assert!(err.contains("`artifact` must be a string"), "{err}");
     }
 }

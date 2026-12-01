@@ -212,7 +212,8 @@ impl Constitution {
             let id = req_str(R, t, "id")?.to_string();
             let number = u8::try_from(req_int(R, t, "number")?)
                 .map_err(|_| invalid(R, "constraint number out of range"))?;
-            let expected_num = u8::try_from(idx + 1).unwrap();
+            let expected_num = u8::try_from(idx + 1)
+                .map_err(|_| invalid(R, "expected 14 constraints (FA-CON-01..14), too many rows"))?;
             let expected_id = format!("FA-CON-{expected_num:02}");
             if number != expected_num || id != expected_id {
                 return Err(invalid(
@@ -527,6 +528,7 @@ impl PeriodStatesRegistry {
             return Err(invalid(R, "schema_version must be 1"));
         }
         let mut states = Vec::new();
+        let mut seen_state_tags = BTreeSet::new();
         for t in doc
             .arrays
             .get("state")
@@ -544,6 +546,12 @@ impl PeriodStatesRegistry {
                         "state tag {tag} is `{name}` in TOML but `{}` in fa-time",
                         code_state.name()
                     ),
+                ));
+            }
+            if !seen_state_tags.insert(tag) {
+                return Err(invalid(
+                    R,
+                    format!("duplicate PeriodState tag {tag} (`{name}`)"),
                 ));
             }
             states.push(PeriodStateRow {
@@ -604,6 +612,7 @@ impl PeriodStatesRegistry {
         }
 
         let mut transitions = Vec::new();
+        let mut seen_transitions = BTreeSet::new();
         for t in doc
             .arrays
             .get("transition")
@@ -631,6 +640,12 @@ impl PeriodStatesRegistry {
                     format!(
                         "transition {action} from {from_name} yielded {actual_to:?}, expected {to_name}"
                     ),
+                ));
+            }
+            if !seen_transitions.insert((action.clone(), from_name.clone(), to_name.clone())) {
+                return Err(invalid(
+                    R,
+                    format!("duplicate PeriodTransition {action} ({from_name} -> {to_name})"),
                 ));
             }
             let approvals = u8::try_from(req_int(R, t, "approvals")?)
@@ -1336,7 +1351,9 @@ impl SloRegistry {
                         v.as_int()
                             .ok_or_else(|| invalid(R, format!("{id}: max_bytes_per_leg int")))?,
                     )
-                    .map_err(|_| invalid(R, format!("{id}: max_bytes_per_leg > 0")))?,
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| invalid(R, format!("{id}: max_bytes_per_leg > 0")))?,
                 ),
                 None => None,
             };
@@ -1464,8 +1481,11 @@ impl LotLaws {
             let version = u16::try_from(req_int(R, t, "version")?)
                 .map_err(|_| invalid(R, "law version out of u16 range"))?;
             let name = req_str(R, t, "name")?.to_string();
-            if id == 0 || !seen_ids.insert(id) {
-                return Err(invalid(R, format!("duplicate or zero lot law id {id}")));
+            if id == 0 || version == 0 || !seen_ids.insert(id) {
+                return Err(invalid(
+                    R,
+                    format!("duplicate or zero lot law id/version ({id}, v{version})"),
+                ));
             }
             if !seen_names.insert(name.clone()) {
                 return Err(invalid(R, format!("duplicate lot law `{name}`")));
@@ -1659,10 +1679,10 @@ impl ConversionLaws {
             let version = u16::try_from(req_int(R, t, "version")?)
                 .map_err(|_| invalid(R, "conversion_law version out of u16 range"))?;
             let name = req_str(R, t, "name")?.to_string();
-            if id == 0 || !seen_ids.insert(id) {
+            if id == 0 || version == 0 || !seen_ids.insert(id) {
                 return Err(invalid(
                     R,
-                    format!("duplicate or zero conversion_law id {id}"),
+                    format!("duplicate or zero conversion_law id/version ({id}, v{version})"),
                 ));
             }
             if !seen_names.insert(name.clone()) {
@@ -2181,6 +2201,7 @@ impl TracingLaws {
 
         let mut intraday_orders = Vec::new();
         let mut seen_order_tags = BTreeSet::new();
+        let mut seen_order_names = BTreeSet::new();
         for t in doc
             .arrays
             .get("intraday_order")
@@ -2193,6 +2214,12 @@ impl TracingLaws {
             let meaning = req_str(R, t, "meaning")?.to_string();
             if !seen_order_tags.insert(tag) {
                 return Err(invalid(R, format!("duplicate intraday_order tag `{tag}`")));
+            }
+            if !seen_order_names.insert(name.clone()) {
+                return Err(invalid(
+                    R,
+                    format!("duplicate intraday_order name `{name}`"),
+                ));
             }
             if !matches!(status.as_str(), "live" | "reserved") {
                 return Err(invalid(
@@ -2225,6 +2252,7 @@ impl TracingLaws {
 
         let mut replenishment_modes = Vec::new();
         let mut seen_rep_tags = BTreeSet::new();
+        let mut seen_rep_names = BTreeSet::new();
         for t in doc
             .arrays
             .get("replenishment_mode")
@@ -2239,6 +2267,12 @@ impl TracingLaws {
                 return Err(invalid(
                     R,
                     format!("duplicate replenishment_mode tag `{tag}`"),
+                ));
+            }
+            if !seen_rep_names.insert(name.clone()) {
+                return Err(invalid(
+                    R,
+                    format!("duplicate replenishment_mode name `{name}`"),
                 ));
             }
             if !matches!(status.as_str(), "live" | "reserved") {
@@ -3442,5 +3476,58 @@ mod tests {
         let err = SupersessionKinds::parse(&control_admitted, &classes)
             .expect_err("a reversible control class");
         assert!(err.to_string().contains("cannot be reversible"), "{err}");
+    }
+
+    #[test]
+    fn g0_parsers_refuse_duplicate_period_rows_zero_versions_zero_leg_bounds_and_huge_constraints()
+    {
+        // Duplicate [[state]] tag cannot satisfy the 5-row count while omitting another state.
+        let dup_state = PERIOD_STATES_TOML.replacen(
+            "tag = 1\nname = \"Open\"",
+            "tag = 0\nname = \"Future\"",
+            1,
+        );
+        let err = PeriodStatesRegistry::parse(&dup_state)
+            .expect_err("duplicate PeriodState tag must fail");
+        assert!(err.to_string().contains("duplicate PeriodState"), "{err}");
+
+        // Duplicate [[transition]] cannot satisfy the 10-row count while omitting another edge.
+        let dup_transition = PERIOD_STATES_TOML.replacen(
+            "action = \"SoftClose\"\nfrom = \"Open\"\nto = \"SoftClosed\"",
+            "action = \"Open\"\nfrom = \"Future\"\nto = \"Open\"",
+            1,
+        );
+        let err = PeriodStatesRegistry::parse(&dup_transition)
+            .expect_err("duplicate PeriodTransition must fail");
+        assert!(
+            err.to_string().contains("duplicate PeriodTransition"),
+            "{err}"
+        );
+
+        // Zero max_bytes_per_leg must be refused (previously accepted via u64::try_from(0)).
+        let op_costs = OperationCosts::embedded().expect("operation_costs.toml");
+        let zero_leg_bytes = SLO_TOML.replacen("max_bytes_per_leg = ", "max_bytes_per_leg = 0 # ", 1);
+        assert_ne!(zero_leg_bytes, SLO_TOML);
+        let err = SloRegistry::parse(&zero_leg_bytes, &op_costs)
+            .expect_err("max_bytes_per_leg = 0 must fail");
+        assert!(err.to_string().contains("max_bytes_per_leg > 0"), "{err}");
+
+        // Zero versions in lot_laws.toml and conversion_laws.toml must be refused.
+        let zero_lot_ver = LOT_LAWS_TOML.replacen("version = 1", "version = 0", 1);
+        assert!(LotLaws::parse(&zero_lot_ver).is_err());
+        let zero_conv_ver = CONVERSION_LAWS_TOML.replacen("version = 1", "version = 0", 1);
+        assert!(ConversionLaws::parse(&zero_conv_ver).is_err());
+
+        // > 255 [[constraint]] rows must return a clean error rather than panicking
+        // at the 256th row (idx = 255, u8::try_from(idx + 1)).
+        let mut huge = CONSTITUTION_TOML.to_string();
+        for n in 15..=256 {
+            let num_val = n.min(255);
+            huge.push_str(&format!(
+                "\n[[constraint]]\nid = \"FA-CON-{n:02}\"\nnumber = {num_val}\nname = \"x\"\nplan_ref = \"p\"\nstatement = \"s\"\ngate = \"G0\"\n"
+            ));
+        }
+        let err = Constitution::parse(&huge).expect_err("256 constraints must fail cleanly");
+        assert!(err.to_string().contains("too many rows"), "{err}");
     }
 }
