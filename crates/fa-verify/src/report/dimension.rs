@@ -281,6 +281,12 @@ impl History {
             .is_some_and(|values| !values.is_empty())
     }
 
+    pub(super) fn has_value(&self, dimension: &str, code: &str) -> bool {
+        self.values
+            .get(dimension)
+            .is_some_and(|values| values.contains_key(code))
+    }
+
     /// All declared registered values at this frontier, strictly ordered by
     /// `(dimension_id, code)`.
     pub(super) fn declared_values(&self, book: &[u8; 16]) -> Vec<DeclaredValue<'_>> {
