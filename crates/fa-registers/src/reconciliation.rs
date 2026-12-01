@@ -144,6 +144,9 @@ pub fn fold_reconciliation_register(
                 actual: entry.amount.unit,
             });
         }
+        if entry.amount.mantissa <= 0 {
+            return Err(ReconciliationError::InvalidField("book entry amount"));
+        }
         book_by_ref.insert(entry.entry_ref, entry.clone());
     }
 
@@ -723,6 +726,41 @@ mod tests {
         assert_eq!(proposed.len(), 1);
         assert!(proposed[0].book_entry_refs.is_empty());
         proposed[0].decision_card.verify_replay(epoch).unwrap();
+    }
+
+    #[test]
+    fn reconciliation_fold_refuses_an_invalid_outstanding_cash_amount() {
+        let unit = UnitId(1);
+        let invalid_entry = BookCandidateEntry {
+            entry_ref: EntryRef {
+                vid: VId(101),
+                entry_digest: [0xA1; 32],
+            },
+            entry_ordinal: 1,
+            effective_date: DateDay(100),
+            side: Side::Credit,
+            amount: Amount::new(unit, i128::MIN),
+            counterparty: String::new(),
+            reference: String::new(),
+        };
+        let zero = Amount::zero(unit);
+        assert!(matches!(
+            fold_reconciliation_register(
+                VId(1000),
+                "2026-03",
+                unit,
+                zero,
+                zero,
+                zero,
+                zero,
+                &[],
+                &[invalid_entry],
+                &[],
+                fixture_epoch(),
+                CommitSeq(25),
+            ),
+            Err(ReconciliationError::InvalidField("book entry amount"))
+        ));
     }
 
     #[test]
