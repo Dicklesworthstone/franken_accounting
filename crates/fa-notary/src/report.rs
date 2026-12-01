@@ -13,8 +13,9 @@
 use std::collections::BTreeSet;
 
 use crate::migration_balance::{MigrationInputs, MigrationSourceInputs};
+use fa_journal::migration::kind as migration_kind;
 use fa_journal::refusal::{Outcome, Refusal, exit};
-use fa_model::{ControlPayload, Entry, EntryClass, EntryOrigin, Oid, Reader, Writer};
+use fa_model::{ControlKind, ControlPayload, Entry, EntryClass, EntryOrigin, Oid, Reader, Writer};
 use fgdb::Database;
 use fgdb_crypto::Hasher;
 use fgdb_types::CommitSeq;
@@ -1233,14 +1234,24 @@ fn assemble_inner(
         if entry.proposal.class == EntryClass::MIGRATION_CONTROL
             && let Some(ControlPayload::MigrationControl {
                 run_ref,
-                kind: 0,
+                kind: migration_kind::OPEN,
                 tie_out_digest,
             }) = &entry.proposal.control
             && let Some(body) = bodies.get(run_ref)
         {
             if !supplied.insert(*run_ref)
+                || !entry.proposal.legs.is_empty()
+                || !matches!(
+                    entry.proposal.origin,
+                    EntryOrigin::Control {
+                        control_kind: ControlKind::MIGRATION_RUN,
+                        spec_body_digest,
+                    } if spec_body_digest == *tie_out_digest
+                )
+                || body.book_id != journal.book_id
                 || body.vid() != *run_ref
                 || body.digest()? != *tie_out_digest
+                || leaf.envelope.effective_day != Some(body.opening_date.0)
             {
                 return Ok(Err(refused(
                     "a migration body does not match its unique Open control",

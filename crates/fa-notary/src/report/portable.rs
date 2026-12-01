@@ -986,5 +986,94 @@ mod tests {
         // Mismatched opening_date vs effective_day MUST fail.
         let bad_date = make_bundle(body_digest, 20_001);
         assert!(authenticate_report_bundle(&bad_date, &[signer.public_key()], None, None).is_err());
+
+        // `assemble` must enforce the same Open control origin, book_id, and
+        // opening_date invariants rather than emitting an unauthenticable bundle.
+        let mut cert_w = Writer::new();
+        cert_w
+            .fixed(b"fa:report-certificate:v1")
+            .str("fa-fold-over-prefix")
+            .str("embedded-owner")
+            .str("fa:trial-balance:v1")
+            .fixed(&book.0)
+            .fixed(&Id128::TRUNK.0)
+            .u64(2)
+            .u8(1)
+            .i32(0);
+        let cert_bytes = cert_w.finish().unwrap();
+        let try_assemble = |spec_digest: [u8; 32], effective_day: i32, run_body: &RunBody| {
+            let entry = EntryPayload {
+                schema_minor: fa_model::entry::EXTENSIONS_MINOR,
+                book_id: book,
+                branch_id: Id128::TRUNK,
+                class: EntryClass::MIGRATION_CONTROL,
+                effective_date: DateDay(effective_day),
+                document_date: None,
+                description: Erasable::seal(
+                    &"open run".to_string(),
+                    None,
+                    &SealKey([0x42; 32]),
+                    [1; 32],
+                    [2; 24],
+                ),
+                effective_period: None,
+                legs: Vec::new(),
+                control: Some(ControlPayload::MigrationControl {
+                    run_ref: run_body.vid(),
+                    kind: migration_kind::OPEN,
+                    tie_out_digest: run_body.digest().unwrap(),
+                }),
+                unit_totals: Vec::new(),
+                base_totals: None,
+                idempotency_key: b"open-1".to_vec(),
+                origin: EntryOrigin::Control {
+                    control_kind: ControlKind::MIGRATION_RUN,
+                    spec_body_digest: spec_digest,
+                },
+                principal_ref: VId(7),
+                session_ref: None,
+                evidence: Vec::new(),
+                supersession: Vec::new(),
+                pending: None,
+                external_ids: Vec::new(),
+                tags: Vec::new(),
+                extensions: Vec::new(),
+            }
+            .seal(Vec::new(), None)
+            .unwrap();
+            let journal =
+                Journal::from_records(book, CommitSeq(2), vec![(VId(1), entry, CommitSeq(2))])
+                    .unwrap();
+            let cp = TransparencyCheckpoint::sign(
+                CheckpointBody {
+                    statement: journal.statement(),
+                    state_oid: Oid([0x11; 32]),
+                    scope_index_root: [0x22; 32],
+                    substrate_chain_commitment: [0x33; 32],
+                    witness_policy_oid: None,
+                    time_evidence_oid: None,
+                },
+                &[&signer],
+            )
+            .unwrap();
+            let cp_bytes = cp.canonical_bytes().unwrap();
+            let stored = StoredCheckpoint {
+                oid: checkpoint_oid(&cp_bytes),
+                vid: checkpoint_vid(&cp.body.state_oid),
+                checkpoint: cp,
+                bytes: cp_bytes,
+            };
+            let mut bodies = BTreeMap::new();
+            bodies.insert(run_body.vid(), run_body.clone());
+            assemble(&journal, &stored, &cert_bytes, CommitSeq(2), &bodies).unwrap()
+        };
+
+        assert!(try_assemble(body_digest, 20_000, &body).is_ok());
+        assert!(try_assemble(wrong_digest, 20_000, &body).is_err());
+        assert!(try_assemble(body_digest, 20_001, &body).is_err());
+        let mut wrong_book_body = body.clone();
+        wrong_book_body.book_id = Id128([0x42; 16]);
+        let wrong_book_digest = wrong_book_body.digest().unwrap();
+        assert!(try_assemble(wrong_book_digest, 20_000, &wrong_book_body).is_err());
     }
 }
