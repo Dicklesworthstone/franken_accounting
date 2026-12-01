@@ -135,6 +135,8 @@ fn block(state: &mut [u64; 8], bytes: &[u8]) {
     for (s, x) in state.iter_mut().zip(v) {
         *s = s.wrapping_add(x);
     }
+    fgdb_crypto::zeroize::scrub_words(&mut w);
+    fgdb_crypto::zeroize::scrub_words(&mut v);
 }
 
 /// SHA-512 of the concatenation of `parts`, padded in one pass at the end.
@@ -168,6 +170,7 @@ pub fn sha512(parts: &[&[u8]]) -> [u8; 64] {
         out[8 * i..8 * i + 8].copy_from_slice(&word.to_be_bytes());
     }
     fgdb_crypto::zeroize::scrub_slice(&mut buf);
+    fgdb_crypto::zeroize::scrub_words(&mut state);
     out
 }
 
