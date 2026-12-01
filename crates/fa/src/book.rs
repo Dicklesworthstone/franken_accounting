@@ -1596,6 +1596,22 @@ impl Book {
         )))
     }
 
+    /// Load one native member with explicit report pair associations and
+    /// optional retained translation evidence. No caller balances are accepted.
+    pub fn consolidation_source_selected(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        period: &str,
+        known_at: Option<CommitSeq>,
+        selection: &crate::consolidation::native_multi_book::NativeConsolidationSelection,
+    ) -> Outcome<crate::consolidation::native_multi_book::NativeConsolidationSource> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.consolidation_source_selected(
+            &purposes, principal, capability, period, known_at, selection,
+        )))
+    }
+
     /// Apply this group's native chart, roles and ownership graph to complete
     /// independently pinned member books. No elimination or approval is posted.
     pub fn consolidate_member_books(

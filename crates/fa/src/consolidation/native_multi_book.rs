@@ -10,11 +10,18 @@
 //! Primary single-entity members may share a functional currency or use native
 //! current-rate translation from retained Rate documents and historical capital.
 //! Translation openings come from an empty posted inception or an opaque native
-//! predecessor. Cross-book pair attribution, unclassified equity, adjustment
-//! layers and consolidation-book top-side postings are refused explicitly.
+//! predecessor. Explicit report associations can pair authenticated native legs
+//! across books. Unclassified equity, aggregate pair closing attribution,
+//! adjustment layers and group top-side postings are refused explicitly.
 
+mod intercompany;
 mod translation;
 
+pub use fa_statements::concordat::IntercompanyPairKind;
+pub use intercompany::{
+    NativeConsolidationSelection, NativeIntercompanyContribution, NativeIntercompanyPair,
+    NativeIntercompanySelection,
+};
 pub use translation::{
     NativeCurrentRateSelection, NativeMemberTranslation, NativeTranslationCarry,
 };
@@ -58,6 +65,7 @@ pub struct NativeConsolidationSource {
     income: Vec<AccountBalance>,
     units: UnitRegistry,
     posted_history_digest: Oid,
+    intercompany: intercompany::PreparedIntercompany,
     translation: Option<translation::PreparedTranslation>,
 }
 
@@ -125,6 +133,7 @@ pub struct NativeMultiBookConsolidation {
     pub input_digest: Oid,
     pub run_digest: Oid,
     pub translations: Vec<NativeMemberTranslation>,
+    pub intercompany: Vec<NativeIntercompanyPair>,
     translation_carries: BTreeMap<Id128, NativeTranslationCarry>,
 }
 
@@ -218,6 +227,7 @@ fn source_at<V: Vfs + Clone>(
     book: &BookContext,
     period: &str,
     at: CommitSeq,
+    selections: &[NativeIntercompanySelection],
 ) -> Outcome<NativeConsolidationSource> {
     crate::certificate::context_at(db, book, at)?;
     if let Err(refusal) = crate::certificate::verify_functional_sources(db, cx, book, at)? {
@@ -274,18 +284,14 @@ fn source_at<V: Vfs + Clone>(
         .into());
     }
     let roles = fa_journal::account_roles_at(db, book, at)?;
-    let unsupported_account = |account: VId| {
-        roles.holds(account, "intercompany") || roles.holds(account, "intercompany_activity")
-    };
-    if stock.cells.iter().any(|cell| {
-        (cell.debits != 0 || cell.credits != 0) && unsupported_account(cell.key.account)
-    }) || income.cells.iter().any(|cell| {
-        (cell.debits != 0 || cell.credits != 0) && unsupported_account(cell.key.account)
-    }) {
-        return Ok(Err(refused(
-            "a member has gross activity on an intercompany-role account; native cross-book pair endpoints must be authenticated before that activity can be consolidated",
-        )));
-    }
+    let required_accounts: BTreeSet<_> = accounts
+        .iter()
+        .filter(|account| {
+            roles.holds(VId(account.id), "intercompany")
+                || roles.holds(VId(account.id), "intercompany_activity")
+        })
+        .map(|account| account.id)
+        .collect();
     let entries = fa_registers::entries_at(db, book, at)?;
     for (_, entry, _) in &entries {
         if entry.proposal.effective_date <= end
@@ -322,6 +328,22 @@ fn source_at<V: Vfs + Clone>(
         SOURCE_DOMAIN,
         &[&writer.finish().map_err(encoding)?],
     ));
+    let intercompany = match intercompany::prepare(
+        book.book_id,
+        spec.base_unit,
+        period,
+        end,
+        source_digest,
+        &accounts,
+        &required_accounts,
+        &entries,
+        selections,
+        |entry| Ok(fa_registers::entry_period(book, entry)?),
+    )? {
+        Ok(prepared) => prepared,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let source_digest = intercompany.source_digest(source_digest)?;
     Ok(Ok(NativeConsolidationSource {
         snapshot: BookSnapshot {
             book_id: book.book_id,
@@ -356,6 +378,7 @@ fn source_at<V: Vfs + Clone>(
             .collect(),
         units: book.units.clone(),
         posted_history_digest: translation::posted_history_digest(&spec, end, &entries)?,
+        intercompany,
         translation: None,
     }))
 }
@@ -364,9 +387,10 @@ fn single_role(
     roles: &fa_journal::account_role::AccountRoles,
     name: &str,
 ) -> Result<Option<u128>, Refusal> {
-    match roles.accounts_with(name).as_slice() {
-        [] => Ok(None),
-        [account] => Ok(Some(account.0)),
+    let mut accounts = roles.accounts_with(name).into_iter();
+    match (accounts.next(), accounts.next()) {
+        (None, None) => Ok(None),
+        (Some(account), None) => Ok(Some(account.0)),
         _ => Err(refused(format!(
             "native multi-book consolidation requires at most one {name} account"
         ))),
@@ -434,6 +458,10 @@ fn group_at<V: Vfs + Clone>(
         .map(|(id, code)| (code.as_str(), *id))
         .collect();
     let roles = fa_journal::account_roles_at(db, book, at)?;
+    let mut intercompany = match intercompany::bind(selected, &entity_by_code)? {
+        Ok(bound) => bound,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     let mut seen = BTreeSet::new();
     let mut members = Vec::with_capacity(selected.len());
     let mut translation_plans = Vec::new();
@@ -488,17 +516,18 @@ fn group_at<V: Vfs + Clone>(
                     .ok_or(fa_registers::RegisterError::Overflow)?;
             }
         }
-        for row in source.stock.iter().chain(&source.income) {
-            if (row.debits != 0 || row.credits != 0)
-                && destinations.get(&row.account_id).is_some_and(|account| {
-                    roles.holds(VId(*account), "intercompany")
-                        || roles.holds(VId(*account), "intercompany_activity")
-                })
-            {
-                return Ok(Err(refused(
-                    "mapped member activity reaches a group intercompany-role account without authenticated native cross-book pair endpoints",
-                )));
-            }
+        let required_accounts: BTreeSet<_> = destinations
+            .iter()
+            .filter(|(_, destination)| {
+                roles.holds(VId(**destination), "intercompany")
+                    || roles.holds(VId(**destination), "intercompany_activity")
+            })
+            .map(|(source, _)| *source)
+            .collect();
+        if let Err(refusal) = source.intercompany.require_coverage(&required_accounts) {
+            return Ok(Err(refused(format!(
+                "mapped member activity reaches a group intercompany-role account without complete native attribution: {refusal}",
+            ))));
         }
         members.push(BookMemberInput {
             entity_id,
@@ -511,7 +540,10 @@ fn group_at<V: Vfs + Clone>(
             },
             stock: source.stock.clone(),
             income: source.income.clone(),
-            intercompany: Vec::new(),
+            intercompany: intercompany
+                .inputs
+                .remove(&source.book_id())
+                .unwrap_or_default(),
         });
     }
     let entity_vertices: BTreeMap<_, _> = spec
@@ -525,7 +557,10 @@ fn group_at<V: Vfs + Clone>(
         })
         .collect();
     let rea = fa_journal::rea::read_rea_at(db, book, at)?;
-    let investments = roles.accounts_with("investment_in_subsidiary");
+    let investments: Vec<_> = roles
+        .accounts_with("investment_in_subsidiary")
+        .into_iter()
+        .collect();
     let capital: Vec<_> = roles
         .accounts_with("contributed_capital")
         .into_iter()
@@ -699,6 +734,7 @@ fn group_at<V: Vfs + Clone>(
         input_digest,
         run_digest,
         translations,
+        intercompany: intercompany.reports,
         translation_carries,
     }))
 }
@@ -715,20 +751,15 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         period: &str,
         known_at: Option<CommitSeq>,
     ) -> Outcome<NativeConsolidationSource> {
-        let at = match self
-            .prepare_functional_report(cx, principal, capability, known_at, false)
-            .await?
-        {
-            Ok(at) => at,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        let result = self.query(cx, |db, book| source_at(db, cx, book, period, at))?;
-        if let Err(refusal) =
-            self.admit_functional_report(cx, principal, capability, Some(at), false)?
-        {
-            return Ok(Err(refusal));
-        }
-        Ok(result)
+        self.consolidation_source_selected(
+            cx,
+            principal,
+            capability,
+            period,
+            known_at,
+            &NativeConsolidationSelection::default(),
+        )
+        .await
     }
 
     /// Consolidate complete native member sources against this group's

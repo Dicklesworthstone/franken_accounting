@@ -29,7 +29,8 @@ use super::super::multi_book::{
     MemberTranslationResult, TranslationOpening,
 };
 use super::{
-    NativeConsolidationMember, NativeConsolidationSource, NativeMultiBookConsolidation, encoding,
+    NativeConsolidationMember, NativeConsolidationSelection, NativeConsolidationSource,
+    NativeMultiBookConsolidation, encoding,
 };
 use crate::{AsyncBook, BookError, Outcome};
 
@@ -76,6 +77,7 @@ pub struct NativeTranslationCarry {
     units_digest: [u8; 32],
     retained_account: u128,
     posted_history_digest: Oid,
+    intercompany_basis_digest: Option<Oid>,
     capital_basis_digest: Oid,
     retained_functional_credit: i128,
     retained_reporting_credit: i128,
@@ -195,17 +197,18 @@ pub(super) fn posted_history_digest(
 }
 
 #[derive(Clone, Copy)]
-struct Origin {
-    class: EntryClass,
-    date: DateDay,
-    migration: bool,
+pub(super) struct LineageOrigin {
+    pub(super) root: VId,
+    pub(super) class: EntryClass,
+    pub(super) date: DateDay,
+    pub(super) migration: bool,
 }
 
-fn origin(
+pub(super) fn entry_origin(
     start: VId,
     entries: &BTreeMap<VId, (&Entry, CommitSeq)>,
-    cache: &mut BTreeMap<VId, Origin>,
-) -> Result<Origin, BookError> {
+    cache: &mut BTreeMap<VId, LineageOrigin>,
+) -> Result<LineageOrigin, BookError> {
     let mut current = start;
     let mut path = BTreeSet::new();
     let result = loop {
@@ -219,7 +222,8 @@ fn origin(
             .get(&current)
             .ok_or_else(|| corrupt("equity reversal target is missing"))?;
         if entry.proposal.class != EntryClass::REVERSAL {
-            break Origin {
+            break LineageOrigin {
+                root: current,
                 class: entry.proposal.class,
                 date: entry.proposal.effective_date,
                 migration: matches!(&entry.proposal.origin, EntryOrigin::Migration { .. }),
@@ -284,8 +288,9 @@ fn native_basis<V: Vfs + Clone>(
     }
     let at = source.known_at();
     let roles = fa_journal::account_roles_at(db, book, at)?;
-    let retained = match roles.accounts_with("retained_earnings").as_slice() {
-        [only] => *only,
+    let mut retained_accounts = roles.accounts_with("retained_earnings").into_iter();
+    let retained = match (retained_accounts.next(), retained_accounts.next()) {
+        (Some(only), None) => only,
         _ => {
             return Ok(Err(invalid(
                 "native translation requires exactly one retained_earnings account in the member chart",
@@ -361,6 +366,15 @@ fn native_basis<V: Vfs + Clone>(
             if prior.posted_history_digest != opening_history {
                 return Ok(Err(invalid(
                     "posted opening history changed after the prior translation; replay the predecessor from the restated native prefix",
+                )));
+            }
+            if prior.intercompany_basis_digest
+                != source
+                    .intercompany
+                    .association_basis(source.book_id(), opening_day)?
+            {
+                return Ok(Err(invalid(
+                    "historical native intercompany attribution changed after the prior translation; replay the predecessor with the same selected root associations",
                 )));
             }
             (
@@ -443,7 +457,7 @@ fn native_basis<V: Vfs + Clone>(
             if amount == 0 {
                 continue;
             }
-            let original = origin(*vid, &by_id, &mut origins)?;
+            let original = entry_origin(*vid, &by_id, &mut origins)?;
             if original.class == EntryClass::MIGRATION || original.migration {
                 return Ok(Err(invalid(
                     "migrated equity does not establish its original issuance or earnings history; native translation requires authenticated historical equity origins",
@@ -837,6 +851,9 @@ pub(super) fn reports_and_carries(
             units_digest: fa_model::unit::unit_table_digest(&source.units).map_err(encoding)?,
             retained_account: prepared.retained_account,
             posted_history_digest: source.posted_history_digest,
+            intercompany_basis_digest: source
+                .intercompany
+                .association_basis(source.book_id(), source.effective_through())?,
             capital_basis_digest: prepared.capital_basis_digest,
             retained_functional_credit: result.ending_retained_earnings_functional_credit,
             retained_reporting_credit: result.statement.ending_retained_earnings_reporting,
@@ -860,8 +877,7 @@ pub(super) fn reports_and_carries(
 
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     /// Load posted native stock, retained Rate documents and source-derived
-    /// historical equity. Every observation follows current Read authority;
-    /// no numerical opening or historical equity balance is accepted.
+    /// historical equity. No numerical opening balance is accepted.
     pub async fn consolidation_source_with_translation(
         &mut self,
         cx: &PurposeContexts,
@@ -871,6 +887,32 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         known_at: Option<CommitSeq>,
         selected: &NativeCurrentRateSelection,
     ) -> Outcome<NativeConsolidationSource> {
+        self.consolidation_source_selected(
+            cx,
+            principal,
+            capability,
+            period,
+            known_at,
+            &NativeConsolidationSelection {
+                intercompany: Vec::new(),
+                translation: Some(selected.clone()),
+            },
+        )
+        .await
+    }
+
+    /// Load one authenticated native source, composing explicit report pair
+    /// associations with optional retained translation evidence. Read authority
+    /// precedes every observation and is rechecked after document hydration.
+    pub async fn consolidation_source_selected(
+        &mut self,
+        cx: &PurposeContexts,
+        principal: VId,
+        capability: &Capability,
+        period: &str,
+        known_at: Option<CommitSeq>,
+        selection: &NativeConsolidationSelection,
+    ) -> Outcome<NativeConsolidationSource> {
         let at = match self
             .prepare_functional_report(cx, principal, capability, known_at, false)
             .await?
@@ -879,65 +921,76 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Err(refusal) => return Ok(Err(refusal)),
         };
         let prepared = self.query(cx, |db, book| {
-            let source = match super::source_at(db, cx, book, period, at)? {
+            let source = match super::source_at(db, cx, book, period, at, &selection.intercompany)?
+            {
                 Ok(source) => source,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-            let basis = match native_basis(db, book, &source, selected)? {
-                Ok(basis) => basis,
-                Err(refusal) => return Ok(Err(refusal)),
+            let translation = if let Some(selected) = &selection.translation {
+                let basis = match native_basis(db, book, &source, selected)? {
+                    Ok(basis) => basis,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                let commitments = match rate_commitments(db, book, at, selected)? {
+                    Ok(commitments) => commitments,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                Some((basis, commitments))
+            } else {
+                None
             };
-            let commitments = match rate_commitments(db, book, at, selected)? {
-                Ok(commitments) => commitments,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
-            Ok(Ok((source, basis, commitments)))
+            Ok(Ok((source, translation)))
         })?;
-        let (mut source, basis, commitments) = match prepared {
+        let (mut source, translation) = match prepared {
             Ok(prepared) => prepared,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let mut rates = BTreeMap::new();
-        for (oid, commitment) in commitments {
-            let document = match self.read_document_for(cx, capability, &oid).await? {
-                Ok(DocumentRead::Full(document)) => document,
-                Ok(DocumentRead::Redacted(_)) => {
-                    return Ok(Err(Refusal::new(
-                        fa_journal::refusal::code::CAPABILITY,
-                        fa_journal::refusal::exit::SAFETY,
-                        "native translation requires the complete retained Rate document",
-                        "plan §12.4 / §9.6 (governed translation evidence)",
-                        "use current Read authority permitted to disclose each complete selected Rate",
+        if let Some((basis, commitments)) = translation {
+            let selected = selection
+                .translation
+                .as_ref()
+                .ok_or_else(|| corrupt("native translation selection disappeared"))?;
+            let mut rates = BTreeMap::new();
+            for (oid, commitment) in commitments {
+                let document = match self.read_document_for(cx, capability, &oid).await? {
+                    Ok(DocumentRead::Full(document)) => document,
+                    Ok(DocumentRead::Redacted(_)) => {
+                        return Ok(Err(Refusal::new(
+                            fa_journal::refusal::code::CAPABILITY,
+                            fa_journal::refusal::exit::SAFETY,
+                            "native translation requires the complete retained Rate document",
+                            "plan §12.4 / §9.6 (governed translation evidence)",
+                            "use current Read authority permitted to disclose each complete selected Rate",
+                        )));
+                    }
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                if document.book_id != source.book_id()
+                    || document.kind != RATE_DOCUMENT_KIND
+                    || document.mime != crate::fx::FX_RATE_MIME
+                    || document.oid() != oid
+                    || document.doc_commit() != commitment
+                {
+                    return Ok(Err(invalid(
+                        "translation Rate content differs from its selected historical identity",
                     )));
                 }
-                Err(refusal) => return Ok(Err(refusal)),
-            };
-            if document.book_id != source.book_id()
-                || document.kind != RATE_DOCUMENT_KIND
-                || document.mime != crate::fx::FX_RATE_MIME
-                || document.oid() != oid
-                || document.doc_commit() != commitment
-            {
-                return Ok(Err(invalid(
-                    "translation Rate content differs from its selected historical identity",
-                )));
+                let rate = match FxRateDocument::decode(&document.bytes) {
+                    Ok(rate) => rate,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                rates.insert(oid, rate);
             }
-            let rate = match FxRateDocument::decode(&document.bytes) {
-                Ok(rate) => rate,
+            source.translation = Some(match finish_preparation(&source, selected, basis, rates)? {
+                Ok(translation) => translation,
                 Err(refusal) => return Ok(Err(refusal)),
-            };
-            rates.insert(oid, rate);
+            });
         }
-        let translation = match finish_preparation(&source, selected, basis, rates)? {
-            Ok(translation) => translation,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
         if let Err(refusal) =
             self.admit_functional_report(cx, principal, capability, Some(at), false)?
         {
             return Ok(Err(refusal));
         }
-        source.translation = Some(translation);
         Ok(Ok(source))
     }
 }

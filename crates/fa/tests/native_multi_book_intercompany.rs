@@ -1,0 +1,777 @@
+//! Native report-only cross-book pairs, exact source provenance and FX carry.
+#![forbid(unsafe_code)]
+
+use fa::consolidation::native_multi_book::{
+    IntercompanyPairKind, NativeConsolidationMember, NativeConsolidationSelection,
+    NativeConsolidationSource, NativeCurrentRateSelection, NativeIntercompanySelection,
+    NativeMultiBookConsolidation,
+};
+use fa::{Book, BookKeys, Entropy};
+use fa_journal::{
+    AccountSpec, BookSpec, FxRateDocument, FxRatePurpose, FxRateTerms, PostRequest, UnitPolicy,
+};
+use fa_model::{
+    AccountType, EntryClass, EntryOrigin, EntryPayload, EntryRef, EvidenceRef, Id128, LegPayload,
+    Oid, OwnershipPct, RelationshipKind, RelationshipSpec, account_vid, legal_entity_vid,
+};
+use fa_money::{Amount, RoundingLaw, Side, UnitId, UnitRegistry};
+use fa_policy::Capability;
+use fa_statements::Statement;
+use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
+use fgdb_types::{CommitSeq, VId};
+
+const PRINCIPAL: VId = VId(0x7654);
+const JANUARY: &str = "FY2026-P01";
+const FEBRUARY: &str = "FY2026-P02";
+
+fn day(month: u8, date: u8) -> DateDay {
+    DateDay::from_ymd(2026, month, date).unwrap()
+}
+
+fn cap(operations: &[&str]) -> Capability {
+    Capability::embedded(PRINCIPAL, operations).unwrap()
+}
+
+struct Ledger {
+    book: Book,
+    unit: UnitId,
+    evidence: EvidenceRef,
+}
+
+impl Ledger {
+    fn new(seed: u8, currency: &str, entities: &[&str], chart: &[(&str, AccountType)]) -> Self {
+        let unit = UnitRegistry::embedded().unwrap().lookup(currency).unwrap();
+        let id = Id128([seed; 16]);
+        let spec = BookSpec {
+            book_id: id,
+            name: format!("native FX fixture {seed}"),
+            base_unit: unit,
+            calendar: FiscalCalendar::monthly(&format!("calendar-{seed}"), 1, 1).unwrap(),
+            time_zone_policy: None,
+            entities: entities
+                .iter()
+                .map(|code| fa_journal::genesis::LegalEntitySpec {
+                    code: (*code).into(),
+                    name: (*code).into(),
+                    functional_unit: unit,
+                })
+                .collect(),
+            opening_date: None,
+        };
+        let mut book = Book::create_memory(
+            BookKeys::for_development(seed),
+            spec,
+            Entropy::deterministic(u64::from(seed)),
+        )
+        .unwrap();
+        let accounts: Vec<_> = chart
+            .iter()
+            .map(|(code, kind)| AccountSpec {
+                code: (*code).into(),
+                name: (*code).into(),
+                account_type: kind.0,
+                normal_balance: u8::from(matches!(
+                    *kind,
+                    AccountType::LIABILITY | AccountType::EQUITY | AccountType::REVENUE
+                )),
+                is_leaf: true,
+                unit_policy: UnitPolicy::AnyCurrency,
+                parent_code: None,
+                limit: None,
+            })
+            .collect();
+        book.install_chart(
+            &accounts,
+            PRINCIPAL,
+            day(1, 1),
+            b"chart",
+            &cap(&["read", "schema_change"]),
+        )
+        .unwrap()
+        .unwrap();
+        book.create_periods(2026, PRINCIPAL, &cap(&["read", "schema_change"]))
+            .unwrap()
+            .unwrap();
+        for period in [JANUARY, FEBRUARY] {
+            book.transition_period(
+                period,
+                PeriodTransition::Open,
+                PRINCIPAL,
+                1,
+                format!("open-{period}").as_bytes(),
+                &cap(&["close"]),
+            )
+            .unwrap()
+            .unwrap();
+        }
+        let document = book
+            .upload_document(
+                &cap(&["read", "post"]),
+                fa_journal::UploadRequest {
+                    kind: 21,
+                    mime: "text/plain".into(),
+                    bytes: b"fixture subscriptions and operating evidence".to_vec(),
+                    asserted_grade: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        Self {
+            book,
+            unit,
+            evidence: EvidenceRef {
+                document_oid: document.oid,
+                doc_commit: document.doc_commit,
+                role: 1,
+            },
+        }
+    }
+
+    fn role(&mut self, account: &str, role: &str) {
+        self.book
+            .record_account_role(
+                &fa::account_role::AccountRoleSpec {
+                    account: account_vid(self.book.context().book_id, account),
+                    role: role.into(),
+                    assigned: true,
+                },
+                PRINCIPAL,
+                format!("role-{account}-{role}").as_bytes(),
+                &cap(&["read", "schema_change"]),
+            )
+            .unwrap()
+            .unwrap();
+    }
+
+    fn proposal(
+        &mut self,
+        key: &str,
+        at: DateDay,
+        debit: &str,
+        credit: &str,
+        unit: UnitId,
+        amount: i128,
+    ) -> EntryPayload {
+        let id = self.book.context().book_id;
+        let legs = vec![
+            LegPayload::simple(
+                Side::Debit,
+                account_vid(id, debit),
+                Amount::new(unit, amount),
+            ),
+            LegPayload::simple(
+                Side::Credit,
+                account_vid(id, credit),
+                Amount::new(unit, amount),
+            ),
+        ];
+        EntryPayload {
+            schema_minor: fa_model::entry::SCHEMA_MINOR,
+            book_id: id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::ORIGINAL,
+            effective_date: at,
+            document_date: None,
+            description: self.book.seal_text(key).unwrap(),
+            effective_period: None,
+            unit_totals: EntryPayload::fold_unit_totals(&legs).unwrap(),
+            legs,
+            control: None,
+            base_totals: None,
+            idempotency_key: key.as_bytes().to_vec(),
+            origin: EntryOrigin::Intent {
+                intent_oid: self.evidence.document_oid,
+                intent_kind: 1,
+            },
+            principal_ref: PRINCIPAL,
+            session_ref: None,
+            evidence: vec![self.evidence],
+            supersession: Vec::new(),
+            pending: None,
+            external_ids: Vec::new(),
+            extensions: Vec::new(),
+            tags: Vec::new(),
+        }
+    }
+
+    fn commit(&mut self, proposal: EntryPayload) -> EntryRef {
+        self.book
+            .post(PostRequest {
+                proposal,
+                approvals: Vec::new(),
+                capability: cap(&["read", "post"]),
+                plan_certificate: None,
+            })
+            .unwrap()
+            .unwrap()
+            .entry_ref()
+    }
+
+    fn post(&mut self, key: &str, debit: &str, credit: &str, amount: i128) -> EntryRef {
+        let proposal = self.proposal(key, day(1, 15), debit, credit, self.unit, amount);
+        self.commit(proposal)
+    }
+
+    fn rate(&mut self, num: u128, den: u128, at: DateDay, purpose: FxRatePurpose) -> Oid {
+        let usd = self.book.context().units.lookup("USD").unwrap();
+        self.rate_pair(usd, self.unit, num, den, at, purpose)
+    }
+
+    fn rate_pair(
+        &mut self,
+        base: UnitId,
+        quote: UnitId,
+        num: u128,
+        den: u128,
+        at: DateDay,
+        purpose: FxRatePurpose,
+    ) -> Oid {
+        let rate = FxRateDocument::new(
+            FxRateTerms {
+                base_unit: base,
+                quote_unit: quote,
+                rate_num: num,
+                rate_den: den,
+                rounding: RoundingLaw::HalfEven,
+            },
+            at,
+            1,
+            purpose,
+            "native-intercompany-fixture",
+        )
+        .unwrap();
+        self.book
+            .upload_fx_rate(&cap(&["read", "post"]), &rate)
+            .unwrap()
+            .unwrap()
+            .oid
+    }
+
+    fn small_foreign(&mut self, key: &str, debit: &str, credit: &str) -> EntryRef {
+        let foreign = self.book.context().units.lookup("CAD").unwrap();
+        let rate = self.rate_pair(
+            self.unit,
+            foreign,
+            1,
+            3,
+            day(1, 15),
+            FxRatePurpose::SpotClose,
+        );
+        let proposal = self.proposal(key, day(1, 15), debit, credit, foreign, 3);
+        let proposal = self
+            .book
+            .value_fx_proposal(
+                &cap(&["read", "post"]),
+                proposal,
+                fa::FxLawId::SpotClose,
+                &[rate],
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            proposal
+                .legs
+                .iter()
+                .all(|leg| leg.base_amount.unwrap().mantissa == 1)
+        );
+        self.commit(proposal)
+    }
+
+    fn source(
+        &mut self,
+        period: &str,
+        at: Option<CommitSeq>,
+        selection: &NativeConsolidationSelection,
+    ) -> NativeConsolidationSource {
+        self.book
+            .consolidation_source_selected(PRINCIPAL, &cap(&["read"]), period, at, selection)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn refuses(&mut self, period: &str, selection: &NativeConsolidationSelection) -> String {
+        self.book
+            .consolidation_source_selected(PRINCIPAL, &cap(&["read"]), period, None, selection)
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+    }
+}
+
+struct Fixture {
+    group: Ledger,
+    parent: Ledger,
+    subsidiary: Ledger,
+    translation: Option<NativeCurrentRateSelection>,
+}
+
+impl Fixture {
+    fn new(currency: &str, marked: bool) -> Self {
+        let chart = [
+            ("cash", AccountType::ASSET),
+            ("investment", AccountType::ASSET),
+            ("receivable", AccountType::ASSET),
+            ("payable", AccountType::LIABILITY),
+            ("capital", AccountType::EQUITY),
+            ("retained", AccountType::EQUITY),
+            ("cta", AccountType::EQUITY),
+            ("revenue", AccountType::REVENUE),
+            ("expense", AccountType::EXPENSE),
+        ];
+        let mut group = Ledger::new(121, "USD", &["P", "S"], &chart);
+        group.role("investment", "investment_in_subsidiary");
+        group.role("capital", "contributed_capital");
+        let id = group.book.context().book_id;
+        group
+            .book
+            .record_relationship(
+                &RelationshipSpec {
+                    from: legal_entity_vid(id, "P"),
+                    to: legal_entity_vid(id, "S"),
+                    kind: RelationshipKind::Owns {
+                        pct: OwnershipPct::new(1, 1).unwrap(),
+                    },
+                    basis: "equity_voting".into(),
+                    valid_from: day(1, 1),
+                    valid_to: None,
+                },
+                PRINCIPAL,
+                day(1, 1),
+                b"ownership",
+                &cap(&["read", "schema_change"]),
+            )
+            .unwrap()
+            .unwrap();
+        let mut parent = Ledger::new(122, "USD", &[], &chart);
+        let mut subsidiary = Ledger::new(123, currency, &[], &chart);
+        if marked {
+            parent.role("receivable", "intercompany");
+            subsidiary.role("payable", "intercompany");
+            group.role("receivable", "intercompany");
+            group.role("payable", "intercompany");
+        }
+        parent.post("parent-capital", "cash", "capital", 100_000);
+        parent.post(
+            "investment",
+            "investment",
+            "cash",
+            if currency == "USD" { 50_000 } else { 35_000 },
+        );
+        subsidiary.post("subsidiary-capital", "cash", "capital", 50_000);
+        let translation = if currency == "USD" {
+            None
+        } else {
+            subsidiary.role("capital", "contributed_capital");
+            subsidiary.role("retained", "retained_earnings");
+            let historical = subsidiary.rate(7, 10, day(1, 15), FxRatePurpose::SpotClose);
+            let closing = subsidiary.rate(3, 4, day(1, 31), FxRatePurpose::PeriodClose);
+            let average = subsidiary.rate(18, 25, day(1, 31), FxRatePurpose::PeriodAverage);
+            Some(NativeCurrentRateSelection {
+                reporting_unit: group.unit,
+                cta_account: "cta".into(),
+                closing_rate: closing,
+                average_rate: average,
+                historical_rates: vec![historical],
+                opening: None,
+            })
+        };
+        Self {
+            group,
+            parent,
+            subsidiary,
+            translation,
+        }
+    }
+
+    fn pair(
+        &self,
+        key: &str,
+        left: EntryRef,
+        left_leg: u16,
+        right: EntryRef,
+        right_leg: u16,
+    ) -> [NativeIntercompanySelection; 2] {
+        [
+            NativeIntercompanySelection {
+                pair_key: key.into(),
+                entry: left,
+                leg_ordinal: left_leg,
+                counterparty_book: self.subsidiary.book.context().book_id,
+                counterparty_entry: right,
+                counterparty_leg_ordinal: right_leg,
+            },
+            NativeIntercompanySelection {
+                pair_key: key.into(),
+                entry: right,
+                leg_ordinal: right_leg,
+                counterparty_book: self.parent.book.context().book_id,
+                counterparty_entry: left,
+                counterparty_leg_ordinal: left_leg,
+            },
+        ]
+    }
+
+    fn selections(
+        &self,
+        pairs: &[[NativeIntercompanySelection; 2]],
+    ) -> [NativeConsolidationSelection; 2] {
+        [
+            NativeConsolidationSelection {
+                intercompany: pairs.iter().map(|pair| pair[0].clone()).collect(),
+                translation: None,
+            },
+            NativeConsolidationSelection {
+                intercompany: pairs.iter().map(|pair| pair[1].clone()).collect(),
+                translation: self.translation.clone(),
+            },
+        ]
+    }
+
+    fn members(
+        &mut self,
+        period: &str,
+        selections: &[NativeConsolidationSelection; 2],
+        prefixes: [Option<CommitSeq>; 2],
+    ) -> Vec<NativeConsolidationMember> {
+        let mapping = || {
+            [
+                "cash",
+                "investment",
+                "receivable",
+                "payable",
+                "capital",
+                "retained",
+                "cta",
+                "revenue",
+                "expense",
+            ]
+            .into_iter()
+            .map(|code| (code.into(), code.into()))
+            .collect()
+        };
+        vec![
+            NativeConsolidationMember {
+                entity_code: "P".into(),
+                source: self.parent.source(period, prefixes[0], &selections[0]),
+                mapping_version: 1,
+                account_mapping: mapping(),
+            },
+            NativeConsolidationMember {
+                entity_code: "S".into(),
+                source: self.subsidiary.source(period, prefixes[1], &selections[1]),
+                mapping_version: 1,
+                account_mapping: mapping(),
+            },
+        ]
+    }
+
+    fn run(
+        &mut self,
+        period: &str,
+        members: &[NativeConsolidationMember],
+    ) -> NativeMultiBookConsolidation {
+        self.group
+            .book
+            .consolidate_member_books(PRINCIPAL, &cap(&["read"]), period, None, members)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn refuses_group(&mut self, members: &[NativeConsolidationMember]) -> String {
+        self.group
+            .book
+            .consolidate_member_books(PRINCIPAL, &cap(&["read"]), JANUARY, None, members)
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+    }
+}
+
+fn value(statement: &Statement, code: &str) -> i128 {
+    statement
+        .lines
+        .iter()
+        .find(|line| line.code == code)
+        .unwrap()
+        .amounts[0]
+}
+
+#[test]
+fn native_foreign_pairs_translate_stock_and_activity_at_their_registered_rates() {
+    let mut fixture = Fixture::new("CAD", true);
+    let parent_loan = fixture.parent.post("loan", "receivable", "cash", 15_000);
+    let subsidiary_loan = fixture.subsidiary.post("loan", "cash", "payable", 20_000);
+    let parent_fee = fixture.parent.post("fee", "cash", "revenue", 7_200);
+    let subsidiary_fee = fixture.subsidiary.post("fee", "expense", "cash", 10_000);
+    fixture
+        .parent
+        .post("external-sale", "cash", "revenue", 7_000);
+    fixture
+        .subsidiary
+        .post("external-sale", "cash", "revenue", 10_000);
+    fixture
+        .subsidiary
+        .post("external-cost", "expense", "cash", 4_000);
+    let selections = fixture.selections(&[
+        fixture.pair("loan", parent_loan, 0, subsidiary_loan, 1),
+        fixture.pair("fee", parent_fee, 1, subsidiary_fee, 0),
+    ]);
+    let members = fixture.members(JANUARY, &selections, [None, None]);
+    let heads = [
+        fixture.group.book.head().unwrap(),
+        fixture.parent.book.head().unwrap(),
+        fixture.subsidiary.book.head().unwrap(),
+    ];
+    let report = fixture.run(JANUARY, &members);
+    assert_eq!(value(&report.group.run.balance_sheet, "assets"), 113_700);
+    assert_eq!(
+        value(&report.group.run.balance_sheet, "total_equity"),
+        113_700
+    );
+    assert_eq!(value(&report.group.run.income_statement, "revenue"), 14_200);
+    assert_eq!(value(&report.group.run.income_statement, "expense"), 2_880);
+    assert_eq!(
+        value(&report.group.run.income_statement, "net_income"),
+        11_320
+    );
+    assert_eq!(
+        report.translations[0]
+            .result
+            .statement
+            .cta_schedule
+            .ending_cumulative_cta_credit,
+        2_380
+    );
+    assert_eq!(report.intercompany.len(), 2);
+    let loan = report
+        .intercompany
+        .iter()
+        .find(|pair| pair.pair_key == "loan")
+        .unwrap();
+    assert_eq!(loan.kind, IntercompanyPairKind::ReciprocalReceivablePayable);
+    assert_eq!(loan.left.entry, parent_loan);
+    assert_eq!(
+        (loan.left.stock_net, loan.left.income_net),
+        (15_000, 15_000)
+    );
+    assert_eq!(loan.right.entry, subsidiary_loan);
+    assert_eq!(
+        (loan.right.stock_net, loan.right.income_net),
+        (-20_000, -20_000)
+    );
+    assert_eq!(loan.right.functional_unit, fixture.subsidiary.unit);
+    let fee = report
+        .intercompany
+        .iter()
+        .find(|pair| pair.pair_key == "fee")
+        .unwrap();
+    assert_eq!(fee.kind, IntercompanyPairKind::ReciprocalRevenueExpense);
+    assert_eq!(fee.left.account_code, "revenue");
+    assert_eq!((fee.left.stock_net, fee.right.stock_net), (-7_200, 10_000));
+    assert!(
+        report
+            .group
+            .run
+            .eliminations
+            .iter()
+            .all(|entry| entry.is_balanced())
+    );
+    assert_eq!(
+        heads,
+        [
+            fixture.group.book.head().unwrap(),
+            fixture.parent.book.head().unwrap(),
+            fixture.subsidiary.book.head().unwrap(),
+        ]
+    );
+    let mut reordered = selections.clone();
+    for selection in &mut reordered {
+        selection.intercompany.reverse();
+    }
+    let mut replay = fixture.members(JANUARY, &reordered, [Some(heads[1]), Some(heads[2])]);
+    replay.reverse();
+    assert_eq!(fixture.run(JANUARY, &replay), report);
+}
+
+#[test]
+fn foreign_opening_carry_binds_historical_pair_associations_and_allows_unchanged_continuation() {
+    let mut fixture = Fixture::new("CAD", false);
+    let left = fixture.parent.post("loan", "receivable", "cash", 15_000);
+    let right = fixture.subsidiary.post("loan", "cash", "payable", 20_000);
+    let pair = fixture.pair("loan", left, 0, right, 1);
+    let selections = fixture.selections(&[pair]);
+    let members = fixture.members(JANUARY, &selections, [None, None]);
+    let january = fixture.run(JANUARY, &members);
+    assert_eq!(value(&january.group.run.balance_sheet, "assets"), 102_500);
+    let carry = january
+        .translation_carry(fixture.subsidiary.book.context().book_id)
+        .unwrap();
+    let closing = fixture
+        .subsidiary
+        .rate(3, 4, day(2, 28), FxRatePurpose::PeriodClose);
+    let average = fixture
+        .subsidiary
+        .rate(3, 4, day(2, 28), FxRatePurpose::PeriodAverage);
+    let mut february = selections.clone();
+    let translation = february[1].translation.as_mut().unwrap();
+    translation.closing_rate = closing;
+    translation.average_rate = average;
+    translation.opening = Some(carry);
+    let mut renamed = february[1].clone();
+    renamed.intercompany[0].pair_key = "same-amount-new-association".into();
+    assert!(
+        fixture
+            .subsidiary
+            .refuses(FEBRUARY, &renamed)
+            .contains("intercompany attribution changed")
+    );
+    let mut omitted = february[1].clone();
+    omitted.intercompany.clear();
+    assert!(
+        fixture
+            .subsidiary
+            .refuses(FEBRUARY, &omitted)
+            .contains("intercompany attribution changed")
+    );
+    let mut different_peer = february[1].clone();
+    different_peer.intercompany[0]
+        .counterparty_entry
+        .entry_digest[0] ^= 1;
+    assert!(
+        fixture
+            .subsidiary
+            .refuses(FEBRUARY, &different_peer)
+            .contains("intercompany attribution changed")
+    );
+    let members = fixture.members(FEBRUARY, &february, [None, None]);
+    let report = fixture.run(FEBRUARY, &members);
+    assert_eq!(value(&report.group.run.balance_sheet, "assets"), 102_500);
+    assert_eq!(value(&report.group.run.income_statement, "net_income"), 0);
+    assert_eq!(report.intercompany[0].left.income_net, 0);
+    assert_eq!(report.intercompany[0].right.income_net, 0);
+    assert_eq!(
+        report.translations[0]
+            .result
+            .statement
+            .cta_schedule
+            .ending_cumulative_cta_credit,
+        2_500
+    );
+    assert!(
+        report
+            .translation_carry(fixture.subsidiary.book.context().book_id)
+            .is_some()
+    );
+}
+
+#[test]
+fn gross_native_coverage_rejects_omitted_roots_even_when_the_account_nets_to_zero() {
+    let mut fixture = Fixture::new("USD", false);
+    let original = fixture
+        .parent
+        .book
+        .consolidation_source(PRINCIPAL, &cap(&["read"]), JANUARY, None)
+        .unwrap()
+        .unwrap();
+    let selected = fixture
+        .parent
+        .source(JANUARY, None, &NativeConsolidationSelection::default());
+    assert_eq!(selected.source_digest(), original.source_digest());
+    let left = fixture
+        .parent
+        .small_foreign("tiny-loan", "receivable", "cash");
+    let right = fixture
+        .subsidiary
+        .small_foreign("tiny-loan", "cash", "payable");
+    let selections = fixture.selections(&[fixture.pair("tiny", left, 0, right, 1)]);
+    let unselected = fixture.selections(&[]);
+    let incomplete = fixture.members(JANUARY, &unselected, [None, None]);
+    fixture.group.role("receivable", "intercompany");
+    assert!(
+        fixture
+            .refuses_group(&incomplete)
+            .contains("group intercompany-role")
+    );
+    fixture.parent.role("receivable", "intercompany");
+    assert!(
+        fixture
+            .parent
+            .refuses(JANUARY, &unselected[0])
+            .contains("unselected gross native")
+    );
+    let members = fixture.members(JANUARY, &selections, [None, None]);
+    let report = fixture.run(JANUARY, &members);
+    assert_eq!(value(&report.group.run.balance_sheet, "assets"), 100_000);
+    assert_eq!(report.intercompany.len(), 1);
+    assert_eq!(
+        (
+            report.intercompany[0].left.stock_net,
+            report.intercompany[0].right.stock_net
+        ),
+        (1, -1)
+    );
+    let before = fixture.parent.book.head().unwrap();
+    fixture
+        .parent
+        .small_foreign("another-root", "cash", "receivable");
+    assert!(
+        fixture
+            .parent
+            .refuses(JANUARY, &selections[0])
+            .contains("unselected gross native")
+    );
+    let pinned = fixture.parent.source(JANUARY, Some(before), &selections[0]);
+    assert_eq!(pinned.source_digest(), members[0].source.source_digest());
+    let denied = fixture
+        .parent
+        .book
+        .consolidation_source_selected(
+            PRINCIPAL,
+            &cap(&["post"]),
+            "not-a-period",
+            None,
+            &NativeConsolidationSelection::default(),
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_ne!(denied.code, fa::consolidation::CONSOLIDATION_REFUSED);
+}
+
+#[test]
+fn equal_valued_repairing_changes_provenance_and_unknown_group_entities_refuse_normally() {
+    let mut fixture = Fixture::new("USD", true);
+    let p1 = fixture.parent.post("loan-1", "receivable", "cash", 10_000);
+    let p2 = fixture.parent.post("loan-2", "receivable", "cash", 10_000);
+    let s1 = fixture.subsidiary.post("loan-1", "cash", "payable", 10_000);
+    let s2 = fixture.subsidiary.post("loan-2", "cash", "payable", 10_000);
+    let original = fixture.selections(&[
+        fixture.pair("first", p1, 0, s1, 1),
+        fixture.pair("second", p2, 0, s2, 1),
+    ]);
+    let reassociated = fixture.selections(&[
+        fixture.pair("first", p1, 0, s2, 1),
+        fixture.pair("second", p2, 0, s1, 1),
+    ]);
+    let members = fixture.members(JANUARY, &original, [None, None]);
+    let first = fixture.run(JANUARY, &members);
+    let other_members = fixture.members(JANUARY, &reassociated, [None, None]);
+    let second = fixture.run(JANUARY, &other_members);
+    assert_eq!(first.group, second.group);
+    assert_ne!(first.input_digest, second.input_digest);
+    assert_ne!(first.run_digest, second.run_digest);
+    assert_ne!(
+        members[0].source.source_digest(),
+        other_members[0].source.source_digest()
+    );
+    assert_ne!(
+        first.intercompany[0].left.source_digest,
+        second.intercompany[0].left.source_digest
+    );
+    let mut unknown = members.clone();
+    unknown[1].entity_code = "not-a-group-entity".into();
+    assert!(
+        fixture
+            .refuses_group(&unknown)
+            .contains("unknown group entity")
+    );
+}
