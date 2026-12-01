@@ -36,7 +36,19 @@ class ProofLabContractTests(unittest.TestCase):
     def test_balance_accepts_one_account_unit_and_optional_date(self):
         s=proof_lab.select({"kind":"balance","state":"latest","account":"1000","unit":"USD","as_of":"2026-09-30"},DashboardError)
         self.assertEqual(s["argv"],["proof","balance","--state","latest","--account","1000","--unit","USD","--as-of","2026-09-30"])
-        with self.assertRaises(DashboardError): proof_lab.select({"kind":"balance","account":"1000,2000","unit":"USD"},DashboardError)
+        leap=proof_lab.select({"kind":"balance","state":"latest","account":"1000","unit":"USD","as_of":"2024-02-29"},DashboardError)
+        self.assertEqual(leap["argv"][-2:],["--as-of","2024-02-29"])
+        for bad in [
+            {"kind":"balance","account":"1000,2000","unit":"USD"},
+            {"kind":"balance","account":"1000\x7f","unit":"USD"},
+            {"kind":"balance","account":"1000","unit":"USD EUR"},
+            {"kind":"balance","account":"1000","unit":"USD\x7f"},
+            {"kind":"balance","account":"1000","unit":"USD","as_of":"2026-02-31"},
+            {"kind":"balance","account":"1000","unit":"USD","as_of":"2026-13-01"},
+            {"kind":"balance","account":"1000","unit":"USD","as_of":"0000-01-01"},
+        ]:
+            with self.subTest(bad=bad),self.assertRaises(DashboardError):
+                proof_lab.select(bad,DashboardError)
 
     def test_checkpoint_chain_uses_native_verifier_without_writes(self):
         source=FakeLive();result=proof_lab.dispatch(source,"/api/checkpoints",{},DashboardError)

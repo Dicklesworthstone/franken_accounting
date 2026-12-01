@@ -1,6 +1,7 @@
 """Read-only checkpoint-chain and portable-proof adapter for the local dashboard."""
 from __future__ import annotations
 
+from datetime import date
 import re
 from typing import Any
 
@@ -24,8 +25,11 @@ def _state(value: str | None, error: type[Exception]) -> str:
 
 
 def _operand(value: str | None, name: str, error: type[Exception]) -> str:
-    if not value or len(value) > 128 or value.startswith("-") or "," in value or any(ord(c) < 32 for c in value):
+    if (not value or len(value) > 128 or value.startswith("-") or "," in value
+            or any(ord(c) < 32 or ord(c) == 127 for c in value)):
         raise error(f"Select one explicit {name}.", 400)
+    if name == "unit" and any(c.isspace() for c in value):
+        raise error("Select one native unit code.", 400)
     return value
 
 
@@ -54,6 +58,10 @@ def select(params: dict[str, str], error: type[Exception]) -> dict[str, Any]:
             value = params["as_of"]
             if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
                 raise error("as_of must be YYYY-MM-DD.", 400)
+            try:
+                date.fromisoformat(value)
+            except ValueError as cause:
+                raise error("as_of is not a valid civil date.", 400) from cause
             argv += ["--as-of", value]
     if set(params) - allowed:
         raise error("Parameters not used by this proof kind are not accepted.", 400)

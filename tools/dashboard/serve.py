@@ -63,7 +63,7 @@ class DashboardError(Exception):
 
 def text(value: str | None, name: str) -> str:
     # argv, never a shell; still reject option-shaped operands and control chars.
-    if not value or len(value) > 128 or value.startswith("-") or any(ord(c) < 32 for c in value):
+    if not value or len(value) > 128 or value.startswith("-") or any(ord(c) < 32 or ord(c) == 127 for c in value):
         raise DashboardError(f"Invalid {name}.", 400)
     return value
 
@@ -220,8 +220,9 @@ class NativeSource:
         answer = matches[0]
         coordinate = answer.get("coordinate")
         book_id = answer.get("book")
+        at = coordinate.get("known_at") if isinstance(coordinate, dict) else None
         if not isinstance(coordinate, dict) or coordinate.get("branch") != "trunk" or \
-                isinstance(coordinate.get("known_at"), bool) or not isinstance(coordinate.get("known_at"), int):
+                isinstance(at, bool) or not isinstance(at, int) or not 0 <= at < 2**64:
             raise DashboardError("Native replay did not identify an exact trunk coordinate.")
         if not isinstance(book_id, str) or not re.fullmatch(r"[0-9a-f]{32}", book_id):
             raise DashboardError("Native replay did not identify its book.")
@@ -234,7 +235,8 @@ class NativeSource:
     def pin(event: dict[str, Any], known_at: str) -> str:
         coordinate = event["coordinate"]["known_at"]
         declared = event["data"].get("known_at", coordinate)
-        if declared != coordinate or (known_at != "HEAD" and str(coordinate) != known_at):
+        if type(coordinate) is not int or type(declared) is not int or \
+                declared != coordinate or (known_at != "HEAD" and str(coordinate) != known_at):
             raise DashboardError("Native report coordinates disagree; refusing a mixed snapshot.", 409)
         return str(coordinate)
 
@@ -338,9 +340,12 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get_all("Origin", [])
         if origin and origin != [self.server.origin]:
             raise DashboardError("Cross-origin requests are not allowed.", 403)
-        if self.headers.get("Sec-Fetch-Site") not in (None, "none", "same-origin"):
+        fetch_sites = self.headers.get_all("Sec-Fetch-Site", [])
+        if len(fetch_sites) > 1 or any(site not in ("none", "same-origin") for site in fetch_sites):
             raise DashboardError("Cross-site requests are not allowed.", 403)
-        if self.headers.get("Transfer-Encoding") or self.headers.get("Content-Length", "0") != "0":
+        content_lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get_all("Transfer-Encoding", []) or len(content_lengths) > 1 or \
+                any(value != "0" for value in content_lengths):
             raise DashboardError("Requests must not contain a body.", 400)
         if len(self.path) > 2048:
             raise DashboardError("Request target is too long.", 414)

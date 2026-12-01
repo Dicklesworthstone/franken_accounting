@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve import DashboardError, DashboardServer, NativeSource, exact_transport, run_bounded, sequence
+from serve import DashboardError, DashboardServer, NativeSource, exact_transport, run_bounded, sequence, text
 from demo import DemoSource
 
 
@@ -100,6 +100,36 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(sequence(str(2**64-1)), str(2**64-1))
         self.assertEqual(sequence("HEAD"), "HEAD")
 
+    def test_call_one_of_rejects_out_of_range_known_at(self):
+        base = self.demo.overview("FY2026-P09", "HEAD")["stock"]
+        for bad in (-1, 2**64, True):
+            mutated = copy.deepcopy(base)
+            mutated["coordinate"]["known_at"] = bad
+            with self.subTest(known_at=bad), patch("serve.run_bounded", return_value=self.output(mutated)):
+                with self.assertRaises(DashboardError):
+                    self.source.call_one_of(["replay", "C:" + "a" * 64], ("trial_balance",))
+        for good in (0, 2**64 - 1):
+            mutated = copy.deepcopy(base)
+            mutated["coordinate"]["known_at"] = good
+            with self.subTest(known_at=good), patch("serve.run_bounded", return_value=self.output(mutated)):
+                event = self.source.call_one_of(["replay", "C:" + "a" * 64], ("trial_balance",))
+                self.assertEqual(event["coordinate"]["known_at"], good)
+
+    def test_pin_rejects_boolean_known_at(self):
+        for coord, declared in ((1, True), (0, False), (True, 1), (False, 0)):
+            event = {"coordinate": {"known_at": coord}, "data": {"known_at": declared}}
+            with self.subTest(coord=coord, declared=declared), self.assertRaises(DashboardError) as caught:
+                NativeSource.pin(event, "HEAD")
+            self.assertEqual(caught.exception.status, 409)
+        self.assertEqual(NativeSource.pin({"coordinate": {"known_at": 1}, "data": {"known_at": 1}}, "1"), "1")
+        self.assertEqual(NativeSource.pin({"coordinate": {"known_at": 0}, "data": {"known_at": 0}}, "HEAD"), "0")
+
+    def test_text_rejects_del_control_character(self):
+        with self.assertRaises(DashboardError) as caught:
+            text("FY2026\x7f", "period")
+        self.assertEqual(caught.exception.status, 400)
+        self.assertEqual(text("FY2026-P09", "period"), "FY2026-P09")
+
     def test_native_process_captures_stdout_and_stderr_separately(self):
         code, out, err = run_bounded([sys.executable, "-c", "import sys;print('data');print('diagnostic',file=sys.stderr)"], 2)
         self.assertEqual((code, out, err), (0, b"data\n", b"diagnostic\n"))
@@ -156,6 +186,40 @@ class HttpTests(unittest.TestCase):
             with self.subTest(headers=headers):
                 self.assertEqual(self.request("/api/bootstrap", headers=headers)[0], 403)
         self.assertEqual(self.request("/api/bootstrap", headers={"Origin": self.server.origin})[0], 200)
+
+    def raw_headers_request(self, path, header_pairs):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
+        connection.putrequest("GET", path)
+        connection.putheader("Authorization", "Bearer " + self.server.token)
+        for name, value in header_pairs:
+            connection.putheader(name, value)
+        connection.endheaders()
+        response = connection.getresponse()
+        body = response.read()
+        status = response.status
+        connection.close()
+        return status, body
+
+    def test_duplicate_fetch_site_and_body_headers_are_refused(self):
+        status, _ = self.raw_headers_request("/api/bootstrap", [
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Sec-Fetch-Site", "cross-site"),
+        ])
+        self.assertEqual(status, 403)
+        for pairs in [
+            [("Content-Length", "0"), ("Content-Length", "5")],
+            [("Content-Length", "0"), ("Content-Length", "0")],
+            [("Transfer-Encoding", "")],
+            [("Transfer-Encoding", ""), ("Transfer-Encoding", "chunked")],
+        ]:
+            with self.subTest(pairs=pairs):
+                status, _ = self.raw_headers_request("/api/bootstrap", pairs)
+                self.assertEqual(status, 400)
+        status, _ = self.raw_headers_request("/api/bootstrap", [
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Content-Length", "0"),
+        ])
+        self.assertEqual(status, 200)
 
     def test_no_write_or_arbitrary_command_surface(self):
         for method in ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"]:
