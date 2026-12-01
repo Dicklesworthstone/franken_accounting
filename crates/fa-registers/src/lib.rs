@@ -202,6 +202,11 @@ pub enum RegisterError {
     Overflow,
     /// A registered cell overflowed; retain its exact source and scope.
     Capacity(Box<RegisterCapacity>),
+    /// Retained holds exceed the registered count a period snapshot can carry.
+    PendingHoldLimit {
+        period: String,
+        count: usize,
+    },
     InvalidSelection(String),
     Encoding(fa_model::EncodeError),
     /// A caller supplied an old or modified projection instead of the current fold.
@@ -218,6 +223,11 @@ impl fmt::Display for RegisterError {
             Self::Write(e) => write!(f, "substrate write: {e:?}"),
             Self::Overflow => write!(f, "a register sum overflowed"),
             Self::Capacity(diagnosis) => write!(f, "{diagnosis}"),
+            Self::PendingHoldLimit { period, count } => write!(
+                f,
+                "period `{period}` has {count} unresolved holds and its register snapshot can carry at most {}. Resolve holds in that period down to the limit, then retry register maintenance",
+                fa_model::limits::MAX_BATCH_ENTRIES
+            ),
             Self::InvalidSelection(e) => write!(f, "invalid report selection: {e}"),
             Self::Encoding(e) => write!(f, "register encoding: {e}"),
             Self::StaleFold => write!(
@@ -303,6 +313,17 @@ impl Fold {
     #[must_use]
     pub fn pending_holds(&self) -> &BTreeMap<(CommitSeq, VId), [u8; 32]> {
         &self.pending_holds
+    }
+
+    fn check_pending_hold_limit(&self) -> Result<(), RegisterError> {
+        let count = self.pending_holds.len();
+        if count > fa_model::limits::MAX_BATCH_ENTRIES {
+            return Err(RegisterError::PendingHoldLimit {
+                period: self.period.clone(),
+                count,
+            });
+        }
+        Ok(())
     }
 }
 

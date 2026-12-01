@@ -221,9 +221,9 @@ fn read_cells(reader: &mut Reader<'_>, period: &str) -> Result<Vec<Cell>, fa_mod
 }
 
 fn validate_fold(through: CommitSeq, fold: &Fold) -> Result<u64, RegisterError> {
+    fold.check_pending_hold_limit()?;
     if fold.cells.len() > MAX_REGISTER_CHECKPOINT_CELLS
         || fold.pending.len() > MAX_REGISTER_CHECKPOINT_CELLS
-        || fold.pending_holds.len() > MAX_BATCH_ENTRIES
     {
         return Err(drift("complete state exceeds its registered count bounds"));
     }
