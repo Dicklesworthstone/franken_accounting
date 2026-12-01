@@ -8694,3 +8694,1000 @@ fn snapshot_read_single_pass_matches_independent_projections_and_preserves_diges
     .expect("open_items_as_of");
     assert_eq!(snap_a.open_items_as_of, Some(expected_open_items));
 }
+
+/// Independent `fa_reference::lantern::Row` projection of a `fa_gen` corpus,
+/// indexed by the exact commit order (`!post_after_soft_close` then
+/// `post_after_soft_close`) used by `corpus_snapshot`.
+struct CorpusOracleModel {
+    rows: Vec<naive::Row>,
+    rows_through_cutoff: Vec<naive::Row>,
+    vid_to_ordinal: BTreeMap<VId, usize>,
+    ordinal_to_vid: Vec<VId>,
+    vid_to_code: BTreeMap<VId, String>,
+    asset_codes: BTreeSet<String>,
+    usd: UnitId,
+}
+
+fn build_corpus_oracle_model(
+    corpus: &fa_gen::GeneratedCorpus,
+    book: &BookContext,
+    posted_vids: &[VId],
+) -> CorpusOracleModel {
+    let usd = book.units.lookup("USD").expect("USD registered");
+    let closed_periods: BTreeSet<&str> = corpus
+        .transitions
+        .iter()
+        .filter(|t| {
+            matches!(
+                t.transition,
+                PeriodTransition::SoftClose | PeriodTransition::Close | PeriodTransition::Lock
+            )
+        })
+        .map(|t| t.period_code.as_str())
+        .collect();
+    let normal_period = |date: DateDay| {
+        book.calendar
+            .periods_for_year(date.year())
+            .expect("calendar year")
+            .into_iter()
+            .find(|p| p.contains(date) && p.kind == PeriodKind::Normal)
+            .expect("normal period for effective date")
+    };
+
+    let mut posting_order: Vec<usize> = Vec::with_capacity(corpus.entries.len());
+    for (idx, ge) in corpus.entries.iter().enumerate() {
+        if !ge.post_after_soft_close {
+            posting_order.push(idx);
+        }
+    }
+    for (idx, ge) in corpus.entries.iter().enumerate() {
+        if ge.post_after_soft_close {
+            posting_order.push(idx);
+        }
+    }
+
+    let mut rows = Vec::with_capacity(posting_order.len());
+    let mut vid_to_ordinal = BTreeMap::new();
+    let mut ordinal_to_vid = Vec::with_capacity(posting_order.len());
+    for (ordinal, corpus_idx) in posting_order.into_iter().enumerate() {
+        let ge = &corpus.entries[corpus_idx];
+        let vid = posted_vids[corpus_idx];
+        vid_to_ordinal.insert(vid, ordinal);
+        ordinal_to_vid.push(vid);
+        let period = normal_period(ge.effective_date);
+        let (preparer, approvers) = if ge.self_approve {
+            (
+                "preparer@legacy.example".to_string(),
+                vec!["preparer@legacy.example".to_string()],
+            )
+        } else {
+            (
+                "P7".to_string(),
+                if ge.review {
+                    vec!["P8".to_string()]
+                } else {
+                    Vec::new()
+                },
+            )
+        };
+        let recorded_after_close =
+            ge.post_after_soft_close && closed_periods.contains(period.code.as_str());
+        rows.push(naive::Row {
+            index: ordinal,
+            date: ge.effective_date,
+            document_date: ge.document_date,
+            period: period.code,
+            period_start: Some(period.start),
+            period_end: period.end,
+            legs: ge
+                .legs
+                .iter()
+                .map(|l| naive::Leg {
+                    account: l.account_code.clone(),
+                    debit: l.side == Side::Debit,
+                    unit: usd.0,
+                    scale: 2,
+                    mantissa: l.cents,
+                })
+                .collect(),
+            preparer,
+            approvers,
+            description_chars: Some(ge.description.chars().count()),
+            external_ids: ge.external_ids.clone(),
+            recorded_after_close,
+            reverses: None,
+            replaces: None,
+        });
+    }
+    let rows_through_cutoff = rows
+        .iter()
+        .filter(|r| r.date <= corpus.snapshot_cutoff)
+        .cloned()
+        .collect();
+    let vid_to_code = corpus
+        .accounts
+        .iter()
+        .map(|a| (account_vid(book.book_id, &a.code), a.code.clone()))
+        .collect();
+    let asset_codes = corpus
+        .accounts
+        .iter()
+        .filter(|a| a.account_type == AccountType::ASSET.0)
+        .map(|a| a.code.clone())
+        .collect();
+
+    CorpusOracleModel {
+        rows,
+        rows_through_cutoff,
+        vid_to_ordinal,
+        ordinal_to_vid,
+        vid_to_code,
+        asset_codes,
+        usd,
+    }
+}
+
+fn assert_cites_resolve_in_snapshot(snapshot: &Snapshot, run: &ProcedureRun, label: &str) {
+    let entry_vids: BTreeSet<VId> = snapshot.entries.iter().map(|e| e.vid).collect();
+    for f in &run.findings {
+        for c in &f.cites {
+            match c {
+                Cite::Entry(vid) => assert!(
+                    entry_vids.contains(vid),
+                    "{label}/{}: unresolved entry citation {vid:?}",
+                    run.procedure
+                ),
+                Cite::Leg { entry, ordinal } => {
+                    let found = snapshot
+                        .entries
+                        .iter()
+                        .find(|e| e.vid == *entry)
+                        .is_some_and(|e| usize::from(*ordinal) < e.entry.proposal.legs.len());
+                    assert!(
+                        found,
+                        "{label}/{}: unresolved leg citation ({entry:?}, {ordinal})",
+                        run.procedure
+                    );
+                }
+                Cite::Account(vid) => assert!(
+                    snapshot.accounts.contains_key(vid),
+                    "{label}/{}: unresolved account citation {vid:?}",
+                    run.procedure
+                ),
+                Cite::Period(code) => assert!(
+                    snapshot.periods.contains_key(code),
+                    "{label}/{}: unresolved period citation {code}",
+                    run.procedure
+                ),
+                Cite::Document(oid) => assert!(
+                    snapshot.documents.contains_key(oid),
+                    "{label}/{}: unresolved document citation {oid:?}",
+                    run.procedure
+                ),
+                Cite::Attestation(vid) => assert!(
+                    snapshot.attestations.contains_key(vid),
+                    "{label}/{}: unresolved attestation citation {vid:?}",
+                    run.procedure
+                ),
+                Cite::Principal(_) | Cite::Approval(_) => {}
+            }
+        }
+    }
+}
+
+/// Multi-seed differential verification of Lantern procedures against
+/// `fa_reference::lantern` across every `fa_gen::ScenarioKind` (bead `fa-2ihd`,
+/// plan §16.4: "findings for procedures with naive reference forms").
+///
+/// Exercises seeds `1..=8` across all 7 scenarios (56 generated books).
+#[test]
+fn multi_seed_generated_corpora_agree_with_reference_lantern_oracles() {
+    use fa_gen::{GenConfig, ScenarioKind, generate};
+    use fa_lantern::MAX_CITES;
+    use fa_lantern::digits::{
+        BENFORD_FIRST_TWO_1E9, BENFORD_SECOND_1E9, FirstTwoDigits, SecondDigit,
+    };
+    use fa_lantern::jet::UnusualAccounts;
+
+    const SEED_COUNT: u64 = 8;
+    let seed_count = SEED_COUNT;
+
+    let mut non_empty_hits: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut traced_corpora = 0usize;
+
+    for seed in 1..=seed_count {
+        for scenario in ScenarioKind::ALL {
+            let label = format!("{scenario}/seed={seed}");
+            let corpus = generate(GenConfig::new(scenario, seed));
+            let (book, snapshot, posted_vids) = corpus_snapshot(&corpus);
+            let model = build_corpus_oracle_model(&corpus, &book, &posted_vids);
+
+            // Sanity: Snapshot::read preserves the commit order used for naive::Row ordinals.
+            let mut recorded_ordinals: Vec<(CommitSeq, usize)> = snapshot
+                .entries
+                .iter()
+                .filter_map(|e| {
+                    model
+                        .vid_to_ordinal
+                        .get(&e.vid)
+                        .map(|&ord| (e.recorded_at, ord))
+                })
+                .collect();
+            recorded_ordinals.sort_unstable();
+            assert_eq!(
+                recorded_ordinals
+                    .iter()
+                    .map(|(_, ord)| *ord)
+                    .collect::<Vec<_>>(),
+                (0..model.rows.len()).collect::<Vec<_>>(),
+                "{label}: commit sequence order must match posting ordinal order"
+            );
+
+            let entry_ordinal = |c: &Cite| -> usize {
+                match c {
+                    Cite::Entry(vid) => model.vid_to_ordinal[vid],
+                    other => panic!("{label}: expected Cite::Entry, got {other:?}"),
+                }
+            };
+            let cited_ordinals = |run: &ProcedureRun| -> BTreeSet<usize> {
+                run.findings
+                    .iter()
+                    .flat_map(|f| f.cites.iter())
+                    .filter_map(|c| match c {
+                        Cite::Entry(vid) => Some(model.vid_to_ordinal[vid]),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let run_checked = |proc: &dyn Procedure| -> ProcedureRun {
+                let run = run_over(&snapshot, &book, proc)
+                    .unwrap_or_else(|err| panic!("{label}/{}: {err}", proc.id()));
+                assert_cites_resolve_in_snapshot(&snapshot, &run, &label);
+                run
+            };
+
+            // 1. jet.round_amounts (effective_through = optional)
+            let round_run = run_checked(&RoundAmounts::new().unwrap());
+            let actual_round: BTreeMap<usize, usize> = round_run
+                .findings
+                .iter()
+                .map(|f| (entry_ordinal(&f.cites[0]), f.statistic.value as usize))
+                .collect();
+            let expected_round: BTreeMap<usize, usize> =
+                naive::round_amounts(&model.rows_through_cutoff, 3)
+                    .into_iter()
+                    .collect();
+            assert_eq!(actual_round, expected_round, "{label}/jet.round_amounts");
+            if !actual_round.is_empty() {
+                *non_empty_hits.entry("jet.round_amounts").or_default() += 1;
+            }
+
+            // 2. jet.period_end_timing (effective_through = optional)
+            let pet_run = run_checked(&PeriodEndTiming::new().unwrap());
+            let actual_pet = cited_ordinals(&pet_run);
+            let expected_pet: BTreeSet<usize> =
+                naive::period_end_timing(&model.rows_through_cutoff, 3)
+                    .into_iter()
+                    .collect();
+            assert_eq!(actual_pet, expected_pet, "{label}/jet.period_end_timing");
+            if !actual_pet.is_empty() {
+                *non_empty_hits.entry("jet.period_end_timing").or_default() += 1;
+            }
+
+            // 3. jet.post_closing
+            let pc_run = run_checked(&PostClosing::new().unwrap());
+            let actual_pc = cited_ordinals(&pc_run);
+            let expected_pc: BTreeSet<usize> =
+                naive::post_closing(&model.rows).into_iter().collect();
+            assert_eq!(actual_pc, expected_pc, "{label}/jet.post_closing");
+            if !actual_pc.is_empty() {
+                *non_empty_hits.entry("jet.post_closing").or_default() += 1;
+            }
+
+            // 4. jet.weekend
+            let wk_run = run_checked(&Weekend::new().unwrap());
+            let actual_wk = cited_ordinals(&wk_run);
+            let expected_wk: BTreeSet<usize> = naive::weekend(&model.rows).into_iter().collect();
+            assert_eq!(actual_wk, expected_wk, "{label}/jet.weekend");
+            if !actual_wk.is_empty() {
+                *non_empty_hits.entry("jet.weekend").or_default() += 1;
+            }
+
+            // 5. jet.self_approved
+            let sa_run = run_checked(&SelfApproved::new().unwrap());
+            let actual_sa = cited_ordinals(&sa_run);
+            let expected_sa: BTreeSet<usize> =
+                naive::self_approved(&model.rows).into_iter().collect();
+            assert_eq!(actual_sa, expected_sa, "{label}/jet.self_approved");
+            if !actual_sa.is_empty() {
+                *non_empty_hits.entry("jet.self_approved").or_default() += 1;
+            }
+
+            // 6. jet.thin_descriptions
+            let td_run = run_checked(&ThinDescriptions::new().unwrap());
+            let actual_td = cited_ordinals(&td_run);
+            let expected_td: BTreeSet<usize> = naive::thin_descriptions(&model.rows, 4)
+                .into_iter()
+                .collect();
+            assert_eq!(actual_td, expected_td, "{label}/jet.thin_descriptions");
+            if !actual_td.is_empty() {
+                *non_empty_hits.entry("jet.thin_descriptions").or_default() += 1;
+            }
+
+            // 7. jet.unusual_accounts
+            let ua_run = run_checked(&UnusualAccounts::new().unwrap());
+            let actual_ua = cited_ordinals(&ua_run);
+            let expected_ua: BTreeSet<usize> = naive::unusual_accounts(&model.rows, 1, 5)
+                .into_iter()
+                .collect();
+            assert_eq!(actual_ua, expected_ua, "{label}/jet.unusual_accounts");
+            if !actual_ua.is_empty() {
+                *non_empty_hits.entry("jet.unusual_accounts").or_default() += 1;
+            }
+
+            // 8. duplicates.same_same_same
+            let sss_run = run_checked(&SameSameSame::new().unwrap());
+            let mut actual_sss: Vec<Vec<usize>> = sss_run
+                .findings
+                .iter()
+                .map(|f| {
+                    let mut group: Vec<usize> = f.cites.iter().map(entry_ordinal).collect();
+                    group.sort_unstable();
+                    group
+                })
+                .collect();
+            actual_sss.sort();
+            let expected_sss = naive::same_same_same(&model.rows);
+            assert_eq!(
+                actual_sss, expected_sss,
+                "{label}/duplicates.same_same_same"
+            );
+            if !actual_sss.is_empty() {
+                *non_empty_hits
+                    .entry("duplicates.same_same_same")
+                    .or_default() += 1;
+            }
+
+            // 9. duplicates.same_same_different
+            let ssd_run = run_checked(&SameSameDifferent::new().unwrap());
+            let mut actual_ssd: Vec<(usize, usize)> = ssd_run
+                .findings
+                .iter()
+                .map(|f| {
+                    let [Cite::Entry(a), Cite::Entry(b)] = f.cites.as_slice() else {
+                        panic!("{label}/same_same_different: expected 2 entries");
+                    };
+                    let oa = model.vid_to_ordinal[a];
+                    let ob = model.vid_to_ordinal[b];
+                    (oa.min(ob), oa.max(ob))
+                })
+                .collect();
+            actual_ssd.sort_unstable();
+            let expected_ssd = naive::same_same_different(&model.rows, 30);
+            assert_eq!(
+                actual_ssd, expected_ssd,
+                "{label}/duplicates.same_same_different"
+            );
+            if !actual_ssd.is_empty() {
+                *non_empty_hits
+                    .entry("duplicates.same_same_different")
+                    .or_default() += 1;
+            }
+
+            // 10. numbers.sequence_gaps
+            let sg_run = run_checked(&SequenceGaps::new().unwrap());
+            let actual_sg: Vec<u64> = sg_run
+                .findings
+                .iter()
+                .map(|f| f.statistic.value as u64)
+                .collect();
+            let expected_sg: Vec<u64> = naive::sequence_gaps(&model.rows)
+                .into_iter()
+                .map(|(_, missing)| missing)
+                .collect();
+            assert_eq!(actual_sg, expected_sg, "{label}/numbers.sequence_gaps");
+            if !actual_sg.is_empty() {
+                *non_empty_hits.entry("numbers.sequence_gaps").or_default() += 1;
+            }
+
+            // 11. cutoff.period_boundary
+            let pb_run = run_checked(&PeriodBoundary::new().unwrap());
+            let actual_pb = cited_ordinals(&pb_run);
+            let period_of = |d: DateDay| {
+                book.calendar
+                    .periods_for_year(d.year())
+                    .expect("calendar year")
+                    .into_iter()
+                    .find(|p| p.contains(d) && p.kind == PeriodKind::Normal)
+                    .expect("normal period")
+                    .code
+            };
+            let expected_pb: BTreeSet<usize> =
+                naive::cutoff(&model.rows, &period_of).into_iter().collect();
+            assert_eq!(actual_pb, expected_pb, "{label}/cutoff.period_boundary");
+            if !actual_pb.is_empty() {
+                *non_empty_hits.entry("cutoff.period_boundary").or_default() += 1;
+            }
+
+            // 12. benford.first_digit (with min_population = 1 to verify exact MAD)
+            let fd_proc = FirstDigit::with(
+                Params::defaults(FirstDigit::ID)
+                    .unwrap()
+                    .set("min_population", 1)
+                    .unwrap(),
+            );
+            let fd_run = run_checked(&fd_proc);
+            let fd_counts = naive::first_digit_counts_for(&model.rows, model.usd.0, true);
+            let fd_pop: u64 = fd_counts.iter().sum();
+            assert_eq!(fd_run.findings.len(), 1, "{label}/benford.first_digit");
+            assert_eq!(
+                fd_run.findings[0].statistic.population, fd_pop,
+                "{label}/benford.first_digit pop"
+            );
+            if fd_pop >= 1 {
+                assert_eq!(fd_run.findings[0].statistic.name, "mad");
+                assert_eq!(
+                    fd_run.findings[0].statistic.value,
+                    naive::benford_mad_1e9(&fd_counts),
+                    "{label}/benford.first_digit mad"
+                );
+            }
+
+            // 13. benford.second_digit (with min_population = 1 to verify exact MAD)
+            let sd_proc = SecondDigit::with(
+                Params::defaults(SecondDigit::ID)
+                    .unwrap()
+                    .set("min_population", 1)
+                    .unwrap(),
+            );
+            let sd_run = run_checked(&sd_proc);
+            let sd_counts = naive::second_digit_counts_for(&model.rows, Some(model.usd.0), true);
+            let sd_pop: u64 = sd_counts.iter().sum();
+            assert_eq!(sd_run.findings.len(), 1, "{label}/benford.second_digit");
+            assert_eq!(
+                sd_run.findings[0].statistic.population, sd_pop,
+                "{label}/benford.second_digit pop"
+            );
+            if sd_pop >= 1 {
+                assert_eq!(sd_run.findings[0].statistic.name, "mad");
+                assert_eq!(
+                    sd_run.findings[0].statistic.value,
+                    naive::naive_mad_table_1e9(&sd_counts, &BENFORD_SECOND_1E9),
+                    "{label}/benford.second_digit mad"
+                );
+            }
+
+            // 14. benford.first_two_digits (with min_population = 1 to verify exact MAD)
+            let ftd_proc = FirstTwoDigits::with(
+                Params::defaults(FirstTwoDigits::ID)
+                    .unwrap()
+                    .set("min_population", 1)
+                    .unwrap(),
+            );
+            let ftd_run = run_checked(&ftd_proc);
+            let ftd_counts =
+                naive::first_two_digits_counts_for(&model.rows, Some(model.usd.0), true);
+            let ftd_pop: u64 = ftd_counts.iter().sum();
+            assert_eq!(
+                ftd_run.findings.len(),
+                1,
+                "{label}/benford.first_two_digits"
+            );
+            assert_eq!(
+                ftd_run.findings[0].statistic.population, ftd_pop,
+                "{label}/benford.first_two_digits pop"
+            );
+            if ftd_pop >= 1 {
+                assert_eq!(ftd_run.findings[0].statistic.name, "mad");
+                assert_eq!(
+                    ftd_run.findings[0].statistic.value,
+                    naive::naive_mad_table_1e9(&ftd_counts, &BENFORD_FIRST_TWO_1E9),
+                    "{label}/benford.first_two_digits mad"
+                );
+            }
+
+            // 15. graph.round_trips
+            let rt_run = run_checked(&RoundTrips::new().unwrap());
+            let mut actual_rt: Vec<(usize, usize)> = rt_run
+                .findings
+                .iter()
+                .map(|f| match f.cites.as_slice() {
+                    [
+                        Cite::Entry(a),
+                        Cite::Entry(b),
+                        Cite::Account(_),
+                        Cite::Account(_),
+                    ] => (model.vid_to_ordinal[a], model.vid_to_ordinal[b]),
+                    other => panic!("{label}/round_trips: unexpected cites {other:?}"),
+                })
+                .collect();
+            actual_rt.sort_unstable();
+            let expected_rt =
+                naive::round_trips(&model.rows, 5, &|code| model.asset_codes.contains(code));
+            assert_eq!(actual_rt, expected_rt, "{label}/graph.round_trips");
+            if !actual_rt.is_empty() {
+                *non_empty_hits.entry("graph.round_trips").or_default() += 1;
+            }
+
+            // 16. graph.structuring
+            let st_run = run_checked(&Structuring::new().unwrap());
+            let mut actual_st: Vec<(String, String, Vec<usize>)> = st_run
+                .findings
+                .iter()
+                .map(|f| match f.cites.as_slice() {
+                    [Cite::Account(to), Cite::Account(from), rest @ ..] => {
+                        let mut idxs: Vec<usize> = rest.iter().map(entry_ordinal).collect();
+                        idxs.sort_unstable();
+                        (
+                            model.vid_to_code[from].clone(),
+                            model.vid_to_code[to].clone(),
+                            idxs,
+                        )
+                    }
+                    other => panic!("{label}/structuring: unexpected cites {other:?}"),
+                })
+                .collect();
+            actual_st.sort();
+            let expected_st = naive::structuring_for_unit(
+                &model.rows,
+                Some(model.usd.0),
+                1_000_000,
+                800_000,
+                7,
+                3,
+            );
+            assert_eq!(actual_st, expected_st, "{label}/graph.structuring");
+            if !actual_st.is_empty() {
+                *non_empty_hits.entry("graph.structuring").or_default() += 1;
+            }
+
+            // 17-20. trace.{libr,fifo,lifo,pro_rata} x all 3 intraday orders.
+            // Choose the debit-normal asset account with the richest commingled
+            // activity (preferring >= 2 inflows and >= 1 outflow so opening > 0
+            // and all four laws + Hamilton largest-remainder rounding diverge).
+            let (traced_code, source_ordinal) = corpus
+                .accounts
+                .iter()
+                .filter(|a| a.account_type == AccountType::ASSET.0 && a.normal_balance == 0)
+                .filter_map(|a| {
+                    let mut inflows: Vec<(i32, usize)> = Vec::new();
+                    let mut max_outflow_day: Option<i32> = None;
+                    let mut outflows = 0usize;
+                    for r in &model.rows_through_cutoff {
+                        let net: i128 = r
+                            .legs
+                            .iter()
+                            .filter(|l| l.account == a.code)
+                            .map(|l| {
+                                if l.debit {
+                                    l.mantissa.abs()
+                                } else {
+                                    -l.mantissa.abs()
+                                }
+                            })
+                            .sum();
+                        if net > 0 {
+                            inflows.push((r.date.0, r.index));
+                        } else if net < 0 {
+                            outflows += 1;
+                            max_outflow_day =
+                                Some(max_outflow_day.map_or(r.date.0, |d| d.max(r.date.0)));
+                        }
+                    }
+                    inflows.sort_unstable();
+                    if inflows.is_empty() {
+                        return None;
+                    }
+                    // Prefer the 2nd inflow that precedes or coincides with a withdrawal;
+                    // else 2nd inflow; else 1st inflow.
+                    let chosen = max_outflow_day
+                        .and_then(|out_day| {
+                            inflows
+                                .iter()
+                                .skip(1)
+                                .find(|&&(in_day, _)| in_day <= out_day)
+                        })
+                        .or_else(|| inflows.get(1))
+                        .or_else(|| inflows.first())
+                        .copied()?;
+                    let rank = (
+                        inflows.len() >= 2 && outflows >= 1,
+                        outflows >= 1,
+                        inflows.len(),
+                        outflows,
+                    );
+                    Some((rank, a.code.as_str(), chosen.1))
+                })
+                .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(a.1)))
+                .map(|(_, code, ord)| (code, ord))
+                .unwrap_or_else(|| panic!("{label}: corpus has no debit-normal asset deposit"));
+            let traced_vid = account_vid(book.book_id, traced_code);
+            let source_vid = model.ordinal_to_vid[source_ordinal];
+
+            for (order_param, naive_order) in [
+                (0i128, naive::IntradayOrder::StatementOrdinal),
+                (2i128, naive::IntradayOrder::WithdrawalsFirst),
+                (3i128, naive::IntradayOrder::DepositsFirst),
+            ] {
+                let (_, libr_min_carriers) = naive::trace_with_order(
+                    &model.rows,
+                    traced_code,
+                    source_ordinal,
+                    corpus.snapshot_cutoff,
+                    naive::TraceLaw::Libr,
+                    naive_order,
+                );
+                for (law, naive_law) in [
+                    (Law::Libr, naive::TraceLaw::Libr),
+                    (Law::Fifo, naive::TraceLaw::Fifo),
+                    (Law::Lifo, naive::TraceLaw::Lifo),
+                    (Law::ProRata, naive::TraceLaw::ProRata),
+                ] {
+                    let params = Params::defaults(law.id())
+                        .unwrap()
+                        .set("intraday_order", order_param)
+                        .unwrap();
+                    let trace_run = run_checked(&Trace::with(law, params, traced_vid, source_vid));
+                    assert_eq!(
+                        trace_run.findings.len(),
+                        1,
+                        "{label}/{}/order={order_param}",
+                        law.id()
+                    );
+                    let f = &trace_run.findings[0];
+                    assert_eq!(f.cites[0], Cite::Account(traced_vid));
+                    assert_eq!(f.cites[1], Cite::Entry(source_vid));
+                    let (expected_traced, expected_carriers) = naive::trace_with_order(
+                        &model.rows,
+                        traced_code,
+                        source_ordinal,
+                        corpus.snapshot_cutoff,
+                        naive_law,
+                        naive_order,
+                    );
+                    assert_eq!(
+                        f.statistic.value,
+                        expected_traced,
+                        "{label}/{}/order={order_param}: {}",
+                        law.id(),
+                        f.narrative
+                    );
+
+                    // Trace cites carriers U {lowest_balance_entry}, excluding source, capped at MAX_CITES - 2 by VId.
+                    let mut expected_cites: BTreeSet<VId> = expected_carriers
+                        .into_iter()
+                        .chain(libr_min_carriers.iter().copied())
+                        .map(|ord| model.ordinal_to_vid[ord])
+                        .filter(|vid| *vid != source_vid)
+                        .collect();
+                    if expected_cites.len() > MAX_CITES - 2 {
+                        expected_cites = expected_cites.into_iter().take(MAX_CITES - 2).collect();
+                    }
+                    let actual_cites: BTreeSet<VId> = f.cites[2..]
+                        .iter()
+                        .map(|c| match c {
+                            Cite::Entry(vid) => *vid,
+                            other => {
+                                panic!("{label}/{}: expected Cite::Entry, got {other:?}", law.id())
+                            }
+                        })
+                        .collect();
+                    assert_eq!(
+                        actual_cites,
+                        expected_cites,
+                        "{label}/{}/order={order_param} citations",
+                        law.id()
+                    );
+                }
+            }
+            traced_corpora += 1;
+
+            // Determinism witness on seed 1 across every scenario for representative procedures.
+            if seed == 1 {
+                let representative: Vec<Box<dyn Procedure>> = vec![
+                    Box::new(RoundAmounts::new().unwrap()),
+                    Box::new(UnusualAccounts::new().unwrap()),
+                    Box::new(SameSameSame::new().unwrap()),
+                    Box::new(SameSameDifferent::new().unwrap()),
+                    Box::new(RoundTrips::new().unwrap()),
+                    Box::new(Structuring::new().unwrap()),
+                    Box::new(fd_proc),
+                    Box::new(Trace::new(Law::ProRata, traced_vid, source_vid).unwrap()),
+                ];
+                for proc in representative {
+                    let w = witness::determinism(&snapshot, &book, proc.as_ref()).unwrap();
+                    assert!(
+                        w.deterministic(),
+                        "{label}/{}: witness reported non-determinism",
+                        proc.id()
+                    );
+                }
+            }
+        }
+    }
+
+    // Non-vacuity guards: every differentially tested detector fired on generated corpora.
+    for required in [
+        "jet.round_amounts",
+        "jet.period_end_timing",
+        "jet.post_closing",
+        "jet.weekend",
+        "jet.self_approved",
+        "jet.thin_descriptions",
+        "jet.unusual_accounts",
+        "duplicates.same_same_same",
+        "duplicates.same_same_different",
+        "numbers.sequence_gaps",
+        "cutoff.period_boundary",
+        "graph.round_trips",
+        "graph.structuring",
+    ] {
+        assert!(
+            non_empty_hits.get(required).copied().unwrap_or(0) > 0,
+            "non-vacuity guard failed: {required} never produced a finding across {seed_count} seeds"
+        );
+    }
+    assert_eq!(
+        traced_corpora,
+        usize::try_from(seed_count).unwrap() * ScenarioKind::ALL.len(),
+        "tracing differential must run on every generated corpus"
+    );
+}
+
+/// Multi-seed differential verification of all four single-account tracing laws
+/// (`trace.libr`, `trace.fifo`, `trace.lifo`, `trace.pro_rata`) across all three
+/// intraday orderings (`StatementOrdinal`, `WithdrawalsFirst`, `DepositsFirst`)
+/// over commingled deposit/withdrawal histories with odd/prime mantissas,
+/// same-day collisions, and overdrafts. Enforces strict non-vacuity: all four
+/// laws must diverge into 4 distinct values, intraday orderings must diverge,
+/// and `trace.pro_rata` must exercise non-exact Hamilton largest-remainder splits.
+#[test]
+fn seeded_commingled_tracing_agrees_with_reference_across_laws_and_orders() {
+    use fa_lantern::MAX_CITES;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        fn range(&mut self, lo: i128, hi_inclusive: i128) -> i128 {
+            let span = u64::try_from(hi_inclusive - lo + 1).unwrap();
+            lo + i128::from(self.next() % span)
+        }
+    }
+
+    const SEED_COUNT: u64 = 32;
+    let seed_count = SEED_COUNT;
+
+    let claim = day(2026, 4, 30);
+    let collision_days = [
+        day(2026, 1, 5),
+        day(2026, 1, 8),
+        day(2026, 1, 12),
+        day(2026, 1, 15),
+        day(2026, 1, 20),
+        day(2026, 2, 3),
+        day(2026, 2, 10),
+        day(2026, 2, 18),
+        day(2026, 3, 4),
+    ];
+
+    let mut four_way_law_splits = 0usize;
+    let mut order_divergences = 0usize;
+    let mut non_exact_pro_rata_seeds = 0usize;
+
+    for seed in 1..=seed_count {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut h = harness();
+        let mut rows: Vec<naive::Row> = Vec::new();
+        let mut posted_vids: Vec<VId> = Vec::new();
+
+        let mut push_move = |date: DateDay, inflow: bool, cents: i128| {
+            let (debit, credit) = if inflow {
+                ("1000", "4000")
+            } else {
+                ("6000", "1000")
+            };
+            let vid = h.post(&Spec::simple(date, debit, credit, cents));
+            let index = rows.len();
+            posted_vids.push(vid);
+            rows.push(naive::Row {
+                index,
+                date,
+                document_date: None,
+                period: h.period_code(date),
+                period_start: None,
+                period_end: h.period_end(date),
+                legs: vec![
+                    naive::Leg {
+                        account: debit.into(),
+                        debit: true,
+                        unit: h.usd.0,
+                        scale: 2,
+                        mantissa: cents,
+                    },
+                    naive::Leg {
+                        account: credit.into(),
+                        debit: false,
+                        unit: h.usd.0,
+                        scale: 2,
+                        mantissa: cents,
+                    },
+                ],
+                preparer: "P7".into(),
+                approvers: Vec::new(),
+                description_chars: Some(12),
+                external_ids: Vec::new(),
+                recorded_after_close: false,
+                reverses: None,
+                replaces: None,
+            });
+        };
+
+        // Row 0: clean opening balance (odd amount for non-exact pro-rata denominators).
+        let open_amt = rng.range(301, 2_503);
+        push_move(day(2026, 1, 2), true, open_amt);
+        // Row 1: claimant's tainted deposit on collision_days[0].
+        let source_amt = rng.range(701, 3_999);
+        push_move(collision_days[0], true, source_amt);
+
+        // Rows 2..=15: interleaved withdrawals and clean inflows across colliding dates.
+        for step in 0..14usize {
+            let date = collision_days[(step / 2).min(collision_days.len() - 1)];
+            let inflow = match step {
+                0 => false, // immediate withdrawal on source day to trigger intraday sensitivity
+                1 => true,  // later clean deposit so LIFO/FIFO/LIBR/ProRata separate
+                2 => false, // withdrawal drawing from commingled layers
+                _ => (rng.next() % 10) < 4,
+            };
+            let amt = rng.range(113, 2_777);
+            push_move(date, inflow, amt);
+        }
+
+        let snapshot = h.snapshot();
+        let cash_vid = h.account("1000");
+        let source_vid = posted_vids[1];
+
+        let mut per_order_vectors: BTreeSet<[i128; 4]> = BTreeSet::new();
+        for (order_param, naive_order) in [
+            (0i128, naive::IntradayOrder::StatementOrdinal),
+            (2i128, naive::IntradayOrder::WithdrawalsFirst),
+            (3i128, naive::IntradayOrder::DepositsFirst),
+        ] {
+            let (_, libr_min_carriers) = naive::trace_with_order(
+                &rows,
+                "1000",
+                1,
+                claim,
+                naive::TraceLaw::Libr,
+                naive_order,
+            );
+            let mut vals = [0i128; 4];
+            for (slot, (law, naive_law)) in [
+                (Law::Libr, naive::TraceLaw::Libr),
+                (Law::Fifo, naive::TraceLaw::Fifo),
+                (Law::Lifo, naive::TraceLaw::Lifo),
+                (Law::ProRata, naive::TraceLaw::ProRata),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let params = Params::defaults(law.id())
+                    .unwrap()
+                    .set("intraday_order", order_param)
+                    .unwrap();
+                let run = run_over(
+                    &snapshot,
+                    &h.book,
+                    &Trace::with(law, params, cash_vid, source_vid),
+                )
+                .unwrap_or_else(|e| panic!("seed={seed}/{}/order={order_param}: {e}", law.id()));
+                assert_cites_resolve_in_snapshot(&snapshot, &run, &format!("seed={seed}"));
+                let [f] = run.findings.as_slice() else {
+                    panic!("seed={seed}/{}: expected 1 finding", law.id());
+                };
+                let (expected_traced, expected_carriers) =
+                    naive::trace_with_order(&rows, "1000", 1, claim, naive_law, naive_order);
+                assert_eq!(
+                    f.statistic.value,
+                    expected_traced,
+                    "seed={seed}/{}/order={order_param}: {}",
+                    law.id(),
+                    f.narrative
+                );
+                vals[slot] = f.statistic.value;
+
+                let mut expected_cites: BTreeSet<VId> = expected_carriers
+                    .into_iter()
+                    .chain(libr_min_carriers.iter().copied())
+                    .map(|ord| posted_vids[ord])
+                    .filter(|vid| *vid != source_vid)
+                    .collect();
+                if expected_cites.len() > MAX_CITES - 2 {
+                    expected_cites = expected_cites.into_iter().take(MAX_CITES - 2).collect();
+                }
+                let actual_cites: BTreeSet<VId> = f.cites[2..]
+                    .iter()
+                    .map(|c| match c {
+                        Cite::Entry(vid) => *vid,
+                        other => panic!(
+                            "seed={seed}/{}: expected Cite::Entry, got {other:?}",
+                            law.id()
+                        ),
+                    })
+                    .collect();
+                assert_eq!(
+                    actual_cites,
+                    expected_cites,
+                    "seed={seed}/{}/order={order_param} citations",
+                    law.id()
+                );
+            }
+
+            let distinct_laws: BTreeSet<i128> = vals.into_iter().collect();
+            if distinct_laws.len() == 4 {
+                four_way_law_splits += 1;
+            }
+            per_order_vectors.insert(vals);
+        }
+        if per_order_vectors.len() >= 2 {
+            order_divergences += 1;
+        }
+
+        // Check whether a truncating ProRata (drawn * tainted / pool) would disagree
+        // on StatementOrdinal, proving Hamilton largest-remainder was non-vacuously tested.
+        let mut t_trunc = source_amt;
+        let mut c_trunc = open_amt;
+        let mut od_trunc = 0i128;
+        for r in &rows[2..] {
+            let net: i128 = r
+                .legs
+                .iter()
+                .filter(|l| l.account == "1000")
+                .map(|l| if l.debit { l.mantissa } else { -l.mantissa })
+                .sum();
+            if net > 0 {
+                let held = (net - od_trunc).max(0);
+                od_trunc = (od_trunc - net).max(0);
+                c_trunc += held;
+            } else if net < 0 {
+                let w = -net;
+                let pool = t_trunc + c_trunc;
+                let drawn = w.min(pool.max(0));
+                od_trunc += w - drawn;
+                if drawn > 0 {
+                    let t_out = drawn * t_trunc / pool;
+                    t_trunc -= t_out;
+                    c_trunc -= drawn - t_out;
+                }
+            }
+        }
+        let (pr_exact, _) = naive::trace_with_order(
+            &rows,
+            "1000",
+            1,
+            claim,
+            naive::TraceLaw::ProRata,
+            naive::IntradayOrder::StatementOrdinal,
+        );
+        if pr_exact != t_trunc {
+            non_exact_pro_rata_seeds += 1;
+        }
+    }
+
+    assert!(
+        four_way_law_splits > 0,
+        "non-vacuity guard: expected all four tracing laws to yield 4 distinct values on at least one seed"
+    );
+    assert!(
+        order_divergences > 0,
+        "non-vacuity guard: expected intraday orderings to diverge on at least one seed"
+    );
+    assert!(
+        non_exact_pro_rata_seeds > 0,
+        "non-vacuity guard: expected ProRata Hamilton largest-remainder to differ from truncation on at least one seed"
+    );
+}
