@@ -16,9 +16,11 @@
 
 use std::fmt;
 
+use crate::blake3::hash_parts;
 use crate::checkpoint::{SignedCheckpoint, verify_checkpoint};
 use crate::codec::Reader;
-use crate::envelope::{KIND_ACCESS_EVENT, MAX_RECORD_BYTES, access};
+use crate::envelope::{ACCESS_EVENT_DIGEST_DOMAIN, KIND_ACCESS_EVENT, MAX_RECORD_BYTES, access};
+use crate::principal_keys::{framed, same_digest};
 use crate::proof::production::derivation::{
     MAX_PREFIX_PROOF_BYTES, PREFIX_FORMAT_V2, verify_prefix_with_records,
 };
@@ -32,6 +34,10 @@ pub const MAX_ACCESS_PROOF_BYTES: usize = MAX_PREFIX_PROOF_BYTES;
 pub const MAX_ACCESS_STATE_BYTES: usize = 4096;
 pub const MAX_ACCESS_CHECKPOINT_BYTES: usize = 128 * 1024;
 pub const MAX_ACCESS_TRUSTED_KEYS: usize = 64;
+const CERTIFICATE_FORMAT: &[u8] = b"fa:access-log-certificate:v1";
+const CERTIFICATE_DIGEST_DOMAIN: &[u8] = b"fa:access-log-certificate-digest:v1";
+const OUTPUT_FORMAT: &[u8] = b"fa:access-log:v1";
+const MAX_NATIVE_CERTIFICATE_BYTES: usize = 1024 * 1024;
 
 /// Recipient-owned selection by journal recording sequence, not observed time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,6 +187,171 @@ pub fn verify_access_log_proof(
     r.finish("complete access-log proof")
         .map_err(|e| error("access.proof", e))?;
     verify_access_log_expected(prefix, state, checkpoint, trusted_keys, request, expected)
+}
+
+/// Verify a pinned retained report's exact output against a signed portable
+/// proof. Book, branch, interval, reader and certificate digest are supplied
+/// by the recipient. The two native receipts are framed within the retained
+/// certificate. The signed journal independently authenticates its output.
+pub fn verify_access_log_certificate_output(
+    proof: &[u8],
+    trusted_keys: &[[u8; 32]],
+    request: &AccessLogRequest,
+    expected: &AccessLogExpectation,
+    certificate: &[u8],
+    expected_certificate_digest: &[u8; 32],
+) -> Result<VerifiedAccessLog, AccessLogError> {
+    let output = pinned_certificate_output(certificate, expected_certificate_digest)?;
+    let log = verify_access_log_proof(proof, trusted_keys, request, expected)?;
+    check_certificate_output(output, &log)?;
+    Ok(log)
+}
+
+fn digest_of_body(domain: &[u8], body: &[u8]) -> [u8; 32] {
+    // Both retained certificate bodies and access rows are bounded below 2^32.
+    hash_parts(domain, &[&(body.len() as u32).to_le_bytes(), body])
+}
+
+fn pinned_certificate_output<'a>(
+    certificate: &'a [u8],
+    expected: &[u8; 32],
+) -> Result<&'a [u8], AccessLogError> {
+    if certificate.len() > MAX_ACCESS_PROOF_BYTES {
+        return Err(error("access.certificate", "certificate exceeds 64 MiB"));
+    }
+    let (body, digest) = certificate
+        .split_last_chunk::<32>()
+        .ok_or_else(|| error("access.certificate", "certificate digest is missing"))?;
+    if !same_digest(digest, expected) {
+        return Err(error(
+            "access.certificate_pin",
+            "certificate differs from the recipient's digest pin",
+        ));
+    }
+    if !same_digest(&digest_of_body(CERTIFICATE_DIGEST_DOMAIN, body), expected) {
+        return Err(error(
+            "access.certificate",
+            "certificate digest does not match its body",
+        ));
+    }
+    let malformed = |e: crate::codec::DecodeError| error("access.certificate", e);
+    let mut r = Reader::new(body);
+    if r.bytes(64, "certificate format").map_err(malformed)? != CERTIFICATE_FORMAT {
+        return Err(error(
+            "access.certificate",
+            "expected a retained access-log certificate",
+        ));
+    }
+    let source = r
+        .bytes(MAX_ACCESS_PROOF_BYTES, "source report certificate")
+        .map_err(malformed)?;
+    let native = r
+        .bytes(MAX_NATIVE_CERTIFICATE_BYTES, "native access receipt")
+        .map_err(malformed)?;
+    if source.is_empty() || native.is_empty() {
+        return Err(error(
+            "access.certificate",
+            "retained native receipts are missing",
+        ));
+    }
+    r.fixed::<32>("capability commitment").map_err(malformed)?;
+    let output = r
+        .bytes(MAX_ACCESS_PROOF_BYTES, "access report output")
+        .map_err(malformed)?;
+    r.finish("retained access-log certificate")
+        .map_err(malformed)?;
+    Ok(output)
+}
+
+fn vertex_id(domain: &[u8], parts: &[&[u8]]) -> u128 {
+    let digest = framed(domain, parts);
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    u128::from_le_bytes(id)
+}
+
+fn check_certificate_output(output: &[u8], log: &VerifiedAccessLog) -> Result<(), AccessLogError> {
+    let malformed = |e: crate::codec::DecodeError| error("access.certificate", e);
+    let mut r = Reader::new(output);
+    if r.bytes(64, "report format").map_err(malformed)? != OUTPUT_FORMAT {
+        return Err(error("access.certificate", "expected v1 access-log output"));
+    }
+    let book: [u8; 16] = r.fixed("report book").map_err(malformed)?;
+    let known_at = r.u64("report known-at").map_err(malformed)?;
+    let since = r.u64("report since").map_err(malformed)?;
+    let through = if r.present("report through present").map_err(malformed)? {
+        r.u64("report through").map_err(malformed)?
+    } else {
+        known_at
+    };
+    let reader = if r.present("report reader present").map_err(malformed)? {
+        let name = r.bytes(256, "report reader name").map_err(malformed)?;
+        if name.is_empty() || std::str::from_utf8(name).is_err() {
+            return Err(error("access.certificate", "invalid report reader name"));
+        }
+        Some(vertex_id(b"fa:vid:principal:v1", &[name]))
+    } else {
+        None
+    };
+    if book != log.checkpoint.checkpoint.book_id
+        || log.checkpoint.checkpoint.branch_id != [0; 16]
+        || since != log.request.after_seq
+        || known_at != log.request.through_seq
+        || through != known_at
+        || reader != log.request.principal
+    {
+        return Err(error(
+            "access.certificate_selection",
+            "report book, branch, interval or reader differs from the verified selection",
+        ));
+    }
+    let different_rows = || {
+        error(
+            "access.certificate_rows",
+            "retained output differs from the independently selected journal records",
+        )
+    };
+    let count = r
+        .count(output.len() / 60, 60, "report events")
+        .map_err(malformed)?;
+    if count != log.events.len() {
+        return Err(different_rows());
+    }
+    // Retained reports order rows by recorded sequence and vertex identity.
+    let mut expected_rows: Vec<_> = log
+        .events
+        .iter()
+        .map(|event| {
+            let vid = vertex_id(b"fa:vid:access-event:v1", &[&book, &event.record_digest]);
+            (event.recorded_at, vid, event.record_digest)
+        })
+        .collect();
+    expected_rows.sort_unstable();
+    if expected_rows
+        .windows(2)
+        .any(|pair| (pair[0].0, pair[0].1) == (pair[1].0, pair[1].1))
+    {
+        return Err(different_rows());
+    }
+    for (expected_at, expected_vid, expected_digest) in expected_rows {
+        let vid = r.u128("report event vertex").map_err(malformed)?;
+        let digest = r.fixed("report event digest").map_err(malformed)?;
+        let at = r.u64("report event sequence").map_err(malformed)?;
+        let payload = r
+            .bytes(MAX_RECORD_BYTES, "report event payload")
+            .map_err(malformed)?;
+        if (at, vid) != (expected_at, expected_vid)
+            || !same_digest(&digest, &expected_digest)
+            || !same_digest(
+                &digest_of_body(ACCESS_EVENT_DIGEST_DOMAIN, payload),
+                &digest,
+            )
+        {
+            return Err(different_rows());
+        }
+    }
+    r.finish("access-log report output").map_err(malformed)?;
+    Ok(())
 }
 
 fn verify_components(

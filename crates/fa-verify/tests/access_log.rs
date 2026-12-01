@@ -1021,6 +1021,170 @@ fn portable_argv() -> Vec<String> {
     .collect()
 }
 
+fn retained_certificate(take: usize) -> (Vec<u8>, [u8; 32]) {
+    use fa_verify::blake3::hash_parts;
+    use fa_verify::envelope::KIND_ACCESS_EVENT;
+
+    let fixture = parts();
+    let book = fixture.checkpoint.book_id;
+    let mut rows: Vec<_> = fixture
+        .envelopes
+        .iter()
+        .zip(&fixture.records)
+        .filter(|(envelope, _)| envelope.kind == KIND_ACCESS_EVENT)
+        .map(|(envelope, (_, _, payload))| {
+            let digest = hash_parts(
+                b"fa:vid:access-event:v1",
+                &[
+                    &16u32.to_le_bytes(),
+                    &book,
+                    &32u32.to_le_bytes(),
+                    &envelope.record_digest,
+                ],
+            );
+            (
+                envelope.commit_seq,
+                u128::from_le_bytes(digest[..16].try_into().unwrap()),
+                envelope.record_digest,
+                payload,
+            )
+        })
+        .collect();
+    rows.sort_unstable_by_key(|row| (row.0, row.1));
+    rows.truncate(take);
+    let mut report = Writer::default();
+    report
+        .bytes(b"fa:access-log:v1")
+        .fixed(&book)
+        .u64(15)
+        .u64(10)
+        .u8(1)
+        .u64(15)
+        .u8(0)
+        .count(rows.len());
+    for (seq, vid, digest, payload) in rows {
+        report.u128(vid).fixed(&digest).u64(seq).bytes(payload);
+    }
+    let mut certificate = Writer::default();
+    // The offline output check uses the signed prefix; these two fields are
+    // opaque native receipts, covered by the recipient's certificate pin.
+    certificate
+        .bytes(b"fa:access-log-certificate:v1")
+        .bytes(b"book receipt")
+        .bytes(b"native receipt")
+        .fixed(&[0; 32])
+        .bytes(&report.buf);
+    let digest = hash_parts(
+        b"fa:access-log-certificate-digest:v1",
+        &[
+            &(certificate.buf.len() as u32).to_le_bytes(),
+            &certificate.buf,
+        ],
+    );
+    certificate.fixed(&digest);
+    (certificate.buf, digest)
+}
+
+#[test]
+fn retained_access_certificate_checks_every_row_against_the_signed_prefix() {
+    use fa_verify::access_log::verify_access_log_certificate_output;
+
+    let proof = portable_fixture();
+    let expected = expected_source();
+    let keys = [trusted_key()];
+    let (full, digest) = retained_certificate(usize::MAX);
+    let check = |cert: &[u8], pin: &[u8; 32], selection: AccessLogRequest| {
+        verify_access_log_certificate_output(&proof, &keys, &selection, &expected, cert, pin)
+    };
+    assert_eq!(
+        check(&full, &digest, request()).unwrap(),
+        verify(request()).unwrap()
+    );
+    let (short, short_digest) = retained_certificate(3);
+    assert_eq!(
+        check(&short, &short_digest, request())
+            .unwrap_err()
+            .predicate,
+        "access.certificate_rows"
+    );
+    assert_eq!(
+        check(&full, &short_digest, request())
+            .unwrap_err()
+            .predicate,
+        "access.certificate_pin"
+    );
+    assert_eq!(
+        check(
+            &full,
+            &digest,
+            AccessLogRequest {
+                after_seq: 11,
+                ..request()
+            }
+        )
+        .unwrap_err()
+        .predicate,
+        "access.certificate_selection"
+    );
+}
+
+#[test]
+fn portable_cli_verifies_retained_access_output_with_both_recipient_pins() {
+    use std::fs;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "fa-retained-access-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&dir).unwrap();
+    let proof_path = dir.join("portable");
+    let certificate_path = dir.join("retained");
+    let (certificate, digest) = retained_certificate(usize::MAX);
+    fs::write(&proof_path, portable_fixture()).unwrap();
+    fs::write(&certificate_path, certificate).unwrap();
+    let mut args = portable_argv();
+    args[1] = proof_path.to_str().unwrap().into();
+    let index = args.iter().position(|arg| arg == "--reader").unwrap();
+    args.drain(index..index + 2);
+    for (flag, value) in [("--after-seq", "10"), ("--through-seq", "15")] {
+        let index = args.iter().position(|arg| arg == flag).unwrap();
+        args[index + 1] = value.to_owned();
+    }
+    args.extend(
+        [
+            "--certificate",
+            certificate_path.to_str().unwrap(),
+            "--expect-checkpoint",
+            &fa_verify::blake3::hex(&expected_source().checkpoint_oid.unwrap()),
+            "--expect-certificate",
+            &fa_verify::blake3::hex(&digest),
+        ]
+        .map(str::to_owned),
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_fa-verify"))
+        .args(&args)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("\"verified_certificate_output\""),
+        "{stdout}"
+    );
+    args.truncate(args.len() - 2);
+    let refused = fa_verify::cli::run(&args, &|_| panic!("pin must be checked before reading"));
+    assert_eq!(refused.exit, 2);
+}
+
 #[test]
 fn portable_cli_requires_source_expectations_and_reads_only_one_artifact() {
     let no_read = |path: &str| -> std::io::Result<Vec<u8>> { panic!("usage error read {path}") };
