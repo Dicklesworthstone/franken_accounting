@@ -241,31 +241,78 @@ impl BookToBookBridge {
         let parent_known_at = r.u64("parent_known_at")?;
         let layered_book_id = Id128(r.fixed::<16>("layered_book_id")?);
         let layered_known_at = r.u64("layered_known_at")?;
+        if parent_book_id == layered_book_id {
+            return Err(r.invalid("book-to-book bridge parent_book_id equals layered_book_id"));
+        }
         let row_count = r.count(MAX_BRIDGE_ENTRIES, "bridge.rows")?;
-        let mut rows = Vec::with_capacity(row_count);
+        let mut rows: Vec<BookToBookBridgeRow> = Vec::with_capacity(row_count);
+        let mut seen_cells: BTreeSet<(u128, u32)> = BTreeSet::new();
         for _ in 0..row_count {
             let account_id = r.u128("row.account_id")?;
             let account_code = r.str(64, "row.account_code")?.to_string();
+            if account_code.trim().is_empty() {
+                return Err(r.invalid("book-to-book bridge row account_code is empty"));
+            }
             let unit_id = r.u32("row.unit_id")?;
             let parent_net = r.i128("row.parent_net")?;
             let adjustments_net = r.i128("row.adjustments_net")?;
             let layered_net = r.i128("row.layered_net")?;
             let exp_count = r.count(MAX_BRIDGE_ENTRIES, "row.explanations")?;
-            let mut explanations = Vec::with_capacity(exp_count);
+            let mut explanations: Vec<BridgeExplanation> = Vec::with_capacity(exp_count);
+            let mut exp_sum = 0i128;
             for _ in 0..exp_count {
                 let entry_id = r.u128("exp.entry_id")?;
                 let rule_version_oid = Oid(r.fixed::<32>("exp.rule_version_oid")?);
                 let reason_tag = r.u8("exp.reason_code")?;
                 let reason_code = BookToBookReasonCode::from_tag(reason_tag, &r)?;
                 let net_delta = r.i128("exp.net_delta")?;
-                explanations.push(BridgeExplanation {
+                if net_delta == 0 {
+                    return Err(r.invalid("book-to-book bridge explanation net_delta cannot be zero"));
+                }
+                exp_sum = exp_sum
+                    .checked_add(net_delta)
+                    .ok_or_else(|| r.invalid("book-to-book bridge explanation sum overflow"))?;
+                let exp = BridgeExplanation {
                     entry_id,
                     rule_version_oid,
                     reason_code,
                     net_delta,
-                });
+                };
+                if let Some(prev) = explanations.last() {
+                    let prev_key = (
+                        prev.entry_id,
+                        prev.rule_version_oid.0,
+                        prev.reason_code,
+                        prev.net_delta,
+                    );
+                    let cur_key = (
+                        exp.entry_id,
+                        exp.rule_version_oid.0,
+                        exp.reason_code,
+                        exp.net_delta,
+                    );
+                    if cur_key < prev_key {
+                        return Err(r.invalid(
+                            "book-to-book bridge explanations are not in canonical order",
+                        ));
+                    }
+                }
+                explanations.push(exp);
             }
-            rows.push(BookToBookBridgeRow {
+            if exp_sum != adjustments_net {
+                return Err(r.invalid(
+                    "book-to-book bridge row adjustments_net does not match explanation sum",
+                ));
+            }
+            if parent_net.checked_add(adjustments_net) != Some(layered_net) {
+                return Err(
+                    r.invalid("book-to-book bridge row parent_net + adjustments_net != layered_net"),
+                );
+            }
+            if !seen_cells.insert((account_id, unit_id)) {
+                return Err(r.invalid("book-to-book bridge duplicates an (account_id, unit_id) cell"));
+            }
+            let row = BookToBookBridgeRow {
                 account_id,
                 account_code,
                 unit_id,
@@ -273,7 +320,15 @@ impl BookToBookBridge {
                 adjustments_net,
                 layered_net,
                 explanations,
-            });
+            };
+            if let Some(prev) = rows.last() {
+                let prev_key = (prev.account_code.as_str(), prev.account_id, prev.unit_id);
+                let cur_key = (row.account_code.as_str(), row.account_id, row.unit_id);
+                if cur_key <= prev_key {
+                    return Err(r.invalid("book-to-book bridge rows are not in canonical order"));
+                }
+            }
+            rows.push(row);
         }
         r.finish()?;
         Ok(Self {
@@ -3497,5 +3552,85 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn book_to_book_bridge_decode_refuses_corrupt_totals_and_non_canonical_order() {
+        let valid = BookToBookBridge {
+            parent_book_id: Id128([0x61; 16]),
+            parent_known_at: 10,
+            layered_book_id: Id128([0x62; 16]),
+            layered_known_at: 12,
+            rows: vec![
+                BookToBookBridgeRow {
+                    account_id: 5100,
+                    account_code: "5100".into(),
+                    unit_id: 1,
+                    parent_net: 200,
+                    adjustments_net: -50,
+                    layered_net: 150,
+                    explanations: vec![BridgeExplanation {
+                        entry_id: 1,
+                        rule_version_oid: Oid([0x11; 32]),
+                        reason_code: BookToBookReasonCode::M1PermanentMealsEntertainment,
+                        net_delta: -50,
+                    }],
+                },
+                BookToBookBridgeRow {
+                    account_id: 5200,
+                    account_code: "5200".into(),
+                    unit_id: 1,
+                    parent_net: 100,
+                    adjustments_net: 50,
+                    layered_net: 150,
+                    explanations: vec![BridgeExplanation {
+                        entry_id: 1,
+                        rule_version_oid: Oid([0x11; 32]),
+                        reason_code: BookToBookReasonCode::M1TemporaryDepreciation,
+                        net_delta: 50,
+                    }],
+                },
+            ],
+        };
+        assert_eq!(
+            BookToBookBridge::decode(&valid.canonical_bytes().unwrap()).unwrap(),
+            valid
+        );
+
+        let mut cases = Vec::new();
+        let mut b = valid.clone();
+        b.layered_book_id = b.parent_book_id;
+        cases.push(("same parent and layered book", b));
+
+        let mut b = valid.clone();
+        b.rows[0].layered_net = 151;
+        cases.push(("broken parent + adj = layered", b));
+
+        let mut b = valid.clone();
+        b.rows[0].explanations[0].net_delta = -49;
+        cases.push(("broken explanation sum", b));
+
+        let mut b = valid.clone();
+        b.rows[0].explanations[0].net_delta = 0;
+        b.rows[0].adjustments_net = 0;
+        b.rows[0].layered_net = 200;
+        cases.push(("zero net_delta explanation", b));
+
+        let mut b = valid.clone();
+        b.rows.reverse();
+        cases.push(("unsorted rows", b));
+
+        let mut b = valid;
+        b.rows[1].account_id = 5100;
+        b.rows[1].account_code = "5101".into();
+        cases.push(("duplicate (account_id, unit_id)", b));
+
+        for (name, mutated) in cases {
+            let bytes = mutated.canonical_bytes().unwrap();
+            assert!(
+                BookToBookBridge::decode(&bytes).is_err(),
+                "BookToBookBridge::decode must refuse {name}"
+            );
+        }
     }
 }

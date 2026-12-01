@@ -137,6 +137,7 @@ impl StatementMarkdownIr {
                 || presented.definition_version != self.definition_version
                 || presented.definition_digest != self.definition_digest
                 || presented.columns.len().checked_add(2) != Some(table.headers.len())
+                || table.alignments.len() != table.headers.len()
                 || presented
                     .columns
                     .iter()
@@ -483,7 +484,8 @@ fn table_cell(text: &str) -> String {
 fn render_table_markdown(table: &MarkdownTable) -> String {
     let col_count = table.headers.len();
     let mut widths = vec![3usize; col_count];
-    for (idx, h) in table.headers.iter().enumerate() {
+    let headers: Vec<String> = table.headers.iter().map(|h| table_cell(h)).collect();
+    for (idx, h) in headers.iter().enumerate() {
         widths[idx] = widths[idx].max(h.chars().count());
     }
     let rows: Vec<Vec<String>> = table
@@ -510,7 +512,7 @@ fn render_table_markdown(table: &MarkdownTable) -> String {
 
     // Header row
     out.push('|');
-    for (idx, h) in table.headers.iter().enumerate() {
+    for (idx, h) in headers.iter().enumerate() {
         let w = widths[idx];
         match table.alignments[idx] {
             ColumnAlignment::Left => out.push_str(&format!(" {h:<w$} |")),
@@ -622,6 +624,15 @@ pub fn render_statement_ir(
         ));
     }
     let unit_map = validate_unit_specs(units)?;
+    let mut seen_lines = std::collections::BTreeSet::new();
+    for line in &statement.lines {
+        if !seen_lines.insert((line.code.as_str(), line.unit_id)) {
+            return Err(StatementError::Input(format!(
+                "statement repeats line `{}` for unit {}",
+                line.code, line.unit_id
+            )));
+        }
+    }
 
     let mut distinct_units: Vec<u32> = statement.lines.iter().map(|l| l.unit_id).collect();
     distinct_units.sort_unstable();
@@ -769,7 +780,26 @@ pub fn render_restatement_diff_ir(
     }
 
     let unit_map = validate_unit_specs(units)?;
-    let mut distinct_units: Vec<u32> = currently_stated.lines.iter().map(|l| l.unit_id).collect();
+    for (side, stmt) in [
+        ("originally_reported", originally_reported),
+        ("currently_stated", currently_stated),
+    ] {
+        let mut seen = std::collections::BTreeSet::new();
+        for line in &stmt.lines {
+            if !seen.insert((line.code.as_str(), line.unit_id)) {
+                return Err(StatementError::Input(format!(
+                    "{side} repeats line `{}` for unit {}",
+                    line.code, line.unit_id
+                )));
+            }
+        }
+    }
+    let mut distinct_units: Vec<u32> = originally_reported
+        .lines
+        .iter()
+        .chain(currently_stated.lines.iter())
+        .map(|l| l.unit_id)
+        .collect();
     distinct_units.sort_unstable();
     distinct_units.dedup();
 
@@ -1948,5 +1978,72 @@ mod tests {
         let mut bad_scale = base;
         bad_scale.tables[0].unit_scale = MAX_SCALE + 1;
         assert!(StatementMarkdownIr::decode(&bad_scale.canonical_bytes().unwrap()).is_err());
+    }
+
+    #[test]
+    fn headers_escape_table_delimiters_and_restatement_refuses_dropped_units_or_duplicates() {
+        let (def, mut orig) = sample_statement(10, 50_000, 10_000);
+        let (_, restated) = sample_statement(25, 50_000, 15_000);
+        let units = vec![
+            UnitFormatSpec {
+                unit_id: 1,
+                code: "USD".into(),
+                scale: 2,
+            },
+            UnitFormatSpec {
+                unit_id: 2,
+                code: "EUR".into(),
+                scale: 2,
+            },
+        ];
+
+        // Column header with `|`, `\`, and `\n` must be escaped so header delimiter count matches.
+        let mut special_hdr = orig.clone();
+        special_hdr.columns[0].label = "Q1 | A\n\\B".into();
+        let ir = render_statement_ir(&special_hdr, &def, &units[..1]).unwrap();
+        let header_line = ir.markdown.lines().find(|l| l.starts_with("| ")).unwrap();
+        assert!(
+            header_line.contains("Q1 \\| A \\\\B"),
+            "escaped header missing in: {header_line}"
+        );
+        assert_eq!(
+            ir.markdown.lines().filter(|l| l.starts_with("| Code")).count(),
+            1
+        );
+
+        // Duplicate (code, unit_id) line must be refused on both single and restatement renders.
+        let mut dup_stmt = orig.clone();
+        dup_stmt.lines.push(dup_stmt.lines[0].clone());
+        assert!(
+            render_statement_ir(&dup_stmt, &def, &units[..1])
+                .unwrap_err()
+                .to_string()
+                .contains("repeats line")
+        );
+        assert!(
+            render_restatement_diff_ir(&dup_stmt, &restated, &def, &units[..1])
+                .unwrap_err()
+                .to_string()
+                .contains("repeats line")
+        );
+
+        // Unit present in originally_reported but dropped in currently_stated must be refused,
+        // never silently omitted from the restatement diff.
+        let eur_lines: Vec<_> = orig
+            .lines
+            .iter()
+            .map(|line| {
+                let mut eur = line.clone();
+                eur.unit_id = 2;
+                eur
+            })
+            .collect();
+        orig.lines.extend(eur_lines);
+        let err = render_restatement_diff_ir(&orig, &restated, &def, &units).unwrap_err();
+        assert!(
+            err.to_string().contains("currently_stated missing primary amount")
+                && err.to_string().contains("unit 2"),
+            "unexpected error: {err}"
+        );
     }
 }

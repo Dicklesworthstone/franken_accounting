@@ -286,6 +286,89 @@ impl CashFlowStatement {
                 cash_tie_out_residual,
             })
         })?;
+        if label.trim().is_empty() {
+            return Err(r.invalid("cash flow statement label is empty"));
+        }
+        if effective_from > effective_through {
+            return Err(r.invalid("cash flow statement effective bounds are reversed"));
+        }
+        if cash_account_ids.is_empty() || cash_account_ids.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(
+                r.invalid("cash flow cash_account_ids must be non-empty and strictly ascending"),
+            );
+        }
+        if units.is_empty() || units.windows(2).any(|w| w[0].unit_id >= w[1].unit_id) {
+            return Err(r.invalid("cash flow units must be non-empty and strictly ascending"));
+        }
+        for u in &units {
+            for sec in [
+                &u.operating,
+                &u.investing,
+                &u.financing,
+                &u.exchange_effects,
+            ] {
+                if sec.inflows < 0
+                    || sec.outflows < 0
+                    || sec.inflows.checked_sub(sec.outflows) != Some(sec.net)
+                {
+                    return Err(r.invalid("cash flow section inflows/outflows/net invariant violated"));
+                }
+            }
+            let mut net_change_sum = Sum::ZERO;
+            for part in [
+                u.operating.net,
+                u.investing.net,
+                u.financing.net,
+                u.exchange_effects.net,
+            ] {
+                net_change_sum
+                    .add(part, false)
+                    .ok_or_else(|| r.invalid("cash flow net_cash_change overflow"))?;
+            }
+            if net_change_sum.value() != Some(u.net_cash_change) {
+                return Err(
+                    r.invalid("cash flow net_cash_change does not equal sum of activity sections"),
+                );
+            }
+            let mut tie_out = Sum::ZERO;
+            tie_out
+                .add(u.opening_cash, false)
+                .ok_or_else(|| r.invalid("cash flow tie-out overflow"))?;
+            tie_out
+                .add(u.net_cash_change, false)
+                .ok_or_else(|| r.invalid("cash flow tie-out overflow"))?;
+            tie_out
+                .add(u.closing_cash, true)
+                .ok_or_else(|| r.invalid("cash flow tie-out overflow"))?;
+            if tie_out.value() != Some(0) || u.cash_tie_out_residual != 0 {
+                return Err(
+                    r.invalid("cash flow opening + net_change != closing or nonzero residual"),
+                );
+            }
+            let mut ind_op_sum = Sum::ZERO;
+            for part in [
+                u.net_income,
+                u.non_cash_adjustments,
+                u.working_capital_changes,
+                u.non_operating_adjustments,
+            ] {
+                ind_op_sum
+                    .add(part, false)
+                    .ok_or_else(|| r.invalid("cash flow indirect bridge overflow"))?;
+            }
+            if ind_op_sum.value() != Some(u.indirect_operating_cash) {
+                return Err(
+                    r.invalid("cash flow indirect_operating_cash does not equal bridge sum"),
+                );
+            }
+            if u.indirect_operating_cash.checked_sub(u.operating.net) != Some(0)
+                || u.direct_vs_indirect_residual != 0
+            {
+                return Err(r.invalid(
+                    "cash flow direct vs indirect operating mismatch or nonzero residual",
+                ));
+            }
+        }
         r.finish()?;
         Ok(Self {
             book_id,
@@ -314,9 +397,13 @@ pub fn evaluate_cash_flow(source: &CashFlowInput) -> Result<CashFlowStatement, S
     if source.effective_from > source.effective_through {
         return Err(input("cash-flow effective bounds are reversed"));
     }
-    if source.cash_account_ids.is_empty() || source.units.is_empty() {
+    if source.cash_account_ids.is_empty()
+        || source.cash_account_ids.len() > 4096
+        || source.units.is_empty()
+        || source.units.len() > 4096
+    {
         return Err(input(
-            "cash-flow statement requires nonempty cash_account_ids and units",
+            "cash-flow statement requires 1..=4096 cash_account_ids and units",
         ));
     }
     if source.cash_movements.len() > MAX_MOVEMENTS
@@ -843,6 +930,78 @@ impl EquityRollForward {
                 equity_tie_out_residual: r.i128("equity_tie_out_residual")?,
             })
         })?;
+        if label.trim().is_empty() {
+            return Err(r.invalid("equity roll-forward label is empty"));
+        }
+        if effective_from > effective_through {
+            return Err(r.invalid("equity roll-forward effective bounds are reversed"));
+        }
+        if units.is_empty() || units.windows(2).any(|w| w[0].unit_id >= w[1].unit_id) {
+            return Err(
+                r.invalid("equity roll-forward units must be non-empty and strictly ascending"),
+            );
+        }
+        for u in &units {
+            if u.opening_contributed_equity
+                .checked_add(u.opening_unclosed_earnings)
+                != Some(u.opening_total_equity)
+            {
+                return Err(r.invalid(
+                    "equity roll-forward opening_contributed + opening_unclosed != opening_total",
+                ));
+            }
+            if u.opening_total_equity
+                .checked_add(u.prior_period_adjustments)
+                != Some(u.opening_equity_as_adjusted)
+            {
+                return Err(r.invalid(
+                    "equity roll-forward opening_total + prior_period_adjustments != opening_as_adjusted",
+                ));
+            }
+            if u.closing_contributed_equity
+                .checked_add(u.closing_unclosed_earnings)
+                != Some(u.closing_total_equity)
+            {
+                return Err(r.invalid(
+                    "equity roll-forward closing_contributed + closing_unclosed != closing_total",
+                ));
+            }
+            if u.closing_transfers_net != 0 {
+                return Err(r.invalid("equity roll-forward closing_transfers_net must be zero"));
+            }
+            let mut net_change_sum = Sum::ZERO;
+            for part in [
+                u.prior_period_adjustments,
+                u.net_income,
+                u.issuances,
+                u.distributions,
+                u.other_equity_movements,
+            ] {
+                net_change_sum
+                    .add(part, false)
+                    .ok_or_else(|| r.invalid("equity roll-forward net_equity_change overflow"))?;
+            }
+            if net_change_sum.value() != Some(u.net_equity_change) {
+                return Err(r.invalid(
+                    "equity roll-forward net_equity_change does not equal sum of equity movements",
+                ));
+            }
+            let mut tie_out = Sum::ZERO;
+            tie_out
+                .add(u.opening_total_equity, false)
+                .ok_or_else(|| r.invalid("equity roll-forward tie-out overflow"))?;
+            tie_out
+                .add(u.net_equity_change, false)
+                .ok_or_else(|| r.invalid("equity roll-forward tie-out overflow"))?;
+            tie_out
+                .add(u.closing_total_equity, true)
+                .ok_or_else(|| r.invalid("equity roll-forward tie-out overflow"))?;
+            if tie_out.value() != Some(0) || u.equity_tie_out_residual != 0 {
+                return Err(r.invalid(
+                    "equity roll-forward opening + net_change != closing or nonzero residual",
+                ));
+            }
+        }
         r.finish()?;
         Ok(Self {
             book_id,
@@ -885,8 +1044,11 @@ fn evaluate_equity(
     if source.effective_from > source.effective_through {
         return Err(input("equity roll-forward effective bounds are reversed"));
     }
-    if source.units.is_empty() {
-        return Err(input("equity roll-forward requires at least one unit"));
+    if source.units.is_empty() || source.units.len() > 4096 {
+        return Err(input("equity roll-forward requires 1..=4096 units"));
+    }
+    if source.equity_movements.len() > MAX_MOVEMENTS {
+        return Err(input("equity roll-forward movements exceed bound"));
     }
     let mut units = source.units.clone();
     units.sort_unstable();
@@ -1765,5 +1927,113 @@ mod tests {
         assert_eq!(decoded.canonical_bytes_v1().unwrap(), bytes);
         assert_ne!(legacy.canonical_bytes().unwrap(), bytes);
         assert!(evaluate_equity_roll_forward(&source).is_err());
+    }
+
+    #[test]
+    fn cash_flow_and_equity_decoders_refuse_corrupted_identities_and_non_canonical_order() {
+        let base_cf = CashFlowStatement {
+            book_id: Id128([0x51; 16]),
+            branch_id: Id128::TRUNK,
+            known_at: 4,
+            label: "FY2026-Q1".into(),
+            effective_from: DateDay(10),
+            effective_through: DateDay(20),
+            cash_account_ids: vec![1, 2],
+            units: vec![CashFlowUnitReport {
+                unit_id: 1,
+                opening_cash: 100,
+                operating: CashFlowSection {
+                    inflows: 50,
+                    outflows: 20,
+                    net: 30,
+                },
+                investing: CashFlowSection::ZERO,
+                financing: CashFlowSection::ZERO,
+                exchange_effects: CashFlowSection::ZERO,
+                net_income: 25,
+                non_cash_adjustments: 5,
+                working_capital_changes: 0,
+                non_operating_adjustments: 0,
+                indirect_operating_cash: 30,
+                direct_vs_indirect_residual: 0,
+                net_cash_change: 30,
+                closing_cash: 130,
+                cash_tie_out_residual: 0,
+            }],
+        };
+        assert_eq!(
+            CashFlowStatement::decode(&base_cf.canonical_bytes().unwrap()).unwrap(),
+            base_cf
+        );
+
+        let mut bad_cfs = Vec::new();
+        let mut cf = base_cf.clone();
+        cf.label = "   ".into();
+        bad_cfs.push(("blank label", cf));
+        let mut cf = base_cf.clone();
+        cf.effective_from = DateDay(21);
+        bad_cfs.push(("reversed dates", cf));
+        let mut cf = base_cf.clone();
+        cf.cash_account_ids = vec![2, 1];
+        bad_cfs.push(("unsorted cash_account_ids", cf));
+        let mut cf = base_cf.clone();
+        cf.cash_account_ids = vec![1, 1];
+        bad_cfs.push(("duplicate cash_account_ids", cf));
+        let mut cf = base_cf.clone();
+        cf.units[0].operating.inflows = -50;
+        cf.units[0].operating.outflows = -80;
+        bad_cfs.push(("negative inflows", cf));
+        let mut cf = base_cf.clone();
+        cf.units[0].closing_cash = 131;
+        bad_cfs.push(("broken tie-out", cf));
+        let mut cf = base_cf.clone();
+        cf.units[0].indirect_operating_cash = 31;
+        bad_cfs.push(("broken indirect bridge", cf));
+        let mut cf = base_cf;
+        cf.units[0].cash_tie_out_residual = 1;
+        bad_cfs.push(("nonzero residual", cf));
+        for (name, mutated) in bad_cfs {
+            let bytes = mutated.canonical_bytes().unwrap();
+            assert!(
+                CashFlowStatement::decode(&bytes).is_err(),
+                "CashFlowStatement::decode must refuse {name}"
+            );
+        }
+
+        let base_eq = evaluate_equity_roll_forward(&prior_period_equity_input()).unwrap();
+        assert_eq!(
+            EquityRollForward::decode(&base_eq.canonical_bytes().unwrap()).unwrap(),
+            base_eq
+        );
+        let mut bad_eqs = Vec::new();
+        let mut eq = base_eq.clone();
+        eq.label.clear();
+        bad_eqs.push(("empty label", eq));
+        let mut eq = base_eq.clone();
+        eq.units.reverse();
+        bad_eqs.push(("unsorted units", eq));
+        let mut eq = base_eq.clone();
+        eq.units[0].opening_total_equity = 999;
+        bad_eqs.push(("broken opening_total", eq));
+        let mut eq = base_eq.clone();
+        eq.units[0].opening_equity_as_adjusted = 999;
+        bad_eqs.push(("broken opening_as_adjusted", eq));
+        let mut eq = base_eq.clone();
+        eq.units[0].closing_transfers_net = 1;
+        bad_eqs.push(("nonzero closing_transfers_net", eq));
+        let mut eq = base_eq.clone();
+        eq.units[0].net_equity_change = 141;
+        bad_eqs.push(("broken net_equity_change", eq));
+        let mut eq = base_eq;
+        eq.units[0].closing_total_equity = 1_141;
+        eq.units[0].closing_contributed_equity = 941;
+        bad_eqs.push(("broken tie-out", eq));
+        for (name, mutated) in bad_eqs {
+            let bytes = mutated.canonical_bytes().unwrap();
+            assert!(
+                EquityRollForward::decode(&bytes).is_err(),
+                "EquityRollForward::decode must refuse {name}"
+            );
+        }
     }
 }

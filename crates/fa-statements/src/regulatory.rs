@@ -1162,6 +1162,23 @@ impl RegulatoryEditReport {
     }
 }
 
+fn validate_edit_terms(edit_id: &str, terms: &[FfiecEditTerm]) -> Result<(), StatementError> {
+    if terms.is_empty() || terms.len() > MAX_EDIT_TERMS {
+        return Err(StatementError::Definition(format!(
+            "edit `{edit_id}` requires 1..=32 linear terms"
+        )));
+    }
+    for term in terms {
+        if term.weight != 1 && term.weight != -1 {
+            return Err(StatementError::Definition(format!(
+                "edit `{edit_id}` has invalid term weight {} on `{}`",
+                term.weight, term.line_code
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn eval_linear_terms(
     terms: &[FfiecEditTerm],
     line_map: &BTreeMap<(&str, usize, u32), i128>,
@@ -1170,19 +1187,9 @@ fn eval_linear_terms(
     unit_id: u32,
     edit_id: &str,
 ) -> Result<i128, StatementError> {
-    if terms.is_empty() || terms.len() > MAX_EDIT_TERMS {
-        return Err(StatementError::Definition(format!(
-            "edit `{edit_id}` requires 1..=32 linear terms"
-        )));
-    }
-    let mut sum = 0i128;
+    validate_edit_terms(edit_id, terms)?;
+    let mut sum = crate::Sum::ZERO;
     for term in terms {
-        if term.weight != 1 && term.weight != -1 {
-            return Err(StatementError::Definition(format!(
-                "edit `{edit_id}` has invalid term weight {} on `{}`",
-                term.weight, term.line_code
-            )));
-        }
         let val = *line_map
             .get(&(term.line_code.as_str(), col_idx, unit_id))
             .ok_or_else(|| {
@@ -1191,42 +1198,55 @@ fn eval_linear_terms(
                     term.line_code
                 ))
             })?;
-        let signed = if term.weight == 1 {
-            val
-        } else {
-            val.checked_neg().ok_or_else(|| StatementError::Overflow {
-                line: term.line_code.clone(),
-                column: col_label.to_string(),
-                unit_id,
-            })?
-        };
-        sum = sum
-            .checked_add(signed)
+        sum.add(val, term.weight == -1)
             .ok_or_else(|| StatementError::Overflow {
                 line: term.line_code.clone(),
                 column: col_label.to_string(),
                 unit_id,
             })?;
     }
-    Ok(sum)
+    sum.value().ok_or_else(|| StatementError::Overflow {
+        line: edit_id.to_string(),
+        column: col_label.to_string(),
+        unit_id,
+    })
 }
 
-/// Evaluate a slice of [`FfiecEditRule`]s against an evaluated [`Statement`].
-///
-/// Any failed `Validity` edit returns an error unless `allow_validity_failures` is set;
-/// when all validity edits pass, returns a certified [`RegulatoryEditReport`].
+/// Evaluate a slice of [`FfiecEditRule`]s against an evaluated [`Statement`],
+/// returning a certified [`RegulatoryEditReport`] with exact pass/fail counts
+/// for every validity and quality edit across all columns and native units.
 pub fn evaluate_regulatory_edits(
     statement: &Statement,
     form_at_quarter: &str,
     edits: &[FfiecEditRule],
 ) -> Result<RegulatoryEditReport, StatementError> {
+    for edit in edits {
+        validate_edit_terms(&edit.edit_id, &edit.lhs_terms)?;
+        validate_edit_terms(&edit.edit_id, &edit.rhs_terms)?;
+    }
     let schedule_digest = Oid(domain_digest(
         crate::OUTPUT_FORMAT.as_bytes(),
         &[&statement.canonical_bytes()?],
     ));
     let mut line_map: BTreeMap<(&str, usize, u32), i128> = BTreeMap::new();
+    let mut seen_lines: BTreeSet<(&str, u32)> = BTreeSet::new();
     let mut unit_ids = BTreeSet::new();
     for line in &statement.lines {
+        if line.amounts.len() != statement.columns.len() {
+            return Err(StatementError::Input(format!(
+                "statement line `{}` (unit {}) has {} amounts, expected {} columns",
+                line.code,
+                line.unit_id,
+                line.amounts.len(),
+                statement.columns.len()
+            )));
+        }
+        if !seen_lines.insert((line.code.as_str(), line.unit_id)) {
+            return Err(StatementError::Input(format!(
+                "statement contains duplicate line `{}` for unit {}",
+                line.code, line.unit_id
+            )));
+        }
         unit_ids.insert(line.unit_id);
         for (col_idx, &val) in line.amounts.iter().enumerate() {
             line_map.insert((line.code.as_str(), col_idx, line.unit_id), val);
@@ -1823,5 +1843,166 @@ mod tests {
             .evaluate_with_instrument_attributes(&input, &full)
             .expect("all declared instrument attributes provided");
         assert_eq!(stmt.definition_name, "ffiec_041_schedule_rc_2026q1");
+    }
+
+    #[test]
+    fn evaluate_regulatory_edits_refuses_duplicate_or_ragged_lines_and_handles_cancelling_extremes() {
+        let rc = RegulatoryScheduleDefinition::ffiec_041_schedule_rc_2026q1();
+        let rc_input = StatementInput {
+            book_id: Id128([1; 16]),
+            branch_id: Id128([0; 16]),
+            known_at: 7,
+            accounts: vec![
+                Account {
+                    id: 1,
+                    code: "1110".into(),
+                    name: "Cash".into(),
+                    account_type: 1,
+                    is_leaf: true,
+                },
+                Account {
+                    id: 2,
+                    code: "3200".into(),
+                    name: "Common Stock".into(),
+                    account_type: 3,
+                    is_leaf: true,
+                },
+            ],
+            units: vec![1],
+            columns: vec![ColumnInput {
+                label: "2026Q1".into(),
+                periods: vec!["2026-Q1".into()],
+                effective_from: None,
+                effective_through: DateDay::from_ymd(2026, 3, 31).unwrap(),
+                balances: vec![
+                    AccountBalance {
+                        account_id: 1,
+                        unit_id: 1,
+                        debits: 1_000,
+                        credits: 0,
+                    },
+                    AccountBalance {
+                        account_id: 2,
+                        unit_id: 1,
+                        debits: 0,
+                        credits: 1_000,
+                    },
+                ],
+            }],
+        };
+        let base_stmt = rc.evaluate(&rc_input).unwrap();
+        let edits = regulatory_edits("FFIEC041:RC@2026Q1").unwrap();
+
+        // Duplicate (code, unit_id) line must be refused rather than silently overwritten.
+        let mut dup = base_stmt.clone();
+        dup.lines.push(dup.lines[0].clone());
+        let dup_err = evaluate_regulatory_edits(&dup, "FFIEC041:RC@2026Q1", &edits).unwrap_err();
+        assert!(dup_err.to_string().contains("duplicate line"), "{dup_err}");
+
+        // Ragged line column length must be refused even on unreferenced lines.
+        let mut ragged = base_stmt.clone();
+        ragged.lines[0].amounts.push(0);
+        let rag_err = evaluate_regulatory_edits(&ragged, "FFIEC041:RC@2026Q1", &edits).unwrap_err();
+        assert!(rag_err.to_string().contains("expected 1 columns"), "{rag_err}");
+
+        // Malformed edit rule must be refused even when the statement has no columns/units.
+        let mut empty_stmt = base_stmt.clone();
+        empty_stmt.columns.clear();
+        empty_stmt.lines.clear();
+        let bad_edit = FfiecEditRule {
+            edit_id: "BAD-WEIGHT".into(),
+            form_at_quarter: "FFIEC041@2026Q1".into(),
+            schedule_code: "RC".into(),
+            kind: FfiecEditKind::Validity,
+            description: "invalid weight".into(),
+            lhs_terms: vec![FfiecEditTerm {
+                line_code: "RCON2170".into(),
+                weight: 2,
+            }],
+            operator: FfiecEditOperator::Equals,
+            rhs_terms: vec![FfiecEditTerm {
+                line_code: "RCON3300".into(),
+                weight: 1,
+            }],
+        };
+        assert!(
+            evaluate_regulatory_edits(&empty_stmt, "FFIEC041@2026Q1", &[bad_edit]).is_err()
+        );
+
+        // Wide exact Sum avoids order-dependent intermediate overflow when cancelling terms
+        // keep the exact sum inside i128 (including negating i128::MIN).
+        let mut extreme = base_stmt;
+        for line in &mut extreme.lines {
+            match line.code.as_str() {
+                "RCON0081" => line.amounts[0] = i128::MAX,
+                "RCON0071" => line.amounts[0] = 10,
+                "RCONJJ34" => line.amounts[0] = -10,
+                "RCON1773" => line.amounts[0] = i128::MIN,
+                "RCON2170" => line.amounts[0] = i128::MAX,
+                _ => {}
+            }
+        }
+        let extreme_edits = vec![
+            FfiecEditRule {
+                edit_id: "EXTREME-ORDER".into(),
+                form_at_quarter: "FFIEC041@2026Q1".into(),
+                schedule_code: "RC".into(),
+                kind: FfiecEditKind::Validity,
+                description: "cancelling intermediate above i128::MAX".into(),
+                lhs_terms: vec![
+                    FfiecEditTerm {
+                        line_code: "RCON0081".into(),
+                        weight: 1,
+                    },
+                    FfiecEditTerm {
+                        line_code: "RCON0071".into(),
+                        weight: 1,
+                    },
+                    FfiecEditTerm {
+                        line_code: "RCONJJ34".into(),
+                        weight: 1,
+                    },
+                ],
+                operator: FfiecEditOperator::Equals,
+                rhs_terms: vec![FfiecEditTerm {
+                    line_code: "RCON2170".into(),
+                    weight: 1,
+                }],
+            },
+            FfiecEditRule {
+                edit_id: "EXTREME-NEG-MIN".into(),
+                form_at_quarter: "FFIEC041@2026Q1".into(),
+                schedule_code: "RC".into(),
+                kind: FfiecEditKind::Validity,
+                description: "negating i128::MIN with cancelling term".into(),
+                lhs_terms: vec![
+                    FfiecEditTerm {
+                        line_code: "RCON1773".into(),
+                        weight: -1,
+                    },
+                    FfiecEditTerm {
+                        line_code: "RCON1773".into(),
+                        weight: 1,
+                    },
+                ],
+                operator: FfiecEditOperator::Equals,
+                rhs_terms: vec![
+                    FfiecEditTerm {
+                        line_code: "RCON0071".into(),
+                        weight: 1,
+                    },
+                    FfiecEditTerm {
+                        line_code: "RCONJJ34".into(),
+                        weight: 1,
+                    },
+                ],
+            },
+        ];
+        let report =
+            evaluate_regulatory_edits(&extreme, "FFIEC041@2026Q1", &extreme_edits).unwrap();
+        assert_eq!(report.validity_passed, 2);
+        assert_eq!(report.validity_failed, 0);
+        assert_eq!(report.rows[0].lhs_mantissa, i128::MAX);
+        assert_eq!(report.rows[1].lhs_mantissa, 0);
     }
 }

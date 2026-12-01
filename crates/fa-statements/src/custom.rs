@@ -1172,6 +1172,7 @@ pub fn apply_presentation_rounding(
     definition: &CustomStatementDefinition,
     spec: &PresentationRoundingSpec,
 ) -> Result<PresentedStatement, StatementError> {
+    definition.validate()?;
     spec.validate()?;
     let divisor_u128 = 10u128.pow(u32::from(spec.scale_reduction_digits));
     let divisor =
@@ -1197,6 +1198,14 @@ pub fn apply_presentation_rounding(
                         def_line.code
                     ))
                 })?;
+            if stmt_line.amounts.len() != col_count {
+                return Err(input(format!(
+                    "statement line `{}` in unit {unit_id} has {} amounts for {} columns",
+                    def_line.code,
+                    stmt_line.amounts.len(),
+                    col_count
+                )));
+            }
             let mut presented_amounts = Vec::with_capacity(col_count);
             let mut rounding_errors = Vec::with_capacity(col_count);
             for (col_idx, &exact) in stmt_line.amounts.iter().enumerate() {
@@ -1217,13 +1226,31 @@ pub fn apply_presentation_rounding(
                 for col_idx in 0..col_count {
                     let mut rounded_op_sum = Sum::ZERO;
                     for op in add {
-                        let v = presented_by_code[op.as_str()][col_idx];
+                        let v = presented_by_code
+                            .get(op.as_str())
+                            .and_then(|vals| vals.get(col_idx))
+                            .copied()
+                            .ok_or_else(|| {
+                                input(format!(
+                                    "formula line `{}` references unavailable operand `{op}`",
+                                    def_line.code
+                                ))
+                            })?;
                         rounded_op_sum.add(v, false).ok_or_else(|| {
                             overflow(&def_line.code, &statement.columns[col_idx].label, unit_id)
                         })?;
                     }
                     for op in subtract {
-                        let v = presented_by_code[op.as_str()][col_idx];
+                        let v = presented_by_code
+                            .get(op.as_str())
+                            .and_then(|vals| vals.get(col_idx))
+                            .copied()
+                            .ok_or_else(|| {
+                                input(format!(
+                                    "formula line `{}` references unavailable operand `{op}`",
+                                    def_line.code
+                                ))
+                            })?;
                         rounded_op_sum.add(v, true).ok_or_else(|| {
                             overflow(&def_line.code, &statement.columns[col_idx].label, unit_id)
                         })?;
@@ -1925,5 +1952,67 @@ mod tests {
             let bytes = def.canonical_bytes().unwrap();
             assert_eq!(CustomStatementDefinition::decode(&bytes).unwrap(), def);
         }
+    }
+
+    #[test]
+    fn presentation_rounding_refuses_invalid_definition_and_mismatched_column_shape() {
+        let def = custom_balance_sheet_def();
+        let stmt = evaluate_custom(
+            &def,
+            &StatementInput {
+                book_id: Id128([0x44; 16]),
+                branch_id: Id128::TRUNK,
+                known_at: 2,
+                accounts: sample_chart(),
+                units: vec![1],
+                columns: vec![ColumnInput {
+                    label: "Q1".into(),
+                    periods: vec!["2026-03".into()],
+                    effective_from: None,
+                    effective_through: DateDay(10),
+                    balances: vec![
+                        AccountBalance {
+                            account_id: 1,
+                            unit_id: 1,
+                            debits: 100,
+                            credits: 0,
+                        },
+                        AccountBalance {
+                            account_id: 5,
+                            unit_id: 1,
+                            debits: 0,
+                            credits: 100,
+                        },
+                    ],
+                }],
+            },
+        )
+        .unwrap();
+        let spec = PresentationRoundingSpec {
+            rounding_law: RoundingLaw::HalfEven,
+            scale_reduction_digits: 2,
+            residual_line_code: "rounding_diff".into(),
+            residual_line_label: "Rounding difference".into(),
+        };
+
+        // 1. Unvalidated definition with unknown formula operand refuses cleanly (no panic).
+        let mut bad_def = def.clone();
+        bad_def.lines.push(CustomLineDefinition {
+            code: "broken_formula".into(),
+            label: "Broken".into(),
+            source: CustomLineSource::Formula {
+                add: vec!["nonexistent_line".into()],
+                subtract: vec![],
+            },
+        });
+        assert!(apply_presentation_rounding(&stmt, &bad_def, &spec).is_err());
+
+        // 2. Statement line with mismatched column count refuses cleanly (no panic).
+        let mut bad_stmt = stmt;
+        bad_stmt.lines[0].amounts.push(0);
+        assert!(matches!(
+            apply_presentation_rounding(&bad_stmt, &def, &spec),
+            Err(StatementError::Input(_))
+        ));
     }
 }
