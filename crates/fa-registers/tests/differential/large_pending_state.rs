@@ -231,7 +231,7 @@ fn retained_holds_beyond_one_batch_continue_release_and_preserve_history() {
     append_retained_hold(&mut kernel, &mut oracle, &mut refs, march);
     let ctx = kernel.ctx();
     let verified = fa_journal::verify_entry_history(&kernel.db, &ctx, &kernel.book, None).unwrap();
-    assert!(verified.entries_checked >= batch_limit + 1);
+    assert!(verified.entries_checked > batch_limit);
     let projections = fa_journal::verify_projections(&kernel.db, &kernel.book, None).unwrap();
     assert!(projections.is_green(), "{projections:?}");
     let live_growth = maintenance_intent(

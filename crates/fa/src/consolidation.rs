@@ -421,8 +421,8 @@ fn declared_pair_inputs<V: Vfs + Clone>(
             let (target, target_at) = by_vid
                 .get(&supersession.target.vid)
                 .ok_or_else(|| invalid_pair_history("reversal target is absent"))?;
-            if pairs.is_some() || pair_extension_bytes(&target.proposal).is_some() {
-                if supersession.target.vid == *vid
+            if (pairs.is_some() || pair_extension_bytes(&target.proposal).is_some())
+                && (supersession.target.vid == *vid
                     || target_at > recorded_at
                     || target.entry_digest != supersession.target.entry_digest
                     || pair_extension_bytes(&target.proposal) != pair_extension_bytes(proposal)
@@ -438,12 +438,11 @@ fn declared_pair_inputs<V: Vfs + Clone>(
                                 || a.base_amount != b.base_amount
                                 || a.dimension_set != b.dimension_set
                                 || a.side.flipped() != b.side
-                        })
-                {
-                    return Err(invalid_pair_history(
-                        "pair reversal is not its immutable target's exact side-swap",
-                    ));
-                }
+                        }))
+            {
+                return Err(invalid_pair_history(
+                    "pair reversal is not its immutable target's exact side-swap",
+                ));
             }
         }
         let Some(pairs) = pairs else {

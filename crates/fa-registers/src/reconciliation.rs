@@ -1004,7 +1004,10 @@ mod tests {
         };
         let mut register = fold(&lines, &entries, &matches).unwrap();
         assert!(register.is_reconciled);
-        assert_eq!(register.outstanding_book_entries, [other.clone()]);
+        assert_eq!(
+            register.outstanding_book_entries.as_slice(),
+            std::slice::from_ref(&other)
+        );
         assert_eq!(register.adjusted_book_balance, amount(40));
         verify_reconciliation_register(&register, &lines, &entries, &matches, epoch).unwrap();
         register.outstanding_book_entries[0] = leg;
