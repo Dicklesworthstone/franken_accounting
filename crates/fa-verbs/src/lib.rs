@@ -1359,6 +1359,16 @@ impl Registry {
         let Json::Obj(fields) = &value else {
             return Err(format!("not a JSON object: {line}"));
         };
+        let disc_count = fields
+            .iter()
+            .filter(|(k, _)| *k == self.envelope.discriminator)
+            .count();
+        if disc_count != 1 {
+            return Err(format!(
+                "expected exactly one `{}` field (found {disc_count}): {line}",
+                self.envelope.discriminator
+            ));
+        }
         let name = value
             .get(&self.envelope.discriminator)
             .and_then(Json::as_str)
@@ -1842,6 +1852,9 @@ mod tests {
         assert!(r.check_line(&no_data).is_err(), "{no_data}");
         let beside = booked("recorded", RECORDED).replace(r#""v":1"#, r#""v":1,"vid":"00ff""#);
         assert!(r.check_line(&beside).is_err(), "{beside}");
+        let dup_event = booked("recorded", RECORDED)
+            .replace(r#""event":"recorded""#, r#""event":"recorded","event":"error""#);
+        assert!(r.check_line(&dup_event).is_err(), "{dup_event}");
         let stale = booked("recorded", RECORDED).replace(r#""v":1"#, r#""v":2"#);
         assert!(r.check_line(&stale).is_err(), "{stale}");
         let half_action = booked("recorded", RECORDED).replace(
