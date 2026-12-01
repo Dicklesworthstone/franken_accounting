@@ -362,8 +362,8 @@ description = "Skip the capability op an admissibility cell requires (post_close
 [[mutant]]
 id = "MUT-036"
 file = "crates/fa-cli/src/cli.rs"
-find = "(\"mode\", s(if tb.activity { \"activity\" } else { \"stock\" })),"
-replace = "(\"mode\", s(&format!(\"{}{}\", if tb.activity { \"activity\" } else { \"stock\" }, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())))),"
+find = "                    \"mode\",\n                    s(if scoped.is_some() {\n                        \"scoped_activity\"\n                    } else if tb.activity {\n                        \"activity\"\n                    } else {\n                        \"stock\"\n                    }),"
+replace = "                    \"mode\",\n                    s(&format!(\"{}{}\", if scoped.is_some() { \"scoped_activity\" } else if tb.activity { \"activity\" } else { \"stock\" }, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()))),"
 law = "FA-INV-11.core"
 killed_by = ["fa-cli::tests/polish_bar.rs::verify_determinism"]
 description = "Inject a wall-clock read into fa tb's robot output, so the same closure no longer prints byte-identical bytes. This is the planted negative fa-nmk4 names for verify-determinism: a timestamp read in a read verb must fail the Polish Bar."
