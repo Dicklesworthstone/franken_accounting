@@ -32,7 +32,7 @@ fn custom_calendar() -> FiscalCalendar {
 
 fn fixture(calendar: FiscalCalendar, kind: AssetCostKind, life: u32) -> Fixture {
     Fixture::from_harness(
-        harness_with_calendar(Vec::new(), None, None, true, calendar),
+        harness_with_calendar(Vec::new(), None, None, true, calendar, None),
         kind,
         10_007,
         7,
@@ -288,4 +288,58 @@ fn retail_special_periods_and_noncanonical_period_rows_cannot_charge() {
         .is_err()
     );
     assert_eq!(f.h.db.frontier().unwrap(), at);
+}
+
+#[test]
+fn close_asset_discovery_checks_period_kind_at_the_selected_prefix() {
+    let calendar = FiscalCalendar::monthly("migrated-assets", 1, 1).unwrap();
+    let selected = PeriodRef {
+        calendar: calendar.id.clone(),
+        code: "FY2026-P01".into(),
+    };
+    let mut h = harness_with_calendar(
+        Vec::new(),
+        None,
+        None,
+        true,
+        calendar,
+        Some(DateDay::from_ymd(2026, 3, 1).unwrap()),
+    );
+    let before = h.db.frontier().unwrap();
+    let vid = fa_model::period_vid(&selected.calendar, &selected.code);
+    let historical = h.db.vertex_at(vid, before).unwrap().unwrap();
+    assert_eq!(
+        fa_journal::rows::PeriodRow::decode(&historical)
+            .unwrap()
+            .kind,
+        PeriodKind::Historical
+    );
+    let mut damage = fgdb::WriteBatch::new(relation::IN_BOOK);
+    damage.compare_and_set_vertex_property(
+        vid,
+        property::PERIOD_KIND,
+        fa_journal::rows::prop(&historical, property::PERIOD_KIND).cloned(),
+        CanonicalScalar::Int(0), // Normal
+        fgdb::WriteMismatchPolicy::AbortWrite,
+    );
+    h.write_raw(damage);
+    let after = h.db.frontier().unwrap();
+    let discover = |at| {
+        fa_journal::asset_cost::period_asset_charges(
+            &h.db,
+            &h.ctx(),
+            &h.book,
+            &cap(),
+            selected.clone(),
+            at,
+        )
+    };
+    let refusal = discover(before).unwrap().unwrap_err();
+    assert!(refusal.message.contains("complete normal fiscal periods"));
+    assert!(matches!(
+        discover(after),
+        Err(fa_journal::KernelError::Corrupt(message))
+            if message.contains("canonical birth definition")
+    ));
+    assert_eq!(h.db.frontier().unwrap(), after);
 }

@@ -524,6 +524,7 @@ fn harness_configured_coverage(
         cash_limit,
         coverage,
         FiscalCalendar::monthly("cal", 1, 1).unwrap(),
+        None,
     )
 }
 
@@ -533,6 +534,7 @@ fn harness_with_calendar(
     cash_limit: Option<BalanceLimit>,
     coverage: bool,
     calendar: FiscalCalendar,
+    opening_date: Option<DateDay>,
 ) -> Harness {
     let runtime = RuntimeBuilder::new().build().expect("runtime");
     let root = runtime.request_cx_with_budget(Budget::INFINITE);
@@ -557,7 +559,7 @@ fn harness_with_calendar(
         calendar: calendar.clone(),
         time_zone_policy,
         entities,
-        opening_date: None,
+        opening_date,
     };
     let symbols = SymbolTable::compiled();
     runtime
