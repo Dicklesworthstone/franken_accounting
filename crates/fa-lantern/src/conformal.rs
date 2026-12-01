@@ -236,9 +236,19 @@ impl LabeledDetectorMetrics {
         true_negatives: u64,
         false_negatives: u64,
     ) -> Self {
-        let precision = wilson_interval_95_bps(true_positives, true_positives + false_positives);
-        let recall = wilson_interval_95_bps(true_positives, true_positives + false_negatives);
-        let clean_fpr = wilson_interval_95_bps(false_positives, false_positives + true_negatives);
+        let interval = |successes: u64, failures: u64| match successes.checked_add(failures) {
+            Some(trials) => wilson_interval_95_bps(successes, trials),
+            None => WilsonIntervalBps {
+                successes,
+                trials: u64::MAX,
+                point_estimate_bps: 0,
+                lower_bps: 0,
+                upper_bps: 10_000,
+            },
+        };
+        let precision = interval(true_positives, false_positives);
+        let recall = interval(true_positives, false_negatives);
+        let clean_fpr = interval(false_positives, true_negatives);
         Self {
             true_positives,
             false_positives,
@@ -616,5 +626,13 @@ mod tests {
             fallback_card.selected_threshold,
             fallback_card.pinned_fallback_threshold
         );
+
+        let extreme = LabeledDetectorMetrics::from_counts(u64::MAX, 1, u64::MAX, 1);
+        assert_eq!(extreme.precision.lower_bps, 0);
+        assert_eq!(extreme.precision.upper_bps, 10_000);
+        assert_eq!(extreme.recall.lower_bps, 0);
+        assert_eq!(extreme.recall.upper_bps, 10_000);
+        assert_eq!(extreme.clean_fpr.lower_bps, 0);
+        assert_eq!(extreme.clean_fpr.upper_bps, 10_000);
     }
 }

@@ -287,7 +287,9 @@ impl Procedure for ThresholdSplitting {
             for leg in &e.entry.proposal.legs {
                 work.leg()?;
                 let Some(unit) = book.units.get(leg.amount.unit) else {
-                    continue;
+                    return Err(
+                        KernelError::Corrupt("a leg names an unregistered unit".into()).into(),
+                    );
                 };
                 if !matches!(unit.kind, fa_money::UnitKind::Currency { iso4217 } if iso4217 == currency)
                 {
@@ -404,8 +406,9 @@ fn round_excess(
     }
     let excess = observed.checked_sub(expected).ok_or_else(overflow)?;
     let squared = excess.checked_mul(excess).ok_or_else(overflow)?;
+    let non_round = total.checked_sub(round).ok_or_else(overflow)?;
     let variance = expected
-        .checked_mul(u128::from(total - round))
+        .checked_mul(u128::from(non_round))
         .ok_or_else(overflow)?;
     Ok(Some((squared, variance)))
 }

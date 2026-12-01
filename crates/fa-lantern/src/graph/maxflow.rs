@@ -37,6 +37,11 @@ pub(crate) fn max_flow(
     work: &mut Meter<'_>,
 ) -> Result<Flow, LanternError> {
     const WHAT: &str = "graph.ultimate_beneficiary flow";
+    if source >= n || sink >= n || source == sink {
+        return Err(LanternError::Overflow(
+            "graph.ultimate_beneficiary endpoints",
+        ));
+    }
     // Residual capacities, with a reverse arc for every forward arc.
     let mut residual: Vec<BTreeMap<usize, i128>> = vec![BTreeMap::new(); n];
     for (&(u, v), &c) in capacity {
@@ -161,5 +166,14 @@ mod tests {
         );
         assert_eq!(f.value, 10);
         assert!(!f.complete);
+    }
+
+    #[test]
+    fn equal_or_out_of_bounds_endpoints_return_error() {
+        let capacity = BTreeMap::new();
+        let mut work = Meter::new("graph.ultimate_beneficiary", None, None);
+        assert!(max_flow(2, &capacity, 0, 0, 1, &mut work).is_err());
+        assert!(max_flow(2, &capacity, 2, 0, 1, &mut work).is_err());
+        assert!(max_flow(2, &capacity, 0, 2, 1, &mut work).is_err());
     }
 }

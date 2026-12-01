@@ -44,9 +44,35 @@ pub fn first_digit(mut m: u128) -> u8 {
     m as u8
 }
 
+fn counts_total(counts: &[u64]) -> Result<u64, LanternError> {
+    counts
+        .iter()
+        .try_fold(0u64, |acc, &c| acc.checked_add(c))
+        .ok_or(LanternError::Overflow("benford population"))
+}
+
+fn check_bucket_lengths(
+    counts: &[u64],
+    expected_1e9: &[i128],
+    procedure: &str,
+) -> Result<(), LanternError> {
+    if counts.len() != expected_1e9.len() {
+        return Err(LanternError::Parameter {
+            procedure: procedure.into(),
+            name: "counts".into(),
+            message: format!(
+                "bucket count {} does not match expected table length {}",
+                counts.len(),
+                expected_1e9.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Nigrini's MAD at nine decimal places: `Σ|O_d/N − P_d| / 9`.
 pub fn mad_1e9(counts: &[u64; 9]) -> Result<i128, LanternError> {
-    let n = i128::from(counts.iter().sum::<u64>());
+    let n = i128::from(counts_total(counts)?);
     if n == 0 {
         return Ok(0);
     }
@@ -84,6 +110,13 @@ pub fn expected_counts_1e9(n: u64, expected_1e9: &[i128]) -> Result<Vec<u64>, La
     let mut floor_sum: u64 = 0;
 
     for (idx, &p) in expected_1e9.iter().enumerate() {
+        if p < 0 {
+            return Err(LanternError::Parameter {
+                procedure: "benford.expected_counts".into(),
+                name: "expected_1e9".into(),
+                message: "expected proportion must be non-negative".into(),
+            });
+        }
         let prod = n_i
             .checked_mul(p)
             .ok_or(LanternError::Overflow("benford expected count product"))?;
@@ -133,7 +166,8 @@ pub fn ks_1e9(counts: &[u64; 9]) -> Result<i128, LanternError> {
 /// Kolmogorov-Smirnov supremum distance $D = \max_k |F_{\text{obs}}(k) - F_{\text{exp}}(k)|$
 /// at nine decimal places (`10^9` scale) over an expected-proportion table (`fa-vpk`).
 pub fn ks_table_1e9(counts: &[u64], expected_1e9: &[i128]) -> Result<i128, LanternError> {
-    let total: u64 = counts.iter().sum();
+    check_bucket_lengths(counts, expected_1e9, "benford.ks")?;
+    let total = counts_total(counts)?;
     if total == 0 || expected_1e9.is_empty() {
         return Ok(0);
     }
@@ -419,8 +453,9 @@ pub fn second_digit(m: u128) -> u8 {
 
 /// Nigrini's MAD over a bucket table of expected proportions at 10^9 scale.
 pub fn mad_table_1e9(counts: &[u64], expected_1e9: &[i128]) -> Result<i128, LanternError> {
+    check_bucket_lengths(counts, expected_1e9, "benford.mad")?;
     let k = i128::try_from(expected_1e9.len()).map_err(|_| LanternError::Overflow("buckets"))?;
-    let n = i128::from(counts.iter().sum::<u64>());
+    let n = i128::from(counts_total(counts)?);
     if n == 0 || k == 0 {
         return Ok(0);
     }
@@ -445,7 +480,8 @@ pub fn mad_table_1e9(counts: &[u64], expected_1e9: &[i128]) -> Result<i128, Lant
 
 /// Pearson's chi-square at six decimal places over `expected_1e9`.
 pub fn chi_square_table_1e6(counts: &[u64], expected_1e9: &[i128]) -> Result<i128, LanternError> {
-    let total: u64 = counts.iter().sum();
+    check_bucket_lengths(counts, expected_1e9, "benford.chi_square")?;
+    let total = counts_total(counts)?;
     if total == 0 {
         return Ok(0);
     }
@@ -455,6 +491,13 @@ pub fn chi_square_table_1e6(counts: &[u64], expected_1e9: &[i128]) -> Result<i12
     let n = i128::from(total);
     let mut sum: i128 = 0;
     for (&c, &p) in counts.iter().zip(expected_1e9.iter()) {
+        if p <= 0 {
+            return Err(LanternError::Parameter {
+                procedure: "benford.chi_square".into(),
+                name: "expected_1e9".into(),
+                message: "expected proportion must be strictly positive".into(),
+            });
+        }
         let expected = n
             .checked_mul(p)
             .ok_or(LanternError::Overflow("chi-square expected"))?;
@@ -475,7 +518,8 @@ pub fn chi_square_table_1e6(counts: &[u64], expected_1e9: &[i128]) -> Result<i12
 
 /// Maximum per-bucket Nigrini Z-score at 3 decimal places (`1000 = 1.000`).
 pub fn max_z_milli(counts: &[u64], expected_1e9: &[i128]) -> Result<i128, LanternError> {
-    let total: u64 = counts.iter().sum();
+    check_bucket_lengths(counts, expected_1e9, "benford.z_score")?;
+    let total = counts_total(counts)?;
     if total == 0 {
         return Ok(0);
     }
@@ -892,5 +936,57 @@ mod tests {
         assert_eq!(ks_critical_1e9(10_000, 1_000).unwrap(), 12_200_000);
         assert_eq!(ks_critical_1e9(10_000, 500).unwrap(), 13_600_000);
         assert_eq!(ks_critical_1e9(10_000, 100).unwrap(), 16_300_000);
+    }
+
+    #[test]
+    fn digit_tables_refuse_length_mismatch_u64_sum_overflow_and_non_positive_proportions() {
+        let overflowing = [u64::MAX, 1, 0, 0, 0, 0, 0, 0, 0];
+        assert!(matches!(
+            mad_1e9(&overflowing),
+            Err(LanternError::Overflow(_))
+        ));
+        assert!(matches!(
+            ks_table_1e9(&overflowing, &BENFORD_1E9),
+            Err(LanternError::Overflow(_))
+        ));
+        assert!(matches!(
+            mad_table_1e9(&overflowing, &BENFORD_1E9),
+            Err(LanternError::Overflow(_))
+        ));
+        assert!(matches!(
+            chi_square_table_1e6(&overflowing, &BENFORD_1E9),
+            Err(LanternError::Overflow(_))
+        ));
+        assert!(matches!(
+            max_z_milli(&overflowing, &BENFORD_1E9),
+            Err(LanternError::Overflow(_))
+        ));
+
+        let short = [10u64; 8];
+        assert!(matches!(
+            ks_table_1e9(&short, &BENFORD_1E9),
+            Err(LanternError::Parameter { .. })
+        ));
+        assert!(matches!(
+            mad_table_1e9(&short, &BENFORD_1E9),
+            Err(LanternError::Parameter { .. })
+        ));
+        assert!(matches!(
+            chi_square_table_1e6(&short, &BENFORD_1E9),
+            Err(LanternError::Parameter { .. })
+        ));
+        assert!(matches!(
+            max_z_milli(&short, &BENFORD_1E9),
+            Err(LanternError::Parameter { .. })
+        ));
+
+        assert!(matches!(
+            expected_counts_1e9(100, &[500_000_000, -1]),
+            Err(LanternError::Parameter { .. })
+        ));
+        assert!(matches!(
+            chi_square_table_1e6(&[10, 10], &[500_000_000, 0]),
+            Err(LanternError::Parameter { .. })
+        ));
     }
 }
