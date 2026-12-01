@@ -119,14 +119,21 @@ pub fn slots(text: &str) -> Vec<&str> {
     out
 }
 
-/// Fills `text`'s slots from `values`.
+/// Fills `text`'s slots from `values` in a single pass so a value containing
+/// `{another_slot}` is never re-expanded.
 ///
 /// # Errors
 ///
 /// A slot that [`SLOTS`] does not declare, or that `values` does not fill.
 pub fn fill(text: &str, values: &[(&str, String)]) -> Result<String, String> {
-    let mut out = text.to_string();
-    for slot in slots(text) {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            break;
+        };
+        let slot = &after[..close];
         if !SLOTS.iter().any(|(s, _)| *s == slot) {
             return Err(format!("slot `{{{slot}}}` is not a declared slot"));
         }
@@ -135,8 +142,11 @@ pub fn fill(text: &str, values: &[(&str, String)]) -> Result<String, String> {
             .find(|(s, _)| *s == slot)
             .map(|(_, v)| v.as_str())
             .ok_or_else(|| format!("slot `{{{slot}}}` has no value"))?;
-        out = out.replacen(&format!("{{{slot}}}"), value, 1);
+        out.push_str(&rest[..open]);
+        out.push_str(value);
+        rest = &after[close + 1..];
     }
+    out.push_str(rest);
     Ok(out)
 }
 
@@ -178,6 +188,16 @@ mod tests {
         assert_eq!(
             fill("On `{variant}`.", &[("variant", "native".into())]),
             Ok("On `native`.".into())
+        );
+        assert_eq!(
+            fill(
+                "{inputs} on {variant}",
+                &[
+                    ("inputs", "{variant}".into()),
+                    ("variant", "native".into()),
+                ]
+            ),
+            Ok("{variant} on native".into())
         );
     }
 }

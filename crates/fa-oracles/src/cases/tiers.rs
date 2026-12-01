@@ -164,10 +164,13 @@ impl Tiers {
                     LoadErrorKind::MissingField,
                     "a tier row records two readers (reader and second_reader)".into(),
                 ));
-            } else if reader == second_reader {
+            } else if reader.trim() == second_reader.trim() {
                 errs.push(fail(
                     LoadErrorKind::UnknownValue,
-                    format!("`{reader}` is both readers; two readers classify independently"),
+                    format!(
+                        "`{}` is both readers; two readers classify independently",
+                        reader.trim()
+                    ),
                 ));
             }
             if tier != t1.max(t2) {
@@ -499,6 +502,15 @@ mod tests {
                 "jet.weekend",
                 "second_reader = \"MaroonCat\"",
                 "second_reader = \"StormyLion\"",
+            ),
+            LoadErrorKind::UnknownValue,
+            "`StormyLion` is both readers",
+        );
+        refused(
+            &row_edit(
+                "jet.weekend",
+                "second_reader = \"MaroonCat\"",
+                "second_reader = \" StormyLion \"",
             ),
             LoadErrorKind::UnknownValue,
             "`StormyLion` is both readers",
