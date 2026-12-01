@@ -327,8 +327,8 @@ fn scan_methods_in_block(masked: &str, start: usize, end: usize, out: &mut Vec<B
                 i += 1;
             }
             _ if depth == 0
-                && (masked[i..end].starts_with("pub fn ")
-                    || masked[i..end].starts_with("pub async fn ")) =>
+                && (bytes[i..end].starts_with(b"pub fn ")
+                    || bytes[i..end].starts_with(b"pub async fn ")) =>
             {
                 let prev_ok = i == start || !is_ident_byte(bytes[i - 1]);
                 if !prev_ok {
@@ -336,7 +336,7 @@ fn scan_methods_in_block(masked: &str, start: usize, end: usize, out: &mut Vec<B
                     continue;
                 }
                 let fn_start = i;
-                let prefix_len = if masked[i..end].starts_with("pub async fn ") {
+                let prefix_len = if bytes[i..end].starts_with(b"pub async fn ") {
                     "pub async fn ".len()
                 } else {
                     "pub fn ".len()
@@ -625,5 +625,23 @@ mod tests {
             client_errs.iter().any(|e| e.contains("Budget::INFINITE")),
             "planted Budget::INFINITE in client.rs must fail api_lint: {client_errs:?}"
         );
+    }
+
+    #[test]
+    fn extract_impl_book_methods_handles_non_ascii_bytes_without_panicking() {
+        let src = r#"
+impl Book {
+    const MARKER: char = '§';
+    pub fn scoped_read(&self, cx: &Cx, cap: &Capability) -> Result<(), BookError> {
+        let _ = Self::MARKER;
+        Ok(())
+    }
+}
+"#;
+        let methods = extract_impl_book_methods(src);
+        assert_eq!(methods.len(), 1);
+        assert_eq!(methods[0].name, "scoped_read");
+        assert!(methods[0].has_context_param());
+        assert!(methods[0].has_capability_param());
     }
 }

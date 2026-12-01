@@ -3,7 +3,7 @@
 //! every claimed `KILLED` row carries matching kill-log digests, and detects
 //! stale results whenever a `registries/mutants.toml` row changes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use fa_registry::evidence_artifacts::blake3_hex;
@@ -208,6 +208,10 @@ fn parse_toml_string(raw: &str, line_no: usize) -> Result<String, String> {
                     ));
                 }
             }
+        } else if ch == '"' {
+            return Err(format!(
+                "mutation artifact line {line_no}: unescaped quote inside string"
+            ));
         } else {
             out.push(ch);
         }
@@ -230,6 +234,7 @@ pub fn parse_campaign_artifact(text: &str) -> Result<CampaignArtifact, String> {
     let mut mutants_declared: Option<usize> = None;
     let mut killed_declared: Option<usize> = None;
     let mut mutants: Vec<ArtifactMutant> = Vec::new();
+    let mut seen_keys: BTreeSet<&str> = BTreeSet::new();
 
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
@@ -246,6 +251,7 @@ pub fn parse_campaign_artifact(text: &str) -> Result<CampaignArtifact, String> {
                 row_digest: None,
                 kills: Vec::new(),
             });
+            seen_keys.clear();
             section = Section::Mutant;
             continue;
         }
@@ -261,6 +267,7 @@ pub fn parse_campaign_artifact(text: &str) -> Result<CampaignArtifact, String> {
                 remote: String::new(),
                 log_digest: None,
             });
+            seen_keys.clear();
             section = Section::Kill;
             continue;
         }
@@ -271,6 +278,11 @@ pub fn parse_campaign_artifact(text: &str) -> Result<CampaignArtifact, String> {
         };
         let key = k.trim();
         let val = v.trim();
+        if !seen_keys.insert(key) {
+            return Err(format!(
+                "mutation artifact line {line_no}: duplicate key `{key}` in section"
+            ));
+        }
         match section {
             Section::Header => match key {
                 "commit" => commit = parse_toml_string(val, line_no)?,
@@ -711,4 +723,50 @@ fn committed_kernel_laws_mutation_record_verifies() {
             report.stale_rows
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn parse_campaign_artifact_refuses_unescaped_quotes_and_duplicate_keys() {
+    let base = "\
+commit = \"0123456789abcdef0123456789abcdef01234567\"
+tree = \"fedcba9876543210fedcba9876543210fedcba98\"
+toolchain = \"rustc 1.100.0-nightly\"
+worker = \"synthetic\"
+mutants = 1
+killed = 1
+
+[[mutant]]
+id = \"MUT-001\"
+verdict = \"KILLED\"
+law = \"FA-INV-01\"
+file = \"crates/fa-money/src/amount.rs\"
+[[mutant.kill]]
+test = \"fa-money::lib::t\"
+excerpt = \"test t ... FAILED\"
+remote = \"exit=101\"
+";
+    assert!(parse_campaign_artifact(base).is_ok());
+
+    let unescaped = base.replace("worker = \"synthetic\"", "worker = \"syn\" \"thetic\"");
+    let err = parse_campaign_artifact(&unescaped).unwrap_err();
+    assert!(err.contains("unescaped quote"), "{err}");
+
+    let dup_header = format!("commit = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n{base}");
+    let err = parse_campaign_artifact(&dup_header).unwrap_err();
+    assert!(err.contains("duplicate key `commit`"), "{err}");
+
+    let dup_verdict = base.replace(
+        "verdict = \"KILLED\"",
+        "verdict = \"SURVIVED\"\nverdict = \"KILLED\"",
+    );
+    let err = parse_campaign_artifact(&dup_verdict).unwrap_err();
+    assert!(err.contains("duplicate key `verdict`"), "{err}");
+
+    let dup_kill = base.replace(
+        "remote = \"exit=101\"",
+        "remote = \"exit=0\"\nremote = \"exit=101\"",
+    );
+    let err = parse_campaign_artifact(&dup_kill).unwrap_err();
+    assert!(err.contains("duplicate key `remote`"), "{err}");
 }
