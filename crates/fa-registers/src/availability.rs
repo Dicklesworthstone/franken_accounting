@@ -74,7 +74,8 @@ pub struct AvailabilityDrift {
     /// That account's code, when it names an account of this book.
     pub stored_account_code: Option<String>,
     /// The period the stored cell claims (`effective_period`); for a period
-    /// cell anything but `Some(period)` is drift.
+    /// cell anything but `Some(period)` is drift, and for a lifetime cell any
+    /// present or malformed `effective_period` is drift.
     pub stored_period: Option<String>,
 }
 
@@ -347,8 +348,13 @@ pub fn verify_availability<V: asupersync::fs::Vfs + Clone>(
             .filter(|row| row.labels.contains(&label::LIMIT_CELL));
         let stored = row.as_ref().and_then(|r| LimitCell::decode(r).ok());
         let stored_account = row.as_ref().and_then(|r| cell_account(r).ok().flatten());
-        let stored_period = row.as_ref().and_then(|r| cell_period(r).ok().flatten());
-        let period_bound = period.is_none() || stored_period == *period;
+        let stored_period_res = row.as_ref().map(cell_period);
+        let stored_period = stored_period_res
+            .as_ref()
+            .and_then(|res| res.as_ref().ok().cloned().flatten());
+        let period_bound = stored_period_res
+            .as_ref()
+            .is_some_and(|res| res.as_ref().ok() == Some(period));
         if stored != Some(*refolded) || stored_account != Some(*vid) || !period_bound {
             drift.push(AvailabilityDrift {
                 account: *vid,

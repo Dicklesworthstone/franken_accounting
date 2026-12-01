@@ -3207,6 +3207,120 @@ fn a_limit_cell_rebound_to_another_account_fails_closed_and_verify_names_both() 
 }
 
 #[test]
+fn lifetime_limit_cell_rejects_spurious_or_malformed_effective_period() {
+    let mut h = harness();
+    let usd = h.usd;
+    let spec = AccountSpec {
+        code: "1120".into(),
+        name: "Lifetime limited".into(),
+        account_type: 1,
+        normal_balance: 0,
+        is_leaf: true,
+        unit_policy: UnitPolicy::Single(usd),
+        parent_code: None,
+        limit: Some(BalanceLimit {
+            lower: Some(0),
+            upper: None,
+            scope: LimitScope::Lifetime,
+        }),
+    };
+    {
+        let ctx = h.ctx();
+        let db = &mut h.db;
+        let book = &h.book;
+        let day = DateDay::from_ymd(2026, 1, 1).unwrap();
+        let description = Erasable::seal(
+            &"chart".to_string(),
+            None,
+            &book.seal_key,
+            [7; 32],
+            [8; 24],
+        );
+        h.runtime
+            .block_on(async move {
+                install_chart(
+                    db,
+                    &ctx,
+                    book,
+                    &[spec],
+                    PRINCIPAL,
+                    day,
+                    b"one-lifetime-limited",
+                    description,
+                    &Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap(),
+                )
+                .await
+            })
+            .expect("kernel")
+            .expect("installs");
+    }
+    let a = account_vid(h.book.book_id, "1120");
+    let cell_a = limit_cell_vid(a);
+
+    // Positive control: clean lifetime cell verifies green.
+    let intact = fa_registers::verify_availability(&h.db, &h.book, None).unwrap();
+    assert!(intact.is_green(), "{intact:?}");
+
+    // Spurious effective_period on a lifetime cell is reported as drift.
+    let mut batch = WriteBatch::new(relation::IN_BOOK);
+    batch.set_vertex_property(
+        cell_a,
+        property::EFFECTIVE_PERIOD,
+        Some(CanonicalScalar::ucs_basic_text(&h.march).unwrap()),
+    );
+    h.write_derived(batch);
+    let spurious = fa_registers::verify_availability(&h.db, &h.book, None).unwrap();
+    assert!(!spurious.is_green(), "{spurious:?}");
+    assert_eq!(spurious.drift.len(), 1);
+    assert_eq!(spurious.drift[0].account, a);
+    assert_eq!(spurious.drift[0].period, None);
+    assert_eq!(
+        spurious.drift[0].stored_period.as_deref(),
+        Some(h.march.as_str())
+    );
+
+    // Malformed non-text effective_period on a lifetime cell is also drift.
+    let mut batch = WriteBatch::new(relation::IN_BOOK);
+    batch.set_vertex_property(cell_a, property::EFFECTIVE_PERIOD, Some(CanonicalScalar::Int(7)));
+    h.write_derived(batch);
+    let malformed = fa_registers::verify_availability(&h.db, &h.book, None).unwrap();
+    assert!(!malformed.is_green(), "{malformed:?}");
+    assert_eq!(malformed.drift.len(), 1);
+    assert_eq!(malformed.drift[0].account, a);
+    assert_eq!(malformed.drift[0].period, None);
+    assert_eq!(malformed.drift[0].stored_period, None);
+
+    // Clearing the spurious property restores a green check.
+    let mut batch = WriteBatch::new(relation::IN_BOOK);
+    batch.set_vertex_property(cell_a, property::EFFECTIVE_PERIOD, None);
+    h.write_derived(batch);
+    let restored = fa_registers::verify_availability(&h.db, &h.book, None).unwrap();
+    assert!(restored.is_green(), "{restored:?}");
+}
+
+#[test]
+fn check_register_equals_refuses_forged_as_of_effective() {
+    let mut h = harness();
+    h.post_rent(12_500, b"rent-for-claim");
+    let cell = fa_registers::EntityCellKey {
+        account: h.rent,
+        unit_id: h.usd.0,
+        period: h.march.clone(),
+        entity: None,
+    };
+    let claim = fa_registers::register_equals(&h.db, &h.book, &cell, None).unwrap();
+    assert!(fa_registers::check_register_equals(&h.db, &h.book, &claim).unwrap());
+
+    let mut forged_date = claim.clone();
+    forged_date.as_of_effective = DateDay(claim.as_of_effective.0 - 1);
+    assert!(!fa_registers::check_register_equals(&h.db, &h.book, &forged_date).unwrap());
+
+    let mut forged_amount = claim;
+    forged_amount.amount = Amount::new(h.usd, forged_amount.amount.mantissa + 1);
+    assert!(!fa_registers::check_register_equals(&h.db, &h.book, &forged_amount).unwrap());
+}
+
+#[test]
 fn equal_sum_histories_with_different_leg_orders_have_distinct_fold_digests() {
     let mut a = harness();
     let mut b = harness();
