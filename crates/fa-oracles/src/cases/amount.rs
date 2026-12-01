@@ -63,14 +63,24 @@ pub fn parse_amount(text: &str, scale: u8) -> Result<i128, AmountError> {
             scale,
         });
     }
-    let mut value: i128 = 0;
+    let mut mag: u128 = 0;
     for b in whole.bytes().chain(frac.bytes()) {
-        value = value
+        mag = mag
             .checked_mul(10)
-            .and_then(|v| v.checked_add(i128::from(b - b'0')))
+            .and_then(|v| v.checked_add(u128::from(b - b'0')))
             .ok_or(AmountError::Overflow)?;
     }
-    Ok(if negative { -value } else { value })
+    if negative {
+        if mag == i128::MIN.unsigned_abs() {
+            Ok(i128::MIN)
+        } else {
+            i128::try_from(mag)
+                .map(|v| -v)
+                .map_err(|_| AmountError::Overflow)
+        }
+    } else {
+        i128::try_from(mag).map_err(|_| AmountError::Overflow)
+    }
 }
 
 /// `value` minor units rendered at `scale` (the inverse of [`parse_amount`]).
@@ -156,9 +166,27 @@ mod tests {
 
     #[test]
     fn formatting_inverts_parsing() {
-        for (v, scale) in [(56_000_000_000, 2), (-1, 2), (0, 2), (98_727, 0), (5, 3)] {
+        for (v, scale) in [
+            (56_000_000_000, 2),
+            (-1, 2),
+            (0, 2),
+            (98_727, 0),
+            (5, 3),
+            (i128::MAX, 0),
+            (i128::MAX, 2),
+            (i128::MIN, 0),
+            (i128::MIN, 2),
+        ] {
             assert_eq!(parse_amount(&format_amount(v, scale), scale), Ok(v));
         }
+        assert_eq!(
+            parse_amount("-170141183460469231731687303715884105729", 0),
+            Err(AmountError::Overflow)
+        );
+        assert_eq!(
+            parse_amount("170141183460469231731687303715884105728", 0),
+            Err(AmountError::Overflow)
+        );
         assert_eq!(format_amount(-1, 2), "-0.01");
         assert_eq!(format_amount(1, 0), "1");
     }

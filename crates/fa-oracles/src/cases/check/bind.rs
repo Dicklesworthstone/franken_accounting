@@ -281,21 +281,28 @@ pub fn rows_block_sha256(text: &str, complaint: &str) -> Result<String, String> 
     let want = format!("complaint = \"{complaint}\"");
     // Each row: (start byte of its header line, end byte of its last field line, its complaint matches).
     let mut rows: Vec<(usize, usize, bool)> = Vec::new();
+    let mut in_row = false;
     let mut at = 0;
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim_end_matches(['\n', '\r']);
-        if trimmed.trim() == "[[row]]" {
+        let t = trimmed.trim();
+        if t == "[[row]]" {
             rows.push((at, at + line.len(), false));
-        } else if let Some(row) = rows.last_mut() {
-            let t = trimmed.trim();
-            if t.starts_with('[') {
-                // Another table ends the rows.
+            in_row = true;
+        } else if t.starts_with('[') {
+            // Another table ends any active [[row]] block and breaks contiguity.
+            if in_row {
                 rows.push((at, at, false));
-            } else if !t.is_empty() && !t.starts_with('#') {
-                row.1 = at + line.len();
-                if t == want {
-                    row.2 = true;
-                }
+                in_row = false;
+            }
+        } else if in_row
+            && !t.is_empty()
+            && !t.starts_with('#')
+            && let Some(row) = rows.last_mut()
+        {
+            row.1 = at + line.len();
+            if t == want {
+                row.2 = true;
             }
         }
         at += line.len();
@@ -350,4 +357,27 @@ pub fn literal_in(lit: &str, quote: &str) -> bool {
         from = start + quote[start..].chars().next().map_or(1, char::len_utf8);
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_block_sha256_ignores_non_row_tables_carrying_a_complaint_field() {
+        let valid = "[[row]]\ncomplaint = \"c1\"\namount = \"10.00\"\n";
+        let expected = sha256::hex(&sha256::digest(valid.as_bytes()));
+        assert_eq!(rows_block_sha256(valid, "c1").unwrap(), expected);
+
+        let with_other_table =
+            "[[row]]\ncomplaint = \"c1\"\namount = \"10.00\"\n[meta]\ncomplaint = \"c1\"\n";
+        assert_eq!(
+            rows_block_sha256(with_other_table, "c1").unwrap(),
+            expected,
+            "a non-[[row]] table must not be hashed as a [[row]] block"
+        );
+
+        let split_by_other_table = "[[row]]\ncomplaint = \"c1\"\n[meta]\nkey = \"v\"\n[[row]]\ncomplaint = \"c1\"\n";
+        assert!(rows_block_sha256(split_by_other_table, "c1").is_err());
+    }
 }

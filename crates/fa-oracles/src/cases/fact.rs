@@ -422,6 +422,9 @@ pub fn check_anchor(kind: AnchorKind, anchor: &str) -> Result<(), String> {
             .strip_prefix(prefix)
             .ok_or_else(|| format!("expected `{prefix}<first>-<last>`"))?;
         let (a, b) = body.split_once('-').ok_or("expected `<first>-<last>`")?;
+        if !a.bytes().all(|c| c.is_ascii_digit()) || !b.bytes().all(|c| c.is_ascii_digit()) {
+            return Err("range bounds must be integers".into());
+        }
         let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) else {
             return Err("range bounds must be integers".into());
         };
@@ -451,6 +454,9 @@ pub fn check_anchor(kind: AnchorKind, anchor: &str) -> Result<(), String> {
         AnchorKind::Line => range(anchor, 'l'),
         AnchorKind::Paragraph => {
             let n = anchor.strip_prefix("para").ok_or("expected `para<n>`")?;
+            if !n.bytes().all(|c| c.is_ascii_digit()) {
+                return Err("the paragraph number is a positive integer".into());
+            }
             match n.parse::<u32>() {
                 Ok(n) if n > 0 => Ok(()),
                 _ => Err("the paragraph number is a positive integer".into()),
@@ -705,7 +711,9 @@ mod tests {
         assert!(check_anchor(AnchorKind::Page, "111").is_err());
         assert!(check_anchor(AnchorKind::Line, "l1-1").is_ok());
         assert!(check_anchor(AnchorKind::Line, "l5-4").is_err());
+        assert!(check_anchor(AnchorKind::Line, "l+1-+2").is_err());
         assert!(check_anchor(AnchorKind::Paragraph, "para29").is_ok());
+        assert!(check_anchor(AnchorKind::Paragraph, "para+29").is_err());
         assert!(check_anchor(AnchorKind::TableCell, "Note 3|Total assets|1999").is_ok());
         assert!(check_anchor(AnchorKind::TableCell, "Note 3||1999").is_err());
         assert!(check_anchor(AnchorKind::Xbrl, "us-gaap:NetIncomeLoss|c-443").is_ok());

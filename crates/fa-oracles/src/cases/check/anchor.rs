@@ -91,10 +91,14 @@ pub fn check(cx: &Context<'_>) -> CheckReport {
     r.finish()
 }
 
-/// `p<first>-<last>` or `l<first>-<last>` as a pair.
+/// `p<first>-<last>` or `l<first>-<last>` as a valid 1-based ordered pair.
 fn range(s: &str, prefix: char) -> Option<(u32, u32)> {
     let (a, b) = s.strip_prefix(prefix)?.split_once('-')?;
-    Some((a.parse().ok()?, b.parse().ok()?))
+    if !a.bytes().all(|c| c.is_ascii_digit()) || !b.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let (a, b): (u32, u32) = (a.parse().ok()?, b.parse().ok()?);
+    (a >= 1 && a <= b).then_some((a, b))
 }
 
 /// The receipt's anchor `found` lies inside the fact's `declared` anchor.
@@ -129,12 +133,43 @@ pub fn witnessed(kind: AnchorKind, declared: &str, found: &str) -> Result<(), St
             (declared == found).then_some(()).ok_or_else(outside)
         }
         AnchorKind::Exhibit => {
-            let pages = declared.rsplit_once('|').map_or("", |(_, p)| p);
-            (pages == found).then_some(()).ok_or_else(|| {
-                format!(
-                    "an exhibit receipt's anchor is the fact's page range `{pages}`, not `{found}`"
-                )
-            })
+            let Some((_, pages)) = declared.rsplit_once('|') else {
+                return Err(outside());
+            };
+            (range(pages, 'p').is_some() && pages == found)
+                .then_some(())
+                .ok_or_else(|| {
+                    format!(
+                        "an exhibit receipt's anchor is the fact's page range `{pages}`, not `{found}`"
+                    )
+                })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn witnessed_rejects_inverted_zero_signed_and_malformed_ranges() {
+        assert!(witnessed(AnchorKind::Page, "p1:l1-10", "p1:l2-4").is_ok());
+        assert!(witnessed(AnchorKind::Line, "l1-10", "l2-4").is_ok());
+        assert!(witnessed(AnchorKind::Exhibit, "Exhibit B|p3-41", "p3-41").is_ok());
+
+        for (kind, declared, found) in [
+            (AnchorKind::Page, "p1:l1-10", "p1:l9-2"),
+            (AnchorKind::Page, "p1:l1-10", "p1:l+2-+4"),
+            (AnchorKind::Page, "p1:l1-10", "p1:l0-4"),
+            (AnchorKind::Line, "l1-10", "l9-2"),
+            (AnchorKind::Line, "l1-10", "l+2-+4"),
+            (AnchorKind::Exhibit, "no-pipe", ""),
+            (AnchorKind::Exhibit, "Exhibit B|p9-2", "p9-2"),
+        ] {
+            assert!(
+                witnessed(kind, declared, found).is_err(),
+                "{kind:?} declared={declared:?} found={found:?} must fail"
+            );
         }
     }
 }

@@ -37,7 +37,7 @@ pub fn check(cx: &Context<'_>) -> CheckReport {
                 need("reader", &x.reader);
                 need("second_reader", &x.second_reader);
                 need("rationale", &x.rationale);
-                if x.reader == x.second_reader {
+                if x.reader.trim() == x.second_reader.trim() {
                     problems.push(format!(
                         "an interpretation rests on two readers; `reader` and `second_reader` are both `{}`",
                         x.reader
