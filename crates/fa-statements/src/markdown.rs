@@ -359,12 +359,20 @@ impl StatementMarkdownIr {
             let unit_id = r.u32("unit_id")?;
             let unit_code = r.str(32, "unit_code")?.to_string();
             let unit_scale = r.u8("unit_scale")?;
+            if unit_scale > MAX_SCALE {
+                return Err(r.invalid("statement markdown IR unit_scale exceeds maximum"));
+            }
             let header_count = r.count(MAX_IR_COLS, "headers")?;
             let mut headers = Vec::with_capacity(header_count);
             for _ in 0..header_count {
                 headers.push(r.str(MAX_CELL_BYTES, "header")?.to_string());
             }
             let align_count = r.count(MAX_IR_COLS, "alignments")?;
+            if align_count != header_count {
+                return Err(
+                    r.invalid("statement markdown IR alignment count disagrees with header count")
+                );
+            }
             let mut alignments = Vec::with_capacity(align_count);
             for _ in 0..align_count {
                 let tag = r.u8("alignment")?;
@@ -377,6 +385,11 @@ impl StatementMarkdownIr {
                 let footing_tag = r.u8("footing")?;
                 let footing = FootingRule::from_tag(footing_tag, &r)?;
                 let cell_count = r.count(MAX_IR_COLS, "cells")?;
+                if cell_count != header_count {
+                    return Err(r.invalid(
+                        "statement markdown IR row cell count disagrees with header count",
+                    ));
+                }
                 let mut cells = Vec::with_capacity(cell_count);
                 for _ in 0..cell_count {
                     cells.push(r.str(MAX_CELL_BYTES, "cell")?.to_string());
@@ -1891,5 +1904,49 @@ mod tests {
             "{}",
             ir.markdown
         );
+    }
+
+    #[test]
+    fn markdown_ir_decode_refuses_mismatched_table_shape_and_excessive_unit_scale() {
+        let base = StatementMarkdownIr {
+            book_id: Id128([0x44; 16]),
+            branch_id: Id128::TRUNK,
+            known_at: 1,
+            compared_known_at: None,
+            definition_name: "trial-balance".into(),
+            definition_version: 1,
+            definition_digest: Oid([0x11; 32]),
+            tables: vec![MarkdownTable {
+                unit_id: 1,
+                unit_code: "USD".into(),
+                unit_scale: 2,
+                headers: vec!["Code".into(), "Account".into(), "Debit".into()],
+                alignments: vec![
+                    ColumnAlignment::Left,
+                    ColumnAlignment::Left,
+                    ColumnAlignment::Right,
+                ],
+                rows: vec![MarkdownRow {
+                    line_code: "1000".into(),
+                    footing: FootingRule::None,
+                    cells: vec!["1000".into(), "Cash".into(), "10.00".into()],
+                }],
+            }],
+            markdown: String::new(),
+        };
+        let valid_bytes = base.canonical_bytes().unwrap();
+        assert_eq!(StatementMarkdownIr::decode(&valid_bytes).unwrap(), base);
+
+        let mut bad_align = base.clone();
+        bad_align.tables[0].alignments.pop();
+        assert!(StatementMarkdownIr::decode(&bad_align.canonical_bytes().unwrap()).is_err());
+
+        let mut bad_cells = base.clone();
+        bad_cells.tables[0].rows[0].cells.pop();
+        assert!(StatementMarkdownIr::decode(&bad_cells.canonical_bytes().unwrap()).is_err());
+
+        let mut bad_scale = base;
+        bad_scale.tables[0].unit_scale = MAX_SCALE + 1;
+        assert!(StatementMarkdownIr::decode(&bad_scale.canonical_bytes().unwrap()).is_err());
     }
 }
