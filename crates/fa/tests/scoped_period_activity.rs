@@ -1111,3 +1111,133 @@ fn scoped_period_activity_preserves_promoted_summary_historical_postings() {
         .unwrap();
     assert_eq!(replayed.trial_balance, certified.report.trial_balance);
 }
+
+#[test]
+fn scoped_period_activity_folds_posting_resolution_legs_and_releases_pending_hold() {
+    let mut h = ScopedHarness::new();
+    let usd = h.usd;
+
+    // 1. Hold a mixed-scope pending reservation ($400.00 Debit 1010, Credit 4000),
+    //    then resolve it with `Disposition::Posts` (partial posted sub-vector $250.00).
+    let held = h.post_pending(
+        ymd(3, 12),
+        b"e-pending-to-post",
+        &[
+            ("1010", Side::Debit, usd, 40_000),
+            ("4000", Side::Credit, usd, 40_000),
+        ],
+    );
+    let posted_legs = vec![
+        LegPayload::simple(Side::Debit, h.acc("1010"), Amount::new(usd, 25_000)),
+        LegPayload::simple(Side::Credit, h.acc("4000"), Amount::new(usd, 25_000)),
+    ];
+    let cx = h.cx();
+    let resolve_post = EntryPayload {
+        schema_minor: 0,
+        book_id: h.book.context().book_id,
+        branch_id: Id128::TRUNK,
+        class: EntryClass::RESOLUTION,
+        effective_date: ymd(3, 14),
+        document_date: None,
+        description: h.book.seal_text(&cx, "Post resolved hold").unwrap(),
+        effective_period: None,
+        unit_totals: EntryPayload::fold_unit_totals(&posted_legs).unwrap(),
+        legs: posted_legs,
+        control: None,
+        base_totals: None,
+        idempotency_key: b"e-resolve-post".to_vec(),
+        origin: EntryOrigin::Intent {
+            intent_oid: Oid([0x44; 32]),
+            intent_kind: 1,
+        },
+        principal_ref: OWNER,
+        session_ref: None,
+        evidence: h.evidence.clone(),
+        supersession: Vec::new(),
+        pending: Some(Pending {
+            timeout_ns: None,
+            resolution_of: Some(fa_model::EntryRef {
+                vid: held.0,
+                entry_digest: held.1,
+            }),
+            disposition: Some(Disposition::Posts {
+                source_ordinals: vec![0, 1],
+            }),
+        }),
+        external_ids: Vec::new(),
+        tags: Vec::new(),
+        extensions: Vec::new(),
+    };
+    h.runtime
+        .block_on(h.book.post(
+            &cx,
+            PostRequest {
+                proposal: resolve_post,
+                approvals: Vec::new(),
+                plan_certificate: None,
+                capability: owner_cap(&["post", "hold"]),
+            },
+        ))
+        .unwrap()
+        .unwrap();
+
+    // 2. Also keep one still-outstanding pending hold inside the subtree ($100.00).
+    h.post_pending(
+        ymd(3, 16),
+        b"e-pending-open",
+        &[
+            ("1020", Side::Debit, usd, 10_000),
+            ("4000", Side::Credit, usd, 10_000),
+        ],
+    );
+
+    let head = h.book.head(&h.cx()).unwrap();
+    let cap = h.issue_subtree_token(
+        AUDITOR,
+        Profile::Human,
+        &["read", "produce"],
+        &["1000"],
+        Some(&["FY2026-P03"]),
+        Some(head),
+        false,
+    );
+    let periods = vec!["FY2026-P03".to_string()];
+    let certified = h
+        .book
+        .certify_scoped_period_activity(&h.cx(), AUDITOR, &cap, &periods, Some(head))
+        .unwrap()
+        .unwrap();
+
+    // Compare against whole-book period activity projected onto subtree `1000` (`1010`, `1020`).
+    let whole = h
+        .book
+        .period_activity_at(&h.cx(), &periods, Some(head))
+        .unwrap();
+    let expected_rows: Vec<_> = whole
+        .rows
+        .into_iter()
+        .filter(|r| r.code == "1010" || r.code == "1020")
+        .collect();
+    assert_eq!(certified.report.trial_balance.rows, expected_rows);
+    assert_eq!(
+        certified.report.trial_balance.unit_totals.get(&usd.0),
+        Some(&(25_000, 0))
+    );
+    assert_eq!(
+        certified
+            .report
+            .trial_balance
+            .pending_unit_totals
+            .get(&usd.0),
+        Some(&(10_000, 0))
+    );
+    // Mixed-scope entries remain unobservable under ordinary Read (zero entry disclosure).
+    assert!(certified.report.observable_entries.is_empty());
+
+    let replayed = h
+        .book
+        .replay_scoped_period_activity(&h.cx(), AUDITOR, &cap, &certified.certificate, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(replayed.trial_balance, certified.report.trial_balance);
+}

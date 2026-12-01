@@ -3461,6 +3461,8 @@ fn account_subtree_token_serves_certified_period_activity_and_replays_cli_and_re
         "cash-dry-run-producer",
         &["read", "produce"],
         &[
+            "--profile",
+            "human",
             "--account",
             "1000",
             "--period",

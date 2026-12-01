@@ -445,7 +445,17 @@ pub fn scoped_period_activity<V: asupersync::fs::Vfs + Clone>(
         if !fa_journal::migration::visible_at(db, &entry, known_at, &mut migration_runs)? {
             continue;
         }
-        if entry.proposal.class == EntryClass::RESOLUTION || entry.proposal.legs.is_empty() {
+        if entry.proposal.legs.is_empty()
+            || (entry.proposal.class == EntryClass::RESOLUTION
+                && !matches!(
+                    entry
+                        .proposal
+                        .pending
+                        .as_ref()
+                        .and_then(|pending| pending.disposition.as_ref()),
+                    Some(fa_model::Disposition::Posts { .. })
+                ))
+        {
             return Err(KernelError::Corrupt(format!(
                 "POSTS_TO leg points to non-posting entry {:032x}",
                 entry_vid.0
