@@ -1173,6 +1173,13 @@ impl PreparedBankReconciliation {
                     "a closing cash/source/authority witness changed before publication: {detail}"
                 ))))
             }
+            Err(WriteTxnError::Write(
+                fgdb::WriteError::AlreadyLive { .. }
+                | fgdb::WriteError::IdentitySpent { .. }
+                | fgdb::WriteError::CompareAndSetMismatch(_),
+            )) => Ok(Err(conflict(
+                "a closing cash/source/authority witness changed concurrently before publication",
+            ))),
             Err(error) => Err(error.into()),
         }
     }
