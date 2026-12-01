@@ -634,7 +634,7 @@ pub fn sample_mus(
     let mut systematic_sample_count = 0usize;
 
     let mut cumulative: i128 = 0;
-    let mut next_hit: i128 = start_dollar_mantissa;
+    let mut next_hit: Option<i128> = Some(start_dollar_mantissa);
 
     for (idx, item) in population.items.iter().enumerate() {
         if item.book_value.mantissa >= step {
@@ -651,8 +651,9 @@ pub fn sample_mus(
         let next_cum = cumulative
             .checked_add(item.book_value.mantissa)
             .ok_or(LanternError::Overflow("MUS cumulative book value"))?;
-        if next_hit <= next_cum {
-            let hit = next_hit;
+        if let Some(hit) = next_hit
+            && hit <= next_cum
+        {
             systematic_sample_count += 1;
             selected.push(MusSelectedItem {
                 population_index: idx,
@@ -663,10 +664,10 @@ pub fn sample_mus(
                     hit_dollar_mantissa: hit,
                 },
             });
-            while next_hit <= next_cum {
-                next_hit = next_hit
-                    .checked_add(step)
-                    .ok_or(LanternError::Overflow("MUS next_hit"))?;
+            while let Some(h) = next_hit
+                && h <= next_cum
+            {
+                next_hit = h.checked_add(step);
             }
         }
         cumulative = next_cum;
@@ -829,6 +830,7 @@ pub fn evaluate_stringer_bound(
         .map_err(rate_err)?;
 
     let mut top_stratum_overstatement: i128 = 0;
+    let mut top_stratum_misstatement_count: usize = 0;
     let mut raw_taintings: Vec<(String, u128, u128, Rate)> = Vec::new();
 
     for item in audited_items {
@@ -858,6 +860,7 @@ pub fn evaluate_stringer_bound(
             top_stratum_overstatement = top_stratum_overstatement
                 .checked_add(overstatement)
                 .ok_or(LanternError::Overflow("top stratum overstatement"))?;
+            top_stratum_misstatement_count += 1;
         } else {
             let over_u = overstatement as u128;
             let bv_u = item.book_value.mantissa as u128;
@@ -929,7 +932,7 @@ pub fn evaluate_stringer_bound(
     Ok(StringerEvaluation {
         confidence_level_bps,
         sampling_interval,
-        misstatement_count: ranked_taintings.len() + usize::from(top_stratum_overstatement > 0),
+        misstatement_count: ranked_taintings.len() + top_stratum_misstatement_count,
         ranked_taintings,
         top_stratum_misstatement: Amount::new(unit, top_stratum_overstatement),
         basic_precision,
@@ -1698,5 +1701,60 @@ mod tests {
                 Err(LanternError::Parameter { ref name, .. }) if name == "misstatements"
             ));
         }
+    }
+
+    #[test]
+    fn stringer_counts_multiple_top_stratum_misstatements_and_mus_handles_near_max_totals() {
+        let usd = UnitId(1);
+        let interval = Amount::new(usd, 100_000);
+        let audited = vec![
+            AuditedSampleItem {
+                item_id: "TOP-1".into(),
+                book_value: Amount::new(usd, 150_000),
+                audited_value: Amount::new(usd, 140_000),
+            },
+            AuditedSampleItem {
+                item_id: "TOP-2".into(),
+                book_value: Amount::new(usd, 200_000),
+                audited_value: Amount::new(usd, 175_000),
+            },
+            AuditedSampleItem {
+                item_id: "LOW-1".into(),
+                book_value: Amount::new(usd, 50_000),
+                audited_value: Amount::new(usd, 45_000),
+            },
+        ];
+        let eval = evaluate_stringer_bound(interval, 9_500, &audited).unwrap();
+        assert_eq!(eval.top_stratum_misstatement.mantissa, 35_000);
+        assert_eq!(eval.misstatement_count, 3);
+
+        // Two non-top-stratum items summing to i128::MAX with interval = i128::MAX - 10
+        // land their single systematic hit close to i128::MAX; advancing next_hit must
+        // not trigger a false overflow when no further representable hit can occur.
+        let step = Amount::new(usd, i128::MAX.checked_sub(10).unwrap());
+        let half = i128::MAX.checked_div(2).unwrap();
+        let pop = SamplePopulation::new(
+            "near-max",
+            usd,
+            vec![
+                PopulationItem {
+                    item_id: "A".into(),
+                    reference_vid: VId(1),
+                    stratum: None,
+                    book_value: Amount::new(usd, half),
+                },
+                PopulationItem {
+                    item_id: "B".into(),
+                    reference_vid: VId(2),
+                    stratum: None,
+                    book_value: Amount::new(usd, i128::MAX.checked_sub(half).unwrap()),
+                },
+            ],
+        )
+        .unwrap();
+        let plan = sample_mus(&pop, 7, step).unwrap();
+        assert_eq!(plan.top_stratum_count, 0);
+        assert_eq!(plan.systematic_sample_count, 1);
+        assert_eq!(plan.selected.len(), 1);
     }
 }

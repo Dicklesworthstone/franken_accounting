@@ -241,7 +241,10 @@ impl Procedure for InventoryAging {
                 let pos = positions
                     .entry((leg.account_ref, leg.amount.unit.0))
                     .or_default();
-                let mag = leg.amount.mantissa.unsigned_abs() as i128;
+                let mag = crate::amount::amount_magnitude(
+                    leg.amount.mantissa,
+                    "inventory leg magnitude",
+                )?;
                 match leg.side {
                     Side::Debit => {
                         pos.net_debit = pos

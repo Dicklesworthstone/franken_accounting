@@ -1322,6 +1322,9 @@ pub fn run_over_metered(
             .then(b.statistic.value.cmp(&a.statistic.value))
             .then_with(|| ca.cmp(cb))
             .then_with(|| a.narrative.cmp(&b.narrative))
+            .then_with(|| a.statistic.name.cmp(&b.statistic.name))
+            .then(a.statistic.scale.cmp(&b.statistic.scale))
+            .then(a.statistic.population.cmp(&b.statistic.population))
     });
     let findings: Vec<Finding> = keyed.into_iter().map(|(_, f)| f).collect();
     let findings_digest = {
@@ -1450,7 +1453,10 @@ mod tests {
             include_str!("digits.rs"),
             include_str!("cutoff.rs"),
             include_str!("cutoff/attribution.rs"),
+            include_str!("cutoff/intercompany.rs"),
+            include_str!("cutoff/investor_transfers.rs"),
             include_str!("cutoff/reconciliation_arithmetic.rs"),
+            include_str!("cutoff/register_claim.rs"),
             include_str!("aging.rs"),
             include_str!("amount.rs"),
             include_str!("assertion_drift.rs"),
@@ -1737,5 +1743,220 @@ mod tests {
             "observed at {used}"
         );
         assert_eq!(taken.get(), used);
+    }
+
+    #[test]
+    fn i128_min_legs_refuse_with_overflow_and_payroll_dedups_nonadjacent_principals() {
+        use fa_journal::AccountRoleSpec;
+        use fa_journal::genesis::UnitPolicy;
+        use fa_journal::rea::PartyRow;
+        use fa_journal::rows::AccountRow;
+        use fa_model::{
+            ControlPayload, EntryClass, EntryOrigin, EntryPayload, Erasable, LegPayload,
+            PARTY_DIMENSION, PartyKind, account_vid,
+        };
+        use fa_money::{Amount, Side};
+
+        let (mut snapshot, book) = empty_snapshot_and_book();
+        let usd = book.units.lookup("USD").unwrap();
+        let inv_vid = account_vid(book.book_id, "1300");
+        let pay_vid = account_vid(book.book_id, "5100");
+        let cash_vid = account_vid(book.book_id, "1000");
+
+        for (vid, code, name, account_type, normal_balance) in [
+            (cash_vid, "1000", "Cash", 1u8, 0u8),
+            (inv_vid, "1300", "Inventory", 1u8, 0u8),
+            (pay_vid, "5100", "Payroll", 5u8, 0u8),
+        ] {
+            snapshot.accounts.insert(
+                vid,
+                AccountRow {
+                    vid,
+                    code: code.into(),
+                    name: name.into(),
+                    account_type,
+                    normal_balance,
+                    is_leaf: true,
+                    unit_policy: UnitPolicy::Single(usd),
+                    created_at: CommitSeq(1),
+                    limit: None,
+                },
+            );
+        }
+
+        let make_role = |vid: VId, account: VId, role: &str, key: &[u8]| SnapshotEntry {
+            vid,
+            entry: EntryPayload {
+                schema_minor: 0,
+                book_id: book.book_id,
+                branch_id: Id128::TRUNK,
+                class: EntryClass::SCHEMA_CONTROL,
+                effective_date: DateDay::from_ymd(2026, 1, 1).unwrap(),
+                document_date: None,
+                description: Erasable::seal(
+                    &role.to_string(),
+                    None,
+                    &book.seal_key,
+                    [1; 32],
+                    [1; 24],
+                ),
+                effective_period: None,
+                unit_totals: Vec::new(),
+                legs: Vec::new(),
+                control: Some(ControlPayload::SchemaChange {
+                    kind: fa_journal::account_role::SCHEMA_CHANGE_ACCOUNT_ROLE,
+                    canonical_bytes: AccountRoleSpec {
+                        account,
+                        role: role.into(),
+                        assigned: true,
+                    }
+                    .encode()
+                    .unwrap(),
+                }),
+                base_totals: None,
+                idempotency_key: key.to_vec(),
+                origin: EntryOrigin::Control {
+                    control_kind: fa_model::ControlKind::CHART_INSTALL,
+                    spec_body_digest: [1; 32],
+                },
+                principal_ref: VId(7),
+                session_ref: None,
+                evidence: Vec::new(),
+                supersession: Vec::new(),
+                pending: None,
+                external_ids: Vec::new(),
+                extensions: Vec::new(),
+                tags: Vec::new(),
+            }
+            .seal(Vec::new(), None)
+            .unwrap(),
+            recorded_at: CommitSeq(1),
+            period: String::new(),
+            approvals: Vec::new(),
+        };
+
+        let make_posting =
+            |vid: VId, acct: VId, amount: i128, party: Option<VId>, key: &[u8]| {
+                let mut debit = LegPayload::simple(Side::Debit, acct, Amount::new(usd, 100));
+                if let Some(p) = party {
+                    debit.dimension_set.push((PARTY_DIMENSION, p));
+                }
+                let credit = LegPayload::simple(Side::Credit, cash_vid, Amount::new(usd, 100));
+                let legs = vec![debit, credit];
+                let unit_totals = EntryPayload::fold_unit_totals(&legs).unwrap();
+                let mut sealed = EntryPayload {
+                    schema_minor: 0,
+                    book_id: book.book_id,
+                    branch_id: Id128::TRUNK,
+                    class: EntryClass::ORIGINAL,
+                    effective_date: DateDay::from_ymd(2026, 1, 15).unwrap(),
+                    document_date: None,
+                    description: Erasable::seal(
+                        &"posting".to_string(),
+                        None,
+                        &book.seal_key,
+                        [2; 32],
+                        [2; 24],
+                    ),
+                    effective_period: None,
+                    unit_totals,
+                    legs,
+                    control: None,
+                    base_totals: None,
+                    idempotency_key: key.to_vec(),
+                    origin: EntryOrigin::Intent {
+                        intent_oid: Oid([2; 32]),
+                        intent_kind: 1,
+                    },
+                    principal_ref: VId(7),
+                    session_ref: None,
+                    evidence: Vec::new(),
+                    supersession: Vec::new(),
+                    pending: None,
+                    external_ids: Vec::new(),
+                    extensions: Vec::new(),
+                    tags: Vec::new(),
+                }
+                .seal(Vec::new(), None)
+                .unwrap();
+                for leg in &mut sealed.proposal.legs {
+                    leg.amount.mantissa = amount;
+                }
+                SnapshotEntry {
+                    vid,
+                    entry: sealed,
+                    recorded_at: CommitSeq(2),
+                    period: "FY2026-P01".into(),
+                    approvals: Vec::new(),
+                }
+            };
+
+        snapshot.entries.push(make_role(VId(1), inv_vid, "inventory", b"r-inv"));
+        snapshot.entries.push(make_role(VId(2), pay_vid, "payroll", b"r-pay"));
+        snapshot.fold_roles().unwrap();
+
+        // 1. i128::MIN leg refuses with Overflow rather than wrapping to negative.
+        let mut min_snap = snapshot.clone();
+        min_snap.entries.push(make_posting(
+            VId(10),
+            inv_vid,
+            i128::MIN,
+            None,
+            b"min-inv",
+        ));
+        assert!(matches!(
+            run_over(&min_snap, &book, &aging::InventoryAging::new().unwrap()),
+            Err(LanternError::Overflow(_))
+        ));
+        assert!(matches!(
+            run_over(&min_snap, &book, &cutoff::SubsequentEvents::new().unwrap()),
+            Err(LanternError::Overflow(_))
+        ));
+
+        // 2. PayrollGhost deduplicates alternating non-adjacent principals (A, B, A).
+        let party_a = VId(101);
+        let party_b = VId(102);
+        for (vid, code) in [(party_a, "EMP-A"), (party_b, "EMP-B")] {
+            snapshot.rea.parties.insert(
+                vid,
+                PartyRow {
+                    vid,
+                    dimension_value_vid: vid,
+                    code: code.into(),
+                    kind: PartyKind::Employee,
+                    name: Erasable::seal(
+                        &code.to_string(),
+                        None,
+                        &book.seal_key,
+                        [3; 32],
+                        [3; 24],
+                    ),
+                    identifiers: Vec::new(),
+                    external_ids: Vec::new(),
+                    created_at: CommitSeq(1),
+                },
+            );
+        }
+        snapshot
+            .entries
+            .push(make_posting(VId(20), pay_vid, 50_000, Some(party_a), b"p1"));
+        snapshot
+            .entries
+            .push(make_posting(VId(21), pay_vid, 50_000, Some(party_b), b"p2"));
+        snapshot
+            .entries
+            .push(make_posting(VId(22), pay_vid, 50_000, Some(party_a), b"p3"));
+
+        let run = run_over(&snapshot, &book, &cutoff::PayrollGhost::new().unwrap()).unwrap();
+        assert_eq!(run.findings.len(), 1);
+        let principal_cites: Vec<VId> = run.findings[0]
+            .cites
+            .iter()
+            .filter_map(|c| match c {
+                Cite::Principal(v) => Some(*v),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(principal_cites, vec![party_a, party_b]);
     }
 }

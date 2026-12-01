@@ -310,7 +310,7 @@ impl Procedure for ReconLapping {
                         entry: e.vid,
                         side: leg.side,
                         party,
-                        mag: leg.amount.mantissa.unsigned_abs() as i128,
+                        mag: amount_magnitude(leg.amount.mantissa, "lapping leg magnitude")?,
                     });
             }
         }
@@ -740,7 +740,8 @@ impl Procedure for UnrecordedLiabilities {
                     AccountType(acct.account_type),
                     AccountType::EXPENSE | AccountType::LIABILITY
                 ) {
-                    let mag = leg.amount.mantissa.unsigned_abs() as i128;
+                    let mag =
+                        amount_magnitude(leg.amount.mantissa, "unrecorded liability magnitude")?;
                     if max_expense_or_liab.is_none_or(|(_, m, _)| mag > m) {
                         max_expense_or_liab = Some((leg.amount.unit.0, mag, leg.account_ref));
                     }
@@ -867,7 +868,7 @@ impl Procedure for SubsequentEvents {
             let mut max_leg: Option<(u32, i128)> = None;
             for leg in &e.entry.proposal.legs {
                 work.leg()?;
-                let mag = leg.amount.mantissa.unsigned_abs() as i128;
+                let mag = amount_magnitude(leg.amount.mantissa, "subsequent event magnitude")?;
                 if max_leg.is_none_or(|(_, m)| mag > m) {
                     max_leg = Some((leg.amount.unit.0, mag));
                 }
@@ -1216,7 +1217,7 @@ impl Procedure for PayrollGhost {
                 if payroll_accounts.contains(&leg.account_ref) {
                     is_payroll = true;
                 }
-                let mag = leg.amount.mantissa.unsigned_abs() as i128;
+                let mag = amount_magnitude(leg.amount.mantissa, "payroll leg magnitude")?;
                 if max_leg.is_none_or(|(_, m)| mag > m) {
                     max_leg = Some((leg.amount.unit.0, mag));
                 }
@@ -1271,15 +1272,17 @@ impl Procedure for PayrollGhost {
             work.compare(1)?;
             if group.len() >= 2 {
                 let mut cites: Vec<Cite> = group.iter().map(|pe| Cite::Entry(pe.vid)).collect();
+                let mut principals: BTreeSet<VId> = BTreeSet::new();
                 for pe in group {
                     flagged.insert(pe.vid);
                     if let Some(pvid) = pe.party
                         && snapshot.rea.parties.contains_key(&pvid)
                     {
-                        cites.push(Cite::Principal(pvid));
+                        principals.insert(pvid);
                     }
                 }
-                cites.dedup();
+                cites.extend(principals.into_iter().map(Cite::Principal));
+                cites.truncate(MAX_CITES);
                 let scale = crate::unit_scale(book, *unit_id)?;
                 out.push(finding(
                     Self::ID,
@@ -1383,7 +1386,7 @@ impl Procedure for ExpenseCapitalization {
                         capex_debits.push((
                             leg.account_ref,
                             leg.amount.unit.0,
-                            leg.amount.mantissa.unsigned_abs() as i128,
+                            amount_magnitude(leg.amount.mantissa, "capitalized expense magnitude")?,
                         ));
                     }
                     Side::Credit if operating_cost => {
@@ -1398,7 +1401,7 @@ impl Procedure for ExpenseCapitalization {
                 cost_credits.dedup();
                 let (capex_acct, unit_id, capex_mag) = capex_debits[0];
                 let mut cites = vec![Cite::Entry(e.vid), Cite::Account(capex_acct)];
-                for c in &cost_credits {
+                for c in cost_credits.iter().take(MAX_CITES - 2) {
                     cites.push(Cite::Account(*c));
                 }
                 let scale = crate::unit_scale(book, unit_id)?;
@@ -1489,11 +1492,16 @@ impl Procedure for ReversalPatterns {
             let chained = !orig.entry.proposal.supersession.is_empty() || next_vid.is_some();
 
             if cross_period || chained {
-                let mut cites = vec![Cite::Entry(e.vid), Cite::Entry(orig.vid)];
-                if let Some(nvid) = next_vid {
+                let mut cites = vec![Cite::Entry(e.vid)];
+                if orig.vid != e.vid {
+                    cites.push(Cite::Entry(orig.vid));
+                }
+                if let Some(nvid) = next_vid
+                    && nvid != e.vid
+                    && nvid != orig.vid
+                {
                     cites.push(Cite::Entry(nvid));
                 }
-                cites.dedup();
                 let pattern_len = cites.len() as u64;
                 let severity = if chained {
                     Severity::High
@@ -1579,7 +1587,7 @@ impl Procedure for ConfirmCoverage {
                     continue;
                 }
                 population += 1;
-                let mag = leg.amount.mantissa.unsigned_abs() as i128;
+                let mag = amount_magnitude(leg.amount.mantissa, "confirm coverage magnitude")?;
                 let cell_attested = attested_cells.contains(&(
                     leg.account_ref,
                     leg.amount.unit.0,
