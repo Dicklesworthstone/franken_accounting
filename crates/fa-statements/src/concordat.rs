@@ -1204,7 +1204,7 @@ fn push_reversing_leg(
     account_id: u128,
     unit_id: u32,
     net_to_eliminate: i128,
-) {
+) -> Result<(), ConcordatError> {
     if net_to_eliminate > 0 {
         // Account has a net debit balance; credit it to eliminate.
         legs.push(EliminationLeg {
@@ -1216,16 +1216,18 @@ fn push_reversing_leg(
         });
     } else if net_to_eliminate < 0 {
         // Account has a net credit balance; debit it to eliminate.
+        let debits = net_to_eliminate
+            .checked_neg()
+            .ok_or(ConcordatError::Overflow("reversing leg negation"))?;
         legs.push(EliminationLeg {
             entity_id,
             account_id,
             unit_id,
-            debits: net_to_eliminate
-                .checked_neg()
-                .expect("checked_net cannot produce i128::MIN from non-negative debits/credits"),
+            debits,
             credits: 0,
         });
     }
+    Ok(())
 }
 
 /// An entity's standalone total equity in a unit, credit-normal: its Equity,
@@ -1498,7 +1500,7 @@ fn nci_reserves_allocation(
             share
                 .checked_neg()
                 .ok_or(ConcordatError::Overflow("nci reserve leg"))?,
-        );
+        )?;
         total = total
             .checked_add(share)
             .ok_or(ConcordatError::Overflow("nci reserve total"))?;
@@ -1515,7 +1517,7 @@ fn nci_reserves_allocation(
     };
     leaf_account(accounts, nci_acct, "NCI")?;
     // Credit the NCI with the shares (a share of a deficit debits it).
-    push_reversing_leg(&mut legs, spec.subsidiary_entity, nci_acct, unit_id, total);
+    push_reversing_leg(&mut legs, spec.subsidiary_entity, nci_acct, unit_id, total)?;
     let entry = EliminationEntry {
         code: format!("ELIM-NCI-RES-{sub}-U{unit_id}"),
         description: format!(
@@ -1608,14 +1610,14 @@ fn pair_elimination(
         pair.account_a,
         pair.unit_id,
         pair.entity_a_net,
-    );
+    )?;
     push_reversing_leg(
         &mut legs,
         pair.entity_b,
         pair.account_b,
         pair.unit_id,
         pair.entity_b_net,
-    );
+    )?;
     if let Some((diff_acct, diff_delta)) = pair.difference_leg {
         let account = accounts.get(&diff_acct).ok_or_else(|| {
             ConcordatError::Input(format!(
@@ -1633,7 +1635,7 @@ fn pair_elimination(
         let reversal = diff_delta.checked_neg().ok_or(ConcordatError::Overflow(
             "intercompany difference leg negation",
         ))?;
-        push_reversing_leg(&mut legs, pair.entity_a, diff_acct, pair.unit_id, reversal);
+        push_reversing_leg(&mut legs, pair.entity_a, diff_acct, pair.unit_id, reversal)?;
     }
     let entry = EliminationEntry {
         code: format!("ELIM-IC-{}-U{}", pair.pair_code, pair.unit_id),
@@ -1684,7 +1686,7 @@ fn group_elimination(
                 .checked_add(net)
                 .ok_or(ConcordatError::Overflow("intercompany group residual"))?;
             found.push((entity, account_id, net));
-            push_reversing_leg(&mut legs, entity, account_id, unit_id, net);
+            push_reversing_leg(&mut legs, entity, account_id, unit_id, net)?;
         }
         if residual != 0 {
             return Err(ConcordatError::UnmatchedIntercompanyGroup {
@@ -1907,11 +1909,7 @@ pub fn consolidate(input: &ConsolidationInput) -> Result<ConsolidationRun, Conco
                 account.code
             )));
         }
-        if input
-            .intercompany_pairs
-            .iter()
-            .any(|p| p.account_a == *account_id || p.account_b == *account_id)
-        {
+        if pair_accounts.contains(account_id) {
             return Err(ConcordatError::Input(format!(
                 "intercompany account `{}` is both a group account and a declared pair's account",
                 account.code
@@ -2072,7 +2070,7 @@ pub fn consolidate(input: &ConsolidationInput) -> Result<ConsolidationRun, Conco
                     .checked_add(credit_bal)
                     .ok_or(ConcordatError::Overflow("subsidiary equity sum"))?;
                 // Eliminate subsidiary equity account (debit if credit_bal > 0).
-                push_reversing_leg(&mut legs, spec.subsidiary_entity, eq_acct, unit_id, net);
+                push_reversing_leg(&mut legs, spec.subsidiary_entity, eq_acct, unit_id, net)?;
             }
             // The NCI also owns its share of the subsidiary's equity outside
             // its capital: its reserves, and its earnings not yet closed.
@@ -2125,7 +2123,7 @@ pub fn consolidate(input: &ConsolidationInput) -> Result<ConsolidationRun, Conco
                 spec.investment_account_id,
                 unit_id,
                 controlling_share,
-            );
+            )?;
             if nci_share != 0 {
                 let nci_acct = spec.nci_equity_account_id.ok_or_else(|| {
                     ConcordatError::Input(format!(
@@ -2141,7 +2139,7 @@ pub fn consolidate(input: &ConsolidationInput) -> Result<ConsolidationRun, Conco
                     nci_acct,
                     unit_id,
                     nci_share,
-                );
+                )?;
                 recognize(unit_id, nci_share, 0)?;
             }
             let entry_elim = eliminated_sub_equity_by_unit.entry(unit_id).or_insert(0);
@@ -4133,5 +4131,64 @@ mod tests {
                 "seed {seed}: canonical bytes drifted under permutation"
             );
         }
+    }
+
+    #[test]
+    fn reversing_leg_i128_min_and_pair_difference_group_overlap_return_errors() {
+        let mut legs = Vec::new();
+        assert!(matches!(
+            push_reversing_leg(&mut legs, Id128([1; 16]), 1000, 1, i128::MIN),
+            Err(ConcordatError::Overflow(_))
+        ));
+
+        let parent = Id128([1; 16]);
+        let sub = Id128([2; 16]);
+        let chart = consolidation_chart();
+        let members = vec![
+            EntityMemberInput {
+                entity_id: parent,
+                book_id: Id128([10; 16]),
+                known_at: 1,
+                balances: vec![],
+            },
+            EntityMemberInput {
+                entity_id: sub,
+                book_id: Id128([20; 16]),
+                known_at: 1,
+                balances: vec![],
+            },
+        ];
+        let input = ConsolidationInput {
+            consolidation_book_id: Id128([99; 16]),
+            branch_id: Id128::TRUNK,
+            known_at: 1,
+            period: "FY2026-P03".into(),
+            effective_through: DateDay(90),
+            accounts: chart,
+            units: vec![1],
+            members: members.clone(),
+            intercompany_pairs: vec![IntercompanyPairSpec {
+                pair_code: "IC-1".into(),
+                kind: IntercompanyPairKind::ReciprocalReceivablePayable,
+                entity_a: parent,
+                account_a: 1300,
+                entity_b: sub,
+                account_b: 2300,
+                difference_account: Some(5400),
+                max_fx_residual: 100,
+            }],
+            intercompany_accounts: vec![5400],
+            ownership: vec![],
+            income: IncomeInput {
+                periods: vec!["FY2026-P03".into()],
+                effective_from: DateDay(60),
+                members,
+            },
+        };
+        let err = consolidate(&input).unwrap_err();
+        assert!(
+            err.to_string().contains("both a group account and a declared pair's account"),
+            "unexpected error: {err}"
+        );
     }
 }
