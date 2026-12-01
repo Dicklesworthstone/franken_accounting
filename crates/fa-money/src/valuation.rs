@@ -146,7 +146,9 @@ pub fn value_legs(
         let b = if leg.amount.unit == base {
             leg.amount
         } else {
-            converted += 1;
+            if leg.amount.mantissa > 0 {
+                converted += 1;
+            }
             leg.amount.convert(budget, base, rate, law, reg)?
         };
         base_amounts.push(b);
@@ -174,12 +176,14 @@ pub fn value_legs(
             });
         }
         let deficient = if diff > 0 { Side::Credit } else { Side::Debit };
-        // Base-unit legs stay at par. Among converted legs on the deficient
-        // side, choose the largest base amount; ties by ordinal (lowest).
+        // Base-unit legs stay at par, and zero-amount foreign legs convert
+        // exactly to zero with zero rounding error. Among nonzero converted
+        // legs on the deficient side, choose the largest base amount; ties by
+        // lowest original ordinal.
         let target = legs
             .iter()
             .enumerate()
-            .filter(|(_, l)| l.side == deficient && l.amount.unit != base)
+            .filter(|(_, l)| l.side == deficient && l.amount.unit != base && l.amount.mantissa > 0)
             .max_by(|(ia, _), (ib, _)| {
                 base_amounts[*ia]
                     .mantissa
@@ -646,6 +650,59 @@ mod tests {
                     second: gbp,
                 })
             );
+        }
+    }
+
+    #[test]
+    fn zero_native_foreign_leg_never_absorbs_rounding_residual() {
+        let cx = asupersync::Cx::detached_cancel_context();
+        let reg = UnitRegistry::with_defaults();
+        let usd = reg.lookup("USD").unwrap();
+        let eur = reg.lookup("EUR").unwrap();
+        for swap_sides in [false, true] {
+            let mut budget = crate::test_budget(&cx);
+            let rate = Rate::new(&mut budget, 4, 10).unwrap();
+            let mut legs = [
+                LegValue {
+                    side: Side::Credit,
+                    amount: Amount::new(eur, 0),
+                },
+                LegValue {
+                    side: Side::Credit,
+                    amount: Amount::new(eur, 1),
+                },
+                LegValue {
+                    side: Side::Credit,
+                    amount: Amount::new(eur, 1),
+                },
+                LegValue {
+                    side: Side::Credit,
+                    amount: Amount::new(eur, 1),
+                },
+                LegValue {
+                    side: Side::Debit,
+                    amount: Amount::new(eur, 3),
+                },
+            ];
+            if swap_sides {
+                for leg in &mut legs {
+                    leg.side = match leg.side {
+                        Side::Debit => Side::Credit,
+                        Side::Credit => Side::Debit,
+                    };
+                }
+            }
+            let value = value_legs(&mut budget, &legs, usd, &rate, RoundingLaw::Floor, &reg)
+                .expect("valuation must succeed");
+            assert_eq!(
+                value.base_amounts[0],
+                Amount::new(usd, 0),
+                "a zero-amount foreign leg must keep a zero base valuation"
+            );
+            assert_eq!(value.residual, Some((1, 1)));
+            assert_eq!(value.base_amounts[1], Amount::new(usd, 1));
+            assert_eq!(value.base_debits, value.base_credits);
+            assert_eq!(value.base_debits, Amount::new(usd, 1));
         }
     }
 }
