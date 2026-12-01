@@ -866,6 +866,12 @@ pub fn run_bodies<V: asupersync::fs::Vfs + Clone>(
                 run.0
             ))));
         };
+        if body.book_id != journal.book_id {
+            return Ok(Err(refusal(format!(
+                "migration run {:032x} belongs to a foreign book",
+                run.0
+            ))));
+        }
         if body.canonical_bytes()?.len() > MAX_BODY_BYTES {
             return Ok(Err(refusal(
                 "migration body exceeds the balance proof's 8 MiB limit",

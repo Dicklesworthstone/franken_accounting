@@ -545,3 +545,74 @@ fn shared_selection_authenticates_once_and_uses_the_account_index() {
     // transport still measures and emits the required prefix for every proof.
     assert!(shared.selection_visits < (COUNT * CELLS) as usize);
 }
+
+#[test]
+fn run_bodies_rejects_foreign_book_body() {
+    use asupersync::Budget;
+    use asupersync::runtime::RuntimeBuilder;
+    use fa_model::symbols::{label, property, relation};
+    use fgdb::{Database, DatabaseKeys, WriteBatch};
+    use fgdb_types::CanonicalScalar;
+    use fgdb_types::context::PurposeContexts;
+    use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+    let runtime = RuntimeBuilder::new().build().expect("runtime");
+    let root = runtime.request_cx_with_budget(Budget::INFINITE);
+    let ctx = PurposeContexts::narrow_runtime_root(&root);
+    let keys = DatabaseKeys::new(
+        [0x6a; 32],
+        DatabaseSecurityNamespaceId([0x6b; 32]),
+        [0x6c; 32],
+    );
+    let mut db = runtime
+        .block_on(Database::open_memory(&ctx.commit(), keys))
+        .expect("open memory db");
+
+    let local_run = run(RunMode::BalancesOnly, false);
+    let mut foreign_run = run(RunMode::BalancesOnly, false);
+    foreign_run.book_id = Id128([0x99; 16]);
+
+    for body in [&local_run, &foreign_run] {
+        let bytes = body.canonical_bytes().unwrap();
+        let digest = body.digest().unwrap();
+        let mut props = vec![
+            (property::FA_PAYLOAD, CanonicalScalar::bytes(bytes).unwrap()),
+            (
+                property::FA_DIGEST,
+                CanonicalScalar::bytes(digest.to_vec()).unwrap(),
+            ),
+            (
+                property::BOOK_ID,
+                CanonicalScalar::bytes(body.book_id.0.to_vec()).unwrap(),
+            ),
+            (
+                property::CODE,
+                CanonicalScalar::string(body.run_key.clone()).unwrap(),
+            ),
+        ];
+        props.sort_by_key(|(k, _)| k.0);
+        let mut batch = WriteBatch::new(relation::IN_MIGRATION_RUN);
+        batch.create_vertex(body.vid(), vec![label::MIGRATION_RUN], props);
+        runtime
+            .block_on(async { db.write(&ctx.commit(), batch).await })
+            .expect("commit migration run vertex");
+    }
+
+    let through = db.frontier().unwrap();
+    let journal = Journal::from_records(BOOK, through, vec![posting(1, 100, VId(10), 1, 500)])
+        .expect("journal");
+
+    let ok = run_bodies(&db, &journal, &BTreeSet::from([local_run.vid()]))
+        .expect("local run read")
+        .expect("local run accepted");
+    assert_eq!(ok, vec![local_run]);
+
+    let refused = run_bodies(&db, &journal, &BTreeSet::from([foreign_run.vid()]))
+        .expect("foreign run read")
+        .expect_err("foreign book run must be refused");
+    assert!(
+        refused.message.contains("foreign book"),
+        "unexpected refusal message: {}",
+        refused.message
+    );
+}
