@@ -215,7 +215,7 @@ struct Pin {
 }
 
 /// What one scope proves about its bindings.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Facts {
     labels: BTreeMap<String, Vec<String>>,
     /// amount binding → its IN_UNIT units.
@@ -223,6 +223,18 @@ struct Facts {
     pins: BTreeMap<String, Pin>,
     /// A binding a `WITH` passed on with the unit it was pinned to before.
     carried: BTreeMap<String, Pin>,
+}
+
+fn pin_value(lexed: &Lexed<'_>, idx: usize) -> String {
+    match lexed.kind(idx) {
+        Some(Kind::Quoted) => format!("q:{}", lexed.unquoted(idx)),
+        Some(Kind::Digits) => {
+            let digits = lexed.str(idx);
+            let trimmed = digits.trim_start_matches('0');
+            format!("d:{}", if trimmed.is_empty() { "0" } else { trimmed })
+        }
+        _ => lexed.str(idx).to_string(),
+    }
 }
 
 impl Facts {
@@ -399,7 +411,7 @@ impl Facts {
                         var.clone(),
                         Pin {
                             key: key.clone(),
-                            value: lexed.str(value.start).to_string(),
+                            value: pin_value(lexed, value.start),
                         },
                     );
                 }
@@ -480,7 +492,7 @@ impl Facts {
                     name,
                     Pin {
                         key,
-                        value: lexed.str(value).to_string(),
+                        value: pin_value(lexed, value),
                     },
                 );
             }
@@ -542,10 +554,142 @@ fn simple_case_subject(lexed: &Lexed<'_>, start: usize, end: usize) -> bool {
     start > 0 && lexed.word(start - 1, "CASE") && lexed.word(end, "WHEN")
 }
 
-/// The simple CASE subject compared with this complete WHEN operand, if
+fn is_expr_boundary(lexed: &Lexed<'_>, i: usize) -> bool {
+    if operator(lexed, i) || lexed.punct(i, ',') || lexed.punct(i, ':') || lexed.punct(i, ';') {
+        return true;
+    }
+    if lexed.kind(i) != Some(Kind::Word) || is_name_position(lexed, i) {
+        return false;
+    }
+    clause_word(lexed, i)
+        || [
+            "AND",
+            "OR",
+            "XOR",
+            "NOT",
+            "CASE",
+            "WHEN",
+            "THEN",
+            "ELSE",
+            "END",
+            "AS",
+            "IS",
+            "IN",
+            "BETWEEN",
+            "CONTAINS",
+            "STARTS",
+            "ENDS",
+            "DISTINCT",
+            "BY",
+            "ASC",
+            "ASCENDING",
+            "DESC",
+            "DESCENDING",
+        ]
+        .iter()
+        .any(|w| lexed.word(i, w))
+}
+
+/// Widen an amount reference across arithmetic, unary operators, grouping
+/// parentheses, and non-`COUNT` function calls up to the enclosing comparison
+/// or clause boundary within `item`.
+fn amount_operand(lexed: &Lexed<'_>, start: usize, end: usize, item: Range<usize>) -> (usize, usize) {
+    let (mut start, mut end) = grouped_reference(lexed, start, end);
+    loop {
+        let prev = (start, end);
+        let depth = lexed.tokens[start].depth;
+        while start > item.start {
+            let t = start - 1;
+            if lexed.tokens[t].depth < depth {
+                break;
+            }
+            if lexed.tokens[t].depth == depth && is_expr_boundary(lexed, t) {
+                break;
+            }
+            start = t;
+        }
+        while end < item.end {
+            if lexed.tokens[end].depth < depth {
+                break;
+            }
+            if lexed.tokens[end].depth == depth && is_expr_boundary(lexed, end) {
+                break;
+            }
+            end += 1;
+        }
+        if let Some(open) = lexed.tokens[start].parent
+            && open >= item.start
+            && lexed.punct(open, '(')
+            && let Some(close) = (end..item.end).find(|&k| {
+                lexed.punct(k, ')')
+                    && lexed.tokens[k].depth == lexed.tokens[open].depth
+                    && lexed.tokens[k].parent == lexed.tokens[open].parent
+            })
+        {
+            if start == open + 1 && end == close && grouping_parenthesis(lexed, open) {
+                start = open;
+                end = close + 1;
+            } else if open > item.start
+                && !grouping_parenthesis(lexed, open)
+                && lexed.kind(open - 1) == Some(Kind::Word)
+                && !lexed.word(open - 1, "COUNT")
+                && (start == open + 1
+                    || (start > open + 1
+                        && lexed.tokens[start - 1].depth == depth
+                        && lexed.punct(start - 1, ',')))
+                && (end == close
+                    || (end < close
+                        && lexed.tokens[end].depth == depth
+                        && lexed.punct(end, ',')))
+            {
+                start = open - 1;
+                end = close + 1;
+            }
+        }
+        if (start, end) == prev {
+            break;
+        }
+    }
+    (start, end)
+}
+
+fn operand_contains_literal(lexed: &Lexed<'_>, from: usize, to: usize) -> bool {
+    (from..to).any(|k| literal(lexed, k))
+}
+
+fn span_after_operator(lexed: &Lexed<'_>, from: usize, limit: usize, depth: u32) -> Range<usize> {
+    let mut end = from;
+    while end < limit {
+        if lexed.tokens[end].depth < depth {
+            break;
+        }
+        if lexed.tokens[end].depth == depth && is_expr_boundary(lexed, end) {
+            break;
+        }
+        end += 1;
+    }
+    from..end
+}
+
+fn span_before_operator(lexed: &Lexed<'_>, end: usize, floor: usize, depth: u32) -> Range<usize> {
+    let mut start = end;
+    while start > floor {
+        let t = start - 1;
+        if lexed.tokens[t].depth < depth {
+            break;
+        }
+        if lexed.tokens[t].depth == depth && is_expr_boundary(lexed, t) {
+            break;
+        }
+        start = t;
+    }
+    start..end
+}
+
+/// The simple CASE subject range compared with this complete WHEN operand, if
 /// any. Search outwards across preceding completed nested CASE expressions.
 /// A searched CASE has no subject and therefore supplies no implicit operand.
-fn case_subject_for_when(lexed: &Lexed<'_>, start: usize, end: usize) -> Option<usize> {
+fn case_subject_for_when(lexed: &Lexed<'_>, start: usize, end: usize) -> Option<Range<usize>> {
     if start == 0 || !lexed.word(start - 1, "WHEN") || !lexed.word(end, "THEN") {
         return None;
     }
@@ -558,7 +702,18 @@ fn case_subject_for_when(lexed: &Lexed<'_>, start: usize, end: usize) -> Option<
             nested += 1;
         } else if lexed.word(k, "CASE") {
             if nested == 0 {
-                return (!lexed.word(k + 1, "WHEN")).then_some(k + 1);
+                if lexed.word(k + 1, "WHEN") {
+                    return None;
+                }
+                let mut subj_end = k + 1;
+                let depth = lexed.tokens[k].depth;
+                while subj_end < start - 1 {
+                    if lexed.tokens[subj_end].depth == depth && lexed.word(subj_end, "WHEN") {
+                        break;
+                    }
+                    subj_end += 1;
+                }
+                return Some(k + 1..subj_end);
             }
             nested -= 1;
         }
@@ -566,33 +721,33 @@ fn case_subject_for_when(lexed: &Lexed<'_>, start: usize, end: usize) -> Option<
     None
 }
 
-fn compared(lexed: &Lexed<'_>, start: usize, end: usize) -> bool {
-    let (start, end) = grouped_reference(lexed, start, end);
+fn compared(lexed: &Lexed<'_>, start: usize, end: usize, item: Range<usize>) -> bool {
+    let (start, end) = amount_operand(lexed, start, end, item);
     operator(lexed, end)
         || (start > 0 && operator(lexed, start - 1))
         || simple_case_subject(lexed, start, end)
         || case_subject_for_when(lexed, start, end).is_some()
 }
 
-fn starts_literal(lexed: &Lexed<'_>, mut at: usize) -> bool {
-    while grouping_parenthesis(lexed, at) || lexed.punct(at, '-') || lexed.punct(at, '+') {
-        at += 1;
-    }
-    literal(lexed, at)
-}
-
-/// The reference is compared with a literal, including grouping parentheses
-/// on either operand and a literal's unary sign. The check is independent of
-/// whether the containing predicate filters rows or projects a result.
-fn compared_with_literal(lexed: &Lexed<'_>, start: usize, end: usize) -> bool {
-    let (start, end) = grouped_reference(lexed, start, end);
-    if case_subject_for_when(lexed, start, end).is_some_and(|at| starts_literal(lexed, at)) {
+/// The reference (or an arithmetic/function expression containing it) is
+/// compared with a literal, including grouping parentheses, unary signs,
+/// arithmetic expressions on either side, and simple CASE implicit equality.
+fn compared_with_literal(lexed: &Lexed<'_>, start: usize, end: usize, item: Range<usize>) -> bool {
+    let (start, end) = amount_operand(lexed, start, end, item.clone());
+    if let Some(subject) = case_subject_for_when(lexed, start, end)
+        && (operand_contains_literal(lexed, subject.start, subject.end)
+            || operand_contains_literal(lexed, start, end))
+    {
         return true;
     }
-    // A simple CASE compares its subject with every WHEN operand, not just
-    // the first one. Nested CASE arms belong to their own subject.
+    // A simple CASE compares its subject with every WHEN operand (between WHEN
+    // and THEN), not just the first one. Nested CASE arms belong to their own subject.
     if simple_case_subject(lexed, start, end) {
+        if operand_contains_literal(lexed, start, end) {
+            return true;
+        }
         let mut nested = 0_usize;
+        let mut in_when = false;
         for k in end..lexed.tokens.len() {
             if k > 0 && lexed.punct(k - 1, '.') {
                 continue;
@@ -604,30 +759,45 @@ fn compared_with_literal(lexed: &Lexed<'_>, start: usize, end: usize) -> bool {
                     break;
                 }
                 nested -= 1;
-            } else if nested == 0 && lexed.word(k, "WHEN") && starts_literal(lexed, k + 1) {
+            } else if nested == 0 && lexed.word(k, "WHEN") {
+                in_when = true;
+            } else if nested == 0 && lexed.word(k, "THEN") {
+                in_when = false;
+            } else if nested == 0 && in_when && literal(lexed, k) {
                 return true;
             }
         }
     }
+    let depth = lexed.tokens[start].depth;
     let mut k = end;
-    let mut saw = false;
-    while operator(lexed, k) {
-        saw = true;
+    let mut saw_right = false;
+    while k < item.end && operator(lexed, k) {
+        saw_right = true;
         k += 1;
     }
-    if saw && starts_literal(lexed, k) {
-        return true;
+    if saw_right {
+        let right = span_after_operator(lexed, k, item.end, depth);
+        if operand_contains_literal(lexed, start, end)
+            || operand_contains_literal(lexed, right.start, right.end)
+        {
+            return true;
+        }
     }
     let mut k = start;
-    let mut saw = false;
-    while k > 0 && operator(lexed, k - 1) {
-        saw = true;
+    let mut saw_left = false;
+    while k > item.start && operator(lexed, k - 1) {
+        saw_left = true;
         k -= 1;
     }
-    while k > 0 && lexed.punct(k - 1, ')') {
-        k -= 1;
+    if saw_left {
+        let left = span_before_operator(lexed, k, item.start, depth);
+        if operand_contains_literal(lexed, start, end)
+            || operand_contains_literal(lexed, left.start, left.end)
+        {
+            return true;
+        }
     }
-    saw && k > 0 && literal(lexed, k - 1)
+    false
 }
 
 /// A direct COUNT(amount) observes presence, not the amount's value. DISTINCT
@@ -878,23 +1048,25 @@ fn clauses(lexed: &Lexed<'_>) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// The facts of each scope, and the scope of each region. A `WITH` closes
-/// a scope (its own items still read the scope before it) and a `UNION`
-/// arm opens a new one with nothing carried over.
-fn scopes(lexed: &Lexed<'_>, regions: &[(usize, usize)]) -> (Vec<Facts>, Vec<usize>) {
-    let mut scopes = vec![Facts::default()];
-    let mut scope_of = Vec::with_capacity(regions.len());
+/// The facts visible at each clause region. Facts accumulate strictly forward
+/// through `MATCH` and `WHERE` clauses so a later `MATCH` or `WHERE` never
+/// retroactively pins an earlier `WHERE` predicate; `WITH` evaluates its own
+/// items against the incoming scope and carries only projected bindings forward;
+/// `UNION` starts afresh.
+fn scopes(lexed: &Lexed<'_>, regions: &[(usize, usize)]) -> Vec<Facts> {
+    let mut current = Facts::default();
+    let mut snapshots = Vec::with_capacity(regions.len());
     for (n, &(start, end)) in regions.iter().enumerate() {
-        let current = scopes.len() - 1;
-        scope_of.push(current);
         let optional = |at: usize| at > 0 && lexed.word(at - 1, "OPTIONAL");
         if lexed.word(start, "UNION") {
-            scopes.push(Facts::default());
+            current = Facts::default();
+            snapshots.push(current.clone());
         } else if lexed.word(start, "WITH") {
-            let next = scopes[current].carry(lexed, start, end);
-            scopes.push(next);
+            snapshots.push(current.clone());
+            current = current.carry(lexed, start, end);
         } else if lexed.word(start, "MATCH") {
-            scopes[current].pattern(lexed, start, end, optional(start));
+            current.pattern(lexed, start, end, optional(start));
+            snapshots.push(current.clone());
         } else if lexed.word(start, "WHERE") {
             // An OPTIONAL MATCH's WHERE decides which rows are
             // null-extended; it keeps every row of the bindings before it.
@@ -903,11 +1075,14 @@ fn scopes(lexed: &Lexed<'_>, regions: &[(usize, usize)]) -> (Vec<Facts>, Vec<usi
                 lexed.word(before, "MATCH") && optional(before)
             };
             if !after_optional {
-                scopes[current].where_pins(lexed, start, end);
+                current.where_pins(lexed, start, end);
             }
+            snapshots.push(current.clone());
+        } else {
+            snapshots.push(current.clone());
         }
     }
-    (scopes, scope_of)
+    snapshots
 }
 
 /// One amount reference: the binding (None for an alias), the tokens it
@@ -946,7 +1121,7 @@ pub(crate) fn check_with_amount_aliases(
     amounts: &[(&str, &str)],
 ) -> Result<Amounts, Refusal> {
     let regions = clauses(lexed);
-    let (scopes, scope_of) = scopes(lexed, &regions);
+    let scopes = scopes(lexed, &regions);
     let mut sums_amounts = false;
     // Amount-valued aliases in the current scope, with the unit pin their
     // source carries. Cleared on UNION, scoped across WITH, and updated only
@@ -961,7 +1136,7 @@ pub(crate) fn check_with_amount_aliases(
             aliases.clear();
             continue;
         }
-        let facts = &scopes[scope_of[n]];
+        let facts = &scopes[n];
         let is_return = lexed.word(start, "RETURN");
         let is_with = lexed.word(start, "WITH");
         let projection = is_return || is_with;
@@ -1235,7 +1410,7 @@ pub(crate) fn check_with_amount_aliases(
                 let word_predicate = word_predicates
                     .iter()
                     .find(|p| p.span.start <= r.start && r.end <= p.span.end);
-                if compared_with_literal(lexed, r.start, r.end)
+                if compared_with_literal(lexed, r.start, r.end, item.start..expression_end)
                     || word_predicate.is_some_and(|p| p.has_literal)
                 {
                     return Err(refused(
@@ -1249,7 +1424,8 @@ pub(crate) fn check_with_amount_aliases(
                 }
                 if !word_predicates.is_empty()
                     && (word_predicate.is_some_and(|p| !p.complete)
-                        || (word_predicate.is_none() && !compared(lexed, r.start, r.end)))
+                        || (word_predicate.is_none()
+                            && !compared(lexed, r.start, r.end, item.start..expression_end)))
                 {
                     return Err(refused(
                         lexed,
@@ -1261,7 +1437,8 @@ pub(crate) fn check_with_amount_aliases(
                     ));
                 }
                 if projection
-                    && (compared(lexed, r.start, r.end) || word_predicate.is_some())
+                    && (compared(lexed, r.start, r.end, item.start..expression_end)
+                        || word_predicate.is_some())
                     && r.pin.is_none()
                 {
                     return Err(refused(

@@ -1773,3 +1773,65 @@ fn clause_words_in_names_and_case_where_cannot_bypass_amount_law() {
         "expected sort direction preserved, got: {cont}"
     );
 }
+
+#[test]
+fn arithmetic_function_comparisons_and_later_match_pins_cannot_bypass_amount_law() {
+    let pinned = "MATCH (a:Leg {unit_id: 1}), (b:Leg {unit_id: 1})";
+    for expr in [
+        "a.amount + 0 > 100",
+        "(a.amount + 0) > 100",
+        "100 < -a.amount",
+        "abs(a.amount) > 100",
+        "a.amount > abs(100)",
+        "coalesce(a.amount, 0) > 100",
+        "coalesce(0, a.amount) > 100",
+        "coalesce(a.amount, b.amount) > 100",
+        "coalesce(a.amount, 0) = b.amount",
+        "a.amount = a.amount + 100",
+        "a.amount + 0 = b.amount",
+        "CASE a.amount + 0 WHEN 100 THEN true ELSE false END",
+        "CASE a.amount WHEN 100 + 0 THEN true ELSE false END",
+    ] {
+        for suffix in [
+            format!("WHERE {expr} RETURN a"),
+            format!("RETURN {expr} AS result"),
+        ] {
+            let query = format!("{pinned} {suffix}");
+            let r = refused(&query);
+            assert_eq!(r.law, Law::Amount, "{query}: {r:?}");
+            assert!(r.message.contains("literal"), "{query}: {r:?}");
+        }
+    }
+
+    // Positive control: pinned multi-argument function comparison without literals is admitted.
+    native(
+        "MATCH (a:Leg {unit_id: 1}), (b:Leg {unit_id: 1}), (c:Leg {unit_id: 1}) WHERE coalesce(a.amount, b.amount) = c.amount RETURN a",
+    );
+
+    // Unpinned arithmetic/unary comparisons in RETURN must still be refused as cross-unit.
+    for query in [
+        "MATCH (l:Leg) RETURN -l.amount = l.amount AS eq",
+        "MATCH (l:Leg) RETURN abs(l.amount) = l.amount AS eq",
+    ] {
+        let r = refused(query);
+        assert_eq!(r.law, Law::Amount, "{query}: {r:?}");
+        assert!(r.message.contains("across units"), "{query}: {r:?}");
+    }
+
+    // A later MATCH or WHERE must never retroactively pin an earlier WHERE predicate.
+    for query in [
+        "MATCH (a:Leg), (b:Leg) WHERE a.amount > b.amount MATCH (a)-[:IN_UNIT]->(u:Unit {code: 'USD'}) MATCH (b)-[:IN_UNIT]->(v:Unit {code: 'USD'}) RETURN a, b",
+        "MATCH (l:Leg) WHERE l.amount = l.amount MATCH (l)-[:IN_UNIT]->(u:Unit) WHERE u.code = 'USD' RETURN l",
+    ] {
+        let r = refused(query);
+        assert_eq!(r.law, Law::Amount, "{query}: {r:?}");
+    }
+
+    // Quote-normalized and leading-zero-normalized unit pins match across bindings.
+    native(
+        "MATCH (a:Leg)-[:IN_UNIT]->(u:Unit {code: 'USD'}), (b:Leg)-[:IN_UNIT]->(v:Unit) WHERE v.code = \"USD\" AND a.amount = b.amount RETURN a, b",
+    );
+    native(
+        "MATCH (a:Leg {unit_id: 1}), (b:Leg) WHERE b.unit_id = 01 AND a.amount = b.amount RETURN a, b",
+    );
+}
