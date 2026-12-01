@@ -7,10 +7,13 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use fa::consolidation::native_multi_book::NativeConsolidationMember;
+use fa::consolidation::native_multi_book::{
+    NativeConsolidationMember, NativeCurrentRateSelection, NativeMultiBookConsolidation,
+};
 use fa::{Book, BookKeys, Entropy};
 use fa_journal::{Refusal, exit};
-use fa_model::Id128;
+use fa_model::{Id128, Oid};
+use fa_money::UnitId;
 use fa_policy::Capability;
 use fgdb_types::{CommitSeq, VId};
 
@@ -19,8 +22,17 @@ use crate::cli::{Ctx, Fail, Files, admit_whole_book_read, known_at_flag, parse_j
 use crate::json::Json;
 use crate::lease::{Lease, LeaseError};
 
-const HELP: &str = "fa consolidate --period FY2026-P03 --input members.json [--as-known-at <group-seq>] [--functional] --book <group-dir> --json; each member names entity, book, period, positive known_at, positive mapping_version and accounts mapping local codes to group codes; book paths resolve against the command working directory";
+const HELP: &str = "fa consolidate --period FY2026-P03 --input members.json [--as-known-at <group-seq>] [--functional] --book <group-dir> --json; each member names entity, book, period, positive known_at, positive mapping_version and accounts mapping local codes to group codes; foreign members also name translation {cta_account, closing_rate, average_rate, historical_rates} using retained Rate OIDs; optional history contains prior {period, known_at, members} manifests in contiguous chronological order; book paths resolve against the command working directory";
 const MAX_MEMBERS: usize = 1024;
+const MAX_HISTORY: usize = 120;
+const MAX_HISTORICAL_RATES: usize = 65_536;
+
+struct TranslationSpec {
+    cta_account: String,
+    closing_rate: Oid,
+    average_rate: Oid,
+    historical_rates: Vec<Oid>,
+}
 
 struct MemberSpec {
     entity: String,
@@ -30,6 +42,26 @@ struct MemberSpec {
     mapping_version: u64,
     accounts: Vec<(String, String)>,
     expected_book: Option<Id128>,
+    translation: Option<TranslationSpec>,
+}
+
+struct HistoricalPeriod {
+    period: String,
+    known_at: CommitSeq,
+    members: Vec<MemberSpec>,
+}
+
+struct Input {
+    members: Vec<MemberSpec>,
+    history: Vec<HistoricalPeriod>,
+}
+
+struct MemberReader<'a> {
+    lease_name: &'a str,
+    principal: VId,
+    capability: &'a Capability,
+    reporting_unit: UnitId,
+    previous: Option<&'a NativeMultiBookConsolidation>,
 }
 
 fn host_only() -> Fail {
@@ -146,8 +178,69 @@ fn positive_u64(value: &Json, field: &str) -> Result<u64, Fail> {
         })
 }
 
-fn parse(value: &Json) -> Result<Vec<MemberSpec>, Fail> {
-    fields(value, &["members"], "multi-book input")?;
+fn translation(value: &Json) -> Result<TranslationSpec, Fail> {
+    fields(
+        value,
+        &[
+            "cta_account",
+            "closing_rate",
+            "average_rate",
+            "historical_rates",
+        ],
+        "member translation",
+    )?;
+    let cta_account = text(value, "cta_account")?;
+    if cta_account.trim() != cta_account {
+        return Err(usage(
+            "translation cta_account cannot contain surrounding whitespace",
+            HELP,
+        ));
+    }
+    let closing_rate = Oid(crate::document::hex32(
+        text(value, "closing_rate")?,
+        "translation closing_rate",
+    )?);
+    let average_rate = Oid(crate::document::hex32(
+        text(value, "average_rate")?,
+        "translation average_rate",
+    )?);
+    let Some(Json::Arr(rates)) = value.get("historical_rates") else {
+        return Err(usage(
+            "translation historical_rates must be an array of retained Rate OIDs",
+            HELP,
+        ));
+    };
+    if rates.len() > MAX_HISTORICAL_RATES {
+        return Err(usage(
+            "translation historical_rates exceeds 65536 documents",
+            HELP,
+        ));
+    }
+    let mut historical_rates = BTreeSet::new();
+    for rate in rates {
+        let Some(rate) = rate.as_str() else {
+            return Err(usage("historical Rate OIDs must be strings", HELP));
+        };
+        let oid = Oid(crate::document::hex32(
+            rate,
+            "translation historical_rates",
+        )?);
+        if !historical_rates.insert(oid) {
+            return Err(usage(
+                "translation historical_rates contains a duplicate document",
+                HELP,
+            ));
+        }
+    }
+    Ok(TranslationSpec {
+        cta_account: cta_account.to_string(),
+        closing_rate,
+        average_rate,
+        historical_rates: historical_rates.into_iter().collect(),
+    })
+}
+
+fn parse_members(value: &Json) -> Result<Vec<MemberSpec>, Fail> {
     let Some(Json::Arr(members)) = value.get("members") else {
         return Err(usage("multi-book input requires a members array", HELP));
     };
@@ -170,6 +263,7 @@ fn parse(value: &Json) -> Result<Vec<MemberSpec>, Fail> {
                 "mapping_version",
                 "accounts",
                 "book_id",
+                "translation",
             ],
             "member",
         )?;
@@ -227,10 +321,62 @@ fn parse(value: &Json) -> Result<Vec<MemberSpec>, Fail> {
             mapping_version,
             accounts,
             expected_book,
+            translation: member.get("translation").map(translation).transpose()?,
         });
     }
     Ok(specs)
 }
+
+fn parse(value: &Json) -> Result<Input, Fail> {
+    fields(value, &["members", "history"], "multi-book input")?;
+    let members = parse_members(value)?;
+    let mut history = Vec::new();
+    if let Some(prior) = value.get("history") {
+        let Json::Arr(prior) = prior else {
+            return Err(usage(
+                "multi-book history must be an array of prior period manifests",
+                HELP,
+            ));
+        };
+        if prior.len() > MAX_HISTORY {
+            return Err(usage(
+                "multi-book history supports at most 120 prior periods per run",
+                HELP,
+            ));
+        }
+        let mut periods = BTreeSet::new();
+        let mut previous_at = None;
+        for prior in prior {
+            fields(
+                prior,
+                &["period", "known_at", "members"],
+                "historical group period",
+            )?;
+            let period = text(prior, "period")?.to_string();
+            if !periods.insert(period.clone()) {
+                return Err(usage(
+                    "multi-book history contains a duplicate group period",
+                    HELP,
+                ));
+            }
+            let known_at = CommitSeq(positive_u64(prior, "known_at")?);
+            if previous_at.is_some_and(|previous: CommitSeq| previous > known_at) {
+                return Err(usage(
+                    "historical group known_at values must not move backwards",
+                    HELP,
+                ));
+            }
+            previous_at = Some(known_at);
+            history.push(HistoricalPeriod {
+                period,
+                known_at,
+                members: parse_members(prior)?,
+            });
+        }
+    }
+    Ok(Input { members, history })
+}
+
 fn canonical(path: &Path) -> Result<PathBuf, Fail> {
     path.canonicalize().map_err(|error| {
         Fail::Environment(format!(
@@ -280,24 +426,22 @@ fn directories(
 
 fn source(
     directory: &Path,
-    lease_name: &str,
     spec: &MemberSpec,
-    principal: VId,
-    capability: &Capability,
+    reader: &MemberReader<'_>,
     seen: &mut BTreeSet<Id128>,
 ) -> Result<NativeConsolidationMember, Fail> {
     // Read/whole-book authority is checked before any member file. A live
     // writer is a conflict, including when a member's key file is unreadable.
     fa_policy::require(
-        capability,
+        reader.capability,
         fa_policy::Op::Read,
         "reading a consolidation member",
     )
-    .and_then(|()| fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None))
+    .and_then(|()| fa_policy::reach(reader.capability, &fa_policy::Reach::whole_book(true), None))
     .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-    if let Some(holder) = Lease::holder(directory, lease_name) {
+    if let Some(holder) = Lease::holder(directory, reader.lease_name) {
         return Err(LeaseError::Held {
-            path: directory.join(lease_name),
+            path: directory.join(reader.lease_name),
             holder,
         }
         .refusal(directory)
@@ -306,7 +450,7 @@ fn source(
     let keys = BookKeys::load(&directory.join("book.keys"))?;
     let _lease = match Lease::acquire(
         directory,
-        lease_name,
+        reader.lease_name,
         &format!("fa pid={} multi-book member", std::process::id()),
     ) {
         Ok(lease) => lease,
@@ -320,7 +464,7 @@ fn source(
     let mut book = Book::open_dir(directory, keys, Entropy::production())?;
     admit_whole_book_read(
         &book,
-        capability,
+        reader.capability,
         &[],
         "reading a native consolidation member",
     )?;
@@ -344,8 +488,32 @@ fn source(
             HELP,
         ));
     }
-    let source =
-        book.consolidation_source(principal, capability, &spec.period, Some(spec.known_at))??;
+    let source = if let Some(translation) = &spec.translation {
+        let selection = NativeCurrentRateSelection {
+            reporting_unit: reader.reporting_unit,
+            cta_account: translation.cta_account.clone(),
+            closing_rate: translation.closing_rate,
+            average_rate: translation.average_rate,
+            historical_rates: translation.historical_rates.clone(),
+            opening: reader
+                .previous
+                .and_then(|report| report.translation_carry(actual)),
+        };
+        book.consolidation_source_with_translation(
+            reader.principal,
+            reader.capability,
+            &spec.period,
+            Some(spec.known_at),
+            &selection,
+        )??
+    } else {
+        book.consolidation_source(
+            reader.principal,
+            reader.capability,
+            &spec.period,
+            Some(spec.known_at),
+        )??
+    };
     // The source owns its authenticated immutable fold; the member handle and
     // lease can close before the next independent snapshot is loaded.
     Ok(NativeConsolidationMember {
@@ -354,6 +522,42 @@ fn source(
         mapping_version: spec.mapping_version,
         account_mapping: spec.accounts.clone(),
     })
+}
+
+fn run_period(
+    book: &mut Book,
+    period: &str,
+    known_at: CommitSeq,
+    specs: &[MemberSpec],
+    directories: &[PathBuf],
+    reader: &MemberReader<'_>,
+) -> Result<NativeMultiBookConsolidation, Fail> {
+    let mut seen = BTreeSet::from([book.context().book_id]);
+    let mut members = Vec::with_capacity(specs.len());
+    for (spec, directory) in specs.iter().zip(directories) {
+        members.push(source(directory, spec, reader, &mut seen)?);
+    }
+    let report = book.consolidate_member_books(
+        reader.principal,
+        reader.capability,
+        period,
+        Some(known_at),
+        &members,
+    )??;
+    if let Some(previous) = reader.previous {
+        let next_start = previous.group.effective_through.0.checked_add(1);
+        if !report
+            .members
+            .first()
+            .is_some_and(|member| Some(member.snapshot.effective_from.0) == next_start)
+        {
+            return Err(usage(
+                "history must replay contiguous group periods in chronological order through the requested period",
+                HELP,
+            ));
+        }
+    }
+    Ok(report)
 }
 
 pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
@@ -371,27 +575,72 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     })?;
     let (known_at, _) = known_at_flag(args, &book, &ctx.out)?;
     let document = ctx.files.read_text(input)?;
-    let specs = parse(&parse_json(input, &document)?)?;
+    let input = parse(&parse_json(input, &document)?)?;
+    let known_at = known_at.unwrap_or(book.head()?);
+    if input.history.iter().any(|prior| prior.period == period) {
+        return Err(usage(
+            "history must not contain the requested current group period",
+            HELP,
+        ));
+    }
+    if input
+        .history
+        .last()
+        .is_some_and(|prior| prior.known_at > known_at)
+    {
+        return Err(usage(
+            "historical group known_at cannot exceed the current group known_at",
+            HELP,
+        ));
+    }
     let group_id = book.context().book_id;
-    let directories = directories(&ctx.files, &group_directory, group_id, &specs)?;
+    // Parse the complete history and validate every path before loading any
+    // member. Opening carrying amounts are minted only by successful native
+    // computations; a manifest can never assert them.
+    let historical_directories = input
+        .history
+        .iter()
+        .map(|prior| directories(&ctx.files, &group_directory, group_id, &prior.members))
+        .collect::<Result<Vec<_>, _>>()?;
+    let current_directories = directories(&ctx.files, &group_directory, group_id, &input.members)?;
     let lease_name = crate::verbs::registry()
         .map_err(|error| Fail::Internal(error.to_string()))?
         .daemon
         .lease
         .clone();
-    let mut seen = BTreeSet::from([group_id]);
-    let mut members = Vec::with_capacity(specs.len());
-    for (spec, directory) in specs.iter().zip(&directories) {
-        members.push(source(
-            directory,
-            &lease_name,
-            spec,
+    let reporting_unit = book.context().base_unit;
+    let mut previous = None;
+    for (prior, directories) in input.history.iter().zip(&historical_directories) {
+        let reader = MemberReader {
+            lease_name: &lease_name,
             principal,
-            &capability,
-            &mut seen,
+            capability: &capability,
+            reporting_unit,
+            previous: previous.as_ref(),
+        };
+        previous = Some(run_period(
+            &mut book,
+            &prior.period,
+            prior.known_at,
+            &prior.members,
+            directories,
+            &reader,
         )?);
     }
-    let report =
-        book.consolidate_member_books(principal, &capability, period, known_at, &members)??;
+    let reader = MemberReader {
+        lease_name: &lease_name,
+        principal,
+        capability: &capability,
+        reporting_unit,
+        previous: previous.as_ref(),
+    };
+    let report = run_period(
+        &mut book,
+        period,
+        known_at,
+        &input.members,
+        &current_directories,
+        &reader,
+    )?;
     super::render_native_multi_book(&ctx.out, &book, &report)
 }

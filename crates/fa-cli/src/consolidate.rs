@@ -224,6 +224,7 @@ fn render_consolidation_view(
     };
     let entity_code = |id| group.entity_codes.get(&id).cloned().unwrap_or_default();
     let run_digest = native.map_or(&group.run_digest, |report| &report.run_digest.0);
+    let translated = native.is_some_and(|report| !report.translations.is_empty());
 
     let mut human = vec![format!(
         "consolidation of {} entities for {} through {} at sequence {} (NCI under {}; run {})",
@@ -350,7 +351,9 @@ fn render_consolidation_view(
             .map(|(key, value)| match key {
                 "scope" => (
                     key,
-                    s(if native.is_some() {
+                    s(if translated {
+                        "multi-book-current-rate-consolidated"
+                    } else if native.is_some() {
                         "multi-book-functional-consolidated"
                     } else if functional_unit.is_some() {
                         "multi-entity-book-functional-consolidated"
@@ -358,6 +361,7 @@ fn render_consolidation_view(
                         "multi-entity-book-consolidated"
                     }),
                 ),
+                "valuation_basis" if translated => (key, s("retained-current-rate")),
                 _ => (key, value),
             })
             .collect()))
@@ -384,7 +388,14 @@ fn render_consolidation_view(
         Some(base_unit) => fields.extend([
             ("functional", Json::Bool(true)),
             ("base_unit", s(registered_unit_code(base_unit, units)?)),
-            ("valuation_basis", s("retained-base-amounts")),
+            (
+                "valuation_basis",
+                s(if translated {
+                    "retained-current-rate"
+                } else {
+                    "retained-base-amounts"
+                }),
+            ),
         ]),
         None => fields.extend([
             ("functional", Json::Bool(false)),
@@ -451,6 +462,13 @@ fn render_consolidation_view(
     } else {
         Json::Null
     };
+    let member_translations = if let Some(report) = native {
+        let (translations, descriptions) = native_translation_presentation(book, report)?;
+        human.extend(descriptions);
+        translations
+    } else {
+        Json::Null
+    };
     fields.extend([
         ("multi_book", Json::Bool(native.is_some())),
         (
@@ -458,9 +476,152 @@ fn render_consolidation_view(
             native.map_or(Json::Null, |report| s(hex(&report.input_digest.0))),
         ),
         ("member_sources", member_sources),
+        ("member_translations", member_translations),
     ]);
     out.event_with_certificate("consolidation_run", fields, &human.join("\n"), certificate);
     Ok(())
+}
+
+fn native_translation_presentation(
+    book: &Book,
+    report: &fa::consolidation::native_multi_book::NativeMultiBookConsolidation,
+) -> Result<(Json, Vec<String>), Fail> {
+    use fa_registers::TranslationItemKind;
+
+    let units = &book.context().units;
+    let mut translations: Vec<_> = report.translations.iter().collect();
+    translations.sort_by(|left, right| left.entity_code.cmp(&right.entity_code));
+    let mut rows = Vec::with_capacity(translations.len());
+    let mut human = Vec::new();
+    for translation in translations {
+        let statement = &translation.result.statement;
+        let money = |amount| render_amount(Amount::new(statement.reporting_unit, amount), units);
+        let functional_unit = registered_unit_code(statement.functional_unit, units)?;
+        let reporting_unit = registered_unit_code(statement.reporting_unit, units)?;
+        let schedule = &statement.cta_schedule;
+        human.push(format!(
+            "  translation {}: {functional_unit} to {reporting_unit}; income {}; retained earnings {} -> {}; CTA {} -> {}",
+            translation.entity_code,
+            money(statement.translated_net_income_reporting)?,
+            money(statement.prior_retained_earnings_reporting)?,
+            money(statement.ending_retained_earnings_reporting)?,
+            money(schedule.prior_cumulative_cta_credit)?,
+            money(schedule.ending_cumulative_cta_credit)?,
+        ));
+        human.push(format!(
+            "    CTA movement {} = opening net assets {} + income spread {} + equity/dividend spread {}; close {}; average {}",
+            money(schedule.delta_cta_credit)?,
+            money(schedule.opening_net_assets_retranslation)?,
+            money(schedule.period_net_income_spread)?,
+            money(schedule.equity_and_dividend_spread)?,
+            hex(&translation.closing_rate.0),
+            hex(&translation.average_rate.0),
+        ));
+        let mut lines = Vec::with_capacity(statement.lines.len());
+        for line in &statement.lines {
+            let (kind, historical_date) = match line.kind {
+                TranslationItemKind::Asset => ("asset", None),
+                TranslationItemKind::Liability => ("liability", None),
+                TranslationItemKind::ContributedEquity { originating_date } => {
+                    ("contributed_equity", Some(originating_date))
+                }
+                TranslationItemKind::Revenue => ("revenue", None),
+                TranslationItemKind::Expense => ("expense", None),
+                TranslationItemKind::Dividend { declaration_date } => {
+                    ("dividend", Some(declaration_date))
+                }
+            };
+            lines.push(obj(vec![
+                ("account", s(format!("{:032x}", line.account.0))),
+                ("kind", s(kind)),
+                (
+                    "side",
+                    s(match line.side {
+                        fa_money::Side::Debit => "debit",
+                        fa_money::Side::Credit => "credit",
+                    }),
+                ),
+                (
+                    "historical_date",
+                    historical_date.map_or(Json::Null, |date| s(date.render())),
+                ),
+                (
+                    "functional_amount",
+                    s(render_amount(line.functional_amount, units)?),
+                ),
+                (
+                    "reporting_amount",
+                    s(render_amount(line.reporting_amount, units)?),
+                ),
+                ("rate_doc_commit", s(hex(&line.rate_doc_commit))),
+                ("rate_purpose", s(line.rate_purpose.as_str())),
+            ]));
+        }
+        rows.push(obj(vec![
+            ("entity", s(&translation.entity_code)),
+            ("book_id", s(translation.book_id.to_hex())),
+            ("functional_unit", s(functional_unit)),
+            ("reporting_unit", s(reporting_unit)),
+            (
+                "retained_earnings_account",
+                s(&translation.retained_earnings_account),
+            ),
+            ("cta_account", s(&translation.cta_account)),
+            ("closing_rate", s(hex(&translation.closing_rate.0))),
+            ("average_rate", s(hex(&translation.average_rate.0))),
+            (
+                "historical_rates",
+                Json::Arr(
+                    translation
+                        .historical_rates
+                        .iter()
+                        .map(|oid| s(hex(&oid.0)))
+                        .collect(),
+                ),
+            ),
+            ("translation_digest", s(hex(&statement.certificate_digest))),
+            (
+                "translated_net_income",
+                s(money(statement.translated_net_income_reporting)?),
+            ),
+            (
+                "prior_retained_earnings",
+                s(money(statement.prior_retained_earnings_reporting)?),
+            ),
+            (
+                "ending_retained_earnings",
+                s(money(statement.ending_retained_earnings_reporting)?),
+            ),
+            ("lines", Json::Arr(lines)),
+            (
+                "cta",
+                obj(vec![
+                    (
+                        "prior_cumulative_cta_credit",
+                        s(money(schedule.prior_cumulative_cta_credit)?),
+                    ),
+                    (
+                        "opening_net_assets_retranslation",
+                        s(money(schedule.opening_net_assets_retranslation)?),
+                    ),
+                    (
+                        "period_net_income_spread",
+                        s(money(schedule.period_net_income_spread)?),
+                    ),
+                    (
+                        "equity_and_dividend_spread",
+                        s(money(schedule.equity_and_dividend_spread)?),
+                    ),
+                    ("delta_cta_credit", s(money(schedule.delta_cta_credit)?)),
+                    (
+                        "ending_cumulative_cta_credit",
+                        s(money(schedule.ending_cumulative_cta_credit)?),
+                    ),
+                ]),
+            ),
+        ]));
+    }
+    Ok((Json::Arr(rows), human))
 }
 
 // ---------------------------------------------------------------------------
