@@ -1,5 +1,5 @@
-use super::*;
 use super::super::{TraceContext, TraceEntryFacts};
+use super::*;
 
 fn term(id: &str, account: u128, amount: i128) -> Term {
     Term {
@@ -47,7 +47,14 @@ impl Population {
             registry: Registry {
                 unit_scales: BTreeMap::from([(1, 2), (2, 0)]),
                 unit_currencies: BTreeMap::new(),
-                account_types: BTreeMap::from([(10, 1), (11, 1), (20, 2), (21, 2), (30, 3), (50, 5)]),
+                account_types: BTreeMap::from([
+                    (10, 1),
+                    (11, 1),
+                    (20, 2),
+                    (21, 2),
+                    (30, 3),
+                    (50, 5),
+                ]),
                 account_codes: BTreeMap::new(),
                 account_roles: BTreeMap::new(),
                 leg_parties: BTreeMap::new(),
@@ -55,7 +62,10 @@ impl Population {
                 trace: Some(TraceContext {
                     valuations: Some(Context {
                         book: [7; 16],
-                        accounts: [10, 11, 20, 21, 30, 50].into_iter().map(|id| (id, (true, -1))).collect(),
+                        accounts: [10, 11, 20, 21, 30, 50]
+                            .into_iter()
+                            .map(|id| (id, (true, -1)))
+                            .collect(),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -67,7 +77,13 @@ impl Population {
     }
 
     fn context(&mut self) -> &mut Context {
-        self.registry.trace.as_mut().unwrap().valuations.as_mut().unwrap()
+        self.registry
+            .trace
+            .as_mut()
+            .unwrap()
+            .valuations
+            .as_mut()
+            .unwrap()
     }
 
     fn post(&mut self, id: u128, day: i32, entity: Option<u128>, legs: &[(u128, bool, i128)]) {
@@ -78,16 +94,22 @@ impl Population {
             effective: Some(day),
             class: 1,
             legs: legs.iter().map(|&(_, _, amount)| (1, amount)).collect(),
-            leg_accounts: legs.iter().map(|&(account, debit, _)| (account, debit)).collect(),
+            leg_accounts: legs
+                .iter()
+                .map(|&(account, debit, _)| (account, debit))
+                .collect(),
             supersession: Vec::new(),
             settlements: Vec::new(),
             period: None,
             transition: None,
         });
-        self.registry.trace.as_mut().unwrap().entries.insert(id, TraceEntryFacts {
-            entities: vec![entity.into_iter().collect(); legs.len()],
-            evidence: BTreeSet::new(),
-        });
+        self.registry.trace.as_mut().unwrap().entries.insert(
+            id,
+            TraceEntryFacts {
+                entities: vec![entity.into_iter().collect(); legs.len()],
+                evidence: BTreeSet::new(),
+            },
+        );
     }
 
     fn declare(&mut self, entry: u128, terms: &[Term], document: u8) -> [u8; 32] {
@@ -97,12 +119,19 @@ impl Population {
         w.bytes(&context.book).bytes(&commitment);
         let oid = hash_parts(b"fa:oid:document:v1", &[&w.buf]);
         context.receipts.insert(oid, commitment);
-        context.capture(entry, 1, Some(&encoded(terms)), &[(oid, commitment, 1)]).unwrap();
+        context
+            .capture(entry, 1, Some(&encoded(terms)), &[(oid, commitment, 1)])
+            .unwrap();
         oid
     }
 
     fn replay(&self, through: Option<i32>, haircut: u32) -> Result<Option<Replay>, ReportError> {
-        replay_if_declared(&self.entries.iter().collect::<Vec<_>>(), through, haircut, &self.registry)
+        replay_if_declared(
+            &self.entries.iter().collect::<Vec<_>>(),
+            through,
+            haircut,
+            &self.registry,
+        )
     }
 }
 
@@ -138,17 +167,34 @@ fn supersession_keeps_prior_documents_and_replays_signed_delta_absolute_basis_an
     let finding = &findings[0];
     assert_eq!(finding.population, 5);
     assert_eq!(finding.severity, 4);
-    assert_eq!(finding.narrative, "unit 1 signed balance-sheet deficit: book_asset_basis=80, asset_basis=30, adjusted_assets=27, book_liabilities=80, total_liabilities=100, insolvency_deficit=73 (haircut_bps=1000; valuations=[asset-new:absolute_signed_basis:window(1970-01-06..=1970-01-11),debt:signed_delta:exact_as_of(1970-01-11)]; technical solvency predicate)");
+    assert_eq!(
+        finding.narrative,
+        "unit 1 signed balance-sheet deficit: book_asset_basis=80, asset_basis=30, adjusted_assets=27, book_liabilities=80, total_liabilities=100, insolvency_deficit=73 (haircut_bps=1000; valuations=[asset-new:absolute_signed_basis:window(1970-01-06..=1970-01-11),debt:signed_delta:exact_as_of(1970-01-11)]; technical solvency predicate)"
+    );
     let mut documents = vec![prior_doc, current_doc];
     documents.sort_unstable();
-    assert_eq!(finding.statistic, VerifiedProcedureStatistic::ValuedInsolvencyDeficit {
-        unit: 1, entity: None, amount: 73, scale: 2,
-        accounts: vec![10, 11, 20], entries: vec![1, 2, 3, 4, 5], documents,
-    });
+    assert_eq!(
+        finding.statistic,
+        VerifiedProcedureStatistic::ValuedInsolvencyDeficit {
+            unit: 1,
+            entity: None,
+            amount: 73,
+            scale: 2,
+            accounts: vec![10, 11, 20],
+            entries: vec![1, 2, 3, 4, 5],
+            documents,
+        }
+    );
     let citations = finding.citation_order();
-    assert_eq!(citations.iter().map(|c| c[0]).collect::<Vec<_>>(), vec![3, 3, 3, 1, 1, 1, 1, 1, 5, 5]);
+    assert_eq!(
+        citations.iter().map(|c| c[0]).collect::<Vec<_>>(),
+        vec![3, 3, 3, 1, 1, 1, 1, 1, 5, 5]
+    );
     p.context().receipts.remove(&prior_doc);
-    assert_eq!(p.replay(Some(10), 1_000).unwrap_err().predicate, "procedure_valuation");
+    assert_eq!(
+        p.replay(Some(10), 1_000).unwrap_err().predicate,
+        "procedure_valuation"
+    );
 }
 
 #[test]
@@ -156,7 +202,10 @@ fn explicit_date_laws_refuse_stale_or_future_inputs_and_include_window_boundarie
     let mut p = basic();
     assert!(p.replay(Some(10), 0).is_ok());
     for as_of in [9, 11] {
-        assert_eq!(p.replay(Some(as_of), 0).unwrap_err().predicate, "procedure_valuation");
+        assert_eq!(
+            p.replay(Some(as_of), 0).unwrap_err().predicate,
+            "procedure_valuation"
+        );
     }
     assert!(p.replay(None, 0).is_err());
     let t = &mut p.context().terms.get_mut(&1).unwrap()[0];
@@ -186,10 +235,24 @@ fn valuation_never_offsets_other_entities_or_native_units() {
     let (findings, _, _, comparisons) = p.replay(Some(10), 0).unwrap().unwrap();
     assert_eq!(comparisons, 5);
     assert_eq!(findings.len(), 1);
-    assert!(matches!(findings[0].statistic, VerifiedProcedureStatistic::ValuedInsolvencyDeficit {
-        unit: 1, entity: Some(10), amount: 20, ..
-    }));
-    p.registry.trace.as_mut().unwrap().entries.get_mut(&2).unwrap().entities[0].clear();
+    assert!(matches!(
+        findings[0].statistic,
+        VerifiedProcedureStatistic::ValuedInsolvencyDeficit {
+            unit: 1,
+            entity: Some(10),
+            amount: 20,
+            ..
+        }
+    ));
+    p.registry
+        .trace
+        .as_mut()
+        .unwrap()
+        .entries
+        .get_mut(&2)
+        .unwrap()
+        .entities[0]
+        .clear();
     assert!(p.replay(Some(10), 0).is_err());
 }
 
@@ -197,15 +260,35 @@ fn valuation_never_offsets_other_entities_or_native_units() {
 fn sole_entity_is_inherited_but_duplicate_entity_dimensions_are_refused() {
     let mut p = Population::new();
     p.post(1, 1, Some(10), &[(10, true, 100), (20, false, 100)]);
-    p.registry.trace.as_mut().unwrap().entries.get_mut(&1).unwrap().entities[0].clear();
+    p.registry
+        .trace
+        .as_mut()
+        .unwrap()
+        .entries
+        .get_mut(&1)
+        .unwrap()
+        .entities[0]
+        .clear();
     let mut adjustment = term("scoped", 10, -20);
     adjustment.target.2 = Some(10);
     p.declare(1, &[adjustment], 1);
     let (findings, ..) = p.replay(Some(10), 0).unwrap().unwrap();
-    assert!(matches!(findings[0].statistic, VerifiedProcedureStatistic::ValuedInsolvencyDeficit {
-        entity: Some(10), amount: 20, ..
-    }));
-    p.registry.trace.as_mut().unwrap().entries.get_mut(&1).unwrap().entities[0] = vec![10, 10];
+    assert!(matches!(
+        findings[0].statistic,
+        VerifiedProcedureStatistic::ValuedInsolvencyDeficit {
+            entity: Some(10),
+            amount: 20,
+            ..
+        }
+    ));
+    p.registry
+        .trace
+        .as_mut()
+        .unwrap()
+        .entries
+        .get_mut(&1)
+        .unwrap()
+        .entities[0] = vec![10, 10];
     assert!(p.replay(Some(10), 0).is_err());
 }
 
@@ -225,7 +308,11 @@ fn supersession_refuses_cycles_forks_missing_ids_later_predecessors_and_changed_
             _ => b.target.1 = 2,
         }
         p.declare(1, &[a, b], 1);
-        assert_eq!(p.replay(Some(10), 0).unwrap_err().predicate, "procedure_valuation", "case {case}");
+        assert_eq!(
+            p.replay(Some(10), 0).unwrap_err().predicate,
+            "procedure_valuation",
+            "case {case}"
+        );
     }
     let mut p = basic();
     p.post(2, 2, None, &[(50, true, 1), (30, false, 1)]);
@@ -257,17 +344,39 @@ fn authentic_intake_principal_and_leaf_asset_liability_unit_are_required() {
         let mut p = basic();
         let oid = p.context().evidence[&1][0].0;
         match case {
-            0 => { p.context().receipts.remove(&oid); }
-            1 => { p.context().receipts.insert(oid, [9; 32]); }
-            2 => { p.context().duplicate_receipts.insert(oid); }
-            3 => { p.context().evidence.get_mut(&1).unwrap().clear(); }
-            4 => { p.context().authors.insert(1, 0); }
-            5 => { p.context().accounts.insert(10, (false, -1)); }
-            6 => { p.context().accounts.insert(10, (true, 2)); }
-            7 => { p.registry.account_types.insert(10, 3); }
-            _ => { p.context().book = [9; 16]; }
+            0 => {
+                p.context().receipts.remove(&oid);
+            }
+            1 => {
+                p.context().receipts.insert(oid, [9; 32]);
+            }
+            2 => {
+                p.context().duplicate_receipts.insert(oid);
+            }
+            3 => {
+                p.context().evidence.get_mut(&1).unwrap().clear();
+            }
+            4 => {
+                p.context().authors.insert(1, 0);
+            }
+            5 => {
+                p.context().accounts.insert(10, (false, -1));
+            }
+            6 => {
+                p.context().accounts.insert(10, (true, 2));
+            }
+            7 => {
+                p.registry.account_types.insert(10, 3);
+            }
+            _ => {
+                p.context().book = [9; 16];
+            }
         }
-        assert_eq!(p.replay(Some(10), 0).unwrap_err().predicate, "procedure_valuation", "case {case}");
+        assert_eq!(
+            p.replay(Some(10), 0).unwrap_err().predicate,
+            "procedure_valuation",
+            "case {case}"
+        );
     }
 }
 
@@ -279,7 +388,10 @@ fn signed_and_full_width_values_preserve_contras_and_refuse_every_overflow() {
     let (findings, ..) = p.replay(Some(10), 10_000).unwrap().unwrap();
     assert_eq!(findings[0].statistic.value(), 110);
     p.context().terms.get_mut(&1).unwrap()[0].amount = i128::MIN;
-    assert_eq!(p.replay(Some(10), 0).unwrap_err().predicate, "procedure_arithmetic");
+    assert_eq!(
+        p.replay(Some(10), 0).unwrap_err().predicate,
+        "procedure_arithmetic"
+    );
     let mut p = basic();
     for leg in &mut p.entries[0].legs {
         leg.1 = i128::MAX;
@@ -288,7 +400,10 @@ fn signed_and_full_width_values_preserve_contras_and_refuse_every_overflow() {
     let (findings, ..) = p.replay(Some(10), 1).unwrap().unwrap();
     assert_eq!(findings[0].statistic.value(), i128::MAX / 10_000 + 1);
     p.context().terms.get_mut(&1).unwrap()[0].amount = 1;
-    assert_eq!(p.replay(Some(10), 0).unwrap_err().predicate, "procedure_arithmetic");
+    assert_eq!(
+        p.replay(Some(10), 0).unwrap_err().predicate,
+        "procedure_arithmetic"
+    );
 }
 
 #[test]
@@ -301,7 +416,11 @@ fn zero_book_balance_target_is_valued_and_absent_live_terms_retain_the_book_basi
     assert_eq!((entries, legs, comparisons), (1, 2, 2));
     assert_eq!(findings[0].statistic.value(), 50);
     assert_eq!(findings[0].population, 1);
-    assert!(replay_if_declared(&[], Some(10), 0, &p.registry).unwrap().is_none());
+    assert!(
+        replay_if_declared(&[], Some(10), 0, &p.registry)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -330,7 +449,10 @@ fn canonical_decoder_refuses_unknown_laws_bad_order_and_instruments_before_popul
         match change {
             0 => t.basis = 9,
             1 => t.date_law = 9,
-            2 => { t.date_law = 2; t.through = 9; }
+            2 => {
+                t.date_law = 2;
+                t.through = 9;
+            }
             _ => t.supersedes = Some("a".into()),
         }
         assert!(decode(&encoded(&[t])).is_err());
@@ -338,7 +460,13 @@ fn canonical_decoder_refuses_unknown_laws_bad_order_and_instruments_before_popul
     let mut instrument = base;
     instrument[11] = 2;
     let mut context = Context::default();
-    assert_eq!(context.capture(99, 1, Some(&instrument), &[]).unwrap_err().predicate, "procedure_profile");
+    assert_eq!(
+        context
+            .capture(99, 1, Some(&instrument), &[])
+            .unwrap_err()
+            .predicate,
+        "procedure_profile"
+    );
 }
 
 #[test]
@@ -364,8 +492,13 @@ fn one_publications_documents_follow_every_distinct_valued_scope() {
     for finding in findings {
         assert_eq!(finding.population, 3);
         let VerifiedProcedureStatistic::ValuedInsolvencyDeficit {
-            unit, entity, amount, documents, ..
-        } = finding.statistic else {
+            unit,
+            entity,
+            amount,
+            documents,
+            ..
+        } = finding.statistic
+        else {
             panic!("account-valued statistic");
         };
         assert_eq!(documents, vec![document]);
@@ -373,6 +506,10 @@ fn one_publications_documents_follow_every_distinct_valued_scope() {
     }
     assert_eq!(
         amounts,
-        BTreeMap::from([((1, Some(10)), 10), ((1, Some(20)), 20), ((2, Some(10)), 30)]),
+        BTreeMap::from([
+            ((1, Some(10)), 10),
+            ((1, Some(20)), 20),
+            ((2, Some(10)), 30)
+        ]),
     );
 }

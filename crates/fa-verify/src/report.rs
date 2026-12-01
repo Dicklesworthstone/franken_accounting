@@ -2479,7 +2479,12 @@ fn verify_report_with_subledger_inputs(
                 // migration visibility, effective cutoffs or liveness pruning.
                 // A later checkpoint declaration cannot change this frontier.
                 for info in infos.values() {
-                    context.capture(info.identity, info.principal, info.valuation_terms, &info.evidence)?;
+                    context.capture(
+                        info.identity,
+                        info.principal,
+                        info.valuation_terms,
+                        &info.evidence,
+                    )?;
                 }
                 Some(context)
             } else {

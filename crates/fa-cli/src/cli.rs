@@ -818,6 +818,37 @@ impl BookRef<'_> {
         Book::functional_trial_balance(self, capability, selection, known_at)
     }
 
+    pub(crate) fn consolidation(
+        &self,
+        period: &str,
+        known_at: Option<CommitSeq>,
+        capability: &Capability,
+    ) -> fa::Outcome<fa::consolidation::Consolidation> {
+        if matches!(self, Self::Scenario { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.consolidation(period, known_at),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::consolidation(self, period, known_at, capability)
+    }
+
+    pub(crate) fn functional_consolidation(
+        &mut self,
+        principal: VId,
+        capability: &Capability,
+        period: &str,
+        known_at: Option<CommitSeq>,
+    ) -> fa::Outcome<fa::FunctionalConsolidation> {
+        if matches!(self, Self::Scenario { .. }) {
+            return match self.read_scope(principal, capability)? {
+                Ok(scope) => scope.functional_consolidation(period, known_at),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::functional_consolidation(self, principal, capability, period, known_at)
+    }
+
     fn functional_statement(
         &mut self,
         principal: VId,

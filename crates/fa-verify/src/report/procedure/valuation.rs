@@ -34,11 +34,19 @@ struct Term {
 
 impl Term {
     fn description(&self) -> String {
-        let basis = if self.basis == 1 { "signed_delta" } else { "absolute_signed_basis" };
+        let basis = if self.basis == 1 {
+            "signed_delta"
+        } else {
+            "absolute_signed_basis"
+        };
         let dates = if self.date_law == 1 {
             format!("exact_as_of({})", crate::bundle::civil(self.from))
         } else {
-            format!("window({}..={})", crate::bundle::civil(self.from), crate::bundle::civil(self.through))
+            format!(
+                "window({}..={})",
+                crate::bundle::civil(self.from),
+                crate::bundle::civil(self.through)
+            )
         };
         format!("{}:{basis}:{dates}", self.id)
     }
@@ -60,7 +68,10 @@ fn invalid(why: impl Into<String>) -> ReportError {
 }
 
 fn arithmetic() -> ReportError {
-    failed("procedure_arithmetic", "valuation amount or work count overflow")
+    failed(
+        "procedure_arithmetic",
+        "valuation amount or work count overflow",
+    )
 }
 
 fn count(n: usize) -> Result<u64, ReportError> {
@@ -80,11 +91,18 @@ fn decode(bytes: &[u8]) -> Result<Vec<Term>, ReportError> {
     for _ in 0..n {
         let id = text(&mut r, 128, "valuation.id")?.to_string();
         if id.is_empty() || terms.last().is_some_and(|last| last.id >= id) {
-            return Err(invalid("valuation ids must be nonempty and strictly ordered"));
+            return Err(invalid(
+                "valuation ids must be nonempty and strictly ordered",
+            ));
         }
         match r.u8("valuation.subject")? {
             1 => {}
-            2 => return Err(failed("procedure_profile", "instrument valuation requires authenticated REA subject metadata; the portable profile supports account subjects only")),
+            2 => {
+                return Err(failed(
+                    "procedure_profile",
+                    "instrument valuation requires authenticated REA subject metadata; the portable profile supports account subjects only",
+                ));
+            }
             _ => return Err(invalid("unknown valuation subject")),
         }
         let account = r.u128("valuation.account")?;
@@ -103,7 +121,11 @@ fn decode(bytes: &[u8]) -> Result<Vec<Term>, ReportError> {
             return Err(invalid("unknown valuation applicability law"));
         }
         let from = r.i32("valuation.from")?;
-        let through = if date_law == 2 { r.i32("valuation.through")? } else { from };
+        let through = if date_law == 2 {
+            r.i32("valuation.through")?
+        } else {
+            from
+        };
         if through < from {
             return Err(invalid("valuation applicability window is reversed"));
         }
@@ -117,7 +139,16 @@ fn decode(bytes: &[u8]) -> Result<Vec<Term>, ReportError> {
         } else {
             None
         };
-        terms.push(Term { id, target: (account, unit, entity), basis, date_law, from, through, amount, supersedes });
+        terms.push(Term {
+            id,
+            target: (account, unit, entity),
+            basis,
+            date_law,
+            from,
+            through,
+            amount,
+            supersedes,
+        });
     }
     r.finish("inline valuation")?;
     Ok(terms)
@@ -136,7 +167,11 @@ impl Context {
         }
         let mut context = Self {
             book,
-            accounts: schema.accounts.iter().map(|(&id, a)| (id, (a.is_leaf, a.unit_policy))).collect(),
+            accounts: schema
+                .accounts
+                .iter()
+                .map(|(&id, a)| (id, (a.is_leaf, a.unit_policy)))
+                .collect(),
             ..Self::default()
         };
         for (envelope, &(length, payload)) in envelopes.iter().zip(records) {
@@ -146,7 +181,9 @@ impl Context {
             if envelope.book_id != book {
                 return Err(invalid("valuation intake belongs to another book"));
             }
-            let payload = payload.get(..length).ok_or_else(|| invalid("truncated intake payload"))?;
+            let payload = payload
+                .get(..length)
+                .ok_or_else(|| invalid("truncated intake payload"))?;
             let (oid, commitment) = super::cash_flow_solvency::receipt(payload)?;
             if context.receipts.insert(oid, commitment).is_some() {
                 context.duplicate_receipts.insert(oid);
@@ -162,7 +199,9 @@ impl Context {
         terms: Option<&[u8]>,
         evidence: &[EvidenceRef],
     ) -> Result<(), ReportError> {
-        let Some(bytes) = terms else { return Ok(()); };
+        let Some(bytes) = terms else {
+            return Ok(());
+        };
         if self.terms.insert(entry, decode(bytes)?).is_some() {
             return Err(invalid("duplicate source identity for valuation terms"));
         }
@@ -172,7 +211,10 @@ impl Context {
     }
 
     fn documents(&self, entry: u128) -> Result<BTreeSet<[u8; 32]>, ReportError> {
-        let refs = self.evidence.get(&entry).filter(|refs| !refs.is_empty())
+        let refs = self
+            .evidence
+            .get(&entry)
+            .filter(|refs| !refs.is_empty())
             .ok_or_else(|| invalid("every valuation requires original evidence references"))?;
         let mut documents = BTreeSet::new();
         for &(oid, commitment, _) in refs {
@@ -182,7 +224,9 @@ impl Context {
                 || self.duplicate_receipts.contains(&oid)
                 || self.receipts.get(&oid) != Some(&commitment)
             {
-                return Err(invalid("valuation evidence lacks one exact original document intake commitment"));
+                return Err(invalid(
+                    "valuation evidence lacks one exact original document intake commitment",
+                ));
             }
             documents.insert(oid);
         }
@@ -197,12 +241,21 @@ pub(super) fn replay_if_declared(
     registry: &Registry,
 ) -> Result<Option<Replay>, ReportError> {
     super::balance_screens::retained_assets(0, haircut_bps)?;
-    let Some(trace) = registry.trace.as_ref() else { return Ok(None); };
-    let Some(context) = trace.valuations.as_ref() else { return Ok(None); };
-    if !live.iter().any(|entry| context.terms.contains_key(&entry.identity)) {
+    let Some(trace) = registry.trace.as_ref() else {
+        return Ok(None);
+    };
+    let Some(context) = trace.valuations.as_ref() else {
+        return Ok(None);
+    };
+    if !live
+        .iter()
+        .any(|entry| context.terms.contains_key(&entry.identity))
+    {
         return Ok(None);
     }
-    let as_of = effective_through.or_else(|| live.iter().filter_map(|entry| entry.effective).max()).unwrap_or(0);
+    let as_of = effective_through
+        .or_else(|| live.iter().filter_map(|entry| entry.effective).max())
+        .unwrap_or(0);
     let mut ordered = live.to_vec();
     ordered.sort_unstable_by_key(|entry| entry.identity);
     // The map is keyed by declared identity, never by the producer's findings.
@@ -210,10 +263,16 @@ pub(super) fn replay_if_declared(
     let mut publication_documents = BTreeMap::new();
     for entry in &ordered {
         if entry.effective.is_none_or(|day| day > as_of) {
-            return Err(invalid("valuation population is not a live as-of selection"));
+            return Err(invalid(
+                "valuation population is not a live as-of selection",
+            ));
         }
         if let Some(terms) = context.terms.get(&entry.identity) {
-            if context.authors.get(&entry.identity).is_none_or(|author| *author == 0) {
+            if context
+                .authors
+                .get(&entry.identity)
+                .is_none_or(|author| *author == 0)
+            {
                 return Err(invalid("valuation source has no declared principal"));
             }
             publication_documents.insert(entry.identity, context.documents(entry.identity)?);
@@ -222,12 +281,24 @@ pub(super) fn replay_if_declared(
                 if term.id.trim().is_empty()
                     || !registry.unit_scales.contains_key(&unit)
                     || !matches!(registry.account_types.get(&account), Some(1 | 2))
-                    || context.accounts.get(&account).is_none_or(|&(leaf, policy)| !leaf || policy >= 0 && policy != i64::from(unit))
+                    || context
+                        .accounts
+                        .get(&account)
+                        .is_none_or(|&(leaf, policy)| {
+                            !leaf || policy >= 0 && policy != i64::from(unit)
+                        })
                 {
-                    return Err(invalid("valuation target must be a registered leaf asset or liability in its declared unit"));
+                    return Err(invalid(
+                        "valuation target must be a registered leaf asset or liability in its declared unit",
+                    ));
                 }
-                if declarations.insert(&term.id, (term, entry.recorded_at, entry.identity)).is_some() {
-                    return Err(invalid("duplicate valuation id in the selected live history"));
+                if declarations
+                    .insert(&term.id, (term, entry.recorded_at, entry.identity))
+                    .is_some()
+                {
+                    return Err(invalid(
+                        "duplicate valuation id in the selected live history",
+                    ));
                 }
             }
         }
@@ -235,13 +306,18 @@ pub(super) fn replay_if_declared(
     let mut successors = BTreeMap::<&str, &str>::new();
     for (&id, &(term, recorded, _)) in &declarations {
         if let Some(prior_id) = term.supersedes.as_deref() {
-            let &(prior, prior_recorded, _) = declarations.get(prior_id)
+            let &(prior, prior_recorded, _) = declarations
+                .get(prior_id)
                 .ok_or_else(|| invalid("valuation supersedes an absent selected input"))?;
             if prior.target != term.target || prior_recorded > recorded {
-                return Err(invalid("valuation supersession changes subject scope or points to a later publication"));
+                return Err(invalid(
+                    "valuation supersession changes subject scope or points to a later publication",
+                ));
             }
             if successors.insert(prior_id, id).is_some() {
-                return Err(invalid("conflicting valuations supersede the same predecessor"));
+                return Err(invalid(
+                    "conflicting valuations supersede the same predecessor",
+                ));
             }
         }
     }
@@ -255,28 +331,42 @@ pub(super) fn replay_if_declared(
             if !path.insert(cursor) {
                 return Err(invalid("valuation supersession contains a cycle"));
             }
-            let Some(next) = successors.get(cursor) else { break; };
+            let Some(next) = successors.get(cursor) else {
+                break;
+            };
             cursor = next;
         }
         visited.extend(path);
     }
     let mut active = BTreeMap::<Target, &Term>::new();
     for (&id, &(term, _, _)) in &declarations {
-        if successors.contains_key(id) { continue; }
+        if successors.contains_key(id) {
+            continue;
+        }
         if as_of < term.from || as_of > term.through {
-            return Err(invalid("an active valuation is stale or future-effective under its declared date law"));
+            return Err(invalid(
+                "an active valuation is stale or future-effective under its declared date law",
+            ));
         }
         if active.insert(term.target, term).is_some() {
-            return Err(invalid("multiple active valuations target the same account, unit and entity"));
+            return Err(invalid(
+                "multiple active valuations target the same account, unit and entity",
+            ));
         }
     }
     let mut named_entities = BTreeSet::new();
     for entry in &ordered {
-        let facts = trace.entries.get(&entry.identity).ok_or_else(|| invalid("valuation source lacks original legal-entity dimensions"))?;
-        if entry.legs.len() != entry.leg_accounts.len() || facts.entities.len() != entry.legs.len()
+        let facts = trace
+            .entries
+            .get(&entry.identity)
+            .ok_or_else(|| invalid("valuation source lacks original legal-entity dimensions"))?;
+        if entry.legs.len() != entry.leg_accounts.len()
+            || facts.entities.len() != entry.legs.len()
             || facts.entities.iter().any(|entities| entities.len() > 1)
         {
-            return Err(invalid("valuation source leg shape or entity cardinality differs"));
+            return Err(invalid(
+                "valuation source leg shape or entity cardinality differs",
+            ));
         }
         named_entities.extend(facts.entities.iter().flatten().copied());
     }
@@ -285,24 +375,42 @@ pub(super) fn replay_if_declared(
     let mut leg_work = 0u64;
     for entry in &ordered {
         let facts = &trace.entries[&entry.identity];
-        for ((&(unit, amount), &(account, debit)), entities) in entry.legs.iter().zip(&entry.leg_accounts).zip(&facts.entities) {
+        for ((&(unit, amount), &(account, debit)), entities) in entry
+            .legs
+            .iter()
+            .zip(&entry.leg_accounts)
+            .zip(&facts.entities)
+        {
             leg_work = leg_work.checked_add(1).ok_or_else(arithmetic)?;
             let entity = if let Some(&entity) = entities.first() {
                 Some(entity)
             } else if named_entities.len() <= 1 {
                 named_entities.first().copied()
             } else {
-                return Err(invalid("multi-entity valuation population contains an unassigned leg"));
+                return Err(invalid(
+                    "multi-entity valuation population contains an unassigned leg",
+                ));
             };
-            let kind = registry.account_types.get(&account).ok_or_else(|| invalid("valuation fold account declaration is absent"))?;
+            let kind = registry
+                .account_types
+                .get(&account)
+                .ok_or_else(|| invalid("valuation fold account declaration is absent"))?;
             if !matches!(*kind, 1 | 2) {
                 if context.terms.contains_key(&entry.identity) {
-                    citations.entry((unit, entity)).or_default().0.insert(entry.identity);
+                    citations
+                        .entry((unit, entity))
+                        .or_default()
+                        .0
+                        .insert(entry.identity);
                 }
                 continue;
             }
             let magnitude = amount.checked_abs().ok_or_else(arithmetic)?;
-            let signed = if debit { magnitude } else { magnitude.checked_neg().ok_or_else(arithmetic)? };
+            let signed = if debit {
+                magnitude
+            } else {
+                magnitude.checked_neg().ok_or_else(arithmetic)?
+            };
             let net = nets.entry((account, unit, entity)).or_default();
             *net = net.checked_add(signed).ok_or_else(arithmetic)?;
             let (entries, population) = citations.entry((unit, entity)).or_default();
@@ -310,8 +418,12 @@ pub(super) fn replay_if_declared(
             *population = population.checked_add(1).ok_or_else(arithmetic)?;
         }
     }
-    for &target in active.keys() { nets.entry(target).or_default(); }
-    let comparisons = count(declarations.len())?.checked_add(count(nets.len())?).ok_or_else(arithmetic)?;
+    for &target in active.keys() {
+        nets.entry(target).or_default();
+    }
+    let comparisons = count(declarations.len())?
+        .checked_add(count(nets.len())?)
+        .ok_or_else(arithmetic)?;
     #[derive(Default)]
     struct Row {
         book_assets: i128,
@@ -326,11 +438,19 @@ pub(super) fn replay_if_declared(
     let mut rows = BTreeMap::<Scope, Row>::new();
     for (target @ (account, unit, entity), net) in nets {
         let kind = registry.account_types[&account];
-        let book_basis = if kind == 1 { net } else { net.checked_neg().ok_or_else(arithmetic)? };
+        let book_basis = if kind == 1 {
+            net
+        } else {
+            net.checked_neg().ok_or_else(arithmetic)?
+        };
         let row = rows.entry((unit, entity)).or_default();
         row.accounts.insert(account);
         let valued = if let Some(term) = active.remove(&target) {
-            let value = if term.basis == 1 { book_basis.checked_add(term.amount).ok_or_else(arithmetic)? } else { term.amount };
+            let value = if term.basis == 1 {
+                book_basis.checked_add(term.amount).ok_or_else(arithmetic)?
+            } else {
+                term.amount
+            };
             // The native closure retains this exact delta even for a replacement.
             value.checked_sub(book_basis).ok_or_else(arithmetic)?;
             row.applied.insert(term.id.clone(), term.description());
@@ -342,7 +462,8 @@ pub(super) fn replay_if_declared(
             while let Some(id) = predecessor {
                 let (input, _, source) = declarations[id];
                 if row.evidence_entries.insert(source) {
-                    row.documents.extend(publication_documents[&source].iter().copied());
+                    row.documents
+                        .extend(publication_documents[&source].iter().copied());
                 }
                 predecessor = input.supersedes.as_deref();
             }
@@ -350,7 +471,11 @@ pub(super) fn replay_if_declared(
         } else {
             book_basis
         };
-        let (book_sum, sum) = if kind == 1 { (&mut row.book_assets, &mut row.assets) } else { (&mut row.book_liabilities, &mut row.liabilities) };
+        let (book_sum, sum) = if kind == 1 {
+            (&mut row.book_assets, &mut row.assets)
+        } else {
+            (&mut row.book_liabilities, &mut row.liabilities)
+        };
         *book_sum = book_sum.checked_add(book_basis).ok_or_else(arithmetic)?;
         *sum = sum.checked_add(valued).ok_or_else(arithmetic)?;
     }
@@ -358,17 +483,43 @@ pub(super) fn replay_if_declared(
     for ((unit, entity), row) in rows {
         let adjusted = super::balance_screens::retained_assets(row.assets, haircut_bps)?;
         if row.liabilities <= adjusted {
-            adjusted.checked_sub(row.liabilities).ok_or_else(arithmetic)?;
+            adjusted
+                .checked_sub(row.liabilities)
+                .ok_or_else(arithmetic)?;
             continue;
         }
-        let deficit = row.liabilities.checked_sub(adjusted).ok_or_else(arithmetic)?;
+        let deficit = row
+            .liabilities
+            .checked_sub(adjusted)
+            .ok_or_else(arithmetic)?;
         let (entries, population) = citations.remove(&(unit, entity)).unwrap_or_default();
-        if row.accounts.len().saturating_add(entries.len()).saturating_add(row.documents.len()) > MAX_CITES || findings.len() == MAX_FINDINGS {
-            return Err(failed("bounded_input", "complete valuation findings or citations exceed the report bound; no source was omitted"));
+        if row
+            .accounts
+            .len()
+            .saturating_add(entries.len())
+            .saturating_add(row.documents.len())
+            > MAX_CITES
+            || findings.len() == MAX_FINDINGS
+        {
+            return Err(failed(
+                "bounded_input",
+                "complete valuation findings or citations exceed the report bound; no source was omitted",
+            ));
         }
-        let population = population.checked_add(count(row.applied.len())?).ok_or_else(arithmetic)?.max(1);
-        let summary = if row.applied.is_empty() { "none".to_string() } else { row.applied.into_values().collect::<Vec<_>>().join(",") };
-        let scale = registry.unit_scales.get(&unit).copied().ok_or_else(|| invalid("valuation amount uses an undeclared native unit"))?;
+        let population = population
+            .checked_add(count(row.applied.len())?)
+            .ok_or_else(arithmetic)?
+            .max(1);
+        let summary = if row.applied.is_empty() {
+            "none".to_string()
+        } else {
+            row.applied.into_values().collect::<Vec<_>>().join(",")
+        };
+        let scale = registry
+            .unit_scales
+            .get(&unit)
+            .copied()
+            .ok_or_else(|| invalid("valuation amount uses an undeclared native unit"))?;
         findings.push(VerifiedProcedureFinding {
             entry: None,
             severity: 4,

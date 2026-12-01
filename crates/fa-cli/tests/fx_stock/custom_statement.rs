@@ -331,7 +331,11 @@ fn scenario_statements_use_current_issued_authority_without_changing_the_fork() 
     // This issuance cannot occur in the already fixed scenario prefix.
     // Keep Produce so a rejected branch certificate cannot be attributed
     // merely to a missing operation on an otherwise valid reader.
-    let token = fixture.dir.join("scenario-reader.token").display().to_string();
+    let token = fixture
+        .dir
+        .join("scenario-reader.token")
+        .display()
+        .to_string();
     let issued = ok(
         &fixture.book,
         &[
@@ -377,7 +381,11 @@ fn scenario_statements_use_current_issued_authority_without_changing_the_fork() 
         before + access_events_since(&fixture.book, before),
         "only the source's access log may advance during branch reads",
     );
-    let certificate = fixture.dir.join("scenario-reader.cert").display().to_string();
+    let certificate = fixture
+        .dir
+        .join("scenario-reader.cert")
+        .display()
+        .to_string();
     for extra in [
         vec!["--certify"],
         vec!["--certificate-out", certificate.as_str()],
@@ -391,7 +399,11 @@ fn scenario_statements_use_current_issued_authority_without_changing_the_fork() 
         assert!(!Path::new(&certificate).exists());
     }
 
-    let scoped = fixture.dir.join("scenario-scoped.token").display().to_string();
+    let scoped = fixture
+        .dir
+        .join("scenario-scoped.token")
+        .display()
+        .to_string();
     ok(
         &fixture.book,
         &[

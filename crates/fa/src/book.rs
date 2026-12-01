@@ -9662,6 +9662,57 @@ impl ReadScope<'_> {
         }))
     }
 
+    /// Consolidate resident target history under the current source's
+    /// whole-book read authority. A scenario contributes its fork's group
+    /// structure and its rehearsed entries, never current trunk balances.
+    pub fn consolidation(
+        &self,
+        period: &str,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::consolidation::Consolidation> {
+        if let Err(refusal) = self.admit_current_source()? {
+            return Ok(Err(refusal));
+        }
+        let at = match self.admit_whole_book(known_at)? {
+            Ok(at) => at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let purposes = self.book.purposes();
+        with_store!(&self.book.store, core => core.query(&purposes, |db, book| {
+            crate::certificate::context_at(db, book, at)?;
+            fa_journal::entry_history::verify_entry_history(db, &purposes, book, Some(at))?;
+            crate::consolidation::declared_consolidation_at(db, book, period, at)
+        }))
+    }
+
+    /// Consolidate resident target history in its shared functional currency.
+    /// Every retained valuation is verified before the existing group engine
+    /// derives eliminations and noncontrolling interest; no new rate is chosen.
+    pub fn functional_consolidation(
+        &self,
+        period: &str,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::consolidation::FunctionalConsolidation> {
+        if let Err(refusal) = self.admit_current_source()? {
+            return Ok(Err(refusal));
+        }
+        let at = match self.admit_whole_book(known_at)? {
+            Ok(at) => at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let purposes = self.book.purposes();
+        with_store!(&self.book.store, core => core.query(&purposes, |db, book| {
+            crate::certificate::context_at(db, book, at)?;
+            fa_journal::entry_history::verify_entry_history(db, &purposes, book, Some(at))?;
+            if let Err(refusal) = crate::certificate::verify_functional_sources(
+                db, &purposes, book, at,
+            )? {
+                return Ok(Err(refusal));
+            }
+            crate::consolidation::declared_functional_consolidation_at(db, book, period, at)
+        }))
+    }
+
     /// A built-in functional statement over resident target history. The
     /// original capability is admitted on its current source, even when the
     /// target is a scenario that predates the reader's token.

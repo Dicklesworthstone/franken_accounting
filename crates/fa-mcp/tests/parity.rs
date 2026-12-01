@@ -582,11 +582,38 @@ fn closing_reads_lower_to_exact_history_and_mutations_remain_host_only() {
     );
     assert!(consolidation.stdin.is_none());
     assert!(consolidate.invocation(&mcp, reg, &json!({})).is_err());
+    let branch_args = json!({
+        "period": "FY2026-P03",
+        "branch": "scenario:group-sale",
+        "functional": true
+    });
+    let branch_consolidation = consolidate.invocation(&mcp, reg, &branch_args).unwrap();
+    assert_eq!(
+        branch_consolidation.argv,
+        vec![
+            "consolidate",
+            "--period",
+            "FY2026-P03",
+            "--branch",
+            "scenario:group-sale",
+            "--functional",
+            "--json"
+        ]
+    );
+    let translated = mcp
+        .command_to_call(
+            reg,
+            "fa consolidate --period FY2026-P03 --branch scenario:group-sale --functional --json",
+        )
+        .unwrap();
+    assert_eq!(translated.tool, "fa_close_consolidate");
+    assert_eq!(translated.arguments, branch_args);
 
     for (call, operations) in [
         (&route_call, &["read"][..]),
         (&verification, &["read", "verify"][..]),
         (&consolidation, &["read"][..]),
+        (&branch_consolidation, &["read"][..]),
     ] {
         let parsed = fa_cli::args::parse(&call.argv, &reg.value_flags(), &reg.switches()).unwrap();
         let admitted = fa_cli::cli::bound_command_ops(&call.argv[0], &parsed).unwrap();

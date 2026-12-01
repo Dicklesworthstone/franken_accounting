@@ -1118,7 +1118,12 @@ impl ProcedureCertificate {
             {
                 let terms = fa_model::valuation::InlineValuationTerms::decode_list(bytes)
                     .map_err(|error| fa_journal::KernelError::Model(error.into()))?;
-                if terms.iter().any(|term| !matches!(term.subject, fa_model::valuation::ValuationSubject::Account(_))) {
+                if terms.iter().any(|term| {
+                    !matches!(
+                        term.subject,
+                        fa_model::valuation::ValuationSubject::Account(_)
+                    )
+                }) {
                     return Ok(Err(offline_unsupported(message)));
                 }
             }

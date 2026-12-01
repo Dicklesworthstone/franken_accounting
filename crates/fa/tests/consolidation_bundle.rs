@@ -787,6 +787,156 @@ fn native_and_functional_group_bundles_recompute_old_prefix_after_later_activity
 }
 
 #[test]
+fn scenario_group_reads_use_current_source_authority_and_historical_group_evidence() {
+    use fa_policy::{Op, Profile, possession_digest};
+
+    let mut group = Group::new(0xd3);
+    let fork = group.book.head().unwrap();
+    group
+        .book
+        .open_scenario(
+            capability(&["post"]),
+            "original-group",
+            fa_journal::ScenarioFork {
+                at: Some(fork),
+                from: Some(day(15)),
+                assumptions: vec![group.evidence.document_oid],
+            },
+            day(15),
+            "Keep the original group evidence for review",
+        )
+        .unwrap()
+        .unwrap();
+    let scenario = group
+        .book
+        .materialize_scenario("original-group")
+        .unwrap()
+        .unwrap();
+    let auditor = VId(0xd4);
+    let reader = Capability::new(auditor, Profile::Human, &[Op::Read], PRINCIPAL)
+        .unwrap()
+        .holder_bound(possession_digest(&[0xd4; 32]));
+    group
+        .book
+        .issue_capability(
+            capability(&["read", "issue_capability"]),
+            reader.clone(),
+            day(15),
+            b"late-group-reader",
+            "Review the group using current delegated authority",
+        )
+        .unwrap()
+        .unwrap();
+    assert!(group.book.head().unwrap() > fork);
+    assert!(
+        scenario.book.read_scope(auditor, &reader).unwrap().is_err(),
+        "the old fork has no issuance for this reader"
+    );
+
+    // Current sales and account roles must not leak into the old group.
+    group.transfer("later-group-sales", "S", "1000", "4000", group.usd, 7_777);
+    group
+        .book
+        .record_account_role(
+            &fa::account_role::AccountRoleSpec {
+                account: account_vid(group.book.context().book_id, "3200"),
+                role: "noncontrolling_interest".into(),
+                assigned: false,
+            },
+            PRINCIPAL,
+            b"current-group-role-removal",
+            &capability(&["read", "schema_change"]),
+        )
+        .unwrap()
+        .unwrap();
+    let source_head = group.book.head().unwrap();
+    let target_head = scenario.book.head().unwrap();
+    let read = |source: &Book, target: &Book, reader: &Capability, functional: bool| {
+        let scope = match source.read_scope_for_replay(target, reader.holder(), reader)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if functional {
+            Ok(scope
+                .functional_consolidation(PERIOD, None)?
+                .map(|report| report.group))
+        } else {
+            scope.consolidation(PERIOD, None)
+        }
+    };
+    let native = read(&group.book, &scenario.book, &reader, false)
+        .unwrap()
+        .unwrap();
+    let functional = read(&group.book, &scenario.book, &reader, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(native.members[1].ownership_bps, Some(8_000));
+    assert_eq!(native.members, functional.members);
+    assert_eq!(
+        line(&native.run.income_statement, group.usd, "net_income"),
+        16_000
+    );
+    assert_eq!(
+        line(&native.run.income_statement, group.eur, "net_income"),
+        401
+    );
+    assert_eq!(
+        line(&functional.run.income_statement, group.usd, "net_income"),
+        16_602
+    );
+    assert_eq!(
+        functional.run.equity_reconciliations[0].non_controlling_interest_equity,
+        204_150
+    );
+    assert_eq!(
+        group
+            .book
+            .consolidation(PERIOD, None, &reader)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-194",
+        "the current trunk no longer has the original group's NCI role"
+    );
+
+    for scoped in [
+        capability(&["read"]).for_accounts(&["1000"]).unwrap(),
+        capability(&["read"]).for_periods(&[PERIOD]).unwrap(),
+        capability(&["read"]).known_at_most(fork),
+    ] {
+        for functional in [false, true] {
+            let refusal = read(&group.book, &scenario.book, &scoped, functional)
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(refusal.code, "FA-REF-011");
+        }
+    }
+    assert_eq!(group.book.head().unwrap(), source_head);
+    assert_eq!(scenario.book.head().unwrap(), target_head);
+
+    group
+        .book
+        .revoke_capability(
+            capability(&["issue_capability"]),
+            reader.commitment().unwrap(),
+            day(15),
+            b"revoke-group-reader",
+            "The historical group cannot restore revoked current authority",
+        )
+        .unwrap()
+        .unwrap();
+    let revoked_head = group.book.head().unwrap();
+    for functional in [false, true] {
+        let refusal = read(&group.book, &scenario.book, &reader, functional)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refusal.code, "FA-REF-023");
+    }
+    assert_eq!(group.book.head().unwrap(), revoked_head);
+    assert_eq!(scenario.book.head().unwrap(), target_head);
+}
+
+#[test]
 fn group_production_checks_current_whole_book_authority_before_certificate_or_checkpoint() {
     let mut group = Group::new(0xc7);
     let certificate = group

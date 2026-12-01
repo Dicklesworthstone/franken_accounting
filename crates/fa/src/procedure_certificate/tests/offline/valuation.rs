@@ -6,7 +6,13 @@ use fa_model::valuation::{
     InlineValuationTerms, ValuationApplicabilityLaw, ValuationBasisLaw, ValuationSubject,
 };
 
-fn adjustment(f: &Fixture, id: &str, account: &str, amount: i128, as_of: u8) -> InlineValuationTerms {
+fn adjustment(
+    f: &Fixture,
+    id: &str,
+    account: &str,
+    amount: i128,
+    as_of: u8,
+) -> InlineValuationTerms {
     InlineValuationTerms {
         valuation_id: id.into(),
         subject: ValuationSubject::Account(f.id(account)),
@@ -64,8 +70,13 @@ fn account_valuations_replay_supersession_contras_haircuts_and_original_recorded
     f.post(4, "3000", "2010", 500, false);
     let old = adjustment(&f, "asset-old", "1000", -1_000, 10);
     valued_post(
-        &mut f, source, b"original-appraisal", 5,
-        ("3000", "6000", 1), &[old], None,
+        &mut f,
+        source,
+        b"original-appraisal",
+        5,
+        ("3000", "6000", 1),
+        &[old],
+        None,
     );
     let prior_document = f.evidence[0].document_oid;
     let original = f.certify(&solvency_request(&f, Some(10), 1_000));
@@ -73,7 +84,10 @@ fn account_valuations_replay_supersession_contras_haircuts_and_original_recorded
     assert_eq!(original.report.findings[0].statistic.value, 5_600);
     assert_eq!(original.report.findings[0].statistic.population, 5);
     assert_eq!(original.report.work.comparisons, 5);
-    assert_eq!(original.report.findings[0].cites.last(), Some(&Cite::Document(prior_document)));
+    assert_eq!(
+        original.report.findings[0].cites.last(),
+        Some(&Cite::Document(prior_document))
+    );
 
     let replacement_evidence = Document {
         book_id: f.book.context().book_id,
@@ -100,8 +114,13 @@ fn account_valuations_replay_supersession_contras_haircuts_and_original_recorded
     let mut debt = adjustment(&f, "debt", "2000", 2_000, 20);
     debt.applicability = replacement.applicability;
     valued_post(
-        &mut f, source, b"replacement-appraisal", 20,
-        ("3000", "6000", 1), &[replacement, debt], None,
+        &mut f,
+        source,
+        b"replacement-appraisal",
+        20,
+        ("3000", "6000", 1),
+        &[replacement, debt],
+        None,
     );
     let historical = f.certify(&solvency_request(&f, Some(10), 1_000));
     assert_eq!(historical.report.findings, original.report.findings);
@@ -116,14 +135,21 @@ fn account_valuations_replay_supersession_contras_haircuts_and_original_recorded
     ));
     let mut documents = [prior_document, current_document];
     documents.sort_unstable();
-    assert!(last_day.report.findings[0].cites.ends_with(
-        &documents.map(Cite::Document),
-    ));
+    assert!(
+        last_day.report.findings[0]
+            .cites
+            .ends_with(&documents.map(Cite::Document),)
+    );
     let before = f.head();
-    let refusal = f.book.certify_procedure(
-        &f.cx(), PRINCIPAL, &cap(&["read", "produce"]),
-        &solvency_request(&f, Some(31), 1_000),
-    ).expect_err("the last active window is stale, even though its predecessor was exact-dated");
+    let refusal = f
+        .book
+        .certify_procedure(
+            &f.cx(),
+            PRINCIPAL,
+            &cap(&["read", "produce"]),
+            &solvency_request(&f, Some(31), 1_000),
+        )
+        .expect_err("the last active window is stale, even though its predecessor was exact-dated");
     assert!(matches!(
         refusal,
         BookError::Lantern(fa_lantern::LanternError::Parameter { message, .. })
@@ -147,8 +173,12 @@ fn account_valuations_replay_supersession_contras_haircuts_and_original_recorded
         assert_eq!(procedure.live_legs, certified.report.work.legs);
         assert_eq!(procedure.comparisons, certified.report.work.comparisons);
         let VerifiedProcedureStatistic::ValuedInsolvencyDeficit {
-            amount, documents: actual_documents, entity, ..
-        } = &procedure.findings[0].statistic else {
+            amount,
+            documents: actual_documents,
+            entity,
+            ..
+        } = &procedure.findings[0].statistic
+        else {
             panic!("independently valued solvency statistic")
         };
         assert_eq!(*entity, None);
@@ -167,33 +197,55 @@ fn account_valuations_preserve_entity_scope_and_cite_only_its_complete_basis() {
     let usd = UnitRegistry::embedded().unwrap().lookup("USD").unwrap();
     let mut f = Fixture::with_entities(
         245,
-        ["ALPHA", "BETA"].map(|code| fa_journal::genesis::LegalEntitySpec {
-            code: code.into(),
-            name: code.into(),
-            functional_unit: usd,
-        }).to_vec(),
+        ["ALPHA", "BETA"]
+            .map(|code| fa_journal::genesis::LegalEntitySpec {
+                code: code.into(),
+                name: code.into(),
+                functional_unit: usd,
+            })
+            .to_vec(),
     );
     liability_account(&mut f, "2000");
     let (source, _) = f.post(1, "3000", "1000", 1, false);
     reverse(&mut f, source, b"retire-valuation-template", 1);
     let alpha_cash = valued_post(
-        &mut f, source, b"valued-alpha-cash", 2,
-        ("3000", "1000", 10_000), &[], Some("ALPHA"),
+        &mut f,
+        source,
+        b"valued-alpha-cash",
+        2,
+        ("3000", "1000", 10_000),
+        &[],
+        Some("ALPHA"),
     );
     valued_post(
-        &mut f, source, b"valued-beta-cash", 2,
-        ("3000", "1000", 50_000), &[], Some("BETA"),
+        &mut f,
+        source,
+        b"valued-beta-cash",
+        2,
+        ("3000", "1000", 50_000),
+        &[],
+        Some("BETA"),
     );
     let alpha = fa_model::entity_value_vid(f.book.context().book_id, "ALPHA");
     let mut asset = adjustment(&f, "alpha-asset", "1000", -2_000, 10);
     asset.entity = Some(alpha);
     let alpha_debt = valued_post(
-        &mut f, source, b"valued-alpha-debt", 3,
-        ("2000", "6000", 40_000), &[asset], Some("ALPHA"),
+        &mut f,
+        source,
+        b"valued-alpha-debt",
+        3,
+        ("2000", "6000", 40_000),
+        &[asset],
+        Some("ALPHA"),
     );
     valued_post(
-        &mut f, source, b"valued-beta-debt", 3,
-        ("2000", "6000", 1_000), &[], Some("BETA"),
+        &mut f,
+        source,
+        b"valued-beta-debt",
+        3,
+        ("2000", "6000", 1_000),
+        &[],
+        Some("BETA"),
     );
     let certified = f.certify(&solvency_request(&f, Some(10), 0));
     assert_eq!(certified.report.findings.len(), 1);
@@ -207,12 +259,19 @@ fn account_valuations_preserve_entity_scope_and_cite_only_its_complete_basis() {
     let verified = verify(&produced, &certified.certificate, key);
     let procedure = verified.procedure.unwrap();
     let VerifiedProcedureStatistic::ValuedInsolvencyDeficit {
-        entity, entries, documents, ..
-    } = &procedure.findings[0].statistic else {
+        entity,
+        entries,
+        documents,
+        ..
+    } = &procedure.findings[0].statistic
+    else {
         panic!("entity-scoped valuation statistic")
     };
     assert_eq!(*entity, Some(alpha.0));
-    assert_eq!(entries.iter().copied().collect::<BTreeSet<_>>(), BTreeSet::from([alpha_cash.0, alpha_debt.0]));
+    assert_eq!(
+        entries.iter().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from([alpha_cash.0, alpha_debt.0])
+    );
     assert_eq!(documents, &vec![document.0]);
 }
 
@@ -223,8 +282,13 @@ fn account_valuations_refuse_resealed_findings_documents_counts_and_method_downg
     let (source, _) = f.post(1, "2000", "1000", 10_000, false);
     let asset = adjustment(&f, "loss", "1000", -3_000, 10);
     valued_post(
-        &mut f, source, b"tamper-valuation", 2,
-        ("3000", "6000", 1), &[asset], None,
+        &mut f,
+        source,
+        b"tamper-valuation",
+        2,
+        ("3000", "6000", 1),
+        &[asset],
+        None,
     );
     let certified = f.certify(&solvency_request(&f, Some(10), 0));
     assert_eq!(certified.report.findings[0].statistic.value, 3_000);
@@ -232,17 +296,30 @@ fn account_valuations_refuse_resealed_findings_documents_counts_and_method_downg
     let produced = produce(&mut f, &certified.certificate);
     drop(f);
     verify(&produced, &certified.certificate, key);
-    for variant in ["amount", "document", "omitted-document", "population", "work", "method", "omitted"] {
+    for variant in [
+        "amount",
+        "document",
+        "omitted-document",
+        "population",
+        "work",
+        "method",
+        "omitted",
+    ] {
         let mut forged = certified.certificate.clone();
         let report = &mut forged.report;
         match variant {
             "amount" => report.findings[0].statistic.value += 1,
             "document" => {
-                let cite = report.findings[0].cites.iter_mut()
-                    .find(|cite| matches!(cite, Cite::Document(_))).unwrap();
+                let cite = report.findings[0]
+                    .cites
+                    .iter_mut()
+                    .find(|cite| matches!(cite, Cite::Document(_)))
+                    .unwrap();
                 *cite = Cite::Document(Oid([0xee; 32]));
             }
-            "omitted-document" => report.findings[0].cites.retain(|cite| !matches!(cite, Cite::Document(_))),
+            "omitted-document" => report.findings[0]
+                .cites
+                .retain(|cite| !matches!(cite, Cite::Document(_))),
             "population" => report.findings[0].statistic.population += 1,
             "work" => report.work.comparisons += 1,
             "method" => report.findings[0].narrative.push_str(" book basis only"),
@@ -251,10 +328,12 @@ fn account_valuations_refuse_resealed_findings_documents_counts_and_method_downg
         }
         reseal(&mut forged);
         let bytes = replace_certificate(&produced.bundle.bytes, &forged);
-        let error = verify_report_expected(
-            &bytes, &[key], None, None, Some(forged.digest()),
-        ).unwrap_err();
-        assert_eq!(error.predicate, "procedure_recomputation", "{variant}: {error:?}");
+        let error =
+            verify_report_expected(&bytes, &[key], None, None, Some(forged.digest())).unwrap_err();
+        assert_eq!(
+            error.predicate, "procedure_recomputation",
+            "{variant}: {error:?}"
+        );
     }
     for version in [1, 2] {
         let mut forged = certified.certificate.clone();
@@ -268,10 +347,12 @@ fn account_valuations_refuse_resealed_findings_documents_counts_and_method_downg
         );
         reseal(&mut forged);
         let bytes = replace_certificate(&produced.bundle.bytes, &forged);
-        let error = verify_report_expected(
-            &bytes, &[key], None, None, Some(forged.digest()),
-        ).unwrap_err();
-        assert_eq!(error.predicate, "procedure_profile", "old method v{version}: {error:?}");
+        let error =
+            verify_report_expected(&bytes, &[key], None, None, Some(forged.digest())).unwrap_err();
+        assert_eq!(
+            error.predicate, "procedure_profile",
+            "old method v{version}: {error:?}"
+        );
     }
 }
 
@@ -283,16 +364,24 @@ fn account_valuations_outside_the_effective_cutoff_do_not_change_the_selected_me
     let original = f.certify(&solvency_request(&f, Some(30), 1_000));
     let asset = adjustment(&f, "future-account-valuation", "1000", 500, 31);
     valued_post(
-        &mut f, source, b"future-account-valuation", 31,
-        ("3000", "6000", 1), &[asset], None,
+        &mut f,
+        source,
+        b"future-account-valuation",
+        31,
+        ("3000", "6000", 1),
+        &[asset],
+        None,
     );
     let selected = f.certify(&solvency_request(&f, Some(30), 1_000));
     assert_eq!(selected.report.findings, original.report.findings);
     let key = f.book.checkpoint_public_key();
-    let artifacts = [original, selected].into_iter().map(|certified| {
-        let produced = produce(&mut f, &certified.certificate);
-        (certified, produced)
-    }).collect::<Vec<_>>();
+    let artifacts = [original, selected]
+        .into_iter()
+        .map(|certified| {
+            let produced = produce(&mut f, &certified.certificate);
+            (certified, produced)
+        })
+        .collect::<Vec<_>>();
     drop(f);
     for (certified, produced) in artifacts {
         let verified = verify(&produced, &certified.certificate, key);

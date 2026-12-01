@@ -1,4 +1,5 @@
 //! `fa consolidate --period <code> [--as-known-at HEAD|<seq>|<RFC3339>]`
+//! or an uncertified `--branch draft:<name>|scenario:<name>` review.
 //! (plan §12.3): the consolidated balance sheet and income statement of a
 //! multi-entity book's legal entities, with every elimination derived from
 //! journaled intercompany declarations, `OWNS` edges and account roles, the
@@ -20,7 +21,7 @@ use crate::cli::{
 };
 use crate::json::{Json, obj, s};
 
-const EXAMPLE: &str = "fa consolidate --period FY2026-P03 [--functional] [--as-known-at HEAD|<seq>|<RFC3339>] [--certify] [--certificate-out <new-file>] --book <dir> --json";
+const EXAMPLE: &str = "fa consolidate --period FY2026-P03 [--functional] [--branch trunk|draft:<name>|scenario:<name>] [--as-known-at HEAD|<seq>|<RFC3339>] [--certify] [--certificate-out <new-file>] --book <dir> --json";
 
 pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if args.positional.len() != 1 {

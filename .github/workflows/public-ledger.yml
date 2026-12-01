@@ -113,6 +113,26 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+      - name: Regress scenario approvals and group branch reviews
+        if: ${{ !cancelled() && steps.native-build.outcome == 'success' }}
+        env:
+          CARGO_TERM_COLOR: never
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_regression() {
+            local package="$1" test_name="$2" log_name="$3"
+            shift 3
+            local log="artifacts/public-ledger/${log_name}.log"
+            cargo +nightly-2026-08-31 test --locked -Z bindeps -Z git=shallow-deps -p "$package" "$@" "$test_name" --jobs 1 -- --exact --format pretty 2>&1 | tee "$log"
+            grep -Fxq "test $test_name ... ok" "$log"
+          }
+          run_regression fa scenario::certificate::portable_tests::scenario_scratch_preserves_human_agent_and_system_sod_identity scenario-identity --lib
+          run_regression fa scenario::certificate::portable_tests::closed_period_scenario_reversal_keeps_agent_preparer_approval_requirement scenario-approvals --lib
+          run_regression fa scenario_group_reads_use_current_source_authority_and_historical_group_evidence scenario-group-authority --test consolidation_bundle
+          run_regression fa-cli intercompany::consolidation_branch_reviews_keep_eliminations_nci_and_distinct_trunk_frontiers group-branch-cli --test cli
+          run_regression fa-mcp closing_reads_lower_to_exact_history_and_mutations_remain_host_only group-branch-mcp --test parity
+
       - name: Regress CSV preservation and ambiguous-input refusal
         if: ${{ !cancelled() && steps.native-build.outcome == 'success' }}
         shell: bash

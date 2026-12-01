@@ -3502,13 +3502,7 @@ mod tests {
         let request = scoped_req(&f.book, owner.clone(), day, "private proposal");
         let opened = f
             .runtime
-            .block_on(open_draft(
-                &mut f.db,
-                &ctx,
-                &f.book,
-                name,
-                request.clone(),
-            ))
+            .block_on(open_draft(&mut f.db, &ctx, &f.book, name, request.clone()))
             .unwrap()
             .unwrap();
         let intent = f.intent(

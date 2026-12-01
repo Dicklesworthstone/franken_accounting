@@ -1127,7 +1127,9 @@ impl VerifiedProcedureStatistic {
             Self::SuspenseAge { .. } => "age_days",
             Self::CapitalizedExpense { .. } => "capitalized_expense_amount",
             Self::StaleInventory { .. } => "stale_inventory_balance",
-            Self::InsolvencyDeficit { .. } | Self::ValuedInsolvencyDeficit { .. } => "insolvency_deficit",
+            Self::InsolvencyDeficit { .. } | Self::ValuedInsolvencyDeficit { .. } => {
+                "insolvency_deficit"
+            }
             Self::CashFlowShortfall { .. } | Self::ScheduledCashFlowShortfall { .. } => {
                 "cash_flow_shortfall"
             }
@@ -1267,7 +1269,8 @@ impl VerifiedProcedureFinding {
             entries,
             documents,
             ..
-        } | VerifiedProcedureStatistic::ValuedInsolvencyDeficit {
+        }
+        | VerifiedProcedureStatistic::ValuedInsolvencyDeficit {
             accounts,
             entries,
             documents,
@@ -2081,7 +2084,8 @@ fn finding(
             entries,
             documents,
             ..
-        } | VerifiedProcedureStatistic::ValuedInsolvencyDeficit {
+        }
+        | VerifiedProcedureStatistic::ValuedInsolvencyDeficit {
             accounts,
             entries,
             documents,
