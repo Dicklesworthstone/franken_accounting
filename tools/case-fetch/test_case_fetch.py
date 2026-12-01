@@ -178,6 +178,27 @@ class VerifyFixture(unittest.TestCase):
                     self.assertIn("FAIL SRC-FX-001: invalid extraction pin", out)
                     self.assertEqual(receipt_file.read_bytes(), original)
 
+    def test_unavailable_fact_source_preserves_previous_receipts(self):
+        case = Case(self).seed()
+        code, out, _ = case.run("verify")
+        self.assertEqual(code, 0, out)
+        receipt_file = case.dir / "receipts.toml"
+        original = receipt_file.read_bytes()
+        facts = case.dir / "facts.toml"
+        contents = facts.read_text(encoding="utf-8")
+
+        for source, reason in (
+            ("SRC-FX-005", "the source's status is BLOCKED"),
+            ("SRC-FX-MISSING", "the source is not in sources.toml"),
+        ):
+            with self.subTest(source=source):
+                changed = contents.replace('source = "SRC-FX-001"', f'source = "{source}"', 1)
+                facts.write_text(changed, encoding="utf-8")
+                code, out, _ = case.run("verify")
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"FAIL FX-HEADING ({source}): {reason}", out)
+                self.assertEqual(receipt_file.read_bytes(), original)
+
     def test_verify_writes_receipts_with_all_four_booleans_true(self):
         case = Case(self).seed()
         code, out, _ = case.run("verify")

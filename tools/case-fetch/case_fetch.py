@@ -2102,6 +2102,10 @@ def verify(case, report):
     if report.unruns:
         report.note("verify: receipts.toml not written (some facts did not run)")
         return
+    if len(receipts) != len(sourced):
+        report.fail(f"verify: receipts.toml not written "
+                    f"({len(receipts)} of {len(sourced)} sourced facts have receipts)")
+        return
     (case / "receipts.toml").write_text(render_receipts(receipts), encoding="utf-8")
     report.note(f"verify: wrote {case / 'receipts.toml'} ({len(receipts)} receipts)")
 
