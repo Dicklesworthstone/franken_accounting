@@ -428,6 +428,7 @@ pub fn generate_part370_bundle(book: &Part370BankBook) -> Result<Part370OutputBu
         a.dp_acct_id
             .cmp(&b.dp_acct_id)
             .then_with(|| a.cs_unique_id.cmp(&b.cs_unique_id))
+            .then_with(|| a.participant_role.cmp(&b.participant_role))
     });
 
     // Malformed ownership totals can exceed u32 before the 100% check.
@@ -557,6 +558,23 @@ pub fn generate_part370_bundle(book: &Part370BankBook) -> Result<Part370OutputBu
         shares_by_account.insert(acct, shares.into_iter());
     }
 
+    // Precompute each owner's maximum beneficiary count per trust capacity
+    // across all `Own` edges so coverage never depends on alphabetical account
+    // ordering and non-owner edges (Ben/Agt/Tst) cannot poison an owner's cap.
+    let mut max_trust_beneficiaries: BTreeMap<(&str, Part370OrcCode), u32> = BTreeMap::new();
+    for edge in &sorted_participants {
+        if edge.participant_role != Part370ParticipantRole::Own {
+            continue;
+        }
+        let &(_, orc, _) = account_map.get(&edge.dp_acct_id).unwrap();
+        if matches!(orc, Part370OrcCode::Rev | Part370OrcCode::Irr) {
+            let entry = max_trust_beneficiaries
+                .entry((edge.cs_unique_id.as_str(), orc))
+                .or_insert(0);
+            *entry = (*entry).max(edge.beneficiary_count);
+        }
+    }
+
     let mut participant_rows = Vec::with_capacity(sorted_participants.len());
     for edge in &sorted_participants {
         let &(acct, orc, _) = account_map.get(&edge.dp_acct_id).unwrap();
@@ -568,63 +586,70 @@ pub fn generate_part370_bundle(book: &Part370BankBook) -> Result<Part370OutputBu
                 detail: format!("no allocated share for account {}", edge.dp_acct_id),
             })?;
 
-        let cap_multiplier: i128 = match orc {
-            Part370OrcCode::Rev | Part370OrcCode::Irr => {
-                let count = edge
-                    .beneficiary_count
-                    .clamp(1, FDIC_TRUST_MAX_BENEFICIARIES);
-                i128::from(count)
-            }
-            _ => 1,
+        let (insured, uninsured) = if edge.participant_role == Part370ParticipantRole::Own {
+            let cap_multiplier: i128 = match orc {
+                Part370OrcCode::Rev | Part370OrcCode::Irr => {
+                    let count = max_trust_beneficiaries
+                        .get(&(edge.cs_unique_id.as_str(), orc))
+                        .copied()
+                        .unwrap_or(edge.beneficiary_count)
+                        .clamp(1, FDIC_TRUST_MAX_BENEFICIARIES);
+                    i128::from(count)
+                }
+                _ => 1,
+            };
+            let capacity_limit = book
+                .sdia_mantissa
+                .checked_mul(cap_multiplier)
+                .ok_or_else(|| FormatError::Overflow {
+                    format: "fdic_part370_v1",
+                    detail: "insurance limit overflow".into(),
+                })?;
+
+            let key = (edge.cs_unique_id.clone(), orc);
+            let rem = remaining_insurance
+                .entry(key.clone())
+                .or_insert(capacity_limit);
+            let insured = allocable.max(0).min(*rem);
+            *rem -= insured;
+            let uninsured = allocable - insured;
+
+            let agg = owner_agg_map
+                .entry(key)
+                .or_insert_with(|| Part370OwnerSummaryRow {
+                    cs_unique_id: edge.cs_unique_id.clone(),
+                    orc_code: orc,
+                    unit_code: acct.unit_code.clone(),
+                    scale: acct.scale,
+                    aggregate_balance_mantissa: 0,
+                    insured_amount_mantissa: 0,
+                    uninsured_amount_mantissa: 0,
+                });
+            agg.aggregate_balance_mantissa = agg
+                .aggregate_balance_mantissa
+                .checked_add(allocable)
+                .ok_or_else(|| FormatError::Overflow {
+                    format: "fdic_part370_v1",
+                    detail: "owner aggregate balance overflow".into(),
+                })?;
+            agg.insured_amount_mantissa = agg
+                .insured_amount_mantissa
+                .checked_add(insured)
+                .ok_or_else(|| FormatError::Overflow {
+                    format: "fdic_part370_v1",
+                    detail: "owner insured amount overflow".into(),
+                })?;
+            agg.uninsured_amount_mantissa = agg
+                .uninsured_amount_mantissa
+                .checked_add(uninsured)
+                .ok_or_else(|| FormatError::Overflow {
+                    format: "fdic_part370_v1",
+                    detail: "owner uninsured amount overflow".into(),
+                })?;
+            (insured, uninsured)
+        } else {
+            (0, 0)
         };
-        let capacity_limit = book
-            .sdia_mantissa
-            .checked_mul(cap_multiplier)
-            .ok_or_else(|| FormatError::Overflow {
-                format: "fdic_part370_v1",
-                detail: "insurance limit overflow".into(),
-            })?;
-
-        let key = (edge.cs_unique_id.clone(), orc);
-        let rem = remaining_insurance
-            .entry(key.clone())
-            .or_insert(capacity_limit);
-        let insured = allocable.max(0).min(*rem);
-        *rem -= insured;
-        let uninsured = allocable - insured;
-
-        let agg = owner_agg_map
-            .entry(key)
-            .or_insert_with(|| Part370OwnerSummaryRow {
-                cs_unique_id: edge.cs_unique_id.clone(),
-                orc_code: orc,
-                unit_code: acct.unit_code.clone(),
-                scale: acct.scale,
-                aggregate_balance_mantissa: 0,
-                insured_amount_mantissa: 0,
-                uninsured_amount_mantissa: 0,
-            });
-        agg.aggregate_balance_mantissa = agg
-            .aggregate_balance_mantissa
-            .checked_add(allocable)
-            .ok_or_else(|| FormatError::Overflow {
-                format: "fdic_part370_v1",
-                detail: "owner aggregate balance overflow".into(),
-            })?;
-        agg.insured_amount_mantissa = agg
-            .insured_amount_mantissa
-            .checked_add(insured)
-            .ok_or_else(|| FormatError::Overflow {
-                format: "fdic_part370_v1",
-                detail: "owner insured amount overflow".into(),
-            })?;
-        agg.uninsured_amount_mantissa = agg
-            .uninsured_amount_mantissa
-            .checked_add(uninsured)
-            .ok_or_else(|| FormatError::Overflow {
-                format: "fdic_part370_v1",
-                detail: "owner uninsured amount overflow".into(),
-            })?;
 
         participant_rows.push(ComputedParticipantRow {
             dp_acct_id: edge.dp_acct_id.clone(),
@@ -1189,5 +1214,83 @@ mod tests {
             let msg = generate_part370_bundle(&book).unwrap_err().to_string();
             assert!(msg.contains(field) && msg.contains(record), "{msg}");
         }
+    }
+
+    /// Trust insurance capacity across multiple REV accounts must not depend on
+    /// alphabetical account-id order, and a non-owner edge (Ben/Tst) must not
+    /// poison an owner's trust beneficiary cap or pollute owner_aggregations.
+    #[test]
+    fn trust_owner_cap_is_order_independent_and_isolated_from_non_owner_edges() {
+        let make_book = |early_acct_id: &str, late_acct_id: &str| {
+            let mut book = fixture_part370_bank_book();
+            // Add a second REV account owned by CUST-002 with 1 beneficiary ($200k)
+            // alongside DEP-3001 (2 beneficiaries, $451k -> combined $651k, cap = 2 * $250k = $500k).
+            book.accounts.push(Part370DepositAccount {
+                dp_acct_id: early_acct_id.into(),
+                primary_cs_unique_id: "CUST-002".into(),
+                dp_right_capacity: Some("REV".into()),
+                prod_cat: "SAV".into(),
+                unit_code: "USD".into(),
+                scale: 2,
+                current_balance_mantissa: 20_000_000,
+                accrued_interest_mantissa: 0,
+                hold_amount_mantissa: 0,
+            });
+            book.participants.push(Part370AccountParticipantEdge {
+                dp_acct_id: early_acct_id.into(),
+                cs_unique_id: "CUST-002".into(),
+                ap_right_capacity: Some("REV".into()),
+                participant_role: Part370ParticipantRole::Own,
+                ownership_pct_bps: 10_000,
+                beneficiary_count: 1,
+            });
+            // Non-owner beneficiary edge (CUST-001 as Ben on an alphabetically earlier REV account)
+            // plus CUST-002 as Tst on DEP-3001.
+            book.participants.push(Part370AccountParticipantEdge {
+                dp_acct_id: early_acct_id.into(),
+                cs_unique_id: "CUST-001".into(),
+                ap_right_capacity: Some("REV".into()),
+                participant_role: Part370ParticipantRole::Ben,
+                ownership_pct_bps: 0,
+                beneficiary_count: 0,
+            });
+            book.participants.push(Part370AccountParticipantEdge {
+                dp_acct_id: late_acct_id.into(),
+                cs_unique_id: "CUST-002".into(),
+                ap_right_capacity: Some("REV".into()),
+                participant_role: Part370ParticipantRole::Tst,
+                ownership_pct_bps: 0,
+                beneficiary_count: 0,
+            });
+            book
+        };
+
+        // DEP-0001 sorts BEFORE DEP-3001; DEP-9999 sorts AFTER DEP-3001.
+        let b_early = generate_part370_bundle(&make_book("DEP-0001", "DEP-3001")).unwrap();
+        let b_late = generate_part370_bundle(&make_book("DEP-9999", "DEP-3001")).unwrap();
+
+        for bundle in [&b_early, &b_late] {
+            let rev_row = bundle
+                .owner_aggregations
+                .iter()
+                .find(|r| r.cs_unique_id == "CUST-002" && r.orc_code == Part370OrcCode::Rev)
+                .expect("CUST-002 REV aggregation");
+            assert_eq!(rev_row.aggregate_balance_mantissa, 65_100_000);
+            assert_eq!(rev_row.insured_amount_mantissa, 50_000_000);
+            assert_eq!(rev_row.uninsured_amount_mantissa, 15_100_000);
+            // Non-owner CUST-001 Ben edge must not create a bogus (CUST-001, REV) owner row.
+            assert!(
+                !bundle
+                    .owner_aggregations
+                    .iter()
+                    .any(|r| r.cs_unique_id == "CUST-001" && r.orc_code == Part370OrcCode::Rev)
+            );
+        }
+
+        // Reversing participant input order produces identical participant rows.
+        let mut book_rev = make_book("DEP-0001", "DEP-3001");
+        book_rev.participants.reverse();
+        let b_rev = generate_part370_bundle(&book_rev).unwrap();
+        assert_eq!(b_rev.account_participant_file, b_early.account_participant_file);
     }
 }

@@ -961,6 +961,12 @@ pub fn parse_xbrl_calculation_linkbase_xml(
 
     for tag in tags {
         if tag.starts_with("<link:calculationLink") {
+            if current_role.is_some() {
+                return Err(FormatError::Parse {
+                    format: "xbrl_calculation_linkbase",
+                    detail: "nested or unclosed <link:calculationLink>".into(),
+                });
+            }
             let role = extract_xml_attr(tag, "xlink:role").ok_or_else(|| FormatError::Parse {
                 format: "xbrl_calculation_linkbase",
                 detail: "link:calculationLink missing xlink:role".into(),
@@ -1002,7 +1008,12 @@ pub fn parse_xbrl_calculation_linkbase_xml(
             } else {
                 fragment.to_owned()
             };
-            locators.insert(label.to_owned(), qname);
+            if locators.insert(label.to_owned(), qname).is_some() {
+                return Err(FormatError::Parse {
+                    format: "xbrl_calculation_linkbase",
+                    detail: format!("duplicate link:loc xlink:label {label:?}"),
+                });
+            }
         } else if tag.starts_with("<link:calculationArc") && current_role.is_some() {
             let from_label =
                 extract_xml_attr(tag, "xlink:from").ok_or_else(|| FormatError::Parse {
@@ -1053,6 +1064,13 @@ pub fn parse_xbrl_calculation_linkbase_xml(
                 order,
             });
         }
+    }
+
+    if current_role.is_some() {
+        return Err(FormatError::Parse {
+            format: "xbrl_calculation_linkbase",
+            detail: "unclosed <link:calculationLink> in calculation linkbase XML".into(),
+        });
     }
 
     if linkbases.is_empty() {
@@ -1432,26 +1450,52 @@ pub fn validate_calculation_linkbase_detailed(
                 })
                 .fold(parent_fact.scale, |scale, child| scale.max(child.scale));
             let reported_parent = calculation_mantissa(parent_fact, scale)?;
-            let mut sum = 0i128;
+            let mut sum_pos = fa_money::wide::U256::ZERO;
+            let mut sum_neg = fa_money::wide::U256::ZERO;
             let mut any_child_present = false;
             for arc in arcs {
                 if let Some(&child_fact) =
                     fact_map.get(&(arc.child_concept.clone(), ctx.clone(), unit.clone()))
                 {
                     any_child_present = true;
-                    let term = calculation_mantissa(child_fact, scale)?
-                        .checked_mul(i128::from(arc.weight))
-                        .ok_or_else(|| FormatError::Overflow {
+                    let child_mantissa = calculation_mantissa(child_fact, scale)?;
+                    let negative = (child_mantissa < 0) != (arc.weight < 0);
+                    let mag = fa_money::wide::U256::from_u128(child_mantissa.unsigned_abs());
+                    if negative {
+                        sum_neg = sum_neg.checked_add(mag).ok_or_else(|| FormatError::Overflow {
                             format: "xbrl_gl_instance_v1",
-                            detail: "calculation weight multiplication overflow".to_owned(),
+                            detail: "calculation child summation overflow".to_owned(),
                         })?;
-                    sum = sum.checked_add(term).ok_or_else(|| FormatError::Overflow {
-                        format: "xbrl_gl_instance_v1",
-                        detail: "calculation child summation overflow".to_owned(),
-                    })?;
+                    } else {
+                        sum_pos = sum_pos.checked_add(mag).ok_or_else(|| FormatError::Overflow {
+                            format: "xbrl_gl_instance_v1",
+                            detail: "calculation child summation overflow".to_owned(),
+                        })?;
+                    }
                 }
             }
             if any_child_present {
+                let sum = if sum_pos >= sum_neg {
+                    sum_pos
+                        .checked_sub(sum_neg)
+                        .and_then(|v| v.to_u128())
+                        .and_then(|v| i128::try_from(v).ok())
+                } else {
+                    sum_neg
+                        .checked_sub(sum_pos)
+                        .and_then(|v| v.to_u128())
+                        .and_then(|mag| {
+                            if mag == i128::MIN.unsigned_abs() {
+                                Some(i128::MIN)
+                            } else {
+                                i128::try_from(mag).ok().and_then(i128::checked_neg)
+                            }
+                        })
+                }
+                .ok_or_else(|| FormatError::Overflow {
+                    format: "xbrl_gl_instance_v1",
+                    detail: "calculation child summation overflow".to_owned(),
+                })?;
                 let delta =
                     reported_parent
                         .checked_sub(sum)
@@ -1603,6 +1647,21 @@ pub fn export_statement_lines_to_xbrl(
                 detail: format!(
                     "duplicate line_code `{}` in statement mapping `{}`",
                     b.line_code, mapping.mapping_id
+                ),
+            });
+        }
+    }
+
+    for line in &statement.lines {
+        if line.amounts.len() != statement.column_labels.len() {
+            return Err(FormatError::Parse {
+                format: "xbrl_gl_instance_v1",
+                detail: format!(
+                    "statement line `{}` (unit {}) has {} amounts, expected {} columns",
+                    line.code,
+                    line.unit_id,
+                    line.amounts.len(),
+                    statement.column_labels.len()
                 ),
             });
         }
@@ -3016,5 +3075,120 @@ mod tests {
             StatementXbrlMapping::decode_canonical(b"fa:statement-xbrl-mapping:v0"),
             Err(FormatError::Parse { .. })
         ));
+    }
+
+    #[test]
+    fn xbrl_hardening_refuses_unclosed_linkbase_duplicate_locator_ragged_lines_and_handles_cancelling_extremes()
+     {
+        // Unclosed <link:calculationLink> must be refused instead of silently dropped.
+        let unclosed = r#"<link:linkbase>
+          <link:calculationLink xlink:role="http://example.org/role">
+            <link:loc xlink:href="t.xsd#us-gaap_Assets" xlink:label="a"/>
+        </link:linkbase>"#;
+        assert!(parse_xbrl_calculation_linkbase_xml(unclosed).is_err());
+
+        // Duplicate xlink:label in the same linkbase role must be refused.
+        let dup_loc = r#"<link:linkbase>
+          <link:calculationLink xlink:role="http://example.org/role">
+            <link:loc xlink:href="t.xsd#us-gaap_Assets" xlink:label="a"/>
+            <link:loc xlink:href="t.xsd#us-gaap_Liabilities" xlink:label="a"/>
+          </link:calculationLink>
+        </link:linkbase>"#;
+        assert!(parse_xbrl_calculation_linkbase_xml(dup_loc).is_err());
+
+        // Ragged EvaluatedStatementForXbrl line amounts must return Err, never panic.
+        let unit_catalog = UnitCatalog::embedded().unwrap();
+        let schema = XbrlTaxonomySchema::embedded_us_gaap_small_company().unwrap();
+        let linkbase = XbrlCalculationLinkbase::embedded_for_role(
+            "http://frankenaccounting.org/role/TypeLevelStatements",
+        )
+        .unwrap();
+        let ragged_stmt = EvaluatedStatementForXbrl {
+            definition_name: "income-statement".into(),
+            column_labels: vec!["current".into(), "prior".into()],
+            period_end: DateDay::from_ymd(2026, 3, 31).unwrap(),
+            lines: vec![EvaluatedStatementLine {
+                code: "revenue".into(),
+                unit_id: 1,
+                amounts: vec![100_000],
+            }],
+        };
+        let err = export_statement_lines_to_xbrl(
+            &ragged_stmt,
+            &StatementXbrlMapping::us_gaap_type_level_income_statement(),
+            "ACME-CORP",
+            &unit_catalog,
+            &schema,
+            &linkbase,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("expected 2 columns"),
+            "unexpected error: {err}"
+        );
+
+        // Wide U256 child summation avoids order-dependent overflow on cancelling extremes.
+        let cancelling_lb = XbrlCalculationLinkbase {
+            role_uri: "http://example.org/cancelling".into(),
+            arcs: vec![
+                XbrlCalculationArc {
+                    parent_concept: "us-gaap:Assets".into(),
+                    child_concept: "us-gaap:CashAndCashEquivalentsAtCarryingValue".into(),
+                    weight: 1,
+                    order: 10,
+                },
+                XbrlCalculationArc {
+                    parent_concept: "us-gaap:Assets".into(),
+                    child_concept: "us-gaap:AccountsReceivableNetCurrent".into(),
+                    weight: 1,
+                    order: 20,
+                },
+                XbrlCalculationArc {
+                    parent_concept: "us-gaap:Assets".into(),
+                    child_concept: "us-gaap:InventoryNet".into(),
+                    weight: -1,
+                    order: 30,
+                },
+            ],
+        };
+        let instance = XbrlInstance {
+            entity_identifier: "EXTREME".into(),
+            period_start: None,
+            period_end: "2026-03-31".into(),
+            facts: vec![
+                XbrlFact {
+                    concept: "us-gaap:Assets".into(),
+                    context_ref: "ctx_current".into(),
+                    unit_code: "USD".into(),
+                    scale: 2,
+                    mantissa: i128::MAX,
+                },
+                XbrlFact {
+                    concept: "us-gaap:CashAndCashEquivalentsAtCarryingValue".into(),
+                    context_ref: "ctx_current".into(),
+                    unit_code: "USD".into(),
+                    scale: 2,
+                    mantissa: i128::MAX,
+                },
+                XbrlFact {
+                    concept: "us-gaap:AccountsReceivableNetCurrent".into(),
+                    context_ref: "ctx_current".into(),
+                    unit_code: "USD".into(),
+                    scale: 2,
+                    mantissa: 50,
+                },
+                XbrlFact {
+                    concept: "us-gaap:InventoryNet".into(),
+                    context_ref: "ctx_current".into(),
+                    unit_code: "USD".into(),
+                    scale: 2,
+                    mantissa: 50,
+                },
+            ],
+        };
+        let report = validate_calculation_linkbase_detailed(&instance, &cancelling_lb, None)
+            .expect("cancelling intermediate above i128::MAX must succeed");
+        assert_eq!(report.checks_passed, 1);
+        assert_eq!(report.rows[0].computed_mantissa, i128::MAX);
     }
 }

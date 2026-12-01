@@ -343,7 +343,7 @@ pub fn parse_concordance_dat(input: &str) -> Result<Vec<LoadFileRecord>, FormatE
     let parse_cols = |line: &str| -> Result<Vec<String>, FormatError> {
         let parts: Vec<&str> = line.split(CONCORDANCE_DELIM).collect();
         let mut out = Vec::with_capacity(parts.len());
-        for p in parts {
+        for (idx, p) in parts.into_iter().enumerate() {
             let trimmed = p
                 .strip_prefix(CONCORDANCE_QUOTE)
                 .and_then(|s| s.strip_suffix(CONCORDANCE_QUOTE))
@@ -351,6 +351,8 @@ pub fn parse_concordance_dat(input: &str) -> Result<Vec<LoadFileRecord>, FormatE
                     format: "concordance_dat_v1",
                     detail: format!("column missing Concordance thorn quotes: {p:?}"),
                 })?;
+            let field_name = DAT_HEADERS.get(idx).copied().unwrap_or("COLUMN");
+            validate_concordance_field(field_name, trimmed)?;
             out.push(trimmed.to_string());
         }
         Ok(out)
@@ -414,11 +416,17 @@ pub fn parse_concordance_dat(input: &str) -> Result<Vec<LoadFileRecord>, FormatE
         } else {
             Some(cols[12].clone())
         };
-        let exhibit_labels = if cols[13].is_empty() {
+        let exhibit_labels: Vec<String> = if cols[13].is_empty() {
             Vec::new()
         } else {
             cols[13].split(';').map(str::to_string).collect()
         };
+        validate_load_metadata(
+            "concordance_dat_v1",
+            &cols[0],
+            &exhibit_labels,
+            redaction_contract.as_deref(),
+        )?;
         records.push(LoadFileRecord {
             doc_id: cols[0].clone(),
             document_oid_hex: cols[9].clone(),
@@ -743,6 +751,17 @@ mod tests {
         assert!(
             xml.contains("<Field Name=\"RedactionContract\" Value=\"  retained contract  \"/>")
         );
+
+        // parse_concordance_dat symmetrically refuses interior thorn quotes and empty exhibit items.
+        let valid_dat = write_concordance_dat(&recs).unwrap();
+        let with_interior_quote = valid_dat.replacen(
+            "Px-12",
+            &format!("Px{CONCORDANCE_QUOTE}12"),
+            1,
+        );
+        assert!(parse_concordance_dat(&with_interior_quote).is_err());
+        let with_empty_exhibit = valid_dat.replacen("Px-12;", "Px-12;;", 1);
+        assert!(parse_concordance_dat(&with_empty_exhibit).is_err());
     }
 
     #[test]
