@@ -510,7 +510,8 @@ pub enum IntradayOrder {
 /// - `FIFO`: cumulative held-inflow interval `[clean_before, clean_before + traceable)`
 ///   compared against cumulative post-deposit withdrawals drawn from held money.
 /// - `LIFO`: stack of held inflows `(is_source, remaining)`.
-/// - `ProRata`: exact integer proportional reduction at each withdrawal.
+/// - `ProRata`: exact proportional reduction under Hamilton largest-remainder
+///   at each withdrawal.
 pub fn trace_with_order(
     rows: &[Row],
     account: &str,
@@ -668,12 +669,18 @@ pub fn trace_with_order(
                     if drawn == 0 {
                         continue;
                     }
-                    let t_out = drawn * tainted / pool;
+                    let shares = crate::reports::largest_remainder(
+                        drawn,
+                        &[tainted.unsigned_abs(), clean.unsigned_abs()],
+                    )
+                    .expect("non-empty positive pool");
+                    let t_out = shares[0];
+                    let c_out = shares[1];
                     if t_out > 0 {
                         carriers.push(m.2);
                     }
                     tainted -= t_out;
-                    clean -= drawn - t_out;
+                    clean -= c_out;
                 }
             }
             carriers.sort_unstable();
@@ -1666,5 +1673,33 @@ mod tests {
         let pr = network_pro_rata_held(&rows, &assets, "1000", 1, claim);
         assert_eq!(pr.get("1000").copied().unwrap_or(0), 2_500);
         assert_eq!(pr.get("1010").copied().unwrap_or(0), 5_000);
+    }
+
+    #[test]
+    fn pro_rata_oracle_uses_hamilton_largest_remainder_and_tie_breaks_to_tainted() {
+        let claim = DateDay::from_ymd(2026, 1, 31).unwrap();
+        // Matches fa-lantern's `named_laws_keep_their_distinct_consumption_orders`:
+        // opening clean 3, tainted deposit 10, withdrawal 5 -> 50/13 = 3 + 11/13 (t_out = 4, not 3),
+        // clean deposit 4, withdrawal 6 from 6 tainted / 6 clean -> t_out = 3, remaining = 3.
+        let rows = vec![
+            row(0, 1, "1000", "3000", 840, 3),
+            row(1, 2, "1000", "4000", 840, 10),
+            row(2, 3, "6000", "1000", 840, 5),
+            row(3, 4, "1000", "3000", 840, 4),
+            row(4, 5, "6000", "1000", 840, 6),
+        ];
+        let (traced, carriers) = trace(&rows, "1000", 1, claim, TraceLaw::ProRata);
+        assert_eq!(traced, 3);
+        assert_eq!(carriers, vec![2, 4]);
+
+        // Exact half-tie (5 tainted, 5 clean, withdrawal 1): Hamilton tie breaks to index 0 (tainted).
+        let tie_rows = vec![
+            row(0, 1, "1000", "3000", 840, 5),
+            row(1, 2, "1000", "4000", 840, 5),
+            row(2, 3, "6000", "1000", 840, 1),
+        ];
+        let (tie_traced, tie_carriers) = trace(&tie_rows, "1000", 1, claim, TraceLaw::ProRata);
+        assert_eq!(tie_traced, 4);
+        assert_eq!(tie_carriers, vec![2]);
     }
 }
