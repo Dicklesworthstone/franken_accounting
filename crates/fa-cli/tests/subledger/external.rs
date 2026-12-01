@@ -349,3 +349,247 @@ fn aggregate_feed_certificate_reopens_replays_and_exposes_zero_net_control_conta
     assert_eq!(std::fs::read(&output).unwrap(), artifact.output());
     assert_eq!(f.head(), before, "historical replay does not publish");
 }
+
+#[test]
+fn external_feed_dimensions_preserve_canonical_bytes_and_gross_cells() {
+    let f = Fixture::new();
+    for center in ["OPS", "SALES"] {
+        f.ok(&["dimension", "add", "cost_center", center, "--name", center]);
+    }
+    let project = data(&f.ok(&["dimension", "add", "project", "P-7", "--name", "P-7"]));
+    let project = project.get("value").unwrap();
+    let project_id = project.get("dimension_id").unwrap().clone();
+    let project_vid = text(project, "vid");
+    f.ok(&["dimension", "require", "cost_center", "6000"]);
+    let input = format!(
+        r#"{{"feed":"dimensional","batch_key":"march","effective_date":"2026-03-15","rows":[{{"source_digest":"{}","account":"6000","side":"debit","amount":"60.00 USD","dimensions":{{"project":"P-7","cost_center":"OPS"}}}},{{"source_digest":"{}","account":"6000","side":"debit","amount":"40.00 USD","dimensions":{{"cost_center":"OPS","project":"P-7"}}}},{{"source_digest":"{}","account":"6000","side":"debit","amount":"25.00 USD","dimensions":{{"project":"P-7","cost_center":"SALES"}}}},{{"source_digest":"{}","account":"6000","side":"credit","amount":"25.00 USD","dimensions":{{"cost_center":"SALES","project":"P-7"}}}},{{"source_digest":"{}","account":"2000","side":"credit","amount":"100.00 USD","party":"V-1","dimensions":{{"project":"P-7","cost_center":"OPS"}}}}]}}"#,
+        "02".repeat(32),
+        "01".repeat(32),
+        "03".repeat(32),
+        "04".repeat(32),
+        "05".repeat(32),
+    );
+    let source = f.file("dimensional.json", &input);
+    let path = f.dir.join("dimensional.bin");
+    let before = f.head();
+    let prepared = data(&f.ok(&[
+        "subledger",
+        "detail",
+        "--input",
+        &source,
+        "--out",
+        path.to_str().unwrap(),
+    ]));
+    assert_eq!(prepared.get("detail_rows"), Some(&Json::Int(5)));
+    assert_eq!(prepared.get("summary_legs"), Some(&Json::Int(4)));
+    let reordered = input
+        .replace(
+            r#""project":"P-7","cost_center":"OPS""#,
+            r#""cost_center":"OPS","project":"P-7""#,
+        )
+        .replace(
+            r#""project":"P-7","cost_center":"SALES""#,
+            r#""cost_center":"SALES","project":"P-7""#,
+        );
+    let reordered = f.file("reordered-dimensions.json", &reordered);
+    let equivalent = data(&f.ok(&["subledger", "detail", "--input", &reordered]));
+    assert_eq!(equivalent.get("bytes"), prepared.get("bytes"));
+    assert_eq!(equivalent.get("doc_commit"), prepared.get("doc_commit"));
+    assert_eq!(f.head(), before, "preparing retained detail is read-only");
+
+    let document = data(&f.ok(&[
+        "document",
+        "add",
+        path.to_str().unwrap(),
+        "--kind",
+        "Workpaper",
+        "--grade",
+        "HumanUpload",
+    ]));
+    let oid = text(&document, "oid");
+    f.ok(&["attest", "review", &oid, "--as", "reviewer"]);
+    let args = [
+        "subledger",
+        "feed",
+        "--document",
+        &oid,
+        "--date",
+        "2026-03-15",
+        "--key",
+        "dimensional-summary",
+    ];
+    let posted = data(&f.ok(&args));
+    let at = f.head();
+    let report = data(&f.ok(&["subledger", "verify-feed", &text(&posted, "vid")]));
+    assert_eq!(report.get("reconciled"), Some(&Json::Bool(true)));
+    assert_eq!(rows(&report, "summary_legs").len(), 4);
+    let mut attributed_counterparts = 0;
+    for leg in rows(&report, "summary_legs") {
+        let dimensions = rows(leg, "dimension_set");
+        assert!(dimensions.iter().any(|dimension| {
+            dimension.get("dimension") == Some(&project_id)
+                && text(dimension, "value") == project_vid
+        }));
+        let ids: Vec<_> = dimensions
+            .iter()
+            .map(|dimension| match dimension.get("dimension") {
+                Some(Json::Int(id)) => *id,
+                other => panic!("dimension id: {other:?}"),
+            })
+            .collect();
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+        if ids.contains(&i128::from(fa_model::PARTY_DIMENSION)) {
+            attributed_counterparts += 1;
+            assert_eq!(dimensions.len(), 3);
+            assert_eq!(text(leg, "side"), "credit");
+            assert_eq!(text(leg, "amount"), "100.00 USD");
+        }
+    }
+    assert_eq!(attributed_counterparts, 1);
+    for (center, debits, credits) in [
+        ("OPS", "100.00 USD", "0.00 USD"),
+        ("SALES", "25.00 USD", "25.00 USD"),
+    ] {
+        let selector = format!("cost_center={center}");
+        let tb = data(&f.ok(&["tb", "--period", "FY2026-P03", "--dimension", &selector]));
+        let expense = rows(&tb, "rows")
+            .iter()
+            .find(|row| text(row, "code") == "6000")
+            .unwrap();
+        assert_eq!(text(expense, "debits"), debits);
+        assert_eq!(text(expense, "credits"), credits);
+    }
+    f.ok(&args);
+    assert_eq!(f.head(), at, "retry and dimensional reads add no entries");
+    f.ok(&["verify", "registers", "--period", "FY2026-P03"]);
+}
+
+#[test]
+fn external_feed_dimensions_reject_bad_shapes_and_enforce_posting_policy() {
+    let f = Fixture::new();
+    for code in ["OPS", "BLOCKED"] {
+        f.ok(&["dimension", "add", "cost_center", code, "--name", code]);
+    }
+    f.ok(&[
+        "dimension",
+        "add",
+        "cost_center",
+        "FUTURE",
+        "--name",
+        "Future center",
+        "--from",
+        "2026-03-16",
+    ]);
+    f.ok(&[
+        "dimension",
+        "add",
+        "cost_center",
+        "EXPIRED",
+        "--name",
+        "Expired center",
+        "--from",
+        "2026-03-01",
+        "--to",
+        "2026-03-15",
+    ]);
+    f.ok(&["dimension", "require", "cost_center", "6000"]);
+    f.ok(&[
+        "dimension",
+        "constrain",
+        "cost_center",
+        "6000",
+        "--forbid",
+        "BLOCKED",
+    ]);
+    let batch = |key: &str, dimensions: &str| {
+        format!(
+            r#"{{"feed":"dimension-policy","batch_key":"{key}","effective_date":"2026-03-15","rows":[{{"source_digest":"{}","account":"6000","side":"debit","amount":"1.00 USD","dimensions":{dimensions}}},{{"source_digest":"{}","account":"2000","side":"credit","amount":"1.00 USD","party":"V-1"}}]}}"#,
+            "01".repeat(32),
+            "02".repeat(32),
+        )
+    };
+    let before = f.head();
+    for (index, dimensions) in [
+        r#""OPS""#,
+        r#"["OPS"]"#,
+        r#"{"not_registered":"OPS"}"#,
+        r#"{"cost_center":7}"#,
+        r#"{"cost_center":""}"#,
+        r#"{"party":"V-1"}"#,
+        r#"{"cost_center":"OPS","cost_center":"BLOCKED"}"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = format!("bad-shape-{index}");
+        let input = f.file(&format!("{key}.json"), &batch(&key, dimensions));
+        let path = f.dir.join(format!("{key}.bin"));
+        let (exit, refusal) = f.run(&[
+            "subledger",
+            "detail",
+            "--input",
+            &input,
+            "--out",
+            path.to_str().unwrap(),
+        ]);
+        assert_eq!(exit, 2, "dimensions={dimensions}: {refusal}");
+        assert!(
+            !path.exists(),
+            "invalid detail must not create a retained artifact"
+        );
+        assert_eq!(f.head(), before);
+    }
+    for (key, dimensions, expected_exit, refusal_id) in [
+        ("missing", "{}", 3, "FA-REF-005"),
+        (
+            "unknown",
+            r#"{"cost_center":"UNDECLARED"}"#,
+            2,
+            "FA-REF-100",
+        ),
+        ("future", r#"{"cost_center":"FUTURE"}"#, 3, "FA-REF-195"),
+        ("expired", r#"{"cost_center":"EXPIRED"}"#, 3, "FA-REF-195"),
+        ("forbidden", r#"{"cost_center":"BLOCKED"}"#, 3, "FA-REF-207"),
+    ] {
+        let input = f.file(&format!("{key}.json"), &batch(key, dimensions));
+        let path = f.dir.join(format!("{key}.bin"));
+        f.ok(&[
+            "subledger",
+            "detail",
+            "--input",
+            &input,
+            "--out",
+            path.to_str().unwrap(),
+        ]);
+        let document = data(&f.ok(&[
+            "document",
+            "add",
+            path.to_str().unwrap(),
+            "--kind",
+            "Workpaper",
+            "--grade",
+            "HumanUpload",
+        ]));
+        let oid = text(&document, "oid");
+        f.ok(&["attest", "review", &oid, "--as", "reviewer"]);
+        let before = f.head();
+        let args = [
+            "subledger",
+            "feed",
+            "--document",
+            &oid,
+            "--date",
+            "2026-03-15",
+            "--key",
+            key,
+        ];
+        let mut dry_run = args.to_vec();
+        dry_run.push("--dry-run");
+        for command in [dry_run.as_slice(), args.as_slice()] {
+            let (exit, refusal) = f.run(command);
+            assert_eq!(exit, expected_exit, "{key}: {refusal}");
+            assert!(refusal.contains(refusal_id), "{key}: {refusal}");
+            assert_eq!(f.head(), before, "{key}: refused detail must not post");
+        }
+    }
+}

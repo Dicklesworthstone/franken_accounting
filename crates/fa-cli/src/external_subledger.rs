@@ -112,6 +112,7 @@ fn parse_batch(value: &Json, book: &Book) -> Result<ExternalSubledgerBatch, Fail
                 "amount",
                 "entity",
                 "party",
+                "dimensions",
             ],
             "detail row",
         )?;
@@ -122,7 +123,7 @@ fn parse_batch(value: &Json, book: &Book) -> Result<ExternalSubledgerBatch, Fail
         };
         let amount = Amount::parse(text(row, "amount")?, &book.context().units)
             .map_err(|error| usage(format!("detail amount: {error}"), HELP))?;
-        let mut dimensions = Vec::new();
+        let mut dimensions = crate::dimension::leg_dimensions(row, "detail row", book_id)?;
         if row.get("entity").is_some() {
             dimensions.push((
                 fa_model::LEGAL_ENTITY_DIMENSION,
@@ -135,6 +136,7 @@ fn parse_batch(value: &Json, book: &Book) -> Result<ExternalSubledgerBatch, Fail
                 fa_model::party_value_vid(book_id, text(row, "party")?),
             ));
         }
+        dimensions.sort_unstable();
         detail.push(ExternalSubledgerDetail {
             source_digest: crate::proof::fixed_hex(text(row, "source_digest")?, "source_digest")?,
             account: account_vid(book_id, text(row, "account")?),
