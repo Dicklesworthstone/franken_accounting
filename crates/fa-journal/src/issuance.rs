@@ -767,7 +767,14 @@ pub async fn issue_statements<V: asupersync::fs::Vfs + Clone>(
         issuance_properties(&issuance)?,
     );
     in_case.add_edge(edge_id(relation::IN_CASE, evid, vid), evid, vid, vec![]);
-    txn.write(db, in_case)?;
+    if let Err(error) = txn.write(db, in_case) {
+        txn.abort();
+        return Err(error.into());
+    }
+    if let Err(d) = fa_policy::current(capability, db.frontier()?) {
+        txn.abort();
+        return Ok(Err(denial(&d)));
+    }
     match txn.commit(db, &ctx.commit()).await {
         Ok(recorded_at) => Ok(Ok(StatementsIssued {
             record: IssuanceRecord {
