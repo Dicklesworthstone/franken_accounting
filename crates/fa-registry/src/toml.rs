@@ -293,6 +293,24 @@ fn parse_int(text: &str, line: usize) -> Result<i128, TomlError> {
         .map_err(|_| err(line, &format!("unsupported value `{text}`")))
 }
 
+fn parse_unicode_escape(
+    chars: &mut std::str::Chars<'_>,
+    digits: usize,
+    line: usize,
+) -> Result<char, TomlError> {
+    let mut code = 0u32;
+    for _ in 0..digits {
+        let ch = chars
+            .next()
+            .ok_or_else(|| err(line, "truncated unicode escape"))?;
+        let d = ch
+            .to_digit(16)
+            .ok_or_else(|| err(line, &format!("invalid hex digit `{ch}` in unicode escape")))?;
+        code = (code << 4) | d;
+    }
+    char::from_u32(code).ok_or_else(|| err(line, &format!("invalid unicode scalar U+{code:04X}")))
+}
+
 /// A basic string's value and what follows its closing quote. The text
 /// between escapes is copied a run at a time: `"` and `\` are ASCII, so a
 /// byte search for them splits only on character boundaries.
@@ -310,10 +328,15 @@ fn parse_string(rest: &str, line: usize) -> Result<(String, &str), TomlError> {
         let mut chars = tail[i + 1..].chars();
         let e = chars.next().ok_or_else(|| err(line, "dangling escape"))?;
         out.push(match e {
+            'b' => '\x08',
+            'f' => '\x0c',
             'n' => '\n',
+            'r' => '\r',
             't' => '\t',
             '"' => '"',
             '\\' => '\\',
+            'u' => parse_unicode_escape(&mut chars, 4, line)?,
+            'U' => parse_unicode_escape(&mut chars, 8, line)?,
             other => return Err(err(line, &format!("unsupported escape \\{other}"))),
         });
         tail = chars.as_str();
@@ -440,10 +463,29 @@ name = "neg"
                 '\\' => {
                     let (_, e) = chars.next().ok_or_else(|| err(line, "dangling escape"))?;
                     out.push(match e {
+                        'b' => '\x08',
+                        'f' => '\x0c',
                         'n' => '\n',
+                        'r' => '\r',
                         't' => '\t',
                         '"' => '"',
                         '\\' => '\\',
+                        'u' | 'U' => {
+                            let digits = if e == 'u' { 4 } else { 8 };
+                            let mut code = 0u32;
+                            for _ in 0..digits {
+                                let (_, ch) = chars
+                                    .next()
+                                    .ok_or_else(|| err(line, "truncated unicode escape"))?;
+                                let d = ch.to_digit(16).ok_or_else(|| {
+                                    err(line, &format!("invalid hex digit `{ch}` in unicode escape"))
+                                })?;
+                                code = (code << 4) | d;
+                            }
+                            char::from_u32(code).ok_or_else(|| {
+                                err(line, &format!("invalid unicode scalar U+{code:04X}"))
+                            })?
+                        }
                         other => return Err(err(line, &format!("unsupported escape \\{other}"))),
                     });
                 }
@@ -508,5 +550,12 @@ name = "neg"
         assert_eq!(parse("k = 1__0").unwrap_err().line, 1);
         assert_eq!(parse("k = _1").unwrap_err().line, 1);
         assert_eq!(parse("k = 1_").unwrap_err().line, 1);
+        // Standard TOML 1.0 basic string escapes round-trip; malformed unicode escapes fail.
+        let doc = parse(r#"s = "\b\f\r\n\t\u007f\U0001F600""#).unwrap();
+        assert_eq!(doc.root["s"].as_str(), Some("\x08\x0c\r\n\t\x7f\u{1f600}"));
+        assert_eq!(parse(r#"s = "\u00""#).unwrap_err().line, 1);
+        assert_eq!(parse(r#"s = "\u00zz""#).unwrap_err().line, 1);
+        assert_eq!(parse(r#"s = "\uD800""#).unwrap_err().line, 1);
+        assert_eq!(parse(r#"s = "\U00110000""#).unwrap_err().line, 1);
     }
 }

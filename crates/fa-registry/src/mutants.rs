@@ -143,14 +143,21 @@ impl MutationManifest {
 }
 
 fn escape_json(s: &str) -> String {
+    use std::fmt::Write as _;
+
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
@@ -531,6 +538,14 @@ mod tests {
         assert!(
             err.contains("MUT-001") && err.contains("nonexistent_planted_test_name"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn escape_json_escapes_rfc8259_control_characters() {
+        assert_eq!(
+            escape_json("a\"b\\c\x08\x0c\n\r\t\x00\x1f"),
+            "a\\\"b\\\\c\\b\\f\\n\\r\\t\\u0000\\u001f"
         );
     }
 }
