@@ -33,10 +33,10 @@ fn str_field<'a>(value: &'a Json, key: &str) -> &'a str {
 }
 
 fn int_field(value: &Json, key: &str) -> i128 {
-    value
-        .get(key)
-        .and_then(Json::as_i128)
-        .unwrap_or_else(|| panic!("missing int field `{key}` in {value:?}"))
+    match value.get(key) {
+        Some(Json::Int(number)) => *number,
+        _ => panic!("missing int field `{key}` in {value:?}"),
+    }
 }
 
 struct ExportedParentPackage {
