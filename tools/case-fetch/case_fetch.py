@@ -500,9 +500,25 @@ def extraction_field(text, method):
     return [EXTRACT_TOOL, method, sha256_hex(text.encode("utf-8"))]
 
 
+def extraction_pin(row):
+    pin = row.get("extraction")
+    if pin is None:
+        return None
+    if (not isinstance(pin, list) or len(pin) != 3
+            or not all(isinstance(item, str) for item in pin)
+            or re.fullmatch(r"[0-9a-f]{64}", pin[2]) is None):
+        raise ValueError("expected [tool, version, 64-character lower-case SHA-256]")
+    return pin
+
+
 def extract(case, report):
     for sid, row in sorted(sources_of(case).items()):
         if row.get("status") != "OK":
+            continue
+        try:
+            recorded = extraction_pin(row)
+        except ValueError as e:
+            report.fail(f"{sid}: invalid extraction pin: {e}")
             continue
         hit = cached(row.get("sha256", ""))
         if hit is None:
@@ -515,8 +531,7 @@ def extract(case, report):
             continue
         field = extraction_field(text, method)
         report.line(f"EXTRACT {sid} extraction = {toml_array(field)}")
-        recorded = row.get("extraction")
-        if recorded and recorded[2] != field[2]:
+        if recorded is not None and recorded[2] != field[2]:
             report.fail(f"{sid}: extraction sha256 {field[2]} differs from sources.toml {recorded[2]}")
 
 
@@ -2013,6 +2028,12 @@ def verify(case, report):
             report.unrun(f"{fid}: `{kind}` anchors are verified by M2t's exhibit-b, not here")
             continue
         if sid not in texts:
+            try:
+                recorded = extraction_pin(src)
+            except ValueError as e:
+                report.fail(f"{sid}: invalid extraction pin: {e}")
+                texts[sid] = None
+                continue
             hit = cached(src.get("sha256", ""))
             if hit is None:
                 texts[sid] = Unrun(f"{sid} is not in the cache; run `fetch {case.name}` first")
@@ -2020,8 +2041,7 @@ def verify(case, report):
                 try:
                     text, method = extraction(src, hit[0])
                     field = extraction_field(text, method)
-                    recorded = src.get("extraction")
-                    if recorded and recorded[2] != field[2]:
+                    if recorded is not None and recorded[2] != field[2]:
                         report.fail(f"{sid}: extraction sha256 {field[2]} differs from "
                                     f"sources.toml {recorded[2]} ({recorded[1]} vs {method})")
                         texts[sid] = None
@@ -2030,7 +2050,7 @@ def verify(case, report):
                 except Unrun as e:
                     texts[sid] = e
         got = texts[sid]
-        if got is None:  # Source extraction failed its digest check above.
+        if got is None:  # The source extraction pin failed validation above.
             continue
         if isinstance(got, Unrun):
             report.unrun(f"{fid}: {got}")
@@ -2077,7 +2097,7 @@ def verify(case, report):
             for p in b.problems or ["a binding boolean is false"]:
                 report.fail(f"{fid} ({sid} {fact.get('anchor')}): {p}")
     if None in texts.values():
-        report.note("verify: receipts.toml not written (source extraction digest mismatch)")
+        report.note("verify: receipts.toml not written (failed source extraction validation)")
         return
     if report.unruns:
         report.note("verify: receipts.toml not written (some facts did not run)")

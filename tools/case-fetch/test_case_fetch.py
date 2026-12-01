@@ -158,6 +158,26 @@ class VerifyFixture(unittest.TestCase):
                 self.assertNotIn(f"VERIFY {fact['id']} PASS", out)
         self.assertEqual(receipt_file.read_bytes(), original)
 
+    def test_malformed_extraction_pin_fails_without_replacing_receipts(self):
+        case = Case(self).seed()
+        code, out, _ = case.run("verify")
+        self.assertEqual(code, 0, out)
+        receipt_file = case.dir / "receipts.toml"
+        original = receipt_file.read_bytes()
+        manifest = case.dir / "sources.toml"
+        contents = manifest.read_text(encoding="utf-8")
+        pinned = next(line for line in contents.splitlines() if line.startswith("extraction = "))
+
+        for malformed in ('[]', '["tool", "version"]', '"not an array"', '["tool", "version", "bad"]'):
+            manifest.write_text(contents.replace(pinned, f"extraction = {malformed}", 1),
+                                encoding="utf-8")
+            for command in ("extract", "verify"):
+                with self.subTest(pin=malformed, command=command):
+                    code, out, _ = case.run(command)
+                    self.assertEqual(code, 1, out)
+                    self.assertIn("FAIL SRC-FX-001: invalid extraction pin", out)
+                    self.assertEqual(receipt_file.read_bytes(), original)
+
     def test_verify_writes_receipts_with_all_four_booleans_true(self):
         case = Case(self).seed()
         code, out, _ = case.run("verify")
