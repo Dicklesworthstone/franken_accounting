@@ -308,8 +308,20 @@ fn equity_replay_rejects_rehashed_output_omissions_and_incomplete_source_charts(
             .unwrap()
             .is_err()
     );
+    let mut unbalanced_amount = certified.report.clone();
+    unbalanced_amount.statement.units[0].issuances += 1;
+    assert!(
+        EquityRollForwardCertificate::decode(&frame(
+            certified.certificate.source_certificate(),
+            expected,
+            &unbalanced_amount.canonical_bytes().unwrap(),
+        ))
+        .is_err(),
+        "internally inconsistent equity movements must fail closed at decode"
+    );
     let mut wrong_amount = certified.report.clone();
-    wrong_amount.statement.units[0].issuances = 1;
+    wrong_amount.statement.units[0].issuances += 1;
+    wrong_amount.statement.units[0].other_equity_movements -= 1;
     let forged = EquityRollForwardCertificate::decode(&frame(
         certified.certificate.source_certificate(),
         expected,

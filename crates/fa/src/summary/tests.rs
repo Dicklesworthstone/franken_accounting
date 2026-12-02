@@ -662,9 +662,11 @@ fn promoted_summary_excluded_from_leaf_only_selection_is_reported_as_uncovered()
         .unwrap()
         .unwrap();
     h.runtime
-        .block_on(h.book.install_chart(
+        .block_on(h.book.open_account(
             &cx,
-            &[account("bank-operating", Some("bank"), true, false)],
+            &account("bank-operating", Some("bank"), true, false),
+            day("2026-03-15"),
+            None,
             PRINCIPAL,
             day("2026-03-15"),
             b"add-bank-child",

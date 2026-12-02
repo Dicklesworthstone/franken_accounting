@@ -496,7 +496,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let make_proposal = |key: &[u8]| {
-            let amount = Amount::new(usd, 123_45);
+            let amount = Amount::new(usd, 12_345);
             let legs = vec![
                 LegPayload::simple(Side::Debit, account_vid(book_id, "1000"), amount),
                 LegPayload::simple(Side::Credit, account_vid(book_id, "4000"), amount),
@@ -529,11 +529,13 @@ mod tests {
                 extensions: Vec::new(),
             }
         };
+        let first_proposal = make_proposal(b"pw-first");
+        let second_proposal = make_proposal(b"pw-second");
         let posted = runtime
             .block_on(book.post(
                 &cx,
                 PostRequest {
-                    proposal: make_proposal(b"pw-first"),
+                    proposal: first_proposal,
                     approvals: Vec::new(),
                     plan_certificate: None,
                     capability: cap(&["post"]),
@@ -541,7 +543,7 @@ mod tests {
             ))
             .unwrap()
             .unwrap();
-        let intent = PostIntent::new(make_proposal(b"pw-second"), Vec::new()).unwrap();
+        let intent = PostIntent::new(second_proposal, Vec::new()).unwrap();
         let plan = runtime
             .block_on(book.plan_with_history(&cx, intent, &cap(&["post"])))
             .unwrap()
