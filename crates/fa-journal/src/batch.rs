@@ -192,7 +192,7 @@ fn singleton_case_closing(
     Ok(Some(SingletonCaseClosing(())))
 }
 
-fn independent_revaluation_batch(
+pub(crate) fn independent_revaluation_batch(
     batch: &PostBatch,
     admission: Admission,
 ) -> Outcome<Option<IndependentRevaluationBatch>> {

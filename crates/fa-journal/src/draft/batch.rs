@@ -381,7 +381,9 @@ pub async fn plan_batch_into_draft<V: asupersync::fs::Vfs + Clone>(
         {
             return Ok(Err(refusal.at("member", index)));
         }
-        if !crate::batch::batchable(intent.proposal().class) {
+        if !crate::batch::batchable(intent.proposal().class)
+            && intent.proposal().class != EntryClass::REVALUATION
+        {
             return Ok(Err(usage(
                 format!("draft batch member {index} has a class that cannot join one promotion"),
                 "use the class's dedicated workflow; draft batches accept the same classes as PostBatch",
@@ -409,6 +411,11 @@ pub async fn plan_batch_into_draft<V: asupersync::fs::Vfs + Clone>(
         )? {
             return Ok(Err(refusal.at("member", index)));
         }
+    }
+    if let Err(refusal) =
+        crate::batch::independent_revaluation_batch(&batch, planning_admission(book, name))?
+    {
+        return Ok(Err(refusal));
     }
     // Container ownership and member history are read only after every batch
     // member's payload reach and ceilings have been admitted (FA-INV-10).
