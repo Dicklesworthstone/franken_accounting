@@ -335,7 +335,13 @@ impl ReconciliationMatch {
 
         let mut bank_net: i128 = 0;
         let mut expected_unit: Option<UnitId> = None;
+        let mut seen_bank_ids = BTreeSet::new();
         for id in &self.bank_line_ids {
+            if !seen_bank_ids.insert(*id) {
+                return Err(ReconciliationError::InvalidField(
+                    "duplicate bank_line_id in match",
+                ));
+            }
             let Some(line) = bank_lines_by_id.get(id) else {
                 return Err(ReconciliationError::InvalidField("unknown bank_line_id"));
             };
@@ -379,7 +385,13 @@ impl ReconciliationMatch {
         };
 
         let mut book_net: i128 = 0;
+        let mut seen_book_refs = BTreeSet::new();
         for reference in &self.book_entry_refs {
+            if !seen_book_refs.insert(*reference) {
+                return Err(ReconciliationError::InvalidField(
+                    "duplicate book_entry_ref in match",
+                ));
+            }
             book_net = book_net
                 .checked_add(committed_cash_delta(reference)?)
                 .ok_or(ReconciliationError::InvalidField("book_net overflow"))?;
@@ -993,6 +1005,57 @@ mod tests {
         assert_eq!(
             matched.validate(config.enforced_policy_epoch, &bank, &book),
             Err(ReconciliationError::InvalidField("residual cash entry"))
+        );
+    }
+
+    #[test]
+    fn match_validation_refuses_duplicate_bank_lines_or_book_entries() {
+        let config = config(true);
+        let bank_100 = line(0, 100, 20, "cash");
+        let bank_200 = line(1, 200, 20, "cash");
+        let bank_100_id = bank_100.oid().unwrap();
+        let bank_200_id = bank_200.oid().unwrap();
+        let bank = BTreeMap::from([(bank_100_id, bank_100.clone()), (bank_200_id, bank_200)]);
+        let book_100 = entry(0, 100, 20, "cash");
+        let book_200 = entry(1, 200, 20, "cash");
+        let book = BTreeMap::from([
+            (book_100.entry_ref, book_100.clone()),
+            (book_200.entry_ref, book_200.clone()),
+        ]);
+
+        let base = match_bank_lines(&[bank_100], &[], &config, VId(71))
+            .unwrap()
+            .pop()
+            .unwrap();
+
+        // Positive control: distinct 1-to-1 match validates cleanly.
+        let mut valid = base.clone();
+        valid.book_entry_refs = vec![book_100.entry_ref];
+        assert_eq!(
+            valid.validate(config.enforced_policy_epoch, &bank, &book),
+            valid.oid()
+        );
+
+        // Negative control 1: repeating one $100 bank line twice must never satisfy a $200 book entry.
+        let mut dup_bank = base.clone();
+        dup_bank.bank_line_ids = vec![bank_100_id, bank_100_id];
+        dup_bank.book_entry_refs = vec![book_200.entry_ref];
+        assert_eq!(
+            dup_bank.validate(config.enforced_policy_epoch, &bank, &book),
+            Err(ReconciliationError::InvalidField(
+                "duplicate bank_line_id in match"
+            ))
+        );
+
+        // Negative control 2: repeating one $100 book entry twice must never satisfy a $200 bank line.
+        let mut dup_book = base;
+        dup_book.bank_line_ids = vec![bank_200_id];
+        dup_book.book_entry_refs = vec![book_100.entry_ref, book_100.entry_ref];
+        assert_eq!(
+            dup_book.validate(config.enforced_policy_epoch, &bank, &book),
+            Err(ReconciliationError::InvalidField(
+                "duplicate book_entry_ref in match"
+            ))
         );
     }
 
