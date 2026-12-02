@@ -1947,6 +1947,24 @@ impl Book {
         )))
     }
 
+    /// The requested period's current version under direct transition authority.
+    /// A caller can bind its generated idempotency key to this version without
+    /// reading the rest of the fiscal calendar.
+    pub fn period_transition_version(
+        &self,
+        period_code: &str,
+        transition: PeriodTransition,
+        principal: VId,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<Option<CommitSeq>> {
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.query(&purposes, |db, book| {
+            Ok(fa_journal::period::period_transition_version(
+                db, &purposes, book, period_code, transition, principal, capability,
+            )?)
+        }))
+    }
+
     /// Plan a transition without committing: the book authenticates the
     /// sealed proposal, period basis and policy epoch. Approvers bind its
     /// `proposal_digest`; [`Book::transition_planned`] commits that same

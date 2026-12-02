@@ -1667,6 +1667,44 @@ fn admit_transition<V: asupersync::fs::Vfs + Clone>(
     Ok(Ok(calendar_period))
 }
 
+/// Read the selected period version for a transition's generated request key.
+/// Apply the same current authority and reach as the direct transition before
+/// reading the period row.
+pub fn period_transition_version<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    period_code: &str,
+    transition: PeriodTransition,
+    principal: VId,
+    capability: &Capability,
+) -> Outcome<Option<CommitSeq>> {
+    ctx.query()
+        .checkpoint()
+        .map_err(WriteTxnError::Interrupted)?;
+    if let Err(denial) = fa_policy::admit_direct_write(capability) {
+        return Ok(Err(policy::refusal(&denial)));
+    }
+    if let Err(refusal) =
+        admit_transition(db, book, period_code, transition, principal, capability)?
+    {
+        return Ok(Err(refusal));
+    }
+    let Some(row) = db.vertex(period_vid(&book.calendar.id, period_code))? else {
+        return Ok(Ok(None));
+    };
+    let period = crate::rows::PeriodRow::decode(&row)?;
+    if !row.labels.contains(&label::PERIOD)
+        || period.calendar_id != book.calendar.id
+        || period.code != period_code
+    {
+        return Err(KernelError::Corrupt(format!(
+            "period `{period_code}` identity"
+        )));
+    }
+    Ok(Ok(Some(period.created_at)))
+}
+
 /// Stage the production transition without publishing it. Its witnesses
 /// remain pinned while another prepared operation is allowed to commit;
 /// [`PreparedTransition::commit`] validates those original witnesses.

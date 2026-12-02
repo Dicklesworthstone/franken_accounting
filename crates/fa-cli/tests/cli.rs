@@ -375,8 +375,30 @@ fn a_reopened_period_can_soft_close_again_with_its_default_key() -> std::io::Res
     assert_eq!(text(checked_period, "refolded_state"), "SoftClosed");
     assert_eq!(int(checked_period, "transitions"), Some(4));
 
-    // The saved plan already carries its reviewed key. Retrying it after
-    // damage to a different period must not need to decode that period.
+    let other_open_period = "FY2026-P05";
+    ok(&["period", "open", other_open_period]);
+    let mut preview = prepare.to_vec();
+    preview.push("--dry-run");
+    let preview_key = |out: &str| {
+        assert_eq!(field(out, "event"), Some("period_plan"));
+        let report = doc(out);
+        assert_eq!(text(&report, "from"), "SoftClosed");
+        assert_eq!(text(&report, "to"), "Open");
+        let bytes = text(&report, "bytes");
+        assert_eq!(bytes.len() % 2, 0);
+        let plan_bytes: Vec<_> = (0..bytes.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&bytes[i..i + 2], 16).unwrap())
+            .collect();
+        fa_journal::TransitionPlan::decode(&plan_bytes)
+            .unwrap()
+            .idempotency_key
+    };
+    let current_key = preview_key(&ok(&preview));
+    assert_ne!(current_key, original_plan.idempotency_key);
+
+    // A malformed row outside both transitions' reach still breaks the
+    // inventory, but must not prevent a preview, saved retry or new close.
     let runtime = RuntimeBuilder::new().build().unwrap();
     let root = runtime.request_cx_with_budget(Budget::INFINITE);
     let cx = PurposeContexts::narrow_runtime_root(&root);
@@ -397,6 +419,7 @@ fn a_reopened_period_can_soft_close_again_with_its_default_key() -> std::io::Res
     drop(db);
     let (exit, out, err) = fa(Some(&book), &["period", "list", "--json"]);
     assert_eq!(exit, 5, "{out}\n{err}");
+    assert_eq!(preview_key(&ok(&preview)), current_key);
     let retry_after_damage = ok(&reopen);
     assert_eq!(field(&retry_after_damage, "event"), Some("recorded"));
     assert_eq!(
@@ -409,6 +432,14 @@ fn a_reopened_period_can_soft_close_again_with_its_default_key() -> std::io::Res
     );
     let handle = Book::open_dir(&book, keys, Entropy::deterministic(95)).unwrap();
     assert_eq!(handle.head().unwrap(), damaged_at);
+    drop(handle);
+    let direct = ok(&["period", "soft-close", other_open_period]);
+    assert_eq!(field(&direct, "event"), Some("period_transitioned"));
+    assert_eq!(text(&doc(&direct), "to"), "SoftClosed");
+    assert_eq!(
+        int(&doc(&direct), "recorded_at"),
+        Some(i128::from(damaged_at.0) + 1)
+    );
     Ok(())
 }
 

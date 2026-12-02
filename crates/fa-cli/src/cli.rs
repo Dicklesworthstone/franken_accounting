@@ -5905,6 +5905,7 @@ fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             // Class admission must precede that observation too.
             fa_policy::require_class(&capability, Some(EntryClass::PERIOD_CONTROL))
                 .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            let bound_preview = ctx.authority().is_some() && period_plan_only("period", args);
             let mut book = ctx.books.open(args)?;
             let transition_key = |book: &Book| -> Result<Vec<u8>, Fail> {
                 if let Some(key) = args.flag("--key") {
@@ -5913,11 +5914,14 @@ fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 // The visible period row's version starts at its state
                 // transition. Reopening can return to the same state name,
                 // while unrelated approvals do not change this version.
-                let version = book
-                    .periods()?
-                    .into_iter()
-                    .find(|p| &p.code == code)
-                    .map_or(0, |p| p.created_at.0);
+                let version = if bound_preview {
+                    book.read_scope(who, &capability)??
+                        .period_at(code, None)??
+                        .map(|period| period.created_at)
+                } else {
+                    book.period_transition_version(code, transition, who, &capability)??
+                }
+                .map_or(0, |seq| seq.0);
                 let digest = fa_model::domain_digest(
                     b"fa:period-transition-key:v1",
                     &[code.as_bytes(), t.as_bytes(), &version.to_le_bytes()],
