@@ -1462,15 +1462,21 @@ pub fn validate_calculation_linkbase_detailed(
                     let negative = (child_mantissa < 0) != (arc.weight < 0);
                     let mag = fa_money::wide::U256::from_u128(child_mantissa.unsigned_abs());
                     if negative {
-                        sum_neg = sum_neg.checked_add(mag).ok_or_else(|| FormatError::Overflow {
-                            format: "xbrl_gl_instance_v1",
-                            detail: "calculation child summation overflow".to_owned(),
-                        })?;
+                        sum_neg =
+                            sum_neg
+                                .checked_add(mag)
+                                .ok_or_else(|| FormatError::Overflow {
+                                    format: "xbrl_gl_instance_v1",
+                                    detail: "calculation child summation overflow".to_owned(),
+                                })?;
                     } else {
-                        sum_pos = sum_pos.checked_add(mag).ok_or_else(|| FormatError::Overflow {
-                            format: "xbrl_gl_instance_v1",
-                            detail: "calculation child summation overflow".to_owned(),
-                        })?;
+                        sum_pos =
+                            sum_pos
+                                .checked_add(mag)
+                                .ok_or_else(|| FormatError::Overflow {
+                                    format: "xbrl_gl_instance_v1",
+                                    detail: "calculation child summation overflow".to_owned(),
+                                })?;
                     }
                 }
             }
@@ -1808,6 +1814,41 @@ fn write_format_journal_xbrl_profile(
             &journal.assertions,
         ))?;
     let unit_catalog = UnitCatalog::embedded()?;
+    // Statement rendering takes its decimal scale from this catalog. Check
+    // the journal's source definitions before treating its mantissas as facts.
+    let check_unit = |code: &str, unit: Option<UnitId>, scale: u8| {
+        let (registered, registered_scale) =
+            unit_catalog
+                .lookup_code(code)
+                .ok_or_else(|| FormatError::UnknownUnit {
+                    format: "xbrl_gl_instance_v1",
+                    unit: code.to_owned(),
+                })?;
+        if scale != registered_scale || unit.is_some_and(|id| id != registered) {
+            return Err(FormatError::Parse {
+                format: "xbrl_gl_instance_v1",
+                detail: format!(
+                    "journal unit {code:?} carries {unit:?} at scale {scale}, expected {registered} at scale {registered_scale}"
+                ),
+            });
+        }
+        Ok(registered)
+    };
+    let base_unit = check_unit(
+        &journal.coordinate.base_unit_code,
+        None,
+        journal.coordinate.base_unit_scale,
+    )?;
+    for leg in journal.entries.iter().flat_map(|entry| &entry.legs) {
+        check_unit(&leg.unit_code, Some(leg.amount.unit), leg.unit_scale)?;
+    }
+    for assertion in &journal.assertions {
+        check_unit(
+            &assertion.unit_code,
+            Some(assertion.amount.unit),
+            assertion.unit_scale,
+        )?;
+    }
     let schema = XbrlTaxonomySchema::embedded_us_gaap_small_company()?;
     let role = if activity.is_some() {
         activity::INCOME_ROLE
@@ -1824,10 +1865,7 @@ fn write_format_journal_xbrl_profile(
     }
 
     let balances = journal.fold_balances()?;
-    let mut units_seen: BTreeSet<u32> = BTreeSet::new();
-    if let Some((base_uid, _)) = unit_catalog.lookup_code(&journal.coordinate.base_unit_code) {
-        units_seen.insert(base_uid.0);
-    }
+    let mut units_seen = BTreeSet::from([base_unit.0]);
 
     // Per unit, fold signed (Dr - Cr) balances by AccountType:
     // Asset: Dr - Cr; Liability: Cr - Dr; Equity: Cr - Dr; Revenue: Cr - Dr; Expense: Dr - Cr.
@@ -3054,6 +3092,50 @@ mod tests {
             wrong_type.fold_balances(),
             Err(FormatError::Parse { .. })
         ));
+    }
+
+    #[test]
+    fn xbrl_journal_writer_validates_native_unit_identity_and_scale() {
+        let units = UnitCatalog::embedded().unwrap();
+        let (eur, scale) = units.lookup_code("EUR").unwrap();
+        let (usd, _) = units.lookup_code("USD").unwrap();
+        let foreign = |unit, scale| {
+            let mut journal = equity_journal(false, 0);
+            for leg in journal.entries.iter_mut().flat_map(|entry| &mut entry.legs) {
+                leg.amount.unit = unit;
+                leg.unit_code = "EUR".into();
+                leg.unit_scale = scale;
+            }
+            let c = &journal.coordinate;
+            FormatJournal::new(
+                &c.book_name,
+                &c.base_unit_code,
+                c.base_unit_scale,
+                c.effective_through,
+                c.known_at_seq,
+                journal.accounts,
+                journal.entries,
+                journal.assertions,
+            )
+            .unwrap()
+        };
+        let valid = write_format_journal_xbrl_xml(&foreign(eur, scale)).unwrap();
+        verify_format_journal_xbrl_xml(&valid).unwrap();
+        let instance = read_xbrl_instance_xml(&valid).unwrap();
+        let assets = instance
+            .facts
+            .iter()
+            .find(|fact| fact.concept == "us-gaap:Assets" && fact.unit_code == "EUR")
+            .unwrap();
+        assert_eq!((assets.mantissa, assets.scale), (100_000, 2));
+
+        for journal in [foreign(eur, scale + 1), foreign(usd, scale)] {
+            assert!(matches!(
+                write_format_journal_xbrl_xml(&journal),
+                Err(FormatError::Parse { detail, .. })
+                    if detail.contains("journal unit \"EUR\"") && detail.contains("expected unit#")
+            ));
+        }
     }
 
     #[test]
