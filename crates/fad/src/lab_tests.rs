@@ -1942,3 +1942,227 @@ fn constant_time_token_comparison_and_stalled_writer_deadline() {
         bp_timings[0].ended
     );
 }
+
+#[test]
+fn accepted_stop_blocks_new_requests_and_ticks_while_flushing_reply() {
+    use asupersync::Budget;
+    use asupersync::lab::{AutoAdvanceTermination, LabRuntime};
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ScriptedStream {
+        pending_read: Vec<u8>,
+        read_pos: usize,
+        read_gate: Option<Arc<AtomicBool>>,
+        stall_writes: bool,
+    }
+
+    impl AsyncRead for ScriptedStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self
+                .read_gate
+                .as_ref()
+                .is_some_and(|gate| !gate.load(Ordering::SeqCst))
+            {
+                return Poll::Pending;
+            }
+            if self.read_pos < self.pending_read.len() {
+                let avail = &self.pending_read[self.read_pos..];
+                let n = avail.len().min(buf.remaining());
+                buf.put_slice(&avail[..n]);
+                self.read_pos += n;
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    impl AsyncWrite for ScriptedStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if self.stall_writes {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(buf.len()))
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            if self.stall_writes {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct QueueListener {
+        queue: std::sync::Mutex<VecDeque<(ScriptedStream, Option<Arc<AtomicBool>>)>>,
+    }
+
+    impl Listener for QueueListener {
+        type Stream = ScriptedStream;
+
+        fn poll_accept(
+            &self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<(Self::Stream, Option<PeerCred>)>> {
+            let mut guard = self.queue.lock().unwrap();
+            let ready = guard.front().is_some_and(|(_, gate)| {
+                gate.as_ref()
+                    .is_none_or(|gate| gate.load(Ordering::SeqCst))
+            });
+            if ready {
+                let (stream, _) = guard.pop_front().unwrap();
+                Poll::Ready(Ok((stream, None)))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    struct CountingTickService {
+        seen: Vec<Op>,
+        ticks: u64,
+        next_tick: Option<Time>,
+        stop_accepted: Arc<AtomicBool>,
+        timings: Vec<ConnectionTiming>,
+    }
+
+    impl Service for CountingTickService {
+        async fn handle(&mut self, _cx: &Cx, request: Request) -> (Response, Next) {
+            self.seen.push(request.op);
+            let next = if request.op == Op::Stop {
+                self.stop_accepted.store(true, Ordering::SeqCst);
+                Next::Stop
+            } else {
+                Next::Continue
+            };
+            (
+                Response {
+                    op: request.op,
+                    exit: 0,
+                    stdout: "ok".into(),
+                    stderr: String::new(),
+                },
+                next,
+            )
+        }
+
+        fn deadline(&self) -> Option<Time> {
+            self.next_tick
+        }
+
+        async fn tick(&mut self, _cx: &Cx) {
+            self.ticks += 1;
+            self.next_tick = None;
+        }
+
+        fn on_connection_closed(&mut self, timing: ConnectionTiming) {
+            self.timings.push(timing);
+        }
+    }
+
+    // Already-accepted peer 0 releases an Op::Run frame the moment Op::Stop is
+    // accepted; peer 1 submits Op::Stop and stalls while receiving its reply;
+    // peer 2 becomes ready on the listener after Op::Stop is accepted; and a
+    // service tick is due at t = 1 s (before peer 1's 5 s idle timeout). None
+    // of peer 0's frame, peer 2's connection, or the due tick may run after
+    // Op::Stop is accepted.
+    let stop_accepted = Arc::new(AtomicBool::new(false));
+    let already_open_stream = ScriptedStream {
+        pending_read: frame(&request(Op::Run, 10)),
+        read_pos: 0,
+        read_gate: Some(Arc::clone(&stop_accepted)),
+        stall_writes: false,
+    };
+    let stop_stream = ScriptedStream {
+        pending_read: frame(&request(Op::Stop, 1)),
+        read_pos: 0,
+        read_gate: None,
+        stall_writes: true,
+    };
+    let late_stream = ScriptedStream {
+        pending_read: frame(&request(Op::Run, 2)),
+        read_pos: 0,
+        read_gate: None,
+        stall_writes: false,
+    };
+    let listener = Arc::new(QueueListener {
+        queue: std::sync::Mutex::new(VecDeque::from([
+            (already_open_stream, None),
+            (stop_stream, None),
+            (late_stream, Some(Arc::clone(&stop_accepted))),
+        ])),
+    });
+    let listener_check = Arc::clone(&listener);
+    let stop_flag = Arc::clone(&stop_accepted);
+
+    let mut lab = LabRuntime::new(LabConfig::new(79).with_auto_advance());
+    let root = lab.state.create_root_region(Budget::INFINITE);
+    let (task, mut handle) = lab
+        .state
+        .create_task(root, Budget::INFINITE, async move {
+            let cx = Cx::current().expect("lab cx");
+            let limits = Limits {
+                protocol: 1,
+                max_frame_bytes: MAX,
+                idle: Some(Duration::from_secs(5)),
+            };
+            let mut service = CountingTickService {
+                seen: Vec::new(),
+                ticks: 0,
+                next_tick: Some(Time::from_nanos(1_000_000_000)),
+                stop_accepted: stop_flag,
+                timings: Vec::new(),
+            };
+            serve_with(&cx, &*listener, limits, Path::new(BOOK), &mut service)
+                .await
+                .expect("serve_with");
+            (service.seen, service.ticks, service.timings)
+        })
+        .unwrap();
+    {
+        let mut sched = lab.scheduler.lock();
+        sched.schedule(task, Budget::INFINITE.priority);
+    }
+    let advanced = lab.run_with_auto_advance();
+    assert!(
+        matches!(advanced.termination, AutoAdvanceTermination::Quiescent),
+        "{advanced:?}"
+    );
+    let (seen, ticks, timings) = handle.try_join().unwrap().expect("server task");
+    assert_eq!(
+        seen,
+        vec![Op::Stop],
+        "no open or newly queued peer request may execute after stop is accepted"
+    );
+    assert_eq!(
+        ticks, 0,
+        "no automatic tick may fire after stop is accepted"
+    );
+    assert_eq!(
+        listener_check.queue.lock().unwrap().len(),
+        1,
+        "late peer must never be accepted after stop is accepted"
+    );
+    assert_eq!(timings.len(), 2);
+    assert!(timings.iter().any(|t| t.ended == Ended::Idle && t.requests == 1));
+    assert!(timings.iter().any(|t| t.ended == Ended::Closed && t.requests == 0));
+}

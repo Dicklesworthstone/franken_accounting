@@ -1455,6 +1455,7 @@ async fn serve_with<L: Listener, H: Service>(
     let mut next_conn_id: u64 = 0;
     let mut rr_cursor: usize = 0;
     let mut accept_first = true;
+    let mut stopping = false;
 
     loop {
         if let Err(e) = cx.checkpoint() {
@@ -1472,8 +1473,9 @@ async fn serve_with<L: Listener, H: Service>(
             return Ok(());
         }
 
-        let mut next_deadline = service.deadline();
-        if let Some(interval_ns) = service.poll_interval_ns()
+        let mut next_deadline = if stopping { None } else { service.deadline() };
+        if !stopping
+            && let Some(interval_ns) = service.poll_interval_ns()
             && let Ok(timer) = clock::timer(cx)
             && let Ok(poll_at) = clock::deadline_after(timer.now(), interval_ns)
         {
@@ -1483,6 +1485,17 @@ async fn serve_with<L: Listener, H: Service>(
             });
         }
         for conn in &connections {
+            if stopping
+                && !matches!(
+                    conn.phase,
+                    Phase::Writing {
+                        after: AfterWrite::Close(Ended::Stop),
+                        ..
+                    }
+                )
+            {
+                continue;
+            }
             if let Some(d) = conn.deadline() {
                 next_deadline = Some(match next_deadline {
                     Some(cur) => cur.min(d),
@@ -1507,7 +1520,7 @@ async fn serve_with<L: Listener, H: Service>(
             Conn(usize, ConnStep),
         }
 
-        let can_accept = connections.len() < MAX_DAEMON_CONNECTIONS;
+        let can_accept = !stopping && connections.len() < MAX_DAEMON_CONNECTIONS;
         let cursor = if connections.is_empty() {
             0
         } else {
@@ -1537,6 +1550,17 @@ async fn serve_with<L: Listener, H: Service>(
                     && let Ok(clock_now) = clock::timer(cx).map(|t| t.now())
                 {
                     for (idx, conn) in connections.iter_mut().enumerate() {
+                        if stopping
+                            && !matches!(
+                                conn.phase,
+                                Phase::Writing {
+                                    after: AfterWrite::Close(Ended::Stop),
+                                    ..
+                                }
+                            )
+                        {
+                            continue;
+                        }
                         if conn.deadline().is_some_and(|at| clock_now >= at)
                             && let Poll::Ready(step) = conn.poll_step(task, limits.max_frame_bytes)
                         {
@@ -1560,6 +1584,17 @@ async fn serve_with<L: Listener, H: Service>(
             let len = connections.len();
             for offset in 0..len {
                 let idx = (cursor + offset) % len;
+                if stopping
+                    && !matches!(
+                        connections[idx].phase,
+                        Phase::Writing {
+                            after: AfterWrite::Close(Ended::Stop),
+                            ..
+                        }
+                    )
+                {
+                    continue;
+                }
                 if let Poll::Ready(step) = connections[idx].poll_step(task, limits.max_frame_bytes)
                 {
                     return Poll::Ready(Ok(Ready::Conn(idx, step)));
@@ -1602,15 +1637,20 @@ async fn serve_with<L: Listener, H: Service>(
                 let mut i = 0;
                 let mut stop_after_idle = false;
                 while i < connections.len() {
+                    let is_stop_writer = matches!(
+                        connections[i].phase,
+                        Phase::Writing {
+                            after: AfterWrite::Close(Ended::Stop),
+                            ..
+                        }
+                    );
+                    if stopping && !is_stop_writer {
+                        i += 1;
+                        continue;
+                    }
                     if connections[i].deadline().is_some_and(|at| now >= at) {
                         let expired = connections.remove(i);
-                        if matches!(
-                            expired.phase,
-                            Phase::Writing {
-                                after: AfterWrite::Close(Ended::Stop),
-                                ..
-                            }
-                        ) {
+                        if is_stop_writer {
                             stop_after_idle = true;
                         }
                         finish_connection(cx, expired, Ended::Idle, service);
@@ -1624,7 +1664,7 @@ async fn serve_with<L: Listener, H: Service>(
                     }
                     return Ok(());
                 }
-                if service.deadline().is_some_and(|at| now >= at) {
+                if !stopping && service.deadline().is_some_and(|at| now >= at) {
                     service.tick(cx).await;
                 }
             }
@@ -1786,6 +1826,10 @@ async fn serve_with<L: Listener, H: Service>(
                                 }
                                 return Ok(());
                             }
+                        } else if next == Next::Stop {
+                            // Once stop is accepted, no new connections, peer requests,
+                            // or automatic ticks may run while the stop reply flushes.
+                            stopping = true;
                         }
                     }
                     ConnStep::WriteDone => match Phase::new_reading(cx, limits.idle) {
