@@ -1,0 +1,234 @@
+# limits.toml — the per-kind maximum sizes every decoder enforces before it
+# allocates (plan Appendix A encoding laws; §4.2 `max_entry_bytes`). Raising a
+# limit is an additive-minor change; lowering one is breaking-major.
+#
+# Consumer: fa-model decoders (compiled constants cross-checked by the
+# `code_limits_match_registry` test), fa-journal refusals that cite the bound.
+# Gate: a name here with no constant in fa-model, or vice versa, fails CI.
+
+schema_version = 1
+
+# Stock cells bound every nonnegative period/entity/dimension subset. This
+# does not bound arbitrary report totals across different accounts. Decimal
+# text preserves i128::MAX without relying on a TOML i64 extension.
+[[register_capacity]]
+max_register_mantissa = "170141183460469231731687303715884105727"
+domain = "account-unit-stock-gross-posted-and-unresolved-pending-native-and-functional"
+
+[[limit]]
+name = "max_entry_bytes"
+value = 8388608
+[[limit]]
+name = "object_chunk_bytes"
+value = 4096
+[[limit]]
+name = "max_legs_per_entry"
+value = 4096
+[[limit]]
+name = "max_description_bytes"
+value = 1024
+[[limit]]
+name = "max_memo_bytes"
+value = 512
+[[limit]]
+name = "max_idempotency_key_bytes"
+value = 64
+[[limit]]
+name = "max_system_bytes"
+value = 64
+[[limit]]
+name = "max_external_id_bytes"
+value = 256
+[[limit]]
+name = "max_external_ids"
+value = 256
+[[limit]]
+name = "max_tag_key_bytes"
+value = 64
+[[limit]]
+name = "max_tag_text_bytes"
+value = 256
+[[limit]]
+name = "max_tag_bytes_value"
+value = 1024
+[[limit]]
+name = "max_tags"
+value = 32
+[[limit]]
+name = "max_tags_bytes"
+value = 4096
+[[limit]]
+name = "max_period_ref_bytes"
+value = 32
+[[limit]]
+name = "max_evidence_per_entry"
+value = 1024
+[[limit]]
+name = "max_supersession_per_entry"
+value = 1024
+[[limit]]
+name = "max_settles_per_leg"
+value = 1024
+[[limit]]
+name = "max_dimensions_per_leg"
+value = 64
+[[limit]]
+name = "max_rate_docs"
+value = 64
+[[limit]]
+name = "max_approvals"
+value = 256
+[[limit]]
+name = "max_proof_refs"
+value = 256
+[[limit]]
+name = "max_field_digests"
+value = 4096
+[[limit]]
+name = "max_schema_change_bytes"
+value = 1048576
+[[limit]]
+name = "max_extensions"
+value = 64
+[[limit]]
+name = "max_extension_bytes"
+value = 65536
+# Entries one batch may commit in one substrate transaction (plan §5.6, §5.4:
+# an expiry-sweep batch is bounded by it). TigerBeetle's batch maximum (1 MiB
+# message, 128-byte transfers).
+[[limit]]
+name = "max_batch_entries"
+value = 8190
+# Maximum canonical `LogicalDeltaTemplate` byte size of one substrate
+# transaction (fa-gbkc): derived from `fgdb-chronicle` V1 capsule ceiling
+# (`MAX_PROTECTED_LEN_V1 = 56,403 * 256 = 14,439,168` bytes) minus the 16-byte
+# `XChaCha20Poly1305V1` authentication tag at pinned rev `b323bd1`.
+[[limit]]
+name = "max_batch_template_bytes"
+value = 14439152
+[[limit]]
+name = "max_intake_text_bytes"
+value = 256
+[[limit]]
+name = "max_import_documents"
+value = 1024
+[[limit]]
+name = "max_legal_hold_subjects"
+value = 1024
+[[limit]]
+name = "max_active_legal_holds"
+value = 1024
+# Upper bound on a TimeEvidence observed_utc_ns (i64::MAX, ~2262-04-11 UTC)
+# and the maximum forward jump from the last corroborated tick before an
+# uncorroborated observation is forced to monotonic_ok = false (366 days).
+[[limit]]
+name = "max_tick_utc_ns"
+value = 9223372036854775807
+[[limit]]
+name = "max_clock_skew_ns"
+value = 31622400000000000
+# Maximum concurrent fad client connections served at once (fa-een).
+[[limit]]
+name = "max_daemon_connections"
+value = 64
+
+# Journaled capability issuances from a holder to its embedded/launch root.
+# This bounds admission's point reads, not how far revocation propagates:
+# an incomplete chain is refused, and issuance cannot extend one past the cap.
+[[limit]]
+name = "max_issuance_lineage"
+value = 16
+
+# Retained predecessor statements walked by one continuity verification.
+[[limit]]
+name = "max_bank_predecessor_depth"
+value = 4096
+
+# Explicit original cash legs in an adjusted bank reconciliation. The count
+# bounds every decoder; native inline publication also obeys the byte cap below.
+[[limit]]
+name = "max_bank_outstanding_items"
+value = 1024
+# Complete newly published tag-11 Attestation payload, including its trailer.
+# The 12 KiB inline-object profile leaves room below the 16 KiB substrate vertex
+# row for memcomparable encoding, properties and mirrors. Legacy tag-3 admission
+# and wire decoder bounds are unchanged. Neither bound permits truncating a list.
+[[limit]]
+name = "max_bank_reconciliation_payload_bytes"
+value = 12288
+
+# Complete native-period snapshots. Each cell carries exact posted/pending
+# amounts. New postings remain bounded by max_batch_entries unresolved holds
+# in each period. Posting admission counts the final atomic state across all
+# accounts, after resolutions (including cross-period releases). Retained over-cap periods may
+# still accept releases and other publications that do not increase that count.
+# The byte limit is independent of the distinct-key limit and does not waive
+# the native transaction's own capsule/row admission limits.
+[[limit]]
+name = "max_register_checkpoint_bytes"
+value = 8388608
+[[limit]]
+name = "max_register_checkpoint_cells"
+value = 100000
+# Decode/storage ceiling only: floor(max_register_checkpoint_bytes / 56).
+# Complete retained states may exceed the live posting limit while recovering
+# legacy history. Their headers, hold records and both cell columns must still
+# fit the same complete byte bound; this count alone promises no capacity and
+# does not change posting admission.
+[[limit]]
+name = "max_register_checkpoint_pending_holds"
+value = 149796
+
+# A complete custom layout plus one bounded activation review envelope.
+[[limit]]
+name = "max_statement_definition_bytes"
+value = 65536
+[[limit]]
+name = "max_statement_definition_plan_bytes"
+value = 66880
+
+# Complete reusable cash classification and its immutable activation review.
+[[limit]]
+name = "max_cash_flow_policy_definition_bytes"
+value = 65536
+[[limit]]
+name = "max_cash_flow_policy_plan_bytes"
+value = 66880
+
+# Actual earnings/reserve buckets split along ownership links by one group
+# report, across stock and period-activity attribution. Count includes inherited
+# and zero-cancelled buckets; a partial result never substitutes for refusal.
+[[limit]]
+name = "max_consolidation_nci_attribution_cells"
+value = 2000000
+
+# The canonical immutable close graph. Encoded Entry and native transaction
+# bounds apply independently to the graph and its completion publications.
+[[limit]]
+name = "max_close_run_tasks"
+value = 16
+[[limit]]
+name = "max_close_run_text_bytes"
+value = 128
+[[limit]]
+name = "max_close_run_bytes"
+value = 12288
+
+# graph.kiting v1 registry epoch begins here; preserve the preceding raw closure.
+# Complete exact active bank-transfer population admitted before cycle search.
+# A paired transfer contains two original statement lines and original legs.
+[[limit]]
+name = "max_kiting_transfers"
+value = 100000
+# Complete simple-cycle census, never a successful truncated prefix.
+[[limit]]
+name = "max_kiting_findings"
+value = 10000
+# Sum of canonical Finding bytes, independent of the result-count ceiling.
+[[limit]]
+name = "max_kiting_finding_bytes"
+value = 16777216
+# Original statement instrument identity, checked before sorting the network.
+[[limit]]
+name = "max_kiting_instrument_bytes"
+value = 256

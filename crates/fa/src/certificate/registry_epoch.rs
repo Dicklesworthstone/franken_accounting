@@ -1212,6 +1212,7 @@ mod tests {
                 .unwrap()
                 .1;
             assert!(limits.ends_with("name = \"max_close_run_bytes\"\nvalue = 12288\n"));
+            assert!(limits.contains("name = \"max_close_run_tasks\"\nvalue = 16\n"));
             assert!(!limits.contains("max_kiting_transfers"));
             let changed_limits = limits.replacen(
                 "name = \"max_legs_per_entry\"\nvalue = 4096",

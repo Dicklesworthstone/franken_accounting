@@ -13,7 +13,7 @@ entry_class = "CloseControl"
 control_kind = "close_transition"
 extension_tag = 40
 entry_schema_minor = 8
-max_tasks = 16
+max_tasks = 128
 max_text_bytes = 128
 max_body_bytes = 12288
 run_fields = ["version:u16=1", "book_id:bytes16", "name:string", "period:string", "owner:u128", "tasks:list<CloseTask>"]

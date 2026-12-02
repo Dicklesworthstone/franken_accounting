@@ -939,7 +939,13 @@ const LEGACY_REPORT_REGISTRIES: &[(&str, &str)] = &[
         "entry_classes",
         include_str!("../../../registries/entry_classes.toml"),
     ),
-    ("limits", include_str!("../../../registries/limits.toml")),
+    // Raw v1 and canonical v2 report certificates committed this entire
+    // document before report-specific registry profiles were introduced.
+    // New close-run admission limits do not change those historical folds.
+    (
+        "limits",
+        include_str!("certificate/legacy_report_limits.toml"),
+    ),
     (
         "rounding_laws",
         include_str!("../../../registries/rounding_laws.toml"),
