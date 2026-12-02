@@ -1215,6 +1215,7 @@ fn assemble_inner(
             budget = budget.saturating_add(36).saturating_add(payload.len());
         }
     }
+    let mut needed = BTreeSet::new();
     let mut ordered = Vec::new();
     let mut supplied = BTreeSet::new();
     for (index, leaf) in journal.leaves.iter().enumerate() {
@@ -1231,6 +1232,18 @@ fn assemble_inner(
             continue;
         }
         let entry = Entry::decode(&leaf.payload)?;
+        if let EntryOrigin::Migration { run_ref, .. } = &entry.proposal.origin {
+            if entry.proposal.class != EntryClass::MIGRATION || entry.proposal.control.is_some() {
+                return Ok(Err(refused(
+                    "a migration chunk has inconsistent class or control metadata",
+                )));
+            }
+            needed.insert(*run_ref);
+        } else if entry.proposal.class == EntryClass::MIGRATION {
+            return Ok(Err(refused(
+                "a migration entry lacks a migration origin",
+            )));
+        }
         if entry.proposal.class == EntryClass::MIGRATION_CONTROL
             && let Some(ControlPayload::MigrationControl {
                 run_ref,
@@ -1262,9 +1275,12 @@ fn assemble_inner(
             ordered.push((index as u64, bytes));
         }
     }
-    if supplied.len() != bodies.len() || budget > MAX_REPORT_BUNDLE_BYTES {
+    if !needed.is_subset(&supplied)
+        || supplied.len() != bodies.len()
+        || budget > MAX_REPORT_BUNDLE_BYTES
+    {
         return Ok(Err(refused(
-            "the migration closure is unmatched or exceeds 64 MiB",
+            "the migration closure is incomplete, unmatched, or exceeds 64 MiB",
         )));
     }
     let source_witnesses = match crate::migration_balance::source_witnesses(
@@ -1289,6 +1305,13 @@ fn assemble_inner(
             "the complete source-bound report closure exceeds 64 MiB",
         )));
     }
+    let mut leaf_records = Vec::with_capacity(journal.leaves.len());
+    for leaf in &journal.leaves {
+        let len = u32::try_from(leaf.proposal_len).map_err(|_| {
+            fa_journal::KernelError::Corrupt("leaf proposal length exceeds u32".into())
+        })?;
+        leaf_records.push((len, leaf.payload.as_slice()));
+    }
     let mut w = Writer::with_capacity(budget);
     w.bytes(REPORT_BUNDLE_FORMAT)
         .u16(major)
@@ -1296,9 +1319,8 @@ fn assemble_inner(
         .bytes(certificate)
         .bytes(&checkpoint.bytes)
         .bytes(&prefix)
-        .list(&journal.leaves, |w, leaf| {
-            w.u32(u32::try_from(leaf.proposal_len).unwrap_or(u32::MAX))
-                .bytes(&leaf.payload);
+        .list(&leaf_records, |w, (len, payload)| {
+            w.u32(*len).bytes(payload);
         })
         .list(&ordered, |w, (index, bytes)| {
             w.u64(*index).bytes(bytes);
@@ -2609,5 +2631,228 @@ mod format_tests {
             b"fa:report-certificate:v1",
             b"fa:report-certificate:v1"
         ));
+    }
+
+    #[test]
+    fn assemble_requires_run_bodies_for_all_migration_chunks_at_or_before_known_at() {
+        use std::collections::BTreeMap;
+
+        use crate::checkpoint::{
+            CheckpointBody, TransparencyCheckpoint, checkpoint_oid, checkpoint_vid,
+        };
+        use crate::sign::SigningKey;
+        use fa_journal::migration::{RunBody, RunMode};
+        use fa_model::{EntryPayload, Erasable, Id128, LegPayload, SealKey};
+        use fa_money::{Amount, Side, UnitId};
+        use fa_time::DateDay;
+        use fgdb_types::VId;
+
+        let book = Id128([0x41; 16]);
+        let signer = SigningKey::from_seed(&[0x55; 32]);
+        let body = RunBody {
+            book_id: book,
+            run_key: "run-1".into(),
+            source_system: "legacy".into(),
+            mode: RunMode::OpeningOnly,
+            trial_balance: Oid([0x77; 32]),
+            opening_date: DateDay(20_000),
+            lines: Vec::new(),
+            periods: Vec::new(),
+            detail_base: Vec::new(),
+            sole_opening_source: false,
+        };
+        let run_ref = body.vid();
+        let body_digest = body.digest().unwrap();
+
+        let open_entry = EntryPayload {
+            schema_minor: fa_model::entry::EXTENSIONS_MINOR,
+            book_id: book,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::MIGRATION_CONTROL,
+            effective_date: DateDay(20_000),
+            document_date: None,
+            description: Erasable::seal(
+                &"open run".to_string(),
+                None,
+                &SealKey([0x42; 32]),
+                [1; 32],
+                [2; 24],
+            ),
+            effective_period: None,
+            legs: Vec::new(),
+            control: Some(ControlPayload::MigrationControl {
+                run_ref,
+                kind: migration_kind::OPEN,
+                tie_out_digest: body_digest,
+            }),
+            unit_totals: Vec::new(),
+            base_totals: None,
+            idempotency_key: b"open-1".to_vec(),
+            origin: EntryOrigin::Control {
+                control_kind: ControlKind::MIGRATION_RUN,
+                spec_body_digest: body_digest,
+            },
+            principal_ref: VId(7),
+            session_ref: None,
+            evidence: Vec::new(),
+            supersession: Vec::new(),
+            pending: None,
+            external_ids: Vec::new(),
+            tags: Vec::new(),
+            extensions: Vec::new(),
+        }
+        .seal(Vec::new(), None)
+        .unwrap();
+
+        let legs = vec![
+            LegPayload::simple(Side::Debit, VId(10), Amount::new(UnitId(1), 500)),
+            LegPayload::simple(Side::Credit, VId(20), Amount::new(UnitId(1), 500)),
+        ];
+        let chunk_entry = EntryPayload {
+            schema_minor: fa_model::entry::EXTENSIONS_MINOR,
+            book_id: book,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::MIGRATION,
+            effective_date: DateDay(20_000),
+            document_date: None,
+            description: Erasable::seal(
+                &"migration chunk".to_string(),
+                None,
+                &SealKey([0x42; 32]),
+                [3; 32],
+                [4; 24],
+            ),
+            effective_period: None,
+            unit_totals: EntryPayload::fold_unit_totals(&legs).unwrap(),
+            legs,
+            control: None,
+            base_totals: None,
+            idempotency_key: b"chunk-1".to_vec(),
+            origin: EntryOrigin::Migration {
+                run_ref,
+                source_system: "legacy".into(),
+                source_id: Erasable::seal(
+                    &"legacy-1".to_string(),
+                    None,
+                    &SealKey([0x42; 32]),
+                    [5; 32],
+                    [6; 24],
+                ),
+                source_recorded_at_ns: None,
+                source_entered_by: None,
+                source_approved_by: None,
+                batch_oid: Oid([0x66; 32]),
+            },
+            principal_ref: VId(7),
+            session_ref: None,
+            evidence: Vec::new(),
+            supersession: Vec::new(),
+            pending: None,
+            external_ids: Vec::new(),
+            tags: Vec::new(),
+            extensions: Vec::new(),
+        }
+        .seal(Vec::new(), None)
+        .unwrap();
+
+        let journal = Journal::from_records(
+            book,
+            CommitSeq(3),
+            vec![
+                (VId(1), open_entry, CommitSeq(2)),
+                (VId(2), chunk_entry.clone(), CommitSeq(3)),
+            ],
+        )
+        .unwrap();
+        let cp = TransparencyCheckpoint::sign(
+            CheckpointBody {
+                statement: journal.statement(),
+                state_oid: Oid([0x11; 32]),
+                scope_index_root: [0x22; 32],
+                substrate_chain_commitment: [0x33; 32],
+                witness_policy_oid: None,
+                time_evidence_oid: None,
+            },
+            &[&signer],
+        )
+        .unwrap();
+        let cp_bytes = cp.canonical_bytes().unwrap();
+        let stored = StoredCheckpoint {
+            oid: checkpoint_oid(&cp_bytes),
+            vid: checkpoint_vid(&cp.body.state_oid),
+            checkpoint: cp,
+            bytes: cp_bytes,
+        };
+        let mut cert_w = Writer::new();
+        cert_w
+            .fixed(b"fa:report-certificate:v1")
+            .str("fa-fold-over-prefix")
+            .str("embedded-owner")
+            .str("fa:trial-balance:v1")
+            .fixed(&book.0)
+            .fixed(&Id128::TRUNK.0)
+            .u64(3)
+            .u8(1)
+            .i32(20_000);
+        let cert_bytes = cert_w.finish().unwrap();
+
+        // Negative control: omitting the RunBody for a migration chunk at <= known_at MUST be refused.
+        let empty: BTreeMap<VId, RunBody> = BTreeMap::new();
+        let refusal = assemble(&journal, &stored, &cert_bytes, CommitSeq(3), &empty)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refusal.code, code::SCOPE_UNSUPPORTED);
+        assert!(refusal.message.contains("incomplete"), "{refusal:?}");
+
+        // Positive control 1: supplying the matching RunBody succeeds.
+        let mut supplied = BTreeMap::new();
+        supplied.insert(run_ref, body);
+        assert!(
+            assemble(&journal, &stored, &cert_bytes, CommitSeq(3), &supplied)
+                .unwrap()
+                .is_ok()
+        );
+
+        // Positive control 2: when the migration chunk commits strictly AFTER known_at,
+        // empty bodies are admitted for the earlier frontier.
+        assert!(
+            assemble(&journal, &stored, &cert_bytes, CommitSeq(2), &empty)
+                .unwrap()
+                .is_ok()
+        );
+
+        // Negative control 2: EntryOrigin::Migration paired with a non-MIGRATION class is refused.
+        let mut bad_proposal = chunk_entry.proposal;
+        bad_proposal.class = EntryClass::ORIGINAL;
+        let bad_entry = bad_proposal.seal(Vec::new(), None).unwrap();
+        let bad_journal = Journal::from_records(
+            book,
+            CommitSeq(3),
+            vec![(VId(2), bad_entry, CommitSeq(3))],
+        )
+        .unwrap();
+        let bad_cp = TransparencyCheckpoint::sign(
+            CheckpointBody {
+                statement: bad_journal.statement(),
+                state_oid: Oid([0x12; 32]),
+                scope_index_root: [0x22; 32],
+                substrate_chain_commitment: [0x33; 32],
+                witness_policy_oid: None,
+                time_evidence_oid: None,
+            },
+            &[&signer],
+        )
+        .unwrap();
+        let bad_cp_bytes = bad_cp.canonical_bytes().unwrap();
+        let bad_stored = StoredCheckpoint {
+            oid: checkpoint_oid(&bad_cp_bytes),
+            vid: checkpoint_vid(&bad_cp.body.state_oid),
+            checkpoint: bad_cp,
+            bytes: bad_cp_bytes,
+        };
+        let bad_refusal = assemble(&bad_journal, &bad_stored, &cert_bytes, CommitSeq(3), &empty)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(bad_refusal.code, code::SCOPE_UNSUPPORTED);
     }
 }

@@ -870,6 +870,7 @@ fn extend_carried_journal<V: asupersync::fs::Vfs + Clone>(
                             return Ok(None);
                         }
                         if (labels.contains(&label::ACCUMULATOR_STATE)
+                            || labels.contains(&label::TRANSPARENCY_CHECKPOINT)
                             || labels.contains(&label::ENTRY_FRAGMENT))
                             && !new_protected.insert(*vid)
                         {
@@ -877,6 +878,11 @@ fn extend_carried_journal<V: asupersync::fs::Vfs + Clone>(
                         }
                         if crate::journal::has_record_labels(labels) {
                             if !new_protected.insert(*vid) {
+                                return Ok(None);
+                            }
+                            if labels.contains(&label::ACCESS_EVENT)
+                                && labels.as_slice() != [label::ACCESS_EVENT]
+                            {
                                 return Ok(None);
                             }
                             let is_entry = labels.contains(&label::ENTRY);
@@ -901,6 +907,28 @@ fn extend_carried_journal<V: asupersync::fs::Vfs + Clone>(
                                 props: props.clone(),
                             };
                             if let Some(record) = Record::of_row_at(db, &created_row, through)? {
+                                let stored_payload = if is_entry {
+                                    fa_journal::entry_storage::payload_at(db, &created_row, through)
+                                } else {
+                                    bytes(
+                                        &created_row,
+                                        property::FA_PAYLOAD,
+                                        "carried record payload",
+                                    )
+                                };
+                                if stored_payload.ok().as_deref()
+                                    != Some(record.payload()?.as_slice())
+                                    || bytes(
+                                        &created_row,
+                                        property::FA_DIGEST,
+                                        "carried record digest",
+                                    )
+                                    .ok()
+                                    .as_deref()
+                                        != Some(record.record_digest()?.as_slice())
+                                {
+                                    return Ok(None);
+                                }
                                 new_records.push((*vid, record, seq));
                             }
                         }
@@ -1063,7 +1091,9 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
         let protected: BTreeSet<_> = rows
             .iter()
             .filter(|row| {
-                protected_record_row(row) || row.labels.contains(&label::ACCUMULATOR_STATE)
+                protected_record_row(row)
+                    || row.labels.contains(&label::ACCUMULATOR_STATE)
+                    || row.labels.contains(&label::TRANSPARENCY_CHECKPOINT)
             })
             .map(|row| row.vid)
             .collect();
@@ -2319,5 +2349,135 @@ mod tests {
         assert!(boundary_admitted(&state(Some(4)), Some(&bounded)));
         assert!(!boundary_admitted(&state(Some(5)), Some(&bounded)));
         assert!(!boundary_admitted(&state(None), Some(&bounded)));
+    }
+
+    #[test]
+    fn carried_checkpoint_rejects_new_record_with_corrupt_digest_mirror() {
+        let runtime = asupersync::runtime::RuntimeBuilder::new()
+            .build()
+            .expect("runtime");
+        let root = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        let ctx = PurposeContexts::narrow_runtime_root(&root);
+        let mut db = runtime
+            .block_on(Database::open_memory(
+                &ctx.commit(),
+                fgdb::DatabaseKeys::new(
+                    [0x51; 32],
+                    fgdb_types::ids::DatabaseSecurityNamespaceId([0x52; 32]),
+                    [0x53; 32],
+                ),
+            ))
+            .expect("db");
+        let units = fa_money::UnitRegistry::with_defaults();
+        let usd = units.lookup("USD").expect("USD");
+        let calendar = fa_time::FiscalCalendar::monthly("cal", 1, 1).expect("cal");
+        let book_id = Id128([0x54; 16]);
+        let spec = fa_journal::genesis::BookSpec {
+            book_id,
+            name: "Carried Digest Test".into(),
+            base_unit: usd,
+            calendar: calendar.clone(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        };
+        let symbols = fa_model::SymbolTable::compiled();
+        runtime
+            .block_on(fa_journal::create_book(
+                &mut db, &ctx, &spec, &units, &symbols,
+            ))
+            .expect("create_book");
+        let book = BookContext {
+            book_id,
+            calendar,
+            units,
+            seal_key: fa_model::SealKey([0x55; 32]),
+            symbols,
+        };
+        let signer = crate::sign::SigningKey::from_seed(&[0x56; 32]);
+        let mut memo = CarriedAccumulator::default();
+
+        // First checkpoint seeds the carried memo.
+        let (first, _) = runtime
+            .block_on(checkpoint_carried_counted(
+                &mut db, &ctx, &book, &signer, &mut memo,
+            ))
+            .expect("kernel");
+        first.expect("first checkpoint");
+
+        let plant_receipt = |db: &mut Database<fgdb::MemVfs>, vid: VId, doc: u8, bad_digest: bool| {
+            let event = fa_journal::custody::CustodyEvent {
+                book_id,
+                document_oid: Oid([doc; 32]),
+                index: 0,
+                prev_digest: [0; 32],
+                body: fa_journal::custody::CustodyBody::Receipt {
+                    source: fa_model::IntakeSource::Email {
+                        message_id: format!("msg-{doc}"),
+                    },
+                    received_by: VId(7),
+                    digest_at_receipt: [doc ^ 0xff; 32],
+                    run_ref: None,
+                },
+            };
+            let payload = event.canonical_bytes().expect("payload");
+            let digest = if bad_digest {
+                [0xde; 32]
+            } else {
+                event.digest().expect("digest")
+            };
+            let mut props = vec![
+                (
+                    property::FA_PAYLOAD,
+                    CanonicalScalar::bytes(payload).expect("payload scalar"),
+                ),
+                (
+                    property::FA_DIGEST,
+                    CanonicalScalar::bytes(digest.to_vec()).expect("digest scalar"),
+                ),
+                (
+                    property::BOOK_ID,
+                    CanonicalScalar::bytes(book_id.0.to_vec()).expect("book scalar"),
+                ),
+            ];
+            props.sort_by_key(|(k, _)| k.0);
+            let mut batch = WriteBatch::new(relation::DERIVED_FROM);
+            batch.create_vertex(vid, vec![label::IMPORT_RECEIPT], props);
+            runtime
+                .block_on(db.write(&ctx.commit(), batch))
+                .expect("write receipt");
+        };
+
+        // Positive control: a well-formed new receipt uses the carried fast path.
+        plant_receipt(&mut db, VId(201), 1, false);
+        let (second, work_ok) = runtime
+            .block_on(checkpoint_carried_counted(
+                &mut db, &ctx, &book, &signer, &mut memo,
+            ))
+            .expect("kernel");
+        let second = second.expect("second checkpoint");
+        assert_eq!(second.stored.state.leaf_count, 1);
+        assert_eq!(work_ok.journal_full_reads, 0);
+        assert_eq!(work_ok.shared_prefixes, 1);
+
+        // Negative control: a new receipt with a corrupted FA_DIGEST mirror must
+        // fall back to literal verification and be refused with ACCUMULATOR_DRIFT
+        // instead of publishing a corrupt checkpoint via the carried fast path.
+        plant_receipt(&mut db, VId(202), 2, true);
+        let (third, work_bad) = runtime
+            .block_on(checkpoint_carried_counted(
+                &mut db, &ctx, &book, &signer, &mut memo,
+            ))
+            .expect("kernel");
+        let refusal = third.expect_err("corrupt FA_DIGEST must be refused");
+        assert_eq!(refusal.code, code::ACCUMULATOR_DRIFT);
+        assert_eq!(refusal.exit, exit::VERIFICATION);
+        assert!(refusal.message.contains("rewritten or missing digest"));
+        assert!(work_bad.journal_full_reads > 0);
+        assert!(
+            verify_accumulator(&db, &ctx, &book, &signer)
+                .expect("verify")
+                .is_green()
+        );
     }
 }
