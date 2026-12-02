@@ -7548,6 +7548,7 @@ fn law_and_unit_listings_name_every_registered_law_and_unit() {
         ("allocation", "LargestRemainder"),
         ("proportional-post", "BalancedLargestRemainder"),
         ("fx", "SpotClose"),
+        ("commodity", "CommodityLotMark"),
     ] {
         assert!(
             rows.iter()
@@ -7560,6 +7561,7 @@ fn law_and_unit_listings_name_every_registered_law_and_unit() {
         families,
         [
             "allocation",
+            "commodity",
             "conversion",
             "fx",
             "lot",

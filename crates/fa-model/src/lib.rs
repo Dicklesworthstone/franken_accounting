@@ -29,6 +29,7 @@ pub mod canon;
 pub mod cash_flow_policy;
 pub mod close_run;
 pub mod closing;
+pub mod commodity;
 pub mod deposit;
 pub mod entry;
 pub mod erasable;

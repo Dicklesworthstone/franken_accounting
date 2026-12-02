@@ -103,6 +103,7 @@ const EXPECTED_REGISTRIES: &[&str] = &[
     "capability_caveats.toml",
     "checker_index.toml",
     "claims_lint.toml",
+    "commodity_laws.toml",
     "constitution.toml",
     "conversion_laws.toml",
     "document_stores.toml",

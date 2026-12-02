@@ -4,6 +4,7 @@
 //! source and retrieval metadata do not authenticate a provider or a clock.
 //! Monetary proposals always use the ordinary independently verifying kernel.
 
+mod commodity;
 mod settlement_differences;
 
 pub(crate) use settlement_differences::review as settlement_difference_review;
@@ -119,10 +120,12 @@ pub(crate) fn fx_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ["fx", "routes", "set"] => return crate::fx_revaluation::set_routes(ctx, args),
         ["fx", "routes", "show"] => return crate::fx_revaluation::show_routes(ctx, args),
         ["fx", "revalue"] => return crate::fx_revaluation::revalue(ctx, args),
+        ["fx", "commodity", "rate", "add"] => return commodity::add(ctx, args),
+        ["fx", "commodity", "remeasure"] => return commodity::remeasure(ctx, args),
         ["fx", "rate", "add"] => {}
         _ => {
             return Err(usage(
-                "FX operations are rate add, routes set, routes show and revalue",
+                "FX operations are rate add, routes set, routes show, revalue, commodity rate add and commodity remeasure",
                 RATE_USAGE,
             ));
         }

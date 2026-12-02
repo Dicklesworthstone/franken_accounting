@@ -97,6 +97,10 @@ fn frontier(book: &Path) -> Json {
 }
 
 fn setup(law: &str) -> std::io::Result<(PathBuf, PathBuf, String)> {
+    setup_in_unit(law, "SHARE")
+}
+
+fn setup_in_unit(law: &str, quantity_unit: &str) -> std::io::Result<(PathBuf, PathBuf, String)> {
     let dir = tmp("law-bound-lot-disposal")?;
     let book = dir.join("book");
     ok(
@@ -107,12 +111,13 @@ fn setup(law: &str) -> std::io::Result<(PathBuf, PathBuf, String)> {
     let chart = write(
         &dir,
         "chart.json",
-        r#"{"accounts":[
+        &r#"{"accounts":[
         {"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
         {"code":"1400","name":"Inventory","type":"Asset","unit":"any"},
         {"code":"1499","name":"Quantity offset","type":"Equity","unit":"SHARE"},
         {"code":"5100","name":"Cost of goods sold","type":"Expense","unit":"USD"}
-    ]}"#,
+    ]}"#
+        .replace("SHARE", quantity_unit),
     );
     ok(&book, "chart", &["chart", "import", &chart, "--json"]);
     ok(
@@ -154,8 +159,8 @@ fn setup(law: &str) -> std::io::Result<(PathBuf, PathBuf, String)> {
             &format!(
                 r#"{{
             "effective_date":"{date}","idempotency_key":"{key}","legs":[
-                {{"side":"debit","account":"1400","amount":"10.000000 SHARE"}},
-                {{"side":"credit","account":"1499","amount":"10.000000 SHARE"}},
+                {{"side":"debit","account":"1400","amount":"10.000000 {quantity_unit}"}},
+                {{"side":"credit","account":"1499","amount":"10.000000 {quantity_unit}"}},
                 {{"side":"debit","account":"1400","amount":"{cost} USD"}},
                 {{"side":"credit","account":"1000","amount":"{cost} USD"}}
             ]}}"#
@@ -175,6 +180,103 @@ fn setup(law: &str) -> std::io::Result<(PathBuf, PathBuf, String)> {
         );
     }
     Ok((dir, book, evidence))
+}
+
+#[test]
+fn commodity_quote_retries_and_marks_one_actual_lot_without_posting() -> std::io::Result<()> {
+    let (dir, book, _) = setup_in_unit("FIFO", "KG")?;
+    let lots = doc(&ok(
+        &book,
+        "lot selection",
+        &["gl", "lots", "--account", "1400", "--json"],
+    ));
+    let selected = arr(&lots, "lots")
+        .iter()
+        .find(|lot| text(lot, "original_cost") == "100.00 USD")
+        .unwrap();
+    let entry = text(selected, "entry");
+    let ordinal = int(selected, "qty_ordinal").unwrap();
+    let write_quote = |num: &str, den: &str, code: &str| {
+        write(
+            &dir,
+            "commodity-quote.json",
+            &format!(
+                r#"{{"account":"1400","acquisition":"{entry}","quantity_ordinal":{ordinal},"quantity_unit":"{code}","currency":"USD","rate_num":"{num}","rate_den":"{den}","as_of":"2026-03-31","retrieved_at_ns":1,"source":"March scrap settlement"}}"#
+            ),
+        )
+    };
+    let add = |path: &str| {
+        doc(&ok(
+            &book,
+            "price assertion",
+            &[
+                "fx",
+                "commodity",
+                "rate",
+                "add",
+                "--from-json",
+                path,
+                "--json",
+            ],
+        ))
+    };
+    let first = add(&write_quote("267", "20", "KG"));
+    let retry = add(&write_quote("534", "40", "KG"));
+    assert_eq!(first.get("oid"), retry.get("oid"));
+    assert_eq!(retry.get("already_recorded"), Some(&Json::Bool(true)));
+    let oid = format!("D:{}", text(&first, "oid"));
+    let before = frontier(&book);
+    let marked = doc(&ok(
+        &book,
+        "commodity mark",
+        &["fx", "commodity", "remeasure", "--rate", &oid, "--json"],
+    ));
+    assert_eq!(text(&marked, "law"), "CommodityLotMark");
+    assert_eq!(text(&marked, "open_quantity"), "10.000000 KG");
+    assert_eq!(text(&marked, "open_cost"), "100.00 USD");
+    assert_eq!(text(&marked, "market_value"), "133.50 USD");
+    assert_eq!(text(&marked, "difference_from_cost"), "33.50 USD");
+    assert_eq!(frontier(&book), before);
+    for (num, den, code) in [("1", "0", "KG"), ("1", "1", "USD")] {
+        let path = write_quote(num, den, code);
+        assert_ne!(
+            run(
+                &book,
+                "invalid rate",
+                &[
+                    "fx",
+                    "commodity",
+                    "rate",
+                    "add",
+                    "--from-json",
+                    &path,
+                    "--json"
+                ]
+            )
+            .0,
+            0
+        );
+    }
+    assert_eq!(frontier(&book), before);
+    let wrong = add(&write_quote("1", "1", "TONNE"));
+    let wrong_oid = format!("D:{}", text(&wrong, "oid"));
+    assert_ne!(
+        run(
+            &book,
+            "incompatible quantity",
+            &[
+                "fx",
+                "commodity",
+                "remeasure",
+                "--rate",
+                &wrong_oid,
+                "--json"
+            ]
+        )
+        .0,
+        0
+    );
+    Ok(())
 }
 
 #[test]
