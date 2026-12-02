@@ -864,7 +864,7 @@ const MORE_CASES: &[Case] = &[
             extra: argv(&["--draft", "q3-accruals"]),
         },
         // `fa draft new q3-accruals`, then the same plan lands in it.
-        steps: &[("FA-REF-157", Apply::Alternative(0))],
+        steps: &[("FA-REF-157", Apply::Command)],
     },
     Case {
         name: "unknown-scenario",
@@ -901,8 +901,9 @@ const MORE_CASES: &[Case] = &[
         ],
         base: None,
         prepare: None,
-        // The fix names a fresh draft; planning into it meets FA-REF-157,
-        // whose alternative opens it, and the plan lands there.
+        // With read+post authority the fix names a fresh draft; planning into
+        // it meets FA-REF-157, whose alternative opens it, and the plan lands
+        // there.
         trigger: |_| Request::Post {
             intent: intent(
                 "into-closed-draft",
@@ -912,7 +913,7 @@ const MORE_CASES: &[Case] = &[
                     leg("credit", "1000", "5.00 USD"),
                 ],
             ),
-            extra: argv(&["--draft", "q3-accruals"]),
+            extra: argv(&["--draft", "q3-accruals", "--grant", "read"]),
         },
         steps: &[
             ("FA-REF-158", Apply::FieldChange),
@@ -1543,6 +1544,50 @@ const MORE_CASES: &[Case] = &[
             ]))
         },
         steps: &[("FA-REF-191", Apply::Inform)],
+    },
+    Case {
+        name: "intercompany-pair-mismatch",
+        entities: &["A:Alpha", "B:Beta"],
+        setup: &[],
+        base: None,
+        prepare: None,
+        trigger: |_| {
+            let entity_leg = |side: &str, account: &str, amount: &str, entity: &str| {
+                Json::Obj(vec![
+                    ("side".into(), Json::Str(side.into())),
+                    ("account".into(), Json::Str(account.into())),
+                    ("amount".into(), Json::Str(amount.into())),
+                    ("entity".into(), Json::Str(entity.into())),
+                ])
+            };
+            let mut entry = intent(
+                "ic-mismatch",
+                "2026-03-15",
+                vec![
+                    entity_leg("debit", "1200", "1.00 USD", "A"),
+                    entity_leg("credit", "4000", "1.00 USD", "A"),
+                    entity_leg("debit", "6000", "2.00 USD", "B"),
+                    entity_leg("credit", "1010", "2.00 USD", "B"),
+                ],
+            );
+            if let Json::Obj(fields) = &mut entry {
+                fields.push((
+                    "intercompany_pairs".into(),
+                    Json::Arr(vec![Json::Obj(vec![
+                        ("pair_key".into(), Json::Str("sale-A-B".into())),
+                        ("left_leg".into(), Json::Int(1)),
+                        ("right_leg".into(), Json::Int(2)),
+                    ])]),
+                ));
+            }
+            post(entry)
+        },
+        steps: &[(
+            "FA-REF-209",
+            Apply::Judgment(
+                "which entity's leg carries the true reciprocal intercompany amount is the preparer's decision; a mechanical fix cannot invent or rewrite amounts",
+            ),
+        )],
     },
 ];
 

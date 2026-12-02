@@ -2145,11 +2145,17 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let routed = ctx.routed_through_daemon();
             let (mut book, proposal, capability, key) = if review_mode {
                 let capability = ctx.capability(args, &["post"])?;
+                if capability.profile() == fa_policy::Profile::Agent {
+                    return Err(Fail::Refusal(fa_journal::policy::refusal(
+                        &fa_policy::Denial::AgentOnTrunk,
+                    )));
+                }
                 fa_policy::require(
                     &capability,
                     fa_policy::Op::Post,
                     "recording a manual assertion",
                 )
+                .and_then(|()| fa_policy::admit_direct_write(&capability))
                 .and_then(|()| {
                     fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None)
                 })
@@ -2182,7 +2188,13 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 let intent_path = intent_path.expect("non-review mode requires --intent");
                 if let Some(authority) = ctx.authority().cloned() {
                     let cap = authority.capability();
+                    if cap.profile() == fa_policy::Profile::Agent {
+                        return Err(Fail::Refusal(fa_journal::policy::refusal(
+                            &fa_policy::Denial::AgentOnTrunk,
+                        )));
+                    }
                     fa_policy::require(cap, fa_policy::Op::Post, "recording a manual assertion")
+                        .and_then(|()| fa_policy::admit_direct_write(cap))
                         .and_then(|()| {
                             fa_policy::reach(cap, &fa_policy::Reach::whole_book(true), None)
                         })
