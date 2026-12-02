@@ -1161,6 +1161,17 @@ pub fn units_embedded() -> Result<Vec<UnitRow>, RegistryError> {
     CACHE.get_or_init(|| parse_units(UNITS)).clone()
 }
 
+/// Whether a bare unit code can be addressed in exact amount text.
+/// Space separates the amount from the unit, and `@v` introduces a version.
+#[must_use]
+pub fn is_valid_unit_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 64
+        && code.trim() == code
+        && !code.contains(' ')
+        && !code.contains("@v")
+}
+
 /// Parse explicit, append-only unit identities and their immutable defaults.
 pub fn parse_units(text: &str) -> Result<Vec<UnitRow>, RegistryError> {
     const R: &str = "units.toml";
@@ -1178,8 +1189,11 @@ pub fn parse_units(text: &str) -> Result<Vec<UnitRow>, RegistryError> {
             ));
         }
         let code = req_str(R, t, "code")?.to_string();
-        if code.is_empty() || code.len() > 64 {
-            return Err(invalid(R, "unit code must contain 1..=64 bytes"));
+        if !is_valid_unit_code(&code) {
+            return Err(invalid(
+                R,
+                "unit code must contain 1..=64 bytes without spaces, surrounding whitespace, or `@v`",
+            ));
         }
         let version = u16::try_from(req_int(R, t, "version")?)
             .map_err(|_| invalid(R, "version out of range"))?;
@@ -1854,6 +1868,18 @@ mod tests {
         let extended = parse_units(&appended).unwrap();
         assert_eq!(&extended[..rows.len()], rows);
         assert_eq!(extended.len(), rows.len() + 1);
+    }
+
+    #[test]
+    fn unit_registry_refuses_codes_unaddressable_by_amount_text() {
+        for code in ["USD@v0", "X UNIT", " USD", "USD\u{a0}"] {
+            let text = UNITS.replacen("code = \"EUR\"", &format!("code = \"{code}\""), 1);
+            let error = parse_units(&text).unwrap_err().to_string();
+            assert!(
+                error.contains("unit code must contain"),
+                "{code:?}: {error}"
+            );
+        }
     }
 
     #[test]

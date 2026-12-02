@@ -89,9 +89,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use fa_journal::evidence::{chunk_root, commitment, document_oid};
 use fa_journal::refusal::{Outcome, Refusal, exit};
 use fa_journal::{DocumentRead, KernelError};
-use fa_model::{DecodeError, EncodeError, Entry, Oid, Reader, Writer};
+use fa_model::{DecodeError, EncodeError, Entry, Id128, Oid, Reader, Writer};
 use fgdb_crypto::Hasher;
 use fgdb_types::{CommitSeq, VId};
 
@@ -426,8 +427,10 @@ fn citations(payload: &[u8]) -> Result<Vec<([u8; 32], Oid)>, KernelError> {
 /// its redacted view gives the stub the view proves, without bytes, and
 /// cannot be inlined (FA-REF-128). An inline document over 16 MiB is refused
 /// (FA-REF-129) before hashing or cloning so the producer never signs a
-/// bundle the standalone verifier rejects.
+/// bundle the standalone verifier rejects. Each stub must reproduce the
+/// journal citation before any inline bytes are copied.
 fn stubs(
+    book_id: Id128,
     payload: &[u8],
     inline: bool,
     documents: &BTreeMap<Oid, DocumentRead>,
@@ -441,29 +444,49 @@ fn stubs(
                 hex(&oid.0)
             )));
         };
-        out.push(match read {
+        let mismatch = || {
+            corrupt(format!(
+                "cited document {} does not match the bundle's book and commitment",
+                hex(&oid.0)
+            ))
+        };
+        if document_oid(book_id, &commit) != oid {
+            return Err(mismatch());
+        }
+        let (kind, length, root, inline_bytes) = match read {
             DocumentRead::Full(doc) => {
                 if inline && doc.bytes.len() > MAX_INLINE_DOCUMENT_BYTES {
                     return Ok(Err(inline_document_limit(&oid, doc.bytes.len() as u64)));
                 }
-                DocumentStub {
-                    doc_commit: commit,
-                    kind: doc.kind,
-                    length: doc.bytes.len() as u64,
-                    chunk_root: fa_journal::evidence::chunk_root(&doc.bytes),
-                    inline: inline.then(|| doc.bytes.clone()),
+                if doc.book_id != book_id {
+                    return Err(mismatch());
                 }
+                (
+                    doc.kind,
+                    doc.bytes.len() as u64,
+                    chunk_root(&doc.bytes),
+                    inline.then_some(doc.bytes.as_slice()),
+                )
             }
             DocumentRead::Redacted(view) if inline => {
                 return Ok(Err(inline_withheld(&oid, view.contract)));
             }
-            DocumentRead::Redacted(view) => DocumentStub {
-                doc_commit: commit,
-                kind: view.kind,
-                length: view.size,
-                chunk_root: view.chunk_root(),
-                inline: None,
-            },
+            DocumentRead::Redacted(view) => {
+                if view.original != oid || view.doc_commit != commit {
+                    return Err(mismatch());
+                }
+                (view.kind, view.size, view.chunk_root(), None)
+            }
+        };
+        if commitment(kind, length, &root) != commit {
+            return Err(mismatch());
+        }
+        out.push(DocumentStub {
+            doc_commit: commit,
+            kind,
+            length,
+            chunk_root: root,
+            inline: inline_bytes.map(<[u8]>::to_vec),
         });
     }
     Ok(Ok(out))
@@ -773,7 +796,12 @@ pub fn assemble_with_runs(
             .ok_or_else(|| corrupt("an in-scope leaf outside the prefix"))?;
         let proposal_len = u32::try_from(leaf.proposal_len)
             .map_err(|_| corrupt("proposal longer than u32::MAX bytes"))?;
-        let stubs = match stubs(&leaf.payload, request.inline_documents, documents)? {
+        let stubs = match stubs(
+            statement.book_id,
+            &leaf.payload,
+            request.inline_documents,
+            documents,
+        )? {
             Ok(stubs) => stubs,
             Err(refusal) => return Ok(Err(refusal)),
         };

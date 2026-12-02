@@ -1,5 +1,5 @@
 //! Render an exactly replayed analytic in the existing procedure_run schema.
-use crate::cli::{Out, hex};
+use crate::cli::{Out, finding_text, hex};
 use crate::json::{Json, obj, s};
 use fa_lantern::{Cite, ProcedureRun};
 
@@ -76,16 +76,7 @@ pub(super) fn render(out: &Out, run: &ProcedureRun, digest: &str) {
     let human = run
         .findings
         .iter()
-        .map(|f| {
-            format!(
-                "{} {} {}={} {}",
-                f.severity.name(),
-                run.procedure,
-                f.statistic.name,
-                f.statistic.value,
-                f.narrative,
-            )
-        })
+        .map(|f| finding_text(&run.procedure, f))
         .collect::<Vec<_>>()
         .join("\n");
     out.event_with_certificate(

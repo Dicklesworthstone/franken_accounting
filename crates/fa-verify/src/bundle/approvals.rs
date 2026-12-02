@@ -470,10 +470,10 @@ fn key_leaf(
             hex(book_id)
         ));
     }
-    if key.principal != control.principal_ref {
+    if !control.binds(book_id, key.principal, &key.key_id()) {
         return Err(format!(
-            "the key is principal {:032x}'s, but principal {:032x} recorded it",
-            key.principal, control.principal_ref
+            "leaf {}: registration must be a nonmonetary trunk PolicyControl whose book, principal and origin bind the registered key",
+            leaf.leaf_index
         ));
     }
     Ok(key)

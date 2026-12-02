@@ -21,7 +21,7 @@
 //!   effective date posts to. The plan's `cutoff_tolerance_days` has no
 //!   registered value, so a drift within one period is not judged.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::fs::Vfs;
 use fa_intents::PostPlan;
@@ -210,6 +210,10 @@ fn in_force_on<V: Vfs + Clone>(
     Ok(true)
 }
 
+fn day_distance(lhs: DateDay, rhs: DateDay) -> u32 {
+    lhs.0.abs_diff(rhs.0)
+}
+
 fn possible_duplicates<V: Vfs + Clone>(
     db: &Database<V>,
     proposal: &EntryPayload,
@@ -218,14 +222,17 @@ fn possible_duplicates<V: Vfs + Clone>(
 ) -> Result<Option<PlanWarning>, BookError> {
     let window =
         fa_lantern::Params::defaults("duplicates.same_same_different")?.get_u32("window_days")?;
-    let window =
-        i32::try_from(window).map_err(|_| corrupt("the registered window_days overflows"))?;
+    let window_i32 = i32::try_from(window).unwrap_or(i32::MAX);
     let date = proposal.effective_date;
-    let (from, through) = (date.0.saturating_sub(window), date.0.saturating_add(window));
+    let (from, through) = (
+        date.0.saturating_sub(window_i32),
+        date.0.saturating_add(window_i32),
+    );
     let planned = leg_keys(&proposal.legs);
     let own: BTreeSet<VId> = proposal.supersession.iter().map(|s| s.target.vid).collect();
     let mut cited = BTreeSet::new();
-    let mut nearest: Option<(i32, DateDay)> = None;
+    let mut runs = BTreeMap::new();
+    let mut nearest: Option<(u32, DateDay)> = None;
     for period in periods
         .iter()
         .filter(|p| p.start.0 <= through && p.end.0 > from)
@@ -249,8 +256,11 @@ fn possible_duplicates<V: Vfs + Clone>(
             let Some((entry, _)) = fa_journal::post::read_entry_at(db, vid, at)? else {
                 continue;
             };
+            if !fa_journal::migration::visible_at(db, &entry, at, &mut runs)? {
+                continue;
+            }
             let candidate = &entry.proposal;
-            let distance = (candidate.effective_date.0 - date.0).abs();
+            let distance = day_distance(candidate.effective_date, date);
             if candidate.legs.is_empty()
                 || matches!(candidate.class, EntryClass::REVERSAL | EntryClass::PENDING)
                 || (candidate.principal_ref == proposal.principal_ref
@@ -325,14 +335,25 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     ),
                 });
             }
-            if reads_book {
+            let current_reader = if reads_book {
+                let head = db.frontier().map_err(KernelError::from)?;
+                fa_policy::current(capability, head).is_ok()
+                    && fa_journal::policy::capability_admitted(db, book, capability)?.is_ok()
+            } else {
+                false
+            };
+            if current_reader {
                 out.warnings
                     .extend(possible_duplicates(db, proposal, &periods, at)?);
             } else {
                 out.unchecked.push((
                     PlanWarningKind::PossibleDuplicate,
-                    "the capability does not read the whole book, so other entries are not read"
-                        .into(),
+                    if reads_book {
+                        "the capability is expired or revoked, so other entries are not read"
+                    } else {
+                        "the capability does not read the whole book, so other entries are not read"
+                    }
+                    .into(),
                 ));
             }
             if let (Some(document), Some(period)) = (proposal.document_date, &period)
@@ -359,5 +380,239 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })?;
         out.warnings.sort_by_key(|w| w.kind);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BookKeys, Entropy};
+    use asupersync::runtime::RuntimeBuilder;
+    use asupersync::Budget;
+    use fa_intents::PostIntent;
+    use fa_journal::{AccountSpec, BookSpec, Document, PostRequest, RevocationRequest, UnitPolicy};
+    use fa_model::{AccountType, EntryOrigin, Id128, Oid, account_vid};
+    use fa_money::UnitRegistry;
+    use fa_time::{FiscalCalendar, PeriodTransition};
+    use fgdb::MemVfs;
+    use std::path::Path;
+
+    const PRINCIPAL: VId = VId(1);
+
+    fn cap(ops: &[&str]) -> Capability {
+        Capability::embedded(PRINCIPAL, ops).unwrap()
+    }
+
+    #[test]
+    fn day_distance_handles_extreme_i32_dates_without_overflow() {
+        assert_eq!(
+            day_distance(DateDay(i32::MIN), DateDay(i32::MAX)),
+            u32::MAX
+        );
+        assert_eq!(
+            day_distance(DateDay(i32::MAX), DateDay(i32::MIN)),
+            u32::MAX
+        );
+        assert_eq!(
+            day_distance(DateDay(i32::MIN), DateDay(0)),
+            i32::MIN.unsigned_abs()
+        );
+        assert_eq!(day_distance(DateDay(10), DateDay(15)), 5);
+        assert_eq!(day_distance(DateDay(15), DateDay(10)), 5);
+    }
+
+    #[test]
+    fn duplicate_scan_requires_current_nonrevoked_whole_book_read_authority() {
+        let runtime = RuntimeBuilder::new().build().unwrap();
+        let root = runtime.request_cx_with_budget(Budget::INFINITE);
+        let cx = PurposeContexts::narrow_runtime_root(&root);
+        let units = UnitRegistry::embedded().unwrap();
+        let usd = units.lookup("USD").unwrap();
+        let book_id = Id128([119; 16]);
+        let vfs = cx.commit().with_restriction(MemVfs::new).unwrap();
+        let mut book = runtime
+            .block_on(AsyncBook::create_with_vfs(
+                &cx,
+                vfs,
+                Path::new("plan-warnings-book"),
+                BookKeys::for_development(119),
+                BookSpec {
+                    book_id,
+                    name: "Plan warnings authority".into(),
+                    base_unit: usd,
+                    calendar: FiscalCalendar::monthly("plan-warnings", 1, 1).unwrap(),
+                    time_zone_policy: None,
+                    entities: Vec::new(),
+                    opening_date: None,
+                },
+                Entropy::deterministic(119),
+            ))
+            .unwrap();
+        let day = DateDay::from_ymd(2026, 1, 10).unwrap();
+        let accounts: Vec<_> = [("1000", AccountType::ASSET), ("4000", AccountType::REVENUE)]
+            .into_iter()
+            .map(|(code, kind)| AccountSpec {
+                code: code.into(),
+                name: code.into(),
+                account_type: kind.0,
+                normal_balance: u8::from(kind == AccountType::REVENUE),
+                is_leaf: true,
+                unit_policy: UnitPolicy::AnyCurrency,
+                parent_code: None,
+                limit: None,
+            })
+            .collect();
+        runtime
+            .block_on(book.install_chart(
+                &cx,
+                &accounts,
+                PRINCIPAL,
+                day,
+                b"pw-chart",
+                &cap(&["schema_change"]),
+            ))
+            .unwrap()
+            .unwrap();
+        runtime
+            .block_on(book.create_periods(&cx, 2026, PRINCIPAL, &cap(&["schema_change"])))
+            .unwrap()
+            .unwrap();
+        runtime
+            .block_on(book.transition_period(
+                &cx,
+                "FY2026-P01",
+                PeriodTransition::Open,
+                PRINCIPAL,
+                1,
+                b"pw-open",
+                &cap(&["close"]),
+            ))
+            .unwrap()
+            .unwrap();
+        let doc = Document {
+            book_id,
+            kind: 1,
+            mime: "text/plain".into(),
+            grade: 3,
+            retrieved_by: PRINCIPAL,
+            bytes: b"invoice evidence".to_vec(),
+        };
+        runtime
+            .block_on(book.add_document(&cx, &doc))
+            .unwrap()
+            .unwrap();
+        let make_proposal = |key: &[u8]| {
+            let amount = Amount::new(usd, 123_45);
+            let legs = vec![
+                LegPayload::simple(Side::Debit, account_vid(book_id, "1000"), amount),
+                LegPayload::simple(Side::Credit, account_vid(book_id, "4000"), amount),
+            ];
+            EntryPayload {
+                schema_minor: 0,
+                book_id,
+                branch_id: Id128::TRUNK,
+                class: EntryClass::ORIGINAL,
+                effective_date: day,
+                document_date: None,
+                description: book.seal_text(&cx, "duplicate candidate").unwrap(),
+                effective_period: None,
+                unit_totals: EntryPayload::fold_unit_totals(&legs).unwrap(),
+                legs,
+                control: None,
+                base_totals: None,
+                idempotency_key: key.to_vec(),
+                origin: EntryOrigin::Intent {
+                    intent_oid: Oid([54; 32]),
+                    intent_kind: 1,
+                },
+                principal_ref: PRINCIPAL,
+                session_ref: None,
+                evidence: vec![doc.evidence_ref(1)],
+                supersession: Vec::new(),
+                pending: None,
+                external_ids: Vec::new(),
+                tags: Vec::new(),
+                extensions: Vec::new(),
+            }
+        };
+        let posted = runtime
+            .block_on(book.post(
+                &cx,
+                PostRequest {
+                    proposal: make_proposal(b"pw-first"),
+                    approvals: Vec::new(),
+                    plan_certificate: None,
+                    capability: cap(&["post"]),
+                },
+            ))
+            .unwrap()
+            .unwrap();
+        let intent = PostIntent::new(make_proposal(b"pw-second"), Vec::new()).unwrap();
+        let plan = runtime
+            .block_on(book.plan_with_history(&cx, intent, &cap(&["post"])))
+            .unwrap()
+            .unwrap();
+        let head = book.head(&cx).unwrap();
+        let reader = cap(&["read"]);
+
+        // Positive control: current whole-book read detects the duplicate entry.
+        let warned = book.plan_warnings(&cx, &plan, &reader).unwrap();
+        assert!(
+            warned.warnings.iter().any(|w| {
+                w.kind == PlanWarningKind::PossibleDuplicate && w.entries == vec![posted.entry]
+            }),
+            "current whole-book read detects duplicate entry: {warned:?}"
+        );
+        assert!(warned.unchecked.is_empty());
+
+        // Expired capability must NOT read other entries to emit PossibleDuplicate.
+        let expired = reader.clone().expiring_at(head);
+        let warned_expired = book.plan_warnings(&cx, &plan, &expired).unwrap();
+        assert!(
+            !warned_expired
+                .warnings
+                .iter()
+                .any(|w| w.kind == PlanWarningKind::PossibleDuplicate),
+            "expired reader must not disclose sibling entries"
+        );
+        assert!(
+            warned_expired
+                .unchecked
+                .iter()
+                .any(|(kind, _)| *kind == PlanWarningKind::PossibleDuplicate)
+        );
+
+        // Revoked capability must NOT read other entries to emit PossibleDuplicate.
+        let context = book.context().clone();
+        let revoke = RevocationRequest {
+            capability: cap(&["issue_capability"]),
+            revoked: reader.commitment().unwrap(),
+            effective_date: day,
+            idempotency_key: b"pw-revoke-reader".to_vec(),
+            description: book.seal_text(&cx, "revoke plan warnings reader").unwrap(),
+        };
+        runtime
+            .block_on(fa_journal::revoke_capability(
+                &mut book.db,
+                &cx,
+                &context,
+                revoke,
+            ))
+            .unwrap()
+            .unwrap();
+        let warned_revoked = book.plan_warnings(&cx, &plan, &reader).unwrap();
+        assert!(
+            !warned_revoked
+                .warnings
+                .iter()
+                .any(|w| w.kind == PlanWarningKind::PossibleDuplicate),
+            "revoked reader must not disclose sibling entries"
+        );
+        assert!(
+            warned_revoked
+                .unchecked
+                .iter()
+                .any(|(kind, _)| *kind == PlanWarningKind::PossibleDuplicate)
+        );
     }
 }

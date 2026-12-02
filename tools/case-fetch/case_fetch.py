@@ -67,6 +67,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import urllib.error
@@ -74,6 +75,7 @@ import urllib.parse
 import urllib.request
 import xml.parsers.expat
 import zlib
+from datetime import datetime
 from fractions import Fraction
 from functools import cached_property
 from pathlib import Path
@@ -178,8 +180,22 @@ def read_toml(path):
         return tomllib.load(f)
 
 
+class CaseInputError(ValueError):
+    """An invalid case ledger."""
+
+
+def index_case_ids(rows, kind):
+    indexed = {}
+    for row in rows:
+        identifier = row["id"]
+        if identifier in indexed:
+            raise CaseInputError(f"duplicate {kind} id `{identifier}` in {kind}s.toml")
+        indexed[identifier] = row
+    return indexed
+
+
 def sources_of(case):
-    return {row["id"]: row for row in read_toml(case / "sources.toml").get("source", [])}
+    return index_case_ids(read_toml(case / "sources.toml").get("source", []), "source")
 
 
 def facts_of(case):
@@ -187,10 +203,20 @@ def facts_of(case):
     if not path.is_file():
         return {}, {}
     doc = read_toml(path)
-    facts = {row["id"]: row for row in doc.get("fact", [])}
+    facts = index_case_ids(doc.get("fact", []), "fact")
     values = {}
+    ordinals = set()
     for row in doc.get("value", []):
-        values.setdefault(row["fact"], []).append(row)
+        identifier = row["fact"]
+        if identifier not in facts:
+            raise CaseInputError(f"[[value]] names unknown fact `{identifier}` in facts.toml")
+        ordinal = row["ordinal"]
+        key = (identifier, ordinal)
+        if key in ordinals:
+            raise CaseInputError(
+                f"fact `{identifier}` already has a value with ordinal {ordinal} in facts.toml")
+        ordinals.add(key)
+        values.setdefault(identifier, []).append(row)
     for rows in values.values():
         rows.sort(key=lambda r: r["ordinal"])
     return facts, values
@@ -218,26 +244,51 @@ def sha256_hex(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def publish_atomically(target, write_pending):
+    """Write beside the target, then publish the complete file by rename."""
+    with tempfile.TemporaryDirectory(prefix=".case-fetch-", dir=target.parent,
+                                     ignore_cleanup_errors=True) as staging:
+        pending = Path(staging) / target.name
+        write_pending(pending)
+        if target.exists():
+            shutil.copymode(target, pending)
+        pending.replace(target)
+
+
+def cached_body(body, sha):
+    if not body.is_file():
+        return None
+    data = body.read_bytes()
+    return data if sha256_hex(data) == sha else None
+
+
 def cached(sha):
     """The cached bytes and their fetch time, or None."""
     if not sha:
         return None
     root = cache_root()
-    body, sidecar = root / sha, root / (sha + ".fetched.json")
-    if not body.is_file() or not sidecar.is_file():
+    try:
+        fetched_utc = fetch_time(root / (sha + ".fetched.json"))
+        if fetched_utc is None:
+            return None
+        data = cached_body(root / sha, sha)
+    except OSError:
         return None
-    data = body.read_bytes()
-    if sha256_hex(data) != sha:
-        return None
-    fetched_utc = fetch_time(sidecar)
-    return None if fetched_utc is None else (data, fetched_utc)
+    return None if data is None else (data, fetched_utc)
 
 
 def fetch_time(sidecar):
-    """The sidecar's fetch time, or None when it is unreadable."""
+    """Read a valid UTC fetch time. Missing or malformed metadata returns None."""
     try:
-        return json.loads(sidecar.read_text(encoding="utf-8"))["fetched_utc"]
-    except (OSError, ValueError, KeyError, TypeError):
+        if not sidecar.is_file():
+            return None
+        stamp = json.loads(sidecar.read_text(encoding="utf-8"))["fetched_utc"]
+        if not isinstance(stamp, str) or re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", stamp) is None:
+            return None
+        datetime.fromisoformat(stamp)
+        return stamp
+    except (ValueError, KeyError, TypeError):
         return None
 
 
@@ -246,13 +297,16 @@ def store(data, url):
     root = cache_root()
     root.mkdir(parents=True, exist_ok=True)
     sha = sha256_hex(data)
-    (root / sha).write_bytes(data)
+    body = root / sha
     sidecar = root / (sha + ".fetched.json")
-    if fetch_time(sidecar) is None:
+    stamp = fetch_time(sidecar)
+    if cached_body(body, sha) is None:
+        publish_atomically(body, lambda pending: pending.write_bytes(data))
+    if stamp is None:
         stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        sidecar.write_text(json.dumps({"fetched_utc": stamp, "url": url}, sort_keys=True) + "\n",
-                           encoding="utf-8")
-    return sha, fetch_time(sidecar)
+        metadata = json.dumps({"fetched_utc": stamp, "url": url}, sort_keys=True) + "\n"
+        publish_atomically(sidecar, lambda pending: pending.write_text(metadata, encoding="utf-8"))
+    return sha, stamp
 
 
 # --- fetch ------------------------------------------------------------------
@@ -351,7 +405,11 @@ def fetch(case, only, report, opener=urlopen_bytes, throttle=None):
         except (urllib.error.URLError, OSError) as e:
             report.unrun(f"{sid}: network unavailable fetching {url}: {e}")
             continue
-        sha, fetched_utc = store(data, url)
+        try:
+            sha, fetched_utc = store(data, url)
+        except OSError as e:
+            report.unrun(f"{sid}: could not update fetch cache: {e}")
+            continue
         if not recorded:
             report.line(f"FETCHED {sid} sha256={sha} fetched_utc={fetched_utc} unverified")
         elif sha != recorded:
@@ -2106,8 +2164,14 @@ def verify(case, report):
         report.fail(f"verify: receipts.toml not written "
                     f"({len(receipts)} of {len(sourced)} sourced facts have receipts)")
         return
-    (case / "receipts.toml").write_text(render_receipts(receipts), encoding="utf-8")
-    report.note(f"verify: wrote {case / 'receipts.toml'} ({len(receipts)} receipts)")
+    target = case / "receipts.toml"
+    try:
+        publish_atomically(target, lambda pending: pending.write_text(
+            render_receipts(receipts), encoding="utf-8"))
+    except OSError as e:
+        report.fail(f"verify: could not write receipts.toml: {e}")
+        return
+    report.note(f"verify: wrote {target} ({len(receipts)} receipts)")
 
 
 def xbrl_facts(case, report):
@@ -2149,14 +2213,17 @@ def main(argv=None):
     args = ap.parse_args(argv)
     report = Report()
     case = case_dir(args.case)
-    if args.command == "fetch":
-        fetch(case, args.source, report)
-    elif args.command == "extract":
-        extract(case, report)
-    elif args.command == "xbrl-facts":
-        xbrl_facts(case, report)
-    else:
-        verify(case, report)
+    try:
+        if args.command == "fetch":
+            fetch(case, args.source, report)
+        elif args.command == "extract":
+            extract(case, report)
+        elif args.command == "xbrl-facts":
+            xbrl_facts(case, report)
+        else:
+            verify(case, report)
+    except CaseInputError as e:
+        report.fail(str(e))
     return report.exit_code()
 
 

@@ -701,3 +701,64 @@ fn checkpointed_prefix_books_load_genesis_only_after_current_whole_book_admissio
         assert_eq!(book.db.partition_root().unwrap(), storage_root);
     }
 }
+
+#[test]
+fn statement_status_accepts_later_dimension_constraint_control() {
+    let mut h = Harness::new(SymbolTable::compiled().digest().0);
+    h.populate();
+    let cx = h.cx();
+    let certified = h
+        .book
+        .certify_report(
+            &cx,
+            crate::ReportSelection::Statement(Box::new(crate::StatementSelection {
+                definition: crate::StatementDefinition::embedded("balance-sheet").unwrap(),
+                periods: vec![PERIOD.into()],
+                comparative: Vec::new(),
+            })),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    h.runtime
+        .block_on(h.book.create_dimension_value(
+            &cx,
+            &fa_journal::dimension::DimensionValueSpec {
+                dimension: "department".into(),
+                code: "ENG".into(),
+                name: "Engineering".into(),
+                parent: None,
+                valid_from: None,
+                valid_to: None,
+            },
+            PRINCIPAL,
+            b"statement-status-dim-val",
+            &cap(&["schema_change"]),
+        ))
+        .unwrap()
+        .unwrap();
+    h.runtime
+        .block_on(h.book.record_dimension_constraint(
+            &cx,
+            &fa_journal::dimension::DimensionConstraintSpec {
+                dimension: "department".into(),
+                account: account_vid(BOOK, "1000"),
+                allowed: Some(vec!["ENG".into()]),
+                forbidden: Vec::new(),
+            },
+            PRINCIPAL,
+            b"statement-status-dim-constraint",
+            &cap(&["schema_change"]),
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        h.book
+            .certificate_status(&cx, &certified.certificate)
+            .unwrap()
+            .unwrap(),
+        super::CertificateStatus::Current {
+            checked_at: h.head()
+        }
+    );
+}

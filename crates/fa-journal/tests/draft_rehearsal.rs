@@ -330,6 +330,7 @@ fn atomic_draft_batch_size_refusal_leaves_no_member_or_control() {
 fn agent_rehearsal_matches_atomic_promotion_without_touching_trunk() {
     let mut h = Harness::new(None);
     let planner = agent().with_ceiling(h.usd, 20_000).unwrap();
+    let before_open = h.head();
     let opened = h.open("close-march", planner.clone());
     let first = h.proposal(12_345, b"rent", EntryClass::ORIGINAL, AGENT);
     let second = h.proposal(500, b"fees", EntryClass::ORIGINAL, AGENT);
@@ -442,8 +443,28 @@ fn agent_rehearsal_matches_atomic_promotion_without_touching_trunk() {
     assert_eq!(cash_balance(&h.db, h.cash), cash_balance(&scratch, h.cash));
     assert_eq!(h.draft("close-march").state, DraftState::Promoted);
 
-    // A subsequent live promotion does not reinterpret the captured review.
     let promoted_at = h.head();
+    for (prefix, code, fix) in [
+        (
+            before_open,
+            code::DRAFT_UNKNOWN,
+            "select a retained prefix containing the draft's Open record",
+        ),
+        (
+            promoted_at,
+            code::DRAFT_NOT_OPEN,
+            "select a retained prefix where the draft was open and had planned intents",
+        ),
+    ] {
+        let (target, storage) = h.target();
+        let refusal = lawful_refusal(h.rehearse(target, &reader(), "close-march", prefix));
+        assert_eq!(refusal.code, code, "{refusal}");
+        assert_eq!(refusal.fix, fix, "{refusal}");
+        assert_eq!(h.reopen(&storage).frontier().unwrap(), CommitSeq(0));
+        assert_eq!(h.head(), promoted_at);
+    }
+
+    // A subsequent live promotion does not reinterpret the captured review.
     let (target, _) = h.target();
     let (historical, replay) = h
         .rehearse(target, &reader(), "close-march", basis)

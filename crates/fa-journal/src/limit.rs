@@ -239,15 +239,20 @@ impl LimitCell {
         period: Option<&str>,
     ) -> Result<Self, KernelError> {
         let cell = Self::decode_for(row, account)?;
-        if let Some(p) = period {
-            match cell_period(row)? {
-                Some(q) if q == p => {}
-                other => {
-                    return Err(KernelError::Corrupt(format!(
-                        "limit cell {:032x} of account {:032x} for period `{p}` is bound to period {other:?}; `fa verify availability` names it; nothing is admitted on the account in that period",
-                        row.vid.0, account.0
-                    )));
-                }
+        match (period, cell_period(row)?) {
+            (Some(p), Some(q)) if q == p => {}
+            (None, None) => {}
+            (Some(p), other) => {
+                return Err(KernelError::Corrupt(format!(
+                    "limit cell {:032x} of account {:032x} for period `{p}` is bound to period {other:?}; `fa verify availability` names it; nothing is admitted on the account in that period",
+                    row.vid.0, account.0
+                )));
+            }
+            (None, Some(other)) => {
+                return Err(KernelError::Corrupt(format!(
+                    "lifetime limit cell {:032x} of account {:032x} carries stray effective_period `{other}`; `fa verify availability` names it; nothing is admitted on the account",
+                    row.vid.0, account.0
+                )));
             }
         }
         Ok(cell)
@@ -1628,5 +1633,69 @@ mod tests {
             }
             .is_well_formed()
         );
+    }
+
+    #[test]
+    fn decode_bound_rejects_stray_or_mismatched_effective_period() {
+        let account = VId(42);
+        let lifetime = LimitCell::default();
+        let make_row = |vid: VId, props: Vec<(PropertyKeyId, CanonicalScalar)>| VertexRow {
+            vid,
+            birth_ordinal: 0,
+            created_at: fgdb_types::CommitSeq(1),
+            retired_at: None,
+            labels: vec![label::LIMIT_CELL],
+            props,
+        };
+
+        // Positive controls: matching lifetime and period cells decode cleanly.
+        let lifetime_row = make_row(
+            limit_cell_vid(account),
+            lifetime.create_props(account, None).unwrap(),
+        );
+        assert_eq!(
+            LimitCell::decode_bound(&lifetime_row, account, None).unwrap(),
+            lifetime
+        );
+        let period_row = make_row(
+            period_cell_vid(account, "2026-01"),
+            lifetime.create_props(account, Some("2026-01")).unwrap(),
+        );
+        assert_eq!(
+            LimitCell::decode_bound(&period_row, account, Some("2026-01")).unwrap(),
+            lifetime
+        );
+
+        // Negative controls: lifetime cell carrying a stray effective_period
+        // (valid text or corrupt type) is refused as Corrupt, matching
+        // `fa verify availability`.
+        let mut stray_text_props = lifetime.create_props(account, None).unwrap();
+        stray_text_props.push((
+            property::EFFECTIVE_PERIOD,
+            scalar_text("effective_period", "2026-01").unwrap(),
+        ));
+        let stray_text = make_row(limit_cell_vid(account), stray_text_props);
+        assert!(matches!(
+            LimitCell::decode_bound(&stray_text, account, None),
+            Err(KernelError::Corrupt(msg)) if msg.contains("stray effective_period")
+        ));
+
+        let mut stray_int_props = lifetime.create_props(account, None).unwrap();
+        stray_int_props.push((property::EFFECTIVE_PERIOD, CanonicalScalar::Int(1)));
+        let stray_int = make_row(limit_cell_vid(account), stray_int_props);
+        assert!(matches!(
+            LimitCell::decode_bound(&stray_int, account, None),
+            Err(KernelError::Corrupt(_))
+        ));
+
+        // Period cell with missing or wrong effective_period is still refused.
+        assert!(matches!(
+            LimitCell::decode_bound(&lifetime_row, account, Some("2026-01")),
+            Err(KernelError::Corrupt(_))
+        ));
+        assert!(matches!(
+            LimitCell::decode_bound(&period_row, account, Some("2026-02")),
+            Err(KernelError::Corrupt(_))
+        ));
     }
 }

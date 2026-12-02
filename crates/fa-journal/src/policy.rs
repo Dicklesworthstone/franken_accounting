@@ -648,6 +648,15 @@ fn approval_signing_key<V: asupersync::fs::Vfs + Clone>(
     let at_recording = keys
         .iter()
         .rfind(|generation| generation.recorded_at <= recorded_at);
+    if let Some(key) = at_recording
+        && crate::principal_key::retirement_at(db, key, |vid| Ok(txn.vertex(db, vid)?))?
+            .is_some_and(|seq| seq <= recorded_at)
+    {
+        return Ok(Err(crate::principal_key::key_refusal(
+            &KeyError::Retired,
+            true,
+        )));
+    }
     let key = match (at_recording, signature) {
         (None, None) => return Ok(Ok(None)),
         (None, Some(_)) => Err(KeyError::NoKey),
@@ -1396,6 +1405,15 @@ async fn record_approval_with_target<V: asupersync::fs::Vfs + Clone>(
         .map_err(|e| KernelError::Model(e.into()))?;
     let keys =
         crate::principal_key::chain(db, book, approval.principal, |vid| Ok(txn.vertex(db, vid)?))?;
+    if let Some(key) = keys.last()
+        && crate::principal_key::retirement_at(db, key, |vid| Ok(txn.vertex(db, vid)?))?.is_some()
+    {
+        txn.abort();
+        return Ok(Err(crate::principal_key::key_refusal(
+            &KeyError::Retired,
+            true,
+        )));
+    }
     let signature_check = match (keys.last(), &signed) {
         (None, None) => Ok(()),
         (None, Some(_)) => Err(KeyError::NoKey),
@@ -2233,12 +2251,8 @@ pub fn account_scope_at<V: asupersync::fs::Vfs + Clone>(
 /// the code names no period of the calendar.
 #[must_use]
 pub fn calendar_period(book: &BookContext, code: &str) -> Option<PeriodDef> {
-    let year = code
-        .strip_prefix("FY")?
-        .split('-')
-        .next()?
-        .parse::<i32>()
-        .ok()?;
+    let (year, _) = code.strip_prefix("FY")?.rsplit_once('-')?;
+    let year = year.parse::<i32>().ok()?;
     book.calendar
         .periods_for_year(year)
         .ok()?

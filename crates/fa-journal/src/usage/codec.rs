@@ -164,7 +164,7 @@ pub struct UsageDebit {
     pub entry: EntryRef,
     pub capability: [u8; 32],
     pub tick: EntryRef,
-    pub time_zone_policy: u8,
+    pub time_zone_policy: crate::TimeZonePolicy,
     pub gross_debits: i128,
     pub previous_gross_debits: i128,
     pub total_gross_debits: i128,
@@ -178,11 +178,8 @@ impl UsageDebit {
             || self.previous_gross_debits.checked_add(self.gross_debits)
                 != Some(self.total_gross_debits)
             || (self.generation == 1) != (self.previous_gross_debits == 0)
-            || self.time_zone_policy != crate::TimeZonePolicy::Utc.tag()
         {
-            return Err(corrupt(
-                "invalid receipt amounts, generation or time policy",
-            ));
+            return Err(corrupt("invalid receipt amounts or generation"));
         }
         let mut w = Writer::new();
         w.bytes(DEBIT_FORMAT);
@@ -191,8 +188,8 @@ impl UsageDebit {
         self.entry.encode(&mut w);
         w.fixed(&self.capability);
         self.tick.encode(&mut w);
-        w.u8(self.time_zone_policy)
-            .i128(self.gross_debits)
+        self.time_zone_policy.encode(&mut w);
+        w.i128(self.gross_debits)
             .i128(self.previous_gross_debits)
             .i128(self.total_gross_debits);
         w.finish().map_err(Into::into)
@@ -212,7 +209,11 @@ impl UsageDebit {
             entry: EntryRef::decode(&mut r).map_err(decoding)?,
             capability: r.fixed("usage.debit.capability").map_err(decoding)?,
             tick: EntryRef::decode(&mut r).map_err(decoding)?,
-            time_zone_policy: r.u8("usage.debit.time_zone_policy").map_err(decoding)?,
+            time_zone_policy: {
+                let field = "usage.debit.time_zone_policy";
+                let tag = r.u8(field).map_err(decoding)?;
+                crate::TimeZonePolicy::decode_tag(&mut r, field, tag).map_err(decoding)?
+            },
             gross_debits: r.i128("usage.debit.gross").map_err(decoding)?,
             previous_gross_debits: r.i128("usage.debit.previous").map_err(decoding)?,
             total_gross_debits: r.i128("usage.debit.total").map_err(decoding)?,

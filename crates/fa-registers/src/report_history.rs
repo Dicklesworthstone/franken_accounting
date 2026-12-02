@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use asupersync::fs::Vfs;
 use fa_journal::genesis::BookContext;
 use fa_journal::rows::{AccountRow, PeriodRow};
-use fa_model::Id128;
 use fa_model::symbols::label;
+use fa_model::{ControlPayload, EntryOrigin, Id128};
 use fa_time::FiscalCalendar;
 use fgdb::{Database, VertexRow};
 use fgdb_delta_types::{DeltaRow, ElementId};
@@ -375,6 +375,14 @@ fn extend<V: Vfs + Clone>(
         if prefix.populated.is_some() && row.labels.contains(&label::ENTRY) {
             work.entries_decoded = work.entries_decoded.saturating_add(1);
             let entry = entry_from_row(db, &row, book, at).ok()??;
+            if matches!(entry.proposal.origin, EntryOrigin::Migration { .. })
+                || matches!(
+                    entry.proposal.control,
+                    Some(ControlPayload::MigrationControl { .. })
+                )
+            {
+                return None;
+            }
             if fa_journal::migration::visible_at(db, &entry, at, &mut runs).ok()?
                 && !entry.proposal.legs.is_empty()
             {

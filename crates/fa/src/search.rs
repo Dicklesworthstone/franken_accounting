@@ -143,7 +143,12 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     });
                 }
             }
-            records.extend(documents.iter().cloned());
+            records.extend(
+                documents
+                    .iter()
+                    .filter(|r| kind.is_none_or(|only| r.id.kind() == only))
+                    .cloned(),
+            );
             let (index, manifest) = QuillLexicalIndex::rebuild_deterministic(
                 book.book_id,
                 seq.0,
@@ -157,7 +162,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 .0;
             Ok(SearchResults {
                 known_at: seq,
-                records: records.len(),
+                records: manifest.indexed_record_count as usize,
                 index_digest,
                 hits: index.search(query, kind),
             })
@@ -204,15 +209,6 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     text,
                 });
             }
-            let entries = records.len();
-            let documents = documents_and_findings
-                .iter()
-                .filter(|r| matches!(r.id, SearchRecordId::Document(_)))
-                .count();
-            let findings = documents_and_findings
-                .iter()
-                .filter(|r| matches!(r.id, SearchRecordId::Finding(_)))
-                .count();
             records.extend(documents_and_findings.iter().cloned());
             let live_keys = BTreeSet::new();
             let (index, _) =
@@ -221,6 +217,14 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             let receipt = index
                 .verify_against_journal(&records, &live_keys)
                 .map_err(search_error)?;
+            let (mut entries, mut documents, mut findings) = (0usize, 0usize, 0usize);
+            for doc in index.segments.iter().flat_map(|s| &s.docs) {
+                match doc.id {
+                    SearchRecordId::Entry(_) => entries += 1,
+                    SearchRecordId::Document(_) => documents += 1,
+                    SearchRecordId::Finding(_) => findings += 1,
+                }
+            }
             Ok(SearchVerification {
                 known_at: seq,
                 entries,
@@ -303,5 +307,79 @@ mod tests {
         assert_eq!(document_search_text(&blank), None);
         let other = fa_journal::encode_derivation(&[Oid([0x42; 32])], b"Harbor").unwrap();
         assert_eq!(document_search_text(&document("text/plain", &other)), None);
+    }
+
+    #[test]
+    fn search_and_verify_search_exclude_out_of_scope_future_and_erased_records() {
+        use fa_docket::search::{SearchIndexableRecord, SearchRecordId, SearchRecordKind};
+        use fa_journal::genesis::BookSpec;
+        use fa_money::UnitRegistry;
+        use fa_time::FiscalCalendar;
+
+        use crate::book::{Book, BookKeys, Entropy};
+
+        let book = Book::create_memory(
+            BookKeys::for_development(77),
+            BookSpec {
+                book_id: Id128([77; 16]),
+                name: "Search counts".into(),
+                base_unit: UnitRegistry::embedded().unwrap().lookup("USD").unwrap(),
+                calendar: FiscalCalendar::monthly("search-cal", 1, 1).unwrap(),
+                time_zone_policy: None,
+                entities: Vec::new(),
+                opening_date: None,
+            },
+            Entropy::deterministic(77),
+        )
+        .unwrap();
+        let head = book.head().unwrap();
+        let records = vec![
+            SearchIndexableRecord {
+                id: SearchRecordId::Document(Oid([0x11; 32])),
+                recorded_at: head.0,
+                subject_ref: None,
+                text: "Harbor warehouse lease".into(),
+            },
+            SearchIndexableRecord {
+                id: SearchRecordId::Document(Oid([0x22; 32])),
+                recorded_at: head.0 + 10,
+                subject_ref: None,
+                text: "Harbor future addendum".into(),
+            },
+            SearchIndexableRecord {
+                id: SearchRecordId::Finding(VId(99)),
+                recorded_at: head.0,
+                subject_ref: Some(Id128([0x33; 16])),
+                text: "Harbor erased subject".into(),
+            },
+        ];
+
+        // Entry-only search must ignore Document/Finding inputs for both count and index digest.
+        let entry_only = book
+            .search("harbor", None, &records, Some(SearchRecordKind::Entry))
+            .unwrap();
+        let entry_empty = book
+            .search("harbor", None, &[], Some(SearchRecordKind::Entry))
+            .unwrap();
+        assert_eq!(entry_only.records, 0);
+        assert!(entry_only.hits.is_empty());
+        assert_eq!(entry_only.index_digest, entry_empty.index_digest);
+
+        // Unfiltered search counts only the single live in-horizon document.
+        let all = book.search("harbor", None, &records, None).unwrap();
+        assert_eq!(all.records, 1);
+        assert_eq!(all.hits.len(), 1);
+        assert_eq!(all.hits[0].id, SearchRecordId::Document(Oid([0x11; 32])));
+
+        // verify_search per-kind counts must match the indexed corpus and sum to records.
+        let verified = book.verify_search(None, &records).unwrap();
+        assert_eq!(verified.entries, 0);
+        assert_eq!(verified.documents, 1);
+        assert_eq!(verified.findings, 0);
+        assert_eq!(
+            verified.entries + verified.documents + verified.findings,
+            verified.records
+        );
+        assert_eq!(verified.records, 1);
     }
 }

@@ -566,4 +566,114 @@ fn legacy_external_records_still_verify_and_never_repair_missing_or_changed_blob
     }
 }
 
+#[test]
+fn scoped_certificate_store_rejects_uncommitted_prefix_and_backdated_records() {
+    let (mut h, _) = Harness::with_posts(1);
+    let scoped_cap = Capability::embedded(PRINCIPAL, &["read", "produce"])
+        .unwrap()
+        .for_accounts(&["1000", "4000"])
+        .unwrap();
+    let cert = h
+        .book
+        .certify_scoped_period_activity(&h.cx(), PRINCIPAL, &scoped_cap, &[PERIOD.into()], None)
+        .unwrap()
+        .unwrap()
+        .certificate;
+    let retained = h
+        .runtime
+        .block_on(
+            h.book
+                .retain_scoped_period_activity(&h.cx(), PRINCIPAL, &scoped_cap, &cert),
+        )
+        .unwrap()
+        .unwrap();
+    let head = h.head();
+    assert_eq!(retained.recorded_at, head);
+    assert_eq!(
+        read_scoped_period_activity(
+            &h.book.db,
+            &h.cx().query(),
+            h.book.context(),
+            &cert.digest,
+            head,
+        )
+        .unwrap()
+        .unwrap(),
+        cert
+    );
+    let future = read_scoped_period_activity(
+        &h.book.db,
+        &h.cx().query(),
+        h.book.context(),
+        &cert.digest,
+        CommitSeq(head.0 + 1),
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(future.code, crate::certificate::code::CERTIFICATE_INVALID);
+    assert_eq!(future.exit, exit::VERIFICATION);
+
+    // A scoped certificate claiming a known-at coordinate at or beyond the
+    // storage record's creating sequence cannot be retained or read back.
+    let (h_ahead, _) = Harness::with_posts(5);
+    let cert_ahead = h_ahead
+        .book
+        .certify_scoped_period_activity(
+            &h_ahead.cx(),
+            PRINCIPAL,
+            &scoped_cap,
+            &[PERIOD.into()],
+            None,
+        )
+        .unwrap()
+        .unwrap()
+        .certificate;
+    assert!(cert_ahead.known_at > CommitSeq(head.0 + 1));
+
+    let refused_retain = h
+        .runtime
+        .block_on(retain_scoped_period_activity(
+            &mut h.book.db,
+            &h.cx(),
+            h.book.context(),
+            &cert_ahead,
+            head,
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        refused_retain.code,
+        crate::certificate::code::CERTIFICATE_INVALID
+    );
+    assert_eq!(refused_retain.exit, exit::VERIFICATION);
+    assert_eq!(h.head(), head);
+
+    let raw = cert_ahead.canonical_bytes().unwrap();
+    let batch = chunks::stage(
+        &h.cx().query(),
+        h.book.context(),
+        &cert_ahead.digest,
+        certificate_vid(BOOK, &cert_ahead.digest),
+        raw,
+    )
+    .unwrap()
+    .unwrap();
+    let injected_at = h.write(batch);
+    assert!(injected_at <= cert_ahead.known_at);
+    let refused_read = read_scoped_period_activity(
+        &h.book.db,
+        &h.cx().query(),
+        h.book.context(),
+        &cert_ahead.digest,
+        injected_at,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(
+        refused_read.code,
+        crate::certificate::code::CERTIFICATE_INVALID
+    );
+    assert_eq!(refused_read.exit, exit::VERIFICATION);
+}
+
 mod adversarial;

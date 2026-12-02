@@ -1041,6 +1041,13 @@ async fn recorded_replacement<V: Vfs + Clone>(
             "a correction cannot have creating sequence zero",
         )));
     };
+    if (crate::post::requires_aggregate_basis(plan.reversal().intent().proposal())?
+        || crate::post::requires_aggregate_basis(plan.replacement().intent().proposal())?)
+        && let Err(refusal) =
+            crate::post::check_aggregate_basis(plan.reversal().certificate().snapshot_seq, before)
+    {
+        return Ok(Err(refusal));
+    }
     if sequence != second.created_at
         || sequence <= plan.reversal().certificate().snapshot_seq
         || !accounting_unchanged_between(
@@ -1213,6 +1220,15 @@ pub async fn commit_replacement_plan<V: Vfs + Clone>(
         Ok(None) => {}
     }
     let head = db.frontier()?;
+    // Metadata tolerance belongs to point-only plans. An aggregate correction
+    // retains its reviewed committing prefix even when a later publication
+    // changes no point witness or accounting amount (plan §5.10).
+    if (crate::post::requires_aggregate_basis(plan.reversal().intent().proposal())?
+        || crate::post::requires_aggregate_basis(plan.replacement().intent().proposal())?)
+        && let Err(refusal) = crate::post::check_aggregate_basis(certificate.snapshot_seq, head)
+    {
+        return Ok(Err(refusal));
+    }
     if !accounting_unchanged_between(db, ctx, certificate.snapshot_seq, head, cvid).await? {
         return Ok(Err(invalidated(
             "the correction's accounting basis changed; rehearse the complete pair again",
@@ -1289,5 +1305,489 @@ pub async fn commit_replacement_plan<V: Vfs + Clone>(
         }
         Err(refusal) if refusal.exit == exit::CONFLICT => Ok(Err(invalidated(refusal.message))),
         Err(refusal) => Ok(Err(refusal)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use asupersync::Budget;
+    use asupersync::runtime::RuntimeBuilder;
+    use fa_model::entry::SCHEMA_MINOR;
+    use fa_model::{
+        BaseTotals, EntryOrigin, EntryPayload, EvidenceRef, Erasable, LegPayload, Oid, SealKey,
+        Supersession, SupersessionKind, SymbolTable,
+    };
+    use fa_money::{Amount, RoundingLaw, Side, UnitRegistry};
+    use fa_registry::evidence_policy::EvidencePolicy;
+    use fa_time::{DateDay, FiscalCalendar};
+    use fgdb::DatabaseKeys;
+    use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+    use crate::fx::{
+        FxLawId, FxRateDocument, FxRatePurpose, FxRateTerms, RATE_DOCUMENT_KIND,
+        RATE_EVIDENCE_ROLE,
+    };
+    use crate::genesis::{AccountSpec, UnitPolicy};
+
+    #[test]
+    fn commit_replacement_plan_refuses_metadata_rebase_for_aggregate_reversal_and_allows_point_only()
+    {
+        const PRINCIPAL: VId = VId(81);
+        const REVIEWER: VId = VId(82);
+
+        let runtime = RuntimeBuilder::new().build().unwrap();
+        let root = runtime.request_cx_with_budget(Budget::INFINITE);
+        let ctx = PurposeContexts::narrow_runtime_root(&root);
+        let keys = DatabaseKeys::new(
+            [0x81; 32],
+            DatabaseSecurityNamespaceId([0x82; 32]),
+            [0x83; 32],
+        );
+        let mut db = runtime
+            .block_on(Database::open_memory(&ctx.commit(), keys))
+            .unwrap();
+
+        let units = UnitRegistry::with_defaults();
+        let usd = units.lookup("USD").unwrap();
+        let eur = units.lookup("EUR").unwrap();
+        let calendar = FiscalCalendar::monthly("cal", 1, 1).unwrap();
+        let symbols = SymbolTable::compiled();
+        let spec = crate::genesis::BookSpec {
+            book_id: Id128([0x84; 16]),
+            name: "Replacement plan aggregate basis test".into(),
+            base_unit: usd,
+            calendar: calendar.clone(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        };
+        runtime
+            .block_on(crate::genesis::create_book(
+                &mut db, &ctx, &spec, &units, &symbols,
+            ))
+            .unwrap();
+        let book = BookContext {
+            book_id: spec.book_id,
+            calendar,
+            units,
+            seal_key: SealKey([0x85; 32]),
+            symbols,
+        };
+        let cap = Capability::embedded(PRINCIPAL, &["post", "schema_change", "close"]).unwrap();
+        let cap_rev = Capability::embedded(REVIEWER, &["approve"]).unwrap();
+        let day = DateDay::from_ymd(2026, 3, 15).unwrap();
+        let seal = |text: &str, nonce: u8| {
+            Erasable::seal(
+                &text.to_string(),
+                None,
+                &book.seal_key,
+                [nonce; 32],
+                [nonce; 24],
+            )
+        };
+
+        let open_leaf = |db: &mut Database<_>,
+                         code: &str,
+                         account_type: u8,
+                         unit_policy: UnitPolicy,
+                         key: &[u8],
+                         nonce: u8| {
+            let acc_spec = AccountSpec {
+                code: code.into(),
+                name: code.into(),
+                account_type,
+                normal_balance: 0,
+                is_leaf: true,
+                unit_policy,
+                parent_code: None,
+                limit: None,
+            };
+            runtime
+                .block_on(crate::chart::open_account(
+                    db,
+                    &ctx,
+                    &book,
+                    &acc_spec,
+                    DateDay::from_ymd(2026, 1, 1).unwrap(),
+                    None,
+                    PRINCIPAL,
+                    day,
+                    key,
+                    seal(code, nonce),
+                    &cap,
+                ))
+                .unwrap()
+                .unwrap()
+                .account_vid
+        };
+        let cash_usd = open_leaf(&mut db, "1000", 1, UnitPolicy::Single(usd), b"cash-u", 1);
+        let rent_usd = open_leaf(&mut db, "6100", 5, UnitPolicy::Single(usd), b"rent-u", 2);
+        let cash_eur = open_leaf(&mut db, "1010", 1, UnitPolicy::Single(eur), b"cash-e", 3);
+        let rent_eur = open_leaf(&mut db, "6110", 5, UnitPolicy::Single(eur), b"rent-e", 4);
+        runtime
+            .block_on(crate::period_creation::create_periods(
+                &mut db,
+                &ctx,
+                &book,
+                2026,
+                PRINCIPAL,
+                seal("create 2026", 5),
+                &cap,
+            ))
+            .unwrap()
+            .unwrap();
+        runtime
+            .block_on(crate::period::transition_period(
+                &mut db,
+                &ctx,
+                &book,
+                "FY2026-P03",
+                fa_time::PeriodTransition::Open,
+                PRINCIPAL,
+                0,
+                b"open-p03",
+                seal("open p03", 15),
+                &cap,
+                &[],
+            ))
+            .unwrap()
+            .unwrap();
+
+        let policy = EvidencePolicy::embedded().unwrap();
+        let invoice_kind = policy.kind_by_name("Invoice").unwrap().tag;
+        let inv = runtime
+            .block_on(crate::upload::upload_document(
+                &mut db,
+                &ctx,
+                &book,
+                &cap,
+                crate::upload::UploadRequest {
+                    kind: invoice_kind,
+                    mime: "text/plain".into(),
+                    bytes: b"invoice-evidence".to_vec(),
+                    asserted_grade: None,
+                },
+            ))
+            .unwrap()
+            .unwrap();
+        runtime
+            .block_on(crate::attestation::record_review(
+                &mut db,
+                &ctx,
+                &book,
+                &cap_rev,
+                None,
+                REVIEWER,
+                inv.oid,
+                vec![],
+            ))
+            .unwrap()
+            .unwrap();
+        let inv_ref = EvidenceRef {
+            document_oid: inv.oid,
+            doc_commit: inv.doc_commit,
+            role: 1,
+        };
+
+        let rate_doc = FxRateDocument::new(
+            FxRateTerms {
+                base_unit: usd,
+                quote_unit: eur,
+                rate_num: 11,
+                rate_den: 10,
+                rounding: RoundingLaw::HalfEven,
+            },
+            day,
+            1,
+            FxRatePurpose::SpotClose,
+            "ECB spot",
+        )
+        .unwrap();
+        let rate_up = runtime
+            .block_on(crate::upload::upload_document(
+                &mut db,
+                &ctx,
+                &book,
+                &cap,
+                crate::upload::UploadRequest {
+                    kind: RATE_DOCUMENT_KIND,
+                    mime: "application/vnd.franken.fx-rate.v1".into(),
+                    bytes: rate_doc.canonical_bytes().unwrap(),
+                    asserted_grade: None,
+                },
+            ))
+            .unwrap()
+            .unwrap();
+        let rate_ref = EvidenceRef {
+            document_oid: rate_up.oid,
+            doc_commit: rate_up.doc_commit,
+            role: RATE_EVIDENCE_ROLE,
+        };
+
+        let make_proposal = |class: EntryClass,
+                             legs: Vec<LegPayload>,
+                             base_totals: Option<BaseTotals>,
+                             mut evidence: Vec<EvidenceRef>,
+                             supersession: Vec<Supersession>,
+                             key: &[u8],
+                             nonce: u8| {
+            evidence.sort();
+            evidence.dedup();
+            let unit_totals = EntryPayload::fold_unit_totals(&legs).unwrap();
+            EntryPayload {
+                schema_minor: SCHEMA_MINOR,
+                book_id: book.book_id,
+                branch_id: Id128::TRUNK,
+                class,
+                effective_date: day,
+                document_date: None,
+                description: seal("replacement test", nonce),
+                effective_period: None,
+                legs,
+                control: None,
+                unit_totals,
+                base_totals,
+                idempotency_key: key.to_vec(),
+                origin: EntryOrigin::Intent {
+                    intent_oid: Oid([nonce; 32]),
+                    intent_kind: 1,
+                },
+                principal_ref: PRINCIPAL,
+                session_ref: None,
+                evidence,
+                supersession,
+                pending: None,
+                external_ids: vec![],
+                tags: vec![],
+                extensions: vec![],
+            }
+        };
+
+        // 1. Positive control: point-only USD replacement plan tolerates a
+        //    pure metadata commit between planning and commit.
+        let usd_orig_legs = vec![
+            LegPayload::simple(Side::Debit, rent_usd, Amount::new(usd, 1_000)),
+            LegPayload::simple(Side::Credit, cash_usd, Amount::new(usd, 1_000)),
+        ];
+        let usd_orig = runtime
+            .block_on(crate::post::post(
+                &mut db,
+                &ctx,
+                &book,
+                PostRequest {
+                    proposal: make_proposal(
+                        EntryClass::ORIGINAL,
+                        usd_orig_legs,
+                        None,
+                        vec![inv_ref],
+                        vec![],
+                        b"usd-orig",
+                        10,
+                    ),
+                    approvals: vec![],
+                    capability: cap.clone(),
+                    plan_certificate: None,
+                },
+            ))
+            .unwrap()
+            .unwrap()
+            .entry_ref();
+        let usd_rev = make_proposal(
+            EntryClass::REVERSAL,
+            vec![
+                LegPayload::simple(Side::Credit, rent_usd, Amount::new(usd, 1_000)),
+                LegPayload::simple(Side::Debit, cash_usd, Amount::new(usd, 1_000)),
+            ],
+            None,
+            vec![inv_ref],
+            vec![Supersession {
+                target: usd_orig,
+                kind: SupersessionKind::Reverses,
+                reason_code: 1,
+            }],
+            b"usd-rev",
+            11,
+        );
+        let usd_rep = make_proposal(
+            EntryClass::REPLACEMENT,
+            vec![
+                LegPayload::simple(Side::Debit, rent_usd, Amount::new(usd, 1_200)),
+                LegPayload::simple(Side::Credit, cash_usd, Amount::new(usd, 1_200)),
+            ],
+            None,
+            vec![inv_ref],
+            vec![Supersession {
+                target: usd_orig,
+                kind: SupersessionKind::Replaces,
+                reason_code: 1,
+            }],
+            b"usd-rep",
+            12,
+        );
+        let usd_plan = plan_replacement(
+            &mut db,
+            &ctx,
+            &book,
+            cap.clone(),
+            PostIntent::new(usd_rev, vec![]).unwrap(),
+            PostIntent::new(usd_rep, vec![]).unwrap(),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        let mut meta = WriteBatch::new(relation::CITES);
+        meta.create_vertex(VId(99_001), vec![label::ACCESS_EVENT], vec![]);
+        runtime.block_on(db.write(&ctx.commit(), meta)).unwrap();
+
+        let committed_usd = runtime
+            .block_on(commit_replacement_plan(
+                &mut db,
+                &ctx,
+                &book,
+                cap.clone(),
+                usd_plan,
+                None,
+            ))
+            .unwrap();
+        assert!(
+            committed_usd.is_ok(),
+            "point-only replacement plan must tolerate metadata commits: {committed_usd:?}"
+        );
+
+        // 2. Negative control: foreign-currency EUR replacement plan requires
+        //    an exact aggregate basis and MUST refuse after a metadata commit.
+        let fx_leg = |side: Side, account: VId, eur_amt: i128, usd_amt: i128| {
+            let mut leg = LegPayload::simple(side, account, Amount::new(eur, eur_amt));
+            leg.base_amount = Some(Amount::new(usd, usd_amt));
+            leg
+        };
+        let fx_totals = |usd_amt: i128| BaseTotals {
+            unit_id: usd.0,
+            debits: usd_amt,
+            credits: usd_amt,
+            fx_law_oid: FxLawId::SpotClose.oid(),
+            rate_doc_oids: vec![rate_up.oid],
+            residual: None,
+        };
+        let eur_orig = runtime
+            .block_on(crate::post::post(
+                &mut db,
+                &ctx,
+                &book,
+                PostRequest {
+                    proposal: make_proposal(
+                        EntryClass::ORIGINAL,
+                        vec![
+                            fx_leg(Side::Debit, rent_eur, 1_000, 1_100),
+                            fx_leg(Side::Credit, cash_eur, 1_000, 1_100),
+                        ],
+                        Some(fx_totals(1_100)),
+                        vec![inv_ref, rate_ref],
+                        vec![],
+                        b"eur-orig",
+                        20,
+                    ),
+                    approvals: vec![],
+                    capability: cap.clone(),
+                    plan_certificate: None,
+                },
+            ))
+            .unwrap()
+            .unwrap()
+            .entry_ref();
+        let eur_rev = make_proposal(
+            EntryClass::REVERSAL,
+            vec![
+                fx_leg(Side::Credit, rent_eur, 1_000, 1_100),
+                fx_leg(Side::Debit, cash_eur, 1_000, 1_100),
+            ],
+            Some(fx_totals(1_100)),
+            vec![inv_ref, rate_ref],
+            vec![Supersession {
+                target: eur_orig,
+                kind: SupersessionKind::Reverses,
+                reason_code: 1,
+            }],
+            b"eur-rev",
+            21,
+        );
+        let eur_rep = make_proposal(
+            EntryClass::REPLACEMENT,
+            vec![
+                fx_leg(Side::Debit, rent_eur, 2_000, 2_200),
+                fx_leg(Side::Credit, cash_eur, 2_000, 2_200),
+            ],
+            Some(fx_totals(2_200)),
+            vec![inv_ref, rate_ref],
+            vec![Supersession {
+                target: eur_orig,
+                kind: SupersessionKind::Replaces,
+                reason_code: 1,
+            }],
+            b"eur-rep",
+            22,
+        );
+        let eur_plan = plan_replacement(
+            &mut db,
+            &ctx,
+            &book,
+            cap.clone(),
+            PostIntent::new(eur_rev.clone(), vec![]).unwrap(),
+            PostIntent::new(eur_rep.clone(), vec![]).unwrap(),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        let mut meta2 = WriteBatch::new(relation::CITES);
+        meta2.create_vertex(VId(99_002), vec![label::ACCESS_EVENT], vec![]);
+        runtime.block_on(db.write(&ctx.commit(), meta2)).unwrap();
+
+        let err = runtime
+            .block_on(commit_replacement_plan(
+                &mut db,
+                &ctx,
+                &book,
+                cap.clone(),
+                eur_plan,
+                None,
+            ))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, code::PLAN_INVALIDATED);
+        assert_eq!(err.exit, exit::CONFLICT);
+        assert!(
+            err.message.contains("aggregate basis"),
+            "unexpected refusal: {}",
+            err.message
+        );
+
+        // Replanning at the current head without any intervening commit succeeds.
+        let fresh_eur_plan = plan_replacement(
+            &mut db,
+            &ctx,
+            &book,
+            cap.clone(),
+            PostIntent::new(eur_rev, vec![]).unwrap(),
+            PostIntent::new(eur_rep, vec![]).unwrap(),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            runtime
+                .block_on(commit_replacement_plan(
+                    &mut db,
+                    &ctx,
+                    &book,
+                    cap,
+                    fresh_eur_plan,
+                    None,
+                ))
+                .unwrap()
+                .is_ok()
+        );
     }
 }

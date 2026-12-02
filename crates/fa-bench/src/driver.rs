@@ -521,6 +521,9 @@ pub fn run_sample(
             legs
         }
         Scale::PerRound(per_round) if workload == "endurance_sustained_post" => {
+            let stated = per_round.checked_mul(args.rounds).ok_or_else(|| {
+                format!("{workload} stated work overflows u64 for {} rounds", args.rounds)
+            })?;
             let dir = args.dir.ok_or_else(|| {
                 format!("{workload} writes a directory book: --dir <new directory>")
             })?;
@@ -534,12 +537,17 @@ pub fn run_sample(
                         run.entries_committed
                     ));
                 }
-                counted += run.entries_committed;
+                counted = counted
+                    .checked_add(run.entries_committed)
+                    .ok_or_else(|| format!("{workload} committed count overflows u64"))?;
                 samples_us.push(run.elapsed_us);
             }
-            per_round * args.rounds
+            stated
         }
         Scale::PerRound(per_round) => {
+            let stated = per_round.checked_mul(args.rounds).ok_or_else(|| {
+                format!("{workload} stated work overflows u64 for {} rounds", args.rounds)
+            })?;
             let dir = args.dir.ok_or_else(|| {
                 format!("{workload} writes a directory book: --dir <new directory>")
             })?;
@@ -557,10 +565,12 @@ pub fn run_sample(
                         written.committed
                     ));
                 }
-                counted += written.committed;
+                counted = counted
+                    .checked_add(written.committed)
+                    .ok_or_else(|| format!("{workload} committed count overflows u64"))?;
                 samples_us.push(written.elapsed_us);
             }
-            per_round * args.rounds
+            stated
         }
     };
     Ok((
@@ -736,12 +746,14 @@ pub fn drive(request: &Drive<'_>) -> Result<BenchOutcome, BenchError> {
                     manifest.bench_name
                 )));
             };
+            let Some(stated) = per_round.checked_mul(request.rounds) else {
+                return Ok(unmeasured(format!(
+                    "{} stated work overflows u64 for {} rounds",
+                    manifest.bench_name, request.rounds
+                )));
+            };
             let at = |side: &str| vec!["--dir".to_string(), dir.join(side).display().to_string()];
-            (
-                common(at("candidate")),
-                common(at("incumbent")),
-                per_round * request.rounds,
-            )
+            (common(at("candidate")), common(at("incumbent")), stated)
         }
     };
     let candidate = sample(request.candidate, workload.workload, &candidate_args)
@@ -870,6 +882,19 @@ mod tests {
             run_sample("bundle_production_and_verify", &args(None, None))
                 .unwrap_err()
                 .contains("--entries")
+        );
+        assert!(
+            run_sample(
+                "batched_post",
+                &SampleArgs {
+                    scale: None,
+                    dir: Some(Path::new("/nonexistent-overflow-dir")),
+                    rounds: u64::MAX,
+                    seed: 1,
+                },
+            )
+            .unwrap_err()
+            .contains("overflows")
         );
     }
 }

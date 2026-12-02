@@ -796,16 +796,21 @@ pub async fn create_recurring<V: Vfs + Clone>(
         vec![],
     );
     txn.write(db, stage)?;
-    finish(db, ctx, txn, schedule, entry.entry_ref(evid)).await
+    finish(db, ctx, txn, capability, schedule, entry.entry_ref(evid)).await
 }
 
 async fn finish<V: Vfs + Clone>(
     db: &mut Database<V>,
     ctx: &PurposeContexts,
     mut txn: WriteTxn,
+    capability: &Capability,
     schedule: VId,
     control_entry: EntryRef,
 ) -> Outcome<RecurringRecorded> {
+    if let Err(d) = fa_policy::current(capability, db.frontier()?) {
+        txn.abort();
+        return Ok(Err(policy::refusal(&d)));
+    }
     match txn.commit(db, &ctx.commit()).await {
         Ok(recorded_at) => Ok(Ok(RecurringRecorded {
             schedule,
@@ -816,6 +821,10 @@ async fn finish<V: Vfs + Clone>(
         Err(WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { detail, .. })) => {
             Ok(Err(conflict("recurring lifecycle", detail)))
         }
+        Err(WriteTxnError::Write(fgdb::WriteError::CompareAndSetMismatch(_))) => Ok(Err(conflict(
+            "recurring lifecycle",
+            "the schedule state changed concurrently",
+        ))),
         Err(WriteTxnError::Write(
             fgdb::WriteError::AlreadyLive { .. } | fgdb::WriteError::IdentitySpent { .. },
         )) => Ok(Err(conflict(
@@ -1687,7 +1696,7 @@ pub async fn cancel_recurring<V: Vfs + Clone>(
         vec![],
     );
     txn.write(db, stage)?;
-    finish(db, ctx, txn, schedule, entry.entry_ref(evid)).await
+    finish(db, ctx, txn, capability, schedule, entry.entry_ref(evid)).await
 }
 
 pub(crate) fn admission(

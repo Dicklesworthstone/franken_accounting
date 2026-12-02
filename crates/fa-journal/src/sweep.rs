@@ -660,7 +660,7 @@ pub async fn record_tick<V: asupersync::fs::Vfs + Clone>(
     db: &mut Database<V>,
     ctx: &PurposeContexts,
     book: &BookContext,
-    mut req: TickRequest,
+    req: TickRequest,
 ) -> Outcome<Ticked> {
     if req.source != SOURCE_DAEMON_CLOCK {
         return Ok(Err(Refusal::new(
@@ -715,7 +715,6 @@ pub async fn record_tick<V: asupersync::fs::Vfs + Clone>(
     if let Err(refusal) = crate::scratch::ensure_history(db, ctx).await? {
         return Ok(Err(refusal));
     }
-    let prev_corroborated = latest_corroborated_tick(db, None)?;
     let txn_cx = ctx.txn();
     let mut txn = db.begin(&txn_cx)?;
     // Not revoked (plan §14.2): the first read, before the identity.
@@ -758,19 +757,31 @@ pub async fn record_tick<V: asupersync::fs::Vfs + Clone>(
         return Ok(Err(refusal));
     }
     let (witnessed, latest) = tick_witness(&txn, db)?;
+    // Derive the corroborated baseline from the transaction's own snapshot
+    // (`txn.basis()`) so a concurrent corroborated tick cannot slip between
+    // an earlier pre-transaction read and the witnessed `LATEST_TICK` CAS.
+    let prev_corroborated = match latest {
+        None => None,
+        Some(_) => latest_corroborated_tick(db, Some(txn.basis()))?,
+    };
     if let Some(corr) = prev_corroborated
         && Some(corr) != latest
     {
         let _ = txn.vertex(db, corr.entry)?;
     }
-    req.monotonic_ok = effective_monotonic_ok(
-        req.observed_utc_ns,
-        req.monotonic_ok,
+    let mut effective_req = req.clone();
+    effective_req.monotonic_ok = effective_monotonic_ok(
+        effective_req.observed_utc_ns,
+        effective_req.monotonic_ok,
         prev_corroborated.or(latest),
     );
-    let baseline = prev_corroborated.or(if req.monotonic_ok { None } else { latest });
+    let baseline = prev_corroborated.or(if effective_req.monotonic_ok {
+        None
+    } else {
+        latest
+    });
     if let Some(prev) = baseline
-        && req.observed_utc_ns <= prev.observed_utc_ns
+        && effective_req.observed_utc_ns <= prev.observed_utc_ns
     {
         txn.abort();
         return Ok(Err(Refusal::new(
@@ -778,7 +789,7 @@ pub async fn record_tick<V: asupersync::fs::Vfs + Clone>(
             exit::REFUSAL,
             format!(
                 "tick {} ns does not follow the book's latest tick {} ns (entry {:032x})",
-                req.observed_utc_ns, prev.observed_utc_ns, prev.entry.0
+                effective_req.observed_utc_ns, prev.observed_utc_ns, prev.entry.0
             ),
             "plan §7.1a (ticks are strictly increasing; a rollback is refused)",
             format!(
@@ -787,7 +798,7 @@ pub async fn record_tick<V: asupersync::fs::Vfs + Clone>(
             ),
         )));
     }
-    let proposal = tick_proposal(book, &req);
+    let proposal = tick_proposal(book, &effective_req);
     let proposal_digest = proposal.proposal_digest()?;
     let epoch = policy::epoch_witness(&txn, db)?;
     let preparer = Party::for_capability(req.principal_ref, &req.capability);

@@ -1190,6 +1190,13 @@ fn two_principal_approvals(
     Ok(out)
 }
 
+fn ensure_keys_parent_dir(keys_file: &Path) -> Result<(), BookError> {
+    if let Some(parent) = keys_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| BookError::Io(parent.to_path_buf(), e))?;
+    }
+    Ok(())
+}
+
 /// Initialize a deterministic demo book at `dir` (and its key file at `keys_file`)
 /// for `(scenario, seed)`, returning the full [`DemoInitialized`] summary and
 /// writing `<dir>/README.md`.
@@ -1222,9 +1229,7 @@ pub fn init_dir(
     };
 
     std::fs::create_dir_all(dir).map_err(|e| BookError::Io(dir.to_path_buf(), e))?;
-    if let Some(parent) = keys_file.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| BookError::Io(parent.to_path_buf(), e))?;
-    }
+    ensure_keys_parent_dir(keys_file)?;
     let keys = BookKeys::generate(&key_entropy)?;
     keys.save(keys_file)?;
     let mut book = Book::create_dir(dir, keys, spec, book_entropy)?;
@@ -2701,4 +2706,24 @@ pub fn render_readme(info: &DemoInitialized) -> String {
     }
     out.push_str("```\n");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ensure_keys_parent_dir_accepts_bare_filename_and_creates_nested_parent() {
+        ensure_keys_parent_dir(Path::new("book.keys"))
+            .expect("bare relative keys filename has empty parent and must not fail");
+
+        let nested_parent = std::env::temp_dir().join(format!(
+            "fa-demo-keys-parent-{}-nested",
+            std::process::id()
+        ));
+        let keys_path = nested_parent.join("book.keys");
+        ensure_keys_parent_dir(&keys_path).expect("nested parent should be created");
+        assert!(nested_parent.is_dir());
+        let _ = std::fs::remove_dir(&nested_parent);
+    }
 }

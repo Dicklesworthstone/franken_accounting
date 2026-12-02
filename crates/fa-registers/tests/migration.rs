@@ -1953,9 +1953,24 @@ fn scratch_replay_equals_the_source_at_every_mapped_seq() {
         for p in &mut shifted.pairs {
             p.scratch_seq = CommitSeq(p.scratch_seq.0.saturating_sub(1));
         }
-        for bad in [&gap, &swapped, &marker, &shifted] {
+        for (bad, first_difference) in [
+            (&gap, Some(n / 2)),
+            (&swapped, None),
+            (&marker, Some(n / 2)),
+            (&shifted, None),
+        ] {
             let r = verify(&k, &scratch, bad).expect_err("a planted map");
             assert_eq!((r.code, r.exit), ("FA-REF-135", exit::VERIFICATION), "{r}");
+            if let Some(first) = first_difference {
+                assert_eq!(
+                    r.message,
+                    format!(
+                        "the map does not name exactly the source's accounting commits through {}: {n} expected, {} named, first difference at pair {first}",
+                        prefix.0,
+                        bad.pairs.len()
+                    )
+                );
+            }
             *refused.entry("FA-REF-135").or_default() += 1;
         }
         // At the head, a prefix moved past the source's frontier and nothing
@@ -2272,6 +2287,11 @@ fn replay_verification_decodes_only_each_pairs_new_rows() {
             .map(|(_, entry, _)| entry.proposal.legs.len())
             .sum();
         eprintln!("replay prefix={prefix:?} entries={entries} work={work:?}");
+        assert_eq!(
+            work.source_map_batches,
+            usize::try_from(prefix.0).unwrap() + usize::from(prefix < head),
+            "visit the authenticated prefix and at most one later batch"
+        );
         assert_eq!(
             work.identities_compared,
             2 * entries,

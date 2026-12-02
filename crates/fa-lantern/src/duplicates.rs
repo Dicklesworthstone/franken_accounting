@@ -383,7 +383,9 @@ impl Procedure for SameSameSame {
             BTreeMap::new();
         let mut population = 0u64;
         let lineage = Lineages::new(snapshot, work)?;
-        for e in snapshot.live_postings()? {
+        let mut live = snapshot.live_postings()?;
+        live.sort_by_key(|e| e.vid);
+        for e in live {
             work.entry()?;
             population += 1;
             let (list, selected) = groups

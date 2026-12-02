@@ -1633,7 +1633,8 @@ impl ToolSpec {
                 None | Some(JsonValue::Null) => Ok(None),
                 Some(JsonValue::String(s)) => Ok(Some(s.clone())),
                 Some(JsonValue::Number(n))
-                    if mcp.integer_flags.iter().any(|f| property(f) == name) =>
+                    if (n.is_i64() || n.is_u64())
+                        && mcp.integer_flags.iter().any(|f| property(f) == name) =>
                 {
                     Ok(Some(n.to_string()))
                 }
@@ -4373,5 +4374,27 @@ mod tests {
                 "{arguments}"
             );
         }
+    }
+
+    #[test]
+    fn integer_flags_reject_floating_point_numbers_directly() {
+        let reg = fa_cli::verbs::registry().unwrap();
+        let mcp = McpRegistry::parse(SOURCE, reg).unwrap();
+        let flag = mcp
+            .integer_flags
+            .first()
+            .expect("registry declares integer flags");
+        let prop = property(flag);
+        let tool = mcp
+            .tools
+            .iter()
+            .find(|t| t.allowed_flags.iter().any(|f| f == flag))
+            .expect("tool using integer flag");
+        let mut args = serde_json::Map::new();
+        args.insert(prop.clone(), json!(1.5));
+        let err = tool
+            .invocation(&mcp, reg, &JsonValue::Object(args))
+            .expect_err("float on integer flag must fail argv conversion");
+        assert!(err.message.contains(&prop), "{}", err.message);
     }
 }

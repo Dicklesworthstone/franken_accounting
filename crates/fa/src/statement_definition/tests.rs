@@ -805,3 +805,44 @@ fn a_rewritten_definition_fails_book_verification_without_poisoning_older_histor
     assert_eq!(old.definition, active.definition);
     assert_eq!(old.activation, active.activation);
 }
+
+#[test]
+fn future_known_at_is_refused_after_read_authorization_not_reported_as_corruption() {
+    let harness = Harness::new();
+    let cx = harness.cx();
+    let future = CommitSeq(harness.head().0 + 1);
+    let read = cap(PREPARER, &["read"]);
+    let denied = cap(PREPARER, &["rule_change"]);
+
+    let lint_denied = harness
+        .book
+        .lint_statement_definition(&cx, &denied, &definition(1), future)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(lint_denied.code, fa_journal::refusal::code::CAPABILITY);
+
+    let active_denied = harness
+        .book
+        .active_statement_definition(&cx, &denied, "company-income", day(1), future)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(active_denied.code, fa_journal::refusal::code::CAPABILITY);
+
+    let lint_future = harness
+        .book
+        .lint_statement_definition(&cx, &read, &definition(1), future)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(lint_future.code, fa_journal::refusal::code::STRUCTURE);
+    assert_eq!(lint_future.exit, fa_journal::exit::USAGE);
+    assert!(lint_future.message.contains("beyond the book head"));
+
+    let active_future = harness
+        .book
+        .active_statement_definition(&cx, &read, "company-income", day(1), future)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(active_future.code, fa_journal::refusal::code::STRUCTURE);
+    assert_eq!(active_future.exit, fa_journal::exit::USAGE);
+    assert!(active_future.message.contains("beyond the book head"));
+}

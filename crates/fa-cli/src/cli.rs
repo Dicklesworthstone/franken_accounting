@@ -2869,15 +2869,18 @@ fn bound_payload_class(verb: &str, args: &Args) -> Option<EntryClass> {
             Some(EntryClass::SCHEMA_CONTROL)
         }
         ("chart", Some("lot-policy")) if sub2 == Some("set") => Some(EntryClass::SCHEMA_CONTROL),
+        ("rule", Some("propose")) => Some(EntryClass::SCHEMA_CONTROL),
         ("cash-policy", Some("define" | "activate"))
-        | ("rule", Some("define" | "activate"))
+        | ("rule", Some("activate"))
         | ("statement", Some("define" | "activate"))
         | ("capability", Some("issue" | "revoke"))
         | ("close", Some("map")) => Some(EntryClass::POLICY_CONTROL),
         ("document", Some("retention")) if sub2 == Some("activate") => {
             Some(EntryClass::POLICY_CONTROL)
         }
-        ("principal", Some("key")) if sub2 == Some("add") => Some(EntryClass::POLICY_CONTROL),
+        ("principal", Some("key")) if matches!(sub2, Some("add" | "retire")) => {
+            Some(EntryClass::POLICY_CONTROL)
+        }
         ("statement", Some("issue")) => Some(EntryClass::ISSUANCE_CONTROL),
         ("hold", Some("place" | "release")) => Some(EntryClass::HOLD_CONTROL),
         (
@@ -4618,10 +4621,17 @@ fn book_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 None => None,
                 Some("UTC") => Some(fa_journal::TimeZonePolicy::Utc),
                 Some(zone) => {
-                    return Err(usage(
-                        format!("time zone `{zone}` is not supported"),
-                        "--time-zone UTC (the registered policy), or omit it to leave the policy undeclared",
-                    ));
+                    let policy = zone
+                        .strip_prefix("UTC")
+                        .and_then(|offset| fa_time::instant::parse_utc_offset_minutes(offset).ok())
+                        .and_then(fa_journal::TimeZonePolicy::fixed_offset_minutes)
+                        .ok_or_else(|| {
+                            usage(
+                                format!("time zone `{zone}` is not supported"),
+                                "use --time-zone UTC or --time-zone UTC-05:00, or omit the flag to leave the policy undeclared",
+                            )
+                        })?;
+                    Some(policy)
                 }
             };
             let opening_date = match args.flag("--opening-date") {
@@ -5896,9 +5906,10 @@ fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             fa_policy::require_class(&capability, Some(EntryClass::PERIOD_CONTROL))
                 .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
             let mut book = ctx.books.open(args)?;
-            let key = if let Some(key) = args.flag("--key") {
-                key.as_bytes().to_vec()
-            } else {
+            let transition_key = |book: &Book| -> Result<Vec<u8>, Fail> {
+                if let Some(key) = args.flag("--key") {
+                    return Ok(key.as_bytes().to_vec());
+                }
                 // The visible period row's version starts at its state
                 // transition. Reopening can return to the same state name,
                 // while unrelated approvals do not change this version.
@@ -5911,7 +5922,7 @@ fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     b"fa:period-transition-key:v1",
                     &[code.as_bytes(), t.as_bytes(), &version.to_le_bytes()],
                 );
-                hex(&digest).into_bytes()
+                Ok(hex(&digest).into_bytes())
             };
             let approval_flags = args.flag_all("--approval");
             // Every branch but the plan commit has a reason of its own.
@@ -5943,6 +5954,7 @@ fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             // resolve against the caller's working directory, as every file
             // argument does (a daemon writes and reads the client's).
             if args.switch("--dry-run") {
+                let key = transition_key(&book)?;
                 // Read-only sessions may inspect the state-machine proposal.
                 // Select that limited scope before execution; never turn an
                 // actual rehearsal refusal into a successful fallback.
@@ -6027,6 +6039,7 @@ fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         "use --dry-run to receive the complete plan bytes as hex on stdout",
                     ));
                 }
+                let key = transition_key(&book)?;
                 let plan = if matches!(transition, PeriodTransition::Open) {
                     book.plan_open_transition(code, who, given_reason()?, &key, &capability)??
                 } else {
@@ -6111,14 +6124,17 @@ fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         ),
                     ));
                 }
-                None => book.transition_period(
-                    code,
-                    transition,
-                    who,
-                    given_reason()?,
-                    &key,
-                    &capability,
-                )??,
+                None => {
+                    let key = transition_key(&book)?;
+                    book.transition_period(
+                        code,
+                        transition,
+                        who,
+                        given_reason()?,
+                        &key,
+                        &capability,
+                    )??
+                }
             };
             out.at_book(&book)?;
             out.effective(format!("period:{}", tr.period));
@@ -7214,13 +7230,23 @@ fn draft_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     Ok(())
                 })?;
                 let Some(view) = found else {
-                    return Err(draft_unknown(&name));
+                    return Err(fa_journal::draft::unknown_draft_refusal(
+                        book.context().book_id,
+                        &name,
+                        Some(&capability),
+                    )
+                    .into());
                 };
                 (book, view)
             } else {
                 let book = ctx.books.open(args)?;
                 let Some(view) = book.draft(&name)? else {
-                    return Err(draft_unknown(&name));
+                    return Err(fa_journal::draft::unknown_draft_refusal(
+                        book.context().book_id,
+                        &name,
+                        None,
+                    )
+                    .into());
                 };
                 (book, view)
             };
@@ -7353,21 +7379,6 @@ fn draft_record_fields(
         ("recorded_at", Json::Int(i128::from(recorded.recorded_at.0))),
         ("already_recorded", Json::Bool(recorded.already_recorded)),
     ]
-}
-
-fn draft_unknown(name: &str) -> Fail {
-    Refusal::new(
-        fa_journal::refusal::code::DRAFT_UNKNOWN,
-        exit::REFUSAL,
-        format!("this book has no draft named `{name}`"),
-        "plan §15.2 (drafts; bead fa-s7x)",
-        format!(
-            "list the book's drafts with `fa draft list --json`, or open this one with `fa draft new {}`",
-            fa_journal::refusal::command_word(name)
-        ),
-    )
-    .at("draft", name)
-    .into()
 }
 
 /// `fa post|reverse|reserve|resolve --draft <name>` and `fa draft plan`
@@ -25854,6 +25865,17 @@ pub(crate) fn finding_json(f: &fa_lantern::Finding) -> Json {
     ])
 }
 
+pub(crate) fn finding_text(procedure: &str, finding: &fa_lantern::Finding) -> String {
+    let statistic = &finding.statistic;
+    let value = fa_formats::format_exact_decimal(statistic.value, statistic.scale);
+    format!(
+        "{} {procedure} {}={value} {}",
+        finding.severity.name(),
+        statistic.name,
+        finding.narrative,
+    )
+}
+
 /// `fa procedure list` and `fa procedure run <id>`: Lantern's registered
 /// procedures over the book's trunk, a pure read (plan §11; FA-INV-04: a
 /// finding is derived, never authoritative).
@@ -26344,14 +26366,7 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             // Human mode prints one finding per line; robot mode carries
             // them in the event alone (stdout is one JSON object a line).
             for f in run.findings.iter().filter(|_| !out.json) {
-                out.line(format!(
-                    "{} {} {}={} {}",
-                    f.severity.name(),
-                    run.procedure,
-                    f.statistic.name,
-                    f.statistic.value,
-                    f.narrative
-                ));
+                out.line(finding_text(&run.procedure, f));
             }
             let human = format!(
                 "{}: {} finding(s) over {} entries",

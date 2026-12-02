@@ -68,7 +68,9 @@ impl fmt::Display for UnitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidScale(scale) => write!(f, "unit scale {scale} exceeds 38"),
-            Self::InvalidCode => f.write_str("unit code must contain 1..=64 bytes"),
+            Self::InvalidCode => f.write_str(
+                "unit code must contain 1..=64 bytes without spaces, surrounding whitespace, or `@v`",
+            ),
             Self::ConflictingVersion { code, version } => write!(
                 f,
                 "unit {code}@v{version} already has a different definition; register a new version"
@@ -251,10 +253,10 @@ impl UnitRegistry {
     }
 
     /// Register an immutable unit version. An identical definition returns
-    /// its existing id; a conflicting definition or unsupported scale is
-    /// refused without changing the registry.
+    /// its existing id. Invalid codes, conflicting definitions, and unsupported
+    /// scales are refused without changing the registry.
     pub fn register(&mut self, unit: Unit) -> Result<UnitId, UnitError> {
-        if unit.code.is_empty() || unit.code.len() > 64 {
+        if !fa_registry::is_valid_unit_code(&unit.code) {
             return Err(UnitError::InvalidCode);
         }
         if unit.scale > 38 {
@@ -406,6 +408,40 @@ mod tests {
             "bare code resolves to the newest version"
         );
         assert_eq!(r.lookup("USD@v0"), Some(usd));
+    }
+
+    #[test]
+    fn registration_preserves_exact_amount_text_identity() {
+        let mut registry = UnitRegistry::with_defaults();
+        let mut unit = Unit {
+            code: "X-UNIT".into(),
+            scale: 2,
+            version: 1,
+            kind: UnitKind::Custom,
+            rounding_default: RoundingLaw::HalfEven,
+        };
+        let count = registry.len();
+        for code in ["USD@v0", "X UNIT", " USD", "USD\u{a0}"] {
+            assert_eq!(
+                registry.register(Unit {
+                    code: code.into(),
+                    ..unit.clone()
+                }),
+                Err(UnitError::InvalidCode),
+                "{code:?}"
+            );
+        }
+        assert_eq!(registry.len(), count);
+        assert_eq!(registry.lookup("USD@v0"), registry.lookup("USD"));
+
+        let id = registry.register(unit.clone()).unwrap();
+        unit.version = 2;
+        let latest = registry.register(unit).unwrap();
+        let amount = crate::Amount::new(id, 123);
+        let rendered = amount.try_render(&registry).unwrap();
+        assert_eq!(rendered, "1.23 X-UNIT@v1");
+        assert_eq!(crate::Amount::parse(&rendered, &registry), Ok(amount));
+        assert_eq!(registry.lookup("X-UNIT"), Some(latest));
     }
 
     #[test]

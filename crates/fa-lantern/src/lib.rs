@@ -84,6 +84,57 @@ pub const MAX_NARRATIVE_BYTES: usize = 1024;
 /// The most citations one finding may carry.
 pub const MAX_CITES: usize = 4096;
 
+/// Format `items` joined by `sep` within at most `max_bytes` UTF-8 bytes.
+/// Returns the verbatim joined string whenever it fits, so normal narratives
+/// are unchanged; otherwise keeps as many complete items as fit alongside a
+/// `... (+N more)` suffix (truncated on a UTF-8 char boundary if even the
+/// suffix alone exceeds `max_bytes`).
+pub(crate) fn bounded_list(items: &[String], sep: &str, max_bytes: usize) -> String {
+    if items.is_empty() || max_bytes == 0 {
+        return String::new();
+    }
+    let full_len = items
+        .iter()
+        .map(String::len)
+        .fold(0usize, usize::saturating_add)
+        .saturating_add(sep.len().saturating_mul(items.len().saturating_sub(1)));
+    if full_len <= max_bytes {
+        return items.join(sep);
+    }
+    let mut out = String::new();
+    for (idx, item) in items.iter().enumerate() {
+        let remaining_after = items.len() - idx - 1;
+        let suffix = if remaining_after > 0 {
+            format!("{sep}... (+{remaining_after} more)")
+        } else {
+            String::new()
+        };
+        let prefix_sep = if idx > 0 { sep } else { "" };
+        if out.len() + prefix_sep.len() + item.len() + suffix.len() <= max_bytes {
+            out.push_str(prefix_sep);
+            out.push_str(item);
+        } else {
+            let omitted = items.len() - idx;
+            let tail = if out.is_empty() {
+                format!("... (+{omitted} more)")
+            } else {
+                format!("{sep}... (+{omitted} more)")
+            };
+            if out.len() + tail.len() <= max_bytes {
+                out.push_str(&tail);
+            } else if out.is_empty() {
+                let mut end = max_bytes.min(tail.len());
+                while end > 0 && !tail.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.push_str(&tail[..end]);
+            }
+            return out;
+        }
+    }
+    out
+}
+
 #[derive(Debug)]
 pub enum LanternError {
     Kernel(KernelError),
@@ -1958,5 +2009,529 @@ mod tests {
             })
             .collect();
         assert_eq!(principal_cites, vec![party_a, party_b]);
+    }
+
+    #[test]
+    fn bounded_list_preserves_short_lists_and_caps_oversized_lists() {
+        let short = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+        assert_eq!(bounded_list(&short, ", ", 32), "A, B, C");
+        assert_eq!(bounded_list(&[], ", ", 32), "");
+        assert_eq!(bounded_list(&short, ", ", 0), "");
+
+        let many: Vec<String> = (0..100).map(|i| format!("PARTY-{i:03}")).collect();
+        let bounded = bounded_list(&many, ", ", 64);
+        assert!(bounded.len() <= 64, "len={}", bounded.len());
+        assert!(bounded.ends_with("more)"), "{bounded}");
+        assert!(bounded.starts_with("PARTY-000"), "{bounded}");
+
+        let giant = vec!["X".repeat(200), "Y".repeat(200)];
+        let tiny = bounded_list(&giant, ", ", 20);
+        assert!(tiny.len() <= 20);
+        assert_eq!(tiny, "... (+2 more)");
+
+        let micro = bounded_list(&giant, ", ", 4);
+        assert!(micro.len() <= 4);
+        assert!(core::str::from_utf8(micro.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn duplicate_lineage_round_cites_inline_schedule_and_leg_ties_are_order_invariant() {
+        use fa_journal::AccountRoleSpec;
+        use fa_journal::genesis::UnitPolicy;
+        use fa_journal::rea::PartyRow;
+        use fa_journal::rows::{AccountRow, PeriodRow};
+        use fa_model::obligation::{
+            InlineObligationTerms, ObligationInstallment, ObligationStatus,
+        };
+        use fa_model::{
+            ControlPayload, EntryClass, EntryOrigin, EntryPayload, Erasable, LegPayload,
+            PARTY_DIMENSION, PartyKind, Supersession, SupersessionKind, account_vid,
+        };
+        use fa_money::{Amount, Side};
+        use fa_time::{PeriodKind, PeriodState};
+
+        let (mut snapshot, book) = empty_snapshot_and_book();
+        let usd = book.units.lookup("USD").unwrap();
+        let jpy = book.units.lookup("JPY").unwrap();
+        let cash_vid = account_vid(book.book_id, "1000");
+        let ap_vid = account_vid(book.book_id, "2000");
+        let pay_vid = account_vid(book.book_id, "5100");
+        let exp_vid = account_vid(book.book_id, "6000");
+
+        for (vid, code, name, account_type, normal_balance, policy) in [
+            (cash_vid, "1000", "Cash", 1u8, 0u8, UnitPolicy::AnyUnit),
+            (ap_vid, "2000", "AP", 2u8, 1u8, UnitPolicy::AnyUnit),
+            (pay_vid, "5100", "Payroll", 5u8, 0u8, UnitPolicy::AnyUnit),
+            (exp_vid, "6000", "Expense", 5u8, 0u8, UnitPolicy::AnyUnit),
+        ] {
+            snapshot.accounts.insert(
+                vid,
+                AccountRow {
+                    vid,
+                    code: code.into(),
+                    name: name.into(),
+                    account_type,
+                    normal_balance,
+                    is_leaf: true,
+                    unit_policy: policy,
+                    created_at: CommitSeq(1),
+                    limit: None,
+                },
+            );
+        }
+
+        let p1_start = DateDay::from_ymd(2026, 1, 1).unwrap();
+        let p1_end = DateDay::from_ymd(2026, 2, 1).unwrap();
+        let p2_start = DateDay::from_ymd(2026, 2, 1).unwrap();
+        let p2_end = DateDay::from_ymd(2026, 3, 1).unwrap();
+        for (code, ord, start, end, state) in [
+            ("FY2026-P01", 1u16, p1_start, p1_end, PeriodState::Closed),
+            ("FY2026-P02", 2u16, p2_start, p2_end, PeriodState::Open),
+        ] {
+            snapshot.periods.insert(
+                code.into(),
+                PeriodRow {
+                    vid: period_vid(&book.calendar.id, code),
+                    calendar_id: book.calendar.id.clone(),
+                    code: code.into(),
+                    fiscal_year: 2026,
+                    ordinal: ord,
+                    kind: PeriodKind::Normal,
+                    start,
+                    end,
+                    state,
+                    created_at: CommitSeq(1),
+                },
+            );
+        }
+        snapshot.transitions.insert(
+            "FY2026-P01".into(),
+            vec![Transition {
+                recorded_at: CommitSeq(2),
+                from: PeriodState::Open,
+                to: PeriodState::Closed,
+            }],
+        );
+
+        let seal_posting = |vid: VId,
+                            class: EntryClass,
+                            eff: DateDay,
+                            doc_date: Option<DateDay>,
+                            period: &str,
+                            legs: Vec<LegPayload>,
+                            supersession: Vec<Supersession>,
+                            extensions: Vec<(u16, Vec<u8>)>,
+                            key: &[u8]| {
+            let unit_totals = EntryPayload::fold_unit_totals(&legs).unwrap();
+            let entry = EntryPayload {
+                schema_minor: 0,
+                book_id: book.book_id,
+                branch_id: Id128::TRUNK,
+                class,
+                effective_date: eff,
+                document_date: doc_date,
+                description: Erasable::seal(
+                    &"test posting".to_string(),
+                    None,
+                    &book.seal_key,
+                    [4; 32],
+                    [4; 24],
+                ),
+                effective_period: None,
+                unit_totals,
+                legs,
+                control: None,
+                base_totals: None,
+                idempotency_key: key.to_vec(),
+                origin: EntryOrigin::Intent {
+                    intent_oid: Oid([4; 32]),
+                    intent_kind: 1,
+                },
+                principal_ref: VId(7),
+                session_ref: None,
+                evidence: Vec::new(),
+                supersession,
+                pending: None,
+                external_ids: Vec::new(),
+                extensions,
+                tags: Vec::new(),
+            }
+            .seal(Vec::new(), None)
+            .unwrap();
+            SnapshotEntry {
+                vid,
+                entry,
+                recorded_at: CommitSeq(3),
+                period: period.into(),
+                approvals: Vec::new(),
+            }
+        };
+
+        // 1. SameSameSame with sibling `Revises` lineage entries must pass
+        //    entry-order determinism witness.
+        let mut sss_snap = snapshot.clone();
+        let e1 = seal_posting(
+            VId(10),
+            EntryClass::ORIGINAL,
+            DateDay::from_ymd(2026, 2, 5).unwrap(),
+            None,
+            "FY2026-P02",
+            vec![
+                LegPayload::simple(Side::Debit, exp_vid, Amount::new(usd, 50_000)),
+                LegPayload::simple(Side::Credit, cash_vid, Amount::new(usd, 50_000)),
+            ],
+            Vec::new(),
+            Vec::new(),
+            b"sss-1",
+        );
+        let e1_ref = e1.entry.entry_ref(e1.vid);
+        let e2 = seal_posting(
+            VId(11),
+            EntryClass::ADJUSTING,
+            DateDay::from_ymd(2026, 2, 5).unwrap(),
+            None,
+            "FY2026-P02",
+            vec![
+                LegPayload::simple(Side::Debit, exp_vid, Amount::new(usd, 50_000)),
+                LegPayload::simple(Side::Credit, cash_vid, Amount::new(usd, 50_000)),
+            ],
+            vec![Supersession {
+                target: e1_ref,
+                kind: SupersessionKind::Revises,
+                reason_code: 1,
+            }],
+            Vec::new(),
+            b"sss-2",
+        );
+        let e3 = seal_posting(
+            VId(12),
+            EntryClass::ADJUSTING,
+            DateDay::from_ymd(2026, 2, 5).unwrap(),
+            None,
+            "FY2026-P02",
+            vec![
+                LegPayload::simple(Side::Debit, exp_vid, Amount::new(usd, 50_000)),
+                LegPayload::simple(Side::Credit, cash_vid, Amount::new(usd, 50_000)),
+            ],
+            vec![Supersession {
+                target: e1_ref,
+                kind: SupersessionKind::Revises,
+                reason_code: 1,
+            }],
+            Vec::new(),
+            b"sss-3",
+        );
+        sss_snap.entries.extend([e1, e2, e3]);
+        let sss_witness =
+            witness::determinism(&sss_snap, &book, &duplicates::SameSameSame::new().unwrap())
+                .unwrap();
+        assert!(sss_witness.deterministic(), "{sss_witness:?}");
+
+        // 2. RoundAmounts on a 4096-leg entry (MAX_LEGS_PER_ENTRY == MAX_CITES)
+        //    must succeed with bounded citations instead of failing Finding::check.
+        let mut round_snap = snapshot.clone();
+        let mut legs_4096 = Vec::with_capacity(fa_model::limits::MAX_LEGS_PER_ENTRY);
+        for _ in 0..(fa_model::limits::MAX_LEGS_PER_ENTRY / 2) {
+            legs_4096.push(LegPayload::simple(
+                Side::Debit,
+                exp_vid,
+                Amount::new(usd, 100_000),
+            ));
+            legs_4096.push(LegPayload::simple(
+                Side::Credit,
+                cash_vid,
+                Amount::new(usd, 100_000),
+            ));
+        }
+        round_snap.entries.push(seal_posting(
+            VId(20),
+            EntryClass::ORIGINAL,
+            DateDay::from_ymd(2026, 2, 6).unwrap(),
+            None,
+            "FY2026-P02",
+            legs_4096,
+            Vec::new(),
+            Vec::new(),
+            b"round-4096",
+        ));
+        let round_run = run_over(&round_snap, &book, &jet::RoundAmounts::new().unwrap()).unwrap();
+        assert_eq!(round_run.findings.len(), 1);
+        assert_eq!(round_run.findings[0].cites.len(), MAX_CITES);
+        assert_eq!(round_run.findings[0].statistic.value, 4096);
+
+        // 3. UnrecordedLiabilities equal-magnitude Expense/Liability accrual is
+        //    invariant under leg reversal (same Cite::Account and findings_digest).
+        let mut ul_snap = snapshot.clone();
+        ul_snap.entries.push(seal_posting(
+            VId(30),
+            EntryClass::ORIGINAL,
+            DateDay::from_ymd(2026, 2, 3).unwrap(),
+            Some(DateDay::from_ymd(2026, 1, 25).unwrap()),
+            "FY2026-P02",
+            vec![
+                LegPayload::simple(Side::Debit, exp_vid, Amount::new(usd, 50_000)),
+                LegPayload::simple(Side::Credit, ap_vid, Amount::new(usd, 50_000)),
+            ],
+            Vec::new(),
+            Vec::new(),
+            b"ul-1",
+        ));
+        let ul_proc = cutoff::UnrecordedLiabilities::new().unwrap();
+        let ul_fwd = run_over(&ul_snap, &book, &ul_proc).unwrap();
+        let ul_rev = run_over(&ul_snap.with_legs_reversed(), &book, &ul_proc).unwrap();
+        assert_eq!(ul_fwd.findings.len(), 1);
+        assert_eq!(ul_fwd.findings_digest, ul_rev.findings_digest);
+
+        // 4. SubsequentEvents with equal-mantissa multi-unit legs (USD scale 2
+        //    vs JPY scale 0) is invariant under leg reversal.
+        let mut se_snap = snapshot.clone();
+        se_snap.entries.push(seal_posting(
+            VId(40),
+            EntryClass::ADJUSTING,
+            DateDay::from_ymd(2026, 2, 4).unwrap(),
+            None,
+            "FY2026-P02",
+            vec![
+                LegPayload::simple(Side::Debit, exp_vid, Amount::new(usd, 100_000)),
+                LegPayload::simple(Side::Credit, cash_vid, Amount::new(usd, 100_000)),
+                LegPayload::simple(Side::Debit, exp_vid, Amount::new(jpy, 100_000)),
+                LegPayload::simple(Side::Credit, cash_vid, Amount::new(jpy, 100_000)),
+            ],
+            Vec::new(),
+            Vec::new(),
+            b"se-1",
+        ));
+        let se_proc = cutoff::SubsequentEvents::new().unwrap();
+        let se_witness = witness::determinism(&se_snap, &book, &se_proc).unwrap();
+        assert!(se_witness.deterministic(), "{se_witness:?}");
+
+        // 5. PayrollGhost multi-party leg tie-break is invariant under leg reversal.
+        let mut pg_snap = snapshot.clone();
+        pg_snap.entries.push(SnapshotEntry {
+            vid: VId(50),
+            entry: EntryPayload {
+                schema_minor: 0,
+                book_id: book.book_id,
+                branch_id: Id128::TRUNK,
+                class: EntryClass::SCHEMA_CONTROL,
+                effective_date: DateDay::from_ymd(2026, 1, 1).unwrap(),
+                document_date: None,
+                description: Erasable::seal(
+                    &"payroll".to_string(),
+                    None,
+                    &book.seal_key,
+                    [5; 32],
+                    [5; 24],
+                ),
+                effective_period: None,
+                unit_totals: Vec::new(),
+                legs: Vec::new(),
+                control: Some(ControlPayload::SchemaChange {
+                    kind: fa_journal::account_role::SCHEMA_CHANGE_ACCOUNT_ROLE,
+                    canonical_bytes: AccountRoleSpec {
+                        account: pay_vid,
+                        role: "payroll".into(),
+                        assigned: true,
+                    }
+                    .encode()
+                    .unwrap(),
+                }),
+                base_totals: None,
+                idempotency_key: b"pg-role".to_vec(),
+                origin: EntryOrigin::Control {
+                    control_kind: fa_model::ControlKind::CHART_INSTALL,
+                    spec_body_digest: [5; 32],
+                },
+                principal_ref: VId(7),
+                session_ref: None,
+                evidence: Vec::new(),
+                supersession: Vec::new(),
+                pending: None,
+                external_ids: Vec::new(),
+                extensions: Vec::new(),
+                tags: Vec::new(),
+            }
+            .seal(Vec::new(), None)
+            .unwrap(),
+            recorded_at: CommitSeq(1),
+            period: String::new(),
+            approvals: Vec::new(),
+        });
+        pg_snap.fold_roles().unwrap();
+        let emp_a = VId(201);
+        let emp_b = VId(202);
+        for (vid, code) in [(emp_a, "EMP-A"), (emp_b, "EMP-B")] {
+            pg_snap.rea.parties.insert(
+                vid,
+                PartyRow {
+                    vid,
+                    dimension_value_vid: vid,
+                    code: code.into(),
+                    kind: PartyKind::Employee,
+                    name: Erasable::seal(
+                        &code.to_string(),
+                        None,
+                        &book.seal_key,
+                        [6; 32],
+                        [6; 24],
+                    ),
+                    identifiers: Vec::new(),
+                    external_ids: Vec::new(),
+                    created_at: CommitSeq(1),
+                },
+            );
+        }
+        let mut leg_a = LegPayload::simple(Side::Debit, pay_vid, Amount::new(usd, 50_000));
+        leg_a.dimension_set.push((PARTY_DIMENSION, emp_a));
+        let mut leg_b = LegPayload::simple(Side::Credit, cash_vid, Amount::new(usd, 50_000));
+        leg_b.dimension_set.push((PARTY_DIMENSION, emp_b));
+        // Saturday (2026-02-07) triggers off-cycle payroll finding with Cite::Principal.
+        pg_snap.entries.push(seal_posting(
+            VId(51),
+            EntryClass::ORIGINAL,
+            DateDay::from_ymd(2026, 2, 7).unwrap(),
+            None,
+            "FY2026-P02",
+            vec![leg_a, leg_b],
+            Vec::new(),
+            Vec::new(),
+            b"pg-sat",
+        ));
+        let pg_proc = cutoff::PayrollGhost::new().unwrap();
+        let pg_fwd = run_over(&pg_snap, &book, &pg_proc).unwrap();
+        let pg_rev = run_over(&pg_snap.with_legs_reversed(), &book, &pg_proc).unwrap();
+        assert_eq!(pg_fwd.findings.len(), 1);
+        assert_eq!(pg_fwd.findings_digest, pg_rev.findings_digest);
+
+        // 6. schedule_from_inline_extensions produces identical schedule_digest
+        //    under entry-order reversal.
+        let mut sched_snap = snapshot.clone();
+        let as_of = DateDay::from_ymd(2026, 2, 10).unwrap();
+        let due = DateDay::from_ymd(2026, 3, 1).unwrap();
+        let ext_bytes = InlineObligationTerms::encode_list(&[InlineObligationTerms {
+            ordinal: 1,
+            status: ObligationStatus::Contractual,
+            installments: vec![ObligationInstallment {
+                due_date: due,
+                amount: 10_000,
+            }],
+        }])
+        .unwrap();
+        for (vid, key) in [(VId(60), b"ob-1".as_slice()), (VId(61), b"ob-2".as_slice())] {
+            sched_snap.entries.push(seal_posting(
+                vid,
+                EntryClass::ORIGINAL,
+                as_of,
+                None,
+                "FY2026-P02",
+                vec![
+                    LegPayload::simple(Side::Debit, exp_vid, Amount::new(usd, 10_000)),
+                    LegPayload::simple(Side::Credit, ap_vid, Amount::new(usd, 10_000)),
+                ],
+                Vec::new(),
+                vec![(solvency::OBLIGATION_MATURITY_EXT_TAG, ext_bytes.clone())],
+                key,
+            ));
+        }
+        let s_fwd = solvency::schedule_from_inline_extensions(
+            cutoff::SolvencyCashFlowTest::ID,
+            &sched_snap,
+            as_of,
+        )
+        .unwrap()
+        .unwrap();
+        let s_rev = solvency::schedule_from_inline_extensions(
+            cutoff::SolvencyCashFlowTest::ID,
+            &sched_snap.with_entries_reversed(),
+            as_of,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            s_fwd.schedule_digest().unwrap(),
+            s_rev.schedule_digest().unwrap()
+        );
+
+        // 7. ThresholdSplitting caps citations to MAX_CITES instead of failing
+        //    Finding::check and picks PARTY_DIMENSION deterministically under
+        //    leg reversal.
+        let ts_params = Params::defaults(numbers::ThresholdSplitting::ID)
+            .unwrap()
+            .set("floor", 1_000)
+            .unwrap()
+            .set("threshold", 10_000)
+            .unwrap()
+            .set("window_days", 7)
+            .unwrap()
+            .set("min_count", 2)
+            .unwrap();
+        let ts_proc = numbers::ThresholdSplitting::with(ts_params);
+
+        // 7a. > MAX_CITES sub-threshold postings in one window must succeed
+        //     with MAX_CITES citations and record full count in the narrative.
+        let mut ts_cap_snap = snapshot.clone();
+        let total_posts = MAX_CITES + 2;
+        let template = seal_posting(
+            VId(10_000),
+            EntryClass::ORIGINAL,
+            DateDay::from_ymd(2026, 2, 10).unwrap(),
+            None,
+            "FY2026-P02",
+            vec![
+                LegPayload::simple(Side::Debit, exp_vid, Amount::new(usd, 5_000)),
+                LegPayload::simple(Side::Credit, cash_vid, Amount::new(usd, 5_000)),
+            ],
+            Vec::new(),
+            Vec::new(),
+            b"ts-cap",
+        );
+        ts_cap_snap.entries.reserve(total_posts);
+        for i in 0..total_posts {
+            let mut item = template.clone();
+            item.vid = VId(10_000 + u128::try_from(i).unwrap());
+            ts_cap_snap.entries.push(item);
+        }
+        let ts_cap_run = run_over(&ts_cap_snap, &book, &ts_proc).unwrap();
+        assert_eq!(ts_cap_run.findings.len(), 1);
+        assert_eq!(ts_cap_run.findings[0].cites.len(), MAX_CITES);
+        assert_eq!(
+            ts_cap_run.findings[0].statistic.value,
+            i128::try_from(total_posts).unwrap() * 5_000
+        );
+        assert!(
+            ts_cap_run.findings[0]
+                .narrative
+                .contains(&format!("{total_posts} sub-threshold postings"))
+        );
+        assert!(
+            ts_cap_run.findings[0]
+                .narrative
+                .contains(&format!("(the first {MAX_CITES} by entry id cited)"))
+        );
+
+        // 7b. Multi-party legs must produce the same grouping under leg reversal
+        //     (last-leg overwrites would group Entry 0 as emp_b forward vs emp_a reversed).
+        let mut ts_party_snap = snapshot;
+        for (idx, (p_debit, p_credit)) in [(emp_a, emp_b), (emp_a, emp_a)].into_iter().enumerate() {
+            let mut d_leg = LegPayload::simple(Side::Debit, exp_vid, Amount::new(usd, 6_000));
+            d_leg.dimension_set.push((PARTY_DIMENSION, p_debit));
+            let mut c_leg = LegPayload::simple(Side::Credit, cash_vid, Amount::new(usd, 6_000));
+            c_leg.dimension_set.push((PARTY_DIMENSION, p_credit));
+            ts_party_snap.entries.push(seal_posting(
+                VId(20_000 + u128::try_from(idx).unwrap()),
+                EntryClass::ORIGINAL,
+                DateDay::from_ymd(2026, 2, 11).unwrap(),
+                None,
+                "FY2026-P02",
+                vec![d_leg, c_leg],
+                Vec::new(),
+                Vec::new(),
+                if idx == 0 { b"ts-p0" } else { b"ts-p1" },
+            ));
+        }
+        let ts_fwd = run_over(&ts_party_snap, &book, &ts_proc).unwrap();
+        let ts_rev = run_over(&ts_party_snap.with_legs_reversed(), &book, &ts_proc).unwrap();
+        assert_eq!(ts_fwd.findings.len(), 1);
+        assert_eq!(ts_fwd.findings_digest, ts_rev.findings_digest);
     }
 }

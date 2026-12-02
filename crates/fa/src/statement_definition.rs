@@ -760,7 +760,17 @@ pub(crate) fn admit_read<V: Vfs + Clone>(
     {
         return Ok(Err(fa_journal::policy::refusal(&denial)));
     }
-    Ok(fa_journal::policy::admit_reads(db, book, capability.holder(), capability)?.map(|_| ()))
+    if let Err(refusal) =
+        fa_journal::policy::admit_reads(db, book, capability.holder(), capability)?
+    {
+        return Ok(Err(refusal));
+    }
+    if at > db.frontier().map_err(KernelError::from)? {
+        return Ok(Err(invalid(
+            "the selected recorded sequence is beyond the book head",
+        )));
+    }
+    Ok(Ok(()))
 }
 
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {

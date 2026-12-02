@@ -122,25 +122,10 @@ impl UtcInstant {
             }
         }
 
-        let offset_seconds = match bytes.get(cursor) {
-            Some(b'Z' | b'z') if cursor + 1 == bytes.len() => 0i32,
-            Some(b'+' | b'-') if cursor + 6 == bytes.len() && bytes[cursor + 3] == b':' => {
-                let hours = pair(&bytes[cursor + 1..cursor + 3])?;
-                let minutes = pair(&bytes[cursor + 4..cursor + 6])?;
-                if hours > 23 || minutes > 59 {
-                    return Err(InstantParseError::InvalidOffset);
-                }
-                let magnitude = i32::from(hours) * 3600 + i32::from(minutes) * 60;
-                if bytes[cursor] == b'-' {
-                    if magnitude == 0 {
-                        return Err(InstantParseError::UnknownOffsetUnsupported);
-                    }
-                    -magnitude
-                } else {
-                    magnitude
-                }
-            }
-            _ => return Err(InstantParseError::Malformed),
+        let offset = text.get(cursor..).ok_or(InstantParseError::Malformed)?;
+        let offset_seconds = match offset {
+            "Z" | "z" => 0,
+            numeric => parse_utc_offset_minutes(numeric)? * 60,
         };
         if hour > 23 || minute > 59 || second > 60 {
             return Err(InstantParseError::InvalidTime);
@@ -185,6 +170,26 @@ impl fmt::Display for UtcInstant {
         let second = seconds % 60;
         let fraction = self.0 % NS_PER_SECOND;
         write!(f, "{date}T{hour:02}:{minute:02}:{second:02}.{fraction:09}Z")
+    }
+}
+
+/// Parse `+HH:MM` or `-HH:MM` as minutes east of UTC. An unknown offset
+/// written `-00:00` cannot define a civil-time policy or locate an instant.
+pub fn parse_utc_offset_minutes(text: &str) -> Result<i32, InstantParseError> {
+    let bytes = text.as_bytes();
+    let [sign @ (b'+' | b'-'), _, _, b':', _, _] = bytes else {
+        return Err(InstantParseError::Malformed);
+    };
+    let hours = pair(&bytes[1..3])?;
+    let minutes = pair(&bytes[4..6])?;
+    if hours > 23 || minutes > 59 {
+        return Err(InstantParseError::InvalidOffset);
+    }
+    let magnitude = i32::from(hours) * 60 + i32::from(minutes);
+    match (*sign, magnitude) {
+        (b'-', 0) => Err(InstantParseError::UnknownOffsetUnsupported),
+        (b'-', _) => Ok(-magnitude),
+        _ => Ok(magnitude),
     }
 }
 

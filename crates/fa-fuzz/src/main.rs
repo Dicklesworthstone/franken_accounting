@@ -11,6 +11,44 @@ use fa_fuzz::{
 /// Ddmin's budget of target runs per crash.
 const MINIMIZE_BUDGET: usize = 4096;
 
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_crash_json(
+    target: &str,
+    input_len: usize,
+    minimized_len: usize,
+    input: &str,
+    minimized: &str,
+    replay: &str,
+) -> String {
+    format!(
+        "{{\"event\":\"fuzz_crash\",\"target\":\"{}\",\"input_len\":{},\"minimized_len\":{},\"input\":\"{}\",\"minimized\":\"{}\",\"replay\":\"{}\"}}",
+        json_escape(target),
+        input_len,
+        minimized_len,
+        json_escape(input),
+        json_escape(minimized),
+        json_escape(replay),
+    )
+}
+
 /// Run `targets` as catching campaigns. On the first crash, write the input
 /// and its minimized reproducer into `dir` and exit 1 with the replay
 /// command.
@@ -41,10 +79,15 @@ fn campaign(targets: &[&FuzzTarget], mutations_per_seed: usize, dir: &str, json:
                 );
                 if json {
                     println!(
-                        "{{\"event\":\"fuzz_crash\",\"target\":\"{}\",\"input_len\":{},\"minimized_len\":{},\"input\":\"{input}\",\"minimized\":\"{minimized}\",\"replay\":\"{replay}\"}}",
-                        crash.target,
-                        crash.input.len(),
-                        crash.minimized.len()
+                        "{}",
+                        format_crash_json(
+                            crash.target,
+                            crash.input.len(),
+                            crash.minimized.len(),
+                            &input,
+                            &minimized,
+                            &replay,
+                        )
                     );
                 } else {
                     println!(
@@ -204,5 +247,25 @@ fn main() {
                 DORMANT_TARGETS.len()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crash_json_escapes_quotes_backslashes_and_control_chars() {
+        let line = format_crash_json(
+            "bundle",
+            12,
+            4,
+            "dir\\with\"quote\n/bundle-input.bin",
+            "dir\\with\"quote\t/bundle-min.bin",
+            "fa_fuzz_smoke --target bundle --replay dir\\with\"quote\t/bundle-min.bin",
+        );
+        assert!(line.contains("\"input\":\"dir\\\\with\\\"quote\\n/bundle-input.bin\""), "{line}");
+        assert!(line.contains("\"minimized\":\"dir\\\\with\\\"quote\\t/bundle-min.bin\""), "{line}");
+        assert!(!line.contains('\n'), "{line}");
     }
 }

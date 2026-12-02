@@ -1,6 +1,7 @@
 //! Automatic accrual reversals obey native posting laws at execution.
 use super::*;
 use fa_journal::fx::{FxLawId, FxRateDocument, FxRatePurpose, FxRateTerms, value_proposal};
+use fa_journal::genesis::read_book_spec;
 use fa_journal::refusal::code;
 use fa_journal::schedule::{ReversalBatch, ReversalStatus};
 use fa_journal::usage::{UsageCell, UsageKey, verify_usage};
@@ -825,6 +826,61 @@ fn usage_key(h: &Harness, capability: &Capability, day: DateDay) -> UsageKey {
         day,
         unit: h.usd,
     }
+}
+
+#[test]
+fn non_utc_policy_records_effective_date_basis() {
+    // The eastward offset reaches April while UTC is still in March, so
+    // charging the UTC day would put the usage receipt in the wrong cell.
+    for (minutes, utc_shift_ns) in [(-300, 18_000_000_000_000), (330, -19_800_000_000_000)] {
+        assert_reversal_and_usage_follow_local_midnight(minutes, utc_shift_ns);
+    }
+}
+
+fn assert_reversal_and_usage_follow_local_midnight(minutes: i32, utc_shift_ns: i64) {
+    let zone = TimeZonePolicy::fixed_offset_minutes(minutes).unwrap();
+    let mut h = harness_configured(Vec::new(), Some(zone), None);
+    let target = accrue(&mut h, 60, b"fixed-offset-accrual");
+    open(&mut h, &closer(), b"fixed-offset-open").unwrap();
+    let cap = executor(&h);
+    let cap = issue_quota(&mut h, cap, 100);
+    assert_eq!(
+        read_book_spec(&h.db).unwrap().unwrap().time_zone_policy,
+        Some(zone)
+    );
+
+    let utc_midnight = u64::try_from(april().0).unwrap() * 86_400_000_000_000;
+    let local_midnight = utc_midnight.checked_add_signed(utc_shift_ns).unwrap();
+    h.tick(local_midnight - 1, b"before-local-midnight", 134);
+    let before = h.db.frontier().unwrap();
+    assert_eq!(sweep(&mut h, cap.clone()).unwrap(), None);
+    assert_eq!(h.db.frontier().unwrap(), before);
+    assert!(
+        read_entry(&h.db, reversal_vid(target.vid))
+            .unwrap()
+            .is_none()
+    );
+
+    let tick = h.tick(local_midnight, b"at-local-midnight", 135);
+    let result = sweep(&mut h, cap.clone()).unwrap().unwrap();
+    assert_eq!(result.minted.len(), 1, "{result:?}");
+    let (source, reversed) = result.minted[0];
+    assert_eq!(source, target);
+    let (entry, _) = read_entry(&h.db, reversed.vid).unwrap().unwrap();
+    assert_eq!(entry.proposal.effective_date, april());
+    assert_eq!(
+        fa_journal::schedule::date_basis(&entry.proposal).unwrap(),
+        Some((zone, tick.entry_ref.vid))
+    );
+    let key = usage_key(&h, &cap, april());
+    let cell = UsageCell::from_row(&h.db.vertex(key.cell_vid()).unwrap().unwrap(), key).unwrap();
+    assert_eq!(cell.gross_debits, 60);
+    let report = verify_usage(&h.db, &h.ctx(), &h.book, None).unwrap();
+    assert!(report.is_green(), "{:?}", report.drift);
+    assert_eq!((report.charges_checked, report.cells_checked), (1, 1));
+    let schedules = fa_journal::schedule::verify_schedules(&h.db, &h.book).unwrap();
+    assert_eq!(schedules.executed, 1);
+    assert!(schedules.drift.is_empty(), "{:?}", schedules.drift);
 }
 
 #[test]

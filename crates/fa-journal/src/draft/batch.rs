@@ -456,7 +456,7 @@ pub async fn plan_batch_into_draft<V: asupersync::fs::Vfs + Clone>(
         }));
     }
     if view.state != DraftState::Open {
-        return Ok(Err(not_open(&view.body, view.state)));
+        return Ok(Err(not_open(&view.body, view.state, Some(&req.capability))));
     }
     if let Some(row) = db.vertex(evid)? {
         if !crate::entry_storage::has_class_mirror(&row, EntryClass::DRAFT_CONTROL) {
@@ -524,7 +524,7 @@ pub async fn plan_batch_into_draft<V: asupersync::fs::Vfs + Clone>(
         txn.abort();
         return Ok(Err(refusal));
     }
-    if let Err(refusal) = witness_open(&txn, db, book, name)? {
+    if let Err(refusal) = witness_open(&txn, db, book, Some(&req.capability), name)? {
         txn.abort();
         return Ok(Err(refusal));
     }

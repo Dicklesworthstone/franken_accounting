@@ -431,11 +431,15 @@ impl BenchManifest {
             )));
         }
 
-        let watermark_disclosure = match (
-            base_tbl.get("served_mode").and_then(Value::as_str),
-            base_tbl.get("tail_length").and_then(Value::as_int),
-        ) {
-            (Some(mode_str), Some(tail_int)) => {
+        let watermark_disclosure = match (base_tbl.get("served_mode"), base_tbl.get("tail_length"))
+        {
+            (Some(mode_val), Some(tail_val)) => {
+                let mode_str = mode_val.as_str().ok_or_else(|| {
+                    BenchError::ManifestParse(format!("{path}: served_mode must be a string"))
+                })?;
+                let tail_int = tail_val.as_int().ok_or_else(|| {
+                    BenchError::ManifestParse(format!("{path}: tail_length must be an integer"))
+                })?;
                 let served_mode = ServedMode::parse(mode_str).ok_or_else(|| {
                     BenchError::ManifestParse(format!(
                         "{path}: invalid served_mode `{mode_str}` (expected watermark or tail_fold)"
@@ -450,7 +454,22 @@ impl BenchManifest {
                 })
             }
             (None, None) => None,
-            _ => return Err(BenchError::MissingWatermarkDisclosure(path.to_string())),
+            (Some(mode_val), None) => {
+                if mode_val.as_str().is_none() {
+                    return Err(BenchError::ManifestParse(format!(
+                        "{path}: served_mode must be a string"
+                    )));
+                }
+                return Err(BenchError::MissingWatermarkDisclosure(path.to_string()));
+            }
+            (None, Some(tail_val)) => {
+                if tail_val.as_int().is_none() {
+                    return Err(BenchError::ManifestParse(format!(
+                        "{path}: tail_length must be an integer"
+                    )));
+                }
+                return Err(BenchError::MissingWatermarkDisclosure(path.to_string()));
+            }
         };
         if slo_row.requires_watermark_disclosure && watermark_disclosure.is_none() {
             return Err(BenchError::MissingWatermarkDisclosure(path.to_string()));
@@ -1460,6 +1479,13 @@ mod tests {
         let parsed = BenchManifest::parse(wm_path, &with_disclosure, &slo, &op_costs)
             .expect("disclosed baseline parses");
         assert_eq!(parsed.baseline.map(|b| b.p50_us), Some(40));
+
+        // Wrongly typed served_mode/tail_length must fail ManifestParse even on non-balance manifests.
+        let (post_path, post_text) = EMBEDDED_MANIFESTS[0];
+        let bad_types = format!("{post_text}{measured}served_mode = 42\ntail_length = \"zero\"\n");
+        let err = BenchManifest::parse(post_path, &bad_types, &slo, &op_costs)
+            .expect_err("wrongly typed watermark disclosure fields must fail ManifestParse");
+        assert!(matches!(err, BenchError::ManifestParse(_)), "{err}");
     }
 
     #[test]

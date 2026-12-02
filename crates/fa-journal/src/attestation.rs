@@ -371,7 +371,7 @@ impl RegisterEqualsClaim {
             1 => Some(r.str(max, "register_equals.entity")?.to_string()),
             t => return Err(r.bad_tag("register_equals.entity", t)),
         };
-        Ok(Self {
+        let claim = Self {
             account,
             unit_id,
             period,
@@ -380,7 +380,11 @@ impl RegisterEqualsClaim {
             as_of_effective: DateDay(r.i32("register_equals.as_of_effective")?),
             evaluated_known_at: CommitSeq(r.u64("register_equals.evaluated_known_at")?),
             fold_digest: r.fixed("register_equals.fold_digest")?,
-        })
+        };
+        if !claim.within_bounds() {
+            return Err(r.invalid("register_equals.bounds"));
+        }
+        Ok(claim)
     }
 }
 
@@ -925,6 +929,15 @@ impl StoredAttestation {
                 hex(&signed_digest)
             )));
         }
+        if let (AttestationClaim::Reviewed { against }, Subject::Document(doc)) =
+            (&attestation.claim, attestation.subject)
+            && against.contains(&doc)
+        {
+            return Err(KernelError::Corrupt(format!(
+                "attestation {}: a Reviewed claim cannot compare a document against itself",
+                hex(&signed_digest)
+            )));
+        }
         if let AttestationClaim::Reconciled(claim) = &attestation.claim {
             let mut expected = vec![claim.manifest_oid, claim.manifest.statement_oid];
             expected.sort();
@@ -1035,10 +1048,21 @@ pub fn witness_review<V: asupersync::fs::Vfs + Clone>(
         return Ok(Ok(None));
     };
     match verify_attestation_row(&row) {
-        Ok(StoredAttestation { attestation, .. }) => Ok(Ok(Some(Review {
-            attestation: vid,
-            reviewer: attestation.principal,
-        }))),
+        Ok(StoredAttestation { attestation, .. }) => {
+            if attestation.book_id != book
+                || attestation.subject != Subject::Document(*document)
+                || !matches!(attestation.claim, AttestationClaim::Reviewed { .. })
+            {
+                return Ok(Err(attestation_drift(
+                    vid,
+                    "another claim, book, or subject sits at a Reviewed attestation's identity",
+                )));
+            }
+            Ok(Ok(Some(Review {
+                attestation: vid,
+                reviewer: attestation.principal,
+            })))
+        }
         Err(why) => Ok(Err(attestation_drift(vid, &why))),
     }
 }
@@ -1068,6 +1092,14 @@ pub fn witness_manual_assertion<V: asupersync::fs::Vfs + Clone>(
         Ok(stored) => stored,
         Err(why) => return Ok(Err(attestation_drift(vid, &why))),
     };
+    if stored.attestation.book_id != proposal.book_id
+        || stored.attestation.subject != Subject::Proposal(*proposal_digest)
+    {
+        return Ok(Err(attestation_drift(
+            vid,
+            "the assertion's book or subject does not match the proposal",
+        )));
+    }
     if stored.attestation.principal != proposal.principal_ref {
         return Ok(Err(attestation_drift(
             vid,
@@ -1186,7 +1218,11 @@ pub(crate) fn binding(capability: &Capability) -> Result<CapabilityBinding, Kern
 /// principal, subject and reason with a statement that opens, under the book
 /// key, to the same text.
 fn same_statement(stored: &Attestation, ours: &Attestation, key: &SealKey) -> bool {
-    if stored.principal != ours.principal || stored.subject != ours.subject {
+    if stored.book_id != ours.book_id
+        || stored.principal != ours.principal
+        || stored.subject != ours.subject
+        || stored.evidence_refs != ours.evidence_refs
+    {
         return false;
     }
     match (&stored.claim, &ours.claim) {
@@ -2412,6 +2448,77 @@ mod tests {
                 ..claim
             }
             .within_bounds()
+        );
+    }
+
+    #[test]
+    fn same_statement_rejects_different_evidence_refs_or_book_id() {
+        let key = SealKey([0x11; 32]);
+        let claim = register_claim(Some("US"));
+        let base = Attestation {
+            book_id: Id128([5; 16]),
+            subject: Subject::Cell(claim.cell_digest()),
+            claim: AttestationClaim::RegisterEquals(claim),
+            principal: VId(8),
+            evidence_refs: vec![Oid([1; 32])],
+        };
+        assert!(same_statement(&base, &base, &key));
+        let other_evidence = Attestation {
+            evidence_refs: vec![Oid([2; 32])],
+            ..base.clone()
+        };
+        assert!(
+            !same_statement(&base, &other_evidence, &key),
+            "different evidence_refs must be a conflict, not an idempotent match"
+        );
+        let other_book = Attestation {
+            book_id: Id128([6; 16]),
+            ..base.clone()
+        };
+        assert!(!same_statement(&base, &other_book, &key));
+    }
+
+    #[test]
+    fn decode_rejects_out_of_bounds_register_equals_and_self_referencing_review() {
+        let claim = register_claim(Some("US"));
+        for bad_claim in [
+            RegisterEqualsClaim {
+                period: String::new(),
+                ..claim.clone()
+            },
+            RegisterEqualsClaim {
+                entity: Some(String::new()),
+                ..claim
+            },
+        ] {
+            let a = Attestation {
+                book_id: Id128([5; 16]),
+                subject: Subject::Cell(bad_claim.cell_digest()),
+                claim: AttestationClaim::RegisterEquals(bad_claim),
+                principal: VId(8),
+                evidence_refs: vec![Oid([1; 32])],
+            };
+            let bytes = a.canonical_bytes(&binding()).unwrap();
+            assert!(
+                StoredAttestation::decode(&bytes).is_err(),
+                "out-of-bounds RegisterEquals must fail decode"
+            );
+        }
+
+        let doc = Oid([9; 32]);
+        let self_review = Attestation {
+            book_id: Id128([5; 16]),
+            claim: AttestationClaim::Reviewed {
+                against: vec![Oid([1; 32]), doc],
+            },
+            subject: Subject::Document(doc),
+            principal: VId(8),
+            evidence_refs: Vec::new(),
+        };
+        let bytes = self_review.canonical_bytes(&binding()).unwrap();
+        assert!(
+            StoredAttestation::decode(&bytes).is_err(),
+            "self-referencing Reviewed must fail decode"
         );
     }
 }

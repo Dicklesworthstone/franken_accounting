@@ -167,9 +167,7 @@ fn state_header(through: CommitSeq, fold: &Fold, version: u16) -> Writer {
 }
 
 fn encode(through: CommitSeq, fold: &Fold) -> Result<Vec<u8>, RegisterError> {
-    if fold.pending_holds.len() > fa_model::limits::MAX_BATCH_ENTRIES {
-        return Err(drift("maintenance state exceeds its pending-hold bound"));
-    }
+    fold.check_pending_hold_limit()?;
     let mut w = state_header(through, fold, STATE_VERSION);
     let holds: Vec<_> = fold.pending_holds.iter().collect();
     w.list(&holds, |w, ((seq, vid), digest)| {
@@ -1413,6 +1411,8 @@ async fn publish_advance_in<V: asupersync::fs::Vfs + Clone>(
     if !result.wrote {
         return Ok(result);
     }
+    let inline_payload = encode(result.through, &result.fold)?;
+    let checkpoint_backed = inline_payload.len() > fa_journal::object::CHUNK_BYTES;
     let mut batch = match scans {
         Some((rows, memberships)) => {
             crate::materialize_batch_in(db, book, &result.fold, rows, memberships)?
@@ -1435,8 +1435,6 @@ async fn publish_advance_in<V: asupersync::fs::Vfs + Clone>(
         property::EFFECTIVE_PERIOD,
         Some(scalar_text("period", &result.period)?),
     );
-    let inline_payload = encode(result.through, &result.fold)?;
-    let checkpoint_backed = inline_payload.len() > fa_journal::object::CHUNK_BYTES;
     // The immutable body, fragments, discoverable head, cells and cursor are
     // one publication. A dropped/stale preparation cannot expose any of them.
     let latest = if prepared.reset_checkpoint {
@@ -1762,12 +1760,17 @@ mod tests {
             ),
             [0x56; 32],
         );
-        assert!(
-            matches!(
-                encode(through, &fold),
-                Err(RegisterError::ProjectionDrift(_))
-            ),
-            "the registered hold bound refuses before publication, not after a corrupt header is written"
-        );
+        let error = encode(through, &fold).unwrap_err();
+        assert!(matches!(
+            &error,
+            RegisterError::PendingHoldLimit { period: blocked, count }
+                if blocked == period && *count == fa_model::limits::MAX_BATCH_ENTRIES + 1
+        ));
+        assert!(error.to_string().contains("Resolve holds in that period"));
+
+        // Reaching the bound again restores maintenance without altering the
+        // persisted header format or relaxing the count limit.
+        assert!(fold.pending_holds.pop_last().is_some());
+        assert_eq!(encode(through, &fold).unwrap(), large);
     }
 }

@@ -1078,7 +1078,13 @@ pub(crate) fn admit_structure(
                 "base_totals.residual.amount must be a positive amount in the book's base_unit",
             ));
         }
-        if proposal.legs[idx].amount.unit == spec.base_unit {
+        let Some(target_leg) = proposal.legs.get(idx) else {
+            return Err(fx_structure(format!(
+                "base_totals.residual.leg_ordinal {idx} is out of bounds for {} legs",
+                proposal.legs.len()
+            )));
+        };
+        if target_leg.amount.unit == spec.base_unit {
             return Err(Refusal::new(
                 code::UNBALANCED,
                 exit::REFUSAL,
@@ -2335,5 +2341,24 @@ mod tests {
             leg.amount.unit = spec.base_unit;
         }
         assert!(admit_structure(&zero, &spec, &[None, None], &units).is_err());
+
+        // An out-of-bounds residual leg ordinal must be refused structurally rather than panicking.
+        let (spec, units, mut oob) = carrying_close(137);
+        oob.class = EntryClass::ORIGINAL;
+        let rate_oid = Oid([0x44; 32]);
+        oob.evidence.push(EvidenceRef {
+            document_oid: rate_oid,
+            doc_commit: [0x55; 32],
+            role: RATE_EVIDENCE_ROLE,
+        });
+        let bt = oob.base_totals.as_mut().unwrap();
+        bt.fx_law_oid = FxLawId::SpotClose.oid();
+        bt.rate_doc_oids = vec![rate_oid];
+        bt.residual = Some(Residual {
+            leg_ordinal: 99,
+            amount: Amount::new(spec.base_unit, 1),
+        });
+        let err = admit_structure(&oob, &spec, &[None, None], &units).unwrap_err();
+        assert_eq!(err.code, code::STRUCTURE);
     }
 }

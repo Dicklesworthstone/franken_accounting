@@ -561,7 +561,20 @@ fn book_holds_covering<V: asupersync::fs::Vfs + Clone>(
                 )));
             }
         };
-        if row.created_at <= through {
+        if through > known_at {
+            return Err(KernelError::Corrupt(format!(
+                "book hold {:032x} names sequence {} beyond book head {}",
+                hold.0, through.0, known_at.0
+            )));
+        }
+        // Check existence at `through`, not `row.created_at <= through`:
+        // custody transfers on Document vertices and identifier updates on
+        // Party vertices advance the latest MVCC version's `created_at`
+        // without changing when the subject was originally recorded.
+        if db
+            .vertex_at(subject, through)?
+            .is_some_and(|prior| holdable(&prior) && prior.birth_ordinal == row.birth_ordinal)
+        {
             covering.push(hold);
         }
     }
@@ -706,14 +719,30 @@ fn placed_or_conflict<V: asupersync::fs::Vfs + Clone>(
     {
         return Ok(Err(conflict()));
     }
-    let same = &stored.proposal_digest == digest
-        || matches!(
-            (
-                stored.proposal.semantic_digest(&book.seal_key),
-                proposal.semantic_digest(&book.seal_key),
-            ),
-            (Ok(a), Ok(b)) if a == b
-        );
+    let same = if &stored.proposal_digest == digest {
+        true
+    } else {
+        match (
+            stored.proposal.semantic_digest(&book.seal_key),
+            proposal.semantic_digest(&book.seal_key),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            (Err(fa_model::EntryError::Sealed(_)), _)
+            | (_, Err(fa_model::EntryError::Sealed(_))) => {
+                return Ok(Err(Refusal::new(
+                    code::EQUIVALENCE_UNVERIFIABLE,
+                    exit::CONFLICT,
+                    format!(
+                        "a legal hold with this identity exists ({:032x}) but a sealed field cannot be opened, so equivalence cannot be verified",
+                        row.vid.0
+                    ),
+                    "plan §8.5 (no plaintext equivalence over destroyed secrets)",
+                    "resubmit the exact prepared bytes to get the recorded outcome, or use a new idempotency key",
+                )));
+            }
+            (Err(e), _) | (_, Err(e)) => return Err(e.into()),
+        }
+    };
     match (same, hold_event(&stored)?) {
         (true, Some((Scope::Place(subjects), _))) => Ok(Ok(LegalHoldPlaced {
             hold: row.vid,
@@ -994,6 +1023,10 @@ pub async fn place_legal_hold<V: asupersync::fs::Vfs + Clone>(
         txn.abort();
         return Err(e.into());
     }
+    if let Err(denial) = fa_policy::current(capability, db.frontier()?) {
+        txn.abort();
+        return Ok(Err(refusal(&denial)));
+    }
     match txn.commit(db, &ctx.commit()).await {
         Ok(seq) => Ok(Ok(LegalHoldPlaced {
             hold,
@@ -1221,6 +1254,10 @@ pub async fn release_legal_hold<V: asupersync::fs::Vfs + Clone>(
         txn.abort();
         return Err(e.into());
     }
+    if let Err(denial) = fa_policy::current(capability, db.frontier()?) {
+        txn.abort();
+        return Ok(Err(refusal(&denial)));
+    }
     match txn.commit(db, &ctx.commit()).await {
         Ok(seq) => Ok(Ok(LegalHoldReleased {
             release,
@@ -1262,14 +1299,30 @@ fn released_or_refused<V: asupersync::fs::Vfs + Clone>(
     {
         return Ok(Err(crate::outcome::key_conflict()));
     }
-    let same = stored.proposal_digest == proposal.proposal_digest()?
-        || matches!(
-            (
-                stored.proposal.semantic_digest(&book.seal_key),
-                proposal.semantic_digest(&book.seal_key),
-            ),
-            (Ok(a), Ok(b)) if a == b
-        );
+    let same = if stored.proposal_digest == proposal.proposal_digest()? {
+        true
+    } else {
+        match (
+            stored.proposal.semantic_digest(&book.seal_key),
+            proposal.semantic_digest(&book.seal_key),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            (Err(fa_model::EntryError::Sealed(_)), _)
+            | (_, Err(fa_model::EntryError::Sealed(_))) => {
+                return Ok(Err(Refusal::new(
+                    code::EQUIVALENCE_UNVERIFIABLE,
+                    exit::CONFLICT,
+                    format!(
+                        "a legal hold release with this identity exists ({:032x}) but a sealed field cannot be opened, so equivalence cannot be verified",
+                        row.vid.0
+                    ),
+                    "plan §8.5 (no plaintext equivalence over destroyed secrets)",
+                    "resubmit the exact prepared bytes to get the recorded outcome, or use a new idempotency key",
+                )));
+            }
+            (Err(e), _) | (_, Err(e)) => return Err(e.into()),
+        }
+    };
     if same && stored.approvals == approvals {
         return Ok(Ok(LegalHoldReleased {
             release: row.vid,
@@ -1359,6 +1412,251 @@ mod tests {
             book_hold_cell_vid(a),
             legal_hold_cell_vid(a, book_root()),
             "the book's cell is not a subject cell of its root"
+        );
+    }
+
+    #[test]
+    fn book_scope_hold_survives_document_custody_transfer_and_party_identifier_update() {
+        use asupersync::Budget;
+        use asupersync::runtime::RuntimeBuilder;
+        use fa_model::{PartyIdentifierUpdate, PartyKind, PartySpec, SealKey, SymbolTable};
+        use fa_money::UnitRegistry;
+        use fa_time::FiscalCalendar;
+        use fgdb::DatabaseKeys;
+        use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+        const PRINCIPAL: VId = VId(7);
+        const CUSTODIAN_B: VId = VId(8);
+
+        let runtime = RuntimeBuilder::new().build().unwrap();
+        let root = runtime.request_cx_with_budget(Budget::INFINITE);
+        let ctx = PurposeContexts::narrow_runtime_root(&root);
+        let keys = DatabaseKeys::new(
+            [0x41; 32],
+            DatabaseSecurityNamespaceId([0x42; 32]),
+            [0x43; 32],
+        );
+        let mut db = runtime
+            .block_on(Database::open_memory(&ctx.commit(), keys))
+            .unwrap();
+        let units = UnitRegistry::with_defaults();
+        let calendar = FiscalCalendar::monthly("cal", 1, 1).unwrap();
+        let symbols = SymbolTable::compiled();
+        let spec = crate::genesis::BookSpec {
+            book_id: Id128([11; 16]),
+            name: "Book hold MVCC test".into(),
+            base_unit: units.lookup("USD").unwrap(),
+            calendar: calendar.clone(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        };
+        runtime
+            .block_on(crate::genesis::create_book(
+                &mut db, &ctx, &spec, &units, &symbols,
+            ))
+            .unwrap();
+        let book = BookContext {
+            book_id: spec.book_id,
+            calendar,
+            units,
+            seal_key: SealKey([0x44; 32]),
+            symbols,
+        };
+        let cap = Capability::embedded(PRINCIPAL, &["post", "hold", "schema_change"]).unwrap();
+        let policy = EvidencePolicy::embedded().unwrap();
+        let other_kind = policy.kind_by_name("Other").unwrap().tag;
+        let seal = |text: &str, nonce: u8| {
+            Erasable::seal(
+                &text.to_string(),
+                None,
+                &book.seal_key,
+                [nonce; 32],
+                [nonce; 24],
+            )
+        };
+        let day = DateDay::from_ymd(2026, 1, 15).unwrap();
+
+        let auth_doc = runtime
+            .block_on(crate::upload::upload_document(
+                &mut db,
+                &ctx,
+                &book,
+                &cap,
+                crate::upload::UploadRequest {
+                    kind: other_kind,
+                    mime: "text/plain".into(),
+                    bytes: b"preservation-order".to_vec(),
+                    asserted_grade: None,
+                },
+            ))
+            .unwrap()
+            .unwrap();
+        let target_doc = runtime
+            .block_on(crate::upload::upload_document(
+                &mut db,
+                &ctx,
+                &book,
+                &cap,
+                crate::upload::UploadRequest {
+                    kind: other_kind,
+                    mime: "text/plain".into(),
+                    bytes: b"held-evidence".to_vec(),
+                    asserted_grade: None,
+                },
+            ))
+            .unwrap()
+            .unwrap();
+        let party = runtime
+            .block_on(crate::rea::create_party(
+                &mut db,
+                &ctx,
+                &book,
+                &PartySpec {
+                    code: "P-HOLD".into(),
+                    kind: PartyKind::Vendor,
+                    name: seal("Held Vendor", 1),
+                    identifiers: vec![("routing".into(), seal("111000025", 2))],
+                    external_ids: Vec::new(),
+                },
+                PRINCIPAL,
+                day,
+                b"party-before-hold",
+                seal("create party", 3),
+                &cap,
+            ))
+            .unwrap()
+            .unwrap();
+
+        let placed = runtime
+            .block_on(place_legal_hold(
+                &mut db,
+                &ctx,
+                &book,
+                &cap,
+                LegalHoldRequest {
+                    principal: PRINCIPAL,
+                    reach: HoldReach::ThroughHead,
+                    authority: auth_doc.oid,
+                    effective_date: day,
+                    idempotency_key: b"book-hold-1".to_vec(),
+                    description: seal("freeze pre-appointment book", 4),
+                },
+            ))
+            .unwrap()
+            .unwrap();
+        let through = placed.through.unwrap();
+        assert_eq!(
+            active_legal_holds(&db, book.book_id, target_doc.vid).unwrap(),
+            vec![placed.hold]
+        );
+        assert_eq!(
+            active_legal_holds(&db, book.book_id, party.target_vid).unwrap(),
+            vec![placed.hold]
+        );
+
+        // Mutate both objects after `through` via legitimate CAS operations
+        // (custody transfer on Document, identifier update on Party) so their
+        // latest MVCC row.created_at exceeds `through`.
+        let moved = runtime
+            .block_on(crate::custody::transfer_custody(
+                &mut db,
+                &ctx,
+                &book,
+                &cap,
+                target_doc.oid,
+                PRINCIPAL,
+                CUSTODIAN_B,
+            ))
+            .unwrap()
+            .unwrap();
+        assert!(moved.recorded_at > through);
+        let updated = runtime
+            .block_on(crate::rea::update_party_identifiers(
+                &mut db,
+                &ctx,
+                &book,
+                &PartyIdentifierUpdate {
+                    party_vid: party.target_vid,
+                    identifiers: vec![("routing".into(), seal("222000099", 5))],
+                },
+                PRINCIPAL,
+                day,
+                b"party-id-update",
+                seal("update routing", 6),
+                &cap,
+            ))
+            .unwrap()
+            .unwrap();
+        assert!(updated.recorded_at > through);
+        assert!(db.vertex(target_doc.vid).unwrap().unwrap().created_at > through);
+        assert!(db.vertex(party.target_vid).unwrap().unwrap().created_at > through);
+
+        // Both original subjects MUST remain pinned by the book-scope hold.
+        assert_eq!(
+            active_legal_holds(&db, book.book_id, target_doc.vid).unwrap(),
+            vec![placed.hold]
+        );
+        assert_eq!(
+            active_legal_holds(&db, book.book_id, party.target_vid).unwrap(),
+            vec![placed.hold]
+        );
+        assert!(
+            pinned(&db, book.book_id, target_doc.vid, Pinned::Erasure)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            pinned(&db, book.book_id, party.target_vid, Pinned::Erasure)
+                .unwrap()
+                .is_some()
+        );
+
+        // Negative control: objects created strictly after `through` are NOT covered.
+        let later_doc = runtime
+            .block_on(crate::upload::upload_document(
+                &mut db,
+                &ctx,
+                &book,
+                &cap,
+                crate::upload::UploadRequest {
+                    kind: other_kind,
+                    mime: "text/plain".into(),
+                    bytes: b"after-hold-evidence".to_vec(),
+                    asserted_grade: None,
+                },
+            ))
+            .unwrap()
+            .unwrap();
+        let later_party = runtime
+            .block_on(crate::rea::create_party(
+                &mut db,
+                &ctx,
+                &book,
+                &PartySpec {
+                    code: "P-AFTER".into(),
+                    kind: PartyKind::Vendor,
+                    name: seal("Later Vendor", 7),
+                    identifiers: Vec::new(),
+                    external_ids: Vec::new(),
+                },
+                PRINCIPAL,
+                day,
+                b"party-after-hold",
+                seal("create later party", 8),
+                &cap,
+            ))
+            .unwrap()
+            .unwrap();
+        assert!(
+            active_legal_holds(&db, book.book_id, later_doc.vid)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            active_legal_holds(&db, book.book_id, later_party.target_vid)
+                .unwrap()
+                .is_empty()
         );
     }
 }

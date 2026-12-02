@@ -1242,15 +1242,18 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             {
                 return Ok(Err(refusal));
             }
-            let chain = fa_journal::read_principal_keys(db, context, capability.holder())?;
-            let Some(current) = chain.last() else {
-                return Ok(Err(fa_journal::Refusal::new(
+            let current = match fa_journal::principal_key::active_approval_signing_key(
+                db, context, capability.holder(),
+            )? {
+                Ok(Some(current)) => current,
+                Ok(None) => return Ok(Err(fa_journal::Refusal::new(
                     fa_journal::refusal::code::APPROVAL_SIGNATURE,
                     fa_journal::refusal::exit::SAFETY,
                     "the approving principal has no registered signing key",
                     "plan §14.5 (non-repudiation); fa-kae",
                     "register the principal's key with fa principal key add --sign-key <key file> before requesting a detached approval signature",
-                )));
+                ))),
+                Err(refusal) => return Ok(Err(refusal)),
             };
             let epoch = fa_journal::security_policy_epoch(db)?;
             let approval = match fa_policy::Approval::by(
@@ -1580,12 +1583,17 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             )? {
                 return Ok(Err(refusal));
             }
-            let chain = fa_journal::read_principal_keys(db, context, capability.holder())?;
+            let current = match fa_journal::principal_key::active_approval_signing_key(
+                db,
+                context,
+                capability.holder(),
+            )? {
+                Ok(current) => current,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
             Ok(Ok((
                 fa_journal::security_policy_epoch(db)?,
-                chain
-                    .last()
-                    .map_or(0, |generation| generation.key.generation),
+                current.map_or(0, |generation| generation.key.generation),
             )))
         })?;
         let (epoch, generation) = match coordinates {
@@ -1637,28 +1645,11 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         description: &str,
     ) -> Outcome<fa_journal::KeyRegistered> {
         let principal = capability.holder();
-        if let Err(d) = fa_policy::admit_class(
-            &capability,
-            &fa_policy::Intent {
-                principal,
-                trunk: true,
-                op: fa_policy::Op::Approve,
-                book: self.context.book_id,
-                legs: &[],
-            },
-            fa_model::EntryClass::POLICY_CONTROL,
-        ) {
-            return Ok(Err(fa_journal::policy::refusal(&d)));
-        }
-        if let Err(refusal) = self.query(cx, |db, book| {
-            Ok(fa_journal::policy::current_at(db, book, &capability)?.map(|_| ()))
-        })? {
+        if let Err(refusal) = self.admit_principal_key_control(cx, &capability)? {
             return Ok(Err(refusal));
         }
         let public_key = key.public_key();
-        let chain = self.query(cx, |db, context| {
-            Ok(fa_journal::read_principal_keys(db, context, principal)?)
-        })?;
+        let chain = self.read_principal_key_chain(cx, principal)?;
         // A key the chain already holds is a retry of its own generation,
         // resubmitted with the endorsement it was recorded with; any other
         // key is the chain's next generation.
@@ -1706,8 +1697,142 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         .await?)
     }
 
-    /// `principal`'s signing-key chain as the journal records it.
+    /// Sign and publish retirement of the capability holder's current key.
+    /// The native writer rechecks authority and the signed generation at
+    /// publication. The signing key is only borrowed for this operation.
+    pub async fn retire_principal_key(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: fa_journal::Capability,
+        key: &fa_notary::SigningKey,
+        effective_date: DateDay,
+        idempotency_key: &[u8],
+        description: &str,
+    ) -> Outcome<fa_journal::principal_key::KeyControlRecorded> {
+        use fa_policy::principal_key::{PrincipalKeyRetirement, retirement_message};
+
+        if let Err(refusal) = self.admit_principal_key_control(cx, &capability)? {
+            return Ok(Err(refusal));
+        }
+        let principal = capability.holder();
+        let book_id = self.context.book_id;
+        // Read retained history so the same signer can recover the outcome
+        // of an exact retry after the generation has already been retired.
+        let chain = self.read_principal_key_chain(cx, principal)?;
+        let public_key = key.public_key();
+        let Some(current) = chain.last().filter(|g| g.key.public_key == public_key) else {
+            return Ok(Err(fa_journal::Refusal::new(
+                fa_journal::refusal::code::PRINCIPAL_KEY,
+                fa_journal::refusal::exit::USAGE,
+                "the supplied signer does not hold the principal's latest key generation",
+                "plan §14.5 (non-repudiation); fa-668r",
+                "supply the principal's current signing key or repeat the exact retirement request",
+            )));
+        };
+        let generation = current.key.generation;
+        let key_id = current.key.key_id();
+        let retirement = PrincipalKeyRetirement {
+            book_id,
+            principal,
+            generation,
+            key_id,
+            signature: key.sign(&retirement_message(book_id, principal, generation, &key_id)),
+        };
+        self.retire_principal_key_detached(
+            cx,
+            capability,
+            retirement,
+            effective_date,
+            idempotency_key,
+            description,
+        )
+        .await
+    }
+
+    /// Publish a client-signed retirement without holding its signing key.
+    /// The journal checks the named principal, book, generation and signature
+    /// under current authority and returns the existing receipt on exact retry.
+    pub async fn retire_principal_key_detached(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: fa_journal::Capability,
+        retirement: fa_policy::principal_key::PrincipalKeyRetirement,
+        effective_date: DateDay,
+        idempotency_key: &[u8],
+        description: &str,
+    ) -> Outcome<fa_journal::principal_key::KeyControlRecorded> {
+        if let Err(refusal) = self.admit_principal_key_control(cx, &capability)? {
+            return Ok(Err(refusal));
+        }
+        let description = self.seal_text(cx, description)?;
+        Ok(fa_journal::principal_key::retire_principal_key(
+            &mut self.db,
+            cx,
+            &self.context,
+            fa_journal::principal_key::PrincipalKeyRetirementRequest {
+                capability,
+                retirement,
+                effective_date,
+                idempotency_key: idempotency_key.to_vec(),
+                description,
+                verifier: &crate::book::PRINCIPAL_SIGNATURES,
+            },
+        )
+        .await?)
+    }
+
+    fn admit_principal_key_control(
+        &self,
+        cx: &PurposeContexts,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<()> {
+        if let Err(denial) = self.principal_key_control_scope(capability) {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        self.query(cx, |db, book| {
+            Ok(fa_journal::policy::current_at(db, book, capability)?.map(|_| ()))
+        })
+    }
+
+    fn principal_key_control_scope(
+        &self,
+        capability: &fa_journal::Capability,
+    ) -> Result<(), fa_policy::Denial> {
+        fa_policy::admit_class(
+            capability,
+            &fa_policy::Intent {
+                principal: capability.holder(),
+                trunk: true,
+                op: fa_policy::Op::Approve,
+                book: self.context.book_id,
+                legs: &[],
+            },
+            fa_model::EntryClass::POLICY_CONTROL,
+        )
+    }
+
+    /// Read `principal`'s key history under current whole-book `Read` or
+    /// the principal's own current `Approve` authority for key controls.
     pub fn principal_keys(
+        &self,
+        cx: &PurposeContexts,
+        capability: &fa_policy::Capability,
+        principal: VId,
+    ) -> Outcome<Vec<fa_journal::KeyGeneration>> {
+        if let Err(read_refusal) = self.admit_whole_book_read(cx, capability)? {
+            if principal != capability.holder()
+                || self.principal_key_control_scope(capability).is_err()
+            {
+                return Ok(Err(read_refusal));
+            }
+            if let Err(refusal) = self.admit_principal_key_control(cx, capability)? {
+                return Ok(Err(refusal));
+            }
+        }
+        Ok(Ok(self.read_principal_key_chain(cx, principal)?))
+    }
+
+    fn read_principal_key_chain(
         &self,
         cx: &PurposeContexts,
         principal: VId,
@@ -7551,8 +7676,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             > = BTreeMap::new();
             let mut value_vid_to_key: BTreeMap<VId, (u32, String)> = BTreeMap::new();
             let mut requirements: BTreeSet<(VId, u32)> = BTreeSet::new();
-            let mut constraints: BTreeMap<(VId, u32), (Option<Vec<String>>, Vec<String>)> =
-                BTreeMap::new();
+            let mut constraints = BTreeMap::new();
             let mut parties: BTreeMap<String, fa_notary::scenario::ScenarioPartyDefinition> =
                 BTreeMap::new();
             let mut party_by_value_vid: BTreeMap<VId, String> = BTreeMap::new();
@@ -7663,7 +7787,12 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                         } else {
                             constraints.insert(
                                 (spec.account, kind.id),
-                                (spec.allowed, spec.forbidden),
+                                fa_notary::scenario::ScenarioDimensionConstraint {
+                                    account: spec.account,
+                                    dimension_id: kind.id,
+                                    allowed: spec.allowed,
+                                    forbidden: spec.forbidden,
+                                },
                             );
                         }
                     }
@@ -7761,13 +7890,13 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                                     "selected Plan leg names a dimension value outside its effective window at the fork",
                                 )));
                             }
-                            if let Some((allowed, forbidden)) =
-                                constraints.get(&(leg.account_ref, dim_id))
+                            if let Some(constraint) = constraints.get(&(leg.account_ref, dim_id))
                             {
-                                let permitted = allowed
+                                let permitted = constraint
+                                    .allowed
                                     .as_ref()
                                     .is_none_or(|list| list.binary_search(&declared.code).is_ok())
-                                    && forbidden.binary_search(&declared.code).is_err();
+                                    && constraint.forbidden.binary_search(&declared.code).is_err();
                                 if !permitted {
                                     return Ok(Err(crate::scenario::portable::refused(
                                         "selected Plan leg violates an account dimension constraint at the fork",
@@ -7822,17 +7951,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 fork_at: fork_at.0,
                 values: values_by_key.into_values().collect(),
                 requirements: requirements.into_iter().collect(),
-                constraints: constraints
-                    .into_iter()
-                    .map(|((account, dimension_id), (allowed, forbidden))| {
-                        fa_notary::scenario::ScenarioDimensionConstraint {
-                            account,
-                            dimension_id,
-                            allowed,
-                            forbidden,
-                        }
-                    })
-                    .collect(),
+                constraints: constraints.into_values().collect(),
                 parties: parties.into_values().collect(),
                 subledger_controls: subledger_controls.into_iter().collect(),
                 prefix_associations,

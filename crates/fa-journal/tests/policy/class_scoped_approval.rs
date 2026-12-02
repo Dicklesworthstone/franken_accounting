@@ -3,10 +3,14 @@
 
 use super::*;
 use fa_journal::principal_key::{
-    PrincipalKeyRequest, principal_key_vid, read_principal_keys, register_principal_key,
+    PrincipalKeyRequest, PrincipalKeyRetirementRequest, SCHEMA_CHANGE_PRINCIPAL_KEY_RETIREMENT,
+    principal_key_retirement_vid, principal_key_vid, read_principal_keys, register_principal_key,
+    retire_principal_key,
 };
 use fa_journal::refusal::code;
-use fa_policy::principal_key::{SCHEME_ED25519, approval_message, key_id};
+use fa_policy::principal_key::{
+    PrincipalKeyRetirement, SCHEME_ED25519, approval_message, key_id, retirement_message,
+};
 use fa_policy::{Approval, PrincipalKey, PrincipalSignature, SignatureVerifier};
 
 fn scoped_approver(holder: VId, class: EntryClass, salt: u8) -> Capability {
@@ -381,9 +385,7 @@ impl SignatureVerifier for FixtureVerifier {
     }
 }
 
-/// Register through the native key protocol; the fixture verifier checks
-/// possession and rotation endorsement as well as approval messages.
-pub(super) fn register_fixture_key(h: &mut Harness, principal: VId, public_key: [u8; 32]) -> u32 {
+fn fixture_key_request(h: &Harness, principal: VId, public_key: [u8; 32]) -> PrincipalKeyRequest {
     let chain = read_principal_keys(&h.db, &h.book, principal).unwrap();
     let generation = u32::try_from(chain.len()).unwrap();
     let mut key = PrincipalKey {
@@ -399,23 +401,25 @@ pub(super) fn register_fixture_key(h: &mut Harness, principal: VId, public_key: 
     key.endorsement = chain
         .last()
         .map(|previous| fixture_signature(&previous.key.public_key, &message));
+    PrincipalKeyRequest {
+        capability: human(principal, &["approve"]),
+        key,
+        effective_date: DateDay::from_ymd(2026, 3, 1).unwrap(),
+        idempotency_key: format!("key-{}-{generation}", principal.0).into_bytes(),
+        description: h.period_description(),
+        verifier: &FixtureVerifier,
+    }
+}
+
+/// Register through the native key protocol; the fixture verifier checks
+/// possession and rotation endorsement as well as approval messages.
+pub(super) fn register_fixture_key(h: &mut Harness, principal: VId, public_key: [u8; 32]) -> u32 {
     let ctx = h.ctx();
-    let description = h.period_description();
+    let request = fixture_key_request(h, principal, public_key);
+    let generation = request.key.generation;
     let registered = h
         .runtime
-        .block_on(register_principal_key(
-            &mut h.db,
-            &ctx,
-            &h.book,
-            PrincipalKeyRequest {
-                capability: human(principal, &["approve"]),
-                key,
-                effective_date: DateDay::from_ymd(2026, 3, 1).unwrap(),
-                idempotency_key: format!("key-{}-{generation}", principal.0).into_bytes(),
-                description,
-                verifier: &FixtureVerifier,
-            },
-        ))
+        .block_on(register_principal_key(&mut h.db, &ctx, &h.book, request))
         .unwrap()
         .unwrap();
     assert_eq!(registered.generation, generation);
@@ -1241,4 +1245,145 @@ fn rewritten_or_restored_key_records_cannot_authorize_new_signatures() {
             assert_eq!(h.db.vertices().unwrap(), rows);
         }
     }
+}
+
+fn signed_retirement(key: &PrincipalKey) -> PrincipalKeyRetirement {
+    let key_id = key.key_id();
+    PrincipalKeyRetirement {
+        book_id: key.book_id,
+        principal: key.principal,
+        generation: key.generation,
+        key_id,
+        signature: fixture_signature(
+            &key.public_key,
+            &retirement_message(key.book_id, key.principal, key.generation, &key_id),
+        ),
+    }
+}
+
+#[test]
+fn retiring_the_active_key_keeps_prior_approvals_and_refuses_new_signing() {
+    let mut h = harness();
+    register_fixture_key(&mut h, ALICE, [197; 32]);
+    let before_cut = h.proposal(PREPARER, 500, b"approved-before-cut", EntryClass::ORIGINAL);
+    let prior_approval = signed_approval(&mut h, ALICE, &before_cut);
+    let keys = read_principal_keys(&h.db, &h.book, ALICE).unwrap();
+    let active = &keys.last().unwrap().key;
+    let capability = human(ALICE, &["approve"]);
+    let request = PrincipalKeyRetirementRequest {
+        capability: capability.clone(),
+        retirement: signed_retirement(active),
+        effective_date: DateDay::from_ymd(2026, 3, 1).unwrap(),
+        idempotency_key: b"retire-current-fixture-key".to_vec(),
+        description: h.period_description(),
+        verifier: &FixtureVerifier,
+    };
+    let ctx = h.ctx();
+    let retire = |h: &mut Harness, request| {
+        h.runtime
+            .block_on(retire_principal_key(&mut h.db, &ctx, &h.book, request))
+            .unwrap()
+    };
+    let original_head = h.db.frontier().unwrap();
+    let mut forged = request.clone();
+    forged.retirement.signature[0] ^= 1;
+    assert_eq!(
+        retire(&mut h, forged).unwrap_err().code,
+        code::PRINCIPAL_KEY
+    );
+    assert_eq!(h.db.frontier().unwrap(), original_head);
+
+    let retired = retire(&mut h, request.clone()).unwrap();
+    assert!(!retired.already_recorded);
+    assert_eq!(retired.key_id, active.key_id());
+    assert!(retired.recorded_at > original_head);
+    let retry = retire(&mut h, request).unwrap();
+    assert!(retry.already_recorded);
+    assert_eq!(retry.control_entry, retired.control_entry);
+    assert_eq!(retry.recorded_at, retired.recorded_at);
+    assert_eq!(h.db.frontier().unwrap(), retired.recorded_at);
+    assert_eq!(read_principal_keys(&h.db, &h.book, ALICE).unwrap(), keys);
+
+    h.post(before_cut, human(PREPARER, &["post"]), vec![prior_approval])
+        .expect("an approval recorded before retirement remains valid");
+
+    let after_cut = h.proposal(PREPARER, 500, b"approval-after-cut", EntryClass::ORIGINAL);
+    let signature = signature_for(&h, &capability, &after_cut);
+    let before_refusals = h.db.frontier().unwrap();
+    let signed = record_fixture_signature(&mut h, capability.clone(), &after_cut, signature)
+        .expect_err("a retired key cannot sign new approvals");
+    let unsigned = approve_payload(&mut h, capability.clone(), &after_cut)
+        .expect_err("retirement does not create an unkeyed principal");
+    for refusal in [signed, unsigned] {
+        assert_eq!(refusal.code, code::APPROVAL_SIGNATURE);
+        assert!(refusal.message.contains("retired"));
+    }
+    let document = h.evidence[0].document_oid;
+    let attestation = h
+        .review(capability, document)
+        .expect_err("a retired principal cannot attest");
+    assert_eq!(attestation.code, code::ATTESTATION_SIGNATURE);
+    assert!(attestation.message.contains("retired"));
+
+    let rotation = fixture_key_request(&h, ALICE, [198; 32]);
+    let refusal = h
+        .runtime
+        .block_on(register_principal_key(&mut h.db, &ctx, &h.book, rotation))
+        .unwrap()
+        .expect_err("an endorsement by the retired key cannot rotate it");
+    assert_eq!(refusal.code, code::PRINCIPAL_KEY);
+    assert!(refusal.message.contains("retired"));
+    assert_eq!(h.db.frontier().unwrap(), before_refusals);
+}
+
+#[test]
+fn a_signed_retirement_without_its_atomic_outcome_blocks_approval() {
+    let mut h = harness();
+    register_fixture_key(&mut h, ALICE, [197; 32]);
+    let book_id = h.book.book_id;
+    let key_vid = principal_key_vid(book_id, ALICE, 0);
+    let (mut entry, _) = read_entry(&h.db, key_vid).unwrap().unwrap();
+    let key = fa_journal::principal_key::key_of(&entry.proposal).unwrap();
+    let retirement = signed_retirement(&key);
+    retirement.check(&key, &FixtureVerifier).unwrap();
+    entry.proposal.idempotency_key = b"retirement-without-outcome".to_vec();
+    entry.proposal.control = Some(ControlPayload::SchemaChange {
+        kind: SCHEMA_CHANGE_PRINCIPAL_KEY_RETIREMENT,
+        canonical_bytes: retirement.canonical_bytes().unwrap(),
+    });
+    let planted = entry.proposal.seal(Vec::new(), None).unwrap();
+    let mut batch = WriteBatch::new(relation::IN_BOOK);
+    batch.create_vertex(
+        principal_key_retirement_vid(book_id, ALICE, key.generation),
+        vec![label::ENTRY],
+        fa_model::entry_mirrors(&planted).unwrap(),
+    );
+    let ctx = h.ctx();
+    h.runtime
+        .block_on(h.db.write(&ctx.commit(), batch))
+        .unwrap();
+
+    let before = h.db.frontier().unwrap();
+    let proposal = h.proposal(PREPARER, 500, b"after-orphan-cut", EntryClass::ORIGINAL);
+    let capability = human(ALICE, &["approve"]);
+    let signature = signature_for(&h, &capability, &proposal);
+    let result = h
+        .runtime
+        .block_on(fa_journal::policy::record_signed_approval_for(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            capability,
+            &proposal,
+            0,
+            Some(fa_journal::policy::SignedBy {
+                signature,
+                verifier: &FixtureVerifier,
+            }),
+        ));
+    assert!(matches!(
+        result,
+        Err(KernelError::Corrupt(message)) if message.contains("not the authentic retirement")
+    ));
+    assert_eq!(h.db.frontier().unwrap(), before);
 }

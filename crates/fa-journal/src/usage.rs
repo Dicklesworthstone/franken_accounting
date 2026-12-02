@@ -367,7 +367,7 @@ pub(crate) fn judge<V: Vfs + Clone>(
                 entry: entry.entry_ref(entry_vid),
                 capability: commitment,
                 tick: tick_entry.entry_ref(tick.entry),
-                time_zone_policy: time_zone.tag(),
+                time_zone_policy: time_zone,
                 gross_debits: delta,
                 previous_gross_debits: previous,
                 total_gross_debits: total,

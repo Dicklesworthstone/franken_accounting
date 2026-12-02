@@ -258,8 +258,35 @@ fn an_identical_period_transition_retry_is_the_recorded_outcome() -> std::io::Re
 
 #[test]
 fn a_reopened_period_can_soft_close_again_with_its_default_key() -> std::io::Result<()> {
+    use asupersync::{Budget, runtime::RuntimeBuilder};
+    use fa::{Book, BookKeys, Entropy};
+    use fa_model::{Id128, period_vid, symbols::property, symbols::relation};
+    use fgdb::{Database, DatabaseKeys, WriteBatch};
+    use fgdb_types::{CanonicalScalar, context::PurposeContexts, ids::DatabaseSecurityNamespaceId};
+
     let dir = tmp("reopen-reclose")?;
     let book = dir.join("book");
+    let keys = BookKeys::for_development(95);
+    let calendar = fa_time::FiscalCalendar::monthly("fiscal", 1, 1).unwrap();
+    let handle = Book::create_dir(
+        &book,
+        keys.clone(),
+        fa_journal::BookSpec {
+            book_id: Id128([95; 16]),
+            name: "Reclose Co".into(),
+            base_unit: fa_money::UnitRegistry::with_defaults()
+                .lookup("USD")
+                .unwrap(),
+            calendar: calendar.clone(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        },
+        Entropy::deterministic(95),
+    )
+    .unwrap();
+    keys.save(&book.join("book.keys")).unwrap();
+    drop(handle);
     let ok = |args: &[&str]| {
         let mut argv = args.to_vec();
         argv.push("--json");
@@ -273,7 +300,6 @@ fn a_reopened_period_can_soft_close_again_with_its_default_key() -> std::io::Res
         assert_eq!(exit, 0, "{out}\n{err}");
         out
     };
-    ok(&["book", "create", "--name", "Reclose Co"]);
     ok(&["period", "create", "--fiscal-year", "2026"]);
     let period = "FY2026-P03";
     ok(&["period", "open", period]);
@@ -348,6 +374,41 @@ fn a_reopened_period_can_soft_close_again_with_its_default_key() -> std::io::Res
     assert_eq!(text(checked_period, "stored_state"), "SoftClosed");
     assert_eq!(text(checked_period, "refolded_state"), "SoftClosed");
     assert_eq!(int(checked_period, "transitions"), Some(4));
+
+    // The saved plan already carries its reviewed key. Retrying it after
+    // damage to a different period must not need to decode that period.
+    let runtime = RuntimeBuilder::new().build().unwrap();
+    let root = runtime.request_cx_with_budget(Budget::INFINITE);
+    let cx = PurposeContexts::narrow_runtime_root(&root);
+    let mut db = runtime
+        .block_on(Database::open(
+            &cx.commit(),
+            &book.join("store"),
+            DatabaseKeys::new([95; 32], DatabaseSecurityNamespaceId([96; 32]), [97; 32]),
+        ))
+        .unwrap();
+    let mut damage = WriteBatch::new(relation::IN_BOOK);
+    damage.set_vertex_property(
+        period_vid(&calendar.id, "FY2026-P04"),
+        property::PERIOD_KIND,
+        Some(CanonicalScalar::Int(99)),
+    );
+    let damaged_at = runtime.block_on(db.write(&cx.commit(), damage)).unwrap();
+    drop(db);
+    let (exit, out, err) = fa(Some(&book), &["period", "list", "--json"]);
+    assert_eq!(exit, 5, "{out}\n{err}");
+    let retry_after_damage = ok(&reopen);
+    assert_eq!(field(&retry_after_damage, "event"), Some("recorded"));
+    assert_eq!(
+        field(&retry_after_damage, "vid"),
+        field(&reopened, "control_entry")
+    );
+    assert_eq!(
+        int(&doc(&retry_after_damage), "recorded_at"),
+        int(&doc(&reopened), "recorded_at")
+    );
+    let handle = Book::open_dir(&book, keys, Entropy::deterministic(95)).unwrap();
+    assert_eq!(handle.head().unwrap(), damaged_at);
     Ok(())
 }
 
@@ -9312,6 +9373,58 @@ fn book_time_zone_rejects_unsupported_or_inapplicable_options_before_creation()
         assert!(
             !book.exists(),
             "invalid book policy must not create a directory or keys"
+        );
+    }
+    for (index, zone) in ["UTC+24:00", "UTC+01:60", "UTC-00:00", "UTC+5:30"]
+        .into_iter()
+        .enumerate()
+    {
+        let book = dir.join(format!("invalid-offset-{index}"));
+        let args = [
+            "book",
+            "create",
+            "--name",
+            "Zone Co",
+            "--time-zone",
+            zone,
+            "--json",
+        ];
+        let (code, out, err) = fa(Some(&book), &args);
+        assert_eq!(code, 2, "zone={zone}\n{out}\n{err}");
+        assert!(!book.exists(), "invalid offset created the book: {zone}");
+    }
+    Ok(())
+}
+
+#[test]
+fn book_time_zone_persists_fixed_offsets_across_reopen() -> std::io::Result<()> {
+    use fa::{Book, BookKeys, Entropy};
+    use fa_journal::TimeZonePolicy;
+
+    let dir = tmp("book-fixed-offset")?;
+    for (index, (zone, minutes)) in [("UTC-05:00", -300), ("UTC+05:30", 330), ("UTC+00:00", 0)]
+        .into_iter()
+        .enumerate()
+    {
+        let book = dir.join(format!("offset-{index}"));
+        let args = [
+            "book",
+            "create",
+            "--name",
+            "Zone Co",
+            "--time-zone",
+            zone,
+            "--json",
+        ];
+        let (code, out, err) = fa(Some(&book), &args);
+        assert_eq!(code, 0, "zone={zone}\n{out}\n{err}");
+        assert!(out.contains("book_created"), "{out}");
+        let keys = BookKeys::load(&book.join("book.keys")).unwrap();
+        let reopened = Book::open_dir(&book, keys, Entropy::production()).unwrap();
+        assert_eq!(
+            reopened.spec().unwrap().time_zone_policy,
+            TimeZonePolicy::fixed_offset_minutes(minutes),
+            "{zone}"
         );
     }
     Ok(())

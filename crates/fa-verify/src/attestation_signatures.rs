@@ -8,6 +8,9 @@
 //!   from generation 0 without a gap, each generation proving possession and
 //!   each later one endorsed by the one before. The control must be recorded
 //!   by the key's own principal.
+//! - A signed retirement ends the current generation. Past attestations
+//!   retain their original verdict. Attestations and ordinary rotations
+//!   after retirement break the signature law.
 //! - Each attestation is judged against its principal's chain as it stands
 //!   at the attestation's position. With no key yet it must be unsigned
 //!   (trailer scheme 0). With a key it must be signed (scheme 1) by the
@@ -23,12 +26,14 @@
 //! - Approvals are not journal leaves: their signatures are checked from
 //!   bundles ([`crate::bundle`]), not here.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::blake3::hex;
 use crate::ed25519;
-use crate::envelope::{KIND_ATTESTATION, KIND_ENTRY, attestation_auth, principal_key_control};
-use crate::principal_keys::{KeyGeneration, attestation_message, same_digest};
+use crate::envelope::{
+    KIND_ATTESTATION, KIND_ENTRY, KeyControlKind, attestation_auth, principal_key_lifecycle_control,
+};
+use crate::principal_keys::{KeyGeneration, KeyRetirement, attestation_message, same_digest};
 use crate::proof::production::derivation::{LeafRecord, complete_records};
 use crate::proof::{Checkpoint, VerifyError};
 
@@ -55,6 +60,7 @@ pub fn verify_attestation_signatures(
 ) -> Result<Result<AttestationSignatures, String>, VerifyError> {
     let records = complete_records(proof, anchor)?;
     let mut chains: BTreeMap<u128, Vec<KeyGeneration>> = BTreeMap::new();
+    let mut retired = BTreeSet::new();
     let mut report = AttestationSignatures::default();
     for (
         leaf,
@@ -69,17 +75,51 @@ pub fn verify_attestation_signatures(
             return Err(VerifyError::Record(crate::envelope::RecordError::Split));
         };
         if envelope.kind == KIND_ENTRY {
-            let Some(control) = principal_key_control(proposal)? else {
+            let Some(control) = principal_key_lifecycle_control(proposal)? else {
                 continue;
             };
+            if control.kind == KeyControlKind::Retirement {
+                let retirement = match KeyRetirement::decode(control.canonical) {
+                    Ok(retirement) => retirement,
+                    Err(e) => return Ok(Err(format!("leaf {leaf}: invalid key retirement: {e}"))),
+                };
+                if !control.binds(
+                    &retirement.book_id,
+                    retirement.principal,
+                    &retirement.key_id,
+                ) {
+                    return Ok(Err(format!(
+                        "leaf {leaf}: retirement must be a nonmonetary trunk PolicyControl whose book, principal and origin bind the retired key"
+                    )));
+                }
+                let principal = retirement.principal;
+                let current = chains.get(&principal).and_then(|chain| chain.last());
+                let Some(current) = current.filter(|_| !retired.contains(&principal)) else {
+                    return Ok(Err(format!(
+                        "leaf {leaf}: principal {principal:032x} has no active signing key to retire"
+                    )));
+                };
+                if let Err(why) = retirement.admit(current) {
+                    return Ok(Err(format!(
+                        "leaf {leaf}: principal {principal:032x}: {why}"
+                    )));
+                }
+                retired.insert(principal);
+                continue;
+            }
             let key = match KeyGeneration::decode(control.canonical) {
                 Ok(key) => key,
                 Err(e) => return Ok(Err(format!("leaf {leaf}: the principal key: {e}"))),
             };
-            if key.book_id != envelope.book_id || key.principal != control.principal_ref {
+            if !control.binds(&key.book_id, key.principal, &key.key_id()) {
                 return Ok(Err(format!(
-                    "leaf {leaf}: the key is not principal {:032x}'s own registration in this book",
-                    control.principal_ref
+                    "leaf {leaf}: registration must be a nonmonetary trunk PolicyControl whose book, principal and origin bind the registered key"
+                )));
+            }
+            if retired.contains(&key.principal) {
+                return Ok(Err(format!(
+                    "leaf {leaf}: principal {:032x} cannot rotate a retired signing key",
+                    key.principal
                 )));
             }
             let chain = chains.entry(key.principal).or_default();
@@ -94,6 +134,12 @@ pub fn verify_attestation_signatures(
         } else if envelope.kind == KIND_ATTESTATION {
             let auth = attestation_auth(payload, *split, envelope).map_err(VerifyError::Record)?;
             report.attestations += 1;
+            if retired.contains(&auth.principal) {
+                return Ok(Err(format!(
+                    "leaf {leaf}: principal {:032x} attested after retiring its signing key (FA-REF-206)",
+                    auth.principal
+                )));
+            }
             let current = chains.get(&auth.principal).and_then(|chain| chain.last());
             match (current, &auth.signature) {
                 (None, None) => {}

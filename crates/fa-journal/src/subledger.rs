@@ -562,10 +562,31 @@ pub async fn create_native_subledger<V: Vfs + Clone>(
         {
             return Ok(Err(crate::outcome::key_conflict()));
         }
-        if stored.proposal_digest != entry.proposal_digest
-            && stored.proposal.semantic_digest(&book.seal_key)?
-                != proposal.semantic_digest(&book.seal_key)?
-        {
+        let same = if stored.proposal_digest == entry.proposal_digest {
+            true
+        } else {
+            match (
+                stored.proposal.semantic_digest(&book.seal_key),
+                proposal.semantic_digest(&book.seal_key),
+            ) {
+                (Ok(a), Ok(b)) => a == b,
+                (Err(fa_model::EntryError::Sealed(_)), _)
+                | (_, Err(fa_model::EntryError::Sealed(_))) => {
+                    return Ok(Err(Refusal::new(
+                        code::EQUIVALENCE_UNVERIFIABLE,
+                        exit::CONFLICT,
+                        format!(
+                            "a native subledger registration with this identity exists ({:032x}) but a sealed field cannot be opened, so equivalence cannot be verified",
+                            row.vid.0
+                        ),
+                        "plan §8.5 (no plaintext equivalence over destroyed secrets)",
+                        "resubmit the exact prepared bytes to get the recorded outcome, or use a new idempotency key",
+                    )));
+                }
+                (Err(e), _) | (_, Err(e)) => return Err(e.into()),
+            }
+        };
+        if !same {
             return Ok(Err(Refusal::new(
                 code::IDEMPOTENCY_CONFLICT,
                 exit::CONFLICT,
@@ -714,6 +735,10 @@ pub async fn create_native_subledger<V: Vfs + Clone>(
         txn.abort();
         return Err(error.into());
     }
+    if let Err(denial) = fa_policy::current(capability, db.frontier()?) {
+        txn.abort();
+        return Ok(Err(crate::policy::refusal(&denial)));
+    }
     match txn.commit(db, &ctx.commit()).await {
         Ok(at) => Ok(Ok(NativeSubledgerRecorded {
             subledger: NativeSubledger {
@@ -722,15 +747,16 @@ pub async fn create_native_subledger<V: Vfs + Clone>(
             },
             already_recorded: false,
         })),
-        Err(WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { detail, .. })) => {
-            Ok(Err(Refusal::new(
-                code::CONFLICT,
-                exit::CONFLICT,
-                format!("native subledger registration witness changed: {detail}"),
-                "FG-LAW-FCW-01",
-                "retry against the current frontier",
-            )))
-        }
+        Err(
+            WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { .. })
+            | WriteTxnError::Write(fgdb::WriteError::CompareAndSetMismatch(_)),
+        ) => Ok(Err(Refusal::new(
+            code::CONFLICT,
+            exit::CONFLICT,
+            "native subledger registration witness changed",
+            "FG-LAW-FCW-01",
+            "retry against the current frontier",
+        ))),
         Err(WriteTxnError::Write(
             fgdb::WriteError::AlreadyLive { .. } | fgdb::WriteError::IdentitySpent { .. },
         )) => Ok(Err(Refusal::new(

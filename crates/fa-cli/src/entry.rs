@@ -432,11 +432,21 @@ fn through_daemon(
             error => cli::Fail::Internal(format!("fad transport: {error}")),
         })
     };
-    let response = if parsed
+    let sign_on_client = parsed.flag("--sign-key").is_some();
+    let response = if sign_on_client
+        && parsed
+            .positional
+            .iter()
+            .map(String::as_str)
+            .take(3)
+            .eq(["principal", "key", "retire"])
+    {
+        signing::retire(parsed, token, files, send)
+    } else if parsed
         .positional
         .first()
         .is_some_and(|word| word == "approve")
-        && parsed.flag("--sign-key").is_some()
+        && sign_on_client
     {
         signing::approve(parsed, token, files, send)
     } else {

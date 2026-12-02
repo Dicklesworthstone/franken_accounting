@@ -200,7 +200,16 @@ impl Adapter {
             .map_err(|e| ServerError::Foundation(format!("the embedded verb registry: {e}")))?;
         let mcp =
             McpRegistry::parse(crate::registry::SOURCE, reg).map_err(ServerError::Foundation)?;
+        let mut clusters = Vec::new();
         for name in &config.clusters {
+            if name == "all" {
+                for cluster in &mcp.clusters {
+                    if cluster.on_demand && !clusters.contains(&cluster.name) {
+                        clusters.push(cluster.name.clone());
+                    }
+                }
+                continue;
+            }
             if !mcp.cluster(name).is_some_and(|c| c.on_demand) {
                 let on_demand: Vec<&str> = mcp
                     .clusters
@@ -209,16 +218,19 @@ impl Adapter {
                     .map(|c| c.name.as_str())
                     .collect();
                 return Err(ServerError::Launch(format!(
-                    "--cluster {name} is not an on-demand cluster; the on-demand clusters are {}",
+                    "--cluster {name} is not an on-demand cluster; the on-demand clusters are {} (or `all`)",
                     on_demand.join(", ")
                 )));
+            }
+            if !clusters.contains(name) {
+                clusters.push(name.clone());
             }
         }
         Ok(Self {
             mcp,
             reg,
             authority,
-            clusters: config.clusters,
+            clusters,
             memory: Mutex::new(Memory::default()),
         })
     }
@@ -721,6 +733,11 @@ impl Adapter {
                     self.authority.principal(),
                 );
             }
+            if let Ok(mut memory) = self.memory.lock() {
+                for line in &reply.lines {
+                    detect::collect_untrusted(&line.data, &mut memory.untrusted);
+                }
+            }
             if reply.exit != 0 {
                 return Err(self.error_of(&reply));
             }
@@ -778,11 +795,6 @@ impl Adapter {
             for line in &reply.lines {
                 all_events.push(line.event.clone());
                 detect::collect_untrusted(&line.data, &mut untrusted_seen);
-            }
-            if let Ok(mut memory) = self.memory.lock() {
-                for line in &reply.lines {
-                    detect::collect_untrusted(&line.data, &mut memory.untrusted);
-                }
             }
             if let Some(b) = last.line.get("book").filter(|v| !matches!(v, Json::Null)) {
                 last_book = to_wire(b);
@@ -1163,7 +1175,7 @@ fn forbidden_tool_argument(
         };
         let allow_missing_leaf = matches!(
             argument.as_str(),
-            "plan_out" | "review_out" | "certificate_out" | "out"
+            "plan_out" | "review_out" | "certificate_out" | "out" | "output"
         );
         if let Err(reason) = authority.resolve_in_files_root(raw, allow_missing_leaf) {
             return Some(StructuredError::forbidden_path(
@@ -2731,6 +2743,48 @@ mod tests {
             read_only
                 .mcp
                 .is_call_admissible(read_only.reg, &tb_call, &read_only.authority)
+        );
+    }
+
+    #[test]
+    fn cluster_all_expands_on_demand_clusters_and_output_allows_missing_leaf() {
+        let dir = temp_dir("cluster_all_and_output");
+        let files_dir = dir.join("files");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        let adapter = Adapter::new(ServerConfig {
+            book: Some(dir.join("book")),
+            keys: None,
+            files: Some(files_dir.clone()),
+            principal: "agent".into(),
+            profile: LaunchProfile::Agent,
+            grants: Vec::new(),
+            token: None,
+            clusters: vec!["all".into(), "fa.draft".into()],
+        })
+        .expect("--cluster all must expand every on-demand cluster");
+        let expected: Vec<String> = adapter
+            .mcp
+            .clusters
+            .iter()
+            .filter(|c| c.on_demand)
+            .map(|c| c.name.clone())
+            .collect();
+        assert_eq!(adapter.clusters, expected);
+
+        // An output path inside --files need not exist beforehand, while escaping --files is refused.
+        let tool = adapter
+            .mcp
+            .tools
+            .iter()
+            .find(|t| t.is_host_path_property("output"))
+            .expect("at least one MCP tool exposes an output path property");
+        assert!(
+            forbidden_tool_argument(tool, &json!({"output": "new-report.bin"}), &adapter.authority)
+                .is_none()
+        );
+        assert!(
+            forbidden_tool_argument(tool, &json!({"output": "../escape.bin"}), &adapter.authority)
+                .is_some()
         );
     }
 }

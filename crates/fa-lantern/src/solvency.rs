@@ -400,7 +400,8 @@ pub fn schedule_from_inline_extensions(
 ) -> Result<Option<AuthenticatedObligationSchedule>, LanternError> {
     let mut any_inline = false;
     let mut obligations = Vec::new();
-    let live = snapshot.live_postings_through(Some(as_of))?;
+    let mut live = snapshot.live_postings_through(Some(as_of))?;
+    live.sort_by_key(|e| e.vid);
     let scope = crate::projection::entity_scope(live.iter().flat_map(|e| &e.entry.proposal.legs))?;
 
     for e in &live {
@@ -2241,10 +2242,20 @@ pub fn evaluate_balance_sheet_solvency(
             }
             cites.extend(closure_documents.iter().copied().map(Cite::Document));
 
+            let prefix = format!(
+                "unit {unit_id} signed balance-sheet deficit: book_asset_basis={}, asset_basis={}, adjusted_assets={adjusted_assets}, book_liabilities={}, total_liabilities={}, insolvency_deficit={deficit} (haircut_bps={haircut_bps}; valuations=[",
+                row.book_asset_basis,
+                row.valued_asset_basis,
+                row.book_liabilities,
+                row.valued_liabilities,
+            );
+            let suffix = "]; technical solvency predicate)";
+            let budget = crate::MAX_NARRATIVE_BYTES.saturating_sub(prefix.len() + suffix.len());
             let val_summary = if row.applied_valuations.is_empty() {
                 "none".to_string()
             } else {
-                row.applied_valuations
+                let items: Vec<String> = row
+                    .applied_valuations
                     .iter()
                     .map(|av| {
                         format!(
@@ -2254,8 +2265,8 @@ pub fn evaluate_balance_sheet_solvency(
                             av.applicability.describe()
                         )
                     })
-                    .collect::<Vec<_>>()
-                    .join(",")
+                    .collect();
+                crate::bounded_list(&items, ",", budget)
             };
             let scale = crate::unit_scale(book, unit_id)?;
             findings.push(finding(
@@ -2268,13 +2279,7 @@ pub fn evaluate_balance_sheet_solvency(
                     population: population.max(1),
                 },
                 cites,
-                format!(
-                    "unit {unit_id} signed balance-sheet deficit: book_asset_basis={}, asset_basis={}, adjusted_assets={adjusted_assets}, book_liabilities={}, total_liabilities={}, insolvency_deficit={deficit} (haircut_bps={haircut_bps}; valuations=[{val_summary}]; technical solvency predicate)",
-                    row.book_asset_basis,
-                    row.valued_asset_basis,
-                    row.book_liabilities,
-                    row.valued_liabilities,
-                ),
+                format!("{prefix}{val_summary}{suffix}"),
             ));
         }
 

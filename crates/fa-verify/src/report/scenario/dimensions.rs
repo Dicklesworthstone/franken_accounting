@@ -232,15 +232,8 @@ pub(super) fn verify(
                 }
                 // Validate every named value code exists in the authenticated
                 // dimension history at the time of this control.
-                let declared_now: BTreeSet<u128> = history
-                    .declared_values(&expected.book_id)
-                    .into_iter()
-                    .filter(|v| v.dimension_id == dim_id)
-                    .map(|v| v.value_vid)
-                    .collect();
                 for value_code in allowed.iter().flatten().chain(&forbidden) {
-                    let vid = dimension::value_vid(&expected.book_id, dim, value_code);
-                    if !declared_now.contains(&vid) {
+                    if !history.has_value(dim, value_code) {
                         return Err(failed(
                             "dimension_history",
                             "dimension constraint names an undeclared value",
@@ -825,6 +818,45 @@ mod tests {
             ],
             leg_dimensions: vec![debit_dims, credit_dims],
             key: b"plan-key",
+        }
+    }
+
+    #[test]
+    fn scenario_constraints_require_values_declared_earlier_in_the_same_dimension() {
+        let ops = dim_value_body("cost_center", "OPS", None, None, None);
+        let eng = dim_value_body("department", "ENG", None, None, None);
+        let late = dim_value_body("cost_center", "LATE", None, None, None);
+        let envelopes: Vec<_> = (2_u8..=5)
+            .map(|seq| control_envelope(u64::from(seq), seq))
+            .collect();
+        let records: Vec<(usize, &[u8])> = vec![(0, &[]); envelopes.len()];
+        let schema = chart_schema(false);
+        let expected = expected_question();
+        for code in ["ENG", "LATE"] {
+            let constraint =
+                dim_constraint_body("cost_center", account_id("4000"), Some(&[code]), &[]);
+            let infos = BTreeMap::from([
+                (0, schema_entry_info(1, 17, &ops)),
+                (1, schema_entry_info(2, 17, &eng)),
+                (2, schema_entry_info(3, 25, &constraint)),
+                (3, schema_entry_info(4, 17, &late)),
+            ]);
+            let error = verify(
+                &expected,
+                &envelopes,
+                &records,
+                &schema,
+                &infos,
+                &[],
+                SCENARIO_DIMENSION_HISTORY_FORMAT,
+            )
+            .err()
+            .expect("the constraint may only use values it can resolve at its own record");
+            assert_eq!(error.predicate, "dimension_history");
+            assert_eq!(
+                error.detail,
+                "dimension constraint names an undeclared value"
+            );
         }
     }
 

@@ -11,10 +11,11 @@
 //!   profile's interest leaf's, or zero when the profile names none; its
 //!   hold amount is the leaf's pending debits.
 //! - Pending items are the open `Pending` entries' debit legs on deposit
-//!   leaves (a hold effective on or before the day whose resolution, if
-//!   any, is effective after it), one item per hold and deposit, named by
-//!   the hold's idempotency key and described by its description. They
-//!   must fold to the hold amounts.
+//!   leaves (a hold effective on or before the day that has not been
+//!   resolved at the `known_at` prefix, matching plan §5.4 and
+//!   `balance_as_of`), one item per hold and deposit, named by the hold's
+//!   idempotency key and described by its description. They must fold to
+//!   the hold amounts.
 //! - Customers are the participating parties. Their Part 370 fields are
 //!   party identifiers under the keys in [`PART370_IDENTIFIER_KEYS`];
 //!   `tax_id` and `tax_id_type` are required. A party with `given_name` or
@@ -271,14 +272,14 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     Err(refusal) => return Ok(Err(refusal)),
                 }
             }
-            // Open holds on deposit leaves at the coordinate.
+            // Open holds on deposit leaves at the coordinate. Per plan §5.4 and
+            // `fa_registers::balance_as_of`, resolutions release the original
+            // pending reservation at `known_at` irrespective of the resolution's
+            // own effective date.
             let entries = fa_registers::entries_at(db, book, at)?;
             let resolved: BTreeSet<VId> = entries
                 .iter()
-                .filter(|(_, e, _)| {
-                    e.proposal.class == EntryClass::RESOLUTION
-                        && e.proposal.effective_date <= as_of
-                })
+                .filter(|(_, e, _)| e.proposal.class == EntryClass::RESOLUTION)
                 .filter_map(|(_, e, _)| e.proposal.pending.as_ref()?.resolution_of)
                 .map(|target| target.vid)
                 .collect();
@@ -387,5 +388,446 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             participants,
             pending_items,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use asupersync::Budget;
+    use asupersync::runtime::RuntimeBuilder;
+    use fa_journal::{AccountSpec, BookSpec, Document, PostRequest, UnitPolicy};
+    use fa_model::{
+        AccountType, ControlPayload, DepositCapacity, DepositParticipant, DepositProduct,
+        DepositProfileSpec, DepositRole, Disposition, EntryClass, EntryOrigin, EntryPayload, Id128,
+        InstrumentKind, InstrumentSpec, LegPayload, Oid, PartyKind, PartySpec, Pending,
+        account_vid, instrument_vid, party_vid,
+    };
+    use fa_money::{Amount, Side, UnitRegistry};
+    use fa_policy::Capability;
+    use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
+    use fgdb::MemVfs;
+    use fgdb_types::VId;
+    use fgdb_types::context::PurposeContexts;
+
+    use crate::{AsyncBook, BookKeys, Entropy};
+
+    #[test]
+    fn part370_later_dated_resolution_releases_hold_at_earlier_as_of_without_corruption() {
+        let runtime = RuntimeBuilder::new().build().unwrap();
+        let root = runtime.request_cx_with_budget(Budget::INFINITE);
+        let cx = PurposeContexts::narrow_runtime_root(&root);
+        let vfs = cx.commit().with_restriction(MemVfs::new).unwrap();
+        let book_id = Id128([0x37; 16]);
+        let principal = VId(37);
+        let usd = UnitRegistry::embedded().unwrap().lookup("USD").unwrap();
+        let spec = BookSpec {
+            book_id,
+            name: "Part 370 Resolution Book".into(),
+            base_unit: usd,
+            calendar: FiscalCalendar::monthly("p370-cal", 1, 1).unwrap(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        };
+        let mut book = runtime
+            .block_on(AsyncBook::create_with_vfs(
+                &cx,
+                vfs,
+                Path::new("p370-res"),
+                BookKeys::for_development(37),
+                spec,
+                Entropy::deterministic(37),
+            ))
+            .unwrap();
+        let schema_cap = Capability::embedded(principal, &["schema_change"]).unwrap();
+        let close_cap = Capability::embedded(principal, &["close"]).unwrap();
+        let post_cap = Capability::embedded(principal, &["post"]).unwrap();
+        let read_cap = Capability::embedded(principal, &["read"]).unwrap();
+
+        let d1 = DateDay::from_ymd(2026, 1, 1).unwrap();
+        let d10 = DateDay::from_ymd(2026, 1, 10).unwrap();
+        let d20 = DateDay::from_ymd(2026, 1, 20).unwrap();
+
+        let accounts: Vec<AccountSpec> = [
+            ("1000", AccountType::ASSET, 0),
+            ("2810", AccountType::LIABILITY, 1),
+            ("2890", AccountType::LIABILITY, 1),
+        ]
+        .into_iter()
+        .map(|(code, ty, normal_balance)| AccountSpec {
+            code: code.into(),
+            name: code.into(),
+            account_type: ty.0,
+            normal_balance,
+            is_leaf: true,
+            unit_policy: UnitPolicy::Single(usd),
+            parent_code: None,
+            limit: None,
+        })
+        .collect();
+        runtime
+            .block_on(book.install_chart(&cx, &accounts, principal, d1, b"chart", &schema_cap))
+            .unwrap()
+            .unwrap();
+        runtime
+            .block_on(book.create_periods(&cx, 2026, principal, &schema_cap))
+            .unwrap()
+            .unwrap();
+        runtime
+            .block_on(book.transition_period(
+                &cx,
+                "FY2026-P01",
+                PeriodTransition::Open,
+                principal,
+                1,
+                b"open-p01",
+                &close_cap,
+            ))
+            .unwrap()
+            .unwrap();
+
+        let bank_party = PartySpec {
+            code: "BANK-1".into(),
+            kind: PartyKind::Bank,
+            name: book.seal_text(&cx, "First Bank").unwrap(),
+            identifiers: Vec::new(),
+            external_ids: Vec::new(),
+        };
+        let cust_party = PartySpec {
+            code: "CUST-1".into(),
+            kind: PartyKind::Customer,
+            name: book.seal_text(&cx, "Alice Smith").unwrap(),
+            identifiers: vec![
+                ("family_name".into(), book.seal_text(&cx, "Smith").unwrap()),
+                ("given_name".into(), book.seal_text(&cx, "Alice").unwrap()),
+                ("tax_id".into(), book.seal_text(&cx, "999-01-0001").unwrap()),
+                ("tax_id_type".into(), book.seal_text(&cx, "S").unwrap()),
+            ],
+            external_ids: Vec::new(),
+        };
+        runtime
+            .block_on(book.create_party(&cx, &bank_party, principal, d1, b"party-bank", &schema_cap))
+            .unwrap()
+            .unwrap();
+        runtime
+            .block_on(book.create_party(&cx, &cust_party, principal, d1, b"party-cust", &schema_cap))
+            .unwrap()
+            .unwrap();
+
+        let deposit_leaf = account_vid(book_id, "2810");
+        let cash_leaf = account_vid(book_id, "1000");
+        let clearing_leaf = account_vid(book_id, "2890");
+        let inst = InstrumentSpec {
+            code: "DEP-1".into(),
+            name: "Deposit 1".into(),
+            kind: InstrumentKind::Deposit,
+            unit: usd,
+            held_at_party: party_vid(book_id, "BANK-1"),
+            mirrors_account: deposit_leaf,
+            external_ids: Vec::new(),
+        };
+        runtime
+            .block_on(book.create_instrument(&cx, &inst, principal, d1, b"inst-dep1", &schema_cap))
+            .unwrap()
+            .unwrap();
+        let profile = DepositProfileSpec {
+            instrument: instrument_vid(book_id, "DEP-1"),
+            product: DepositProduct::Demand,
+            capacity: DepositCapacity::Single,
+            primary_party: party_vid(book_id, "CUST-1"),
+            interest_account: None,
+            participants: vec![DepositParticipant {
+                party: party_vid(book_id, "CUST-1"),
+                role: DepositRole::Owner,
+                ownership_bps: 10_000,
+                beneficiary_count: 0,
+            }],
+            valid_from: d1,
+        };
+        runtime
+            .block_on(book.record_deposit_profile(&cx, &profile, principal, b"prof-dep1", &schema_cap))
+            .unwrap()
+            .unwrap();
+
+        let source = Document {
+            book_id,
+            kind: 1,
+            mime: "text/plain".into(),
+            grade: 3,
+            retrieved_by: principal,
+            bytes: b"Deposit funding and hold authorization".to_vec(),
+        };
+        runtime
+            .block_on(book.add_document(&cx, &source))
+            .unwrap()
+            .unwrap();
+        let ev = vec![source.evidence_ref(1)];
+
+        // Fund $1,000.00 on 2026-01-01.
+        let fund_legs = vec![
+            LegPayload::simple(Side::Debit, cash_leaf, Amount::new(usd, 100_000)),
+            LegPayload::simple(Side::Credit, deposit_leaf, Amount::new(usd, 100_000)),
+        ];
+        let fund = EntryPayload {
+            schema_minor: 0,
+            book_id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::ORIGINAL,
+            effective_date: d1,
+            document_date: None,
+            description: book.seal_text(&cx, "Initial deposit").unwrap(),
+            effective_period: None,
+            unit_totals: EntryPayload::fold_unit_totals(&fund_legs).unwrap(),
+            legs: fund_legs,
+            control: None,
+            base_totals: None,
+            idempotency_key: b"fund-1".to_vec(),
+            origin: EntryOrigin::Intent {
+                intent_oid: Oid([1; 32]),
+                intent_kind: 1,
+            },
+            principal_ref: principal,
+            session_ref: None,
+            evidence: ev.clone(),
+            supersession: Vec::new(),
+            pending: None,
+            external_ids: Vec::new(),
+            extensions: Vec::new(),
+            tags: Vec::new(),
+        };
+        runtime
+            .block_on(book.post(
+                &cx,
+                PostRequest {
+                    proposal: fund,
+                    approvals: Vec::new(),
+                    plan_certificate: None,
+                    capability: post_cap.clone(),
+                },
+            ))
+            .unwrap()
+            .unwrap();
+
+        // Place two holds on 2026-01-10: $250.00 (will be voided on Jan 20)
+        // and $100.00 (will be posted on Jan 20).
+        let hold1_legs = vec![
+            LegPayload::simple(Side::Debit, deposit_leaf, Amount::new(usd, 25_000)),
+            LegPayload::simple(Side::Credit, clearing_leaf, Amount::new(usd, 25_000)),
+        ];
+        let hold1 = EntryPayload {
+            schema_minor: 0,
+            book_id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::PENDING,
+            effective_date: d10,
+            document_date: None,
+            description: book.seal_text(&cx, "HOLD_VOIDED_LATER").unwrap(),
+            effective_period: None,
+            unit_totals: EntryPayload::fold_unit_totals(&hold1_legs).unwrap(),
+            legs: hold1_legs,
+            control: None,
+            base_totals: None,
+            idempotency_key: b"PND-1".to_vec(),
+            origin: EntryOrigin::Intent {
+                intent_oid: Oid([2; 32]),
+                intent_kind: 1,
+            },
+            principal_ref: principal,
+            session_ref: None,
+            evidence: ev.clone(),
+            supersession: Vec::new(),
+            pending: Some(Pending {
+                timeout_ns: None,
+                resolution_of: None,
+                disposition: None,
+            }),
+            external_ids: Vec::new(),
+            extensions: Vec::new(),
+            tags: Vec::new(),
+        };
+        let hold1_posted = runtime
+            .block_on(book.post(
+                &cx,
+                PostRequest {
+                    proposal: hold1,
+                    approvals: Vec::new(),
+                    plan_certificate: None,
+                    capability: post_cap.clone(),
+                },
+            ))
+            .unwrap()
+            .unwrap();
+
+        let hold2_legs = vec![
+            LegPayload::simple(Side::Debit, deposit_leaf, Amount::new(usd, 10_000)),
+            LegPayload::simple(Side::Credit, clearing_leaf, Amount::new(usd, 10_000)),
+        ];
+        let hold2 = EntryPayload {
+            schema_minor: 0,
+            book_id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::PENDING,
+            effective_date: d10,
+            document_date: None,
+            description: book.seal_text(&cx, "HOLD_POSTED_LATER").unwrap(),
+            effective_period: None,
+            unit_totals: EntryPayload::fold_unit_totals(&hold2_legs).unwrap(),
+            legs: hold2_legs.clone(),
+            control: None,
+            base_totals: None,
+            idempotency_key: b"PND-2".to_vec(),
+            origin: EntryOrigin::Intent {
+                intent_oid: Oid([3; 32]),
+                intent_kind: 1,
+            },
+            principal_ref: principal,
+            session_ref: None,
+            evidence: ev,
+            supersession: Vec::new(),
+            pending: Some(Pending {
+                timeout_ns: None,
+                resolution_of: None,
+                disposition: None,
+            }),
+            external_ids: Vec::new(),
+            extensions: Vec::new(),
+            tags: Vec::new(),
+        };
+        let hold2_posted = runtime
+            .block_on(book.post(
+                &cx,
+                PostRequest {
+                    proposal: hold2,
+                    approvals: Vec::new(),
+                    plan_certificate: None,
+                    capability: post_cap.clone(),
+                },
+            ))
+            .unwrap()
+            .unwrap();
+        let at_holds = hold2_posted.recorded_at();
+
+        // Before resolution: both holds are open as of 2026-01-10.
+        let before = book
+            .part370_book(&cx, d10, Some(at_holds), &read_cap)
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.accounts.len(), 1);
+        assert_eq!(before.accounts[0].current_balance_mantissa, 100_000);
+        assert_eq!(before.accounts[0].hold_amount_mantissa, 35_000);
+        assert_eq!(before.pending_items.len(), 2);
+
+        // Resolve hold1 (Voids) and hold2 (Posts) on a LATER effective date (2026-01-20).
+        let void_hold1 = EntryPayload {
+            schema_minor: 0,
+            book_id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::RESOLUTION,
+            effective_date: d20,
+            document_date: None,
+            description: book.seal_text(&cx, "Void hold 1").unwrap(),
+            effective_period: None,
+            unit_totals: Vec::new(),
+            legs: Vec::new(),
+            control: Some(ControlPayload::ReservationRelease),
+            base_totals: None,
+            idempotency_key: b"RES-VOID-1".to_vec(),
+            origin: EntryOrigin::Intent {
+                intent_oid: Oid([4; 32]),
+                intent_kind: 1,
+            },
+            principal_ref: principal,
+            session_ref: None,
+            evidence: Vec::new(),
+            supersession: Vec::new(),
+            pending: Some(Pending {
+                timeout_ns: None,
+                resolution_of: Some(hold1_posted.entry_ref()),
+                disposition: Some(Disposition::Voids),
+            }),
+            external_ids: Vec::new(),
+            extensions: Vec::new(),
+            tags: Vec::new(),
+        };
+        runtime
+            .block_on(book.post(
+                &cx,
+                PostRequest {
+                    proposal: void_hold1,
+                    approvals: Vec::new(),
+                    plan_certificate: None,
+                    capability: post_cap.clone(),
+                },
+            ))
+            .unwrap()
+            .unwrap();
+
+        let post_hold2 = EntryPayload {
+            schema_minor: 0,
+            book_id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::RESOLUTION,
+            effective_date: d20,
+            document_date: None,
+            description: book.seal_text(&cx, "Post hold 2").unwrap(),
+            effective_period: None,
+            unit_totals: EntryPayload::fold_unit_totals(&hold2_legs).unwrap(),
+            legs: hold2_legs,
+            control: None,
+            base_totals: None,
+            idempotency_key: b"RES-POST-2".to_vec(),
+            origin: EntryOrigin::Intent {
+                intent_oid: Oid([5; 32]),
+                intent_kind: 1,
+            },
+            principal_ref: principal,
+            session_ref: None,
+            evidence: Vec::new(),
+            supersession: Vec::new(),
+            pending: Some(Pending {
+                timeout_ns: None,
+                resolution_of: Some(hold2_posted.entry_ref()),
+                disposition: Some(Disposition::Posts {
+                    source_ordinals: vec![0, 1],
+                }),
+            }),
+            external_ids: Vec::new(),
+            extensions: Vec::new(),
+            tags: Vec::new(),
+        };
+        runtime
+            .block_on(book.post(
+                &cx,
+                PostRequest {
+                    proposal: post_hold2,
+                    approvals: Vec::new(),
+                    plan_certificate: None,
+                    capability: post_cap,
+                },
+            ))
+            .unwrap()
+            .unwrap();
+
+        // At HEAD, querying as-of 2026-01-10 must succeed: both holds were
+        // released at HEAD irrespective of the Jan 20 resolution effective date,
+        // while the Jan 20 posted debit does not affect the Jan 10 balance.
+        let after_d10 = book
+            .part370_book(&cx, d10, None, &read_cap)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_d10.accounts[0].current_balance_mantissa, 100_000);
+        assert_eq!(after_d10.accounts[0].hold_amount_mantissa, 0);
+        assert!(after_d10.pending_items.is_empty());
+
+        // As of 2026-01-20, the posted resolution reduced the balance by $100.
+        let after_d20 = book
+            .part370_book(&cx, d20, None, &read_cap)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_d20.accounts[0].current_balance_mantissa, 90_000);
+        assert_eq!(after_d20.accounts[0].hold_amount_mantissa, 0);
+        assert!(after_d20.pending_items.is_empty());
     }
 }

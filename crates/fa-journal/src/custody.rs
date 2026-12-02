@@ -485,7 +485,24 @@ pub fn custody_chain<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     oid: &Oid,
 ) -> Result<Vec<(CustodyEvent, CommitSeq)>, KernelError> {
-    let Some(row) = db.vertex(document_vid(oid))? else {
+    custody_chain_from(oid, |vid| Ok(db.vertex(vid)?))
+}
+
+/// The custody chain visible at one recorded prefix, using the document's
+/// historical chain length and each corresponding historical event row.
+pub fn custody_chain_at<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    oid: &Oid,
+    at: CommitSeq,
+) -> Result<Vec<(CustodyEvent, CommitSeq)>, KernelError> {
+    custody_chain_from(oid, |vid| Ok(db.vertex_at(vid, at)?))
+}
+
+fn custody_chain_from(
+    oid: &Oid,
+    mut read: impl FnMut(VId) -> Result<Option<VertexRow>, KernelError>,
+) -> Result<Vec<(CustodyEvent, CommitSeq)>, KernelError> {
+    let Some(row) = read(document_vid(oid))? else {
         return Ok(Vec::new());
     };
     let len = custody_len_of(&row)
@@ -507,7 +524,7 @@ pub fn custody_chain<V: asupersync::fs::Vfs + Clone>(
     let mut out = Vec::with_capacity(len as usize);
     for index in 0..len {
         let vid = custody_vid(book_id, oid, index);
-        let Some(event_row) = db.vertex(vid)? else {
+        let Some(event_row) = read(vid)? else {
             return Err(KernelError::Corrupt(format!(
                 "{} document {}: custody link {index} is missing",
                 code::CUSTODY_INCOMPLETE,

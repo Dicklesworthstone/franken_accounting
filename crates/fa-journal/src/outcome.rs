@@ -1147,9 +1147,9 @@ pub(crate) fn verify_capability_recorded<V: Vfs + Clone>(
     verify_control_claim(db, row, entry)
 }
 
-/// A principal-key generation at its target-derived identity (fa-kae): a
-/// trunk PolicyControl minted by `principal_key`, whose origin digest is
-/// its key id and whose identity is its (principal, generation).
+/// A principal-key lifecycle record at its target-derived identity: a
+/// trunk PolicyControl minted by `principal_key`, with its key ID as the
+/// origin digest and a distinct slot for publication and retirement.
 fn principal_key_control(entry: &Entry, vid: VId) -> bool {
     let proposal = &entry.proposal;
     if proposal.branch_id != Id128::TRUNK
@@ -1159,24 +1159,38 @@ fn principal_key_control(entry: &Entry, vid: VId) -> bool {
     {
         return false;
     }
-    let Some(key) = crate::principal_key::key_of(proposal) else {
-        return false;
-    };
+    let (book, principal, key_id, expected_vid) =
+        if let Some(key) = crate::principal_key::key_of(proposal) {
+            (
+                key.book_id,
+                key.principal,
+                key.key_id(),
+                crate::principal_key::principal_key_vid(key.book_id, key.principal, key.generation),
+            )
+        } else if let Some(retirement) = crate::principal_key::retirement_of(proposal) {
+            (
+                retirement.book_id,
+                retirement.principal,
+                retirement.key_id,
+                crate::principal_key::principal_key_retirement_vid(
+                    retirement.book_id,
+                    retirement.principal,
+                    retirement.generation,
+                ),
+            )
+        } else {
+            return false;
+        };
     matches!(
         &proposal.origin,
         fa_model::EntryOrigin::Control {
             control_kind,
             spec_body_digest,
         } if *control_kind == fa_model::ControlKind::PRINCIPAL_KEY
-            && *spec_body_digest == key.key_id()
-    ) && key.book_id == proposal.book_id
-        && key.principal == proposal.principal_ref
-        && vid
-            == crate::principal_key::principal_key_vid(
-                proposal.book_id,
-                key.principal,
-                key.generation,
-            )
+            && *spec_body_digest == key_id
+    ) && book == proposal.book_id
+        && principal == proposal.principal_ref
+        && vid == expected_vid
 }
 
 /// Called only by the principal-key writer after admitting the complete
@@ -1201,6 +1215,13 @@ pub(crate) fn verify_principal_key_recorded<V: Vfs + Clone>(
     entry: &Entry,
 ) -> Result<bool, KernelError> {
     if !principal_key_control(entry, row.vid) {
+        return Ok(false);
+    }
+    // Retirement has no legacy form. Its outcome must be present and
+    // authenticated as part of the same publication as the control.
+    if crate::principal_key::retirement_of(&entry.proposal).is_some()
+        && db.vertex(entry_outcome_vid(&entry.proposal))?.is_none()
+    {
         return Ok(false);
     }
     verify_control_claim(db, row, entry)

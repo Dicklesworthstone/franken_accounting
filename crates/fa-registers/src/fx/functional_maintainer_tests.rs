@@ -159,3 +159,195 @@ fn functional_snapshot_bounds_precede_allocation_and_large_bodies_use_objects() 
     refresh(&mut snapshot.state).unwrap();
     assert!(snapshot.encode().is_err());
 }
+
+#[test]
+fn entry_lag_detects_prefix_fragment_and_property_mutations_without_counting_fragments_as_lag() {
+    let runtime = asupersync::runtime::RuntimeBuilder::new()
+        .build()
+        .expect("runtime");
+    let root = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+    let ctx = PurposeContexts::narrow_runtime_root(&root);
+    let keys = fgdb::DatabaseKeys::new(
+        [0x61; 32],
+        fgdb_types::ids::DatabaseSecurityNamespaceId([0x62; 32]),
+        [0x63; 32],
+    );
+    let mut db = runtime
+        .block_on(async { Database::open_memory(&ctx.commit(), keys).await })
+        .expect("open memory db");
+
+    let mut initial = WriteBatch::new(relation::IN_BOOK);
+    initial.create_vertex(
+        VId(10),
+        vec![label::ENTRY],
+        vec![
+            (
+                property::BOOK_ID,
+                scalar_bytes("entry book", BOOK.0.to_vec()).unwrap(),
+            ),
+            (
+                property::FA_PAYLOAD,
+                scalar_bytes("entry payload", b"entry-1".to_vec()).unwrap(),
+            ),
+            (
+                property::FA_DIGEST,
+                scalar_bytes("entry digest", vec![1; 32]).unwrap(),
+            ),
+        ],
+    );
+    initial.create_vertex(
+        VId(11),
+        vec![label::ENTRY_FRAGMENT],
+        vec![
+            (
+                property::BOOK_ID,
+                scalar_bytes("fragment book", BOOK.0.to_vec()).unwrap(),
+            ),
+            (
+                property::FA_PAYLOAD,
+                scalar_bytes("fragment payload", b"chunk-0".to_vec()).unwrap(),
+            ),
+            (
+                property::FA_DIGEST,
+                scalar_bytes("fragment digest", vec![2; 32]).unwrap(),
+            ),
+        ],
+    );
+    let basis = runtime
+        .block_on(db.write(&ctx.commit(), initial))
+        .expect("commit prefix entry and fragment");
+
+    let mut append = WriteBatch::new(relation::IN_BOOK);
+    append.create_vertex(
+        VId(20),
+        vec![label::ENTRY],
+        vec![
+            (
+                property::BOOK_ID,
+                scalar_bytes("entry book", BOOK.0.to_vec()).unwrap(),
+            ),
+            (
+                property::FA_PAYLOAD,
+                scalar_bytes("entry payload", b"entry-2".to_vec()).unwrap(),
+            ),
+            (
+                property::FA_DIGEST,
+                scalar_bytes("entry digest", vec![3; 32]).unwrap(),
+            ),
+        ],
+    );
+    for frag in [VId(21), VId(22)] {
+        append.create_vertex(
+            frag,
+            vec![label::ENTRY_FRAGMENT],
+            vec![
+                (
+                    property::BOOK_ID,
+                    scalar_bytes("fragment book", BOOK.0.to_vec()).unwrap(),
+                ),
+                (
+                    property::FA_PAYLOAD,
+                    scalar_bytes("fragment payload", b"new-chunk".to_vec()).unwrap(),
+                ),
+                (
+                    property::FA_DIGEST,
+                    scalar_bytes("fragment digest", vec![4; 32]).unwrap(),
+                ),
+            ],
+        );
+    }
+    let after_append = runtime
+        .block_on(db.write(&ctx.commit(), append))
+        .expect("commit second fragmented entry");
+
+    let (lag, findings) =
+        entry_lag(&db, &ctx.query(), Some(basis), after_append, &mut None).unwrap();
+    assert_eq!(
+        lag, 1,
+        "fragments of a new entry must not inflate entry lag"
+    );
+    assert!(findings.is_empty(), "clean suffix must report no drift");
+
+    let (full_lag, full_findings) =
+        entry_lag(&db, &ctx.query(), None, after_append, &mut None).unwrap();
+    assert_eq!(full_lag, 2, "unindexed count must count only Entry roots");
+    assert!(full_findings.is_empty());
+
+    let mut tamper_fragment = WriteBatch::new(relation::IN_BOOK);
+    tamper_fragment.set_vertex_property(
+        VId(11),
+        property::FA_PAYLOAD,
+        Some(scalar_bytes("tampered fragment", b"chunk-X".to_vec()).unwrap()),
+    );
+    let after_fragment_tamper = runtime
+        .block_on(db.write(&ctx.commit(), tamper_fragment))
+        .expect("tamper prefix fragment");
+
+    let (tamper_lag, tamper_findings) = entry_lag(
+        &db,
+        &ctx.query(),
+        Some(basis),
+        after_fragment_tamper,
+        &mut None,
+    )
+    .unwrap();
+    assert_eq!(tamper_lag, 1);
+    assert!(
+        tamper_findings.iter().any(|finding| finding.contains(
+            "journal entry fragment 0000000000000000000000000000000b changed or disappeared"
+        )),
+        "fragment mutation after basis must be reported as drift: {tamper_findings:?}"
+    );
+
+    let mut tamper_entry_mirror = WriteBatch::new(relation::IN_BOOK);
+    tamper_entry_mirror.set_vertex_property(
+        VId(10),
+        property::BOOK_ID,
+        Some(scalar_bytes("wrong book", vec![0x99; 16]).unwrap()),
+    );
+    let after_entry_tamper = runtime
+        .block_on(db.write(&ctx.commit(), tamper_entry_mirror))
+        .expect("tamper prefix entry non-payload mirror");
+
+    let (_, mirror_findings) = entry_lag(
+        &db,
+        &ctx.query(),
+        Some(basis),
+        after_entry_tamper,
+        &mut None,
+    )
+    .unwrap();
+    assert!(
+        mirror_findings.iter().any(|finding| finding
+            .contains("journal entry 0000000000000000000000000000000a changed or disappeared")),
+        "non-payload mirror mutation after basis must be reported as drift: {mirror_findings:?}"
+    );
+
+    let mut delete_fragment = WriteBatch::new(relation::IN_BOOK);
+    delete_fragment.delete_vertex(VId(11));
+    let after_fragment_delete = runtime
+        .block_on(db.write(&ctx.commit(), delete_fragment))
+        .expect("delete prefix fragment");
+    let (_, delete_findings) = entry_lag(
+        &db,
+        &ctx.query(),
+        Some(basis),
+        after_fragment_delete,
+        &mut None,
+    )
+    .unwrap();
+    assert!(
+        delete_findings.iter().any(|finding| finding.contains(
+            "journal entry fragment 0000000000000000000000000000000b changed or disappeared"
+        )),
+        "deleted prefix fragment must be reported as drift: {delete_findings:?}"
+    );
+
+    let (hist_lag, hist_findings) =
+        entry_lag(&db, &ctx.query(), Some(basis), after_append, &mut None).unwrap();
+    assert_eq!(hist_lag, 1);
+    assert!(
+        hist_findings.is_empty(),
+        "historical snapshot prior to tamper must stay clean"
+    );
+}

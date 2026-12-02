@@ -155,7 +155,7 @@ impl Procedure for RoundAmounts {
             .into_iter()
             .map(|(vid, round, legs)| {
                 let mut cites = vec![Cite::Entry(vid)];
-                cites.extend(round.iter().map(|o| Cite::Leg {
+                cites.extend(round.iter().take(MAX_CITES - 1).map(|o| Cite::Leg {
                     entry: vid,
                     ordinal: *o,
                 }));
@@ -164,13 +164,18 @@ impl Procedure for RoundAmounts {
                 } else {
                     Severity::Low
                 };
+                let cited = if round.len() > MAX_CITES - 1 {
+                    format!(" (the first {} legs cited)", MAX_CITES - 1)
+                } else {
+                    String::new()
+                };
                 let mut value = finding(
                     Self::ID,
                     severity,
                     Statistic::count("round_legs", round.len() as u64, population),
                     cites,
                     format!(
-                        "{} of {legs} legs are whole multiples of 10^{power} units",
+                        "{} of {legs} legs are whole multiples of 10^{power} units{cited}",
                         round.len()
                     ),
                 );

@@ -179,6 +179,7 @@ impl Procedure for ReconIntercompany {
                     cites.push(Cite::Entry(evid));
                 }
             }
+            cites.truncate(MAX_CITES);
             let scale = crate::unit_scale(book, unit_id)?;
             let mag = reconciliation_arithmetic::discrepancy(net, 0)
                 .ok_or(LanternError::Overflow("intercompany imbalance magnitude"))?;
@@ -742,7 +743,9 @@ impl Procedure for UnrecordedLiabilities {
                 ) {
                     let mag =
                         amount_magnitude(leg.amount.mantissa, "unrecorded liability magnitude")?;
-                    if max_expense_or_liab.is_none_or(|(_, m, _)| mag > m) {
+                    if max_expense_or_liab.is_none_or(|(u, m, a)| {
+                        mag > m || (mag == m && (leg.amount.unit.0, leg.account_ref) < (u, a))
+                    }) {
                         max_expense_or_liab = Some((leg.amount.unit.0, mag, leg.account_ref));
                     }
                 }
@@ -869,7 +872,7 @@ impl Procedure for SubsequentEvents {
             for leg in &e.entry.proposal.legs {
                 work.leg()?;
                 let mag = amount_magnitude(leg.amount.mantissa, "subsequent event magnitude")?;
-                if max_leg.is_none_or(|(_, m)| mag > m) {
+                if max_leg.is_none_or(|(u, m)| mag > m || (mag == m && leg.amount.unit.0 < u)) {
                     max_leg = Some((leg.amount.unit.0, mag));
                 }
             }
@@ -1218,14 +1221,13 @@ impl Procedure for PayrollGhost {
                     is_payroll = true;
                 }
                 let mag = amount_magnitude(leg.amount.mantissa, "payroll leg magnitude")?;
-                if max_leg.is_none_or(|(_, m)| mag > m) {
+                if max_leg.is_none_or(|(u, m)| mag > m || (mag == m && leg.amount.unit.0 < u)) {
                     max_leg = Some((leg.amount.unit.0, mag));
                 }
-                if party.is_none() {
-                    party = leg
-                        .dimension_set
-                        .iter()
-                        .find_map(|(_, d)| pval_to_party.get(d).copied());
+                for &(_, d) in &leg.dimension_set {
+                    if let Some(&found) = pval_to_party.get(&d) {
+                        party = Some(party.map_or(found, |prev| prev.min(found)));
+                    }
                 }
             }
             if !is_payroll {
@@ -2092,6 +2094,14 @@ impl Unresolved {
             .map(|party| code_of(party_codes, *party))
             .collect();
         parties.sort();
+        let prefix = format!(
+            "unresolved attribution: {} of cash in {} entries is not accounted for by any one party's own legs (parties named: [",
+            self.amount,
+            self.entries.len(),
+        );
+        let suffix = format!("]); {incomplete}");
+        let budget = crate::MAX_NARRATIVE_BYTES.saturating_sub(prefix.len() + suffix.len());
+        let listed = crate::bounded_list(&parties, ", ", budget);
         finding(
             procedure,
             Severity::Medium,
@@ -2102,12 +2112,7 @@ impl Unresolved {
                 population: population.max(1),
             },
             cites,
-            format!(
-                "unresolved attribution: {} of cash in {} entries is not accounted for by any one party's own legs (parties named: [{}]); {incomplete}",
-                self.amount,
-                self.entries.len(),
-                parties.join(", ")
-            ),
+            format!("{prefix}{listed}{suffix}"),
         )
     }
 }
@@ -2590,6 +2595,7 @@ impl Procedure for LookbackPreferences {
                     cites.push(Cite::Entry(evid));
                 }
             }
+            cites.truncate(MAX_CITES);
             let party_code = code_of(&party_codes, party_vid);
             let scale = crate::unit_scale(book, unit_id)?;
             let complete = !unresolved
@@ -2831,6 +2837,7 @@ impl Procedure for LookbackFraudulentTransfer {
                 if snapshot.periods.contains_key(&e.period) {
                     cites.push(Cite::Period(e.period.clone()));
                 }
+                cites.truncate(MAX_CITES);
                 let scale = crate::unit_scale(book, unit_id)?;
                 out.push(finding(
                     Self::ID,
@@ -3208,6 +3215,7 @@ impl Procedure for PonziNetInvestment {
                     cites.push(Cite::Entry(evid));
                 }
             }
+            cites.truncate(MAX_CITES);
             let scale = crate::unit_scale(book, pos.unit_id)?;
             let principal_in = amount_sum(pos.cash_in, pos.transfer_in, "ponzi principal in")?;
             let principal_out = amount_sum(pos.cash_out, pos.transfer_out, "ponzi principal out")?;
@@ -3493,6 +3501,27 @@ impl Procedure for PonziMotif {
             };
             let joined: Vec<String> = w.new_investors.iter().map(code).collect();
             let paid: Vec<String> = w.paid_investors.iter().map(code).collect();
+            let tail = if severity == Severity::High {
+                ", less than the redemptions"
+            } else {
+                ""
+            };
+            let p1 = format!("window {k} ({from}..={through}, unit {unit}): new investors [");
+            let p2 = format!("] paid in {}; earlier investors [", w.new_money);
+            let p3 = format!(
+                "] received {}; new money is {coverage} bps of those redemptions (min {min_coverage_bps}); operating cash in {}{tail}",
+                w.redemptions, w.operating_in
+            );
+            let rem = crate::MAX_NARRATIVE_BYTES.saturating_sub(p1.len() + p2.len() + p3.len());
+            let paid_full = paid
+                .iter()
+                .map(String::len)
+                .fold(0usize, usize::saturating_add)
+                .saturating_add(2usize.saturating_mul(paid.len().saturating_sub(1)));
+            let joined_budget = rem.saturating_sub(paid_full.min(rem / 2));
+            let joined_text = crate::bounded_list(&joined, ", ", joined_budget);
+            let paid_budget = rem.saturating_sub(joined_text.len());
+            let paid_text = crate::bounded_list(&paid, ", ", paid_budget);
             out.push(finding(
                 Self::ID,
                 severity,
@@ -3503,19 +3532,7 @@ impl Procedure for PonziMotif {
                     population,
                 },
                 cites,
-                format!(
-                    "window {k} ({from}..={through}, unit {unit}): new investors [{}] paid in {}; earlier investors [{}] received {}; new money is {coverage} bps of those redemptions (min {min_coverage_bps}); operating cash in {}{}",
-                    joined.join(", "),
-                    w.new_money,
-                    paid.join(", "),
-                    w.redemptions,
-                    w.operating_in,
-                    if severity == Severity::High {
-                        ", less than the redemptions"
-                    } else {
-                        ""
-                    }
-                ),
+                format!("{p1}{joined_text}{p2}{paid_text}{p3}"),
             ));
         }
         Ok(out)
@@ -3670,6 +3687,7 @@ impl Procedure for DistributionRisingTide {
                         cites.push(Cite::Entry(evid));
                     }
                 }
+                cites.truncate(MAX_CITES);
                 let severity = if dist > 0 {
                     Severity::Medium
                 } else {
@@ -3797,6 +3815,7 @@ impl Procedure for DistributionProRata {
                         cites.push(Cite::Entry(evid));
                     }
                 }
+                cites.truncate(MAX_CITES);
                 out.push(finding(
                     Self::ID,
                     Severity::Medium,

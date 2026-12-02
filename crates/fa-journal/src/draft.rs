@@ -219,7 +219,11 @@ impl DraftSourceAdmission {
         }
         let vid = draft_vid(book.book_id, &self.name);
         let Some(row) = db.vertex(vid)? else {
-            return Ok(Err(unknown(&self.name)));
+            return Ok(Err(unknown_draft_refusal(
+                book.book_id,
+                &self.name,
+                Some(&self.capability),
+            )));
         };
         if !row.labels.contains(&label::DRAFT_SET) {
             return Err(KernelError::Corrupt(format!(
@@ -240,7 +244,7 @@ impl DraftSourceAdmission {
         let state = DraftState::from_scalar(prop(&row, property::STATE))
             .ok_or_else(|| KernelError::Corrupt(format!("draft {:032x} state mirror", vid.0)))?;
         if state != DraftState::Open {
-            return Ok(Err(not_open(&body, state)));
+            return Ok(Err(not_open(&body, state, Some(&self.capability))));
         }
         Ok(Ok(db.frontier()?))
     }
@@ -1076,16 +1080,47 @@ fn usage(message: impl Into<String>, fix: &str) -> Refusal {
     )
 }
 
-fn unknown(name: &str) -> Refusal {
+/// Recovery for a missing draft after admission to its container. `None`
+/// denotes the unbound operator route. A confined list cannot help find a
+/// missing draft because it would only check the same name again.
+pub fn unknown_draft_refusal(
+    book_id: Id128,
+    name: &str,
+    capability: Option<&Capability>,
+) -> Refusal {
+    let admits = |op| {
+        capability.is_none_or(|cap| {
+            fa_policy::admit_draft_container(
+                cap,
+                cap.holder(),
+                op,
+                book_id,
+                fa_model::draft_branch(book_id, name),
+            )
+            .is_ok()
+        })
+    };
+    let open = if admits(Op::Post) {
+        let command_name = crate::refusal::command_word(name);
+        if command_name == name {
+            format!("open this draft with `fa draft new {command_name}`")
+        } else {
+            "open this exact named draft".into()
+        }
+    } else {
+        "ask a principal authorized for this draft to open it".into()
+    };
+    let fix = if capability.is_none_or(|cap| cap.branch().is_none()) && admits(Op::Read) {
+        format!("list the book's drafts with `fa draft list --json`, or {open}")
+    } else {
+        open
+    };
     Refusal::new(
         code::DRAFT_UNKNOWN,
         exit::REFUSAL,
         format!("this book has no draft named `{name}`"),
         "plan §15.2 (drafts; bead fa-s7x)",
-        format!(
-            "list the book's drafts with `fa draft list --json`, or open this one with `fa draft new {}`",
-            crate::refusal::command_word(name)
-        ),
+        fix,
     )
     .at("draft", name)
 }
@@ -1094,6 +1129,7 @@ fn unknown(name: &str) -> Refusal {
 /// name bound: the fresh draft a closed draft's fix plans into.
 fn fresh_name<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
+    cx: &QueryCx,
     book: &BookContext,
     name: &str,
 ) -> Result<Option<String>, KernelError> {
@@ -1102,6 +1138,7 @@ fn fresh_name<V: asupersync::fs::Vfs + Clone>(
         if candidate.len() > MAX_DRAFT_NAME_BYTES {
             return Ok(None);
         }
+        cx.checkpoint().map_err(WriteTxnError::Interrupted)?;
         if db.vertex(draft_vid(book.book_id, &candidate))?.is_none() {
             return Ok(Some(candidate));
         }
@@ -1109,7 +1146,16 @@ fn fresh_name<V: asupersync::fs::Vfs + Clone>(
     Ok(None)
 }
 
-fn not_open(body: &DraftBody, state: DraftState) -> Refusal {
+const NEW_DRAFT_AUTHORITY: &str =
+    "obtain a capability for a new draft, then open it from a session bound to that capability";
+
+fn not_open(body: &DraftBody, state: DraftState, capability: Option<&Capability>) -> Refusal {
+    let fix = match capability {
+        // Commands in a refusal become tool suggestions for the current session.
+        Some(capability) if capability.branch().is_some() => NEW_DRAFT_AUTHORITY,
+        Some(_) => "open a new draft with `fa draft new <name>` and plan the intents into it",
+        None => "select a retained prefix where the draft was open and had planned intents",
+    };
     Refusal::new(
         code::DRAFT_NOT_OPEN,
         exit::REFUSAL,
@@ -1119,7 +1165,7 @@ fn not_open(body: &DraftBody, state: DraftState) -> Refusal {
             state.name()
         ),
         "plan §15.2 (a promoted or discarded draft is closed; its history is immutable)",
-        "open a new draft with `fa draft new <name>` and plan the intents into it",
+        fix,
     )
 }
 
@@ -1214,18 +1260,48 @@ fn draft_row_body(row: &VertexRow) -> Result<DraftBody, KernelError> {
     Ok(body)
 }
 
+/// Whether a reader admitted to the draft container may inspect its contents.
+fn draft_visible_to(capability: &Capability, owner: VId) -> bool {
+    capability.branch().is_none() || owner == capability.holder() || capability.holds(Op::Approve)
+}
+
+/// Load the identity and owner before a caller decides whether it may replay
+/// the draft's lifecycle records and member intents.
+fn draft_header<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    cx: &QueryCx,
+    vid: VId,
+) -> Result<Option<(VertexRow, DraftBody)>, KernelError> {
+    cx.checkpoint().map_err(WriteTxnError::Interrupted)?;
+    let Some(row) = db.vertex(vid)? else {
+        return Ok(None);
+    };
+    if !row.labels.contains(&label::DRAFT_SET) {
+        return Err(KernelError::Corrupt(format!(
+            "draft identity {:032x} holds a vertex that is not a DraftSet",
+            vid.0
+        )));
+    }
+    let body = draft_row_body(&row)?;
+    Ok(Some((row, body)))
+}
+
 /// Witness the draft inside `txn` (a property-granular point read of its
 /// state): a Promote or Discard that commits first makes this transaction a
-/// first-committer-wins conflict.
+/// first-committer-wins conflict. Scratch rehearsal passes no live capability.
 fn witness_open<V: asupersync::fs::Vfs + Clone>(
     txn: &WriteTxn,
     db: &Database<V>,
     book: &BookContext,
+    capability: Option<&Capability>,
     name: &str,
 ) -> Outcome<DraftBody> {
     let vid = draft_vid(book.book_id, name);
     let Some(row) = txn.vertex(db, vid)? else {
-        return Ok(Err(unknown(name)));
+        return Ok(Err(match capability {
+            Some(capability) => unknown_draft_refusal(book.book_id, name, Some(capability)),
+            None => rehearsal::missing_draft(name),
+        }));
     };
     if !row.labels.contains(&label::DRAFT_SET) {
         return Err(KernelError::Corrupt(format!(
@@ -1237,7 +1313,7 @@ fn witness_open<V: asupersync::fs::Vfs + Clone>(
     let state = DraftState::from_scalar(txn.vertex_property(db, vid, property::STATE)?.as_ref())
         .ok_or_else(|| KernelError::Corrupt(format!("draft {:032x} state mirror", vid.0)))?;
     if state != DraftState::Open {
-        return Ok(Err(not_open(&body, state)));
+        return Ok(Err(not_open(&body, state, capability)));
     }
     Ok(Ok(body))
 }
@@ -1390,7 +1466,21 @@ pub async fn open_draft<V: asupersync::fs::Vfs + Clone>(
     }
     if let Some(existing) = txn.vertex(db, draft)? {
         txn.abort();
-        let owner = draft_row_body(&existing).map(|b| b.owner).ok();
+        let owner = if req.capability.holds(Op::Read) {
+            draft_row_body(&existing)
+                .ok()
+                .filter(|body| draft_visible_to(&req.capability, body.owner))
+                .map(|body| body.owner)
+        } else {
+            None
+        };
+        let fix = if req.capability.branch().is_some() {
+            NEW_DRAFT_AUTHORITY
+        } else if owner.is_some() {
+            "choose another name, or inspect it with `fa draft show <name> --json`"
+        } else {
+            "choose another name and open it with `fa draft new <name>`"
+        };
         return Ok(Err(Refusal::new(
             code::IDEMPOTENCY_CONFLICT,
             exit::CONFLICT,
@@ -1404,7 +1494,7 @@ pub async fn open_draft<V: asupersync::fs::Vfs + Clone>(
                 ))
             ),
             "plan §15.2 (one draft per name in a book)",
-            "choose another name, or inspect it with `fa draft show <name> --json`",
+            fix,
         )));
     }
     let entry = proposal.clone().seal(Vec::new(), None)?;
@@ -1626,17 +1716,14 @@ fn owned_draft<V: asupersync::fs::Vfs + Clone>(
     if let Err(refusal) = admit(db, book, capability, Kind::Plan, name)? {
         return Ok(Err(refusal));
     }
-    let vid = draft_vid(book.book_id, name);
-    let Some(row) = db.vertex(vid)? else {
-        return Ok(Err(unknown(name)));
-    };
-    if !row.labels.contains(&label::DRAFT_SET) {
-        return Err(KernelError::Corrupt(format!(
-            "draft identity {:032x} holds a vertex that is not a DraftSet",
-            vid.0
+    let query = ctx.query();
+    let Some((row, body)) = draft_header(db, &query, draft_vid(book.book_id, name))? else {
+        return Ok(Err(unknown_draft_refusal(
+            book.book_id,
+            name,
+            Some(capability),
         )));
-    }
-    let body = draft_row_body(&row)?;
+    };
     if body.owner != capability.holder() {
         return Ok(Err(Refusal::new(
             code::CAPABILITY,
@@ -1646,7 +1733,7 @@ fn owned_draft<V: asupersync::fs::Vfs + Clone>(
             "open your own draft with `fa draft new <name>`",
         )));
     }
-    Ok(Ok(view_of(db, &ctx.query(), &row)?))
+    Ok(Ok(view_of(db, &query, &row, body)?))
 }
 
 /// Rehearse the retained members of the owner's open draft without appending
@@ -1666,7 +1753,7 @@ pub async fn preview_draft<V: asupersync::fs::Vfs + Clone>(
         Err(refusal) => return Ok(Err(refusal)),
     };
     if view.state != DraftState::Open {
-        return Ok(Err(not_open(&view.body, view.state)));
+        return Ok(Err(not_open(&view.body, view.state, Some(capability))));
     }
     if view.intents.is_empty() {
         return Ok(Ok(None));
@@ -1705,7 +1792,7 @@ pub async fn draft_entries<V: asupersync::fs::Vfs + Clone>(
         return Ok(Ok(entries));
     }
     if view.state != DraftState::Open {
-        return Ok(Err(not_open(&view.body, view.state)));
+        return Ok(Err(not_open(&view.body, view.state, Some(capability))));
     }
     Ok(preview_ordered(db, ctx, book, &view, &[], None)
         .await?
@@ -1788,21 +1875,24 @@ pub async fn plan_into_draft<V: asupersync::fs::Vfs + Clone>(
     )? {
         return Ok(Err(refusal));
     }
-    let Some(view) = read_draft(db, &ctx.query(), book, name)? else {
-        return Ok(Err(unknown(name)));
+    let query = ctx.query();
+    let Some((row, body)) = draft_header(db, &query, draft_vid(book.book_id, name))? else {
+        return Ok(Err(unknown_draft_refusal(
+            book.book_id,
+            name,
+            Some(&req.capability),
+        )));
     };
-    if view.body.owner != req.capability.holder() {
+    if body.owner != req.capability.holder() {
         return Ok(Err(Refusal::new(
             code::CAPABILITY,
             exit::SAFETY,
-            format!(
-                "draft `{name}` belongs to principal {:032x}; only its owner plans into it",
-                view.body.owner.0
-            ),
+            format!("only the owner may plan into draft `{name}`"),
             "plan §15.2 (a draft is its owner's intent log)",
             "open your own draft with `fa draft new <name>`",
         )));
     }
+    let view = view_of(db, &query, &row, body)?;
     let extension = intent_bytes(&intent, &req.capability, None, None)?;
     let mut proposal = record_proposal(
         book,
@@ -1856,13 +1946,15 @@ pub async fn plan_into_draft<V: asupersync::fs::Vfs + Clone>(
         }));
     }
     if view.state != DraftState::Open {
-        // Planning into a closed draft: the fix names a fresh draft to plan
-        // into instead (which `fa draft new` then opens).
-        let mut refusal = not_open(&view.body, view.state);
-        if let Some(fresh) = fresh_name(db, book, name)? {
+        let mut refusal = not_open(&view.body, view.state, Some(&req.capability));
+        // Only unconfined readers may inspect other draft names for guidance.
+        if req.capability.branch().is_none()
+            && req.capability.holds(Op::Read)
+            && let Some(fresh) = fresh_name(db, &query, book, name)?
+        {
+            let command_name = crate::refusal::command_word(&fresh);
             refusal.fix = format!(
-                "open `fa draft new {}` and repeat this command with --draft {fresh}",
-                crate::refusal::command_word(&fresh)
+                "open `fa draft new {command_name}` and repeat this command with --draft {command_name}"
             );
             refusal = refusal.or_field_change("draft", vec![fresh]);
         }
@@ -1930,7 +2022,7 @@ pub async fn plan_into_draft<V: asupersync::fs::Vfs + Clone>(
         txn.abort();
         return Ok(Err(refusal));
     }
-    if let Err(r) = witness_open(&txn, db, book, name)? {
+    if let Err(r) = witness_open(&txn, db, book, Some(&req.capability), name)? {
         txn.abort();
         return Ok(Err(r));
     }
@@ -1967,15 +2059,21 @@ pub async fn discard_draft<V: asupersync::fs::Vfs + Clone>(
     if let Err(r) = admit(db, book, &req.capability, Kind::Discard, name)? {
         return Ok(Err(r));
     }
-    let Some(view) = read_draft(db, &ctx.query(), book, name)? else {
-        return Ok(Err(unknown(name)));
+    let query = ctx.query();
+    let Some((row, body)) = draft_header(db, &query, draft_vid(book.book_id, name))? else {
+        return Ok(Err(unknown_draft_refusal(
+            book.book_id,
+            name,
+            Some(&req.capability),
+        )));
     };
-    if view.body.owner != req.capability.holder() && !req.capability.holds(Op::Approve) {
+    if body.owner != req.capability.holder() && !req.capability.holds(Op::Approve) {
         return Ok(Err(denial(&Denial::MissingOp {
             op: Op::Approve,
             what: format!("discarding draft `{name}`, which another principal owns"),
         })));
     }
+    let view = view_of(db, &query, &row, body)?;
     let proposal = record_proposal(
         book,
         &view.body,
@@ -2014,9 +2112,9 @@ pub async fn discard_draft<V: asupersync::fs::Vfs + Clone>(
     }
     if view.state != DraftState::Open {
         txn.abort();
-        return Ok(Err(not_open(&view.body, view.state)));
+        return Ok(Err(not_open(&view.body, view.state, Some(&req.capability))));
     }
-    if let Err(r) = witness_open(&txn, db, book, name)? {
+    if let Err(r) = witness_open(&txn, db, book, Some(&req.capability), name)? {
         txn.abort();
         return Ok(Err(r));
     }
@@ -2083,15 +2181,21 @@ async fn promote_draft_in<V: asupersync::fs::Vfs + Clone>(
     if let Err(r) = admit(db, book, &req.capability, Kind::Promote, name)? {
         return Ok(Err(r));
     }
-    let Some(view) = read_draft(db, &ctx.query(), book, name)? else {
-        return Ok(Err(unknown(name)));
+    let query = ctx.query();
+    let Some((row, body)) = draft_header(db, &query, draft_vid(book.book_id, name))? else {
+        return Ok(Err(unknown_draft_refusal(
+            book.book_id,
+            name,
+            Some(&req.capability),
+        )));
     };
-    if view.body.owner == req.capability.holder() {
+    if body.owner == req.capability.holder() {
         return Ok(Err(denial(&Denial::SelfApproval {
             rule: "draft-promote".into(),
             approver: req.capability.holder(),
         })));
     }
+    let view = view_of(db, &query, &row, body)?;
     let closing = view
         .intents
         .iter()
@@ -2190,7 +2294,7 @@ async fn promote_draft_in<V: asupersync::fs::Vfs + Clone>(
             }));
         }
         (DraftState::Open, _) => {}
-        (state, _) => return Ok(Err(not_open(&view.body, state))),
+        (state, _) => return Ok(Err(not_open(&view.body, state, Some(&req.capability)))),
     }
     if view.intents.is_empty() {
         return Ok(Err(usage(
@@ -2278,7 +2382,7 @@ async fn promote_draft_in<V: asupersync::fs::Vfs + Clone>(
         staged.abort();
         return Ok(Err(r));
     }
-    if let Err(r) = witness_open(staged.txn(), db, book, name)? {
+    if let Err(r) = witness_open(staged.txn(), db, book, Some(&req.capability), name)? {
         staged.abort();
         return Ok(Err(r));
     }
@@ -2401,25 +2505,19 @@ pub fn read_draft_admitted<V: asupersync::fs::Vfs + Clone>(
     if let Err(r) = crate::policy::current_at(db, book, capability)? {
         return Ok(Err(r));
     }
-    let Some(view) = read_draft(db, cx, book, name)? else {
+    let Some((row, body)) = draft_header(db, cx, draft_vid(book.book_id, name))? else {
         return Ok(Ok(None));
     };
-    if capability.branch().is_some()
-        && view.body.owner != capability.holder()
-        && !capability.holds(Op::Approve)
-    {
+    if !draft_visible_to(capability, body.owner) {
         return Ok(Err(Refusal::new(
             code::CAPABILITY,
             exit::SAFETY,
-            format!(
-                "draft `{name}` belongs to principal {:032x}; a confined draft capability inspects only its owner's draft",
-                view.body.owner.0
-            ),
+            format!("draft `{name}` requires its owner or a reviewer"),
             "plan §15.2 (a draft is its owner's intent log)",
             "open or inspect your own draft",
         )));
     }
-    Ok(Ok(Some(view)))
+    Ok(Ok(Some(view_of(db, cx, &row, body)?)))
 }
 
 /// Admit and list drafts visible to `capability` (`FA-INV-10`, bead `fa-0hs4.24`).
@@ -2447,23 +2545,16 @@ pub fn list_drafts_admitted<V: asupersync::fs::Vfs + Clone>(
             return Ok(Err(r));
         }
         let vid = VId(u128::from_be_bytes(branch.0));
-        let Some(row) = db.vertex(vid)? else {
+        let Some((row, body)) = draft_header(db, cx, vid)? else {
             return Ok(Ok(Vec::new()));
         };
-        if !row.labels.contains(&label::DRAFT_SET) {
-            return Err(KernelError::Corrupt(format!(
-                "draft identity {:032x} holds a vertex that is not a DraftSet",
-                vid.0
-            )));
-        }
-        let view = view_of(db, cx, &row)?;
-        if view.body.book_id != book.book_id {
+        if body.book_id != book.book_id {
             return Ok(Ok(Vec::new()));
         }
-        if view.body.owner != capability.holder() && !capability.holds(Op::Approve) {
+        if !draft_visible_to(capability, body.owner) {
             return Ok(Ok(Vec::new()));
         }
-        return Ok(Ok(vec![view]));
+        return Ok(Ok(vec![view_of(db, cx, &row, body)?]));
     }
     if let Err(d) = fa_policy::admit_read(capability, capability.holder(), book.book_id)
         .and_then(|()| fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None))
@@ -2483,15 +2574,9 @@ pub fn read_draft<V: asupersync::fs::Vfs + Clone>(
     book: &BookContext,
     name: &str,
 ) -> Result<Option<DraftView>, KernelError> {
-    let vid = draft_vid(book.book_id, name);
-    match db.vertex(vid)? {
-        Some(row) if row.labels.contains(&label::DRAFT_SET) => Ok(Some(view_of(db, cx, &row)?)),
-        Some(_) => Err(KernelError::Corrupt(format!(
-            "draft identity {:032x} holds a vertex that is not a DraftSet",
-            vid.0
-        ))),
-        None => Ok(None),
-    }
+    draft_header(db, cx, draft_vid(book.book_id, name))?
+        .map(|(row, body)| view_of(db, cx, &row, body))
+        .transpose()
 }
 
 /// Every draft of the book, by opening sequence.
@@ -2503,9 +2588,9 @@ pub fn list_drafts<V: asupersync::fs::Vfs + Clone>(
     let mut out = Vec::new();
     for row in crate::op_witness::vertices(db)? {
         if row.labels.contains(&label::DRAFT_SET) {
-            let view = view_of(db, cx, &row)?;
-            if view.body.book_id == book.book_id {
-                out.push(view);
+            let body = draft_row_body(&row)?;
+            if body.book_id == book.book_id {
+                out.push(view_of(db, cx, &row, body)?);
             }
         }
     }
@@ -2517,9 +2602,9 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     cx: &QueryCx,
     row: &VertexRow,
+    body: DraftBody,
 ) -> Result<DraftView, KernelError> {
     let draft = row.vid;
-    let body = draft_row_body(row)?;
     let state = DraftState::from_scalar(prop(row, property::STATE))
         .ok_or_else(|| KernelError::Corrupt(format!("draft {:032x} state mirror", draft.0)))?;
     let seq = db.frontier()?;
@@ -3232,6 +3317,32 @@ mod tests {
     }
 
     #[test]
+    fn missing_draft_recovery_uses_only_available_operations() {
+        let book_id = Id128([7; 16]);
+        let name = "april-sales";
+        let branch = fa_model::draft_branch(book_id, name);
+        let reader = Capability::embedded(ScopedDraftFixture::AGENT, &["read"])
+            .unwrap()
+            .on_branch(branch)
+            .unwrap();
+        let poster = Capability::embedded(ScopedDraftFixture::AGENT, &["post"])
+            .unwrap()
+            .on_branch(branch)
+            .unwrap();
+        assert_eq!(
+            unknown_draft_refusal(book_id, name, Some(&reader)).fix,
+            "ask a principal authorized for this draft to open it"
+        );
+        assert_eq!(
+            unknown_draft_refusal(book_id, name, Some(&poster)).fix,
+            "open this draft with `fa draft new april-sales`"
+        );
+        let unbound = unknown_draft_refusal(book_id, name, None);
+        assert!(unbound.fix.contains("`fa draft list --json`"));
+        assert!(unbound.fix.contains("`fa draft new april-sales`"));
+    }
+
+    #[test]
     fn scoped_agent_capability_admits_in_scope_draft_open_plan_and_discard() {
         let mut f = ScopedDraftFixture::new();
         let name = "q1-sales";
@@ -3311,6 +3422,64 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(after.state, DraftState::Discarded);
+
+        let frontier = f.db.frontier().unwrap();
+        let unconfined = Capability::new(
+            ScopedDraftFixture::AGENT,
+            fa_policy::Profile::Agent,
+            &[Op::Read, Op::Post],
+            ScopedDraftFixture::OWNER,
+        )
+        .unwrap();
+        let post_only = Capability::new(
+            ScopedDraftFixture::AGENT,
+            fa_policy::Profile::Agent,
+            &[Op::Post],
+            ScopedDraftFixture::OWNER,
+        )
+        .unwrap();
+        for (capability, replacement) in [
+            (agent, None),
+            (post_only, None),
+            (unconfined, Some("q1-sales-2")),
+        ] {
+            let needs_new_capability = capability.branch().is_some();
+            let intent = f.intent(
+                capability.holder(),
+                "1000",
+                "4000",
+                day,
+                500,
+                b"scoped-sale-after-discard",
+            );
+            let request = scoped_req(&f.book, capability, day, "plan after discard");
+            let refusal = f
+                .runtime
+                .block_on(plan_into_draft(
+                    &mut f.db, &ctx, &f.book, name, intent, request,
+                ))
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(refusal.code, code::DRAFT_NOT_OPEN);
+            let field_change = refusal
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.field_change.as_ref());
+            if let Some(replacement) = replacement {
+                let field_change = field_change.expect("unconfined callers receive a new name");
+                assert_eq!(field_change.field, "draft");
+                assert_eq!(field_change.one_of, [replacement]);
+            } else {
+                assert!(field_change.is_none());
+                let expected_fix = if needs_new_capability {
+                    "obtain a capability for a new draft"
+                } else {
+                    "open a new draft"
+                };
+                assert!(refusal.fix.contains(expected_fix));
+            }
+            assert_eq!(f.db.frontier().unwrap(), frontier);
+        }
     }
 
     #[test]
@@ -3423,6 +3592,102 @@ mod tests {
             .unwrap_err();
         assert_eq!(wrong_branch.code, code::CAPABILITY);
         assert!(wrong_branch.message.contains("branch"), "{wrong_branch}");
+        assert_eq!(f.db.frontier().unwrap(), head);
+    }
+
+    #[test]
+    fn confined_draft_operations_check_the_owner_before_reading_history() {
+        let mut f = ScopedDraftFixture::new();
+        let name = "owner-boundary";
+        let day = DateDay::from_ymd(2026, 3, 15).unwrap();
+        let branch = fa_model::draft_branch(f.book.book_id, name);
+        let owner = Capability::embedded(ScopedDraftFixture::OWNER, &["read", "post"]).unwrap();
+        let agent = Capability::new(
+            ScopedDraftFixture::AGENT,
+            fa_policy::Profile::Agent,
+            &[Op::Read, Op::Post],
+            ScopedDraftFixture::OWNER,
+        )
+        .unwrap()
+        .on_branch(branch)
+        .unwrap()
+        .for_accounts(&["1000", "4000"])
+        .unwrap();
+        let reviewer = Capability::new(
+            ScopedDraftFixture::APPROVER,
+            fa_policy::Profile::Human,
+            &[Op::Read, Op::Approve],
+            ScopedDraftFixture::OWNER,
+        )
+        .unwrap()
+        .on_branch(branch)
+        .unwrap();
+        let ctx = f.ctx();
+        let open = scoped_req(&f.book, owner.clone(), day, "open owned draft");
+        let opened = f
+            .runtime
+            .block_on(open_draft(&mut f.db, &ctx, &f.book, name, open))
+            .unwrap()
+            .unwrap();
+        let admitted = read_draft_admitted(&f.db, &ctx.query(), &f.book, &reviewer, name)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted.vid, opened.draft);
+
+        let head = f.db.frontier().unwrap();
+        let collision = scoped_req(&f.book, agent.clone(), day, "open an existing name");
+        let refusal = f
+            .runtime
+            .block_on(open_draft(&mut f.db, &ctx, &f.book, name, collision))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refusal.code, code::IDEMPOTENCY_CONFLICT);
+        assert_eq!(refusal.message, format!("draft `{name}` already exists"));
+        assert!(refusal.fix.contains("obtain a capability for a new draft"));
+        assert_eq!(f.db.frontier().unwrap(), head);
+
+        // The header keeps its authenticated owner. The Open record fails
+        // decoding if a caller reaches the journal history of this draft.
+        let mut damage = WriteBatch::new(relation::IN_CASE);
+        damage.set_vertex_property(
+            opened.control_entry,
+            property::FA_PAYLOAD,
+            Some(crate::rows::scalar_bytes("draft test", vec![0xde, 0xad]).unwrap()),
+        );
+        f.runtime
+            .block_on(f.db.write(&ctx.commit(), damage))
+            .unwrap();
+        let head = f.db.frontier().unwrap();
+        assert!(read_draft_admitted(&f.db, &ctx.query(), &f.book, &owner, name).is_err());
+        let refused = read_draft_admitted(&f.db, &ctx.query(), &f.book, &agent, name)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refused.code, code::CAPABILITY);
+        assert!(
+            list_drafts_admitted(&f.db, &ctx.query(), &f.book, &agent)
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+
+        let intent = f.intent(agent.holder(), "1000", "4000", day, 1_000, b"other-owner");
+        let plan = scoped_req(&f.book, agent.clone(), day, "plan other draft");
+        let refused = f
+            .runtime
+            .block_on(plan_into_draft(
+                &mut f.db, &ctx, &f.book, name, intent, plan,
+            ))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refused.code, code::CAPABILITY);
+        let discard = scoped_req(&f.book, agent, day, "discard other draft");
+        let refused = f
+            .runtime
+            .block_on(discard_draft(&mut f.db, &ctx, &f.book, name, discard))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refused.code, code::CAPABILITY);
         assert_eq!(f.db.frontier().unwrap(), head);
     }
 

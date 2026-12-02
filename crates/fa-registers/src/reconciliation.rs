@@ -126,6 +126,7 @@ pub fn fold_reconciliation_register(
     }
 
     let mut bank_by_id = BTreeMap::new();
+    let mut bank_line_oids = Vec::with_capacity(bank_lines.len());
     for line in bank_lines {
         if line.amount.unit != unit {
             return Err(ReconciliationError::UnitMismatch {
@@ -133,7 +134,13 @@ pub fn fold_reconciliation_register(
                 actual: line.amount.unit,
             });
         }
-        bank_by_id.insert(line.oid()?, line.clone());
+        let oid = line.oid()?;
+        if bank_by_id.insert(oid, line.clone()).is_some() {
+            return Err(ReconciliationError::InvalidField(
+                "duplicate bank statement line",
+            ));
+        }
+        bank_line_oids.push(oid);
     }
 
     let mut book_by_ref = BTreeMap::new();
@@ -147,46 +154,92 @@ pub fn fold_reconciliation_register(
         if entry.amount.mantissa <= 0 {
             return Err(ReconciliationError::InvalidField("book entry amount"));
         }
-        book_by_ref.insert(entry.entry_ref, entry.clone());
-    }
-
-    // Filter out matches superseded by a later match (`supersedes_match_id`).
-    let mut superseded_ids = BTreeSet::new();
-    for m in matches {
-        if let Some(old_id) = m.supersedes_match_id {
-            superseded_ids.insert(old_id);
+        if book_by_ref.insert(entry.entry_ref, entry.clone()).is_some() {
+            return Err(ReconciliationError::InvalidField("duplicate book entry"));
         }
     }
 
+    // Validate every match, reject duplicates / self-supersession / repeated
+    // references within one match, and collect superseded match IDs.
+    let mut validated_matches = Vec::with_capacity(matches.len());
+    let mut seen_match_ids = BTreeSet::new();
+    let mut superseded_ids = BTreeSet::new();
+    for m in matches {
+        let mut local_bank = BTreeSet::new();
+        for bid in &m.bank_line_ids {
+            if !local_bank.insert(*bid) {
+                return Err(ReconciliationError::InvalidField(
+                    "duplicate bank_line_id in match",
+                ));
+            }
+        }
+        let mut local_book = BTreeSet::new();
+        for bref in &m.book_entry_refs {
+            if !local_book.insert(*bref) {
+                return Err(ReconciliationError::InvalidField(
+                    "duplicate book_entry_ref in match",
+                ));
+            }
+        }
+        let oid = m.validate(enforced_policy_epoch, &bank_by_id, &book_by_ref)?;
+        if !seen_match_ids.insert(oid) {
+            return Err(ReconciliationError::InvalidField(
+                "duplicate reconciliation match",
+            ));
+        }
+        if let Some(old_id) = m.supersedes_match_id {
+            if old_id == oid {
+                return Err(ReconciliationError::InvalidField(
+                    "self-superseding reconciliation match",
+                ));
+            }
+            superseded_ids.insert(old_id);
+        }
+        validated_matches.push((oid, m));
+    }
+
     let mut active_matches = Vec::new();
+    let mut active_match_oids = Vec::new();
     let mut matched_bank_ids = BTreeSet::new();
     let mut matched_book_refs = BTreeSet::new();
 
-    for m in matches {
-        let oid = m.validate(enforced_policy_epoch, &bank_by_id, &book_by_ref)?;
+    for (oid, m) in validated_matches {
         if superseded_ids.contains(&oid) {
             continue;
         }
         if !m.book_entry_refs.is_empty() {
             for bid in &m.bank_line_ids {
-                matched_bank_ids.insert(*bid);
+                if !matched_bank_ids.insert(*bid) {
+                    return Err(ReconciliationError::InvalidField(
+                        "bank statement line matched more than once",
+                    ));
+                }
             }
             for bref in &m.book_entry_refs {
-                matched_book_refs.insert(*bref);
+                if !matched_book_refs.insert(*bref) {
+                    return Err(ReconciliationError::InvalidField(
+                        "book entry matched more than once",
+                    ));
+                }
             }
-            if let Some(res) = &m.residual {
-                matched_book_refs.insert(res.residual_entry_ref);
+            if let Some(res) = &m.residual
+                && !matched_book_refs.insert(res.residual_entry_ref)
+            {
+                return Err(ReconciliationError::InvalidField(
+                    "residual book entry matched more than once",
+                ));
             }
         }
+        active_match_oids.push(oid);
         active_matches.push(m.clone());
     }
 
     let mut unmatched_bank_lines = Vec::new();
+    let mut unmatched_bank_line_oids = Vec::new();
     let mut unposted_residuals = Vec::new();
     let mut unmatched_bank_sum: i128 = 0;
 
-    for line in bank_lines {
-        let oid = line.oid()?;
+    for (line, oid) in bank_lines.iter().zip(bank_line_oids) {
         if !matched_bank_ids.contains(&oid) {
             unmatched_bank_sum = unmatched_bank_sum
                 .checked_add(line.signed_cash_delta())
@@ -200,6 +253,7 @@ pub fn fold_reconciliation_register(
                 counterparty: line.counterparty.clone(),
                 reference: line.reference.clone(),
             });
+            unmatched_bank_line_oids.push(oid);
             unmatched_bank_lines.push(line.clone());
         }
     }
@@ -241,6 +295,13 @@ pub fn fold_reconciliation_register(
         None
     };
 
+    let _ = u32::try_from(active_match_oids.len())
+        .map_err(|_| ReconciliationError::Overflow("active match count"))?;
+    let _ = u32::try_from(unmatched_bank_line_oids.len())
+        .map_err(|_| ReconciliationError::Overflow("unmatched bank line count"))?;
+    let _ = u32::try_from(outstanding_book_entries.len())
+        .map_err(|_| ReconciliationError::Overflow("outstanding book entry count"))?;
+
     let mut w = Writer::with_capacity(256);
     w.bytes(RECON_FOLD_DOMAIN)
         .u128(account.0)
@@ -252,15 +313,19 @@ pub fn fold_reconciliation_register(
         .i128(statement_closing.mantissa)
         .i128(adjusted_book_balance.mantissa)
         .bool(is_reconciled)
+        .opt(reconciled_through.as_ref(), |w, d| {
+            w.i32(d.0);
+        })
         .u64(evaluated_known_at.0)
-        .u32(
-            u32::try_from(unmatched_bank_lines.len())
-                .map_err(|_| ReconciliationError::Overflow("unmatched bank line count"))?,
-        )
-        .u32(
-            u32::try_from(outstanding_book_entries.len())
-                .map_err(|_| ReconciliationError::Overflow("outstanding book entry count"))?,
-        );
+        .list(&active_match_oids, |w, oid| {
+            w.fixed(&oid.0);
+        })
+        .list(&unmatched_bank_line_oids, |w, oid| {
+            w.fixed(&oid.0);
+        })
+        .list(&outstanding_book_entries, |w, e| {
+            w.u128(e.entry_ref.vid.0).fixed(&e.entry_ref.entry_digest);
+        });
     let fold_bytes = w.finish()?;
     let fold_digest = domain_digest(RECON_FOLD_DOMAIN, &[&fold_bytes]);
 
@@ -318,6 +383,11 @@ pub fn verify_reconciliation_register(
     if refolded.fold_digest != stored.fold_digest {
         return Err(ReconciliationError::VerificationFailed(
             "stored reconciliation fold digest drifted from journal refold".into(),
+        ));
+    }
+    if refolded != *stored {
+        return Err(ReconciliationError::VerificationFailed(
+            "stored reconciliation register drifted from journal refold".into(),
         ));
     }
     if !refolded.unposted_residuals.is_empty() {
@@ -1313,5 +1383,277 @@ mod tests {
         let matched = match_three_way(&po, &receipt, &invoice, Some(epoch), epoch).unwrap();
         assert_eq!(matched.verdict, ThreeWayMatchVerdict::Matched);
         matched.decision_card.verify_replay(epoch).unwrap();
+    }
+
+    #[test]
+    fn reconciliation_fold_refuses_duplicates_overlaps_and_tampered_stored_fields() {
+        let epoch = fixture_epoch();
+        let usd = UnitId(1);
+        let stmt_oid = Oid([0x55; 32]);
+        let day = DateDay::from_ymd(2026, 3, 15).unwrap();
+
+        let b1 = BankStatementLine {
+            statement_oid: stmt_oid,
+            statement_seq: 1,
+            line_ordinal: 1,
+            booking_date: day,
+            value_date: day,
+            side: Side::Credit,
+            amount: Amount::new(usd, 10_000),
+            counterparty: "Acme".into(),
+            reference: "INV-1".into(),
+        };
+        let b2 = BankStatementLine {
+            statement_oid: stmt_oid,
+            statement_seq: 1,
+            line_ordinal: 2,
+            booking_date: day,
+            value_date: day,
+            side: Side::Credit,
+            amount: Amount::new(usd, 10_000),
+            counterparty: "Beta".into(),
+            reference: "INV-2".into(),
+        };
+        let e1 = BookCandidateEntry {
+            entry_ref: EntryRef {
+                vid: VId(501),
+                entry_digest: [0xC1; 32],
+            },
+            entry_ordinal: 1,
+            effective_date: day,
+            side: Side::Debit,
+            amount: Amount::new(usd, 10_000),
+            counterparty: "Acme".into(),
+            reference: "INV-1".into(),
+        };
+        let e2 = BookCandidateEntry {
+            entry_ref: EntryRef {
+                vid: VId(502),
+                entry_digest: [0xC2; 32],
+            },
+            entry_ordinal: 2,
+            effective_date: day,
+            side: Side::Debit,
+            amount: Amount::new(usd, 10_000),
+            counterparty: "Beta".into(),
+            reference: "INV-2".into(),
+        };
+        let e_double = BookCandidateEntry {
+            entry_ref: EntryRef {
+                vid: VId(503),
+                entry_digest: [0xC3; 32],
+            },
+            entry_ordinal: 3,
+            effective_date: day,
+            side: Side::Debit,
+            amount: Amount::new(usd, 20_000),
+            counterparty: "Combined".into(),
+            reference: "INV-DOUBLE".into(),
+        };
+
+        let config = MatcherConfig {
+            policy_epoch: Some(epoch),
+            enforced_policy_epoch: epoch,
+            max_date_window_days: 3,
+            pinned_fallback_only: true,
+            advisory_learned_scores_bps: BTreeMap::new(),
+        };
+        let matches = match_bank_lines(
+            &[b1.clone(), b2.clone()],
+            &[e1.clone(), e2.clone()],
+            &config,
+            VId(7),
+        )
+        .unwrap();
+        assert_eq!(matches.len(), 2);
+
+        // Positive control: distinct inputs and disjoint matches fold and verify cleanly.
+        let reg = fold_reconciliation_register(
+            VId(1000),
+            "2026-03",
+            usd,
+            Amount::zero(usd),
+            Amount::new(usd, 20_000),
+            Amount::zero(usd),
+            Amount::new(usd, 20_000),
+            &[b1.clone(), b2.clone()],
+            &[e1.clone(), e2.clone()],
+            &matches,
+            epoch,
+            CommitSeq(10),
+        )
+        .unwrap();
+        assert!(reg.is_reconciled);
+        verify_reconciliation_register(
+            &reg,
+            &[b1.clone(), b2.clone()],
+            &[e1.clone(), e2.clone()],
+            &matches,
+            epoch,
+        )
+        .unwrap();
+
+        // Duplicate bank statement lines are refused.
+        assert_eq!(
+            fold_reconciliation_register(
+                VId(1000),
+                "2026-03",
+                usd,
+                Amount::zero(usd),
+                Amount::new(usd, 10_000),
+                Amount::zero(usd),
+                Amount::new(usd, 10_000),
+                &[b1.clone(), b1.clone()],
+                std::slice::from_ref(&e1),
+                &[],
+                epoch,
+                CommitSeq(10),
+            ),
+            Err(ReconciliationError::InvalidField(
+                "duplicate bank statement line"
+            ))
+        );
+
+        // Duplicate book entries are refused.
+        assert_eq!(
+            fold_reconciliation_register(
+                VId(1000),
+                "2026-03",
+                usd,
+                Amount::zero(usd),
+                Amount::new(usd, 10_000),
+                Amount::zero(usd),
+                Amount::new(usd, 10_000),
+                std::slice::from_ref(&b1),
+                &[e1.clone(), e1.clone()],
+                &[],
+                epoch,
+                CommitSeq(10),
+            ),
+            Err(ReconciliationError::InvalidField("duplicate book entry"))
+        );
+
+        // Intra-match duplicate bank line IDs cannot double-count a single $100 bank line to match $200.
+        let mut dup_bank_in_match = matches[0].clone();
+        dup_bank_in_match.bank_line_ids = vec![b1.oid().unwrap(), b1.oid().unwrap()];
+        dup_bank_in_match.book_entry_refs = vec![e_double.entry_ref];
+        assert_eq!(
+            fold_reconciliation_register(
+                VId(1000),
+                "2026-03",
+                usd,
+                Amount::zero(usd),
+                Amount::new(usd, 20_000),
+                Amount::zero(usd),
+                Amount::new(usd, 10_000),
+                std::slice::from_ref(&b1),
+                std::slice::from_ref(&e_double),
+                &[dup_bank_in_match],
+                epoch,
+                CommitSeq(10),
+            ),
+            Err(ReconciliationError::InvalidField(
+                "duplicate bank_line_id in match"
+            ))
+        );
+
+        // Two non-superseding active matches cannot double-match the same bank statement line.
+        let mut overlap_bank = matches[1].clone();
+        overlap_bank.bank_line_ids = vec![b1.oid().unwrap()];
+        overlap_bank.book_entry_refs = vec![e2.entry_ref];
+        assert_eq!(
+            fold_reconciliation_register(
+                VId(1000),
+                "2026-03",
+                usd,
+                Amount::zero(usd),
+                Amount::new(usd, 20_000),
+                Amount::zero(usd),
+                Amount::new(usd, 20_000),
+                &[b1.clone(), b2.clone()],
+                &[e1.clone(), e2.clone()],
+                &[matches[0].clone(), overlap_bank.clone()],
+                epoch,
+                CommitSeq(10),
+            ),
+            Err(ReconciliationError::InvalidField(
+                "bank statement line matched more than once"
+            ))
+        );
+
+        // Superseding the earlier match makes the replacement match valid (positive lineage control).
+        let mut replacement = overlap_bank;
+        replacement.supersedes_match_id = Some(matches[0].oid().unwrap());
+        let superseded_reg = fold_reconciliation_register(
+            VId(1000),
+            "2026-03",
+            usd,
+            Amount::zero(usd),
+            Amount::new(usd, 20_000),
+            Amount::zero(usd),
+            Amount::new(usd, 10_000),
+            std::slice::from_ref(&b1),
+            &[e1.clone(), e2.clone()],
+            &[matches[0].clone(), replacement],
+            epoch,
+            CommitSeq(10),
+        )
+        .unwrap();
+        assert_eq!(superseded_reg.active_matches.len(), 1);
+        assert_eq!(superseded_reg.outstanding_book_entries.len(), 1);
+        assert_eq!(
+            superseded_reg.outstanding_book_entries[0].entry_ref,
+            e1.entry_ref
+        );
+
+        // Two non-superseding active matches cannot double-match the same book entry.
+        let mut overlap_book = matches[1].clone();
+        overlap_book.book_entry_refs = vec![e1.entry_ref];
+        assert_eq!(
+            fold_reconciliation_register(
+                VId(1000),
+                "2026-03",
+                usd,
+                Amount::zero(usd),
+                Amount::new(usd, 20_000),
+                Amount::zero(usd),
+                Amount::new(usd, 20_000),
+                &[b1.clone(), b2.clone()],
+                &[e1.clone(), e2.clone()],
+                &[matches[0].clone(), overlap_book],
+                epoch,
+                CommitSeq(10),
+            ),
+            Err(ReconciliationError::InvalidField(
+                "book entry matched more than once"
+            ))
+        );
+
+        // Tampering with stored fields (reconciled_through or active_matches) fails verification.
+        let mut forged_cutoff = reg.clone();
+        forged_cutoff.reconciled_through = Some(DateDay::from_ymd(2026, 3, 31).unwrap());
+        assert!(matches!(
+            verify_reconciliation_register(
+                &forged_cutoff,
+                &[b1.clone(), b2.clone()],
+                &[e1.clone(), e2.clone()],
+                &matches,
+                epoch,
+            ),
+            Err(ReconciliationError::VerificationFailed(_))
+        ));
+
+        let mut forged_matches = reg;
+        forged_matches.active_matches.pop();
+        assert!(matches!(
+            verify_reconciliation_register(
+                &forged_matches,
+                &[b1, b2],
+                &[e1, e2],
+                &matches,
+                epoch,
+            ),
+            Err(ReconciliationError::VerificationFailed(_))
+        ));
     }
 }

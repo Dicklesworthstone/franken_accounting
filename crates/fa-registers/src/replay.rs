@@ -81,12 +81,15 @@ pub struct ReplayReadWork {
     pub delta_rows: usize,
 }
 
-/// Entry-selection work for [`verify_replay_counted`], kept outside the
-/// existing verdict and robot envelope.
+/// Work for [`verify_replay_counted`], kept outside the existing verdict
+/// and robot envelope.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReplayWork {
     pub source: ReplayReadWork,
     pub scratch: ReplayReadWork,
+    /// Source batches visited to validate the sequence map, including the
+    /// first later batch when the source retains history beyond its prefix.
+    pub source_map_batches: usize,
     /// Entry identities actually compared, counting both books. An unchanged,
     /// previously equal prefix needs no second identity comparison.
     pub identities_compared: usize,
@@ -698,38 +701,36 @@ where
     }
     // The source commits a replay through the prefix must reproduce.
     let mut maintenance = Maintenance::default();
-    let mut expected: Vec<(CommitSeq, [u8; 32])> = Vec::new();
+    let mut expected_pairs = 0usize;
+    let mut first_difference = None;
     for batch in source
         .delta_since(CommitSeq(0))?
-        .filter(|b| b.commit_seq() <= map.source_prefix)
+        .inspect(|_| work.source_map_batches = work.source_map_batches.saturating_add(1))
+        .take_while(|b| b.commit_seq() <= map.source_prefix)
     {
         match replayable(batch, &mut maintenance) {
             Ok(writes) if !writes.is_empty() => {
-                expected.push((
-                    batch.commit_seq(),
-                    batch.commit_marker_identity().marker_oid.0,
-                ));
+                let matches = map.pairs.get(expected_pairs).is_some_and(|pair| {
+                    pair.source_seq == batch.commit_seq()
+                        && pair.source_marker == batch.commit_marker_identity().marker_oid.0
+                });
+                if !matches && first_difference.is_none() {
+                    first_difference = Some(expected_pairs);
+                }
+                expected_pairs += 1;
             }
             Ok(_) => {}
+            // Finish validating the requested history even after a map
+            // mismatch. A non-replayable delta takes precedence.
             Err(r) => return Ok(Err(r)),
         }
     }
-    let named: Vec<(CommitSeq, [u8; 32])> = map
-        .pairs
-        .iter()
-        .map(|p| (p.source_seq, p.source_marker))
-        .collect();
-    if named != expected {
-        let first = expected
-            .iter()
-            .zip(&named)
-            .position(|(a, b)| a != b)
-            .unwrap_or(expected.len().min(named.len()));
+    let named_pairs = map.pairs.len();
+    if first_difference.is_some() || expected_pairs != named_pairs {
+        let first = first_difference.unwrap_or(expected_pairs.min(named_pairs));
         return Ok(Err(invalid(format!(
-            "the map does not name exactly the source's accounting commits through {}: {} expected, {} named, first difference at pair {first}",
+            "the map does not name exactly the source's accounting commits through {}: {expected_pairs} expected, {named_pairs} named, first difference at pair {first}",
             map.source_prefix.0,
-            expected.len(),
-            named.len()
         ))));
     }
     let digest = map.digest()?;

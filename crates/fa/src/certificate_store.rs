@@ -582,6 +582,11 @@ pub(crate) async fn retain_scoped_period_activity<V: Vfs + Clone>(
     if certificate.book_id != book.book_id {
         return Ok(Err(invalid("the certificate belongs to a different book")));
     }
+    if certificate.known_at > verified_at {
+        return Ok(Err(invalid(
+            "a retained scoped certificate cannot postdate its verified retention basis",
+        )));
+    }
     let payload = match certificate.canonical_bytes() {
         Ok(payload) => payload,
         Err(refusal) => return Ok(Err(refusal)),
@@ -675,6 +680,11 @@ fn read_scoped_row<V: Vfs + Clone>(
             "retained scoped certificate bytes disagree with their locator",
         )));
     }
+    if row.created_at <= cert.known_at {
+        return Ok(Err(invalid(
+            "a retained scoped certificate must be recorded after the report's fixed known-at sequence",
+        )));
+    }
     Ok(Ok(cert))
 }
 
@@ -687,6 +697,11 @@ pub(crate) fn read_scoped_period_activity<V: Vfs + Clone>(
     at: CommitSeq,
 ) -> Outcome<crate::ScopedPeriodActivityCertificate> {
     cx.checkpoint().map_err(BookError::Context)?;
+    if at > db.frontier().map_err(KernelError::from)? {
+        return Ok(Err(invalid(
+            "the selected certificate prefix has not been committed",
+        )));
+    }
     let vid = certificate_vid(book.book_id, digest);
     let Some(row) = db
         .vertex_at(vid, at)

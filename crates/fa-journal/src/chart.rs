@@ -42,10 +42,10 @@ use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 
 use crate::KernelError;
-use crate::genesis::{AccountSpec, BookContext, UnitPolicy, list_periods};
+use crate::genesis::{AccountSpec, BookContext, UnitPolicy};
 use crate::limit::{BalanceLimit, LimitCell, LimitScope, limit_cell_vid, period_cell_vid};
 use crate::refusal::{Outcome, Refusal, code, exit};
-use crate::rows::{AccountRow, book_root, bytes, edge_id, prop, scalar_bytes, scalar_text};
+use crate::rows::{AccountRow, PeriodRow, book_root, bytes, edge_id, prop, scalar_bytes, scalar_text};
 
 /// Optional effectivity and lifecycle metadata for an Account vertex (plan §5.6, fa-up7).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1322,11 +1322,6 @@ pub async fn open_account<V: asupersync::fs::Vfs + Clone>(
     if let Err(r) = crate::scratch::ensure_history(db, ctx).await? {
         return Ok(Err(r));
     }
-    let existing_periods = if spec.limit.is_some_and(|l| l.scope == LimitScope::Period) {
-        list_periods(db)?
-    } else {
-        Vec::new()
-    };
 
     let txn_cx = ctx.txn();
     let mut txn = db.begin(&txn_cx)?;
@@ -1376,6 +1371,23 @@ pub async fn open_account<V: asupersync::fs::Vfs + Clone>(
             "use a distinct account code",
         )));
     }
+    let existing_periods = if spec.limit.is_some_and(|l| l.scope == LimitScope::Period) {
+        let mut periods = Vec::new();
+        for vid in txn.in_neighbours(db, book_root(), relation::IN_BOOK)? {
+            let Some(row) = txn.vertex(db, vid)? else {
+                continue;
+            };
+            if row.labels.contains(&label::PERIOD) {
+                periods.push(PeriodRow::decode(&row)?);
+            }
+        }
+        periods.sort_by(|a, b| {
+            (a.fiscal_year, a.ordinal, &a.code).cmp(&(b.fiscal_year, b.ordinal, &b.code))
+        });
+        periods
+    } else {
+        Vec::new()
+    };
     if let Some(parent_code) = &spec.parent_code {
         let parent_vid = account_vid(book.book_id, parent_code);
         let Some(parent_row) = txn.vertex(db, parent_vid)? else {
@@ -1492,6 +1504,20 @@ pub async fn open_account<V: asupersync::fs::Vfs + Clone>(
     if let Err(e) = txn.write_ordered(db, vec![batch, in_book]) {
         txn.abort();
         return Err(e.into());
+    }
+    if let Err(denial) = fa_policy::current(capability, db.frontier()?) {
+        txn.abort();
+        return Ok(Err(crate::policy::refusal(&denial)));
+    }
+    if spec.limit.is_some_and(|l| l.scope == LimitScope::Period) && db.frontier()? != txn.basis() {
+        txn.abort();
+        return Ok(Err(Refusal::new(
+            code::CONFLICT,
+            exit::CONFLICT,
+            "the journal moved while preparing period-scoped limit cells for open_account",
+            "FG-LAW-FCW-01 (first committer wins)",
+            "retry open_account against the new frontier",
+        )));
     }
     match txn.commit(db, &ctx.commit()).await {
         Ok(seq) => Ok(Ok(AccountLifecycleRecorded {
@@ -1735,6 +1761,9 @@ pub async fn close_account<V: asupersync::fs::Vfs + Clone>(
             continue;
         }
         let e = crate::entry_storage::decode_at(db, vrow, basis)?;
+        if e.proposal.book_id != book.book_id || e.proposal.branch_id != Id128::TRUNK {
+            continue;
+        }
         if e.proposal.class == EntryClass::RESOLUTION
             && let Some(target) = e.proposal.pending.as_ref().and_then(|p| p.resolution_of)
         {
@@ -1877,7 +1906,24 @@ pub async fn close_account<V: asupersync::fs::Vfs + Clone>(
         scalar_bytes("_fa_payload", new_payload)?,
         WriteMismatchPolicy::AbortWrite,
     );
-    txn.write(db, batch)?;
+    if let Err(e) = txn.write(db, batch) {
+        txn.abort();
+        return Err(e.into());
+    }
+    if let Err(denial) = fa_policy::current(capability, db.frontier()?) {
+        txn.abort();
+        return Ok(Err(crate::policy::refusal(&denial)));
+    }
+    if db.frontier()? != basis {
+        txn.abort();
+        return Ok(Err(Refusal::new(
+            code::CONFLICT,
+            exit::CONFLICT,
+            "the journal moved after close_account precondition verification",
+            "FG-LAW-FCW-01 (first committer wins)",
+            "re-verify the account's balance and retry close_account",
+        )));
+    }
     match txn.commit(db, &ctx.commit()).await {
         Ok(seq) => Ok(Ok(AccountLifecycleRecorded {
             recorded_at: seq,
@@ -1890,6 +1936,15 @@ pub async fn close_account<V: asupersync::fs::Vfs + Clone>(
                 code::CONFLICT,
                 exit::CONFLICT,
                 format!("a concurrent commit invalidated close_account's witness: {detail}"),
+                "FG-LAW-FCW-01 (first committer wins)",
+                "re-verify the account's balance and retry close_account",
+            )))
+        }
+        Err(WriteTxnError::Write(fgdb::WriteError::CompareAndSetMismatch(_))) => {
+            Ok(Err(Refusal::new(
+                code::CONFLICT,
+                exit::CONFLICT,
+                "a concurrent commit changed the account before close_account committed",
                 "FG-LAW-FCW-01 (first committer wins)",
                 "re-verify the account's balance and retry close_account",
             )))
@@ -2070,6 +2125,9 @@ pub async fn promote_to_summary<V: asupersync::fs::Vfs + Clone>(
             continue;
         }
         let e = crate::entry_storage::decode_at(db, vrow, basis)?;
+        if e.proposal.book_id != book.book_id || e.proposal.branch_id != Id128::TRUNK {
+            continue;
+        }
         if e.proposal.effective_date > promotion_date
             && e.proposal.legs.iter().any(|l| l.account_ref == avid)
         {
@@ -2118,7 +2176,24 @@ pub async fn promote_to_summary<V: asupersync::fs::Vfs + Clone>(
         scalar_bytes("_fa_payload", new_payload)?,
         WriteMismatchPolicy::AbortWrite,
     );
-    txn.write(db, batch)?;
+    if let Err(e) = txn.write(db, batch) {
+        txn.abort();
+        return Err(e.into());
+    }
+    if let Err(denial) = fa_policy::current(capability, db.frontier()?) {
+        txn.abort();
+        return Ok(Err(crate::policy::refusal(&denial)));
+    }
+    if db.frontier()? != basis {
+        txn.abort();
+        return Ok(Err(Refusal::new(
+            code::CONFLICT,
+            exit::CONFLICT,
+            "the journal moved after promote_to_summary precondition verification",
+            "FG-LAW-FCW-01 (first committer wins)",
+            "re-verify the account's postings and retry promote_to_summary",
+        )));
+    }
     match txn.commit(db, &ctx.commit()).await {
         Ok(seq) => Ok(Ok(AccountLifecycleRecorded {
             recorded_at: seq,
@@ -2131,6 +2206,15 @@ pub async fn promote_to_summary<V: asupersync::fs::Vfs + Clone>(
                 code::CONFLICT,
                 exit::CONFLICT,
                 format!("a concurrent commit invalidated promote_to_summary's witness: {detail}"),
+                "FG-LAW-FCW-01 (first committer wins)",
+                "re-verify the account's postings and retry promote_to_summary",
+            )))
+        }
+        Err(WriteTxnError::Write(fgdb::WriteError::CompareAndSetMismatch(_))) => {
+            Ok(Err(Refusal::new(
+                code::CONFLICT,
+                exit::CONFLICT,
+                "a concurrent commit changed the account before promote_to_summary committed",
                 "FG-LAW-FCW-01 (first committer wins)",
                 "re-verify the account's postings and retry promote_to_summary",
             )))

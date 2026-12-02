@@ -158,9 +158,10 @@ pub fn doc_commit(kind: u8, bytes: &[u8]) -> [u8; 32] {
     commitment(kind, len_u64(bytes.len()), &chunk_root(bytes))
 }
 
-/// The commitment from its parts: what a redacted view recomputes without
-/// the withheld bytes.
-pub(crate) fn commitment(kind: u8, size: u64, root: &[u8; 32]) -> [u8; 32] {
+/// The commitment from its parts, for a redacted view or a bundle stub
+/// whose chunk root has already been computed.
+#[must_use]
+pub fn commitment(kind: u8, size: u64, root: &[u8; 32]) -> [u8; 32] {
     let mut h = Hasher::new();
     h.update(b"fa:doc:v1");
     h.update(&[kind]);

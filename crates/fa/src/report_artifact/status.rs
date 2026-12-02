@@ -930,6 +930,17 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                             .collect(),
                         SummaryScope::Selected(roots) => roots.clone(),
                     };
+                    let root_set: BTreeSet<_> = roots.iter().copied().collect();
+                    let covered_promoted = |vid: VId| {
+                        let mut cur = Some(vid);
+                        while let Some(node) = cur {
+                            if root_set.contains(&node) {
+                                return true;
+                            }
+                            cur = chart.parents().get(&node).copied();
+                        }
+                        false
+                    };
                     let mut covered = BTreeSet::new();
                     for root in roots {
                         query.checkpoint().map_err(BookError::Context)?;
@@ -944,11 +955,21 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                         });
                     }
                     // Coverage is output, including zero-activity unselected
-                    // leaves. An unselected empty summary is not output and
-                    // must not supersede a partial presentation by itself.
+                    // leaves and uncovered promoted summaries (former leaves
+                    // whose historical postings remain in the fold). An
+                    // unselected never-posted summary is not output and must
+                    // not supersede a partial presentation by itself.
                     for account in chart.accounts().values() {
                         query.checkpoint().map_err(BookError::Context)?;
-                        if account.is_leaf && !covered.contains(&account.vid) {
+                        let uncovered = if account.is_leaf {
+                            !covered.contains(&account.vid)
+                        } else {
+                            chart
+                                .account_effectivity(account.vid)
+                                .is_some_and(|e| e.promoted_on.is_some())
+                                && !covered_promoted(account.vid)
+                        };
+                        if uncovered {
                             projected.push(AccountMetadata::Complete(account.clone()));
                         }
                     }

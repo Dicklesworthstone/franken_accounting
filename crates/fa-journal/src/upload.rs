@@ -271,13 +271,20 @@ fn admit_upload<V: asupersync::fs::Vfs + Clone>(
     let oid = document.oid();
     let vid = document_vid(&oid);
     if let Some(row) = txn.vertex(db, vid)? {
+        let receipt = crate::custody::custody_vid(book.book_id, &oid, 0);
+        let intake = txn.vertex(db, receipt)?;
         txn.abort();
         let stored = match verify_row(&row, &policy) {
             Ok(stored) => stored,
             Err(why) => return Ok(Err(drift(&oid, &why))),
         };
+        let Some(intake) = intake else {
+            return Ok(Err(drift(&oid, "its custody receipt (event 0) is missing")));
+        };
         // Identity is content based. Storage choice, another uploader, or a
         // new grade assertion never upgrades the original immutable receipt.
+        // Report the immutable intake receipt's `created_at`, not the Document
+        // vertex's Tier-D `created_at` which advances on custody transfers.
         return Ok(Ok(UploadAdmission::AlreadyRecorded(DocumentAdded {
             oid: stored.oid(),
             doc_commit: stored.doc_commit,
@@ -285,7 +292,7 @@ fn admit_upload<V: asupersync::fs::Vfs + Clone>(
             kind: stored.kind,
             grade: stored.grade,
             size: stored.size,
-            recorded_at: row.created_at,
+            recorded_at: intake.created_at,
             already_recorded: true,
         })));
     }
@@ -362,5 +369,117 @@ pub async fn upload_document<V: asupersync::fs::Vfs + Clone>(
         Err(refusal) => Ok(Err(refusal)),
         Ok(UploadPreparation::AlreadyRecorded(added)) => Ok(Ok(added)),
         Ok(UploadPreparation::Ready(prepared)) => prepared.commit(db, cx).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use asupersync::Budget;
+    use asupersync::runtime::RuntimeBuilder;
+    use fa_model::{Id128, SealKey, SymbolTable};
+    use fa_money::UnitRegistry;
+    use fa_time::FiscalCalendar;
+    use fgdb::DatabaseKeys;
+    use fgdb_types::VId;
+    use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+    #[test]
+    fn repeat_upload_preserves_original_recorded_at_after_custody_transfer_and_detects_missing_receipt()
+    {
+        const UPLOADER: VId = VId(91);
+        const CUSTODIAN_B: VId = VId(92);
+
+        let runtime = RuntimeBuilder::new().build().unwrap();
+        let root = runtime.request_cx_with_budget(Budget::INFINITE);
+        let ctx = PurposeContexts::narrow_runtime_root(&root);
+        let keys = DatabaseKeys::new(
+            [0x71; 32],
+            DatabaseSecurityNamespaceId([0x72; 32]),
+            [0x73; 32],
+        );
+        let mut db = runtime
+            .block_on(Database::open_memory(&ctx.commit(), keys))
+            .unwrap();
+        let units = UnitRegistry::with_defaults();
+        let calendar = FiscalCalendar::monthly("cal", 1, 1).unwrap();
+        let symbols = SymbolTable::compiled();
+        let spec = crate::genesis::BookSpec {
+            book_id: Id128([0x74; 16]),
+            name: "Upload receipt recorded_at test".into(),
+            base_unit: units.lookup("USD").unwrap(),
+            calendar: calendar.clone(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        };
+        runtime
+            .block_on(crate::genesis::create_book(
+                &mut db, &ctx, &spec, &units, &symbols,
+            ))
+            .unwrap();
+        let book = BookContext {
+            book_id: spec.book_id,
+            calendar,
+            units,
+            seal_key: SealKey([0x75; 32]),
+            symbols,
+        };
+        let cap = Capability::embedded(UPLOADER, &["post"]).unwrap();
+        let policy = EvidencePolicy::embedded().unwrap();
+        let other_kind = policy.kind_by_name("Other").unwrap().tag;
+        let req = UploadRequest {
+            kind: other_kind,
+            mime: "text/plain".into(),
+            bytes: b"invoice-payload".to_vec(),
+            asserted_grade: None,
+        };
+
+        let first = runtime
+            .block_on(upload_document(&mut db, &ctx, &book, &cap, req.clone()))
+            .unwrap()
+            .unwrap();
+        assert!(!first.already_recorded);
+
+        // Custody transfer advances the Document vertex's Tier-D `created_at`.
+        let moved = runtime
+            .block_on(crate::custody::transfer_custody(
+                &mut db,
+                &ctx,
+                &book,
+                &cap,
+                first.oid,
+                UPLOADER,
+                CUSTODIAN_B,
+            ))
+            .unwrap()
+            .unwrap();
+        assert!(moved.recorded_at > first.recorded_at);
+        assert!(db.vertex(first.vid).unwrap().unwrap().created_at > first.recorded_at);
+
+        // Positive control: repeat upload MUST report the original intake
+        // `recorded_at`, not the later custody transfer commit sequence.
+        let repeat = runtime
+            .block_on(upload_document(&mut db, &ctx, &book, &cap, req.clone()))
+            .unwrap()
+            .unwrap();
+        assert!(repeat.already_recorded);
+        assert_eq!(repeat.recorded_at, first.recorded_at);
+        assert_eq!(repeat.oid, first.oid);
+
+        // Negative control: if custody event 0 is missing, repeat upload MUST
+        // refuse with DOCUMENT_DRIFT rather than silently trusting `row.created_at`.
+        let receipt_vid = crate::custody::custody_vid(book.book_id, &first.oid, 0);
+        let mut tamper = WriteBatch::new(relation::CUSTODY_OF);
+        tamper.delete_vertex(receipt_vid);
+        runtime
+            .block_on(db.write(&ctx.commit(), tamper))
+            .unwrap();
+        let err = runtime
+            .block_on(upload_document(&mut db, &ctx, &book, &cap, req))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, code::DOCUMENT_DRIFT);
+        assert_eq!(err.exit, exit::VERIFICATION);
     }
 }

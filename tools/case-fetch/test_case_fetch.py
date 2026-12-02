@@ -8,6 +8,7 @@ and a guard on socket.connect refuses every other address.
 """
 
 import contextlib
+import errno
 import gzip
 import hashlib
 import http.server
@@ -137,6 +138,44 @@ TRANSFER = ("During the second quarter of 2001, the Example Company transferred 
 
 
 class VerifyFixture(unittest.TestCase):
+    def test_duplicate_case_ids_fail_without_replacing_receipts(self):
+        for kind, identifier in (("source", "SRC-FX-001"), ("fact", "FX-HEADING")):
+            with self.subTest(kind=kind):
+                case = Case(self).seed()
+                code, out, _ = case.run("verify")
+                self.assertEqual(code, 0, out)
+                receipt_file = case.dir / "receipts.toml"
+                original = receipt_file.read_bytes()
+                filename = f"{kind}s.toml"
+                section = f"[[{kind}]]"
+                contents = (case.dir / filename).read_text(encoding="utf-8")
+                first_row = contents.split(section, 2)[1]
+                case.add(filename, section + first_row)
+
+                code, out, _ = case.run("verify")
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"FAIL duplicate {kind} id `{identifier}` in {filename}", out)
+                self.assertEqual(receipt_file.read_bytes(), original)
+
+    def test_invalid_value_keys_fail_without_replacing_receipts(self):
+        for identifier, reason in (
+            ("FX-MISSING", "[[value]] names unknown fact `FX-MISSING`"),
+            ("FX-PARA", "fact `FX-PARA` already has a value with ordinal 1"),
+        ):
+            with self.subTest(identifier=identifier):
+                case = Case(self).seed()
+                code, out, _ = case.run("verify")
+                self.assertEqual(code, 0, out)
+                receipt_file = case.dir / "receipts.toml"
+                original = receipt_file.read_bytes()
+                case.add("facts.toml", value_row(identifier, 1, "July 17, 2001",
+                                                 "date_literal", "2001-07-17"))
+
+                code, out, _ = case.run("verify")
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"FAIL {reason} in facts.toml", out)
+                self.assertEqual(receipt_file.read_bytes(), original)
+
     def test_extraction_mismatch_preserves_previous_receipts(self):
         case = Case(self).seed()
         code, out, _ = case.run("verify")
@@ -199,6 +238,31 @@ class VerifyFixture(unittest.TestCase):
                 self.assertIn(f"FAIL FX-HEADING ({source}): {reason}", out)
                 self.assertEqual(receipt_file.read_bytes(), original)
 
+    def test_partial_receipt_write_preserves_previous_receipts(self):
+        case = Case(self).seed()
+        code, out, _ = case.run("verify")
+        self.assertEqual(code, 0, out)
+        receipt_file = case.dir / "receipts.toml"
+        receipt_file.chmod(0o600)
+        original = receipt_file.read_bytes()
+        write_text = Path.write_text
+
+        def short_write(path, data, **kwargs):
+            write_text(path, data[:16], **kwargs)
+            raise OSError(errno.ENOSPC, "fixture write ran out of space")
+
+        with mock.patch.object(Path, "write_text", short_write):
+            try:
+                code, out, _ = case.run("verify")
+            finally:
+                self.assertEqual(receipt_file.read_bytes(), original)
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAIL verify: could not write receipts.toml", out)
+        code, out, _ = case.run("verify")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(receipt_file.read_bytes(), original)
+        self.assertEqual(receipt_file.stat().st_mode & 0o777, 0o600)
+
     def test_verify_writes_receipts_with_all_four_booleans_true(self):
         case = Case(self).seed()
         code, out, _ = case.run("verify")
@@ -236,6 +300,46 @@ class VerifyFixture(unittest.TestCase):
         first = (case.dir / "receipts.toml").read_bytes()
         self.assertEqual(case.run("verify")[0], 0)
         self.assertEqual((case.dir / "receipts.toml").read_bytes(), first)
+
+    def test_bad_cache_timestamp_preserves_previous_receipts(self):
+        case = Case(self).seed()
+        self.assertEqual(case.run("verify")[0], 0)
+        receipt_file = case.dir / "receipts.toml"
+        original_receipts = receipt_file.read_bytes()
+        source = next(source for source in case.sources() if source["id"] == "SRC-FX-001")
+        sidecar = case.cache / (source["sha256"] + ".fetched.json")
+        original_sidecar = sidecar.read_bytes()
+        for stamp in ("yesterday", "2026-02-30T00:00:00Z", 42):
+            with self.subTest(stamp=stamp):
+                sidecar.write_text(json.dumps({"fetched_utc": stamp}), encoding="utf-8")
+                code, out, _ = case.run("verify")
+                self.assertEqual(code, cf.EXIT_UNRUN, out)
+                self.assertIn("SRC-FX-001 is not in the cache", out)
+                self.assertEqual(receipt_file.read_bytes(), original_receipts)
+
+        sidecar.write_bytes(original_sidecar)
+        self.assertEqual(case.run("verify")[0], 0)
+        self.assertEqual(receipt_file.read_bytes(), original_receipts)
+
+    def test_unreadable_cached_document_is_unrun_and_preserves_receipts(self):
+        case = Case(self).seed()
+        self.assertEqual(case.run("verify")[0], 0)
+        receipt_file = case.dir / "receipts.toml"
+        original = receipt_file.read_bytes()
+        source = next(source for source in case.sources() if source["id"] == "SRC-FX-001")
+        body = case.cache / source["sha256"]
+        read_bytes = Path.read_bytes
+
+        def read_unavailable(path):
+            if path == body:
+                raise PermissionError(errno.EACCES, "fixture source became unreadable")
+            return read_bytes(path)
+
+        with mock.patch.object(Path, "read_bytes", read_unavailable):
+            code, out, _ = case.run("verify")
+        self.assertEqual(code, cf.EXIT_UNRUN, out)
+        self.assertIn("SRC-FX-001 is not in the cache", out)
+        self.assertEqual(receipt_file.read_bytes(), original)
 
     def test_value_bound_fact_gets_alignment_value_and_prose_fact_sentence(self):
         case = Case(self).seed()
@@ -947,6 +1051,87 @@ class Fetch(unittest.TestCase):
         code, out, _ = case.run("fetch")
         self.assertEqual(code, 0, out)
         self.assertIn("CACHED SRC-FX-001", out)
+
+        source = next(source for source in case.sources() if source["id"] == "SRC-FX-001")
+        sidecar = case.cache / (source["sha256"] + ".fetched.json")
+        sidecar.write_text('{"fetched_utc": "yesterday"}', encoding="utf-8")
+        request_count = len(Handler.agents)
+        code, out, _ = case.run("fetch", "--source", source["id"])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(Handler.agents), request_count + 1)
+        self.assertIn(f"FETCHED SRC-FX-001 sha256={source['sha256']}", out)
+        self.assertIsNotNone(cf.fetch_time(sidecar))
+        self.assertEqual(case.run("verify")[0], 0)
+
+    def test_refetch_is_retryable_after_short_cache_writes(self):
+        case = self.case_on_port().seed()
+        source = next(source for source in case.sources() if source["id"] == "SRC-FX-001")
+        body = case.cache / source["sha256"]
+        sidecar = case.cache / (source["sha256"] + ".fetched.json")
+        sidecar.write_text('{"fetched_utc": "yesterday"}', encoding="utf-8")
+        original_body = body.read_bytes()
+        original_sidecar = sidecar.read_bytes()
+        write_bytes = Path.write_bytes
+        write_text = Path.write_text
+
+        def short_bytes(path, data, **kwargs):
+            write_bytes(path, data[:16], **kwargs)
+            raise OSError(errno.ENOSPC, "fixture document write ran out of space")
+
+        def short_text(path, data, **kwargs):
+            write_text(path, data[:16], **kwargs)
+            raise OSError(errno.ENOSPC, "fixture timestamp write ran out of space")
+
+        with mock.patch.object(Path, "write_bytes", short_bytes):
+            with mock.patch.object(Path, "write_text", short_text):
+                try:
+                    code, out, _ = case.run("fetch", "--source", source["id"])
+                finally:
+                    self.assertEqual(body.read_bytes(), original_body)
+                    self.assertEqual(sidecar.read_bytes(), original_sidecar)
+            self.assertEqual(code, cf.EXIT_UNRUN, out)
+            self.assertIn("fixture timestamp write ran out of space", out)
+            code, out, _ = case.run("fetch", "--source", source["id"])
+            self.assertEqual(code, 0, out)
+
+        self.assertEqual(body.read_bytes(), original_body)
+        self.assertEqual(case.run("verify")[0], 0)
+
+        valid_sidecar = sidecar.read_bytes()
+        body.write_bytes(b"damaged cache")
+        with mock.patch.object(Path, "write_bytes", short_bytes):
+            code, out, _ = case.run("fetch", "--source", source["id"])
+        self.assertEqual(code, cf.EXIT_UNRUN, out)
+        self.assertIn("fixture document write ran out of space", out)
+        self.assertEqual(body.read_bytes(), b"damaged cache")
+        self.assertEqual(sidecar.read_bytes(), valid_sidecar)
+
+        code, out, _ = case.run("fetch", "--source", source["id"])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(body.read_bytes(), original_body)
+        self.assertEqual(sidecar.read_bytes(), valid_sidecar)
+        self.assertEqual(case.run("verify")[0], 0)
+
+    def test_fetch_reports_existing_cache_permissions_before_replacing_files(self):
+        case = self.case_on_port().seed()
+        source = next(source for source in case.sources() if source["id"] == "SRC-FX-001")
+        body = case.cache / source["sha256"]
+        sidecar = case.cache / (source["sha256"] + ".fetched.json")
+        original = (body.read_bytes(), sidecar.read_bytes())
+        for unreadable, method in ((body, "read_bytes"), (sidecar, "read_text")):
+            with self.subTest(method=method):
+                read = getattr(Path, method)
+
+                def read_unavailable(path, *args, **kwargs):
+                    if path == unreadable:
+                        raise PermissionError(errno.EACCES, "fixture cache is unreadable")
+                    return read(path, *args, **kwargs)
+
+                with mock.patch.object(Path, method, read_unavailable):
+                    code, out, _ = case.run("fetch", "--source", source["id"])
+                self.assertEqual(code, cf.EXIT_UNRUN, out)
+                self.assertIn("fixture cache is unreadable", out)
+                self.assertEqual((body.read_bytes(), sidecar.read_bytes()), original)
 
     def test_fetch_decodes_a_gzip_content_encoding_before_hashing(self):
         case = self.case_on_port(GzipHandler)

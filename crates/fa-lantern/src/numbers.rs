@@ -280,10 +280,7 @@ impl Procedure for ThresholdSplitting {
         let mut by_key: BTreeMap<Key, Series> = BTreeMap::new();
         for e in &live {
             work.entry()?;
-            let mut total_debit = 0i128;
-            let mut scale = 2u8;
-            let mut party_dim: Option<u128> = None;
-            let mut accts: Vec<u128> = Vec::new();
+            let mut by_scale: BTreeMap<u8, (i128, Option<u128>, Vec<u128>)> = BTreeMap::new();
             for leg in &e.entry.proposal.legs {
                 work.leg()?;
                 let Some(unit) = book.units.get(leg.amount.unit) else {
@@ -295,37 +292,42 @@ impl Procedure for ThresholdSplitting {
                 {
                     continue;
                 }
-                scale = unit.scale;
+                let slot = by_scale
+                    .entry(unit.scale)
+                    .or_insert_with(|| (0, None, Vec::new()));
                 if let Some((_, v)) = leg
                     .dimension_set
                     .iter()
                     .find(|(d, _)| *d == fa_model::PARTY_DIMENSION)
                 {
-                    party_dim = Some(v.0);
+                    slot.1 = Some(slot.1.map_or(v.0, |prev| prev.min(v.0)));
                 }
-                accts.push(leg.account_ref.0);
+                slot.2.push(leg.account_ref.0);
                 if leg.side == fa_money::Side::Debit {
-                    total_debit = total_debit
+                    slot.0 = slot
+                        .0
                         .checked_add(leg.amount.mantissa)
                         .ok_or(LanternError::Overflow("threshold_splitting debit sum"))?;
                 }
             }
-            if total_debit >= floor && total_debit < threshold {
-                accts.sort_unstable();
-                accts.dedup();
-                let key = match party_dim {
-                    Some(p) => (1u8, p, 0u128, scale),
-                    None => {
-                        let a0 = accts.first().copied().unwrap_or(0);
-                        let a1 = accts.last().copied().unwrap_or(0);
-                        (0u8, a0, a1, scale)
-                    }
-                };
-                by_key.entry(key).or_default().push((
-                    e.entry.proposal.effective_date,
-                    total_debit,
-                    e.vid,
-                ));
+            for (scale, (total_debit, party_dim, mut accts)) in by_scale {
+                if total_debit >= floor && total_debit < threshold {
+                    accts.sort_unstable();
+                    accts.dedup();
+                    let key = match party_dim {
+                        Some(p) => (1u8, p, 0u128, scale),
+                        None => {
+                            let a0 = accts.first().copied().unwrap_or(0);
+                            let a1 = accts.last().copied().unwrap_or(0);
+                            (0u8, a0, a1, scale)
+                        }
+                    };
+                    by_key.entry(key).or_default().push((
+                        e.entry.proposal.effective_date,
+                        total_debit,
+                        e.vid,
+                    ));
+                }
             }
         }
         let mut out = Vec::new();
@@ -355,6 +357,13 @@ impl Procedure for ThresholdSplitting {
                     let mut vids: Vec<_> = list[i..j].iter().map(|item| item.2).collect();
                     vids.sort_unstable();
                     vids.dedup();
+                    let total_vids = vids.len();
+                    let cited = if total_vids > MAX_CITES {
+                        format!(" (the first {MAX_CITES} by entry id cited)")
+                    } else {
+                        String::new()
+                    };
+                    vids.truncate(MAX_CITES);
                     out.push(finding(
                         Self::ID,
                         Severity::High,
@@ -366,8 +375,7 @@ impl Procedure for ThresholdSplitting {
                         },
                         vids.iter().copied().map(Cite::Entry).collect(),
                         format!(
-                            "{} sub-threshold postings in [{floor}, {threshold}) within {window_days} day(s) sum to {sum} (>= threshold {threshold}; 31 CFR 1010.311 CTR / threshold rule)",
-                            vids.len()
+                            "{total_vids} sub-threshold postings in [{floor}, {threshold}) within {window_days} day(s) sum to {sum} (>= threshold {threshold}; 31 CFR 1010.311 CTR / threshold rule){cited}",
                         ),
                     ));
                     i = j;

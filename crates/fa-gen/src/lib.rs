@@ -106,18 +106,18 @@ impl DeterministicRng {
             };
             let tail = i128::from(self.below(pow10 as u64));
             let mut cents = i128::from(leading_digit) * pow10 + tail;
+            // Keep leading digit intact after adjustment and stay well below the
+            // $8,000.00 structuring floor (800_000 cents) so clean baseline flows
+            // never accidentally form a sub-threshold structuring chain.
+            if cents >= 750_000 {
+                cents = i128::from(leading_digit) * 10_000 + i128::from(self.below(9_800)) + 13;
+            }
             // Ensure never a multiple of 100_000 ($1,000.00) or 100 ($1.00 round) so
             // jet.round_amounts never triggers on clean baseline entries.
             if cents % 100 == 0 {
                 cents += 1 + i128::from(self.below(97));
             }
-            // Keep leading digit intact after adjustment and stay well below the
-            // $8,000.00 structuring floor (800_000 cents) so clean baseline flows
-            // never accidentally form a sub-threshold structuring chain.
-            if cents >= 750_000 {
-                cents = i128::from(leading_digit) * 10_000 + i128::from(self.below(9_900)) + 13;
-            }
-            if cents % 100_000 != 0 && used.insert(cents) {
+            if cents % 100 != 0 && cents % 100_000 != 0 && used.insert(cents) {
                 return cents;
             }
         }
@@ -722,6 +722,7 @@ pub fn oid_hex(oid: Oid) -> String {
 }
 
 fn escape_json(s: &str) -> String {
+    use core::fmt::Write;
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -730,6 +731,9 @@ fn escape_json(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(&mut out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
@@ -1842,5 +1846,21 @@ mod tests {
                 "{scenario}"
             );
         }
+    }
+
+    #[test]
+    fn benford_cents_never_emits_round_dollars_and_preserves_leading_digit() {
+        let mut rng = DeterministicRng::new(1, 99, 1);
+        let mut used = BTreeSet::new();
+        for digit in 1u8..=9 {
+            for _ in 0..200 {
+                let cents = rng.benford_cents(digit, &mut used);
+                assert_ne!(cents % 100, 0, "round dollar leaked for digit {digit}: {cents}");
+                assert!(cents < 750_000, "exceeded structuring floor: {cents}");
+                let first = cents.to_string().as_bytes()[0] - b'0';
+                assert_eq!(first, digit, "leading digit drifted for {cents}");
+            }
+        }
+        assert_eq!(escape_json("a\x00\x08\x1fb"), r"a\u0000\u0008\u001fb");
     }
 }

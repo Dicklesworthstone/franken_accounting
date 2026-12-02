@@ -2645,12 +2645,13 @@ fn statement_chart_additions<V: Vfs + Clone>(
                 continue;
             }
             Some(ControlPayload::SchemaChange {
-                kind: 12 | 14..=22, ..
+                kind: 12 | 14..=22 | fa_journal::dimension::SCHEMA_CHANGE_DIMENSION_CONSTRAINT,
+                ..
             }) => {
                 // Closing and FX routes, native subledger designations,
-                // account roles, dimension values, requirements and closes,
-                // Canon rule versions, lot policies and asset schedules
-                // change no account membership. Validate the
+                // account roles, dimension values, requirements, closes and
+                // constraints, Canon rule versions, lot policies and asset
+                // schedules change no account membership. Validate the
                 // complete canonical chart history before treating one as an
                 // unrelated control; a malformed control is not skippable.
                 fa_journal::chart::read_at(db, book, journal.through_seq)?;
@@ -3493,11 +3494,18 @@ pub(crate) fn open_item_selected(
             )
             .into());
         }
-        original = entries.get(&supersession.target.vid).ok_or_else(|| {
+        let target = entries.get(&supersession.target.vid).ok_or_else(|| {
             fa_journal::KernelError::Corrupt(
                 "open-item status reversal target is absent from the journal".into(),
             )
         })?;
+        if target.entry_digest != supersession.target.entry_digest {
+            return Err(fa_journal::KernelError::Corrupt(
+                "open-item status reversal target digest differs from its lineage".into(),
+            )
+            .into());
+        }
+        original = target;
     }
     Ok(carries_open_items(original)
         && account.is_none_or(|account| {
@@ -4793,6 +4801,14 @@ mod tests {
         first.proposal.supersession[0].target.vid = VId(11);
         let entries = BTreeMap::from([(VId(11), first.clone())]);
         assert!(open_item_selected(&first, &entries, None).is_err());
+
+        let mut wrong_digest = reversal(&original, VId(10), 2);
+        wrong_digest.proposal.supersession[0].target.entry_digest[0] ^= 1;
+        let entries = BTreeMap::from([(VId(10), original)]);
+        assert!(
+            open_item_selected(&wrong_digest, &entries, None).is_err(),
+            "a reversal pointing at a mismatched target digest must fail closed"
+        );
     }
 
     #[test]

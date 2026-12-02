@@ -394,6 +394,17 @@ fn verify_mirrors<V: Vfs + Clone>(
     Ok(())
 }
 
+pub(super) fn missing_draft(name: &str) -> Refusal {
+    Refusal::new(
+        code::DRAFT_UNKNOWN,
+        exit::REFUSAL,
+        format!("draft `{name}` has no Open record at the selected rehearsal prefix"),
+        "plan §15.2 (draft rehearsal uses a retained native prefix)",
+        "select a retained prefix containing the draft's Open record",
+    )
+    .at("draft", name)
+}
+
 pub(super) fn capture<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &PurposeContexts,
@@ -434,7 +445,7 @@ pub(super) fn capture<V: Vfs + Clone>(
         {
             return Err(corrupt("DraftSet history has no original Open entry"));
         }
-        return Ok(Err(unknown(&request.name)));
+        return Ok(Err(missing_draft(&request.name)));
     };
     let [(tag, body_bytes)] = first.entry.proposal.extensions.as_slice() else {
         return Err(corrupt("the first draft control has no sole Open body"));
@@ -555,7 +566,7 @@ pub(super) fn capture<V: Vfs + Clone>(
     }
     let state = state.ok_or_else(|| corrupt("draft has no Open lifecycle"))?;
     if state != DraftState::Open {
-        return Ok(Err(not_open(&body, state)));
+        return Ok(Err(not_open(&body, state, None)));
     }
     if intents.is_empty() {
         return Ok(Err(usage(
@@ -701,7 +712,7 @@ async fn apply_reviewed_draft(
         staged.abort();
         return Ok(Err(refusal));
     }
-    if let Err(refusal) = witness_open(staged.txn(), target, book, &view.body.name)? {
+    if let Err(refusal) = witness_open(staged.txn(), target, book, None, &view.body.name)? {
         staged.abort();
         return Ok(Err(refusal));
     }

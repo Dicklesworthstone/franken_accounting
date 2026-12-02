@@ -642,3 +642,74 @@ fn summary_amount_arithmetic_checks_overflow_and_keeps_every_output_field_bound(
     changed.source.known_at = CommitSeq(changed.source.known_at.0 + 1);
     assert_ne!(changed.canonical_bytes().unwrap(), original);
 }
+
+#[test]
+fn promoted_summary_excluded_from_leaf_only_selection_is_reported_as_uncovered() {
+    let mut h = Harness::new();
+    h.pair("before-promotion", "2026-03-10", "bank", "capital", h.usd, 100);
+    let cx = h.cx();
+    let schema = fa_journal::Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap();
+    h.runtime
+        .block_on(h.book.promote_to_summary(
+            &cx,
+            "bank",
+            day("2026-03-15"),
+            PRINCIPAL,
+            day("2026-03-15"),
+            b"promote-bank",
+            &schema,
+        ))
+        .unwrap()
+        .unwrap();
+    h.runtime
+        .block_on(h.book.install_chart(
+            &cx,
+            &[account("bank-operating", Some("bank"), true, false)],
+            PRINCIPAL,
+            day("2026-03-15"),
+            b"add-bank-child",
+            &schema,
+        ))
+        .unwrap()
+        .unwrap();
+
+    // Selecting all top-level roots covers the promoted summary and its historical balance.
+    let all = h.report(SummaryScope::AllRoots, march(), None);
+    assert!(all.is_complete_and_balanced());
+    assert!(all.uncovered_leaves.is_empty());
+    assert_eq!(columns(group(&all, "assets"), h.usd), [100, 0, 0, 0]);
+
+    // Selecting only every current leaf omits promoted `bank` and its historical $100 debit;
+    // the summary must not claim completeness while dropping a historically posted account.
+    let leaf_only = h.report(
+        selected(&[
+            "bank-operating",
+            "receivable",
+            "capital",
+            "assets-but-unrelated",
+        ]),
+        march(),
+        None,
+    );
+    assert!(!leaf_only.is_complete());
+    assert!(!leaf_only.is_complete_and_balanced());
+    assert_eq!(
+        leaf_only
+            .uncovered_leaves
+            .iter()
+            .map(|a| a.code.as_str())
+            .collect::<Vec<_>>(),
+        vec!["bank"]
+    );
+    assert_eq!(leaf_only.unit_totals[&h.usd.0], (0, 100));
+
+    // Selecting promoted `bank` directly covers both `bank`'s historical postings and its child leaf.
+    let with_promoted = h.report(
+        selected(&["bank", "receivable", "capital", "assets-but-unrelated"]),
+        march(),
+        None,
+    );
+    assert!(with_promoted.is_complete_and_balanced());
+    assert!(with_promoted.uncovered_leaves.is_empty());
+    assert_eq!(columns(group(&with_promoted, "bank"), h.usd), [100, 0, 0, 0]);
+}

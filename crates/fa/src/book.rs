@@ -2151,6 +2151,36 @@ impl Book {
         )))
     }
 
+    /// Retire the current signing key of the capability holder.
+    pub fn retire_principal_key(
+        &mut self,
+        capability: fa_journal::Capability,
+        key: &fa_notary::SigningKey,
+        effective_date: DateDay,
+        idempotency_key: &[u8],
+        description: &str,
+    ) -> Outcome<fa_journal::principal_key::KeyControlRecorded> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.retire_principal_key(
+            &purposes, capability, key, effective_date, idempotency_key, description,
+        )))
+    }
+
+    /// Publish a retirement already signed by the capability holder's key.
+    pub fn retire_principal_key_detached(
+        &mut self,
+        capability: fa_journal::Capability,
+        retirement: fa_policy::principal_key::PrincipalKeyRetirement,
+        effective_date: DateDay,
+        idempotency_key: &[u8],
+        description: &str,
+    ) -> Outcome<fa_journal::principal_key::KeyControlRecorded> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.retire_principal_key_detached(
+            &purposes, capability, retirement, effective_date, idempotency_key, description,
+        )))
+    }
+
     /// `principal`'s signing-key chain as the journal records it.
     /// Admits whole-book `Read` or `principal`'s own current `Approve`
     /// (`PolicyControl`) authority for key registration.
@@ -2159,35 +2189,8 @@ impl Book {
         capability: &fa_policy::Capability,
         principal: VId,
     ) -> Outcome<Vec<fa_journal::KeyGeneration>> {
-        let purposes = match self.admit_whole_book_read(&self.root, capability)? {
-            Ok(scope) => scope.purposes,
-            Err(read_refusal) => {
-                if principal == capability.holder()
-                    && fa_policy::admit_class(
-                        capability,
-                        &fa_policy::Intent {
-                            principal,
-                            trunk: true,
-                            op: fa_policy::Op::Approve,
-                            book: self.context().book_id,
-                            legs: &[],
-                        },
-                        fa_model::EntryClass::POLICY_CONTROL,
-                    )
-                    .is_ok()
-                {
-                    match self.admit_current(capability)? {
-                        Ok(()) => self.purposes(),
-                        Err(refusal) => return Ok(Err(refusal)),
-                    }
-                } else {
-                    return Ok(Err(read_refusal));
-                }
-            }
-        };
-        Ok(Ok(
-            with_store!(&self.store, core => core.principal_keys(&purposes, principal))?,
-        ))
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.principal_keys(&purposes, capability, principal))
     }
 
     /// Revoke a capability by its commitment under `capability` (plan §14.2):

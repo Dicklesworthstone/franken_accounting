@@ -72,6 +72,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 Some(at),
                 definition.excluded_classes(),
             )?;
+            let mut unit_codes: BTreeMap<String, fa_money::UnitId> = BTreeMap::new();
             let mut balances = BTreeMap::new();
             for row in activity.rows {
                 // Pending columns are separate from posted activity. A
@@ -85,17 +86,35 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 {
                     continue;
                 }
-                let unit = book
-                    .units
-                    .get(fa_money::UnitId(row.unit_id))
-                    .ok_or_else(|| {
-                        KernelError::Corrupt("XBRL activity names an unregistered unit".into())
-                    })?;
+                let unit_id = fa_money::UnitId(row.unit_id);
+                let unit = book.units.get(unit_id).ok_or_else(|| {
+                    KernelError::Corrupt("XBRL activity names an unregistered unit".into())
+                })?;
+                if let Some(&seen_id) = unit_codes.get(&unit.code)
+                    && seen_id != unit_id
+                {
+                    return Ok(Err(fa_journal::Refusal::new(
+                        fa_journal::refusal::code::STRUCTURE,
+                        fa_journal::exit::USAGE,
+                        format!(
+                            "XBRL activity export cannot merge distinct units ({seen_id:?} and {unit_id:?}) that share unit code `{}`",
+                            unit.code
+                        ),
+                        "plan §6.1 / §15.9 (exact unit identity in interop exports)",
+                        "export a prefix or book whose active income accounts do not mix distinct versions of the same unit code",
+                    )));
+                }
+                unit_codes.insert(unit.code.clone(), unit_id);
                 let net = row
                     .debits
                     .checked_sub(row.credits)
                     .ok_or(fa_registers::RegisterError::Overflow)?;
-                balances.insert((row.code, unit.code.clone()), net);
+                if balances.insert((row.code, unit.code.clone()), net).is_some() {
+                    return Err(KernelError::Corrupt(
+                        "duplicate (account, unit) row in XBRL activity fold".into(),
+                    )
+                    .into());
+                }
             }
             Ok(Ok(fa_formats::xbrl::XbrlReportInputs {
                 equity: fa_formats::xbrl::XbrlEquityAttribution {
@@ -118,7 +137,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     ) -> Result<FormatJournal, BookError> {
         self.query(cx, |db, book| {
             let seq = fa_registers::resolve_known_at(db, known_at)?;
-            let spec = fa_journal::genesis::read_book_spec(db)?
+            let spec = fa_journal::genesis::read_book_spec_at(db, seq)?
                 .ok_or_else(|| KernelError::Corrupt("the book has no genesis spec".into()))?;
             let unit = |id| {
                 book.units.get(id).ok_or_else(|| {
@@ -219,39 +238,14 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 });
             }
             // The trial balance the exported legs fold to, per account and
-            // unit, in exact checked arithmetic.
-            let mut folded: BTreeMap<(String, String), (i128, fa_money::UnitId, u8)> =
-                BTreeMap::new();
-            for leg in entries.iter().flat_map(|e| &e.legs) {
-                let cell = folded
-                    .entry((leg.account_code.clone(), leg.unit_code.clone()))
-                    .or_insert((0, leg.amount.unit, leg.unit_scale));
-                let moved = match leg.side {
-                    Side::Debit => cell.0.checked_add(leg.amount.mantissa),
-                    Side::Credit => cell.0.checked_sub(leg.amount.mantissa),
-                };
-                cell.0 = moved.ok_or_else(|| {
-                    KernelError::Corrupt("an exported balance exceeds the exact fold range".into())
-                })?;
-            }
-            let mut assertions = Vec::with_capacity(folded.len());
-            for ((account_code, unit_code), (balance, unit, unit_scale)) in folded {
-                let magnitude = balance.checked_abs().ok_or_else(|| {
-                    KernelError::Corrupt("an exported balance exceeds the exact fold range".into())
-                })?;
-                assertions.push(FormatAssertion {
-                    account_code,
-                    as_of: effective_through,
-                    side: if balance < 0 {
-                        Side::Credit
-                    } else {
-                        Side::Debit
-                    },
-                    amount: Amount::new(unit, magnitude),
-                    unit_code,
-                    unit_scale,
-                });
-            }
+            // unit, in exact checked arithmetic. Flat unit codes cannot carry
+            // two distinct versioned UnitIds simultaneously without mixing
+            // scales or silently merging balances, so refuse any collision.
+            let assertions = fold_format_assertions(
+                &entries,
+                effective_through,
+                (&base.code, spec.base_unit, base.scale),
+            )?;
             FormatJournal::new(
                 &spec.name,
                 &base.code,
@@ -264,5 +258,139 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             )
             .map_err(|e| KernelError::Corrupt(format!("interop journal: {e}")).into())
         })
+    }
+}
+
+fn fold_format_assertions(
+    entries: &[FormatEntry],
+    effective_through: DateDay,
+    base_unit: (&str, fa_money::UnitId, u8),
+) -> Result<Vec<FormatAssertion>, BookError> {
+    let mut unit_codes: BTreeMap<String, (fa_money::UnitId, u8)> = BTreeMap::new();
+    unit_codes.insert(base_unit.0.to_string(), (base_unit.1, base_unit.2));
+    let mut folded: BTreeMap<(String, String), (i128, fa_money::UnitId, u8)> = BTreeMap::new();
+    for leg in entries.iter().flat_map(|e| &e.legs) {
+        if let Some(&(seen_id, seen_scale)) = unit_codes.get(&leg.unit_code) {
+            if seen_id != leg.amount.unit || seen_scale != leg.unit_scale {
+                return Err(BookError::Registers(
+                    fa_registers::RegisterError::InvalidSelection(format!(
+                        "interop export cannot merge distinct units ({seen_id:?} scale {seen_scale} and {:?} scale {}) that share unit code `{}`",
+                        leg.amount.unit, leg.unit_scale, leg.unit_code
+                    )),
+                ));
+            }
+        } else {
+            unit_codes.insert(leg.unit_code.clone(), (leg.amount.unit, leg.unit_scale));
+        }
+        let cell = folded
+            .entry((leg.account_code.clone(), leg.unit_code.clone()))
+            .or_insert((0, leg.amount.unit, leg.unit_scale));
+        let moved = match leg.side {
+            Side::Debit => cell.0.checked_add(leg.amount.mantissa),
+            Side::Credit => cell.0.checked_sub(leg.amount.mantissa),
+        };
+        cell.0 = moved.ok_or_else(|| {
+            KernelError::Corrupt("an exported balance exceeds the exact fold range".into())
+        })?;
+    }
+    let mut assertions = Vec::with_capacity(folded.len());
+    for ((account_code, unit_code), (balance, unit, unit_scale)) in folded {
+        let magnitude = balance.checked_abs().ok_or_else(|| {
+            KernelError::Corrupt("an exported balance exceeds the exact fold range".into())
+        })?;
+        assertions.push(FormatAssertion {
+            account_code,
+            as_of: effective_through,
+            side: if balance < 0 {
+                Side::Credit
+            } else {
+                Side::Debit
+            },
+            amount: Amount::new(unit, magnitude),
+            unit_code,
+            unit_scale,
+        });
+    }
+    Ok(assertions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_entry(unit_id: fa_money::UnitId, scale: u8, mantissa: i128) -> FormatEntry {
+        FormatEntry {
+            entry_id: "00000000000000000000000000000001".into(),
+            effective_date: DateDay::from_ymd(2026, 3, 15).unwrap(),
+            recorded_seq: 1,
+            class: EntryClass::ORIGINAL,
+            description: "sample".into(),
+            migrated_from: None,
+            legs: vec![
+                FormatLeg {
+                    account_code: "1000".into(),
+                    side: Side::Debit,
+                    amount: Amount::new(unit_id, mantissa),
+                    unit_code: "USD".into(),
+                    unit_scale: scale,
+                    dimensions: Vec::new(),
+                    memo: None,
+                },
+                FormatLeg {
+                    account_code: "4000".into(),
+                    side: Side::Credit,
+                    amount: Amount::new(unit_id, mantissa),
+                    unit_code: "USD".into(),
+                    unit_scale: scale,
+                    dimensions: Vec::new(),
+                    memo: None,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn fold_format_assertions_refuses_versioned_unit_code_collisions() {
+        let day = DateDay::from_ymd(2026, 3, 31).unwrap();
+        let usd_v0 = fa_money::UnitId(1);
+        let usd_v1 = fa_money::UnitId(99);
+
+        // Positive control: single unit version folds exact assertions.
+        let ok = fold_format_assertions(
+            &[sample_entry(usd_v0, 2, 10_000)],
+            day,
+            ("USD", usd_v0, 2),
+        )
+        .expect("single unit version folds cleanly");
+        assert_eq!(ok.len(), 2);
+        assert_eq!(ok[0].amount, Amount::new(usd_v0, 10_000));
+        assert_eq!(ok[0].unit_scale, 2);
+
+        // Negative control 1: two distinct UnitIds sharing "USD" (scale 2 vs scale 4) refuse.
+        let err = fold_format_assertions(
+            &[
+                sample_entry(usd_v0, 2, 10_000),
+                sample_entry(usd_v1, 4, 1_000_000),
+            ],
+            day,
+            ("USD", usd_v0, 2),
+        )
+        .expect_err("colliding unit versions must not silently add raw mantissas");
+        assert!(
+            err.to_string().contains("share unit code `USD`"),
+            "unexpected error: {err}"
+        );
+
+        // Negative control 2: leg unit colliding with base_unit code also refuses even alone.
+        let err = fold_format_assertions(
+            &[sample_entry(usd_v1, 4, 1_000_000)],
+            day,
+            ("USD", usd_v0, 2),
+        )
+        .expect_err("leg unit version colliding with base unit must refuse");
+        assert!(
+            err.to_string().contains("share unit code `USD`"),
+            "unexpected error: {err}"
+        );
     }
 }

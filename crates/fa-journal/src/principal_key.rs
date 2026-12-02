@@ -21,8 +21,8 @@ use fa_model::{
     ControlPayload, Entry, EntryClass, EntryOrigin, EntryPayload, Erasable, Id128, entry_mirrors,
 };
 use fa_policy::principal_key::{
-    KeyError, MAX_KEY_GENERATIONS, PrincipalKey, SCHEME_ED25519, SignatureVerifier,
-    attestation_message,
+    KeyError, MAX_KEY_GENERATIONS, PrincipalKey, PrincipalKeyRetirement, SCHEME_ED25519,
+    SignatureVerifier, attestation_message,
 };
 use fa_policy::{Approval, Capability, Intent, Op, PrincipalSignature, PrincipalSigner};
 use fa_time::DateDay;
@@ -37,6 +37,8 @@ use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
 /// `SchemaChange.kind` of a principal-key generation (kinds 1–23 are
 /// taken).
 pub const SCHEMA_CHANGE_PRINCIPAL_KEY: u16 = 24;
+/// `SchemaChange.kind` of a signed retirement of an active generation.
+pub const SCHEMA_CHANGE_PRINCIPAL_KEY_RETIREMENT: u16 = 27;
 
 const CITE: &str = "plan §14.5 (non-repudiation) and Appendix A TrustAnchorSet (bead fa-kae)";
 
@@ -44,8 +46,23 @@ const CITE: &str = "plan §14.5 (non-repudiation) and Appendix A TrustAnchorSet 
 /// u32 generation)`: one record per generation, found by a point read.
 #[must_use]
 pub fn principal_key_vid(book: Id128, principal: VId, generation: u32) -> VId {
+    key_slot(b"fa:vid:principal-key:v1", book, principal, generation)
+}
+
+/// The immutable retirement slot separately witnesses the end of a generation.
+#[must_use]
+pub fn principal_key_retirement_vid(book: Id128, principal: VId, generation: u32) -> VId {
+    key_slot(
+        b"fa:vid:principal-key-retirement:v1",
+        book,
+        principal,
+        generation,
+    )
+}
+
+fn key_slot(domain: &[u8], book: Id128, principal: VId, generation: u32) -> VId {
     let mut h = Hasher::new();
-    h.update(b"fa:vid:principal-key:v1");
+    h.update(domain);
     h.update(&book.0);
     h.update(&principal.0.to_le_bytes());
     h.update(&generation.to_le_bytes());
@@ -92,6 +109,59 @@ pub fn key_of(proposal: &EntryPayload) -> Option<PrincipalKey> {
         }
         _ => None,
     }
+}
+
+pub(crate) fn retirement_of(proposal: &EntryPayload) -> Option<PrincipalKeyRetirement> {
+    match &proposal.control {
+        Some(ControlPayload::SchemaChange {
+            kind: SCHEMA_CHANGE_PRINCIPAL_KEY_RETIREMENT,
+            canonical_bytes,
+        }) if proposal.class == EntryClass::POLICY_CONTROL => {
+            PrincipalKeyRetirement::decode(canonical_bytes).ok()
+        }
+        _ => None,
+    }
+}
+
+/// The generation's retirement, authenticated by its immutable journal
+/// record and atomic outcome. Transaction callers witness the exact slot,
+/// including its absence, so signing and retirement cannot race past it.
+pub(crate) fn retirement_at<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    generation: &KeyGeneration,
+    read: impl FnOnce(VId) -> Result<Option<VertexRow>, KernelError>,
+) -> Result<Option<CommitSeq>, KernelError> {
+    let key = &generation.key;
+    let vid = principal_key_retirement_vid(key.book_id, key.principal, key.generation);
+    let Some(row) = read(vid)? else {
+        return Ok(None);
+    };
+    if row.labels != [label::ENTRY]
+        || !crate::entry_storage::has_class_mirror(&row, EntryClass::POLICY_CONTROL)
+    {
+        return Err(corrupt(format!(
+            "principal key retirement slot {:032x} does not hold a PolicyControl entry",
+            vid.0
+        )));
+    }
+    let (entry, seq) = crate::post::entry_of(&row)?;
+    let authentic_target = retirement_of(&entry.proposal).is_some_and(|retirement| {
+        retirement.book_id == key.book_id
+            && retirement.principal == key.principal
+            && retirement.generation == key.generation
+            && retirement.key_id == key.key_id()
+    });
+    if !authentic_target
+        || seq <= generation.recorded_at
+        || row.props != entry_mirrors(&entry)?
+        || !crate::outcome::verify_principal_key_recorded(db, &row, &entry)?
+    {
+        return Err(corrupt(format!(
+            "principal key retirement {:032x} is not the authentic retirement of generation {}",
+            vid.0, key.generation
+        )));
+    }
+    Ok(Some(seq))
 }
 
 fn corrupt(what: String) -> KernelError {
@@ -157,6 +227,23 @@ pub fn read_principal_keys<V: asupersync::fs::Vfs + Clone>(
     chain(db, book, principal, |vid| Ok(db.vertex(vid)?))
 }
 
+/// Look up the approval signing key after admitting the caller's authority.
+/// An unkeyed principal has no generation. A retired generation produces a
+/// refusal, so a caller cannot prepare a new signature against it.
+pub fn active_approval_signing_key<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    principal: VId,
+) -> Outcome<Option<KeyGeneration>> {
+    let current = read_principal_keys(db, book, principal)?.pop();
+    if let Some(key) = &current
+        && retirement_at(db, key, |vid| Ok(db.vertex(vid)?))?.is_some()
+    {
+        return Ok(Err(key_refusal(&KeyError::Retired, true)));
+    }
+    Ok(Ok(current))
+}
+
 /// The signature `principal`'s attestation of `signed_digest` carries,
 /// with its key chain read through `read` (the attestation transaction's
 /// point reads, so a concurrent rotation conflicts):
@@ -171,10 +258,18 @@ pub(crate) fn attestation_signature<V: asupersync::fs::Vfs + Clone>(
     principal: VId,
     signed_digest: &[u8; 32],
     signer: Option<&dyn PrincipalSigner>,
-    read: impl FnMut(VId) -> Result<Option<VertexRow>, KernelError>,
+    mut read: impl FnMut(VId) -> Result<Option<VertexRow>, KernelError>,
 ) -> Result<Result<Option<PrincipalSignature>, Refusal>, KernelError> {
-    let chain = chain(db, book, principal, read)?;
+    let chain = chain(db, book, principal, &mut read)?;
     let refuse = |why: String| Ok(Err(attestation_refusal(why)));
+    if let Some(current) = chain.last()
+        && retirement_at(db, current, &mut read)?.is_some()
+    {
+        return Ok(Err(retired_refusal(
+            code::ATTESTATION_SIGNATURE,
+            exit::SAFETY,
+        )));
+    }
     match (chain.last(), signer) {
         (None, None) => Ok(Ok(None)),
         (None, Some(_)) => refuse(
@@ -222,6 +317,13 @@ fn hex(bytes: &[u8]) -> String {
 
 /// The refusal for a key or signature `error` under `code`.
 pub(crate) fn key_refusal(error: &KeyError, signature: bool) -> Refusal {
+    if matches!(error, KeyError::Retired) {
+        return if signature {
+            retired_refusal(code::APPROVAL_SIGNATURE, exit::SAFETY)
+        } else {
+            retired_refusal(code::PRINCIPAL_KEY, exit::USAGE)
+        };
+    }
     if signature {
         Refusal::new(
             code::APPROVAL_SIGNATURE,
@@ -241,6 +343,16 @@ pub(crate) fn key_refusal(error: &KeyError, signature: bool) -> Refusal {
     }
 }
 
+fn retired_refusal(code: &'static str, exit: u8) -> Refusal {
+    Refusal::new(
+        code,
+        exit,
+        KeyError::Retired.to_string(),
+        CITE,
+        "use an active authorized principal; a retired chain cannot be extended by ordinary rotation",
+    )
+}
+
 /// Register one generation of a principal's key chain.
 #[derive(Clone, Debug)]
 pub struct PrincipalKeyRequest {
@@ -255,12 +367,40 @@ pub struct PrincipalKeyRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KeyRegistered {
+pub struct KeyControlRecorded {
     pub control_entry: VId,
     pub generation: u32,
     pub key_id: [u8; 32],
     pub recorded_at: CommitSeq,
     pub already_recorded: bool,
+}
+
+pub type KeyRegistered = KeyControlRecorded;
+
+/// Retire the active key generation with a signature from that key.
+#[derive(Clone, Debug)]
+pub struct PrincipalKeyRetirementRequest {
+    pub capability: Capability,
+    pub retirement: PrincipalKeyRetirement,
+    pub effective_date: DateDay,
+    pub idempotency_key: Vec<u8>,
+    pub description: Erasable<String>,
+    pub verifier: &'static dyn SignatureVerifier,
+}
+
+#[derive(Clone, Copy)]
+enum SignedKeyChange<'a> {
+    Register(&'a PrincipalKey),
+    Retire(&'a PrincipalKeyRetirement),
+}
+
+struct KeyWrite<'a> {
+    capability: Capability,
+    change: SignedKeyChange<'a>,
+    effective_date: DateDay,
+    idempotency_key: Vec<u8>,
+    description: Erasable<String>,
+    verifier: &'static dyn SignatureVerifier,
 }
 
 /// Journal the next generation of the capability holder's key chain (plan
@@ -276,7 +416,69 @@ pub async fn register_principal_key<V: asupersync::fs::Vfs + Clone>(
     book: &BookContext,
     req: PrincipalKeyRequest,
 ) -> Outcome<KeyRegistered> {
-    let principal = req.key.principal;
+    write_key_control(
+        db,
+        ctx,
+        book,
+        KeyWrite {
+            capability: req.capability,
+            change: SignedKeyChange::Register(&req.key),
+            effective_date: req.effective_date,
+            idempotency_key: req.idempotency_key,
+            description: req.description,
+            verifier: req.verifier,
+        },
+    )
+    .await
+}
+
+/// End a generation with one immutable PolicyControl and its outcome claim.
+/// The caller's authority, active generation, retirement slot and unused
+/// outcome are witnessed in the same transaction as the write.
+pub async fn retire_principal_key<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    req: PrincipalKeyRetirementRequest,
+) -> Outcome<KeyControlRecorded> {
+    write_key_control(
+        db,
+        ctx,
+        book,
+        KeyWrite {
+            capability: req.capability,
+            change: SignedKeyChange::Retire(&req.retirement),
+            effective_date: req.effective_date,
+            idempotency_key: req.idempotency_key,
+            description: req.description,
+            verifier: req.verifier,
+        },
+    )
+    .await
+}
+
+async fn write_key_control<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    req: KeyWrite<'_>,
+) -> Outcome<KeyControlRecorded> {
+    let (target_book, principal, generation, key_id, kind) = match req.change {
+        SignedKeyChange::Register(key) => (
+            key.book_id,
+            key.principal,
+            key.generation,
+            key.key_id(),
+            SCHEMA_CHANGE_PRINCIPAL_KEY,
+        ),
+        SignedKeyChange::Retire(retirement) => (
+            retirement.book_id,
+            retirement.principal,
+            retirement.generation,
+            retirement.key_id,
+            SCHEMA_CHANGE_PRINCIPAL_KEY_RETIREMENT,
+        ),
+    };
     if let Err(d) = fa_policy::admit_class(
         &req.capability,
         &Intent {
@@ -293,16 +495,21 @@ pub async fn register_principal_key<V: asupersync::fs::Vfs + Clone>(
     if let Err(r) = crate::policy::current_at(db, book, &req.capability)? {
         return Ok(Err(r));
     }
-    if req.key.book_id != book.book_id {
+    let is_retirement = kind == SCHEMA_CHANGE_PRINCIPAL_KEY_RETIREMENT;
+    if target_book != book.book_id {
         return Ok(Err(Refusal::new(
             code::PRINCIPAL_KEY,
             exit::USAGE,
-            "the key's registration statement names another book",
+            "the signed key-control statement names another book",
             CITE,
-            "register the key in the book it was made for",
+            "apply the key control in the book it was signed for",
         )));
     }
-    let key_id = req.key.key_id();
+    let canonical_bytes = match req.change {
+        SignedKeyChange::Register(key) => key.canonical_bytes(),
+        SignedKeyChange::Retire(retirement) => retirement.canonical_bytes(),
+    }
+    .map_err(|e| KernelError::Model(e.into()))?;
     let proposal = EntryPayload {
         schema_minor: fa_model::entry::EXTENSIONS_MINOR,
         book_id: book.book_id,
@@ -314,11 +521,8 @@ pub async fn register_principal_key<V: asupersync::fs::Vfs + Clone>(
         effective_period: None,
         legs: Vec::new(),
         control: Some(ControlPayload::SchemaChange {
-            kind: SCHEMA_CHANGE_PRINCIPAL_KEY,
-            canonical_bytes: req
-                .key
-                .canonical_bytes()
-                .map_err(|e| KernelError::Model(e.into()))?,
+            kind,
+            canonical_bytes,
         }),
         unit_totals: Vec::new(),
         base_totals: None,
@@ -340,13 +544,24 @@ pub async fn register_principal_key<V: asupersync::fs::Vfs + Clone>(
         return Ok(Err(Refusal::new(
             code::STRUCTURE,
             exit::USAGE,
-            "the key registration is not a valid PolicyControl entry (a non-empty idempotency key is required)",
+            "the key control is not a valid PolicyControl entry (a non-empty idempotency key is required)",
             CITE,
             "supply a non-empty --key",
         )));
     }
-    let vid = principal_key_vid(book.book_id, principal, req.key.generation);
+    let vid = if is_retirement {
+        principal_key_retirement_vid(book.book_id, principal, generation)
+    } else {
+        principal_key_vid(book.book_id, principal, generation)
+    };
     let entry = proposal.seal(Vec::new(), None)?;
+    let receipt = |recorded_at, already_recorded| KeyControlRecorded {
+        control_entry: vid,
+        generation,
+        key_id,
+        recorded_at,
+        already_recorded,
+    };
     if let Err(r) = crate::scratch::ensure_history(db, ctx).await? {
         return Ok(Err(r));
     }
@@ -362,26 +577,42 @@ pub async fn register_principal_key<V: asupersync::fs::Vfs + Clone>(
     }
     if let Some(row) = txn.vertex(db, vid)? {
         txn.abort();
-        return Ok(
-            recorded(db, book, &row, &entry)?.map(|recorded_at| KeyRegistered {
-                control_entry: vid,
-                generation: req.key.generation,
-                key_id,
-                recorded_at,
-                already_recorded: true,
-            }),
-        );
+        return Ok(recorded(db, book, &row, &entry)?.map(|seq| receipt(seq, true)));
     }
     let current = chain(db, book, principal, |v| Ok(txn.vertex(db, v)?))?;
-    let generations = u32::try_from(current.len())
-        .map_err(|_| corrupt("a principal key chain beyond u32".into()))?;
-    if let Err(error) = req.key.check(
-        generations,
-        current.last().map(|g| &g.key.public_key),
-        req.verifier,
-    ) {
+    if let Some(generation) = current.last()
+        && retirement_at(db, generation, |vid| Ok(txn.vertex(db, vid)?))?.is_some()
+    {
         txn.abort();
-        return Ok(Err(key_refusal(&error, false)));
+        return Ok(Err(key_refusal(&KeyError::Retired, false)));
+    }
+    let verified = match req.change {
+        SignedKeyChange::Register(key) => {
+            let generations = u32::try_from(current.len())
+                .map_err(|_| corrupt("a principal key chain beyond u32".into()))?;
+            key.check(
+                generations,
+                current.last().map(|g| &g.key.public_key),
+                req.verifier,
+            )
+        }
+        SignedKeyChange::Retire(retirement) => {
+            let Some(active) = current.last() else {
+                txn.abort();
+                return Ok(Err(retirement_refusal(
+                    "the principal has no active key to retire",
+                )));
+            };
+            retirement.check(&active.key, req.verifier)
+        }
+    };
+    if let Err(error) = verified {
+        txn.abort();
+        return Ok(Err(if is_retirement {
+            retirement_refusal(error.to_string())
+        } else {
+            key_refusal(&error, false)
+        }));
     }
     if let Err(r) = crate::outcome::require_unused_legacy_key(
         &txn,
@@ -397,45 +628,38 @@ pub async fn register_principal_key<V: asupersync::fs::Vfs + Clone>(
     crate::outcome::stage_principal_key_control(&mut batch, &entry, vid)?;
     txn.write(db, batch)?;
     match txn.commit(db, &ctx.commit()).await {
-        Ok(seq) => Ok(Ok(KeyRegistered {
-            control_entry: vid,
-            generation: req.key.generation,
-            key_id,
-            recorded_at: seq,
-            already_recorded: false,
-        })),
+        Ok(seq) => Ok(Ok(receipt(seq, false))),
         Err(WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { detail, .. })) => {
             Ok(Err(Refusal::new(
                 code::CONFLICT,
                 exit::CONFLICT,
-                format!(
-                    "a concurrent commit invalidated this key registration's witness: {detail}"
-                ),
+                format!("a concurrent commit invalidated the key-control witness: {detail}"),
                 "FG-LAW-FCW-01 (first committer wins)",
-                "retry; if the generation is already registered the retry says so",
+                "retry the signed key control against the new frontier",
             )))
         }
         Err(WriteTxnError::Write(
             fgdb::WriteError::AlreadyLive { .. } | fgdb::WriteError::IdentitySpent { .. },
         )) => match db.vertex(vid)? {
-            Some(row) => Ok(
-                recorded(db, book, &row, &entry)?.map(|recorded_at| KeyRegistered {
-                    control_entry: vid,
-                    generation: req.key.generation,
-                    key_id,
-                    recorded_at,
-                    already_recorded: true,
-                }),
-            ),
+            Some(row) => Ok(recorded(db, book, &row, &entry)?.map(|seq| receipt(seq, true))),
             None => Ok(Err(crate::outcome::key_conflict())),
         },
         Err(e) => Err(e.into()),
     }
 }
 
-/// A retry of the generation already at `row`: the same key, principal and
-/// idempotency key, published with its original claim. A different key at
-/// the same generation is a conflict, never an overwrite.
+fn retirement_refusal(message: impl Into<String>) -> Refusal {
+    Refusal::new(
+        code::PRINCIPAL_KEY,
+        exit::USAGE,
+        message,
+        CITE,
+        "submit a retirement signed by the principal's current key in this book",
+    )
+}
+
+/// The same signed control, principal and idempotency key recover the
+/// original outcome recorded in this slot.
 fn recorded<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
@@ -447,11 +671,11 @@ fn recorded<V: asupersync::fs::Vfs + Clone>(
             code::IDEMPOTENCY_CONFLICT,
             exit::CONFLICT,
             format!(
-                "key generation {:032x} is already registered with different content",
+                "key-control slot {:032x} already holds a different request",
                 row.vid.0
             ),
             CITE,
-            "register the chain's next generation, endorsed by the current key",
+            "retry the original signed request with its original idempotency key",
         )
     };
     if !crate::entry_storage::has_class_mirror(row, EntryClass::POLICY_CONTROL) {
@@ -459,7 +683,7 @@ fn recorded<V: asupersync::fs::Vfs + Clone>(
     }
     let stored = crate::entry_storage::decode_at(db, row, db.frontier()?)?;
     let recorded_at = row.created_at;
-    let same = key_of(&stored.proposal) == key_of(&requested.proposal)
+    let same = stored.proposal.control == requested.proposal.control
         && stored.proposal.book_id == book.book_id
         && stored.proposal.principal_ref == requested.proposal.principal_ref
         && stored.proposal.idempotency_key == requested.proposal.idempotency_key

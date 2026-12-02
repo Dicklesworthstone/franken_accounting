@@ -71,13 +71,14 @@ fn invalid_request(message: impl Into<String>) -> Refusal {
     )
 }
 
-fn preflight(book: Id128, capability: &Capability, chunks: &[u64]) -> Result<(), Refusal> {
-    // Authority before request inspection or any storage observation. Expiry
-    // and revocation are then checked by each existing protected producer.
+fn preflight_authority(book: Id128, capability: &Capability) -> Result<(), Refusal> {
+    // Whole-book read and produce authority precedes expiry/revocation checks,
+    // request inspection, or any storage observation (plan §9.1 / §13.1,
+    // FA-INV-13).
     fa_policy::admit_read(capability, capability.holder(), book)
         .and_then(|()| fa_policy::require(capability, Op::Produce, "exporting cited evidence"))
-        .map_err(|denial| fa_journal::policy::refusal(&denial))?;
-    disclosure::validate_request(chunks).map_err(|error| invalid_request(error.to_string()))
+        .and_then(|()| fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None))
+        .map_err(|denial| fa_journal::policy::refusal(&denial))
 }
 
 fn select_citation(
@@ -157,7 +158,15 @@ impl Book {
         requested_chunks: &[u64],
     ) -> Outcome<EvidenceDisclosureArtifact> {
         let book = self.context().book_id;
-        if let Err(refusal) = preflight(book, capability, requested_chunks) {
+        if let Err(refusal) = preflight_authority(book, capability) {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = self.admit_current(capability)? {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) =
+            disclosure::validate_request(requested_chunks).map_err(|e| invalid_request(e.to_string()))
+        {
             return Ok(Err(refusal));
         }
         let inclusion =
@@ -195,11 +204,21 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         requested_chunks: &[u64],
     ) -> Outcome<EvidenceDisclosureArtifact> {
         let book = self.context().book_id;
-        if let Err(refusal) = preflight(book, capability, requested_chunks) {
+        if let Err(refusal) = preflight_authority(book, capability) {
             return Ok(Err(refusal));
         }
         let query = cx.query();
         query.checkpoint().map_err(BookError::Context)?;
+        if let Err(refusal) = self.query(cx, |db, book_ctx| {
+            Ok(fa_journal::policy::current_at(db, book_ctx, capability)?.map(|_| ()))
+        })? {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = disclosure::validate_request(requested_chunks)
+            .map_err(|e| invalid_request(e.to_string()))
+        {
+            return Ok(Err(refusal));
+        }
         let inclusion =
             match self.export_proof(cx, capability.holder(), capability, proof_request(request))? {
                 Ok(proof) => proof,
@@ -226,5 +245,199 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         let artifact = finish(request, citation, inclusion, disclosed);
         query.checkpoint().map_err(BookError::Context)?;
         artifact
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BookKeys, Entropy};
+    use asupersync::runtime::RuntimeBuilder;
+    use asupersync::Budget;
+    use fa_journal::BookSpec;
+    use fa_model::Oid;
+    use fa_money::UnitRegistry;
+    use fa_time::{DateDay, FiscalCalendar};
+    use fgdb::MemVfs;
+    use fgdb_types::VId;
+    use std::path::Path;
+
+    const PRINCIPAL: VId = VId(7);
+
+    fn cap(ops: &[&str]) -> Capability {
+        Capability::embedded(PRINCIPAL, ops).unwrap()
+    }
+
+    fn dummy_request() -> EvidenceDisclosureRequest {
+        EvidenceDisclosureRequest {
+            state: None,
+            entry: VId(1),
+            expected_entry_digest: [0x11; 32],
+            document: Oid([0x22; 32]),
+            role: 1,
+        }
+    }
+
+    fn spec(book_id: Id128) -> BookSpec {
+        BookSpec {
+            book_id,
+            name: "Evidence disclosure authority".into(),
+            base_unit: UnitRegistry::embedded().unwrap().lookup("USD").unwrap(),
+            calendar: FiscalCalendar::monthly("disclosure", 1, 1).unwrap(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        }
+    }
+
+    #[test]
+    fn scope_expiry_and_revocation_precede_chunk_validation_on_book_and_async_book() {
+        let book_id = Id128([92; 16]);
+        let req = dummy_request();
+
+        // Sync Book path
+        let mut book = Book::create_memory(
+            BookKeys::for_development(92),
+            spec(book_id),
+            Entropy::deterministic(92),
+        )
+        .unwrap();
+        let head = book.head().unwrap();
+        let full = cap(&["read", "produce"]);
+        assert_eq!(
+            book.export_evidence_disclosure(&full, req, &[])
+                .unwrap()
+                .unwrap_err()
+                .code,
+            fa_journal::refusal::code::STRUCTURE,
+            "valid whole-book authority still validates malformed chunk requests"
+        );
+        for scoped in [
+            full.clone().for_accounts(&["1000"]).unwrap(),
+            full.clone().on_branch(Id128([3; 16])).unwrap(),
+        ] {
+            assert_eq!(
+                book.export_evidence_disclosure(&scoped, req, &[])
+                    .unwrap()
+                    .unwrap_err()
+                    .code,
+                fa_journal::refusal::code::CAPABILITY,
+                "whole-book reach refusal precedes malformed chunk requests"
+            );
+        }
+        let expired = full.clone().expiring_at(head);
+        for bad_chunks in [&[][..], &[2, 1][..]] {
+            assert_eq!(
+                book.export_evidence_disclosure(&expired, req, bad_chunks)
+                    .unwrap()
+                    .unwrap_err()
+                    .code,
+                "FA-REF-014",
+                "expiry refusal precedes malformed chunk requests"
+            );
+        }
+        book.revoke_capability(
+            cap(&["issue_capability"]),
+            full.commitment().unwrap(),
+            DateDay::from_ymd(2026, 1, 1).unwrap(),
+            b"revoke-sync-evidence-disclosure",
+            "revoke sync evidence disclosure",
+        )
+        .unwrap()
+        .unwrap();
+        for bad_chunks in [&[][..], &[2, 1][..]] {
+            assert_eq!(
+                book.export_evidence_disclosure(&full, req, bad_chunks)
+                    .unwrap()
+                    .unwrap_err()
+                    .code,
+                "FA-REF-023",
+                "revocation refusal precedes malformed chunk requests"
+            );
+        }
+
+        // AsyncBook path
+        let runtime = RuntimeBuilder::new().build().unwrap();
+        let root = runtime.request_cx_with_budget(Budget::INFINITE);
+        let cx = PurposeContexts::narrow_runtime_root(&root);
+        let vfs = cx.commit().with_restriction(MemVfs::new).unwrap();
+        let mut async_book = runtime
+            .block_on(AsyncBook::create_with_vfs(
+                &cx,
+                vfs,
+                Path::new("evidence-disclosure"),
+                BookKeys::for_development(93),
+                spec(Id128([93; 16])),
+                Entropy::deterministic(93),
+            ))
+            .unwrap();
+        let ahead = async_book.head(&cx).unwrap();
+        let a_full = cap(&["read", "produce"]);
+        assert_eq!(
+            runtime
+                .block_on(async_book.export_evidence_disclosure(&cx, &a_full, req, &[]))
+                .unwrap()
+                .unwrap_err()
+                .code,
+            fa_journal::refusal::code::STRUCTURE
+        );
+        for scoped in [
+            a_full.clone().for_accounts(&["1000"]).unwrap(),
+            a_full.clone().on_branch(Id128([4; 16])).unwrap(),
+        ] {
+            assert_eq!(
+                runtime
+                    .block_on(async_book.export_evidence_disclosure(&cx, &scoped, req, &[]))
+                    .unwrap()
+                    .unwrap_err()
+                    .code,
+                fa_journal::refusal::code::CAPABILITY
+            );
+        }
+        let a_expired = a_full.clone().expiring_at(ahead);
+        for bad_chunks in [&[][..], &[2, 1][..]] {
+            assert_eq!(
+                runtime
+                    .block_on(async_book.export_evidence_disclosure(
+                        &cx,
+                        &a_expired,
+                        req,
+                        bad_chunks,
+                    ))
+                    .unwrap()
+                    .unwrap_err()
+                    .code,
+                "FA-REF-014"
+            );
+        }
+        let context = async_book.context().clone();
+        let revoke_req = fa_journal::RevocationRequest {
+            capability: cap(&["issue_capability"]),
+            revoked: a_full.commitment().unwrap(),
+            effective_date: DateDay::from_ymd(2026, 1, 1).unwrap(),
+            idempotency_key: b"revoke-async-evidence-disclosure".to_vec(),
+            description: async_book
+                .seal_text(&cx, "revoke async evidence disclosure")
+                .unwrap(),
+        };
+        runtime
+            .block_on(fa_journal::revoke_capability(
+                &mut async_book.db,
+                &cx,
+                &context,
+                revoke_req,
+            ))
+            .unwrap()
+            .unwrap();
+        for bad_chunks in [&[][..], &[2, 1][..]] {
+            assert_eq!(
+                runtime
+                    .block_on(async_book.export_evidence_disclosure(&cx, &a_full, req, bad_chunks))
+                    .unwrap()
+                    .unwrap_err()
+                    .code,
+                "FA-REF-023"
+            );
+        }
     }
 }

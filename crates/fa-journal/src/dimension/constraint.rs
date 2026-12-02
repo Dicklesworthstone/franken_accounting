@@ -445,17 +445,33 @@ pub async fn record_dimension_constraint<V: Vfs + Clone>(
         {
             return Ok(Err(crate::outcome::key_conflict()));
         }
-        if stored.proposal_digest != entry.proposal_digest
-            && stored.proposal.semantic_digest(&book.seal_key)?
-                != proposal.semantic_digest(&book.seal_key)?
-        {
-            return Ok(Err(Refusal::new(
-                code::IDEMPOTENCY_CONFLICT,
-                exit::CONFLICT,
-                "this idempotency key already records different content",
-                "FA-INV-09",
-                "retry the original dimension policy or use a new key",
-            )));
+        if stored.proposal_digest != entry.proposal_digest {
+            match (
+                stored.proposal.semantic_digest(&book.seal_key),
+                proposal.semantic_digest(&book.seal_key),
+            ) {
+                (Ok(a), Ok(b)) if a == b => {}
+                (Ok(_), Ok(_)) => {
+                    return Ok(Err(Refusal::new(
+                        code::IDEMPOTENCY_CONFLICT,
+                        exit::CONFLICT,
+                        "this idempotency key already records different content",
+                        "FA-INV-09",
+                        "retry the original dimension policy or use a new key",
+                    )));
+                }
+                (Err(fa_model::EntryError::Sealed(_)), _)
+                | (_, Err(fa_model::EntryError::Sealed(_))) => {
+                    return Ok(Err(Refusal::new(
+                        code::EQUIVALENCE_UNVERIFIABLE,
+                        exit::REFUSAL,
+                        "the recorded dimension policy has erased fields; equivalence with a re-sealed retry cannot be verified",
+                        "plan §4.9 (erased fields are never claimed equal)",
+                        "replay the byte-identical proposal or use a new idempotency key",
+                    )));
+                }
+                (Err(e), _) | (_, Err(e)) => return Err(e.into()),
+            }
         }
         let recorded = declared(book, &row)?;
         return Ok(Ok(DimensionConstraintRecorded {
@@ -613,11 +629,20 @@ pub async fn record_dimension_constraint<V: Vfs + Clone>(
             recorded_at: Some(recorded_at),
             already_recorded: false,
         })),
-        Err(WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { detail, .. })) => {
+        Err(WriteTxnError::Write(
+            fgdb::WriteError::FirstCommitterWins { detail, .. },
+        )) => Ok(Err(Refusal::new(
+            code::CONFLICT,
+            exit::CONFLICT,
+            format!("a dimension constraint witness changed: {detail}"),
+            "FG-LAW-FCW-01",
+            "retry against the current frontier",
+        ))),
+        Err(WriteTxnError::Write(fgdb::WriteError::CompareAndSetMismatch(_))) => {
             Ok(Err(Refusal::new(
                 code::CONFLICT,
                 exit::CONFLICT,
-                format!("a dimension constraint witness changed: {detail}"),
+                "a dimension constraint changed concurrently before commit",
                 "FG-LAW-FCW-01",
                 "retry against the current frontier",
             )))

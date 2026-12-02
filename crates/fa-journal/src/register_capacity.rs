@@ -595,7 +595,7 @@ impl Cells {
     fn absorb(
         &mut self,
         entries: &[(VId, Entry)],
-        mut earlier: impl FnMut(VId) -> Result<Option<Entry>, KernelError>,
+        mut earlier: impl FnMut(VId) -> Result<Result<Option<Entry>, ()>, KernelError>,
     ) -> Result<bool, KernelError> {
         let mut released = BTreeSet::new();
         for (_, entry) in entries {
@@ -625,10 +625,12 @@ impl Cells {
             }
         }
         for target in older {
-            if let Some(hold) = earlier(target)?
-                && hold.proposal.class == EntryClass::PENDING
-                && !self.fold(&hold, true)
-            {
+            let hold = match earlier(target)? {
+                Ok(Some(hold)) => hold,
+                Ok(None) => continue,
+                Err(()) => return Ok(false),
+            };
+            if hold.proposal.class == EntryClass::PENDING && !self.fold(&hold, true) {
                 return Ok(false);
             }
         }
@@ -717,7 +719,7 @@ fn summarize<V: asupersync::fs::Vfs + Clone>(
             Err(()) => return Ok(unusable),
         }
     }
-    if !cells.absorb(&entries, |_| Ok(None))? {
+    if !cells.absorb(&entries, |_| Ok(Ok(None)))? {
         return Ok(unusable);
     }
     Ok(CapacityHistory {
@@ -800,7 +802,9 @@ fn carry<V: asupersync::fs::Vfs + Clone>(
                         migration_changed = true;
                     }
                     DeltaRow::LabelMembership { label: flipped, .. }
-                        if *flipped == label::ENTRY =>
+                        if *flipped == label::ENTRY
+                            || *flipped == label::ENTRY_FRAGMENT
+                            || *flipped == label::MIGRATION_RUN_FRAGMENT =>
                     {
                         usable = false;
                     }
@@ -809,12 +813,13 @@ fn carry<V: asupersync::fs::Vfs + Clone>(
                         elem: ElementId::Vertex(vid),
                         ..
                     } => {
-                        // A committed entry is immutable; a change to one is
-                        // beyond what the summary stands for.
-                        if db
-                            .vertex_at(*vid, at)?
-                            .is_some_and(|row| row.labels.contains(&label::ENTRY))
-                        {
+                        // A committed entry or object fragment is immutable; a
+                        // change to one is beyond what the summary stands for.
+                        if db.vertex_at(*vid, at)?.is_some_and(|row| {
+                            row.labels.contains(&label::ENTRY)
+                                || row.labels.contains(&label::ENTRY_FRAGMENT)
+                                || row.labels.contains(&label::MIGRATION_RUN_FRAGMENT)
+                        }) {
                             usable = false;
                         }
                     }
@@ -852,9 +857,7 @@ fn carry<V: asupersync::fs::Vfs + Clone>(
         }
         let book_id = cells.book_id;
         usable = usable
-            && cells.absorb(&entries, |vid| {
-                Ok(entry_at(db, book_id, vid, history.at)?.unwrap_or(None))
-            })?;
+            && cells.absorb(&entries, |vid| entry_at(db, book_id, vid, history.at))?;
     }
     Ok(Some(CapacityHistory {
         at,
@@ -1320,5 +1323,131 @@ mod tests {
         );
         txn.abort();
         assert_eq!(db.frontier().unwrap(), head);
+    }
+
+    #[test]
+    fn carry_invalidates_summary_when_fragment_vertex_is_mutated() {
+        use fa_model::symbols::relation;
+        use fgdb::WriteBatch;
+
+        let (runtime, root, mut db, book, _, _, _, _) =
+            crate::batch::tests::setup_batch_test_book();
+        let ctx = PurposeContexts::narrow_runtime_root(&root);
+        let frag_entry = VId(9001);
+        let frag_mig = VId(9002);
+        let unrelated = VId(9003);
+
+        let mut setup = WriteBatch::new(relation::IN_BOOK);
+        setup.create_vertex(frag_entry, vec![label::ENTRY_FRAGMENT], vec![]);
+        setup.create_vertex(frag_mig, vec![label::MIGRATION_RUN_FRAGMENT], vec![]);
+        setup.create_vertex(unrelated, vec![label::ACCOUNT], vec![]);
+        let at0 = runtime.block_on(db.write(&ctx.commit(), setup)).unwrap();
+
+        let summary0 = summarize(&db, &ctx, book.book_id, at0).unwrap();
+        assert!(summary0.summarized());
+
+        // Positive control: mutating an unrelated vertex keeps the summary valid.
+        let mut ok_mutation = WriteBatch::new(relation::IN_BOOK);
+        ok_mutation.set_vertex_property(
+            unrelated,
+            property::FA_PAYLOAD,
+            Some(crate::rows::scalar_bytes("unrelated", vec![1]).unwrap()),
+        );
+        let at1 = runtime
+            .block_on(db.write(&ctx.commit(), ok_mutation))
+            .unwrap();
+        let carried1 = carry(&db, &ctx, summary0, at1).unwrap().unwrap();
+        assert!(carried1.summarized());
+
+        // Negative: mutating an ENTRY_FRAGMENT vertex must invalidate the summary.
+        let mut entry_frag_mutation = WriteBatch::new(relation::IN_BOOK);
+        entry_frag_mutation.set_vertex_property(
+            frag_entry,
+            property::FA_PAYLOAD,
+            Some(crate::rows::scalar_bytes("tamper", vec![2]).unwrap()),
+        );
+        let at2 = runtime
+            .block_on(db.write(&ctx.commit(), entry_frag_mutation))
+            .unwrap();
+        let carried2 = carry(&db, &ctx, carried1, at2).unwrap().unwrap();
+        assert!(
+            !carried2.summarized(),
+            "mutating an ENTRY_FRAGMENT must invalidate carried capacity history"
+        );
+
+        // Negative: mutating a MIGRATION_RUN_FRAGMENT vertex must also invalidate it.
+        let summary2 = summarize(&db, &ctx, book.book_id, at2).unwrap();
+        assert!(summary2.summarized());
+        let mut mig_frag_mutation = WriteBatch::new(relation::IN_BOOK);
+        mig_frag_mutation.set_vertex_property(
+            frag_mig,
+            property::FA_PAYLOAD,
+            Some(crate::rows::scalar_bytes("tamper-mig", vec![3]).unwrap()),
+        );
+        let at3 = runtime
+            .block_on(db.write(&ctx.commit(), mig_frag_mutation))
+            .unwrap();
+        let carried3 = carry(&db, &ctx, summary2, at3).unwrap().unwrap();
+        assert!(
+            !carried3.summarized(),
+            "mutating a MIGRATION_RUN_FRAGMENT must invalidate carried capacity history"
+        );
+    }
+
+    #[test]
+    fn absorb_rejects_summary_when_earlier_pending_target_is_undecodable() {
+        use fa_model::{ControlPayload, Disposition, EntryRef, Pending};
+
+        let (_, _, _, book, usd, cash, rent, evidence) =
+            crate::batch::tests::setup_batch_test_book();
+        let mut proposal = crate::batch::tests::make_entry_intent(
+            &book,
+            usd,
+            cash,
+            rent,
+            &evidence,
+            1,
+            b"res-undecodable-target",
+        )
+        .proposal()
+        .clone();
+        proposal.class = EntryClass::RESOLUTION;
+        proposal.legs.clear();
+        proposal.unit_totals.clear();
+        proposal.control = Some(ControlPayload::ReservationRelease);
+        proposal.pending = Some(Pending {
+            timeout_ns: None,
+            resolution_of: Some(EntryRef {
+                vid: VId(42),
+                entry_digest: [0xaa; 32],
+            }),
+            disposition: Some(Disposition::Voids),
+        });
+        let resolution = proposal.seal(Vec::new(), None).unwrap();
+        let entries = vec![(VId(99), resolution)];
+
+        let make_cells = || Cells {
+            book_id: book.book_id,
+            base: usd,
+            calendar: book.calendar.clone(),
+            maximum: maximum().unwrap(),
+            columns: BTreeMap::new(),
+            pending_counts: PendingCounts::new(),
+            released: BTreeSet::new(),
+            migration_runs: BTreeMap::new(),
+            migration_accounts: BTreeMap::new(),
+        };
+
+        let mut bad_cells = make_cells();
+        assert!(
+            !bad_cells.absorb(&entries, |_| Ok(Err(()))).unwrap(),
+            "undecodable prior Pending target must force fallback instead of silent ignore"
+        );
+
+        let mut ok_cells = make_cells();
+        assert!(
+            ok_cells.absorb(&entries, |_| Ok(Ok(None))).unwrap(),
+            "positive control: genuinely absent prior target succeeds"
+        );
     }
 }

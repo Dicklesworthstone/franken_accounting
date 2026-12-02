@@ -117,7 +117,7 @@ fn export_tb_package(
     let b = book_dir.display().to_string();
     let mut tb_args = vec!["tb"];
     tb_args.extend_from_slice(selector_args);
-    tb_args.extend(["--certify", "--grant", "produce", "--book", &b, "--json"]);
+    tb_args.extend(["--certify", "--book", &b, "--json"]);
     let tb_out = ok(&tb_args);
     let cert_event = tb_out
         .lines()
@@ -357,6 +357,7 @@ fn resident_recon_accepts_only_authenticated_anchored_parent() {
         "--json",
     ]));
     assert_eq!(str_field(&native_ev, "event"), "book_to_book_reconciled");
+    let native_layered_known_at = int_field(data(&native_ev), "layered_known_at").to_string();
     let native_bridge_digest = str_field(data(&native_ev), "bridge_digest").to_string();
     let native_bytes = str_field(data(&native_ev), "bytes").to_string();
 
@@ -501,10 +502,12 @@ fn resident_recon_accepts_only_authenticated_anchored_parent() {
 
     // 7A. POSITIVE (Hosted MCP): authenticated portable parent with independent
     //     parent_key + parent_receipt + signed parent_checkpoint succeeds and
-    //     reproduces the exact native bridge digest and bytes.
+    //     reproduces the exact native bridge digest and bytes at the same
+    //     layered_known_at (capability issuance + bound AccessEvent advance HEAD).
     let mcp_ok = call_mcp(obj(vec![
         ("action", s("book-to-book")),
         ("period", s("FY2026-P03")),
+        ("as_known_at", s(&native_layered_known_at)),
         ("parent_bundle", s(&anchored_pkg.bundle_hex)),
         (
             "parent_key",
@@ -546,6 +549,8 @@ fn resident_recon_accepts_only_authenticated_anchored_parent() {
         "book-to-book",
         "--as-of",
         "2026-03-31",
+        "--as-known-at",
+        &native_layered_known_at,
         "--parent-bundle",
         &anchored_pkg.bundle_hex,
         "--parent-key",
@@ -568,6 +573,67 @@ fn resident_recon_accepts_only_authenticated_anchored_parent() {
         native_bridge_digest
     );
     assert_eq!(str_field(data(&sock_ev), "bytes"), native_bytes);
+
+    // The same signed artifact can travel as binary stdin without becoming an
+    // OS argument or requiring a filesystem path on the resident host.
+    let forwarded_args: Vec<String> = [
+        "recon",
+        "book-to-book",
+        "--as-of",
+        "2026-03-31",
+        "--as-known-at",
+        &native_layered_known_at,
+        "--parent-bundle",
+        "-",
+        "--parent-key",
+        &anchored_pkg.public_key_hex,
+        "--parent-expect",
+        &anchored_pkg.cert_digest,
+        "--parent-checkpoint",
+        &anchored_pkg.statement_checkpoint_hex,
+        "--via",
+        "fad",
+        "--token",
+        &token,
+        "--book",
+        &lb,
+        "--json",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let call_with_stdin = |stdin| {
+        fa_cli::entry::fa_with_env_token(
+            &forwarded_args,
+            None,
+            fa_cli::cli::Files { cwd: None, stdin },
+            true,
+        )
+    };
+    let (code, forwarded) = call_with_stdin(fa_cli::cli::Stdin::Forwarded(hex_decode(
+        &anchored_pkg.bundle_hex,
+    )));
+    assert_eq!(code, 0, "{}\n{}", forwarded.stdout, forwarded.stderr);
+    let forwarded = last_event(&forwarded.stdout);
+    assert_eq!(str_field(&forwarded, "event"), "book_to_book_reconciled");
+    assert_eq!(str_field(data(&forwarded), "bytes"), native_bytes);
+
+    for (label, stdin) in [
+        ("no stdin on the frame", fa_cli::cli::Stdin::Missing),
+        (
+            "empty input pipe",
+            fa_cli::cli::Stdin::Forwarded(Vec::new()),
+        ),
+    ] {
+        let (code, response) = call_with_stdin(stdin);
+        assert_eq!(code, 2, "{label}: {}\n{}", response.stdout, response.stderr);
+        let response = last_event(&response.stdout);
+        assert!(
+            str_field(data(&response), "message")
+                .contains("forward the binary parent report bundle"),
+            "{label}: {response:?}"
+        );
+    }
 
     // 8. NEGATIVE CONTROLS (Hosted MCP + direct `fad` socket):
     let assert_mcp_error = |label: &str, response: Json, needle: &str| {

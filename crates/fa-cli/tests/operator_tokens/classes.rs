@@ -219,6 +219,58 @@ fn a_class_scoped_token_writes_no_control_of_another_class() {
 }
 
 #[test]
+fn class_scoped_rule_proposal_and_activation_use_distinct_control_classes() {
+    let mut f = Fixture::new(0xe6);
+    std::fs::write(
+        f.dir.join("rule-chart.json"),
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"4000","name":"Sales","type":"Revenue","unit":"USD"}]}"#,
+    )
+    .unwrap();
+    f.owner(&["chart", "import", "rule-chart.json"]);
+    let schema = issue(&mut f, "rule-author", "rule_change", Some("SchemaControl"));
+    let policy = issue(
+        &mut f,
+        "rule-reviewer",
+        "rule_change",
+        Some("PolicyControl"),
+    );
+
+    let propose = ["rule", "propose", "-"];
+    let refused = denied_for_classes(&mut f, &policy, &propose);
+    assert!(text(&refused, "message").contains("SchemaControl"));
+    let source = r#"rule scoped_sale v1 for event Sale {
+  authority {
+    debit "1000" upto "40.00 USD"
+    credit "4000" upto "40.00 USD"
+  }
+  let net = event.resource("net", "USD")
+  debit "1000" net
+  credit "4000" net
+}"#;
+    let proposed = f.ok(&schema, &propose, Some(source));
+    assert_eq!(text(&proposed, "event"), "rule_proposed");
+    let control =
+        fgdb_types::VId(u128::from_str_radix(text(&proposed, "control_entry"), 16).unwrap());
+    let (entry, _) = f.book.read_entry(control).unwrap().unwrap();
+    assert_eq!(entry.proposal.class, EntryClass::SCHEMA_CONTROL);
+
+    let digest = text(&proposed, "ir_digest");
+    let activate = [
+        "rule",
+        "activate",
+        digest,
+        "--from",
+        "2026-03-15",
+        "--dry-run",
+    ];
+    let refused = denied_for_classes(&mut f, &schema, &activate);
+    assert!(text(&refused, "message").contains("PolicyControl"));
+    let planned = f.ok(&policy, &activate, None);
+    assert_eq!(text(&planned, "event"), "rule_activation_plan");
+    assert_eq!(text(&planned, "ir_digest"), digest);
+}
+
+#[test]
 fn a_class_scoped_approver_cannot_approve_another_class_through_an_opaque_digest() {
     let mut f = Fixture::new(0xe4);
     let original = issue(

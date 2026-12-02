@@ -146,7 +146,8 @@ impl AccountRoles {
         let mut roles = Self::default();
         for control in found {
             let pair = (control.spec.account, control.spec.role.clone());
-            *roles.controls.entry(pair.clone()).or_default() += 1;
+            let count = roles.controls.entry(pair.clone()).or_default();
+            *count = count.saturating_add(1);
             roles.latest.insert(pair, control);
         }
         Ok(roles)
@@ -333,9 +334,31 @@ pub async fn record_account_role<V: Vfs + Clone>(
         {
             return Ok(Err(crate::outcome::key_conflict()));
         }
-        if stored.proposal.semantic_digest(&book.seal_key)?
-            != proposal.semantic_digest(&book.seal_key)?
-        {
+        let same = if stored.proposal_digest == entry.proposal_digest {
+            true
+        } else {
+            match (
+                stored.proposal.semantic_digest(&book.seal_key),
+                proposal.semantic_digest(&book.seal_key),
+            ) {
+                (Ok(a), Ok(b)) => a == b,
+                (Err(fa_model::EntryError::Sealed(_)), _)
+                | (_, Err(fa_model::EntryError::Sealed(_))) => {
+                    return Ok(Err(Refusal::new(
+                        code::EQUIVALENCE_UNVERIFIABLE,
+                        exit::CONFLICT,
+                        format!(
+                            "an account role control with this identity exists ({:032x}) but a sealed field cannot be opened, so equivalence cannot be verified",
+                            row.vid.0
+                        ),
+                        "plan §8.5 (no plaintext equivalence over destroyed secrets)",
+                        "resubmit the exact prepared bytes to get the recorded outcome, or use a new idempotency key",
+                    )));
+                }
+                (Err(e), _) | (_, Err(e)) => return Err(e.into()),
+            }
+        };
+        if !same {
             return Ok(Err(Refusal::new(
                 code::IDEMPOTENCY_CONFLICT,
                 exit::CONFLICT,

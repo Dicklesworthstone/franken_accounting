@@ -397,6 +397,46 @@ pub async fn set_lot_policy<V: Vfs + Clone>(
     set_lot_policy_proposal(db, cx, book, cap, proposal, request.approvals).await
 }
 
+fn recorded_or_conflict<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    row: &VertexRow,
+    proposal: &EntryPayload,
+    proposal_digest: &[u8; 32],
+    approvals: &[ApprovalRef],
+) -> Outcome<LotPolicyRecorded> {
+    if !crate::entry_storage::has_class_mirror(row, proposal.class) {
+        return Ok(Err(crate::outcome::key_conflict()));
+    }
+    let prior = crate::entry_storage::decode_at(db, row, db.frontier()?)?;
+    if prior.plan_certificate.is_some()
+        || !crate::outcome::verify_control_recorded(db, row, &prior)?
+    {
+        return Ok(Err(crate::outcome::key_conflict()));
+    }
+    let same = prior.proposal_digest == *proposal_digest
+        || matches!(
+        (prior.proposal.semantic_digest(&book.seal_key), proposal.semantic_digest(&book.seal_key)),
+        (Ok(a), Ok(b)) if a == b);
+    if !same || prior.approvals != approvals {
+        return Ok(Err(Refusal::new(
+            code::IDEMPOTENCY_CONFLICT,
+            exit::CONFLICT,
+            "lot-policy key already names different content or approvals",
+            "FA-INV-09",
+            "retry the exact retained proposal and approvals or choose a new key",
+        )));
+    }
+    let stored = from_entry(row, book.book_id, &prior)?
+        .ok_or_else(|| corrupt("retry identity is not a lot policy"))?;
+    Ok(Ok(LotPolicyRecorded {
+        entry: stored.entry,
+        policy: stored.policy,
+        recorded_at: stored.recorded_at,
+        already_recorded: true,
+    }))
+}
+
 /// Publish a new policy and its point-read projection in the same transaction.
 /// First registration follows schema authority. Every subsequent declaration,
 /// including a return to an old law, requires two current bound approvals.
@@ -420,7 +460,14 @@ pub async fn set_lot_policy_proposal<V: Vfs + Clone>(
             "the reviewed proposal is not a lot-policy control",
         )));
     };
-    let policy = LotPolicy::decode(canonical_bytes).map_err(|e| corrupt(e.to_string()))?;
+    let policy = match LotPolicy::decode(canonical_bytes) {
+        Ok(policy) => policy,
+        Err(error) => {
+            return Ok(Err(invalid(format!(
+                "the reviewed lot-policy payload is malformed: {error}"
+            ))));
+        }
+    };
     let expected = lot_policy_proposal(
         book,
         proposal.principal_ref,
@@ -465,36 +512,7 @@ pub async fn set_lot_policy_proposal<V: Vfs + Clone>(
     }
     if let Some(row) = txn.vertex(db, vid)? {
         txn.abort();
-        if !crate::entry_storage::has_class_mirror(&row, proposal.class) {
-            return Ok(Err(crate::outcome::key_conflict()));
-        }
-        let prior = crate::entry_storage::decode_at(db, &row, db.frontier()?)?;
-        if prior.plan_certificate.is_some()
-            || !crate::outcome::verify_control_recorded(db, &row, &prior)?
-        {
-            return Ok(Err(crate::outcome::key_conflict()));
-        }
-        let same = prior.proposal_digest == proposal_digest
-            || matches!(
-            (prior.proposal.semantic_digest(&book.seal_key), proposal.semantic_digest(&book.seal_key)),
-            (Ok(a), Ok(b)) if a == b);
-        if !same || prior.approvals != approvals {
-            return Ok(Err(Refusal::new(
-                code::IDEMPOTENCY_CONFLICT,
-                exit::CONFLICT,
-                "lot-policy key already names different content or approvals",
-                "FA-INV-09",
-                "retry the exact retained proposal and approvals or choose a new key",
-            )));
-        }
-        let stored = from_entry(&row, book.book_id, &prior)?
-            .ok_or_else(|| corrupt("retry identity is not a lot policy"))?;
-        return Ok(Ok(LotPolicyRecorded {
-            entry: stored.entry,
-            policy: stored.policy,
-            recorded_at: stored.recorded_at,
-            already_recorded: true,
-        }));
+        return recorded_or_conflict(db, book, &row, &proposal, &proposal_digest, &approvals);
     }
     if let Err(refusal) = crate::outcome::require_unused_legacy_key(
         &txn,
@@ -551,7 +569,7 @@ pub async fn set_lot_policy_proposal<V: Vfs + Clone>(
         txn.abort();
         return Ok(Err(r));
     }
-    let entry = proposal.seal(approvals, None)?;
+    let entry = proposal.clone().seal(approvals.clone(), None)?;
     let entry_ref = EntryRef {
         vid,
         entry_digest: entry.entry_digest,
@@ -588,7 +606,10 @@ pub async fn set_lot_policy_proposal<V: Vfs + Clone>(
             )],
         );
     }
-    txn.write(db, batch)?;
+    if let Err(error) = txn.write(db, batch) {
+        txn.abort();
+        return Err(error.into());
+    }
     if let Err(d) = fa_policy::current(cap, db.frontier()?) {
         txn.abort();
         return Ok(Err(crate::policy::refusal(&d)));
@@ -619,6 +640,109 @@ pub async fn set_lot_policy_proposal<V: Vfs + Clone>(
                 "recheck the lot policy and retry the reviewed proposal",
             )))
         }
+        Err(WriteTxnError::Write(fgdb::WriteError::CompareAndSetMismatch(_))) => {
+            Ok(Err(Refusal::new(
+                code::CONFLICT,
+                exit::CONFLICT,
+                "a concurrent commit changed the lot policy before this declaration committed",
+                "FG-LAW-FCW-01",
+                "recheck the lot policy and retry the reviewed proposal",
+            )))
+        }
+        Err(WriteTxnError::Write(
+            fgdb::WriteError::AlreadyLive { .. } | fgdb::WriteError::IdentitySpent { .. },
+        )) => match db.vertex(vid)? {
+            Some(row) => {
+                recorded_or_conflict(db, book, &row, &proposal, &proposal_digest, &approvals)
+            }
+            None => Ok(Err(crate::outcome::key_conflict())),
+        },
         Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use asupersync::Budget;
+    use asupersync::runtime::RuntimeBuilder;
+    use fa_model::{SealKey, SymbolTable};
+    use fa_money::UnitRegistry;
+    use fa_policy::{Op, Profile};
+    use fa_time::FiscalCalendar;
+    use fgdb::{DatabaseKeys, MemVfs};
+    use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+    use crate::genesis::{BookSpec, create_book};
+
+    #[test]
+    fn set_lot_policy_proposal_refuses_malformed_payload_with_usage_refusal() {
+        let runtime = RuntimeBuilder::new().build().expect("runtime");
+        let root = runtime.request_cx_with_budget(Budget::INFINITE);
+        let cx = PurposeContexts::narrow_runtime_root(&root);
+        let mut db: Database<MemVfs> = runtime
+            .block_on(Database::open_memory(
+                &cx.commit(),
+                DatabaseKeys::new(
+                    [0x71; 32],
+                    DatabaseSecurityNamespaceId([0x72; 32]),
+                    [0x73; 32],
+                ),
+            ))
+            .expect("db");
+        let units = UnitRegistry::with_defaults();
+        let usd = units.lookup("USD").expect("USD");
+        let calendar = FiscalCalendar::monthly("cal", 1, 1).expect("cal");
+        let book_id = Id128([0x74; 16]);
+        let spec = BookSpec {
+            book_id,
+            name: "Lot Policy Test".into(),
+            base_unit: usd,
+            calendar: calendar.clone(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        };
+        let symbols = SymbolTable::compiled();
+        runtime
+            .block_on(create_book(&mut db, &cx, &spec, &units, &symbols))
+            .expect("create_book");
+        let book = BookContext {
+            book_id,
+            calendar,
+            units,
+            seal_key: SealKey([0x75; 32]),
+            symbols,
+        };
+        let principal = VId(7);
+        let cap = Capability::new(
+            principal,
+            Profile::Human,
+            &[Op::Read, Op::SchemaChange],
+            principal,
+        )
+        .expect("cap");
+        let proposal = schema_control_proposal(
+            &book,
+            SCHEMA_CHANGE_LOT_POLICY,
+            vec![0xff, 0x00, 0x01],
+            principal,
+            DateDay::from_ymd(2026, 1, 1).expect("date"),
+            b"bad-lot-policy",
+            Erasable::seal(&"bad".to_string(), None, &book.seal_key, [1; 32], [2; 24]),
+        );
+        let outcome = runtime
+            .block_on(set_lot_policy_proposal(
+                &mut db,
+                &cx,
+                &book,
+                &cap,
+                proposal,
+                Vec::new(),
+            ))
+            .expect("malformed caller proposal must return a typed refusal, not KernelError::Corrupt");
+        let refusal = outcome.expect_err("malformed payload must be refused");
+        assert_eq!(refusal.code, code::STRUCTURE);
+        assert_eq!(refusal.exit, exit::USAGE);
     }
 }

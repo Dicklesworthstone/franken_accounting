@@ -260,7 +260,7 @@ pub struct DepositProfileSpec {
 
 /// Why a profile is not a complete participant set.
 fn whole_set(spec: &DepositProfileSpec) -> Result<(), &'static str> {
-    if spec.participants.is_empty() {
+    if spec.participants.is_empty() || spec.participants.len() > MAX_DEPOSIT_PARTICIPANTS {
         return Err("deposit_profile.participants");
     }
     let mut owners = 0_u32;
@@ -517,5 +517,43 @@ mod tests {
         let mut trailing = bytes;
         trailing.push(0);
         assert!(DepositProfileSpec::decode(&trailing).is_err());
+    }
+
+    #[test]
+    fn participant_count_enforces_exact_max_deposit_participants_bound() {
+        let make_spec = |count: usize| {
+            let mut participants = Vec::with_capacity(count);
+            participants.push(owner(1, DEPOSIT_WHOLE_BPS, 0));
+            for party in 2..=(count as u128) {
+                participants.push(DepositParticipant {
+                    party: VId(party),
+                    role: DepositRole::Agent,
+                    ownership_bps: 0,
+                    beneficiary_count: 0,
+                });
+            }
+            DepositProfileSpec {
+                instrument: VId(70),
+                product: DepositProduct::Demand,
+                capacity: DepositCapacity::Single,
+                primary_party: VId(1),
+                interest_account: None,
+                participants,
+                valid_from: DateDay::from_ymd(2026, 1, 1).unwrap(),
+            }
+        };
+
+        // Positive control: exactly MAX_DEPOSIT_PARTICIPANTS passes check() and round-trips.
+        let at_bound = make_spec(MAX_DEPOSIT_PARTICIPANTS);
+        assert_eq!(at_bound.check(), Ok(()));
+        let encoded = at_bound.encode().unwrap();
+        assert_eq!(DepositProfileSpec::decode(&encoded).unwrap(), at_bound);
+
+        // Negative: MAX_DEPOSIT_PARTICIPANTS + 1 must be refused by check() before
+        // committing an undecodable payload into the journal, and refused by decode().
+        let over_bound = make_spec(MAX_DEPOSIT_PARTICIPANTS + 1);
+        assert_eq!(over_bound.check(), Err("deposit_profile.participants"));
+        let raw_over = over_bound.encode().unwrap();
+        assert!(DepositProfileSpec::decode(&raw_over).is_err());
     }
 }

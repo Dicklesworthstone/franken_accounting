@@ -51,6 +51,14 @@ pub enum AmountError {
     NegativeLeg {
         suggested_side: Side,
     },
+    NonIdentityScaleRate {
+        from: UnitId,
+        to: UnitId,
+    },
+    InexactScaleConversion {
+        from: UnitId,
+        to: UnitId,
+    },
     InvariantViolation(&'static str),
     Rate(RateError),
 }
@@ -76,6 +84,14 @@ impl fmt::Display for AmountError {
                     "a leg mantissa cannot be negative; post it as a {suggested_side:?} instead"
                 )
             }
+            Self::NonIdentityScaleRate { from, to } => write!(
+                f,
+                "a precision change from {from} to {to} requires a rate of one"
+            ),
+            Self::InexactScaleConversion { from, to } => write!(
+                f,
+                "the amount cannot be represented exactly at the precision of {to} when converting from {from}"
+            ),
             Self::InvariantViolation(message) => {
                 write!(f, "arithmetic invariant failed: {message}")
             }
@@ -202,7 +218,8 @@ impl Amount {
     }
 
     /// Convert to `to` at `rate` (units of `to` per unit of `self`), rounded
-    /// under `law`. Rescales across the two units' scales exactly.
+    /// under `law`. Versions of one unit require a rate of one and exact
+    /// representability at the destination scale.
     pub fn convert(
         self,
         budget: &mut ArithmeticBudget<'_, impl Sized>,
@@ -212,14 +229,35 @@ impl Amount {
         reg: &UnitRegistry,
     ) -> Result<Self, AmountError> {
         budget.checkpoint()?;
-        let from_scale = reg
+        let source = reg
             .get(self.unit)
-            .ok_or_else(|| AmountError::UnknownUnit(self.unit.to_string()))?
-            .scale;
-        let to_scale = reg
+            .ok_or_else(|| AmountError::UnknownUnit(self.unit.to_string()))?;
+        let target = reg
             .get(to)
-            .ok_or_else(|| AmountError::UnknownUnit(to.to_string()))?
-            .scale;
+            .ok_or_else(|| AmountError::UnknownUnit(to.to_string()))?;
+        let (from_scale, to_scale) = (source.scale, target.scale);
+        if self.unit != to && source.code == target.code {
+            if source.kind != target.kind {
+                return Err(AmountError::UnitMismatch {
+                    left: self.unit,
+                    right: to,
+                });
+            }
+            if !rate.numerator().is_one() || !rate.denominator().is_one() {
+                return Err(AmountError::NonIdentityScaleRate {
+                    from: self.unit,
+                    to,
+                });
+            }
+            if from_scale > to_scale
+                && self.mantissa.checked_rem(pow10(from_scale - to_scale)) != Some(0)
+            {
+                return Err(AmountError::InexactScaleConversion {
+                    from: self.unit,
+                    to,
+                });
+            }
+        }
         // Cancel the common power of ten first. Equal scales then need no
         // rescaling at all; a downscale needs a wide denominator only.
         let (numer_scale, denom_scale) = if to_scale >= from_scale {
@@ -717,6 +755,84 @@ mod tests {
                 &registry
             ),
             Ok(new_amount)
+        );
+    }
+
+    #[test]
+    fn unit_version_conversion_requires_par_and_preserves_exact_value() {
+        let cx = asupersync::Cx::detached_cancel_context();
+        let mut budget = crate::test_budget(&cx);
+        let one = Rate::new(&mut budget, 2, 2).unwrap();
+        let twice = Rate::new(&mut budget, 2, 1).unwrap();
+        let mut registry = reg();
+        let cents = registry.lookup("USD").unwrap();
+        let mut definition = registry.get(cents).unwrap().clone();
+        definition.version = 1;
+        definition.scale = 4;
+        let fourths = registry.register(definition.clone()).unwrap();
+
+        assert_eq!(
+            Amount::new(cents, 123).convert(
+                &mut budget,
+                fourths,
+                &twice,
+                RoundingLaw::HalfEven,
+                &registry,
+            ),
+            Err(AmountError::NonIdentityScaleRate {
+                from: cents,
+                to: fourths
+            })
+        );
+
+        for (cents_value, scaled_value) in [(-123, -12_300), (0, 0), (123, 12_300)] {
+            let original = Amount::new(cents, cents_value);
+            let converted = Amount::new(fourths, scaled_value);
+            assert_eq!(
+                original.convert(&mut budget, fourths, &one, RoundingLaw::Floor, &registry),
+                Ok(converted)
+            );
+            assert_eq!(
+                converted.convert(&mut budget, cents, &one, RoundingLaw::Ceiling, &registry),
+                Ok(original)
+            );
+        }
+
+        for law in RoundingLaw::ALL {
+            assert_eq!(
+                Amount::new(fourths, -12_301).convert(&mut budget, cents, &one, law, &registry),
+                Err(AmountError::InexactScaleConversion {
+                    from: fourths,
+                    to: cents
+                })
+            );
+        }
+        assert_eq!(
+            Amount::new(cents, i128::MAX).convert(
+                &mut budget,
+                fourths,
+                &one,
+                RoundingLaw::HalfEven,
+                &registry,
+            ),
+            Err(AmountError::Overflow)
+        );
+
+        definition.version = 2;
+        definition.kind = crate::unit::UnitKind::Custom;
+        let distinct_kind = registry.register(definition).unwrap();
+        assert_eq!(
+            Amount::new(cents, 123).convert(
+                &mut budget,
+                distinct_kind,
+                &one,
+                RoundingLaw::HalfEven,
+                &registry,
+            ),
+            Err(AmountError::UnitMismatch {
+                left: cents,
+                right: distinct_kind
+            })
         );
     }
 

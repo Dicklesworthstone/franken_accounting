@@ -18,7 +18,7 @@ use fa_model::symbols::{label, property, relation};
 use fa_model::{
     AccountType, ApprovalRef, ControlKind, ControlPayload, Entry, EntryClass, EntryOrigin,
     EntryPayload, EntryRef, Erasable, Id128, LegPayload, PeriodRef, SupersessionKind, Writer,
-    domain_digest, entry_mirrors, entry_vid, period_vid,
+    domain_digest, entry_mirrors, entry_vid,
 };
 use fa_money::{Amount, Side, UnitKind};
 use fa_policy::{Capability, Op, Reach};
@@ -290,26 +290,16 @@ fn period<V: Vfs + Clone>(
             "the schedule requires the book's fiscal calendar",
         )));
     }
-    let Some(definition) = crate::policy::calendar_period(book, &selected.code) else {
+    if crate::policy::calendar_period(book, &selected.code).is_none() {
         return Ok(Err(invalid("unknown fiscal period")));
-    };
-    let Some(row) = db.vertex_at(period_vid(&selected.calendar, &selected.code), at)? else {
+    }
+    let Some(period) = crate::period_creation::canonical_period_at(db, book, &selected.code, at)?
+    else {
         return Ok(Err(invalid(
             "the fiscal period was not installed at this prefix",
         )));
     };
-    let period = PeriodRow::decode(&row)?;
-    if !row.labels.contains(&label::PERIOD)
-        || period.calendar_id != selected.calendar
-        || period.code != definition.code
-        || period.fiscal_year != definition.fiscal_year
-        || period.ordinal != definition.ordinal
-        || period.start != definition.start
-        || period.end != definition.end
-    {
-        return Err(corrupt("period mirrors differ from the declared calendar"));
-    }
-    if period.kind != PeriodKind::Normal || definition.kind != PeriodKind::Normal {
+    if period.kind != PeriodKind::Normal {
         return Ok(Err(invalid(
             "asset charges require complete normal fiscal periods",
         )));

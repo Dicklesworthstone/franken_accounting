@@ -1692,14 +1692,14 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
     ranges.sort_by_key(|r| r.range.start);
     if ranges
         .windows(2)
-        .any(|w| w[1].range.start <= w[0].range.end)
+        .any(|w| w[0].range.end.checked_add(1) != Some(w[1].range.start))
         || ranges
             .first()
             .is_some_and(|r| r.range.start != profile.first_bates)
         || ranges
             .last()
-            .map_or(profile.first_bates, |r| r.range.end + 1)
-            != next_bates
+            .map_or(Some(profile.first_bates), |r| r.range.end.checked_add(1))
+            != Some(next_bates)
     {
         return Err(KernelError::Corrupt(format!(
             "matter `{}`: its recorded ranges are not contiguous from {} to next_bates {next_bates}",
@@ -1895,5 +1895,188 @@ mod tests {
             .is_err()
         );
         assert!(check_documents(&[a, b]).is_ok());
+    }
+
+    #[test]
+    fn view_of_rejects_mid_sequence_bates_gap_as_corrupt() {
+        use asupersync::Budget;
+        use asupersync::runtime::RuntimeBuilder;
+        use fa_model::{SealKey, SymbolTable};
+        use fa_money::UnitRegistry;
+        use fa_time::FiscalCalendar;
+        use fgdb::DatabaseKeys;
+        use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+        const PRINCIPAL: VId = VId(71);
+
+        let runtime = RuntimeBuilder::new().build().unwrap();
+        let root = runtime.request_cx_with_budget(Budget::INFINITE);
+        let ctx = PurposeContexts::narrow_runtime_root(&root);
+        let keys = DatabaseKeys::new(
+            [0x51; 32],
+            DatabaseSecurityNamespaceId([0x52; 32]),
+            [0x53; 32],
+        );
+        let mut db = runtime
+            .block_on(Database::open_memory(&ctx.commit(), keys))
+            .unwrap();
+        let units = UnitRegistry::with_defaults();
+        let usd = units.lookup("USD").unwrap();
+        let calendar = FiscalCalendar::monthly("cal", 1, 1).unwrap();
+        let symbols = SymbolTable::compiled();
+        let book_spec = crate::genesis::BookSpec {
+            book_id: Id128([0x54; 16]),
+            name: "production-gap".into(),
+            base_unit: usd,
+            calendar: calendar.clone(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        };
+        runtime
+            .block_on(crate::genesis::create_book(
+                &mut db, &ctx, &book_spec, &units, &symbols,
+            ))
+            .unwrap();
+        let book = BookContext {
+            book_id: book_spec.book_id,
+            calendar,
+            units,
+            seal_key: SealKey([0x55; 32]),
+            symbols,
+        };
+        let cap = Capability::embedded(PRINCIPAL, &["produce", "post"]).unwrap();
+        let day = DateDay::from_ymd(2026, 3, 15).unwrap();
+        let seal = |text: &str, nonce: u8| {
+            Erasable::seal(
+                &text.to_string(),
+                None,
+                &book.seal_key,
+                [nonce; 32],
+                [nonce; 24],
+            )
+        };
+        let policy = EvidencePolicy::embedded().unwrap();
+        let invoice_kind = policy.kind_by_name("Invoice").unwrap().tag;
+        let doc_a = runtime
+            .block_on(crate::upload::upload_document(
+                &mut db,
+                &ctx,
+                &book,
+                &cap,
+                crate::upload::UploadRequest {
+                    kind: invoice_kind,
+                    mime: "text/plain".into(),
+                    bytes: b"doc-a".to_vec(),
+                    asserted_grade: None,
+                },
+            ))
+            .unwrap()
+            .unwrap()
+            .oid;
+        let doc_b = runtime
+            .block_on(crate::upload::upload_document(
+                &mut db,
+                &ctx,
+                &book,
+                &cap,
+                crate::upload::UploadRequest {
+                    kind: invoice_kind,
+                    mime: "text/plain".into(),
+                    bytes: b"doc-b".to_vec(),
+                    asserted_grade: None,
+                },
+            ))
+            .unwrap()
+            .unwrap()
+            .oid;
+
+        let profile = ProductionProfile {
+            book_id: book.book_id,
+            matter: "MAT-1".into(),
+            bates_prefix: "FA".into(),
+            first_bates: 1,
+            load_file_format: 1,
+            protective_order: None,
+        };
+        let opened = runtime
+            .block_on(open_production(
+                &mut db,
+                &ctx,
+                &book,
+                profile,
+                ProductionRequest {
+                    capability: cap.clone(),
+                    effective_date: day,
+                    description: seal("open matter", 1),
+                    idempotency_key: b"open-mat-1".to_vec(),
+                },
+            ))
+            .unwrap()
+            .unwrap();
+        let prod_a = runtime
+            .block_on(produce(
+                &mut db,
+                &ctx,
+                &book,
+                "MAT-1",
+                vec![ProducedDocument {
+                    document: doc_a,
+                    pages: Some(1),
+                    designation: None,
+                }],
+                ProductionRequest {
+                    capability: cap.clone(),
+                    effective_date: day,
+                    description: seal("produce a", 2),
+                    idempotency_key: b"prod-a".to_vec(),
+                },
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(prod_a.next_bates, 2);
+
+        // Positive control: contiguous single range [1..=1] with next_bates = 2 succeeds.
+        let profile_row = db.vertex(opened.profile).unwrap().unwrap();
+        let view = view_of(&db, &profile_row).unwrap();
+        assert_eq!(view.ranges.len(), 1);
+
+        // Corrupt the matter's next_bates mirror from 2 -> 3 before producing doc_b,
+        // leaving ranges [1..=1] and [3..=3] with next_bates = 4 (missing Bates 2).
+        let mut bump = WriteBatch::new(relation::IN_CASE);
+        bump.set_vertex_property(
+            opened.profile,
+            property::NEXT_BATES,
+            Some(next_scalar(3).unwrap()),
+        );
+        runtime.block_on(db.write(&ctx.commit(), bump)).unwrap();
+        let prod_b = runtime
+            .block_on(produce(
+                &mut db,
+                &ctx,
+                &book,
+                "MAT-1",
+                vec![ProducedDocument {
+                    document: doc_b,
+                    pages: Some(1),
+                    designation: None,
+                }],
+                ProductionRequest {
+                    capability: cap,
+                    effective_date: day,
+                    description: seal("produce b", 3),
+                    idempotency_key: b"prod-b".to_vec(),
+                },
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(prod_b.next_bates, 4);
+
+        let profile_row = db.vertex(opened.profile).unwrap().unwrap();
+        let err = view_of(&db, &profile_row).unwrap_err();
+        assert!(
+            matches!(err, KernelError::Corrupt(ref msg) if msg.contains("not contiguous")),
+            "mid-sequence Bates gap [1..=1], [3..=3] must fail closed: {err:?}"
+        );
     }
 }

@@ -129,6 +129,23 @@ pub fn current_uid() -> std::io::Result<u32> {
     Ok(a.peer_cred()?.uid)
 }
 
+/// Constant-time equality over secret byte slices (owner tokens and capability
+/// session tokens) so authentication checks do not short-circuit on mismatch.
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&lhs, &rhs) in a.iter().zip(b.iter()) {
+        diff |= lhs ^ rhs;
+    }
+    core::hint::black_box(diff) == 0
+}
+
+fn owner_token_matches(presented: Option<&[u8]>, expected: &[u8; 32]) -> bool {
+    presented.is_some_and(|bytes| ct_eq_bytes(bytes, expected))
+}
+
 /// What the connection loop does after a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Next {
@@ -349,13 +366,13 @@ impl<H: FnMut(Request) -> (Response, Next)> Service for Untimed<'_, H> {
 
     fn admits_foreign_peer(&self, request: &Request) -> bool {
         self.owner_token
-            .is_some_and(|token| request.stdin.as_deref() == Some(&token[..]))
+            .is_some_and(|token| owner_token_matches(request.stdin.as_deref(), &token))
     }
 
     async fn handle(&mut self, _cx: &Cx, request: Request) -> (Response, Next) {
         if request.op == Op::Stop
             && let Some(token) = &self.owner_token
-            && request.stdin.as_deref() != Some(&token[..])
+            && !owner_token_matches(request.stdin.as_deref(), token)
         {
             return (stop_refusal(&request.argv, &self.dir), Next::Continue);
         }
@@ -501,7 +518,7 @@ fn bind_connection_session(
                 request.token = Some(bound.clone());
                 Ok(())
             }
-            Some(tok) if tok == bound => Ok(()),
+            Some(tok) if ct_eq_bytes(tok, bound) => Ok(()),
             Some(_) => {
                 let refusal = fa_journal::Refusal::new(
                     fa_journal::refusal::code::CAPABILITY,
@@ -695,7 +712,7 @@ impl Service for Server<'_> {
 
     fn admits_foreign_peer(&self, request: &Request) -> bool {
         let token = self.book.owner_token();
-        request.stdin.as_deref() == Some(&token[..])
+        owner_token_matches(request.stdin.as_deref(), &token)
     }
 
     async fn handle(&mut self, cx: &Cx, request: Request) -> (Response, Next) {
@@ -904,7 +921,7 @@ impl Server<'_> {
             ),
             Op::Stop => {
                 let expected = self.book.owner_token();
-                if request.stdin.as_deref() != Some(&expected[..]) {
+                if !owner_token_matches(request.stdin.as_deref(), &expected) {
                     return (stop_refusal(&request.argv, &self.dir), Next::Continue);
                 }
                 (
@@ -1065,20 +1082,25 @@ enum Phase {
         frame: Vec<u8>,
         written: usize,
         flushed: bool,
+        deadline: Option<Time>,
         after: AfterWrite,
     },
 }
 
 impl Phase {
-    fn new_reading(cx: &Cx, idle: Option<Duration>) -> Result<Self, clock::ClockError> {
-        let deadline = match idle {
-            Some(duration) => Some(clock::deadline_after(
+    fn idle_deadline(cx: &Cx, idle: Option<Duration>) -> Result<Option<Time>, clock::ClockError> {
+        match idle {
+            Some(duration) => Ok(Some(clock::deadline_after(
                 clock::timer(cx)?.now(),
                 u64::try_from(duration.as_nanos())
                     .map_err(|_| clock::ClockError::DeadlineOverflow)?,
-            )?),
-            None => None,
-        };
+            )?)),
+            None => Ok(None),
+        }
+    }
+
+    fn new_reading(cx: &Cx, idle: Option<Duration>) -> Result<Self, clock::ClockError> {
+        let deadline = Self::idle_deadline(cx, idle)?;
         Ok(Self::Reading {
             prefix: [0u8; PREFIX_BYTES],
             got_prefix: 0,
@@ -1118,23 +1140,29 @@ struct ConnSlot<S> {
 impl<S: AsyncRead + AsyncWrite + Unpin> ConnSlot<S> {
     fn deadline(&self) -> Option<Time> {
         match &self.phase {
-            Phase::Reading { deadline, .. } => *deadline,
-            Phase::Writing { .. } => None,
+            Phase::Reading { deadline, .. } | Phase::Writing { deadline, .. } => *deadline,
         }
     }
 
     fn queue_write(
         &mut self,
+        cx: &Cx,
+        idle: Option<Duration>,
         payload: &[u8],
         max_frame_bytes: usize,
         after: AfterWrite,
     ) -> Result<(), Ended> {
+        let deadline = match Phase::idle_deadline(cx, idle) {
+            Ok(deadline) => deadline,
+            Err(e) => return Err(Ended::Fault(WaitError::Clock(e).frame())),
+        };
         match encode(payload, max_frame_bytes) {
             Ok(frame) => {
                 self.phase = Phase::Writing {
                     frame,
                     written: 0,
                     flushed: false,
+                    deadline,
                     after,
                 };
                 Ok(())
@@ -1226,6 +1254,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ConnSlot<S> {
                 written,
                 flushed,
                 after,
+                ..
             } => {
                 while *written < frame.len() {
                     match Pin::new(&mut self.stream).poll_write(task, &frame[*written..]) {
@@ -1464,8 +1493,7 @@ async fn serve_with<L: Listener, H: Service>(
         let now = clock::timer(cx)
             .map_err(|e| std::io::Error::other(format!("{}", WaitError::Clock(e).frame())))?
             .now();
-        let repoll = clock::deadline_after(now, ACCEPT_REPOLL_NS)
-            .map_err(|e| std::io::Error::other(format!("{}", WaitError::Clock(e).frame())))?;
+        let repoll = Time::from_nanos(now.as_nanos().saturating_add(ACCEPT_REPOLL_NS));
         let next_deadline = Some(next_deadline.map_or(repoll, |at| at.min(repoll)));
         let mut deadline = next_deadline
             .map(|at| clock::Deadline::new(cx, at))
@@ -1572,13 +1600,29 @@ async fn serve_with<L: Listener, H: Service>(
                     .map_err(|e| std::io::Error::other(format!("{}", WaitError::Clock(e).frame())))?
                     .now();
                 let mut i = 0;
+                let mut stop_after_idle = false;
                 while i < connections.len() {
                     if connections[i].deadline().is_some_and(|at| now >= at) {
                         let expired = connections.remove(i);
+                        if matches!(
+                            expired.phase,
+                            Phase::Writing {
+                                after: AfterWrite::Close(Ended::Stop),
+                                ..
+                            }
+                        ) {
+                            stop_after_idle = true;
+                        }
                         finish_connection(cx, expired, Ended::Idle, service);
                     } else {
                         i += 1;
                     }
+                }
+                if stop_after_idle {
+                    for remaining in connections.drain(..) {
+                        finish_connection(cx, remaining, Ended::Closed, service);
+                    }
+                    return Ok(());
                 }
                 if service.deadline().is_some_and(|at| now >= at) {
                     service.tick(cx).await;
@@ -1608,9 +1652,13 @@ async fn serve_with<L: Listener, H: Service>(
                         peer_uid: peer.uid,
                         daemon_uid,
                     });
-                    if let Err(ended) =
-                        slot.queue_write(reply.as_bytes(), limits.max_frame_bytes, after)
-                    {
+                    if let Err(ended) = slot.queue_write(
+                        cx,
+                        limits.idle,
+                        reply.as_bytes(),
+                        limits.max_frame_bytes,
+                        after,
+                    ) {
                         finish_connection(cx, slot, ended, service);
                     } else {
                         connections.push(slot);
@@ -1626,6 +1674,8 @@ async fn serve_with<L: Listener, H: Service>(
                         let reply = protocol_fault(&fault).to_json(limits.protocol).render();
                         let after = AfterWrite::Close(Ended::Fault(fault));
                         if let Err(ended) = connections[idx].queue_write(
+                            cx,
+                            limits.idle,
                             reply.as_bytes(),
                             limits.max_frame_bytes,
                             after,
@@ -1644,6 +1694,8 @@ async fn serve_with<L: Listener, H: Service>(
                                     protocol_fault(&fault).to_json(limits.protocol).render();
                                 let after = AfterWrite::Close(Ended::Fault(fault));
                                 if let Err(ended) = connections[idx].queue_write(
+                                    cx,
+                                    limits.idle,
                                     reply.as_bytes(),
                                     limits.max_frame_bytes,
                                     after,
@@ -1666,6 +1718,8 @@ async fn serve_with<L: Listener, H: Service>(
                                 daemon_uid,
                             });
                             if let Err(ended) = connections[idx].queue_write(
+                                cx,
+                                limits.idle,
                                 reply.as_bytes(),
                                 limits.max_frame_bytes,
                                 after,
@@ -1718,12 +1772,20 @@ async fn serve_with<L: Listener, H: Service>(
                             AfterWrite::Continue
                         };
                         if let Err(ended) = connections[idx].queue_write(
+                            cx,
+                            limits.idle,
                             reply.as_bytes(),
                             limits.max_frame_bytes,
                             after,
                         ) {
                             let conn = connections.remove(idx);
                             finish_connection(cx, conn, ended, service);
+                            if next == Next::Stop {
+                                for remaining in connections.drain(..) {
+                                    finish_connection(cx, remaining, Ended::Closed, service);
+                                }
+                                return Ok(());
+                            }
                         }
                     }
                     ConnStep::WriteDone => match Phase::new_reading(cx, limits.idle) {
@@ -1739,8 +1801,15 @@ async fn serve_with<L: Listener, H: Service>(
                         }
                     },
                     ConnStep::Ended(ended) => {
-                        let is_stop = ended == Ended::Stop;
                         let conn = connections.remove(idx);
+                        let is_stop = ended == Ended::Stop
+                            || matches!(
+                                conn.phase,
+                                Phase::Writing {
+                                    after: AfterWrite::Close(Ended::Stop),
+                                    ..
+                                }
+                            );
                         finish_connection(cx, conn, ended, service);
                         if is_stop {
                             for remaining in connections.drain(..) {

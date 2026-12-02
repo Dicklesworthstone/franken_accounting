@@ -4324,6 +4324,64 @@ fn bundle_limits_refuse_too_many_balances_and_oversized_inline_documents_while_a
 }
 
 #[test]
+fn bundle_document_reads_must_reproduce_the_journal_citation() {
+    let mut h = harness();
+    h.post(h.rent, 25_000, b"bundle-document-binding");
+    let cp = h.checkpointed();
+    let (journal, stored_cp) = bundle_basis(&h.db, &h.ctx(), &h.book, &cp.stored, &h.signer)
+        .unwrap()
+        .unwrap();
+    let oid = h.evidence[0].document_oid;
+    let doc = read_document(&h.db, &oid).unwrap().unwrap();
+    let view = RedactedView::derive(&doc, 1, &[(0, 10)]);
+    let assemble = |read, inline_documents| {
+        fa_notary::bundle::assemble(
+            &journal,
+            &stored_cp,
+            &BundleRequest {
+                scope: BundleScope::Prefix,
+                balances: Vec::new(),
+                inline_documents,
+            },
+            &std::collections::BTreeMap::from([(oid, read)]),
+        )
+    };
+
+    for (read, inline) in [
+        (DocumentRead::Full(doc.clone()), false),
+        (DocumentRead::Full(doc.clone()), true),
+        (DocumentRead::Redacted(view.clone()), false),
+    ] {
+        let bundle = assemble(read, inline).unwrap().unwrap();
+        let report =
+            fa_verify::verify_bundle(&bundle.bytes, &[h.signer.public_key()], None).unwrap();
+        assert!(report.verified(), "{:#?}", not_passed(&report));
+        assert_eq!(report.summary.inline, u64::from(inline));
+    }
+
+    let mut altered_bytes = doc.clone();
+    altered_bytes.bytes[0] ^= 1;
+    let mut foreign_book = doc;
+    foreign_book.book_id.0[0] ^= 1;
+    let mut wrong_original = view.clone();
+    wrong_original.original.0[0] ^= 1;
+    let mut altered_header = view;
+    altered_header.kind ^= 1;
+    for (read, inline) in [
+        (DocumentRead::Full(altered_bytes.clone()), false),
+        (DocumentRead::Full(altered_bytes), true),
+        (DocumentRead::Full(foreign_book), true),
+        (DocumentRead::Redacted(wrong_original), false),
+        (DocumentRead::Redacted(altered_header), false),
+    ] {
+        assert!(matches!(
+            assemble(read, inline),
+            Err(KernelError::Corrupt(message)) if message.contains("does not match the bundle's book and commitment")
+        ));
+    }
+}
+
+#[test]
 fn litigation_production_multi_matter_bates_privilege_and_fre902_end_to_end() {
     use fa_notary::{
         BatesAssignment, ConfidentialityDesignation, LoadFileFormat, PrivilegeMetadata,

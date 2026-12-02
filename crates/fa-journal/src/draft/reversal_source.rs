@@ -59,7 +59,7 @@ pub fn admit_reversal_source<V: asupersync::fs::Vfs + Clone>(
                     .any(|link| link.target.vid == target)
         })
     {
-        return Ok(Err(not_open(&view.body, view.state)));
+        return Ok(Err(not_open(&view.body, view.state, Some(capability))));
     }
     let current = match crate::policy::current_at(db, book, capability)? {
         Ok(current) => current,

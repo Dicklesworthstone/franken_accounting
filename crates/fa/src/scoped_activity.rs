@@ -351,6 +351,12 @@ impl ScopedPeriodActivityCertificate {
     }
 }
 
+struct ScopedActivityRequest<'a> {
+    periods: &'a [String],
+    known_at: Option<CommitSeq>,
+    produce: bool,
+}
+
 /// Admit an account-subtree period-activity read or certification before
 /// loading any leg or entry payload, returning the resolved subtree and
 /// admitted recorded sequence.
@@ -360,9 +366,7 @@ fn admit_and_resolve<V: Vfs + Clone>(
     book: &BookContext,
     principal: VId,
     capability: &Capability,
-    periods: &[String],
-    known_at: Option<CommitSeq>,
-    produce: bool,
+    request: ScopedActivityRequest<'_>,
 ) -> Outcome<(ResolvedAccountSubtree, Vec<String>)> {
     let query = cx.query();
     query.checkpoint().map_err(BookError::Context)?;
@@ -371,13 +375,12 @@ fn admit_and_resolve<V: Vfs + Clone>(
             Ok(authority) => authority,
             Err(refusal) => return Ok(Err(refusal)),
         };
-    if produce {
-        if let Err(denial) =
+    if request.produce
+        && let Err(denial) =
             fa_policy::require(capability, Op::Produce, "certifying scoped period activity")
                 .and_then(|()| fa_policy::admit_direct_write(capability))
-        {
-            return Ok(Err(fa_journal::policy::refusal(&denial)));
-        }
+    {
+        return Ok(Err(fa_journal::policy::refusal(&denial)));
     }
     let Some(roots) = capability.accounts() else {
         return Ok(Err(Refusal::new(
@@ -388,22 +391,25 @@ fn admit_and_resolve<V: Vfs + Clone>(
             "use an account-subtree capability, or call the whole-book period activity path",
         )));
     };
-    let canonical_periods = canonical_sorted(periods.to_vec());
+    let canonical_periods = canonical_sorted(request.periods.to_vec());
     if canonical_periods.is_empty() {
         return Err(fa_registers::RegisterError::InvalidSelection(
             "select at least one period".into(),
         )
         .into());
     }
-    let observes = match known_at {
+    let observes = match request.known_at {
         Some(seq) => fa_policy::Observes::At(seq),
         None => fa_policy::Observes::Head,
     };
     if let Err(denial) = fa_policy::admit::reach_recorded(capability, observes) {
         return Ok(Err(fa_journal::policy::refusal(&denial)));
     }
+    if let Err(denial) = fa_policy::admit::reach_periods(capability, Some(&canonical_periods)) {
+        return Ok(Err(fa_journal::policy::refusal(&denial)));
+    }
     let head = db.frontier().map_err(KernelError::from)?;
-    let at = known_at.unwrap_or(head);
+    let at = request.known_at.unwrap_or(head);
     if at > head {
         return Err(fa_registers::RegisterError::InvalidSelection(format!(
             "known-at sequence {} is beyond book head {}",
@@ -495,9 +501,11 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             &self.context,
             principal,
             capability,
-            periods,
-            known_at,
-            false,
+            ScopedActivityRequest {
+                periods,
+                known_at,
+                produce: false,
+            },
         )? {
             Ok(admitted) => admitted,
             Err(refusal) => return Ok(Err(refusal)),
@@ -531,9 +539,11 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             &self.context,
             principal,
             capability,
-            periods,
-            known_at,
-            true,
+            ScopedActivityRequest {
+                periods,
+                known_at,
+                produce: true,
+            },
         )? {
             Ok(admitted) => admitted,
             Err(refusal) => return Ok(Err(refusal)),
@@ -581,6 +591,16 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(authority) => authority,
             Err(refusal) => return Ok(Err(refusal)),
         };
+        if let Err(denial) = fa_policy::admit::reach_recorded(
+            capability,
+            fa_policy::Observes::At(certificate.known_at),
+        ) {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        if let Err(denial) = fa_policy::admit::reach_periods(capability, Some(&certificate.periods))
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
         if let Err(refusal) = certificate.validate() {
             return Ok(Err(refusal));
         }

@@ -55,8 +55,8 @@ use fa_model::entry::{AUTO_REVERSE_EXTENSION, DATE_BASIS_EXTENSION};
 use fa_model::limits::MAX_BATCH_ENTRIES;
 use fa_model::symbols::{label, property, relation};
 use fa_model::{
-    ControlPayload, EntryClass, EntryOrigin, EntryPayload, EntryRef, Id128, LegPayload,
-    ScheduleTrigger, Supersession, SupersessionKind, entry_mirrors, period_vid,
+    ControlPayload, EntryClass, EntryOrigin, EntryPayload, EntryRef, Id128, LegPayload, Reader,
+    ScheduleTrigger, Supersession, SupersessionKind, Writer, entry_mirrors, period_vid,
 };
 use fa_money::Side;
 use fa_policy::Party;
@@ -146,13 +146,13 @@ pub fn with_auto_reverse(mut p: EntryPayload, reverse_on: DateDay) -> EntryPaylo
     p
 }
 
-/// The `fa:effective-date-basis:v1` bytes: `policy: u8 ‖ tick_ref: u128 LE`.
-#[must_use]
-pub fn date_basis_bytes(policy: TimeZonePolicy, tick: VId) -> Vec<u8> {
-    let mut b = Vec::with_capacity(17);
-    b.push(policy.tag());
-    b.extend_from_slice(&tick.0.to_le_bytes());
-    b
+/// The `fa:effective-date-basis:v1` bytes: the canonical time-zone policy
+/// followed by `tick_ref: u128 LE`. UTC retains its 17-byte encoding.
+pub fn date_basis_bytes(policy: TimeZonePolicy, tick: VId) -> Result<Vec<u8>, KernelError> {
+    let mut w = Writer::new();
+    policy.encode(&mut w);
+    w.u128(tick.0);
+    Ok(w.finish()?)
 }
 
 /// The date basis a minted entry records: `Ok(None)` without it.
@@ -164,18 +164,15 @@ pub fn date_basis(p: &EntryPayload) -> Result<Option<(TimeZonePolicy, VId)>, Str
     else {
         return Ok(None);
     };
-    let (Some(tag), Ok(tick)) = (
-        b.first(),
-        <[u8; 16]>::try_from(b.get(1..).unwrap_or_default()),
-    ) else {
-        return Err(format!(
-            "the fa:effective-date-basis:v1 extension is {} bytes, not 17",
-            b.len()
-        ));
-    };
-    let policy = TimeZonePolicy::from_tag(*tag)
-        .ok_or_else(|| format!("unregistered time_zone_policy tag {tag}"))?;
-    Ok(Some((policy, VId(u128::from_le_bytes(tick)))))
+    let mut r = Reader::new(b);
+    let field = "effective_date_basis.time_zone_policy";
+    let tag = r.u8(field).map_err(|e| e.to_string())?;
+    let policy = TimeZonePolicy::decode_tag(&mut r, field, tag).map_err(|e| e.to_string())?;
+    let tick = r
+        .u128("effective_date_basis.tick_ref")
+        .map_err(|e| e.to_string())?;
+    r.finish().map_err(|e| e.to_string())?;
+    Ok(Some((policy, VId(tick))))
 }
 
 /// The commitment to a schedule's bound effects: the exact side swap of the
@@ -1026,7 +1023,7 @@ pub(crate) fn mint<V: asupersync::fs::Vfs + Clone>(
         }
     }
     let legs = swapped(&target.proposal.legs);
-    let mut extensions = vec![(DATE_BASIS_EXTENSION, date_basis_bytes(policy, tick.entry))];
+    let mut extensions = vec![(DATE_BASIS_EXTENSION, date_basis_bytes(policy, tick.entry)?)];
     // These source commitments survive an exact manual reversal too. The
     // original auto-reversal request itself never propagates to its result.
     extensions.extend(
@@ -1834,6 +1831,7 @@ pub fn verify_schedules<V: asupersync::fs::Vfs + Clone>(
     let mut expected: BTreeMap<VId, (EntryRef, DateDay, String)> = BTreeMap::new();
     let mut stored: BTreeMap<VId, Schedule> = BTreeMap::new();
     let mut cancels: BTreeMap<VId, (VId, VId)> = BTreeMap::new();
+    let time_zone = book_policy(db)?;
     let known_at = db.frontier()?;
     for row in crate::op_witness::vertices_at(db, known_at)? {
         if row.labels.contains(&label::REVERSAL_SCHEDULE) {
@@ -1926,18 +1924,27 @@ pub fn verify_schedules<V: asupersync::fs::Vfs + Clone>(
                 .vertex_at(target.vid, known_at)?
                 .ok_or_else(|| KernelError::Corrupt("a scheduled target is missing".into()))?;
             let original = crate::entry_storage::decode_at(db, &target_row, known_at)?;
+            let before = CommitSeq(rrow.created_at.0.saturating_sub(1));
+            let bound_date = match date_basis(&reversal.proposal) {
+                Ok(Some((policy, tick_ref))) if Some(policy) == time_zone => {
+                    crate::sweep::latest_tick_at(db, Some(before))?.is_some_and(|tick| {
+                        tick.entry == tick_ref
+                            && policy.civil_date(tick.observed_utc_ns) >= *reverse_on
+                    })
+                }
+                _ => false,
+            };
             let exact = crate::post::exact_side_swap(&original.proposal, &reversal.proposal)
                 && reversal.proposal.legs == swapped(&original.proposal.legs)
                 && reversal.proposal.effective_date == *reverse_on
                 && reversal.proposal.principal_ref == system_principal(book.book_id)
-                && matches!(date_basis(&reversal.proposal), Ok(Some(_)));
+                && bound_date;
             if !exact {
                 v.drift.push(format!(
                     "the scheduled reversal of {:032x} is not the bound effect",
                     target.vid.0
                 ));
             }
-            let before = CommitSeq(rrow.created_at.0.saturating_sub(1));
             if let Err(refusal) = crate::post::admit_accounts(
                 db,
                 book,
@@ -2045,7 +2052,7 @@ mod tests {
         assert!(auto_reverse(&p).is_err());
         p.extensions = vec![(
             DATE_BASIS_EXTENSION,
-            date_basis_bytes(TimeZonePolicy::Utc, VId(77)),
+            date_basis_bytes(TimeZonePolicy::Utc, VId(77)).unwrap(),
         )];
         assert_eq!(date_basis(&p), Ok(Some((TimeZonePolicy::Utc, VId(77)))));
         p.extensions = vec![(DATE_BASIS_EXTENSION, vec![9; 17])];

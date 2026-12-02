@@ -99,6 +99,7 @@ usage: fa-verify <command> <file> [options] [--json] [--hex]
 commands:
   access-log   <proof> --book HEX32 --branch HEX32 --key K...
                --after-seq N --through-seq N [--reader HEX32] [--expect-checkpoint HEX64]
+               [--certificate C --expect-certificate HEX64]
                                                 one portable complete access-attempt proof;
                                                 book, branch, interval and reader are your selection
                <prefix> --state S --checkpoint C --key K...
@@ -189,6 +190,8 @@ options:
                  the lower bound cannot precede S's authenticated access_after boundary
   --reader HEX32 access-log: optional principal ID, exactly 32 hex digits (optional 0x);
                  names are display data. Attempts do not prove successful delivery.
+  --certificate C --expect-certificate HEX64  access-log: verify the retained report's
+                 complete output against a portable proof and your independent certificate digest.
   --account A    scope and bundle take an account vid in decimal or 0x-prefixed hex.
                  ADS takes the chart account code as written, including any leading zeros.
   --through D    ADS recipient cutoff in days since 1970-01-01. With --expect-checkpoint,
@@ -259,11 +262,13 @@ const COMMANDS: [&str; 14] = [
 ];
 
 /// Flags that take a value, and the switches.
-const VALUE_FLAGS: [&str; 32] = [
+const VALUE_FLAGS: [&str; 34] = [
     "--state",
     "--book",
     "--branch",
     "--expect-checkpoint",
+    "--certificate",
+    "--expect-certificate",
     "--after-seq",
     "--through-seq",
     "--reader",
@@ -304,6 +309,8 @@ fn admitted(command: &str) -> &'static [&'static str] {
             "--proof",
             "--state",
             "--checkpoint",
+            "--certificate",
+            "--expect-certificate",
             "--book",
             "--branch",
             "--expect-checkpoint",

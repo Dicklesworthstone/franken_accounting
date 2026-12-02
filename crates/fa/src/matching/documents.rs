@@ -246,7 +246,16 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             ))));
         }
         if let Err(refusal) = self
-            .prepare_report_history(cx, capability.holder(), capability, Some(at))
+            .prepare_three_way_prefix(
+                cx,
+                capability,
+                at,
+                [
+                    request.purchase_order_oid,
+                    request.receiving_report_oid,
+                    request.invoice_oid,
+                ],
+            )
             .await?
         {
             return Ok(Err(refusal));

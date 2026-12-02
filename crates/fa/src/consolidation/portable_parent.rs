@@ -278,8 +278,9 @@ impl ReconstructedSchema {
                 ));
             }
             // Other registered schema control kinds do not mutate immutable
-            // account labels/types or fiscal period boundaries.
-            5..=12 | 14..=25 => {}
+            // account labels/types or fiscal period boundaries. Kind 24
+            // (principal key registration) belongs solely to PolicyControl.
+            5..=12 | 14..=23 | 25 => {}
             other => {
                 return Err(verify_refusal(
                     format!("unsupported parent schema control kind {other}"),
@@ -795,8 +796,8 @@ fn authenticate_major2_units(
 enum RegVal {
     Text(String),
     Int(i128),
-    Bool(bool),
-    Array(Vec<RegVal>),
+    Bool,
+    Array,
 }
 
 type RegTable = BTreeMap<String, RegVal>;
@@ -867,8 +868,7 @@ impl<'a> RegCursor<'a> {
                 Ok(RegVal::Int(i128::from_le_bytes(raw)))
             }
             3 => match self.take(1)?[0] {
-                0 => Ok(RegVal::Bool(false)),
-                1 => Ok(RegVal::Bool(true)),
+                0 | 1 => Ok(RegVal::Bool),
                 _ => Err(verify_refusal(
                     "noncanonical registry boolean",
                     "supply a valid bundle",
@@ -876,11 +876,10 @@ impl<'a> RegCursor<'a> {
             },
             4 => {
                 let n = self.count(65_536, 1)?;
-                let mut out = Vec::with_capacity(n);
                 for _ in 0..n {
-                    out.push(self.value(depth + 1)?);
+                    let _ = self.value(depth + 1)?;
                 }
-                Ok(RegVal::Array(out))
+                Ok(RegVal::Array)
             }
             _ => Err(verify_refusal(
                 "unsupported canonical registry value tag",
@@ -969,7 +968,7 @@ fn parse_canonical_units_document(bytes: &[u8]) -> Result<UnitRegistry, Refusal>
         ));
     }
 
-    let get_int = |row: &RegTable, key: &str| -> Result<i128, Refusal> {
+    fn get_int(row: &RegTable, key: &str) -> Result<i128, Refusal> {
         match row.get(key) {
             Some(RegVal::Int(v)) => Ok(*v),
             _ => Err(verify_refusal(
@@ -977,8 +976,8 @@ fn parse_canonical_units_document(bytes: &[u8]) -> Result<UnitRegistry, Refusal>
                 "supply a valid bundle",
             )),
         }
-    };
-    let get_str = |row: &RegTable, key: &str| -> Result<&str, Refusal> {
+    }
+    fn get_str<'a>(row: &'a RegTable, key: &str) -> Result<&'a str, Refusal> {
         match row.get(key) {
             Some(RegVal::Text(s)) => Ok(s.as_str()),
             _ => Err(verify_refusal(
@@ -986,7 +985,7 @@ fn parse_canonical_units_document(bytes: &[u8]) -> Result<UnitRegistry, Refusal>
                 "supply a valid bundle",
             )),
         }
-    };
+    }
 
     let mut registry = UnitRegistry::empty();
     for row in rows {
@@ -995,8 +994,8 @@ fn parse_canonical_units_document(bytes: &[u8]) -> Result<UnitRegistry, Refusal>
         let code = get_str(&row, "code")?.to_string();
         let scale = u8::try_from(get_int(&row, "scale")?)
             .map_err(|_| verify_refusal("unit scale out of u8 range", "supply a valid bundle"))?;
-        let version = u32::try_from(get_int(&row, "version")?).map_err(|_| {
-            verify_refusal("unit version out of u32 range", "supply a valid bundle")
+        let version = u16::try_from(get_int(&row, "version")?).map_err(|_| {
+            verify_refusal("unit version out of u16 range", "supply a valid bundle")
         })?;
         let kind_str = get_str(&row, "kind")?;
         let kind = match kind_str {
@@ -1233,13 +1232,62 @@ impl ReplayedParentTrialBalance {
                 canonical_bytes,
             }) = &entry.proposal.control
             {
-                if entry.proposal.class != EntryClass::SCHEMA_CONTROL {
+                use fa_journal::principal_key::{
+                    SCHEMA_CHANGE_PRINCIPAL_KEY, SCHEMA_CHANGE_PRINCIPAL_KEY_RETIREMENT,
+                };
+                let key_control = match *kind {
+                    SCHEMA_CHANGE_PRINCIPAL_KEY => Some(
+                        fa_policy::PrincipalKey::decode(canonical_bytes)
+                            .map(|key| (key.book_id, key.principal, key.key_id())),
+                    ),
+                    SCHEMA_CHANGE_PRINCIPAL_KEY_RETIREMENT => Some(
+                        fa_policy::principal_key::PrincipalKeyRetirement::decode(canonical_bytes)
+                            .map(|key| (key.book_id, key.principal, key.key_id)),
+                    ),
+                    _ => None,
+                };
+                if let Some(key) = key_control {
+                    let (book_id, principal, key_id) = key.map_err(|error| {
+                        verify_refusal(
+                            format!(
+                                "malformed parent principal-key control at leaf {}: {error}",
+                                leaf.index
+                            ),
+                            "supply a bundle from a valid parent book",
+                        )
+                    })?;
+                    if entry.proposal.class != EntryClass::POLICY_CONTROL
+                        || entry.proposal.branch_id != Id128::TRUNK
+                        || entry.proposal.effective_period.is_some()
+                        || !entry.proposal.legs.is_empty()
+                        || !entry.proposal.unit_totals.is_empty()
+                        || entry.proposal.base_totals.is_some()
+                        || book_id != cert.book_id
+                        || principal != entry.proposal.principal_ref
+                        || !matches!(
+                            entry.proposal.origin,
+                            EntryOrigin::Control {
+                                control_kind: ControlKind::PRINCIPAL_KEY,
+                                spec_body_digest,
+                            } if spec_body_digest == key_id
+                        )
+                    {
+                        return Err(verify_refusal(
+                            format!(
+                                "parent principal-key control at leaf {} has an inconsistent class, branch, monetary shape, book, principal, or origin",
+                                leaf.index
+                            ),
+                            "supply a bundle from a valid parent book",
+                        ));
+                    }
+                } else if entry.proposal.class != EntryClass::SCHEMA_CONTROL {
                     return Err(verify_refusal(
                         "parent schema payload appears outside SchemaControl",
                         "supply a bundle from a valid parent book",
                     ));
+                } else {
+                    schema.apply(*kind, canonical_bytes, cert.book_id)?;
                 }
-                schema.apply(*kind, canonical_bytes, cert.book_id)?;
             } else if entry.proposal.class == EntryClass::SCHEMA_CONTROL {
                 return Err(verify_refusal(
                     format!(
@@ -1332,7 +1380,7 @@ impl ReplayedParentTrialBalance {
                 schema
                     .periods
                     .iter()
-                    .filter(|(_, &(start, _))| start <= *day)
+                    .filter(|(_, (start, _))| *start <= *day)
                     .map(|(code, _)| code.clone())
                     .collect(),
                 *day,

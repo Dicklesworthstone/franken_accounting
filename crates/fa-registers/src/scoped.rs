@@ -32,7 +32,7 @@ use fgdb_types::{CanonicalDecimal, CanonicalScalar, CommitSeq, QueryCx, VId};
 
 use crate::{
     RegisterCapacity, RegisterError, TbRow, TrialBalance, capacity_add, entry_from_row,
-    entry_period, period_at, report_checkpoint,
+    entry_period, period_at, report_checkpoint, resolve_known_at,
 };
 
 /// Domain separator committing the resolved account subtree at `(book, known_at, chart_epoch)`.
@@ -146,6 +146,7 @@ pub fn resolve_account_subtree_at<V: asupersync::fs::Vfs + Clone>(
     work: &mut ScopedReadWork,
 ) -> Result<ResolvedAccountSubtree, RegisterError> {
     report_checkpoint(cx)?;
+    let known_at = resolve_known_at(db, Some(known_at))?;
     if roots.is_empty() {
         return Err(RegisterError::InvalidSelection(
             "account-subtree scope requires at least one root account code".into(),
@@ -302,12 +303,17 @@ pub fn scoped_period_activity<V: asupersync::fs::Vfs + Clone>(
     allow_partial_view: bool,
 ) -> Result<ScopedPeriodActivity, RegisterError> {
     report_checkpoint(cx)?;
+    if subtree.book_id != book.book_id {
+        return Err(RegisterError::InvalidSelection(
+            "resolved account subtree belongs to a different book".into(),
+        ));
+    }
     if periods.is_empty() {
         return Err(RegisterError::InvalidSelection(
             "select at least one period".into(),
         ));
     }
-    let known_at = subtree.known_at;
+    let known_at = resolve_known_at(db, Some(subtree.known_at))?;
     let unique_periods: BTreeSet<String> = periods.iter().cloned().collect();
     let mut selected_periods = Vec::with_capacity(unique_periods.len());
     let mut period_ranges = Vec::with_capacity(unique_periods.len());
@@ -678,4 +684,150 @@ pub fn scoped_period_activity<V: asupersync::fs::Vfs + Clone>(
         observable_entries,
         work,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use asupersync::Budget;
+    use asupersync::runtime::RuntimeBuilder;
+    use fa_journal::{AccountSpec, BookSpec, Capability, UnitPolicy, create_book, create_periods, install_chart};
+    use fa_model::{Erasable, SealKey, SymbolTable};
+    use fa_money::UnitRegistry;
+    use fa_time::FiscalCalendar;
+    use fgdb::DatabaseKeys;
+    use fgdb_types::context::PurposeContexts;
+    use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+    #[test]
+    fn scoped_reads_validate_known_at_frontier_and_subtree_book_identity() {
+        let runtime = RuntimeBuilder::new().build().expect("runtime");
+        let root = runtime.request_cx_with_budget(Budget::INFINITE);
+        let ctx = PurposeContexts::narrow_runtime_root(&root);
+        let keys = DatabaseKeys::new(
+            [0x5a; 32],
+            DatabaseSecurityNamespaceId([0x5b; 32]),
+            [0x5c; 32],
+        );
+        let mut db = runtime
+            .block_on(async { Database::open_memory(&ctx.commit(), keys).await })
+            .expect("open");
+        let units = UnitRegistry::with_defaults();
+        let usd = units.lookup("USD").unwrap();
+        let calendar = FiscalCalendar::monthly("cal", 1, 1).unwrap();
+        let book_id = Id128([0x41; 16]);
+        let spec = BookSpec {
+            book_id,
+            name: "Scoped Co".into(),
+            base_unit: usd,
+            calendar: calendar.clone(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        };
+        let symbols = SymbolTable::compiled();
+        runtime
+            .block_on(async { create_book(&mut db, &ctx, &spec, &units, &symbols).await })
+            .expect("create_book");
+        let book = BookContext {
+            book_id,
+            calendar,
+            units,
+            seal_key: SealKey([0x12; 32]),
+            symbols,
+        };
+        let chart = vec![AccountSpec {
+            code: "1000".into(),
+            name: "Cash".into(),
+            account_type: 1,
+            normal_balance: 0,
+            is_leaf: true,
+            unit_policy: UnitPolicy::Single(usd),
+            parent_code: None,
+            limit: None,
+        }];
+        let cap = Capability::embedded(VId(1), &["schema_change"]).unwrap();
+        runtime
+            .block_on(async {
+                install_chart(
+                    &mut db,
+                    &ctx,
+                    &book,
+                    &chart,
+                    VId(1),
+                    DateDay::from_ymd(2026, 1, 1).unwrap(),
+                    b"scoped-chart",
+                    Erasable::seal(&"chart".to_string(), None, &book.seal_key, [1; 32], [2; 24]),
+                    &cap,
+                )
+                .await
+            })
+            .expect("kernel")
+            .expect("chart");
+        let (_, periods) = runtime
+            .block_on(async {
+                create_periods(
+                    &mut db,
+                    &ctx,
+                    &book,
+                    2026,
+                    VId(1),
+                    Erasable::seal(
+                        &"periods".to_string(),
+                        None,
+                        &book.seal_key,
+                        [3; 32],
+                        [4; 24],
+                    ),
+                    &cap,
+                )
+                .await
+            })
+            .expect("kernel")
+            .expect("periods");
+        let period = periods[0].clone();
+        let head = db.frontier().unwrap();
+        let beyond = CommitSeq(head.0 + 1);
+
+        // Positive control: frontier known_at and matching book succeed.
+        let mut work = ScopedReadWork::default();
+        let subtree = resolve_account_subtree_at(
+            &db,
+            None,
+            &book,
+            &["1000".to_string()],
+            head,
+            &mut work,
+        )
+        .expect("frontier subtree resolves");
+        let activity = scoped_period_activity(&db, None, &book, &[period.clone()], &subtree, false)
+            .expect("matching book and frontier succeed");
+        assert_eq!(activity.trial_balance.known_at, head);
+
+        // Negative: future known_at rejected by resolve_account_subtree_at.
+        let err = resolve_account_subtree_at(
+            &db,
+            None,
+            &book,
+            &["1000".to_string()],
+            beyond,
+            &mut ScopedReadWork::default(),
+        )
+        .expect_err("future known_at must be rejected");
+        assert!(matches!(err, RegisterError::InvalidSelection(_)), "{err:?}");
+
+        // Negative: cross-book subtree rejected by scoped_period_activity.
+        let mut wrong_book = subtree.clone();
+        wrong_book.book_id = Id128([0x99; 16]);
+        let err = scoped_period_activity(&db, None, &book, &[period.clone()], &wrong_book, false)
+            .expect_err("cross-book subtree must be rejected");
+        assert!(matches!(err, RegisterError::InvalidSelection(_)), "{err:?}");
+
+        // Negative: future known_at in subtree rejected by scoped_period_activity.
+        let mut future_subtree = subtree;
+        future_subtree.known_at = beyond;
+        let err = scoped_period_activity(&db, None, &book, &[period], &future_subtree, false)
+            .expect_err("future subtree known_at must be rejected");
+        assert!(matches!(err, RegisterError::InvalidSelection(_)), "{err:?}");
+    }
 }

@@ -223,6 +223,7 @@ struct ProposalPrefix {
     branch_id: [u8; 16],
     class: u16,
     effective_date: i32,
+    has_effective_period: bool,
     legs: Vec<Leg>,
     leg_details: Vec<LegDetails>,
 }
@@ -315,7 +316,8 @@ fn read_proposal_prefix(r: &mut Reader<'_>) -> Result<ProposalPrefix, DecodeErro
         r.i32("entry.document_date")?;
     }
     skip_erasable(r, "entry.description")?;
-    if r.present("entry.effective_period")? {
+    let has_effective_period = r.present("entry.effective_period")?;
+    if has_effective_period {
         r.bytes(MAX_RECORD_BYTES, "entry.effective_period.calendar")?;
         r.bytes(MAX_RECORD_BYTES, "entry.effective_period.code")?;
     }
@@ -388,6 +390,7 @@ fn read_proposal_prefix(r: &mut Reader<'_>) -> Result<ProposalPrefix, DecodeErro
         branch_id,
         class,
         effective_date,
+        has_effective_period,
         legs: parsed,
         leg_details,
     })
@@ -586,16 +589,16 @@ pub fn cited_documents(proposal: &[u8]) -> Result<Vec<[u8; 32]>, DecodeError> {
     Ok(commits)
 }
 
-/// The fields between an `fa:entry:v1` proposal's control payload and its
-/// principal reference, skipped exactly; returns `principal_ref`.
-fn skip_to_principal(r: &mut Reader<'_>) -> Result<u128, DecodeError> {
+/// Skip the per-unit and functional totals, reporting whether either exists.
+fn skip_totals(r: &mut Reader<'_>) -> Result<bool, DecodeError> {
     let n = r.count(MAX_ENVELOPE_LIST, 4 + 16 + 16, "entry.unit_totals")?;
     for _ in 0..n {
         r.u32("unit_total.unit_id")?;
         r.i128("unit_total.debits")?;
         r.i128("unit_total.credits")?;
     }
-    if r.present("entry.base_totals")? {
+    let has_base_totals = r.present("entry.base_totals")?;
+    if has_base_totals {
         r.u32("base_totals.unit_id")?;
         r.i128("base_totals.debits")?;
         r.i128("base_totals.credits")?;
@@ -609,49 +612,115 @@ fn skip_to_principal(r: &mut Reader<'_>) -> Result<u128, DecodeError> {
             amount(r, "residual.amount")?;
         }
     }
+    Ok(n != 0 || has_base_totals)
+}
+
+/// The fields between an `fa:entry:v1` proposal's control payload and its
+/// principal reference, skipped exactly; returns `principal_ref`.
+fn skip_to_principal(r: &mut Reader<'_>) -> Result<u128, DecodeError> {
+    skip_totals(r)?;
     r.bytes(MAX_FIELD_BYTES, "entry.idempotency_key")?;
     skip_origin(r)?;
     r.u128("entry.principal_ref")
 }
 
-/// `PolicyControl`, the class a principal-key generation is journaled in.
+/// `PolicyControl`, the class principal-key lifecycle records are journaled in.
 const CLASS_POLICY_CONTROL: u16 = 18;
 const CONTROL_SCHEMA_CHANGE: u8 = 1;
+const ORIGIN_CONTROL: u8 = 3;
+const CONTROL_KIND_PRINCIPAL_KEY: u16 = 20;
 const SCHEMA_CHANGE_PRINCIPAL_KEY: u16 = 24;
+const SCHEMA_CHANGE_PRINCIPAL_KEY_RETIREMENT: u16 = 27;
 /// An entry cites at most this many approvals.
 const MAX_ENTRY_APPROVALS: usize = 256;
 
-/// A principal-key generation (a PolicyControl `SchemaChange` of kind 24)
-/// in an `fa:entry:v1` proposal.
-pub(crate) struct KeyControl<'a> {
-    /// The control's canonical bytes: the key generation's body.
-    pub canonical: &'a [u8],
-    /// The principal that recorded it.
-    pub principal_ref: u128,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyControlKind {
+    Registration,
+    Retirement,
 }
 
-/// The principal-key generation `proposal` carries, or `None` for any other
-/// proposal. Nothing about the key itself is judged here.
+impl KeyControlKind {
+    pub(crate) fn from_schema_kind(kind: u16) -> Option<Self> {
+        match kind {
+            SCHEMA_CHANGE_PRINCIPAL_KEY => Some(Self::Registration),
+            SCHEMA_CHANGE_PRINCIPAL_KEY_RETIREMENT => Some(Self::Retirement),
+            _ => None,
+        }
+    }
+}
+
+/// A principal-key lifecycle control in an `fa:entry:v1` proposal.
+pub(crate) struct KeyControl<'a> {
+    pub kind: KeyControlKind,
+    /// The control's canonical body.
+    pub canonical: &'a [u8],
+    book_id: [u8; 16],
+    principal_ref: u128,
+    nonmonetary_trunk_policy: bool,
+    origin_key_id: Option<[u8; 32]>,
+}
+
+impl KeyControl<'_> {
+    /// The signed body must describe the same key and actor as the journal
+    /// entry. An authenticated payload alone does not establish the binding.
+    pub(crate) fn binds(&self, book_id: &[u8; 16], principal: u128, key_id: &[u8; 32]) -> bool {
+        self.nonmonetary_trunk_policy
+            && self.book_id == *book_id
+            && self.principal_ref == principal
+            && self.origin_key_id == Some(*key_id)
+    }
+}
+
+/// The registration candidate `proposal` carries, if any. The caller
+/// checks the decoded key with [`KeyControl::binds`].
 pub(crate) fn principal_key_control(
+    proposal: &[u8],
+) -> Result<Option<KeyControl<'_>>, DecodeError> {
+    Ok(principal_key_lifecycle_control(proposal)?
+        .filter(|control| control.kind == KeyControlKind::Registration))
+}
+
+/// Recognize registrations and retirements for complete-prefix replay.
+pub(crate) fn principal_key_lifecycle_control(
     proposal: &[u8],
 ) -> Result<Option<KeyControl<'_>>, DecodeError> {
     let mut r = Reader::new(proposal);
     let prefix = read_proposal_prefix(&mut r)?;
-    if prefix.class != CLASS_POLICY_CONTROL || !r.present("entry.control")? {
+    if !r.present("entry.control")? {
         return Ok(None);
     }
     if r.u8("control.tag")? != CONTROL_SCHEMA_CHANGE {
         return Ok(None);
     }
-    let kind = r.u16("control.kind")?;
+    let schema_kind = r.u16("control.kind")?;
     let canonical = r.bytes(MAX_FIELD_BYTES, "control.canonical_bytes")?;
-    if kind != SCHEMA_CHANGE_PRINCIPAL_KEY {
+    let Some(kind) = KeyControlKind::from_schema_kind(schema_kind) else {
         return Ok(None);
-    }
-    let principal_ref = skip_to_principal(&mut r)?;
+    };
+    let has_totals = skip_totals(&mut r)?;
+    r.bytes(MAX_FIELD_BYTES, "entry.idempotency_key")?;
+    let mut origin = Reader::new(&proposal[proposal.len() - r.remaining()..]);
+    let origin_key_id = if origin.u8("origin.tag")? == ORIGIN_CONTROL
+        && origin.u16("origin.control_kind")? == CONTROL_KIND_PRINCIPAL_KEY
+    {
+        Some(origin.fixed("origin.spec_body_digest")?)
+    } else {
+        None
+    };
+    skip_origin(&mut r)?;
+    let principal_ref = r.u128("entry.principal_ref")?;
     Ok(Some(KeyControl {
+        kind,
         canonical,
+        book_id: prefix.book_id,
         principal_ref,
+        nonmonetary_trunk_policy: prefix.class == CLASS_POLICY_CONTROL
+            && prefix.branch_id == [0; 16]
+            && !prefix.has_effective_period
+            && prefix.legs.is_empty()
+            && !has_totals,
+        origin_key_id,
     }))
 }
 

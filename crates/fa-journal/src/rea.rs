@@ -1188,6 +1188,9 @@ pub async fn create_legal_entity<V: asupersync::fs::Vfs + Clone>(
     if let Some(refusal) = admit_schema_change(db, book, principal_ref, capability)? {
         return Ok(Err(refusal));
     }
+    if let Err(refusal) = crate::policy::capability_admitted(db, book, capability)? {
+        return Ok(Err(refusal));
+    }
     if spec.code.is_empty() || spec.code.len() > 32 {
         return Ok(Err(Refusal::new(
             code::STRUCTURE,
@@ -1422,15 +1425,16 @@ pub async fn create_legal_entity<V: asupersync::fs::Vfs + Clone>(
             target_vid: levid,
             already_recorded: false,
         })),
-        Err(WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { detail, .. })) => {
-            Ok(Err(Refusal::new(
-                code::CONFLICT,
-                exit::CONFLICT,
-                format!("a concurrent commit invalidated create_legal_entity's witness: {detail}"),
-                "FG-LAW-FCW-01 (first committer wins)",
-                "retry create_legal_entity against the new frontier",
-            )))
-        }
+        Err(
+            WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { .. })
+            | WriteTxnError::Write(fgdb::WriteError::CompareAndSetMismatch(_)),
+        ) => Ok(Err(Refusal::new(
+            code::CONFLICT,
+            exit::CONFLICT,
+            "a concurrent commit invalidated create_legal_entity's witness",
+            "FG-LAW-FCW-01 (first committer wins)",
+            "retry create_legal_entity against the new frontier",
+        ))),
         Err(WriteTxnError::Write(
             fgdb::WriteError::AlreadyLive { .. } | fgdb::WriteError::IdentitySpent { .. },
         )) => Ok(Err(Refusal::new(
@@ -1872,7 +1876,11 @@ pub async fn record_deposit_profile<V: asupersync::fs::Vfs + Clone>(
         };
         let unit_ok = match account.unit_policy {
             UnitPolicy::Single(u) => u == instrument.unit,
-            UnitPolicy::AnyCurrency | UnitPolicy::AnyUnit => true,
+            UnitPolicy::AnyCurrency => book
+                .units
+                .get(instrument.unit)
+                .is_some_and(|u| matches!(u.kind, fa_money::UnitKind::Currency { .. })),
+            UnitPolicy::AnyUnit => true,
         };
         if interest == instrument.mirrors_account
             || !account.is_leaf
@@ -2056,17 +2064,16 @@ pub async fn update_party_identifiers<V: asupersync::fs::Vfs + Clone>(
             target_vid: update.party_vid,
             already_recorded: false,
         })),
-        Err(WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { detail, .. })) => {
-            Ok(Err(Refusal::new(
-                code::CONFLICT,
-                exit::CONFLICT,
-                format!(
-                    "a concurrent commit invalidated update_party_identifiers's witness: {detail}"
-                ),
-                "FG-LAW-FCW-01 (first committer wins)",
-                "retry update_party_identifiers against the new frontier",
-            )))
-        }
+        Err(
+            WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { .. })
+            | WriteTxnError::Write(fgdb::WriteError::CompareAndSetMismatch(_)),
+        ) => Ok(Err(Refusal::new(
+            code::CONFLICT,
+            exit::CONFLICT,
+            "a concurrent commit invalidated update_party_identifiers's witness",
+            "FG-LAW-FCW-01 (first committer wins)",
+            "retry update_party_identifiers against the new frontier",
+        ))),
         Err(e) => Err(e.into()),
     }
 }
@@ -2383,9 +2390,9 @@ pub async fn record_event<V: asupersync::fs::Vfs + Clone>(
                         code::SELF_SOURCED,
                         exit::REFUSAL,
                         format!(
-                            "event `{}` cites self-sourced document {:064x} which has not been reviewed by a distinct principal",
+                            "event `{}` cites self-sourced document {} which has not been reviewed by a distinct principal",
                             spec.code,
-                            u128::from_be_bytes(c.oid.0[..16].try_into().unwrap_or([0; 16]))
+                            crate::evidence::hex(&c.oid.0)
                         ),
                         "plan §9.3 (self-sourced evidence counts only once an approver other than the uploader records a Reviewed attestation)",
                         "record a Reviewed attestation over the document from a distinct principal with `approve`, or cite a HumanUpload document",
@@ -2616,6 +2623,7 @@ pub fn read_rea_from_rows_at<V: asupersync::fs::Vfs + Clone>(
 
     let mut parties: BTreeMap<VId, PartyRow> = BTreeMap::new();
     let mut instruments: BTreeMap<VId, InstrumentRow> = BTreeMap::new();
+    let mut created_legal_entities: BTreeSet<VId> = BTreeSet::new();
     let mut external_ids: BTreeMap<VId, ExternalIdRow> = BTreeMap::new();
     let mut relationships: Vec<RelationshipRow> = Vec::new();
     let mut events: BTreeMap<VId, EventRow> = BTreeMap::new();
@@ -2714,6 +2722,17 @@ pub fn read_rea_from_rows_at<V: asupersync::fs::Vfs + Clone>(
                     )));
                 }
                 let vid = legal_entity_vid(book.book_id, &spec.code);
+                if !created_legal_entities.insert(vid) {
+                    return Err(corrupt(format!("duplicate LegalEntity {:032x}", vid.0)));
+                }
+                if let Some(genesis_entity) = legal_entities.get(&vid)
+                    && genesis_entity.name != spec.name
+                {
+                    return Err(corrupt(format!(
+                        "journaled LegalEntity `{}` changed genesis name `{}` to `{}`",
+                        spec.code, genesis_entity.name, spec.name
+                    )));
+                }
                 let dval = entity_value_vid(book.book_id, &spec.code);
                 for ext in &spec.external_ids {
                     register_ext(vid, &spec.code, ext, created_at, &mut external_ids)?;
@@ -2927,4 +2946,347 @@ pub fn read_rea_from_rows_at<V: asupersync::fs::Vfs + Clone>(
         events,
         deposit_profiles,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use asupersync::Budget;
+    use asupersync::runtime::RuntimeBuilder;
+    use fa_model::deposit::{DepositCapacity, DepositParticipant, DepositProduct, DepositRole};
+    use fa_model::{AccountType, SealKey, SymbolTable, account_vid};
+    use fa_money::UnitRegistry;
+    use fa_time::FiscalCalendar;
+    use fgdb::DatabaseKeys;
+    use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+    const PRINCIPAL: VId = VId(7);
+
+    fn setup_book(
+        entities: Vec<crate::genesis::LegalEntitySpec>,
+    ) -> (
+        asupersync::runtime::Runtime,
+        asupersync::Cx,
+        Database<fgdb::MemVfs>,
+        BookContext,
+    ) {
+        let runtime = RuntimeBuilder::new().build().unwrap();
+        let root = runtime.request_cx_with_budget(Budget::INFINITE);
+        let ctx = PurposeContexts::narrow_runtime_root(&root);
+        let keys = DatabaseKeys::new(
+            [0x51; 32],
+            DatabaseSecurityNamespaceId([0x52; 32]),
+            [0x53; 32],
+        );
+        let mut db = runtime
+            .block_on(Database::open_memory(&ctx.commit(), keys))
+            .unwrap();
+        let units = UnitRegistry::with_defaults();
+        let calendar = FiscalCalendar::monthly("cal", 1, 1).unwrap();
+        let symbols = SymbolTable::compiled();
+        let spec = crate::genesis::BookSpec {
+            book_id: Id128([12; 16]),
+            name: "REA audit test".into(),
+            base_unit: units.lookup("USD").unwrap(),
+            calendar: calendar.clone(),
+            time_zone_policy: None,
+            entities,
+            opening_date: None,
+        };
+        runtime
+            .block_on(crate::genesis::create_book(
+                &mut db, &ctx, &spec, &units, &symbols,
+            ))
+            .unwrap();
+        let book = BookContext {
+            book_id: spec.book_id,
+            calendar,
+            units,
+            seal_key: SealKey([0x54; 32]),
+            symbols,
+        };
+        (runtime, root, db, book)
+    }
+
+    fn seal(book: &BookContext, text: &str, nonce: u8) -> Erasable<String> {
+        Erasable::seal(
+            &text.to_string(),
+            None,
+            &book.seal_key,
+            [nonce; 32],
+            [nonce; 24],
+        )
+    }
+
+    #[test]
+    fn record_deposit_profile_refuses_non_currency_deposit_with_any_currency_interest_account() {
+        let (runtime, root, mut db, book) = setup_book(Vec::new());
+        let ctx = PurposeContexts::narrow_runtime_root(&root);
+        let cap = Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap();
+        let day = DateDay::from_ymd(2026, 1, 15).unwrap();
+        let share = book.units.lookup("SHARE").unwrap();
+
+        let accounts = vec![
+            crate::genesis::AccountSpec {
+                code: "2100".into(),
+                name: "Share Deposit Liability".into(),
+                account_type: AccountType::LIABILITY.0,
+                normal_balance: 1,
+                is_leaf: true,
+                unit_policy: UnitPolicy::AnyUnit,
+                parent_code: None,
+                limit: None,
+            },
+            crate::genesis::AccountSpec {
+                code: "2110".into(),
+                name: "Currency-Only Accrued Interest".into(),
+                account_type: AccountType::LIABILITY.0,
+                normal_balance: 1,
+                is_leaf: true,
+                unit_policy: UnitPolicy::AnyCurrency,
+                parent_code: None,
+                limit: None,
+            },
+            crate::genesis::AccountSpec {
+                code: "2120".into(),
+                name: "Any-Unit Accrued Interest".into(),
+                account_type: AccountType::LIABILITY.0,
+                normal_balance: 1,
+                is_leaf: true,
+                unit_policy: UnitPolicy::AnyUnit,
+                parent_code: None,
+                limit: None,
+            },
+        ];
+        runtime
+            .block_on(crate::genesis::install_chart(
+                &mut db,
+                &ctx,
+                &book,
+                &accounts,
+                PRINCIPAL,
+                day,
+                b"rea-deposit-chart",
+                seal(&book, "install chart", 1),
+                &cap,
+            ))
+            .unwrap()
+            .unwrap();
+        let party = runtime
+            .block_on(create_party(
+                &mut db,
+                &ctx,
+                &book,
+                &PartySpec {
+                    code: "DEPOSITOR".into(),
+                    kind: PartyKind::Customer,
+                    name: seal(&book, "Depositor", 2),
+                    identifiers: Vec::new(),
+                    external_ids: Vec::new(),
+                },
+                PRINCIPAL,
+                day,
+                b"rea-deposit-party",
+                seal(&book, "create party", 3),
+                &cap,
+            ))
+            .unwrap()
+            .unwrap();
+        let deposit = runtime
+            .block_on(create_instrument(
+                &mut db,
+                &ctx,
+                &book,
+                &InstrumentSpec {
+                    code: "DEP-SHARE".into(),
+                    name: "Share Deposit".into(),
+                    kind: InstrumentKind::Deposit,
+                    unit: share,
+                    held_at_party: party.target_vid,
+                    mirrors_account: account_vid(book.book_id, "2100"),
+                    external_ids: Vec::new(),
+                },
+                PRINCIPAL,
+                day,
+                b"rea-deposit-inst",
+                seal(&book, "create deposit", 4),
+                &cap,
+            ))
+            .unwrap()
+            .unwrap();
+
+        let base_profile = DepositProfileSpec {
+            instrument: deposit.target_vid,
+            product: DepositProduct::Demand,
+            capacity: DepositCapacity::Single,
+            primary_party: party.target_vid,
+            interest_account: Some(account_vid(book.book_id, "2110")),
+            participants: vec![DepositParticipant {
+                party: party.target_vid,
+                role: DepositRole::Owner,
+                ownership_bps: 10_000,
+                beneficiary_count: 0,
+            }],
+            valid_from: day,
+        };
+
+        // Negative control: AnyCurrency interest leaf cannot accept a non-currency (SHARE) deposit.
+        let refusal = runtime
+            .block_on(record_deposit_profile(
+                &mut db,
+                &ctx,
+                &book,
+                &base_profile,
+                PRINCIPAL,
+                day,
+                b"rea-deposit-bad-interest",
+                seal(&book, "bad interest unit", 5),
+                &cap,
+            ))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!((refusal.code, refusal.exit), (code::STRUCTURE, exit::USAGE));
+
+        // Positive control: AnyUnit interest leaf accepts the SHARE deposit.
+        let mut good_profile = base_profile;
+        good_profile.interest_account = Some(account_vid(book.book_id, "2120"));
+        let recorded = runtime
+            .block_on(record_deposit_profile(
+                &mut db,
+                &ctx,
+                &book,
+                &good_profile,
+                PRINCIPAL,
+                day,
+                b"rea-deposit-good-interest",
+                seal(&book, "good interest unit", 6),
+                &cap,
+            ))
+            .unwrap()
+            .unwrap();
+        assert!(!recorded.already_recorded);
+    }
+
+    #[test]
+    fn read_rea_from_rows_at_rejects_duplicate_legal_entity_and_genesis_name_change() {
+        let units = UnitRegistry::with_defaults();
+        let usd = units.lookup("USD").unwrap();
+        let genesis_entity = crate::genesis::LegalEntitySpec {
+            code: "HOLDCO".into(),
+            name: "HoldCo Original".into(),
+            functional_unit: usd,
+        };
+        let (runtime, root, mut db, book) = setup_book(vec![genesis_entity]);
+        let ctx = PurposeContexts::narrow_runtime_root(&root);
+        let cap = Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap();
+        let day = DateDay::from_ymd(2026, 1, 15).unwrap();
+
+        // Positive control: enriching the genesis LegalEntity with its matching name succeeds.
+        let enriched_spec = LegalEntityFullSpec {
+            code: "HOLDCO".into(),
+            name: "HoldCo Original".into(),
+            jurisdiction: "US-DE".into(),
+            functional_unit: usd,
+            formed: None,
+            dissolved: None,
+            external_ids: Vec::new(),
+        };
+        runtime
+            .block_on(create_legal_entity(
+                &mut db,
+                &ctx,
+                &book,
+                &enriched_spec,
+                PRINCIPAL,
+                day,
+                b"enrich-holdco-1",
+                seal(&book, "enrich holdco", 1),
+                &cap,
+            ))
+            .unwrap()
+            .unwrap();
+        let clean_head = db.frontier().unwrap();
+        let snap = read_rea_at(&db, &book, clean_head).unwrap();
+        assert_eq!(
+            snap.legal_entities[&legal_entity_vid(book.book_id, "HOLDCO")].jurisdiction,
+            "US-DE"
+        );
+
+        // Negative control 1: injecting a second CreateLegalEntity control for HOLDCO
+        // must fail closed in read_rea_at instead of silently overwriting.
+        let dup_spec = LegalEntityFullSpec {
+            jurisdiction: "GB".into(),
+            ..enriched_spec
+        };
+        let dup_proposal = schema_control_proposal(
+            &book,
+            SCHEMA_CHANGE_CREATE_LEGAL_ENTITY,
+            dup_spec.encode().unwrap(),
+            PRINCIPAL,
+            day,
+            b"tamper-dup-holdco",
+            seal(&book, "dup holdco", 2),
+        );
+        let dup_entry = dup_proposal.seal(Vec::new(), None).unwrap();
+        let dup_vid = entry_vid(
+            book.book_id,
+            &PRINCIPAL.0.to_le_bytes(),
+            b"tamper-dup-holdco",
+        );
+        let mut batch = WriteBatch::new(relation::IN_BOOK);
+        batch.create_vertex(dup_vid, vec![label::ENTRY], entry_mirrors(&dup_entry).unwrap());
+        let dup_head = runtime
+            .block_on(db.write(&ctx.commit(), batch))
+            .unwrap();
+        assert!(matches!(
+            read_rea_at(&db, &book, dup_head),
+            Err(KernelError::Corrupt(msg)) if msg.contains("duplicate LegalEntity")
+        ));
+
+        // Negative control 2: enriching a genesis LegalEntity with a changed name
+        // must fail closed in read_rea_at.
+        let (runtime2, root2, mut db2, book2) = setup_book(vec![crate::genesis::LegalEntitySpec {
+            code: "HOLDCO".into(),
+            name: "HoldCo Original".into(),
+            functional_unit: usd,
+        }]);
+        let ctx2 = PurposeContexts::narrow_runtime_root(&root2);
+        let renamed_spec = LegalEntityFullSpec {
+            code: "HOLDCO".into(),
+            name: "HoldCo Renamed".into(),
+            jurisdiction: "US-DE".into(),
+            functional_unit: usd,
+            formed: None,
+            dissolved: None,
+            external_ids: Vec::new(),
+        };
+        let rename_proposal = schema_control_proposal(
+            &book2,
+            SCHEMA_CHANGE_CREATE_LEGAL_ENTITY,
+            renamed_spec.encode().unwrap(),
+            PRINCIPAL,
+            day,
+            b"tamper-rename-holdco",
+            seal(&book2, "rename holdco", 3),
+        );
+        let rename_entry = rename_proposal.seal(Vec::new(), None).unwrap();
+        let rename_vid = entry_vid(
+            book2.book_id,
+            &PRINCIPAL.0.to_le_bytes(),
+            b"tamper-rename-holdco",
+        );
+        let mut batch2 = WriteBatch::new(relation::IN_BOOK);
+        batch2.create_vertex(
+            rename_vid,
+            vec![label::ENTRY],
+            entry_mirrors(&rename_entry).unwrap(),
+        );
+        let rename_head = runtime2
+            .block_on(db2.write(&ctx2.commit(), batch2))
+            .unwrap();
+        assert!(matches!(
+            read_rea_at(&db2, &book2, rename_head),
+            Err(KernelError::Corrupt(msg)) if msg.contains("changed genesis name")
+        ));
+    }
 }

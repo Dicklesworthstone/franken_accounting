@@ -110,37 +110,68 @@ pub fn check_entity_functional_unit(
 const MAX_ENTITY_CODE_BYTES: usize = 32;
 const MAX_ENTITIES: usize = 256;
 
-/// The book's `time_zone_policy` (plan §7.7). This slice registers `Utc`
-/// only; a zone with rules lands with the calendar-arithmetic slice.
+/// A nonzero UTC offset in whole minutes, less than 24 hours in magnitude.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixedUtcOffset(i32);
+
+/// The book's `time_zone_policy` for deriving civil dates from journaled
+/// UTC instants (plan §7.7). A fixed offset does not change seasonally.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimeZonePolicy {
     Utc,
+    FixedOffset(FixedUtcOffset),
 }
 
 impl TimeZonePolicy {
+    /// Resolve an offset in minutes east of UTC. Zero has the existing UTC
+    /// representation. Offsets with a magnitude of one day or more fail.
     #[must_use]
-    pub fn tag(self) -> u8 {
-        match self {
-            Self::Utc => 1,
+    pub fn fixed_offset_minutes(minutes: i32) -> Option<Self> {
+        match minutes {
+            0 => Some(Self::Utc),
+            -1439..=1439 => Some(Self::FixedOffset(FixedUtcOffset(minutes))),
+            _ => None,
         }
     }
 
-    #[must_use]
-    pub fn from_tag(tag: u8) -> Option<Self> {
+    /// UTC retains tag 1. Tag 2 carries a nonzero signed minute offset.
+    pub(crate) fn encode(self, w: &mut Writer) {
+        match self {
+            Self::Utc => w.u8(1),
+            Self::FixedOffset(FixedUtcOffset(minutes)) => w.u8(2).i32(minutes),
+        };
+    }
+
+    pub(crate) fn decode_tag(
+        r: &mut Reader<'_>,
+        field: &'static str,
+        tag: u8,
+    ) -> Result<Self, DecodeError> {
         match tag {
-            1 => Some(Self::Utc),
-            _ => None,
+            1 => Ok(Self::Utc),
+            2 => {
+                let minutes = r.i32(field)?;
+                match Self::fixed_offset_minutes(minutes) {
+                    Some(policy @ Self::FixedOffset(_)) => Ok(policy),
+                    _ => Err(r.invalid(field)),
+                }
+            }
+            _ => Err(r.bad_tag(field, tag)),
         }
     }
 
     /// The civil date of an instant under this policy.
     #[must_use]
     pub fn civil_date(self, observed_utc_ns: u64) -> DateDay {
-        const NS_PER_DAY: u64 = 86_400_000_000_000;
-        match self {
-            // u64::MAX / NS_PER_DAY = 213_503, well inside i32.
-            Self::Utc => DateDay(i32::try_from(observed_utc_ns / NS_PER_DAY).unwrap_or(i32::MAX)),
-        }
+        const NS_PER_MINUTE: i128 = 60_000_000_000;
+        const NS_PER_DAY: i128 = 1440 * NS_PER_MINUTE;
+        let minutes = match self {
+            Self::Utc => 0,
+            Self::FixedOffset(FixedUtcOffset(minutes)) => minutes,
+        };
+        let local_ns = i128::from(observed_utc_ns) + i128::from(minutes) * NS_PER_MINUTE;
+        // The full u64 interval, adjusted by less than a day, fits -1..=213504.
+        DateDay(local_ns.div_euclid(NS_PER_DAY) as i32)
     }
 }
 
@@ -242,8 +273,10 @@ impl BookSpec {
         // it or a later one is declared (tz 0 = undeclared, an empty entity
         // list = none, each only before a later element).
         let opening = self.opening_date;
-        if self.time_zone_policy.is_some() || !self.entities.is_empty() || opening.is_some() {
-            w.u8(self.time_zone_policy.map_or(0, TimeZonePolicy::tag));
+        if let Some(policy) = self.time_zone_policy {
+            policy.encode(&mut w);
+        } else if !self.entities.is_empty() || opening.is_some() {
+            w.u8(0);
         }
         if !self.entities.is_empty() || opening.is_some() {
             w.list(&self.entities, |w, e| {
@@ -416,10 +449,11 @@ impl BookSpec {
                     // a lone 0 is not a canonical encoding.
                     0 if r.remaining() == 0 => return Err(r.invalid("book.time_zone_policy")),
                     0 => None,
-                    t => Some(
-                        TimeZonePolicy::from_tag(t)
-                            .ok_or_else(|| r.bad_tag("book.time_zone_policy", t))?,
-                    ),
+                    t => Some(TimeZonePolicy::decode_tag(
+                        &mut r,
+                        "book.time_zone_policy",
+                        t,
+                    )?),
                 }
             } else {
                 None
@@ -1558,10 +1592,46 @@ mod tests {
             assert_eq!(&with[..bytes.len()], bytes.as_slice());
             assert_eq!(with.len(), bytes.len() + 1);
             assert_eq!(BookSpec::decode(&with).unwrap(), declared);
+            assert_eq!(with[bytes.len()], 1);
+            for minutes in [-1439i32, -300, 330, 1439] {
+                let fixed = BookSpec {
+                    time_zone_policy: TimeZonePolicy::fixed_offset_minutes(minutes),
+                    ..spec.clone()
+                };
+                let encoded = fixed.canonical_bytes().unwrap();
+                assert_eq!(&encoded[..bytes.len()], bytes.as_slice());
+                assert_eq!(encoded[bytes.len()], 2);
+                assert_eq!(&encoded[bytes.len() + 1..], &minutes.to_le_bytes());
+                assert_eq!(BookSpec::decode(&encoded).unwrap(), fixed);
+                assert!(BookSpec::decode(&encoded[..encoded.len() - 1]).is_err());
+            }
+            for minutes in [i32::MIN, -1440, 0, 1440, i32::MAX] {
+                let mut invalid = bytes.clone();
+                invalid.push(2);
+                invalid.extend_from_slice(&minutes.to_le_bytes());
+                assert!(BookSpec::decode(&invalid).is_err());
+            }
             let mut unknown = bytes.clone();
             unknown.push(9);
             assert!(BookSpec::decode(&unknown).is_err());
         }
+    }
+
+    #[test]
+    fn fixed_offset_civil_date_handles_epoch_and_fractional_hour_boundaries() {
+        let west = TimeZonePolicy::fixed_offset_minutes(-300).unwrap();
+        assert_eq!(west.civil_date(0), DateDay(-1));
+        assert_eq!(west.civil_date(18_000_000_000_000 - 1), DateDay(-1));
+        assert_eq!(west.civil_date(18_000_000_000_000), DateDay(0));
+        let east = TimeZonePolicy::fixed_offset_minutes(330).unwrap();
+        assert_eq!(east.civil_date(66_600_000_000_000 - 1), DateDay(0));
+        assert_eq!(east.civil_date(66_600_000_000_000), DateDay(1));
+        assert_eq!(east.civil_date(u64::MAX), DateDay(213_504));
+        assert_eq!(
+            TimeZonePolicy::fixed_offset_minutes(0),
+            Some(TimeZonePolicy::Utc)
+        );
+        assert_eq!(TimeZonePolicy::fixed_offset_minutes(1440), None);
     }
 
     /// The opening date (plan §7.2) trails the spec canonically, is the first

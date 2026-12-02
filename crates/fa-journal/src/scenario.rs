@@ -723,15 +723,21 @@ fn fcw(detail: &str) -> Refusal {
 }
 
 /// Commit a scenario record's transaction, mapping the substrate's outcomes.
+#[allow(clippy::too_many_arguments)]
 async fn finish<V: asupersync::fs::Vfs + Clone>(
     db: &mut Database<V>,
     ctx: &PurposeContexts,
     book: &BookContext,
     mut txn: WriteTxn,
+    capability: &Capability,
     proposal: &EntryPayload,
     scenario: VId,
     control_entry: VId,
 ) -> Outcome<ScenarioRecorded> {
+    if let Err(denial) = fa_policy::current(capability, db.frontier()?) {
+        txn.abort();
+        return Ok(Err(crate::policy::refusal(&denial)));
+    }
     match txn.commit(db, &ctx.commit()).await {
         Ok(seq) => Ok(Ok(ScenarioRecorded::new(
             scenario,
@@ -741,6 +747,9 @@ async fn finish<V: asupersync::fs::Vfs + Clone>(
         ))),
         Err(WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { detail, .. })) => {
             Ok(Err(fcw(&detail)))
+        }
+        Err(WriteTxnError::Write(fgdb::WriteError::CompareAndSetMismatch(_))) => {
+            Ok(Err(fcw("the scenario state changed concurrently")))
         }
         Err(WriteTxnError::Write(
             fgdb::WriteError::AlreadyLive { .. } | fgdb::WriteError::IdentitySpent { .. },
@@ -949,7 +958,7 @@ pub async fn open_scenario<V: asupersync::fs::Vfs + Clone>(
         vec![],
     );
     txn.write(db, in_case)?;
-    Ok(finish(db, ctx, book, txn, &proposal, scenario, evid)
+    Ok(finish(db, ctx, book, txn, &req.capability, &proposal, scenario, evid)
         .await?
         .map(|recorded| recorded.with_open_details(fork_at, fork.from, assumptions)))
 }
@@ -1360,7 +1369,7 @@ pub async fn plan_into_scenario<V: asupersync::fs::Vfs + Clone>(
         vec![],
     );
     txn.write(db, in_case)?;
-    finish(db, ctx, book, txn, &proposal, scenario, evid).await
+    finish(db, ctx, book, txn, &req.capability, &proposal, scenario, evid).await
 }
 
 /// Discard the open scenario `name`: its owner, or a reviewer holding
@@ -1448,7 +1457,7 @@ pub async fn discard_scenario<V: asupersync::fs::Vfs + Clone>(
         vec![],
     );
     txn.write(db, in_case)?;
-    finish(db, ctx, book, txn, &proposal, scenario, evid).await
+    finish(db, ctx, book, txn, &req.capability, &proposal, scenario, evid).await
 }
 
 /// The scenario `name` as its records state it at the head.

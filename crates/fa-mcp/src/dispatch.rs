@@ -119,10 +119,11 @@ pub fn from_wire(v: &JsonValue) -> Option<Json> {
     Some(match v {
         JsonValue::Null => Json::Null,
         JsonValue::Bool(b) => Json::Bool(*b),
-        JsonValue::Number(n) => Json::Int(i128::from(
+        JsonValue::Number(n) => Json::Int(
             n.as_i64()
-                .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))?,
-        )),
+                .map(i128::from)
+                .or_else(|| n.as_u64().map(i128::from))?,
+        ),
         JsonValue::String(s) => Json::Str(s.clone()),
         JsonValue::Array(a) => Json::Arr(a.iter().map(from_wire).collect::<Option<Vec<_>>>()?),
         JsonValue::Object(o) => Json::Obj(
@@ -222,5 +223,9 @@ mod tests {
             Some(r#"{"a":1,"b":["x",null,true]}"#.to_string())
         );
         assert_eq!(from_wire(&json!({"amount": 12.5})), None);
+        assert_eq!(
+            from_wire(&json!(u64::MAX)),
+            Some(Json::Int(i128::from(u64::MAX)))
+        );
     }
 }

@@ -290,6 +290,7 @@ fn multi_round_trips(
         work.leg()?;
         let leg = &flow.leg;
         if leg.class == EntryClass::REVERSAL
+            || leg.mantissa <= 0
             || leg.from == leg.to
             || !is_asset(snapshot, leg.from)
             || !is_asset(snapshot, leg.to)
@@ -834,6 +835,13 @@ impl Procedure for PartyCommunities {
                     .take(MAX_CITES)
                     .map(Cite::Entry)
                     .collect();
+                let prefix = format!(
+                    "{}-party community in {scope_text} retains {share_bps} bps of its incident volume internally ({internal} of {incident}): [",
+                    members.len()
+                );
+                let suffix = format!("] (cgse_witness={cgse})");
+                let budget = crate::MAX_NARRATIVE_BYTES.saturating_sub(prefix.len() + suffix.len());
+                let listed = crate::bounded_list(&codes, ", ", budget);
                 out.push(finding(
                     (Self::ID, self.version()),
                     Severity::Medium,
@@ -844,11 +852,7 @@ impl Procedure for PartyCommunities {
                         population: nodes.len() as u64,
                     },
                     cites,
-                    format!(
-                        "{}-party community in {scope_text} retains {share_bps} bps of its incident volume internally ({internal} of {incident}): [{}] (cgse_witness={cgse})",
-                        members.len(),
-                        codes.join(", ")
-                    ),
+                    format!("{prefix}{listed}{suffix}"),
                 ));
             }
         }
@@ -2309,17 +2313,20 @@ impl Procedure for IdentityResolution {
                 .copied()
                 .map(Cite::Principal)
                 .collect();
-            let key_list: Vec<String> = keys.into_iter().collect();
+            let quoted_keys: Vec<String> = keys.into_iter().map(|k| format!("{k:?}")).collect();
+            let prefix = format!(
+                "SAME_AS candidate cluster of {} parties sharing identifier key(s) [",
+                vids.len()
+            );
+            let suffix = format!("] (cgse_witness={cgse})");
+            let budget = crate::MAX_NARRATIVE_BYTES.saturating_sub(prefix.len() + suffix.len());
+            let listed = crate::bounded_list(&quoted_keys, ", ", budget);
             out.push(finding(
                 (Self::ID, self.version()),
                 Severity::High,
                 Statistic::count("same_as_cluster_size", vids.len() as u64, population),
                 cites,
-                format!(
-                    "SAME_AS candidate cluster of {} parties sharing identifier key(s) {:?} (cgse_witness={cgse})",
-                    vids.len(),
-                    key_list
-                ),
+                format!("{prefix}{listed}{suffix}"),
             ));
         }
         Ok(out)

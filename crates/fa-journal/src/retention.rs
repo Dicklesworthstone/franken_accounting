@@ -714,19 +714,39 @@ pub async fn activate_retention_policy<V: asupersync::fs::Vfs + Clone>(
     crate::outcome::stage_control(&mut batch, &entry, evid)?;
 
     let pvid = retention_policy_vid(book.book_id, &expected_oid);
-    if txn.vertex(db, pvid)?.is_none() {
-        let mut props = vec![
-            (
-                property::FA_PAYLOAD,
-                scalar_bytes("retention_policy.payload", policy_bytes)?,
-            ),
-            (
-                property::FA_DIGEST,
-                scalar_bytes("retention_policy.digest", expected_oid.0.to_vec())?,
-            ),
-        ];
-        props.sort_by_key(|(k, _)| k.0);
-        batch.create_vertex(pvid, vec![label::LEGAL_HOLD_CELL], props);
+    match txn.vertex(db, pvid)? {
+        None => {
+            let mut props = vec![
+                (
+                    property::FA_PAYLOAD,
+                    scalar_bytes("retention_policy.payload", policy_bytes)?,
+                ),
+                (
+                    property::FA_DIGEST,
+                    scalar_bytes("retention_policy.digest", expected_oid.0.to_vec())?,
+                ),
+            ];
+            props.sort_by_key(|(k, _)| k.0);
+            batch.create_vertex(pvid, vec![label::LEGAL_HOLD_CELL], props);
+        }
+        Some(existing) => {
+            let matches_payload = matches!(
+                prop(&existing, property::FA_PAYLOAD),
+                Some(CanonicalScalar::Bytes(b)) if b.as_slice() == policy_bytes.as_slice()
+            );
+            let matches_digest = matches!(
+                prop(&existing, property::FA_DIGEST),
+                Some(CanonicalScalar::Bytes(b)) if b.as_slice() == expected_oid.0.as_slice()
+            );
+            if !matches_payload || !matches_digest {
+                txn.abort();
+                return Err(KernelError::Corrupt(format!(
+                    "retention policy vertex {:032x} ({}) does not match canonical policy payload",
+                    pvid.0,
+                    hex(&expected_oid.0)
+                )));
+            }
+        }
     }
 
     let cell = retention_cell_vid(book.book_id);
@@ -821,11 +841,22 @@ pub async fn activate_retention_policy<V: asupersync::fs::Vfs + Clone>(
 }
 
 /// Read all active [`RetentionPolicy`] objects recorded in `book`.
+///
+/// Fails closed with [`KernelError::Corrupt`] if retention storage has any
+/// verification drift so retention floors can never silently disappear on
+/// corrupt cells or tampered policy records.
 pub fn active_retention_policies<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     book: Id128,
 ) -> Result<Vec<ActiveRetentionPolicy>, KernelError> {
-    Ok(verify_retention_policies(db, book)?.active_policies)
+    let verified = verify_retention_policies(db, book)?;
+    if !verified.drifts.is_empty() {
+        return Err(KernelError::Corrupt(format!(
+            "retention policy verification drift: {}",
+            verified.drifts.join("; ")
+        )));
+    }
+    Ok(verified.active_policies)
 }
 
 /// Verify all retention policies recorded in `book`: checks the retention cell,
@@ -870,19 +901,26 @@ pub fn verify_retention_policies<V: asupersync::fs::Vfs + Clone>(
             ));
             continue;
         };
-        if entry.proposal.class != EntryClass::POLICY_CONTROL
-            || !matches!(
-                entry.proposal.control,
-                Some(ControlPayload::PolicyActivation { policy_oid, .. }) if policy_oid == oid
-            )
-        {
-            drifts.push(format!(
-                "retention control entry {:032x} does not carry PolicyActivation({})",
-                evid.0,
-                hex(&oid.0)
-            ));
-            continue;
-        }
+        let (ctrl_from, ctrl_to) = match entry.proposal.control {
+            Some(ControlPayload::PolicyActivation {
+                policy_oid,
+                effective_from,
+                effective_to,
+            }) if entry.proposal.class == EntryClass::POLICY_CONTROL
+                && entry.proposal.book_id == book
+                && policy_oid == oid =>
+            {
+                (effective_from, effective_to)
+            }
+            _ => {
+                drifts.push(format!(
+                    "retention control entry {:032x} does not carry PolicyActivation({}) for this book",
+                    evid.0,
+                    hex(&oid.0)
+                ));
+                continue;
+            }
+        };
         let pvid = retention_policy_vid(book, &oid);
         let Some(policy_row) = db.vertex(pvid)? else {
             drifts.push(format!(
@@ -915,6 +953,17 @@ pub fn verify_retention_policies<V: asupersync::fs::Vfs + Clone>(
                 "retention policy {} recomputed to {} (digest drift)",
                 hex(&oid.0),
                 hex(&recomputed.0)
+            ));
+            continue;
+        }
+        if policy.book_id != book
+            || policy.effective_from != ctrl_from
+            || policy.effective_to != ctrl_to
+        {
+            drifts.push(format!(
+                "retention policy {} does not match control entry {:032x} book or effective range",
+                hex(&oid.0),
+                evid.0
             ));
             continue;
         }
@@ -1002,28 +1051,45 @@ pub fn check_checkpoint_cadence(
     Ok(())
 }
 
-fn scope_covers_subject(scope: &RetentionScope, subject_row: &VertexRow) -> bool {
+fn scope_covers_subject(
+    scope: &RetentionScope,
+    subject_row: &VertexRow,
+) -> Result<bool, KernelError> {
     match scope {
-        RetentionScope::Book => holdable(subject_row),
+        RetentionScope::Book => Ok(holdable(subject_row)),
         RetentionScope::EntryClass(class) => {
-            subject_row.labels.contains(&label::ENTRY)
-                && matches!(
-                    prop(subject_row, property::CLASS),
-                    Some(CanonicalScalar::Int(c)) if *c == i64::from(class.0)
-                )
+            if !subject_row.labels.contains(&label::ENTRY) {
+                return Ok(false);
+            }
+            let Some(CanonicalScalar::Int(c)) = prop(subject_row, property::CLASS) else {
+                return Err(KernelError::Corrupt(format!(
+                    "entry {:032x} carries no integer class mirror",
+                    subject_row.vid.0
+                )));
+            };
+            Ok(*c == i64::from(class.0))
         }
         RetentionScope::DocumentKind(kind) => {
             if !subject_row.labels.contains(&label::DOCUMENT) {
-                return false;
+                return Ok(false);
             }
             let Some(CanonicalScalar::Bytes(b)) = prop(subject_row, property::FA_PAYLOAD) else {
-                return false;
+                return Err(KernelError::Corrupt(format!(
+                    "document {:032x} carries no _fa_payload",
+                    subject_row.vid.0
+                )));
             };
-            DocumentRecord::decode(b.as_slice()).is_ok_and(|doc| doc.kind == *kind)
+            let doc = DocumentRecord::decode(b.as_slice()).map_err(|e| {
+                KernelError::Corrupt(format!(
+                    "document {:032x} failed to decode: {e}",
+                    subject_row.vid.0
+                ))
+            })?;
+            Ok(doc.kind == *kind)
         }
-        RetentionScope::Subjects(subjects) => subjects
+        RetentionScope::Subjects(subjects) => Ok(subjects
             .binary_search_by_key(&subject_row.vid.0, |s| s.0)
-            .is_ok(),
+            .is_ok()),
     }
 }
 
@@ -1046,8 +1112,8 @@ fn judge_retention_floors(
     for active in covering_policies {
         match active.policy.floor {
             RetentionFloor::Commits(floor_seq) => {
-                let min_cut_seq = row.created_at.0.saturating_add(floor_seq);
-                if cut_at_seq.0 < min_cut_seq {
+                let min_cut_seq = u128::from(row.created_at.0) + u128::from(floor_seq);
+                if u128::from(cut_at_seq.0) < min_cut_seq {
                     return Some(Refusal::new(
                         RETENTION_FLOOR_ACTIVE,
                         exit::SAFETY,
@@ -1137,10 +1203,12 @@ pub fn check_erasure_retention_floor<V: asupersync::fs::Vfs + Clone>(
     let Some(row) = db.vertex(subject)? else {
         return Ok(None);
     };
-    let covering: Vec<&ActiveRetentionPolicy> = all_policies
-        .iter()
-        .filter(|p| scope_covers_subject(&p.policy.scope, &row))
-        .collect();
+    let mut covering = Vec::new();
+    for policy in &all_policies {
+        if scope_covers_subject(&policy.policy.scope, &row)? {
+            covering.push(policy);
+        }
+    }
     if covering.is_empty() {
         return Ok(None);
     }
@@ -1187,20 +1255,30 @@ pub fn evaluate_retention_cut<V: asupersync::fs::Vfs + Clone>(
 
     let subject_row = db.vertex(subject)?;
     let all_policies = active_retention_policies(db, book.book_id)?;
-    let covering_policies: Vec<&ActiveRetentionPolicy> = match &subject_row {
-        Some(row) => all_policies
-            .iter()
-            .filter(|p| scope_covers_subject(&p.policy.scope, row))
-            .collect(),
-        None => all_policies
-            .iter()
-            .filter(|p| match &p.policy.scope {
-                RetentionScope::Book => true,
-                RetentionScope::Subjects(s) => s.binary_search_by_key(&subject.0, |v| v.0).is_ok(),
-                _ => false,
-            })
-            .collect(),
-    };
+    let mut covering_policies = Vec::new();
+    match &subject_row {
+        Some(row) => {
+            for policy in &all_policies {
+                if scope_covers_subject(&policy.policy.scope, row)? {
+                    covering_policies.push(policy);
+                }
+            }
+        }
+        None => {
+            for policy in &all_policies {
+                let covers = match &policy.policy.scope {
+                    RetentionScope::Book => true,
+                    RetentionScope::Subjects(s) => {
+                        s.binary_search_by_key(&subject.0, |v| v.0).is_ok()
+                    }
+                    _ => false,
+                };
+                if covers {
+                    covering_policies.push(policy);
+                }
+            }
+        }
+    }
 
     let holds = active_legal_holds(db, book.book_id, subject)?;
     if !holds.is_empty() {
@@ -1859,5 +1937,76 @@ mod tests {
         )
         .expect("kernel");
         assert_eq!((r5.code, r5.exit), (code::ERASURE_ABSENT, exit::REFUSAL));
+    }
+
+    #[test]
+    fn corrupt_retention_cell_fails_closed_for_active_policies_and_cuts() {
+        let mut env = TestEnv::new();
+        let ctx = env.ctx();
+        let mut batch = WriteBatch::new(relation::IN_BOOK);
+        batch.create_vertex(
+            retention_cell_vid(env.book.book_id),
+            vec![label::LEGAL_HOLD_CELL],
+            vec![(
+                property::FA_PAYLOAD,
+                scalar_bytes("corrupt_retention_cell", vec![0xff, 0xff, 0xff]).unwrap(),
+            )],
+        );
+        env.runtime
+            .block_on(async { env.db.write(&ctx.commit(), batch).await })
+            .expect("commit corrupt cell");
+
+        let verified = verify_retention_policies(&env.db, env.book.book_id).expect("verify");
+        assert!(!verified.is_green());
+
+        assert!(matches!(
+            active_retention_policies(&env.db, env.book.book_id),
+            Err(KernelError::Corrupt(_))
+        ));
+        assert!(matches!(
+            check_erasure_retention_floor(&env.db, &env.book, env.subject_doc_vid),
+            Err(KernelError::Corrupt(_))
+        ));
+        let erase_cap = TestEnv::cap(TestEnv::PREPARER, &["erase"]);
+        assert!(matches!(
+            evaluate_retention_cut(
+                &env.db,
+                &env.book,
+                &erase_cap,
+                env.subject_doc_vid,
+                CommitSeq(1000),
+                DateDay::from_ymd(2026, 6, 1).unwrap(),
+            ),
+            Err(KernelError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn max_commit_floor_never_falsely_admits_cut_at_u64_max() {
+        let mut env = TestEnv::new();
+        let effective_from = DateDay::from_ymd(2026, 1, 1).unwrap();
+        let policy = RetentionPolicy::new(
+            env.book.book_id,
+            RetentionScope::Book,
+            RetentionFloor::Commits(u64::MAX),
+            env.authority_oid,
+            effective_from,
+        );
+        let activated = env
+            .activate_policy_dual_control(policy, b"ret-max-commits")
+            .expect("activated");
+        let erase_cap = TestEnv::cap(TestEnv::PREPARER, &["erase"]);
+        let refused = evaluate_retention_cut(
+            &env.db,
+            &env.book,
+            &erase_cap,
+            env.subject_doc_vid,
+            CommitSeq(u64::MAX),
+            effective_from,
+        )
+        .expect("kernel")
+        .expect_err("u64::MAX cut must stay inside created_at + u64::MAX floor");
+        assert_eq!((refused.code, refused.exit), (RETENTION_FLOOR_ACTIVE, exit::SAFETY));
+        assert!(refused.message.contains(&hex(&activated.policy_oid.0)));
     }
 }

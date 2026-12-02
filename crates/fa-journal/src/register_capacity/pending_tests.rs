@@ -754,7 +754,7 @@ fn capacity_reconstruction_reads_each_older_hold_once_and_preserves_unreleased_h
             .absorb(&releases, |vid| {
                 assert_eq!(vid, target.vid);
                 reads += 1;
-                Ok(Some(hold.clone()))
+                Ok(Ok(Some(hold.clone())))
             })
             .unwrap()
     );

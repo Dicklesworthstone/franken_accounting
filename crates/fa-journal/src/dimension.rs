@@ -385,10 +385,15 @@ pub async fn create_dimension_value<V: Vfs + Clone>(
         {
             return Ok(Err(crate::outcome::key_conflict()));
         }
-        if stored.proposal_digest != entry.proposal_digest
-            && stored.proposal.semantic_digest(&book.seal_key)?
-                != proposal.semantic_digest(&book.seal_key)?
-        {
+        let same = stored.proposal_digest == entry.proposal_digest
+            || matches!(
+                (
+                    stored.proposal.semantic_digest(&book.seal_key),
+                    proposal.semantic_digest(&book.seal_key),
+                ),
+                (Ok(a), Ok(b)) if a == b
+            );
+        if !same {
             return Ok(Err(Refusal::new(
                 code::IDEMPOTENCY_CONFLICT,
                 exit::CONFLICT,
@@ -701,7 +706,7 @@ fn decode_required(row: &VertexRow) -> Result<BTreeSet<VId>, KernelError> {
         return Err(corrupt("unknown required accounts encoding"));
     }
     let accounts = r
-        .list(usize::MAX, "required accounts", |r| {
+        .list(raw.len() / 16, "required accounts", |r| {
             Ok(VId(r.u128("required account")?))
         })
         .map_err(bad)?;
@@ -811,9 +816,15 @@ pub async fn record_dimension_requirement<V: Vfs + Clone>(
         {
             return Ok(Err(crate::outcome::key_conflict()));
         }
-        if stored.proposal.semantic_digest(&book.seal_key)?
-            != proposal.semantic_digest(&book.seal_key)?
-        {
+        let same = stored.proposal_digest == entry.proposal_digest
+            || matches!(
+                (
+                    stored.proposal.semantic_digest(&book.seal_key),
+                    proposal.semantic_digest(&book.seal_key),
+                ),
+                (Ok(a), Ok(b)) if a == b
+            );
+        if !same {
             return Ok(Err(Refusal::new(
                 code::IDEMPOTENCY_CONFLICT,
                 exit::CONFLICT,
@@ -920,6 +931,15 @@ pub async fn record_dimension_requirement<V: Vfs + Clone>(
                 code::CONFLICT,
                 exit::CONFLICT,
                 format!("a dimension requirement witness changed: {detail}"),
+                "FG-LAW-FCW-01",
+                "retry against the current frontier",
+            )))
+        }
+        Err(WriteTxnError::Write(fgdb::WriteError::CompareAndSetMismatch(_))) => {
+            Ok(Err(Refusal::new(
+                code::CONFLICT,
+                exit::CONFLICT,
+                "a dimension requirement witness changed concurrently",
                 "FG-LAW-FCW-01",
                 "retry against the current frontier",
             )))
@@ -1061,9 +1081,15 @@ pub async fn close_dimension_value<V: Vfs + Clone>(
         {
             return Ok(Err(crate::outcome::key_conflict()));
         }
-        if stored.proposal.semantic_digest(&book.seal_key)?
-            != proposal.semantic_digest(&book.seal_key)?
-        {
+        let same = stored.proposal_digest == entry.proposal_digest
+            || matches!(
+                (
+                    stored.proposal.semantic_digest(&book.seal_key),
+                    proposal.semantic_digest(&book.seal_key),
+                ),
+                (Ok(a), Ok(b)) if a == b
+            );
+        if !same {
             return Ok(Err(Refusal::new(
                 code::IDEMPOTENCY_CONFLICT,
                 exit::CONFLICT,
@@ -1167,11 +1193,14 @@ pub async fn close_dimension_value<V: Vfs + Clone>(
         let Some(CanonicalScalar::Int(day)) =
             txn.vertex_property(db, leg, property::FA_EFFECTIVE_DAY)?
         else {
+            txn.abort();
             return Err(corrupt("a tagged leg has no effective-day mirror"));
         };
-        let day = DateDay(
-            i32::try_from(day).map_err(|_| corrupt("a tagged leg's effective day overflows"))?,
-        );
+        let Ok(day) = i32::try_from(day) else {
+            txn.abort();
+            return Err(corrupt("a tagged leg's effective day overflows"));
+        };
+        let day = DateDay(day);
         latest = latest.max(Some(day));
     }
     if let Some(latest) = latest
@@ -1235,6 +1264,15 @@ pub async fn close_dimension_value<V: Vfs + Clone>(
                 code::CONFLICT,
                 exit::CONFLICT,
                 format!("a dimension close witness changed: {detail}"),
+                "FG-LAW-FCW-01",
+                "retry against the current frontier",
+            )))
+        }
+        Err(WriteTxnError::Write(fgdb::WriteError::CompareAndSetMismatch(_))) => {
+            Ok(Err(Refusal::new(
+                code::CONFLICT,
+                exit::CONFLICT,
+                "a dimension close witness changed concurrently",
                 "FG-LAW-FCW-01",
                 "retry against the current frontier",
             )))
@@ -1404,5 +1442,258 @@ mod tests {
             assert!(DimensionValueSpec::decode(&spec.encode().unwrap()).is_err());
         }
         assert!(spec().problem().is_none());
+    }
+
+    #[test]
+    fn decode_required_rejects_unbounded_count_without_allocating() {
+        let mut raw = REQUIRED_FORMAT.to_vec();
+        raw.extend_from_slice(&u32::MAX.to_le_bytes());
+        let row = VertexRow {
+            vid: VId(1),
+            birth_ordinal: 0,
+            created_at: CommitSeq(1),
+            retired_at: None,
+            labels: vec![label::DIMENSION],
+            props: vec![(
+                property::FA_PAYLOAD,
+                CanonicalScalar::bytes(raw).expect("scalar"),
+            )],
+        };
+        assert!(matches!(decode_required(&row), Err(KernelError::Corrupt(_))));
+    }
+
+    #[test]
+    fn sealed_retry_returns_idempotency_conflict_across_dimension_controls() {
+        use asupersync::Budget;
+        use asupersync::runtime::RuntimeBuilder;
+        use fa_model::{Id128, SealKey, SymbolTable};
+        use fa_money::UnitRegistry;
+        use fa_time::FiscalCalendar;
+        use fgdb::DatabaseKeys;
+        use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+        use crate::genesis::{AccountSpec, UnitPolicy};
+
+        const PRINCIPAL: VId = VId(81);
+
+        let runtime = RuntimeBuilder::new().build().unwrap();
+        let root = runtime.request_cx_with_budget(Budget::INFINITE);
+        let ctx = PurposeContexts::narrow_runtime_root(&root);
+        let keys = DatabaseKeys::new(
+            [0x71; 32],
+            DatabaseSecurityNamespaceId([0x72; 32]),
+            [0x73; 32],
+        );
+        let mut db = runtime
+            .block_on(Database::open_memory(&ctx.commit(), keys))
+            .unwrap();
+        let units = UnitRegistry::with_defaults();
+        let usd = units.lookup("USD").unwrap();
+        let calendar = FiscalCalendar::monthly("cal", 1, 1).unwrap();
+        let symbols = SymbolTable::compiled();
+        let book_spec = crate::genesis::BookSpec {
+            book_id: Id128([0x74; 16]),
+            name: "dimension-sealed-retry".into(),
+            base_unit: usd,
+            calendar: calendar.clone(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        };
+        runtime
+            .block_on(crate::genesis::create_book(
+                &mut db, &ctx, &book_spec, &units, &symbols,
+            ))
+            .unwrap();
+        let book = BookContext {
+            book_id: book_spec.book_id,
+            calendar,
+            units,
+            seal_key: SealKey([0x75; 32]),
+            symbols,
+        };
+        let wrong_key = SealKey([0xee; 32]);
+        let cap = Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap();
+        let open_day = DateDay::from_ymd(2026, 1, 1).unwrap();
+        let seal_with = |key: &SealKey, text: &str, nonce: u8| {
+            Erasable::seal(&text.to_string(), None, key, [nonce; 32], [nonce; 24])
+        };
+
+        let cash_spec = AccountSpec {
+            code: "1000".into(),
+            name: "Cash".into(),
+            account_type: 1,
+            normal_balance: 0,
+            is_leaf: true,
+            unit_policy: UnitPolicy::Single(usd),
+            parent_code: None,
+            limit: None,
+        };
+        let cash = runtime
+            .block_on(crate::chart::open_account(
+                &mut db,
+                &ctx,
+                &book,
+                &cash_spec,
+                open_day,
+                None,
+                PRINCIPAL,
+                open_day,
+                b"dim-open-cash",
+                seal_with(&book.seal_key, "open cash", 1),
+                &cap,
+            ))
+            .unwrap()
+            .unwrap()
+            .account_vid;
+
+        // 1. create_dimension_value: matching retry succeeds; wrong-key sealed retry refuses.
+        let val_spec = DimensionValueSpec {
+            parent: None,
+            ..spec()
+        };
+        let created = runtime
+            .block_on(create_dimension_value(
+                &mut db,
+                &ctx,
+                &book,
+                &val_spec,
+                PRINCIPAL,
+                b"dim-val-1",
+                seal_with(&book.seal_key, "add cc10", 2),
+                &cap,
+            ))
+            .unwrap()
+            .unwrap();
+        assert!(!created.already_recorded);
+        let retry_ok = runtime
+            .block_on(create_dimension_value(
+                &mut db,
+                &ctx,
+                &book,
+                &val_spec,
+                PRINCIPAL,
+                b"dim-val-1",
+                seal_with(&book.seal_key, "add cc10", 3),
+                &cap,
+            ))
+            .unwrap()
+            .unwrap();
+        assert!(retry_ok.already_recorded);
+        let retry_sealed = runtime
+            .block_on(create_dimension_value(
+                &mut db,
+                &ctx,
+                &book,
+                &val_spec,
+                PRINCIPAL,
+                b"dim-val-1",
+                seal_with(&wrong_key, "add cc10", 4),
+                &cap,
+            ))
+            .expect("sealed description retry must refuse rather than error")
+            .expect_err("wrong-key sealed description must conflict");
+        assert_eq!(retry_sealed.code, code::IDEMPOTENCY_CONFLICT);
+        assert_eq!(retry_sealed.exit, exit::CONFLICT);
+
+        // 2. record_dimension_requirement: matching retry succeeds; wrong-key sealed retry refuses.
+        let req_spec = DimensionRequirementSpec {
+            dimension: "cost_center".into(),
+            account: cash,
+            required: true,
+        };
+        let req_created = runtime
+            .block_on(record_dimension_requirement(
+                &mut db,
+                &ctx,
+                &book,
+                &req_spec,
+                PRINCIPAL,
+                b"dim-req-1",
+                seal_with(&book.seal_key, "require cc", 5),
+                &cap,
+            ))
+            .unwrap()
+            .unwrap();
+        assert!(!req_created.already_recorded);
+        let req_retry_ok = runtime
+            .block_on(record_dimension_requirement(
+                &mut db,
+                &ctx,
+                &book,
+                &req_spec,
+                PRINCIPAL,
+                b"dim-req-1",
+                seal_with(&book.seal_key, "require cc", 6),
+                &cap,
+            ))
+            .unwrap()
+            .unwrap();
+        assert!(req_retry_ok.already_recorded);
+        let req_retry_sealed = runtime
+            .block_on(record_dimension_requirement(
+                &mut db,
+                &ctx,
+                &book,
+                &req_spec,
+                PRINCIPAL,
+                b"dim-req-1",
+                seal_with(&wrong_key, "require cc", 7),
+                &cap,
+            ))
+            .expect("sealed description retry must refuse rather than error")
+            .expect_err("wrong-key sealed description must conflict");
+        assert_eq!(req_retry_sealed.code, code::IDEMPOTENCY_CONFLICT);
+        assert_eq!(req_retry_sealed.exit, exit::CONFLICT);
+
+        // 3. close_dimension_value: matching retry succeeds; wrong-key sealed retry refuses.
+        let close_spec = DimensionCloseSpec {
+            dimension: "cost_center".into(),
+            code: "CC10".into(),
+            closed_on: DateDay::from_ymd(2026, 6, 30).unwrap(),
+        };
+        let closed = runtime
+            .block_on(close_dimension_value(
+                &mut db,
+                &ctx,
+                &book,
+                &close_spec,
+                PRINCIPAL,
+                b"dim-close-1",
+                seal_with(&book.seal_key, "close cc10", 8),
+                &cap,
+            ))
+            .unwrap()
+            .unwrap();
+        assert!(!closed.already_recorded);
+        let close_retry_ok = runtime
+            .block_on(close_dimension_value(
+                &mut db,
+                &ctx,
+                &book,
+                &close_spec,
+                PRINCIPAL,
+                b"dim-close-1",
+                seal_with(&book.seal_key, "close cc10", 9),
+                &cap,
+            ))
+            .unwrap()
+            .unwrap();
+        assert!(close_retry_ok.already_recorded);
+        let close_retry_sealed = runtime
+            .block_on(close_dimension_value(
+                &mut db,
+                &ctx,
+                &book,
+                &close_spec,
+                PRINCIPAL,
+                b"dim-close-1",
+                seal_with(&wrong_key, "close cc10", 10),
+                &cap,
+            ))
+            .expect("sealed description retry must refuse rather than error")
+            .expect_err("wrong-key sealed description must conflict");
+        assert_eq!(close_retry_sealed.code, code::IDEMPOTENCY_CONFLICT);
+        assert_eq!(close_retry_sealed.exit, exit::CONFLICT);
     }
 }

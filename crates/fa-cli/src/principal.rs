@@ -1,4 +1,4 @@
-//! `fa principal key new|add` (plan §14.5 non-repudiation, bead fa-kae): a
+//! `fa principal key new|add|retire` (plan §14.5 non-repudiation): a
 //! principal's Ed25519 signing key, made and held by the client, and its
 //! registration as the next generation of the principal's key chain. Once a
 //! principal has a key, `fa approve --proposal <digest> --sign-key <file>`
@@ -16,6 +16,7 @@ use crate::json::{Json, s};
 
 const NEW_EXAMPLE: &str = "fa principal key new --out <new key file> --json";
 const ADD_EXAMPLE: &str = "fa principal key add --sign-key <key file> [--endorse-key <current key file>] [--as <principal>] [--date YYYY-MM-DD] [--key K] [--description <text>] --book <dir> --json";
+pub(crate) const RETIRE_EXAMPLE: &str = "fa principal key retire --sign-key <current key file> --token <holder token> --book <dir> --via fad --json";
 const KEY_FIX: &str = "make one with fa principal key new --out <new file>";
 
 /// `fa principal …`.
@@ -24,9 +25,10 @@ pub(crate) fn principal_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
     match (args.positional.get(1).map(String::as_str), action) {
         (Some("key"), Some("new")) => key_new(ctx, args),
         (Some("key"), Some("add")) => key_add(ctx, args),
+        (Some("key"), Some("retire")) => key_retire(ctx, args),
         _ => Err(usage(
-            "principal key takes new or add",
-            format!("{NEW_EXAMPLE}, then {ADD_EXAMPLE}"),
+            "principal key takes new, add or retire",
+            format!("{NEW_EXAMPLE}, {ADD_EXAMPLE}, or {RETIRE_EXAMPLE}"),
         )),
     }
 }
@@ -131,22 +133,9 @@ fn key_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let routed = ctx.routed_through_daemon();
     let capability = ctx.capability(args, &["approve"])?;
     let principal = capability.holder();
-    let mut book = ctx.books.open_admitted(args, |book| {
-        fa_policy::admit_class(
-            &capability,
-            &fa_policy::Intent {
-                principal,
-                trunk: true,
-                op: fa_policy::Op::Approve,
-                book: book.context().book_id,
-                legs: &[],
-            },
-            fa_model::EntryClass::POLICY_CONTROL,
-        )
-        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-        book.admit_current(&capability)??;
-        Ok(())
-    })?;
+    let mut book = ctx
+        .books
+        .open_admitted(args, |book| admit_key_control(book, &capability))?;
     let key = load_principal_key_from_files(&ctx.files, routed, args, "--sign-key")?
         .ok_or_else(|| usage("principal key add needs --sign-key <key file>", ADD_EXAMPLE))?;
     let endorse = load_principal_key_from_files(&ctx.files, routed, args, "--endorse-key")?;
@@ -172,12 +161,7 @@ fn key_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         _ => {}
     }
-    let default_date = book
-        .spec()?
-        .opening_date
-        .or_else(|| book.periods().ok()?.first().map(|p| p.start))
-        .unwrap_or(DateDay(0));
-    let date = date_flag(args, default_date)?;
+    let date = key_control_date(args, &book)?;
     let public = key.public_key();
     let key_id = fa_policy::principal_key::key_id(&public);
     let idempotency_key = args.flag("--key").map_or_else(
@@ -222,6 +206,156 @@ fn key_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             } else {
                 "recorded"
             }
+        ),
+    );
+    Ok(())
+}
+
+fn admit_key_control(book: &fa::Book, capability: &fa_policy::Capability) -> Result<(), Fail> {
+    fa_policy::admit_class(
+        capability,
+        &fa_policy::Intent {
+            principal: capability.holder(),
+            trunk: true,
+            op: fa_policy::Op::Approve,
+            book: book.context().book_id,
+            legs: &[],
+        },
+        fa_model::EntryClass::POLICY_CONTROL,
+    )
+    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    book.admit_current(capability)??;
+    Ok(())
+}
+
+fn key_control_date(args: &Args, book: &fa::Book) -> Result<DateDay, Fail> {
+    let default_date = book
+        .spec()?
+        .opening_date
+        .or_else(|| book.periods().ok()?.first().map(|p| p.start))
+        .unwrap_or(DateDay(0));
+    date_flag(args, default_date)
+}
+
+fn key_retire(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    use fa_policy::principal_key::PrincipalKeyRetirement;
+    let prepare = args.switch("--prepare-retirement");
+    let proof = args.flag("--retirement-proof");
+    let local = args.flag("--sign-key").is_some();
+    if args.positional.len() != 3
+        || args.flag_all("--sign-key").len() > 1
+        || args.flag_all("--retirement-proof").len() > 1
+        || usize::from(prepare) + usize::from(proof.is_some()) + usize::from(local) != 1
+    {
+        return Err(usage(
+            "choose one of --sign-key, --prepare-retirement or --retirement-proof",
+            RETIRE_EXAMPLE,
+        ));
+    }
+    if args.flag("--out").is_some() || args.flag("--endorse-key").is_some() {
+        return Err(usage(
+            "--out and --endorse-key belong to key creation and rotation",
+            RETIRE_EXAMPLE,
+        ));
+    }
+    if local {
+        refuse_in_daemon(ctx, "--sign-key")?;
+    }
+    let signed = proof
+        .map(|hex| {
+            let bytes: [u8; 136] = crate::proof::fixed_hex(hex, "retirement proof")?;
+            PrincipalKeyRetirement::decode(&bytes).map_err(|error| {
+                usage(format!("invalid retirement proof: {error}"), RETIRE_EXAMPLE)
+            })
+        })
+        .transpose()?;
+    let capability = ctx.capability(args, &["approve"])?;
+    let principal = capability.holder();
+    let mut book = ctx
+        .books
+        .open_admitted(args, |book| admit_key_control(book, &capability))?;
+    if prepare {
+        // Keep the last generation visible here so an exact signed retirement
+        // can be retried after publication. Submission rechecks its identity.
+        let generation = book
+            .principal_keys(&capability, principal)??
+            .pop()
+            .ok_or_else(|| {
+                Fail::Refusal(fa_journal::Refusal::new(
+                    fa_journal::refusal::code::PRINCIPAL_KEY,
+                    fa_journal::exit::USAGE,
+                    "the principal has no registered signing key to retire",
+                    "plan §14.5; fa-668r",
+                    "use the token for the principal whose registered key is being retired",
+                ))
+            })?;
+        ctx.out.at_book(&book)?;
+        ctx.out.event(
+            "principal_key_retirement_request",
+            vec![
+                ("principal", s(format!("{:032x}", principal.0))),
+                (
+                    "generation",
+                    Json::Int(i128::from(generation.key.generation)),
+                ),
+                ("key_id", s(hex(&generation.key.key_id()))),
+                ("public_key", s(hex(&generation.key.public_key))),
+            ],
+            "Prepared the public retirement request. The client signs it before publication.",
+        );
+        return Ok(());
+    }
+    let key = load_principal_key_from_files(&ctx.files, false, args, "--sign-key")?;
+    let key_id = signed
+        .as_ref()
+        .map(|retirement| retirement.key_id)
+        .or_else(|| {
+            key.as_ref()
+                .map(|key| fa_policy::principal_key::key_id(&key.public_key()))
+        })
+        .ok_or_else(|| {
+            usage(
+                "supply a signing key or a signed retirement",
+                RETIRE_EXAMPLE,
+            )
+        })?;
+    let idempotency_key = args.flag("--key").map_or_else(
+        || [b"principal-key-retire:".as_slice(), &key_id].concat(),
+        |key| key.as_bytes().to_vec(),
+    );
+    let date = key_control_date(args, &book)?;
+    let default_desc = format!("retire principal signing key {}", hex(&key_id));
+    let description = args.flag("--description").unwrap_or(&default_desc);
+    let retired = if let Some(retirement) = signed {
+        book.retire_principal_key_detached(
+            capability,
+            retirement,
+            date,
+            &idempotency_key,
+            description,
+        )
+    } else {
+        let key = key.ok_or_else(|| usage("supply the current signing key", RETIRE_EXAMPLE))?;
+        book.retire_principal_key(capability, &key, date, &idempotency_key, description)
+    }??;
+    ctx.out.at_book(&book)?;
+    ctx.out.event(
+        "principal_key_retired",
+        vec![
+            ("principal", s(format!("{:032x}", principal.0))),
+            ("generation", Json::Int(i128::from(retired.generation))),
+            ("key_id", s(hex(&retired.key_id))),
+            (
+                "control_entry",
+                s(format!("{:032x}", retired.control_entry.0)),
+            ),
+            ("recorded_at", Json::Int(i128::from(retired.recorded_at.0))),
+            ("already_recorded", Json::Bool(retired.already_recorded)),
+        ],
+        &format!(
+            "signing key {} retired at sequence {}",
+            hex(&retired.key_id),
+            retired.recorded_at.0,
         ),
     );
     Ok(())

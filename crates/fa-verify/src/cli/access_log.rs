@@ -5,8 +5,8 @@ use super::{
 };
 use crate::access_log::{
     ACCESS_LOG_PROOF_FORMAT, AccessLogExpectation, AccessLogRequest, MAX_ACCESS_TRUSTED_KEYS,
-    SCOPE_ACCESS_LOG, VerifiedAccessLog, verify_access_log, verify_access_log_expected,
-    verify_access_log_proof,
+    SCOPE_ACCESS_LOG, VerifiedAccessLog, verify_access_log, verify_access_log_certificate_output,
+    verify_access_log_expected, verify_access_log_proof,
 };
 
 pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
@@ -23,6 +23,19 @@ pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
             return Err(usage(
                 "access-log requires --state and --checkpoint together",
                 "supply both for a raw prefix, or omit both for a portable access-log proof",
+            ));
+        }
+    };
+    let certificate = match (args.one("--certificate"), args.one("--expect-certificate")) {
+        (Some(path), Some(digest)) if components.is_none() => Some((
+            path,
+            identity_hex(digest, "access-log --expect-certificate")?,
+        )),
+        (None, None) => None,
+        _ => {
+            return Err(usage(
+                "access-log certificate verification requires both the file and its independent digest",
+                "use a portable proof with --certificate <file> --expect-certificate <64 hex>",
             ));
         }
     };
@@ -114,10 +127,28 @@ pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
                 "supply --book and --branch as 32 hex digits",
             )
         })?;
-        verify_access_log_proof(&input, &keys, &request, expected)
+        match certificate {
+            Some((path, digest)) => verify_access_log_certificate_output(
+                &input,
+                &keys,
+                &request,
+                expected,
+                &load(read, path, args.hex)?,
+                &digest,
+            ),
+            None => verify_access_log_proof(&input, &keys, &request, expected),
+        }
     };
     let check = match result {
-        Ok(log) => checked(log, expected.as_ref()),
+        Ok(log) => {
+            let mut check = checked(log, expected.as_ref());
+            if let Some((_, digest)) = certificate {
+                check
+                    .detail
+                    .push(("verified_certificate_output", h(&digest)));
+            }
+            check
+        }
         Err(error) => Check {
             name: "access_log",
             scope: SCOPE_ACCESS_LOG,

@@ -302,3 +302,316 @@ fn review_point_lookup_preserves_exact_identity_topology_and_properties() {
         assert_eq!(work.review_edge_point_reads, 2, "case={case}");
     }
 }
+
+#[test]
+fn reconcile_unchanged_at_survives_document_custody_transfer_and_rejects_tampering() {
+    use asupersync::Budget;
+    use asupersync::runtime::RuntimeBuilder;
+    use fa_model::entry::SCHEMA_MINOR;
+    use fa_model::{Erasable, Oid, SealKey, SymbolTable};
+    use fa_money::UnitRegistry;
+    use fa_policy::Capability;
+    use fa_time::FiscalCalendar;
+    use fgdb::DatabaseKeys;
+    use fgdb_types::context::PurposeContexts;
+    use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+    use crate::genesis::{AccountSpec, UnitPolicy};
+
+    const PREPARER: VId = VId(71);
+    const REVIEWER: VId = VId(72);
+    const CUSTODIAN_B: VId = VId(73);
+
+    let runtime = RuntimeBuilder::new().build().unwrap();
+    let root = runtime.request_cx_with_budget(Budget::INFINITE);
+    let ctx = PurposeContexts::narrow_runtime_root(&root);
+    let keys = DatabaseKeys::new(
+        [0x61; 32],
+        DatabaseSecurityNamespaceId([0x62; 32]),
+        [0x63; 32],
+    );
+    let mut db = runtime
+        .block_on(Database::open_memory(&ctx.commit(), keys))
+        .unwrap();
+
+    let units = UnitRegistry::with_defaults();
+    let usd = units.lookup("USD").unwrap();
+    let calendar = FiscalCalendar::monthly("cal", 1, 1).unwrap();
+    let symbols = SymbolTable::compiled();
+    let spec = crate::genesis::BookSpec {
+        book_id: Id128([0x64; 16]),
+        name: "external-subledger-custody".into(),
+        base_unit: usd,
+        calendar: calendar.clone(),
+        time_zone_policy: None,
+        entities: Vec::new(),
+        opening_date: None,
+    };
+    runtime
+        .block_on(crate::genesis::create_book(
+            &mut db, &ctx, &spec, &units, &symbols,
+        ))
+        .unwrap();
+    let book = BookContext {
+        book_id: spec.book_id,
+        calendar,
+        units,
+        seal_key: SealKey([0x65; 32]),
+        symbols,
+    };
+    let cap_prep = Capability::embedded(PREPARER, &["post", "schema_change", "close"]).unwrap();
+    let cap_rev = Capability::embedded(REVIEWER, &["approve"]).unwrap();
+    let day = DateDay::from_ymd(2026, 3, 15).unwrap();
+    let seal = |text: &str, nonce: u8| {
+        Erasable::seal(
+            &text.to_string(),
+            None,
+            &book.seal_key,
+            [nonce; 32],
+            [nonce; 24],
+        )
+    };
+
+    let cash_spec = AccountSpec {
+        code: "1000".into(),
+        name: "Cash".into(),
+        account_type: 1,
+        normal_balance: 0,
+        is_leaf: true,
+        unit_policy: UnitPolicy::Single(usd),
+        parent_code: None,
+        limit: None,
+    };
+    let rent_spec = AccountSpec {
+        code: "6100".into(),
+        name: "Rent".into(),
+        account_type: 5,
+        normal_balance: 0,
+        is_leaf: true,
+        unit_policy: UnitPolicy::Single(usd),
+        parent_code: None,
+        limit: None,
+    };
+    let cash = runtime
+        .block_on(crate::chart::open_account(
+            &mut db,
+            &ctx,
+            &book,
+            &cash_spec,
+            DateDay::from_ymd(2026, 1, 1).unwrap(),
+            None,
+            PREPARER,
+            day,
+            b"open-cash",
+            seal("open cash", 1),
+            &cap_prep,
+        ))
+        .unwrap()
+        .unwrap()
+        .account_vid;
+    let rent = runtime
+        .block_on(crate::chart::open_account(
+            &mut db,
+            &ctx,
+            &book,
+            &rent_spec,
+            DateDay::from_ymd(2026, 1, 1).unwrap(),
+            None,
+            PREPARER,
+            day,
+            b"open-rent",
+            seal("open rent", 2),
+            &cap_prep,
+        ))
+        .unwrap()
+        .unwrap()
+        .account_vid;
+    runtime
+        .block_on(crate::period_creation::create_periods(
+            &mut db,
+            &ctx,
+            &book,
+            2026,
+            PREPARER,
+            seal("create 2026", 3),
+            &cap_prep,
+        ))
+        .unwrap()
+        .unwrap();
+    runtime
+        .block_on(crate::period::transition_period(
+            &mut db,
+            &ctx,
+            &book,
+            "FY2026-P03",
+            fa_time::PeriodTransition::Open,
+            PREPARER,
+            0,
+            b"open-p03",
+            seal("open p03", 13),
+            &cap_prep,
+            &[],
+        ))
+        .unwrap()
+        .unwrap();
+
+    let detail = ExternalSubledgerBatch {
+        book_id: book.book_id,
+        feed: "external-ap".into(),
+        batch_key: "custody-001".into(),
+        effective_date: day,
+        rows: vec![
+            ExternalSubledgerDetail {
+                source_digest: [1; 32],
+                account: rent,
+                side: Side::Debit,
+                amount: Amount::new(usd, 5_000),
+                dimensions: vec![],
+            },
+            ExternalSubledgerDetail {
+                source_digest: [2; 32],
+                account: cash,
+                side: Side::Credit,
+                amount: Amount::new(usd, 5_000),
+                dimensions: vec![],
+            },
+        ],
+    };
+    let uploaded = runtime
+        .block_on(crate::upload::upload_document(
+            &mut db,
+            &ctx,
+            &book,
+            &cap_prep,
+            crate::upload::UploadRequest {
+                kind: EXTERNAL_SUBLEDGER_DOCUMENT_KIND,
+                mime: EXTERNAL_SUBLEDGER_MIME.into(),
+                bytes: detail.canonical_bytes().unwrap(),
+                asserted_grade: None,
+            },
+        ))
+        .unwrap()
+        .unwrap();
+    let evidence = detail.evidence().unwrap();
+    assert_eq!(uploaded.oid, evidence.document_oid);
+
+    runtime
+        .block_on(crate::attestation::record_review(
+            &mut db,
+            &ctx,
+            &book,
+            &cap_rev,
+            None,
+            REVIEWER,
+            uploaded.oid,
+            vec![],
+        ))
+        .unwrap()
+        .unwrap();
+
+    let template = EntryPayload {
+        schema_minor: SCHEMA_MINOR,
+        book_id: book.book_id,
+        branch_id: Id128::TRUNK,
+        class: EntryClass::ORIGINAL,
+        effective_date: day,
+        document_date: None,
+        description: seal("post external subledger", 4),
+        effective_period: None,
+        legs: vec![],
+        control: None,
+        unit_totals: vec![],
+        base_totals: None,
+        idempotency_key: b"ext-custody-001".to_vec(),
+        origin: EntryOrigin::Intent {
+            intent_oid: Oid([0x66; 32]),
+            intent_kind: 1,
+        },
+        principal_ref: PREPARER,
+        session_ref: None,
+        evidence: vec![evidence],
+        supersession: vec![],
+        pending: None,
+        external_ids: vec![],
+        tags: vec![],
+        extensions: vec![],
+    };
+    let proposal = detail.proposal(template).unwrap();
+    let posted = runtime
+        .block_on(crate::post::post(
+            &mut db,
+            &ctx,
+            &book,
+            crate::post::PostRequest {
+                proposal,
+                approvals: vec![],
+                capability: cap_prep.clone(),
+                plan_certificate: None,
+            },
+        ))
+        .unwrap()
+        .unwrap();
+    let target = posted.entry_ref();
+    let posted_at = posted.recorded_at();
+    let expected = reconcile_unchanged_at(&db, &book, target, posted_at)
+        .unwrap()
+        .unwrap();
+
+    // Positive control: a legitimate custody transfer updates the Document
+    // vertex's Tier-D `created_at` and increments `CUSTODY_LEN`, and
+    // `reconcile_unchanged_at` MUST still succeed.
+    let moved = runtime
+        .block_on(crate::custody::transfer_custody(
+            &mut db,
+            &ctx,
+            &book,
+            &cap_prep,
+            uploaded.oid,
+            PREPARER,
+            CUSTODIAN_B,
+        ))
+        .unwrap()
+        .unwrap();
+    let after_transfer = moved.recorded_at;
+    let doc_vid = document_vid(&uploaded.oid);
+    assert!(db.vertex_at(doc_vid, after_transfer).unwrap().unwrap().created_at > posted_at);
+    assert_eq!(
+        reconcile_unchanged_at(&db, &book, target, after_transfer)
+            .unwrap()
+            .unwrap(),
+        expected
+    );
+
+    // Negative control 1: injecting an unexpected property on the Document
+    // vertex after publication MUST be rejected.
+    let mut inject = WriteBatch::new(relation::IN_BOOK);
+    inject.set_vertex_property(doc_vid, property::STATE, Some(CanonicalScalar::Int(99)));
+    runtime
+        .block_on(db.write(&ctx.commit(), inject))
+        .unwrap();
+    let after_inject = db.frontier().unwrap();
+    assert!(
+        reconcile_unchanged_at(&db, &book, target, after_inject)
+            .unwrap()
+            .unwrap_err()
+            .message
+            .contains("changed after publication")
+    );
+
+    // Negative control 2: reverting the stray property while regressing
+    // `CUSTODY_LEN` back to 1 (despite a later `created_at`) MUST be rejected.
+    let mut regress = WriteBatch::new(relation::IN_BOOK);
+    regress.set_vertex_property(doc_vid, property::STATE, None);
+    regress.set_vertex_property(doc_vid, property::CUSTODY_LEN, Some(CanonicalScalar::Int(1)));
+    runtime
+        .block_on(db.write(&ctx.commit(), regress))
+        .unwrap();
+    let after_regress = db.frontier().unwrap();
+    assert!(
+        reconcile_unchanged_at(&db, &book, target, after_regress)
+            .unwrap()
+            .unwrap_err()
+            .message
+            .contains("changed after publication")
+    );
+}

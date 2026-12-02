@@ -311,6 +311,13 @@ fn gcd(mut a: u128, mut b: u128) -> u128 {
 /// An exact average: a number when it divides evenly, else the reduced
 /// fraction of base units.
 fn average(total: Number, n: u64, name: &str) -> Result<QueryCell, Refusal> {
+    if n == 0 {
+        return Err(refusal(
+            name,
+            format!("`{name}` cannot divide by zero"),
+            true,
+        ));
+    }
     let count = i128::from(n);
     match total {
         Number::Int(v) if v % count == 0 => return Ok(QueryCell::Int(v / count)),
@@ -344,6 +351,7 @@ fn average(total: Number, n: u64, name: &str) -> Result<QueryCell, Refusal> {
 enum Out {
     Cell(QueryCell),
     Number(Option<Number>),
+    Avg(Option<(Number, u64)>, QueryCell),
     Count(u64),
 }
 
@@ -444,10 +452,13 @@ pub(super) fn aggregate(
                         Number::cell,
                     )),
                     Some(Acc::Min(n) | Acc::Max(n)) => Out::Number(n),
-                    Some(Acc::Avg(total, n)) => Out::Cell(match total {
-                        Some(total) => average(total, n, &column.name)?,
-                        None => QueryCell::Null,
-                    }),
+                    Some(Acc::Avg(total, n)) => {
+                        let cell = match total {
+                            Some(total) => average(total, n, &column.name)?,
+                            None => QueryCell::Null,
+                        };
+                        Out::Avg(total.map(|t| (t, n)), cell)
+                    }
                     None => Out::Cell(QueryCell::Null),
                 },
             });
@@ -470,9 +481,31 @@ pub(super) fn aggregate(
                                 Ordering::Equal
                             }),
                     },
+                    (Out::Avg(x, _), Out::Avg(y, _)) => match (x, y) {
+                        (None, None) => Ordering::Equal,
+                        (None, Some(_)) => Ordering::Less,
+                        (Some(_), None) => Ordering::Greater,
+                        (Some((nx, dx)), Some((ny, dy))) => {
+                            compare_ratio(*nx, *dx, *ny, *dy, &plan.columns[index].name)
+                                .unwrap_or_else(|r| {
+                                    failure.get_or_insert(r);
+                                    Ordering::Equal
+                                })
+                        }
+                    },
                     (Out::Cell(QueryCell::Decimal(x)), Out::Cell(QueryCell::Decimal(y))) => {
                         exact_order(x, y)
                     }
+                    (
+                        Out::Cell(QueryCell::Fraction {
+                            numerator: nx,
+                            denominator: dx,
+                        }),
+                        Out::Cell(QueryCell::Fraction {
+                            numerator: ny,
+                            denominator: dy,
+                        }),
+                    ) => compare_signed_ratios(*nx, *dx, *ny, *dy),
                     (Out::Cell(x), Out::Cell(y)) => x.cmp(y),
                     _ => Ordering::Equal,
                 };
@@ -502,7 +535,7 @@ pub(super) fn aggregate(
         .map(|row| {
             row.into_iter()
                 .map(|value| match value {
-                    Out::Cell(cell) => cell,
+                    Out::Cell(cell) | Out::Avg(_, cell) => cell,
                     Out::Count(n) => QueryCell::Int(i128::from(n)),
                     Out::Number(n) => n.map_or(QueryCell::Null, Number::cell),
                 })
@@ -511,19 +544,85 @@ pub(super) fn aggregate(
         .collect())
 }
 
-/// Two decimal texts (an exact sum) in numeric order.
-fn exact_order(x: &str, y: &str) -> Ordering {
-    let parse = |text: &str| -> Option<i128> {
-        let negative = text.starts_with('-');
-        let digits = text.trim_start_matches('-');
-        let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
-        let scale = CanonicalDecimal::scale() as usize;
-        let padded = format!("{fraction:0<scale$}");
-        let magnitude: i128 = format!("{whole}{padded}").parse().ok()?;
-        Some(if negative { -magnitude } else { magnitude })
+/// Exact 192-bit unsigned product `(hi_64, lo_128)` of a `u128` and a `u64`.
+fn mul_u128_u64(lhs: u128, rhs: u64) -> (u64, u128) {
+    const LOW_MASK: u128 = (1_u128 << 64) - 1;
+    let lhs_lo = lhs & LOW_MASK;
+    let lhs_hi = lhs >> 64;
+    let rhs = u128::from(rhs);
+    let lo_prod = lhs_lo * rhs;
+    let hi_prod = lhs_hi * rhs + (lo_prod >> 64);
+    let top = (hi_prod >> 64) as u64;
+    let bottom = ((hi_prod & LOW_MASK) << 64) | (lo_prod & LOW_MASK);
+    (top, bottom)
+}
+
+/// Exact numerical order of `nx / dx` vs `ny / dy` for positive denominators,
+/// without intermediate overflow across the full `i128` / `u64` domain.
+fn compare_signed_ratios(nx: i128, dx: u64, ny: i128, dy: u64) -> Ordering {
+    nx.signum().cmp(&ny.signum()).then_with(|| {
+        let lhs = mul_u128_u64(nx.unsigned_abs(), dy);
+        let rhs = mul_u128_u64(ny.unsigned_abs(), dx);
+        let mag = lhs.cmp(&rhs);
+        if nx < 0 { mag.reverse() } else { mag }
+    })
+}
+
+fn compare_ratio(
+    nx: Number,
+    dx: u64,
+    ny: Number,
+    dy: u64,
+    name: &str,
+) -> Result<Ordering, Refusal> {
+    match (nx, ny) {
+        (Number::Int(a), Number::Int(b)) | (Number::Decimal(a), Number::Decimal(b)) => {
+            Ok(compare_signed_ratios(a, dx, b, dy))
+        }
+        _ => Err(refusal(
+            name,
+            format!("`{name}` mixes integers and decimals"),
+            false,
+        )),
+    }
+}
+
+fn parse_decimal_parts(text: &str) -> Option<(i8, &str, &str)> {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
     };
-    match (parse(x), parse(y)) {
-        (Some(a), Some(b)) => a.cmp(&b),
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    if whole.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let whole = whole.trim_start_matches('0');
+    let fraction = fraction.trim_end_matches('0');
+    let sign = if whole.is_empty() && fraction.is_empty() {
+        0
+    } else if negative {
+        -1
+    } else {
+        1
+    };
+    Some((sign, whole, fraction))
+}
+
+/// Two decimal texts (an exact sum) in numeric order, across the full `i128`
+/// domain (including `i128::MIN`).
+fn exact_order(x: &str, y: &str) -> Ordering {
+    match (parse_decimal_parts(x), parse_decimal_parts(y)) {
+        (Some((sx, wx, fx)), Some((sy, wy, fy))) => sx.cmp(&sy).then_with(|| {
+            let mag = wx
+                .len()
+                .cmp(&wy.len())
+                .then_with(|| wx.cmp(wy))
+                .then_with(|| fx.cmp(fy));
+            if sx < 0 { mag.reverse() } else { mag }
+        }),
         _ => x.cmp(y),
     }
 }
@@ -915,5 +1014,138 @@ mod tests {
             aggregate(&counts, &[vec![decimal(1)], vec![null]]).unwrap(),
             vec![vec![QueryCell::Int(2), QueryCell::Int(1)]]
         );
+    }
+
+    #[test]
+    fn ordering_averages_and_extreme_decimals_uses_exact_numeric_order() {
+        let avg_amount = plan(
+            vec![
+                ("group", Value::Key(0)),
+                (
+                    "mean",
+                    Value::Aggregate {
+                        function: Function::Avg,
+                        native: Some(1),
+                        amount: true,
+                    },
+                ),
+            ],
+            vec![(1, false)],
+        );
+        // Mixed exact Decimal and Fraction averages:
+        // "neg_frac": (-2.00)/3 = -2/3 (-0.666...)
+        // "neg_dec":  (-0.50)/1 = -0.5
+        // "third":    (1.00)/3  = 1/3  (0.333...)
+        // "half":     (1.00)/2  = 0.5
+        // "one_half": (3.00)/2  = 1.5
+        // "five_thirds": (5.00)/3 = 5/3 (1.666...)
+        let rows = vec![
+            vec![text("one_half"), decimal(100)],
+            vec![text("one_half"), decimal(200)],
+            vec![text("third"), decimal(0)],
+            vec![text("third"), decimal(0)],
+            vec![text("third"), decimal(100)],
+            vec![text("neg_dec"), decimal(-50)],
+            vec![text("five_thirds"), decimal(100)],
+            vec![text("five_thirds"), decimal(200)],
+            vec![text("five_thirds"), decimal(200)],
+            vec![text("half"), decimal(0)],
+            vec![text("half"), decimal(100)],
+            vec![text("neg_frac"), decimal(0)],
+            vec![text("neg_frac"), decimal(0)],
+            vec![text("neg_frac"), decimal(-200)],
+        ];
+        let asc: Vec<QueryCell> = aggregate(&avg_amount, &rows)
+            .unwrap()
+            .into_iter()
+            .map(|r| r[0].clone())
+            .collect();
+        assert_eq!(
+            asc,
+            vec![
+                QueryCell::Text("neg_frac".into()),
+                QueryCell::Text("neg_dec".into()),
+                QueryCell::Text("third".into()),
+                QueryCell::Text("half".into()),
+                QueryCell::Text("one_half".into()),
+                QueryCell::Text("five_thirds".into()),
+            ]
+        );
+        let mut desc_plan = avg_amount.clone();
+        desc_plan.order = vec![(1, true)];
+        let desc: Vec<QueryCell> = aggregate(&desc_plan, &rows)
+            .unwrap()
+            .into_iter()
+            .map(|r| r[0].clone())
+            .collect();
+        assert_eq!(desc.into_iter().rev().collect::<Vec<_>>(), asc);
+
+        // Integer averages mixing Null, negative fractions, positive fractions, and whole ints.
+        let int_val = |n: i64| GraphAggregateValue::Value(GraphValue::Scalar(CanonicalScalar::Int(n)));
+        let avg_int = plan(
+            vec![
+                ("group", Value::Key(0)),
+                (
+                    "mean",
+                    Value::Aggregate {
+                        function: Function::Avg,
+                        native: Some(1),
+                        amount: false,
+                    },
+                ),
+            ],
+            vec![(1, false)],
+        );
+        let int_rows = vec![
+            vec![text("one"), int_val(1)],
+            vec![text("half"), int_val(0)],
+            vec![text("half"), int_val(1)],
+            vec![text("third"), int_val(0)],
+            vec![text("third"), int_val(0)],
+            vec![text("third"), int_val(1)],
+            vec![text("neg_half"), int_val(0)],
+            vec![text("neg_half"), int_val(-1)],
+            vec![text("neg_third"), int_val(0)],
+            vec![text("neg_third"), int_val(0)],
+            vec![text("neg_third"), int_val(-1)],
+            vec![text("empty"), null()],
+        ];
+        let ordered: Vec<QueryCell> = aggregate(&avg_int, &int_rows)
+            .unwrap()
+            .into_iter()
+            .map(|r| r[0].clone())
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                QueryCell::Text("empty".into()),
+                QueryCell::Text("neg_half".into()),
+                QueryCell::Text("neg_third".into()),
+                QueryCell::Text("third".into()),
+                QueryCell::Text("half".into()),
+                QueryCell::Text("one".into()),
+            ]
+        );
+
+        // Extreme i128::MIN / i128::MAX decimal texts never fall back to lexicographic order.
+        let min_dec = decimal_text(i128::MIN);
+        let max_dec = decimal_text(i128::MAX);
+        assert_eq!(exact_order(&min_dec, "-1"), Ordering::Less);
+        assert_eq!(exact_order("-1", &min_dec), Ordering::Greater);
+        assert_eq!(exact_order(&min_dec, &max_dec), Ordering::Less);
+        assert_eq!(exact_order("-0.5", "-0.49"), Ordering::Less);
+        assert_eq!(exact_order("0.5", "0.49"), Ordering::Greater);
+        assert_eq!(exact_order("-0", "0"), Ordering::Equal);
+
+        // Extreme cross-multiplication in ratio ordering never overflows.
+        assert_eq!(
+            compare_signed_ratios(i128::MIN, u64::MAX, i128::MIN, u64::MAX - 1),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_signed_ratios(i128::MAX, u64::MAX, i128::MAX, u64::MAX - 1),
+            Ordering::Less
+        );
+        assert!(average(Number::Int(1), 0, "mean").is_err());
     }
 }

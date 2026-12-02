@@ -317,7 +317,7 @@ impl ReconciliationMatch {
     /// Validate that:
     /// 1. The decision card carries the registered pinned fallback (`validate_fallback`)
     ///    and replays bit-for-bit (`verify_replay`).
-    /// 2. Committed amounts are preserved (`amounts_preserved`).
+    /// 2. Amounts come from the cited bank lines and committed book legs.
     /// 3. The sum of bank line cash deltas equals the sum of book entry cash
     ///    deltas plus any cited committed residual entry under a named law.
     pub fn validate(
@@ -339,6 +339,9 @@ impl ReconciliationMatch {
             let Some(line) = bank_lines_by_id.get(id) else {
                 return Err(ReconciliationError::InvalidField("unknown bank_line_id"));
             };
+            if line.amount.mantissa <= 0 {
+                return Err(ReconciliationError::InvalidField("bank line amount"));
+            }
             if let Some(u) = expected_unit {
                 if line.amount.unit != u {
                     return Err(ReconciliationError::UnitMismatch {
@@ -354,12 +357,16 @@ impl ReconciliationMatch {
                 .ok_or(ReconciliationError::InvalidField("bank_net overflow"))?;
         }
 
-        let mut book_net: i128 = 0;
-        let mut committed_amounts = Vec::with_capacity(self.book_entry_refs.len());
-        for eref in &self.book_entry_refs {
-            let Some(entry) = book_entries_by_ref.get(eref) else {
+        let committed_cash_delta = |reference: &EntryRef| {
+            let Some(entry) = book_entries_by_ref
+                .get(reference)
+                .filter(|entry| entry.entry_ref == *reference)
+            else {
                 return Err(ReconciliationError::InvalidField("unknown book_entry_ref"));
             };
+            if entry.amount.mantissa <= 0 {
+                return Err(ReconciliationError::InvalidField("book entry amount"));
+            }
             if let Some(u) = expected_unit
                 && entry.amount.unit != u
             {
@@ -368,21 +375,30 @@ impl ReconciliationMatch {
                     actual: entry.amount.unit,
                 });
             }
-            committed_amounts.push(entry.amount);
-            book_net = book_net
-                .checked_add(entry.signed_cash_delta())
-                .ok_or(ReconciliationError::InvalidField("book_net overflow"))?;
-        }
+            Ok(entry.signed_cash_delta())
+        };
 
-        if !amounts_preserved(&committed_amounts, &committed_amounts, &self.decision_card) {
-            return Err(ReconciliationError::InvalidField("amounts_preserved"));
+        let mut book_net: i128 = 0;
+        for reference in &self.book_entry_refs {
+            book_net = book_net
+                .checked_add(committed_cash_delta(reference)?)
+                .ok_or(ReconciliationError::InvalidField("book_net overflow"))?;
         }
 
         let residual_delta = if let Some(res) = &self.residual {
             if res.law_id.trim().is_empty() {
                 return Err(ReconciliationError::MissingResidualLaw);
             }
-            res.signed_cash_delta
+            if self.book_entry_refs.is_empty()
+                || self.book_entry_refs.contains(&res.residual_entry_ref)
+            {
+                return Err(ReconciliationError::InvalidField("residual cash entry"));
+            }
+            let actual = committed_cash_delta(&res.residual_entry_ref)?;
+            if actual != res.signed_cash_delta {
+                return Err(ReconciliationError::InvalidField("residual cash amount"));
+            }
+            actual
         } else {
             0
         };
@@ -392,10 +408,13 @@ impl ReconciliationMatch {
                 .checked_add(residual_delta)
                 .ok_or(ReconciliationError::InvalidField("residual overflow"))?;
             if bank_net != total_book_with_residual {
+                let unexplained_delta = bank_net
+                    .checked_sub(total_book_with_residual)
+                    .ok_or(ReconciliationError::Overflow("unexplained cash delta"))?;
                 return Err(ReconciliationError::UnexplainedResidual {
                     bank_net_mantissa: bank_net,
                     book_net_mantissa: total_book_with_residual,
-                    unexplained_delta: bank_net - total_book_with_residual,
+                    unexplained_delta,
                 });
             }
         }
@@ -874,6 +893,107 @@ mod tests {
             pinned_fallback_only: pinned,
             advisory_learned_scores_bps: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn match_validation_reports_exact_residuals_or_typed_overflow() {
+        let config = config(true);
+        for (bank_side, book_side, sign) in [
+            (Side::Credit, Side::Debit, 1),
+            (Side::Debit, Side::Credit, -1),
+        ] {
+            let mut bank = line(0, i128::MAX, 20, "cash");
+            bank.side = bank_side;
+            let mut cash = entry(0, i128::MAX, 20, "cash");
+            cash.side = book_side;
+            let mut matches = match_bank_lines(
+                core::slice::from_ref(&bank),
+                core::slice::from_ref(&cash),
+                &config,
+                VId(71),
+            )
+            .unwrap();
+            let matched = matches.pop().unwrap();
+            let line_id = bank.oid().unwrap();
+            let bank_net = bank.signed_cash_delta();
+            let mut lines = BTreeMap::from([(line_id, bank)]);
+            let validate = |lines: &BTreeMap<_, _>, cash: BookCandidateEntry| {
+                matched.validate(
+                    config.enforced_policy_epoch,
+                    lines,
+                    &BTreeMap::from([(cash.entry_ref, cash)]),
+                )
+            };
+            assert_eq!(validate(&lines, cash.clone()), matched.oid());
+
+            let mut one_off = cash.clone();
+            one_off.amount.mantissa = i128::MAX - 1;
+            assert_eq!(
+                validate(&lines, one_off.clone()),
+                Err(ReconciliationError::UnexplainedResidual {
+                    bank_net_mantissa: bank_net,
+                    book_net_mantissa: one_off.signed_cash_delta(),
+                    unexplained_delta: sign,
+                })
+            );
+            cash.side = cash.side.flipped();
+            assert_eq!(
+                validate(&lines, cash.clone()),
+                Err(ReconciliationError::Overflow("unexplained cash delta"))
+            );
+            cash.amount.mantissa = i128::MIN;
+            assert_eq!(
+                validate(&lines, cash.clone()),
+                Err(ReconciliationError::InvalidField("book entry amount"))
+            );
+            lines.get_mut(&line_id).unwrap().amount.mantissa = i128::MIN;
+            assert_eq!(
+                validate(&lines, cash),
+                Err(ReconciliationError::InvalidField("bank line amount"))
+            );
+        }
+    }
+
+    #[test]
+    fn match_validation_binds_residual_to_a_distinct_committed_cash_leg() {
+        let config = config(true);
+        let line = line(0, 100, 20, "cash");
+        let bank = BTreeMap::from([(line.oid().unwrap(), line.clone())]);
+        let primary = entry(0, 97, 20, "cash");
+        let fee = entry(1, 3, 20, "fee");
+        let mut matched = match_bank_lines(&[line], &[], &config, VId(71))
+            .unwrap()
+            .pop()
+            .unwrap();
+        matched.book_entry_refs.push(primary.entry_ref);
+        matched.residual = Some(ResidualExplanation {
+            residual_entry_ref: fee.entry_ref,
+            signed_cash_delta: 3,
+            law_id: "bank-fee".into(),
+        });
+
+        let mut book = BTreeMap::from([(primary.entry_ref, primary.clone())]);
+        assert_eq!(
+            matched.validate(config.enforced_policy_epoch, &bank, &book),
+            Err(ReconciliationError::InvalidField("unknown book_entry_ref"))
+        );
+        book.insert(fee.entry_ref, fee);
+        assert_eq!(
+            matched.validate(config.enforced_policy_epoch, &bank, &book),
+            matched.oid()
+        );
+
+        matched.residual.as_mut().unwrap().signed_cash_delta = 4;
+        assert_eq!(
+            matched.validate(config.enforced_policy_epoch, &bank, &book),
+            Err(ReconciliationError::InvalidField("residual cash amount"))
+        );
+
+        matched.residual.as_mut().unwrap().residual_entry_ref = primary.entry_ref;
+        assert_eq!(
+            matched.validate(config.enforced_policy_epoch, &bank, &book),
+            Err(ReconciliationError::InvalidField("residual cash entry"))
+        );
     }
 
     /// The incumbent exhaustive selection, sharing only the unchanged scoring

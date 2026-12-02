@@ -328,7 +328,7 @@ fn aggregate(
             }
             leaves.push(chart.accounts()[&vid].clone());
         }
-        leaves.sort_by(|a, b| a.code.cmp(&b.code));
+        leaves.sort_by(|a, b| a.code.cmp(&b.code).then(a.vid.cmp(&b.vid)));
         groups.push(SummaryGroup {
             account,
             leaves,
@@ -341,6 +341,16 @@ fn aggregate(
         .enumerate()
         .map(|(i, r)| (r, i))
         .collect();
+    let covered_by_root = |vid: VId| -> Option<usize> {
+        let mut cur = Some(vid);
+        while let Some(node) = cur {
+            if let Some(&idx) = root_to_group.get(&node) {
+                return Some(idx);
+            }
+            cur = chart.parents().get(&node).copied();
+        }
+        None
+    };
     let mut all_sums: BTreeMap<u32, [i128; 4]> = BTreeMap::new();
     let mut selected_sums: BTreeMap<u32, [i128; 4]> = BTreeMap::new();
     let mut group_sums = vec![BTreeMap::<u32, [i128; 4]>::new(); groups.len()];
@@ -374,14 +384,7 @@ fn aggregate(
             if !is_promoted_summary {
                 return None;
             }
-            let mut cur = Some(row.account);
-            while let Some(node) = cur {
-                if let Some(&idx) = root_to_group.get(&node) {
-                    return Some(idx);
-                }
-                cur = chart.parents().get(&node).copied();
-            }
-            None
+            covered_by_root(row.account)
         });
         if let Some(index) = group_index {
             add(group_sums[index].entry(row.unit_id).or_insert([0; 4]), row)?;
@@ -415,10 +418,19 @@ fn aggregate(
     let mut uncovered_leaves: Vec<_> = chart
         .accounts()
         .values()
-        .filter(|account| account.is_leaf && !owners.contains_key(&account.vid))
+        .filter(|account| {
+            if account.is_leaf {
+                !owners.contains_key(&account.vid)
+            } else {
+                chart
+                    .account_effectivity(account.vid)
+                    .is_some_and(|e| e.promoted_on.is_some())
+                    && covered_by_root(account.vid).is_none()
+            }
+        })
         .cloned()
         .collect();
-    uncovered_leaves.sort_by(|a, b| a.code.cmp(&b.code));
+    uncovered_leaves.sort_by(|a, b| a.code.cmp(&b.code).then(a.vid.cmp(&b.vid)));
     let (unit_totals, pending_unit_totals) = totals(&selected_sums);
     Ok(SummaryTrialBalance {
         book_id,

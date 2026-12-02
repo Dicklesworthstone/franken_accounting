@@ -1659,3 +1659,286 @@ fn connection_session_token_is_bound_for_lifetime_and_refuses_mid_connection_swi
         );
     }
 }
+
+#[test]
+fn constant_time_token_comparison_and_stalled_writer_deadline() {
+    use asupersync::Budget;
+    use asupersync::lab::{AutoAdvanceTermination, LabRuntime};
+    use std::sync::Arc;
+
+    // Constant-time byte comparison rejects single-bit flips, length mismatches, and None.
+    let expected = [0x5Au8; 32];
+    assert!(owner_token_matches(Some(&expected), &expected));
+    assert!(!owner_token_matches(None, &expected));
+    assert!(!owner_token_matches(Some(&expected[..31]), &expected));
+    for bit_byte in [0usize, 15, 31] {
+        let mut flipped = expected;
+        flipped[bit_byte] ^= 0x01;
+        assert!(!owner_token_matches(Some(&flipped), &expected));
+    }
+
+    // A stream that yields one frame and then never accepts writes must expire
+    // under Phase::Writing's idle deadline rather than leaking a slot forever.
+    struct StalledWriteStream {
+        pending_read: Vec<u8>,
+        read_pos: usize,
+    }
+
+    impl AsyncRead for StalledWriteStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.read_pos < self.pending_read.len() {
+                let avail = &self.pending_read[self.read_pos..];
+                let n = avail.len().min(buf.remaining());
+                buf.put_slice(&avail[..n]);
+                self.read_pos += n;
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    impl AsyncWrite for StalledWriteStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct OneShotStopListener {
+        stream: std::sync::Mutex<Option<StalledWriteStream>>,
+    }
+
+    impl Listener for OneShotStopListener {
+        type Stream = StalledWriteStream;
+
+        fn poll_accept(
+            &self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<(Self::Stream, Option<PeerCred>)>> {
+            let mut guard = self.stream.lock().unwrap();
+            match guard.take() {
+                Some(stream) => Poll::Ready(Ok((stream, None))),
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    let stop_bytes = frame(&Request {
+        op: Op::Stop,
+        argv: vec!["--json".into()],
+        cwd: None,
+        stdin: Some(expected.to_vec()),
+        token: None,
+    });
+    let listener = Arc::new(OneShotStopListener {
+        stream: std::sync::Mutex::new(Some(StalledWriteStream {
+            pending_read: stop_bytes,
+            read_pos: 0,
+        })),
+    });
+
+    let mut lab = LabRuntime::new(LabConfig::new(77).with_auto_advance());
+    let root = lab.state.create_root_region(Budget::INFINITE);
+    let (task, mut handle) = lab
+        .state
+        .create_task(root, Budget::INFINITE, async move {
+            let cx = Cx::current().expect("lab cx");
+            let limits = Limits {
+                protocol: 1,
+                max_frame_bytes: MAX,
+                idle: Some(Duration::from_secs(5)),
+            };
+            let mut handle = |r: Request| {
+                (
+                    Response {
+                        op: r.op,
+                        exit: 0,
+                        stdout: "stopping".into(),
+                        stderr: String::new(),
+                    },
+                    Next::Stop,
+                )
+            };
+            serve_listener(
+                &cx,
+                &*listener,
+                limits,
+                Path::new(BOOK),
+                None,
+                Some(expected),
+                &mut handle,
+            )
+            .await
+            .expect("stalled stop writer expires cleanly and still stops daemon")
+        })
+        .unwrap();
+    {
+        let mut sched = lab.scheduler.lock();
+        sched.schedule(task, Budget::INFINITE.priority);
+    }
+    let advanced = lab.run_with_auto_advance();
+    assert!(
+        matches!(advanced.termination, AutoAdvanceTermination::Quiescent),
+        "{advanced:?}"
+    );
+    let timings = handle.try_join().unwrap().expect("server task");
+    assert_eq!(timings.len(), 1);
+    assert_eq!(timings[0].requests, 1);
+    assert_eq!(timings[0].ended, Ended::Idle);
+    assert!(timings[0].elapsed_ns >= 5_000_000_000);
+
+    // An authorized stop whose peer disconnects with BrokenPipe before reading
+    // the reply must still shut down the daemon rather than dropping Next::Stop.
+    struct BrokenPipeStopStream {
+        pending_read: Vec<u8>,
+        read_pos: usize,
+    }
+
+    impl AsyncRead for BrokenPipeStopStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.read_pos < self.pending_read.len() {
+                let avail = &self.pending_read[self.read_pos..];
+                let n = avail.len().min(buf.remaining());
+                buf.put_slice(&avail[..n]);
+                self.read_pos += n;
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    impl AsyncWrite for BrokenPipeStopStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "peer closed before reading stop ack",
+            )))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct OneShotBrokenPipeListener {
+        stream: std::sync::Mutex<Option<BrokenPipeStopStream>>,
+    }
+
+    impl Listener for OneShotBrokenPipeListener {
+        type Stream = BrokenPipeStopStream;
+
+        fn poll_accept(
+            &self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<(Self::Stream, Option<PeerCred>)>> {
+            let mut guard = self.stream.lock().unwrap();
+            match guard.take() {
+                Some(stream) => Poll::Ready(Ok((stream, None))),
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    let bp_listener = Arc::new(OneShotBrokenPipeListener {
+        stream: std::sync::Mutex::new(Some(BrokenPipeStopStream {
+            pending_read: frame(&Request {
+                op: Op::Stop,
+                argv: vec!["--json".into()],
+                cwd: None,
+                stdin: Some(expected.to_vec()),
+                token: None,
+            }),
+            read_pos: 0,
+        })),
+    });
+    let mut bp_lab = LabRuntime::new(LabConfig::new(78).with_auto_advance());
+    let bp_root = bp_lab.state.create_root_region(Budget::INFINITE);
+    let (bp_task, mut bp_handle) = bp_lab
+        .state
+        .create_task(bp_root, Budget::INFINITE, async move {
+            let cx = Cx::current().expect("lab cx");
+            let limits = Limits {
+                protocol: 1,
+                max_frame_bytes: MAX,
+                idle: Some(Duration::from_secs(5)),
+            };
+            let mut handle = |r: Request| {
+                (
+                    Response {
+                        op: r.op,
+                        exit: 0,
+                        stdout: "stopping".into(),
+                        stderr: String::new(),
+                    },
+                    Next::Stop,
+                )
+            };
+            serve_listener(
+                &cx,
+                &*bp_listener,
+                limits,
+                Path::new(BOOK),
+                None,
+                Some(expected),
+                &mut handle,
+            )
+            .await
+            .expect("broken-pipe stop reply must still stop daemon")
+        })
+        .unwrap();
+    {
+        let mut sched = bp_lab.scheduler.lock();
+        sched.schedule(bp_task, Budget::INFINITE.priority);
+    }
+    let bp_advanced = bp_lab.run_with_auto_advance();
+    assert!(
+        matches!(bp_advanced.termination, AutoAdvanceTermination::Quiescent),
+        "{bp_advanced:?}"
+    );
+    let bp_timings = bp_handle.try_join().unwrap().expect("bp server task");
+    assert_eq!(bp_timings.len(), 1);
+    assert_eq!(bp_timings[0].requests, 1);
+    assert!(
+        matches!(
+            bp_timings[0].ended,
+            Ended::Fault(FrameError::Io(std::io::ErrorKind::BrokenPipe, _))
+        ),
+        "{:?}",
+        bp_timings[0].ended
+    );
+}

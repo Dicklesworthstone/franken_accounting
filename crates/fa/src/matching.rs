@@ -13,7 +13,7 @@ use fa_formats::UnitCatalog;
 use fa_formats::matching::{
     ThreeWaySourceLine, parse_invoice_csv, parse_purchase_order_csv, parse_receiving_report_csv,
 };
-use fa_journal::custody::{CustodyBody, CustodyEvent};
+use fa_journal::custody::{CustodyBody, CustodyEvent, custody_vid};
 use fa_journal::evidence::{Document, document_vid};
 use fa_journal::refusal::{Refusal, code, exit};
 use fa_journal::{DocumentRead, KernelError};
@@ -288,6 +288,43 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    /// Hydrate the selected prefix and establish visibility of all three
+    /// source receipts before requesting any complete document bytes.
+    async fn prepare_three_way_prefix(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        at: CommitSeq,
+        sources: [Oid; 3],
+    ) -> Outcome<()> {
+        if let Err(refusal) = self
+            .prepare_report_history(cx, capability.holder(), capability, Some(at))
+            .await?
+        {
+            return Ok(Err(refusal));
+        }
+        self.query(cx, |db, book| {
+            // Intake and the document are committed atomically. Receipts can
+            // establish visibility without loading any document payload.
+            for (kind, oid) in ["PurchaseOrder", "ReceivingReport", "Invoice"]
+                .into_iter()
+                .zip(sources)
+            {
+                let intake = custody_vid(book.book_id, &oid, 0);
+                if db.vertex_at(intake, at).map_err(KernelError::from)?.is_none() {
+                    return Ok(Err(Refusal::new(
+                        code::COORDINATE,
+                        exit::USAGE,
+                        format!("the selected {kind} has no retained intake at known-at {}", at.0),
+                        "FA-INV-07 (only retained sources visible at the selected prefix may contribute)",
+                        "select a recorded prefix containing all three source documents",
+                    )));
+                }
+            }
+            Ok(Ok(()))
+        })
+    }
+
     async fn three_way_source(
         &mut self,
         cx: &PurposeContexts,
@@ -334,13 +371,12 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             ))));
         }
         let recorded_at = match self.query(cx, |db, book| {
-            let Some(row) = db.vertex_at(document_vid(&oid), at).map_err(KernelError::from)? else {
-                return Ok(Err(Refusal::new(
-                    code::COORDINATE,
-                    exit::USAGE,
-                    format!("the selected {kind} did not exist at known-at {}", at.0),
-                    "FA-INV-07 (only retained sources visible at the selected prefix may contribute)",
-                    "select a recorded prefix containing all three source documents",
+            let Some(row) = db
+                .vertex_at(document_vid(&oid), at)
+                .map_err(KernelError::from)?
+            else {
+                return Ok(Err(drift(
+                    "the intake names a source absent from the selected prefix",
                 )));
             };
             let stored = match fa_journal::evidence::verify_row(&row, &policy) {
@@ -355,9 +391,11 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 || stored.grade != document.grade
                 || stored.retrieved_by != document.retrieved_by
             {
-                return Ok(Err(drift("historical source metadata differs from its governed bytes")));
+                return Ok(Err(drift(
+                    "historical source metadata differs from its governed bytes",
+                )));
             }
-            let custody = fa_journal::custody::custody_chain(db, &oid)?;
+            let custody = fa_journal::custody::custody_chain_at(db, &oid, at)?;
             intake_at(book.book_id, &document, oid, at, &custody)
         })? {
             Ok(recorded_at) => recorded_at,
@@ -419,7 +457,16 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             ))));
         }
         if let Err(refusal) = self
-            .prepare_report_history(cx, capability.holder(), capability, Some(at))
+            .prepare_three_way_prefix(
+                cx,
+                capability,
+                at,
+                [
+                    request.purchase_order_oid,
+                    request.receiving_report_oid,
+                    request.invoice_oid,
+                ],
+            )
             .await?
         {
             return Ok(Err(refusal));

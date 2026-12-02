@@ -22,7 +22,7 @@ use crate::genesis::{BookContext, BookSpec, list_accounts};
 use crate::limit::{LimitCell, LimitScope, period_cell_vid};
 use crate::policy;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{PeriodRow, book_root, bytes, edge_id, kind_tag, scalar_bytes, scalar_text};
+use crate::rows::{AccountRow, PeriodRow, book_root, bytes, edge_id, kind_tag, scalar_bytes, scalar_text};
 
 /// Additive SchemaChange subkind; independent of the ControlPayload tag.
 pub const SCHEMA_CHANGE_CREATE_PERIODS: u16 = 13;
@@ -793,22 +793,35 @@ async fn prepare_creation<V: asupersync::fs::Vfs + Clone>(
             vec![],
         );
     }
-    for account in list_accounts(db)? {
-        if account
-            .limit
-            .is_some_and(|limit| limit.scope == LimitScope::Period)
-        {
-            let _ = txn.vertex(db, account.vid)?;
-            for (period, _) in &definition.periods {
-                batch.create_vertex(
-                    period_cell_vid(account.vid, &period.code),
-                    vec![label::LIMIT_CELL],
-                    LimitCell::default().create_props(account.vid, Some(&period.code))?,
-                );
+    let mut period_limit_accounts = Vec::new();
+    for vid in txn.in_neighbours(db, book_root(), relation::IN_BOOK)? {
+        let Some(row) = txn.vertex(db, vid)? else {
+            continue;
+        };
+        if row.labels.contains(&label::ACCOUNT) {
+            let account = AccountRow::decode(&row)?;
+            if account
+                .limit
+                .is_some_and(|limit| limit.scope == LimitScope::Period)
+            {
+                period_limit_accounts.push(account);
             }
         }
     }
-    txn.write_ordered(db, vec![batch])?;
+    period_limit_accounts.sort_by(|a, b| a.code.cmp(&b.code));
+    for account in period_limit_accounts {
+        for (period, _) in &definition.periods {
+            batch.create_vertex(
+                period_cell_vid(account.vid, &period.code),
+                vec![label::LIMIT_CELL],
+                LimitCell::default().create_props(account.vid, Some(&period.code))?,
+            );
+        }
+    }
+    if let Err(error) = txn.write_ordered(db, vec![batch]) {
+        txn.abort();
+        return Err(error.into());
+    }
     Ok(Ok(CreationPreparation::Ready(Box::new(PreparedCreation {
         txn,
         capability: capability.clone(),
@@ -1589,5 +1602,31 @@ mod tests {
                 .unwrap()
                 .is_green()
         );
+    }
+
+    #[test]
+    fn concurrent_period_limited_account_invalidates_prepared_period_creation() {
+        let mut h = Harness::new();
+        let prepared = h.prepare(2026, &schema());
+        let account = h.limited_account();
+        let head = h.db.frontier().unwrap();
+        let refusal = h.commit(prepared).unwrap().unwrap_err();
+        assert_eq!(
+            (refusal.code, refusal.exit),
+            (code::CONFLICT, exit::CONFLICT)
+        );
+        assert_eq!(h.db.frontier().unwrap(), head);
+        assert!(births_at(&h.db, &h.book, head).unwrap().is_empty());
+
+        let (_, periods) = h.create(2026);
+        for period in &periods {
+            assert!(
+                h.db.vertex(period_cell_vid(account, &period.code))
+                    .unwrap()
+                    .is_some(),
+                "retry must materialize period limit cell for {}",
+                period.code
+            );
+        }
     }
 }

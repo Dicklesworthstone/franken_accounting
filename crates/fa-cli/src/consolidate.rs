@@ -1099,12 +1099,16 @@ fn recon_book_to_book(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "--parent-key",
                 )?);
             }
-            let bundle_bytes = if bound_or_daemon && raw_bundle == "-" {
+            let via_stdin = raw_bundle.trim() == "-";
+            let missing_stdin = || {
+                usage(
+                    "--parent-bundle - requires the caller to forward the binary parent report bundle on stdin",
+                    "pipe the parent bundle into fa recon book-to-book --parent-bundle -, or pass its complete hex inline",
+                )
+            };
+            let bundle_bytes = if bound_or_daemon && via_stdin {
                 let crate::cli::Stdin::Forwarded(bytes) = &ctx.files.stdin else {
-                    return Err(usage(
-                        "--parent-bundle - requires the caller to forward the binary parent report bundle on stdin",
-                        "pipe the parent bundle into fa recon book-to-book --parent-bundle -, or pass its complete hex inline",
-                    ));
+                    return Err(missing_stdin());
                 };
                 Cow::Borrowed(bytes.as_slice())
             } else {
@@ -1115,6 +1119,9 @@ fn recon_book_to_book(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "--parent-bundle",
                 )?)
             };
+            if via_stdin && bundle_bytes.is_empty() {
+                return Err(missing_stdin());
+            }
             let receipt_bytes = args
                 .flag("--parent-receipt")
                 .map(|raw| {

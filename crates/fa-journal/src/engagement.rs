@@ -1813,7 +1813,7 @@ fn scope_period_of<V: asupersync::fs::Vfs + Clone>(
             )));
         };
         let period = PeriodRow::decode(&row)?;
-        if period.start <= day && day <= period.end {
+        if period.start <= day && day < period.end {
             return Ok(Some(code_text.clone()));
         }
     }
@@ -5193,5 +5193,123 @@ mod tests {
             ..carried.clone()
         };
         assert_ne!(carried.digest().unwrap(), fewer.digest().unwrap());
+    }
+
+    #[test]
+    fn scope_period_of_treats_period_end_as_exclusive() {
+        use asupersync::Budget;
+        use asupersync::runtime::RuntimeBuilder;
+        use fa_model::{SealKey, SymbolTable};
+        use fa_money::UnitRegistry;
+        use fa_time::FiscalCalendar;
+        use fgdb::DatabaseKeys;
+        use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+        let runtime = RuntimeBuilder::new().build().unwrap();
+        let root = runtime.request_cx_with_budget(Budget::INFINITE);
+        let ctx = PurposeContexts::narrow_runtime_root(&root);
+        let keys = DatabaseKeys::new(
+            [0x61; 32],
+            DatabaseSecurityNamespaceId([0x62; 32]),
+            [0x63; 32],
+        );
+        let mut db = runtime
+            .block_on(Database::open_memory(&ctx.commit(), keys))
+            .unwrap();
+        let units = UnitRegistry::with_defaults();
+        let usd = units.lookup("USD").unwrap();
+        let calendar = FiscalCalendar::monthly("cal", 1, 1).unwrap();
+        let symbols = SymbolTable::compiled();
+        let book_spec = crate::genesis::BookSpec {
+            book_id: Id128([0x64; 16]),
+            name: "engagement-half-open".into(),
+            base_unit: usd,
+            calendar: calendar.clone(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        };
+        runtime
+            .block_on(crate::genesis::create_book(
+                &mut db, &ctx, &book_spec, &units, &symbols,
+            ))
+            .unwrap();
+        let book = BookContext {
+            book_id: book_spec.book_id,
+            calendar,
+            units,
+            seal_key: SealKey([0x65; 32]),
+            symbols,
+        };
+        let cap = Capability::embedded(VId(5), &["schema_change"]).unwrap();
+        let desc = Erasable::seal(
+            &"create 2026".to_string(),
+            None,
+            &book.seal_key,
+            [1; 32],
+            [1; 24],
+        );
+        runtime
+            .block_on(crate::period_creation::create_periods(
+                &mut db,
+                &ctx,
+                &book,
+                2026,
+                VId(5),
+                desc,
+                &cap,
+            ))
+            .unwrap()
+            .unwrap();
+
+        let p01_only = EngagementProfile {
+            book_id: book.book_id,
+            engagement: "ENG-2026-P01".into(),
+            kind: EngagementKind::Audit,
+            firm_principal: VId(5),
+            scope_periods: vec!["FY2026-P01".into()],
+            unit: usd,
+            materiality: Materiality {
+                overall: 100_000,
+                performance: 75_000,
+                clearly_trivial: 5_000,
+            },
+            report_release_day: None,
+            capability_commitment: [9; 32],
+        };
+        let p01_p02 = EngagementProfile {
+            scope_periods: vec!["FY2026-P01".into(), "FY2026-P02".into()],
+            ..p01_only.clone()
+        };
+
+        let txn_cx = ctx.txn();
+        let txn = db.begin(&txn_cx).unwrap();
+        let jan_1 = DateDay::from_ymd(2026, 1, 1).unwrap();
+        let jan_31 = DateDay::from_ymd(2026, 1, 31).unwrap();
+        let feb_1 = DateDay::from_ymd(2026, 2, 1).unwrap();
+        let mar_1 = DateDay::from_ymd(2026, 3, 1).unwrap();
+
+        assert_eq!(
+            scope_period_of(&txn, &db, &book, &p01_only, jan_1).unwrap(),
+            Some("FY2026-P01".to_string())
+        );
+        assert_eq!(
+            scope_period_of(&txn, &db, &book, &p01_only, jan_31).unwrap(),
+            Some("FY2026-P01".to_string())
+        );
+        // Exclusive upper bound of FY2026-P01 is 2026-02-01, which belongs to FY2026-P02.
+        assert_eq!(
+            scope_period_of(&txn, &db, &book, &p01_only, feb_1).unwrap(),
+            None
+        );
+        assert_eq!(
+            scope_period_of(&txn, &db, &book, &p01_p02, feb_1).unwrap(),
+            Some("FY2026-P02".to_string())
+        );
+        assert_eq!(
+            scope_period_of(&txn, &db, &book, &p01_p02, mar_1).unwrap(),
+            None
+        );
+        txn.abort();
     }
 }

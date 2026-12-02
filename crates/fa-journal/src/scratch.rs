@@ -424,7 +424,8 @@ pub fn source_genesis<V: asupersync::fs::Vfs + Clone>(
 }
 
 /// The source's committed batches through `prefix` (head when `None`), in
-/// commit order. Call [`ensure_history`] first.
+/// commit order. The ordered feed stops at the first later commit. Call
+/// [`ensure_history`] first.
 pub fn source_batches<V: asupersync::fs::Vfs + Clone>(
     source: &Database<V>,
     prefix: Option<CommitSeq>,
@@ -469,7 +470,7 @@ pub fn source_batches<V: asupersync::fs::Vfs + Clone>(
     }
     let batches = source
         .delta_since(CommitSeq(0))?
-        .filter(|b| b.commit_seq() <= prefix)
+        .take_while(|b| b.commit_seq() <= prefix)
         .cloned()
         .collect();
     Ok(Ok((prefix, batches)))

@@ -10,9 +10,10 @@ pub(super) mod intercompany;
 use super::{ReportError, Selection, failed, text};
 use crate::codec::Reader;
 use crate::envelope::{
-    LeafEnvelope, MAX_ENVELOPE_LIST, MAX_RECORD_BYTES, proposal_after_legs, skip_control,
-    skip_erasable, skip_origin,
+    KeyControlKind, LeafEnvelope, MAX_ENVELOPE_LIST, MAX_RECORD_BYTES, proposal_after_legs,
+    skip_control, skip_erasable, skip_origin,
 };
+use crate::principal_keys::{KeyGeneration, KeyRetirement};
 use std::collections::{BTreeMap, BTreeSet};
 
 // Registered fa:entry:v1 TimeTick and derived-identity bounds, independently
@@ -182,15 +183,17 @@ fn entry_info_with_shape<'a>(
         if tag == 1 {
             let kind = probe.u16("control.kind")?;
             let body = probe.bytes(MAX_RECORD_BYTES, "control.body")?;
-            if envelope.class == 18 && kind == 24 {
-                principal_key_control = Some(body);
-            } else if envelope.class != 17 || kind == 24 {
-                return Err(failed(
-                    "schema_history",
-                    "schema payload outside SchemaControl",
-                ));
-            } else {
-                schema = Some((kind, body));
+            match KeyControlKind::from_schema_kind(kind) {
+                Some(key_kind) if envelope.class == 18 => {
+                    principal_key_control = Some((key_kind, body));
+                }
+                None if envelope.class == 17 => schema = Some((kind, body)),
+                _ => {
+                    return Err(failed(
+                        "schema_history",
+                        "schema payload outside SchemaControl",
+                    ));
+                }
             }
         } else if tag == 3 && envelope.class == 18 {
             cash_policy_control = cash_policy::has_activation_reason(&mut probe)?;
@@ -301,30 +304,44 @@ fn entry_info_with_shape<'a>(
             ));
         }
     }
-    let principal_key_checked = if let Some(body) = principal_key_control {
-        if !envelope.account_vids.is_empty() || !envelope.unit_ids.is_empty() {
+    let principal_key_checked = if let Some((kind, body)) = principal_key_control {
+        if envelope.branch_id != [0; 16]
+            || period.is_some()
+            || !envelope.account_vids.is_empty()
+            || !envelope.unit_ids.is_empty()
+            || n != 0
+            || has_base_totals
+        {
             return Err(failed(
                 "schema_history",
-                "principal-key control carries monetary legs",
+                "principal-key control must be a nonmonetary trunk control without a period",
             ));
         }
-        let key = crate::principal_keys::KeyGeneration::decode(body).map_err(|error| {
+        let (book_id, principal, key_id) = match kind {
+            KeyControlKind::Registration => {
+                KeyGeneration::decode(body).map(|key| (key.book_id, key.principal, key.key_id()))
+            }
+            KeyControlKind::Retirement => {
+                KeyRetirement::decode(body).map(|key| (key.book_id, key.principal, key.key_id))
+            }
+        }
+        .map_err(|error| {
             failed(
                 "schema_history",
                 format!("malformed principal-key control: {error}"),
             )
         })?;
-        if key.book_id != envelope.book_id
+        if book_id != envelope.book_id
             || origin != 3
             || probe.u16("origin.control_kind")? != 20
-            || probe.fixed::<32>("origin.spec_body_digest")? != key.key_id()
+            || probe.fixed::<32>("origin.spec_body_digest")? != key_id
         {
             return Err(failed(
                 "schema_history",
                 "principal-key control has an unrelated book or control origin",
             ));
         }
-        Some(key.principal)
+        Some(principal)
     } else {
         None
     };

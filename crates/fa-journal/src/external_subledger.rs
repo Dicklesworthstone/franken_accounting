@@ -652,15 +652,43 @@ pub fn reconcile_unchanged_at<V: Vfs + Clone>(
         let original = db.vertex_at(vid, entry_at)?;
         let selected = db.vertex_at(vid, known_at)?;
         // Document custody is legitimately append-only/versioned. The source
-        // payload, identity and kind remain immutable; custody counters do not
-        // change the economic assertion or replace the original review.
-        if !matches!((original, selected), (Some(a), Some(b))
-            if a.created_at == b.created_at && a.labels == b.labels
-                && if vid == document {
-                    [property::FA_PAYLOAD, property::FA_DIGEST, property::BOOK_ID, property::CODE]
-                        .iter().all(|key| crate::rows::prop(&a, *key) == crate::rows::prop(&b, *key))
-                } else { a.props == b.props })
-        {
+        // payload, identity and kind remain immutable; a later custody transfer
+        // advances the Tier-D version's `created_at` and increments
+        // `CUSTODY_LEN` while preserving `birth_ordinal` and every other
+        // property.
+        let unchanged = match (original, selected) {
+            (Some(a), Some(b)) if vid == document => {
+                let non_custody_same = a
+                    .props
+                    .iter()
+                    .filter(|(k, _)| *k != property::CUSTODY_LEN)
+                    .eq(b.props.iter().filter(|(k, _)| *k != property::CUSTODY_LEN));
+                let custody_monotonic = matches!(
+                    (
+                        crate::rows::prop(&a, property::CUSTODY_LEN),
+                        crate::rows::prop(&b, property::CUSTODY_LEN),
+                    ),
+                    (
+                        Some(CanonicalScalar::Int(before)),
+                        Some(CanonicalScalar::Int(after)),
+                    ) if *before >= 1
+                        && ((a.created_at == b.created_at && *after == *before)
+                            || (a.created_at < b.created_at && *after > *before))
+                );
+                a.birth_ordinal == b.birth_ordinal
+                    && a.labels == b.labels
+                    && non_custody_same
+                    && custody_monotonic
+            }
+            (Some(a), Some(b)) => {
+                a.birth_ordinal == b.birth_ordinal
+                    && a.created_at == b.created_at
+                    && a.labels == b.labels
+                    && a.props == b.props
+            }
+            _ => false,
+        };
+        if !unchanged {
             return Ok(Err(invalid(
                 "a source, independent review or unique-batch identity changed after publication",
             )));

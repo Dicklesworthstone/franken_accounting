@@ -407,6 +407,13 @@ pub fn age_by_due_date(
         installments.sort();
         let mut scheduled: i128 = 0;
         for installment in &installments {
+            if installment.amount <= 0 {
+                return Err(KernelError::Corrupt(format!(
+                    "entry {:?} leg {} carries a non-positive installment amount {}",
+                    item.entry, item.ordinal, installment.amount
+                ))
+                .into());
+            }
             scheduled = scheduled
                 .checked_add(installment.amount)
                 .ok_or(RegisterError::Overflow)?;
@@ -725,12 +732,19 @@ mod tests {
         assert_eq!(report.items[0].days_past_due, 0);
         assert_eq!(report.totals[0].amounts.credits, 300);
         assert!(report.unscheduled.is_empty());
-        // A schedule that does not total the leg is corruption, not a report.
-        let short = ObligationTerms::from([((VId(1), 0), schedule([(10, 300), (-20, 600)]))]);
-        assert!(matches!(
-            age_by_due_date(snapshot(vec![paid]), &short, &AgingBuckets::thirty_day()),
-            Err(RegisterError::Kernel(KernelError::Corrupt(_)))
-        ));
+        // A schedule that does not total the leg, or that uses negative or zero
+        // installments to sum to the leg, is corruption, not a report.
+        for bad_amounts in [[(10, 300), (-20, 600)], [(-20, 1_500), (10, -500)], [(-20, 1_000), (10, 0)]] {
+            let bad = ObligationTerms::from([((VId(1), 0), schedule(bad_amounts))]);
+            assert!(matches!(
+                age_by_due_date(
+                    snapshot(vec![paid.clone()]),
+                    &bad,
+                    &AgingBuckets::thirty_day()
+                ),
+                Err(RegisterError::Kernel(KernelError::Corrupt(_)))
+            ));
+        }
     }
 
     #[test]

@@ -454,8 +454,6 @@ pub async fn propose_rule_version<V: Vfs + Clone>(
         if !stored.approvals.is_empty()
             || stored.plan_certificate.is_some()
             || !crate::outcome::verify_control_recorded(db, &row, &stored)?
-            || stored.proposal.semantic_digest(&book.seal_key)?
-                != proposal.semantic_digest(&book.seal_key)?
         {
             return Ok(Err(Refusal::new(
                 code::IDEMPOTENCY_CONFLICT,
@@ -464,6 +462,34 @@ pub async fn propose_rule_version<V: Vfs + Clone>(
                 "FA-INV-09",
                 "retry the original rule version or use a new key",
             )));
+        }
+        if stored.proposal_digest != entry.proposal_digest {
+            match (
+                stored.proposal.semantic_digest(&book.seal_key),
+                proposal.semantic_digest(&book.seal_key),
+            ) {
+                (Ok(a), Ok(b)) if a == b => {}
+                (Ok(_), Ok(_)) => {
+                    return Ok(Err(Refusal::new(
+                        code::IDEMPOTENCY_CONFLICT,
+                        exit::CONFLICT,
+                        "this idempotency key already records different content",
+                        "FA-INV-09",
+                        "retry the original rule version or use a new key",
+                    )));
+                }
+                (Err(fa_model::EntryError::Sealed(_)), _)
+                | (_, Err(fa_model::EntryError::Sealed(_))) => {
+                    return Ok(Err(Refusal::new(
+                        code::EQUIVALENCE_UNVERIFIABLE,
+                        exit::REFUSAL,
+                        "the recorded rule version has erased fields; equivalence with a re-sealed retry cannot be verified",
+                        "plan §4.9 (erased fields are never claimed equal)",
+                        "replay the byte-identical proposal or use a new key",
+                    )));
+                }
+                (Err(e), _) | (_, Err(e)) => return Err(e.into()),
+            }
         }
         let Some(row) = version_row else {
             return Err(corrupt(
@@ -1511,11 +1537,20 @@ pub async fn activate_rule_version<V: Vfs + Clone>(
             approvals: cited,
             already_recorded: false,
         })),
-        Err(WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { detail, .. })) => {
+        Err(WriteTxnError::Write(
+            fgdb::WriteError::FirstCommitterWins { detail, .. },
+        )) => Ok(Err(Refusal::new(
+            code::CONFLICT,
+            exit::CONFLICT,
+            format!("a rule activation witness changed: {detail}"),
+            "FG-LAW-FCW-01",
+            "plan the activation again against the current frontier",
+        ))),
+        Err(WriteTxnError::Write(fgdb::WriteError::CompareAndSetMismatch(_))) => {
             Ok(Err(Refusal::new(
                 code::CONFLICT,
                 exit::CONFLICT,
-                format!("a rule activation witness changed: {detail}"),
+                "the rule name binding changed concurrently before activation commit",
                 "FG-LAW-FCW-01",
                 "plan the activation again against the current frontier",
             )))

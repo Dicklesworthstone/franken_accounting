@@ -493,7 +493,7 @@ fn validate_source<V: Vfs + Clone>(
     };
     if !corroborated
         || tick_ref != debit.tick
-        || debit.time_zone_policy != time_zone.tag()
+        || debit.time_zone_policy != time_zone
         || time_zone.civil_date(observed) != debit.key.day
     {
         return Err(corrupt(
