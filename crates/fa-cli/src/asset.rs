@@ -1,5 +1,7 @@
 //! Immutable asset-cost schedules and source-derived period charges.
 
+mod consumption;
+
 use std::collections::BTreeSet;
 
 use fa::{AssetChargeRequest, Book, PostIntent, SchemaControlReview, StoredAssetSchedule};
@@ -261,8 +263,9 @@ pub(crate) fn schedule_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         Some("create") => create(ctx, args),
         Some("show" | "list") => show(ctx, args),
         Some("register") => register(ctx, args),
+        Some("consumption") => consumption::forecast(ctx, args),
         _ => Err(usage(
-            "asset schedules need create, show, list or register",
+            "asset schedules need create, show, list, register or consumption",
             SCHEDULE_USAGE,
         )),
     }

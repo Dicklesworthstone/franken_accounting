@@ -31,6 +31,7 @@ mod allocation;
 #[cfg(feature = "alloc")]
 pub use allocation::largest_remainder;
 
+pub mod consumption;
 mod rounding;
 pub mod wide;
 pub use rounding::RoundingLaw;

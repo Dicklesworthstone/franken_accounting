@@ -1649,3 +1649,90 @@ fn dimensioned_acquisitions_retain_attribution_in_charge_review_plan_and_posting
         );
     }
 }
+
+#[test]
+fn consumption_forecast_starts_after_booked_coverage_and_revises_only_future_charges() {
+    let f = Fixture::new();
+    f.schedule("landfill", "depreciation", "10.00 USD");
+    let before_charge = head(&f.book);
+    let review = f.review("depreciate", "landfill", FIRST, "landfill-january");
+    f.post_review("depreciate", &review);
+    let at = head(&f.book);
+    let path = f.path("consumption.json");
+    let forecast = r#"{"remaining_capacity":"12 YD3","periods":[
+        {"period":"FY2026-P02","consumed":"4 YD3"},
+        {"period":"FY2026-P03","revised_remaining_capacity":"5 YD3","consumed":"2 YD3"},
+        {"period":"FY2026-P04","consumed":"3 YD3"}
+    ]}"#;
+    std::fs::write(&path, forecast).unwrap();
+    let args = [
+        "schedule",
+        "asset",
+        "consumption",
+        "landfill",
+        "--from-json",
+        &path,
+    ];
+    let out = ok(
+        &f.book,
+        "forecast depletion after booked January charge",
+        &args,
+    );
+    assert_eq!(text(&out, "event"), "asset_consumption_forecast");
+    assert_eq!(integer(data(&out), "known_at"), at);
+    assert_eq!(text(data(&out), "covered_through"), FIRST);
+    assert_eq!(text(data(&out), "booked_recognition"), "30.00 USD");
+    assert_eq!(text(data(&out), "opening_depreciable"), "60.00 USD");
+    assert_eq!(text(data(&out), "remaining_depreciable"), "0.00 USD");
+    let projected = rows(data(&out), "periods");
+    assert_eq!(
+        projected
+            .iter()
+            .map(|row| text(row, "charge"))
+            .collect::<Vec<_>>(),
+        ["20.00 USD", "16.00 USD", "24.00 USD"]
+    );
+    assert_eq!(text(&projected[1], "opening_capacity"), "8.000000 YD3");
+    assert_eq!(
+        text(&projected[1], "revised_remaining_capacity"),
+        "5.000000 YD3"
+    );
+    assert_eq!(text(&projected[2], "remaining_capacity"), "0.000000 YD3");
+    assert_eq!(head(&f.book), at);
+
+    for invalid in [
+        forecast.replace("FY2026-P02", FIRST),
+        forecast.replace("FY2026-P03", "FY2026-P04"),
+        forecast.replace("4 YD3", "13 YD3"),
+        forecast.replace("2 YD3\"", "2 TONNE\""),
+        forecast.replace(
+            "\"remaining_capacity\":\"12 YD3\"",
+            "\"remaining_capacity\":\"12 USD\"",
+        ),
+    ] {
+        std::fs::write(&path, invalid).unwrap();
+        call(
+            &f.book,
+            "refuse invalid projected capacity or period",
+            &args,
+            2,
+        );
+    }
+    std::fs::write(
+        &path,
+        r#"{"remaining_capacity":"3 YD3","periods":[{"period":"FY2026-P01","consumed":"1 YD3"}]}"#,
+    )
+    .unwrap();
+    let mut historical = args.to_vec();
+    let prefix = before_charge.to_string();
+    historical.extend(["--as-known-at", &prefix]);
+    let out = ok(
+        &f.book,
+        "forecast from register before first charge",
+        &historical,
+    );
+    assert_eq!(text(data(&out), "booked_recognition"), "0.00 USD");
+    assert_eq!(text(data(&out), "opening_depreciable"), "90.00 USD");
+    assert_eq!(text(&rows(data(&out), "periods")[0], "charge"), "30.00 USD");
+    assert_eq!(head(&f.book), at);
+}
