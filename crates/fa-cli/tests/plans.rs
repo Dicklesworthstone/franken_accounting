@@ -2481,7 +2481,11 @@ fn period_plan_refuses_tamper_foreign_book_and_stale_state_after_process_reopen(
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
         .collect();
     let mut tampered = fa_journal::TransitionPlan::decode(&bytes).unwrap();
-    tampered.idempotency_key.extend_from_slice(b"-substituted");
+    let last = tampered
+        .idempotency_key
+        .last_mut()
+        .expect("period transition plan key is non-empty");
+    *last = if *last == b'0' { b'1' } else { b'0' };
     let tampered = tampered.encode().unwrap();
     let args = ["period", "close", "FY2026-P03", "--plan", "-"];
     let (code, refused) = run(&f.book, &args, Some(&tampered));
