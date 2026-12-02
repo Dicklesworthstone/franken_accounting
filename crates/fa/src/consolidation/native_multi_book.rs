@@ -122,6 +122,35 @@ pub struct NativeConsolidationMember {
     pub account_mapping: Vec<(String, String)>,
 }
 
+/// Select the group investment account for an existing historical ownership
+/// edge. Ownership percentages always come from the group's retained OWNS
+/// relationship; this selection cannot assert or change an ownership stake.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeOwnershipSelection {
+    pub parent: String,
+    pub subsidiary: String,
+    pub investment_account: String,
+}
+
+/// Explicit group-level choices over the authenticated member population.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeGroupSelection {
+    /// `None` infers the existing unambiguous investment account per parent.
+    /// `Some` must bind every active in-group OWNS edge exactly once. Several
+    /// subsidiaries may share a pooled investment account: the common engine
+    /// reconciles their combined controlling capital to that account once.
+    pub ownership: Option<Vec<NativeOwnershipSelection>>,
+}
+
+/// The resolved investment assignment and journal-derived stake used by a run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeOwnershipBinding {
+    pub parent: String,
+    pub subsidiary: String,
+    pub ownership_bps: u16,
+    pub investment_account: String,
+}
+
 /// A native multi-book computation. The run digest binds the full snapshot
 /// vector and chart mappings as well as the financial output. The existing
 /// group field retains its ordinary accounting-run digest for rendering.
@@ -134,6 +163,7 @@ pub struct NativeMultiBookConsolidation {
     pub run_digest: Oid,
     pub translations: Vec<NativeMemberTranslation>,
     pub intercompany: Vec<NativeIntercompanyPair>,
+    pub ownership: Vec<NativeOwnershipBinding>,
     translation_carries: BTreeMap<Id128, NativeTranslationCarry>,
 }
 
@@ -404,6 +434,7 @@ fn group_at<V: Vfs + Clone>(
     period: &str,
     at: CommitSeq,
     selected: &[NativeConsolidationMember],
+    selection: &NativeGroupSelection,
 ) -> Outcome<NativeMultiBookConsolidation> {
     crate::certificate::context_at(db, book, at)?;
     if let Err(refusal) = crate::certificate::verify_functional_sources(db, cx, book, at)? {
@@ -458,6 +489,48 @@ fn group_at<V: Vfs + Clone>(
         .map(|(id, code)| (code.as_str(), *id))
         .collect();
     let roles = fa_journal::account_roles_at(db, book, at)?;
+    let mut selected_ownership = BTreeMap::new();
+    if let Some(bindings) = &selection.ownership {
+        if bindings.len() > spec.entities.len() {
+            return Ok(Err(refused(
+                "ownership selections cannot outnumber the declared group entities",
+            )));
+        }
+        for binding in bindings {
+            let (Some(&parent), Some(&subsidiary)) = (
+                entity_by_code.get(binding.parent.as_str()),
+                entity_by_code.get(binding.subsidiary.as_str()),
+            ) else {
+                return Ok(Err(refused(
+                    "an ownership selection names an unknown group entity at the selected prefix",
+                )));
+            };
+            let Some(account) = account_codes.get(binding.investment_account.as_str()) else {
+                return Ok(Err(refused(format!(
+                    "ownership investment account {} is absent from the historical group chart",
+                    binding.investment_account,
+                ))));
+            };
+            if !account.is_leaf
+                || account.account_type != 1
+                || !roles.holds(VId(account.id), "investment_in_subsidiary")
+            {
+                return Ok(Err(refused(format!(
+                    "ownership investment account {} must be an Asset leaf with the investment_in_subsidiary role at the selected group prefix",
+                    binding.investment_account,
+                ))));
+            }
+            if selected_ownership
+                .insert((parent, subsidiary), account.id)
+                .is_some()
+            {
+                return Ok(Err(refused(format!(
+                    "duplicate ownership selection for {} -> {}",
+                    binding.parent, binding.subsidiary,
+                ))));
+            }
+        }
+    }
     let mut intercompany = match intercompany::bind(selected, &entity_by_code)? {
         Ok(bound) => bound,
         Err(refusal) => return Ok(Err(refusal)),
@@ -574,6 +647,7 @@ fn group_at<V: Vfs + Clone>(
         (Err(refusal), _) | (_, Err(refusal)) => return Ok(Err(refusal)),
     };
     let mut ownership = Vec::new();
+    let mut ownership_bindings = Vec::new();
     let mut parents = BTreeMap::new();
     for edge in &rea.relationships {
         let RelationshipKind::Owns { pct } = edge.spec.kind else {
@@ -598,26 +672,36 @@ fn group_at<V: Vfs + Clone>(
             Err(refusal) => return Ok(Err(refusal)),
         };
         let parent_id = entity_by_code[parent];
-        let carried: Vec<_> = investments
-            .iter()
-            .filter(|id| {
-                mapped_stock
-                    .get(&(parent_id, id.0))
-                    .is_some_and(|net| *net != 0)
-            })
-            .collect();
-        let investment = match carried.as_slice() {
-            [] => investments[0].0,
-            [only] => only.0,
-            _ => {
+        let subsidiary_id = entity_by_code[child];
+        let investment = if selection.ownership.is_some() {
+            let Some(account) = selected_ownership.remove(&(parent_id, subsidiary_id)) else {
                 return Ok(Err(refused(format!(
-                    "group parent {parent} carries investments on several investment_in_subsidiary accounts; select one investment account for that parent"
+                    "ownership selections must cover every active group relationship; missing {parent} -> {child}"
                 ))));
+            };
+            account
+        } else {
+            let carried: Vec<_> = investments
+                .iter()
+                .filter(|id| {
+                    mapped_stock
+                        .get(&(parent_id, id.0))
+                        .is_some_and(|net| *net != 0)
+                })
+                .collect();
+            match carried.as_slice() {
+                [] => investments[0].0,
+                [only] => only.0,
+                _ => {
+                    return Ok(Err(refused(format!(
+                        "group parent {parent} carries investments on several investment_in_subsidiary accounts; supply explicit ownership selections for every active group relationship"
+                    ))));
+                }
             }
         };
         ownership.push(OwnershipSpec {
             parent_entity: parent_id,
-            subsidiary_entity: entity_by_code[child],
+            subsidiary_entity: subsidiary_id,
             ownership_bps: basis_points,
             investment_account_id: investment,
             subsidiary_equity_account_ids: capital.clone(),
@@ -625,8 +709,27 @@ fn group_at<V: Vfs + Clone>(
             nci_income_account_id: nci_income,
             rounding_law: CONSOLIDATION_ROUNDING,
         });
+        let Some((investment_code, _)) = account_names.get(&investment) else {
+            return Ok(Err(refused(
+                "the selected ownership investment account is absent from the historical group chart",
+            )));
+        };
+        ownership_bindings.push(NativeOwnershipBinding {
+            parent: parent.to_string(),
+            subsidiary: child.to_string(),
+            ownership_bps: basis_points,
+            investment_account: investment_code.clone(),
+        });
         parents.insert(child.to_string(), (parent.to_string(), basis_points));
     }
+    if !selected_ownership.is_empty() {
+        return Ok(Err(refused(
+            "an ownership selection does not name an active in-group OWNS relationship at the selected group prefix and period end",
+        )));
+    }
+    ownership_bindings.sort_by(|left, right| {
+        (&left.parent, &left.subsidiary).cmp(&(&right.parent, &right.subsidiary))
+    });
     let input = MultiBookConsolidationInput {
         consolidation_book_id: book.book_id,
         branch_id: Id128::TRUNK,
@@ -735,6 +838,7 @@ fn group_at<V: Vfs + Clone>(
         run_digest,
         translations,
         intercompany: intercompany.reports,
+        ownership: ownership_bindings,
         translation_carries,
     }))
 }
@@ -774,6 +878,32 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         known_at: Option<CommitSeq>,
         members: &[NativeConsolidationMember],
     ) -> Outcome<NativeMultiBookConsolidation> {
+        self.consolidate_member_books_selected(
+            cx,
+            principal,
+            capability,
+            period,
+            known_at,
+            members,
+            &NativeGroupSelection::default(),
+        )
+        .await
+    }
+
+    /// Consolidate using explicit investment bindings for the group's retained
+    /// ownership graph. The common engine validates each pooled or separate
+    /// investment against its subsidiaries' capital after currency translation.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn consolidate_member_books_selected(
+        &mut self,
+        cx: &PurposeContexts,
+        principal: VId,
+        capability: &Capability,
+        period: &str,
+        known_at: Option<CommitSeq>,
+        members: &[NativeConsolidationMember],
+        selection: &NativeGroupSelection,
+    ) -> Outcome<NativeMultiBookConsolidation> {
         let at = match self
             .prepare_functional_report(cx, principal, capability, known_at, false)
             .await?
@@ -781,7 +911,9 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(at) => at,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let result = self.query(cx, |db, book| group_at(db, cx, book, period, at, members))?;
+        let result = self.query(cx, |db, book| {
+            group_at(db, cx, book, period, at, members, selection)
+        })?;
         if let Err(refusal) =
             self.admit_functional_report(cx, principal, capability, Some(at), false)?
         {

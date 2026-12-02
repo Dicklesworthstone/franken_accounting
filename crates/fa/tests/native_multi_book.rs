@@ -2,7 +2,8 @@
 #![forbid(unsafe_code)]
 
 use fa::consolidation::native_multi_book::{
-    NativeConsolidationMember, NativeConsolidationSource, NativeMultiBookConsolidation,
+    NativeConsolidationMember, NativeConsolidationSource, NativeGroupSelection,
+    NativeMultiBookConsolidation, NativeOwnershipSelection,
 };
 use fa::{Book, BookKeys, Entropy};
 use fa_journal::{AccountSpec, BookSpec, PostRequest, UnitPolicy};
@@ -632,4 +633,507 @@ fn a_group_intercompany_role_cannot_reclassify_ordinary_member_activity_silently
             .contains("group intercompany-role")
     );
     assert_eq!(fixture.run(&members, Some(group_at)), original);
+}
+
+#[derive(Clone, Copy)]
+enum OwnershipFixtureKind {
+    Siblings,
+    Tiered,
+    EqualSiblings,
+}
+
+struct OwnershipFixture {
+    group: Ledger,
+    parent: Ledger,
+    first: Ledger,
+    second: Ledger,
+    before_ownership: CommitSeq,
+    first_ownership: CommitSeq,
+}
+
+fn record_ownership(group: &mut Ledger, parent: &str, subsidiary: &str, pct: OwnershipPct) {
+    let id = group.book.context().book_id;
+    group
+        .book
+        .record_relationship(
+            &RelationshipSpec {
+                from: legal_entity_vid(id, parent),
+                to: legal_entity_vid(id, subsidiary),
+                kind: RelationshipKind::Owns { pct },
+                basis: "equity_voting".into(),
+                valid_from: day(1, 1),
+                valid_to: None,
+            },
+            PRINCIPAL,
+            day(1, 1),
+            format!("owns-{parent}-{subsidiary}").as_bytes(),
+            &capability(&["read", "schema_change"]),
+        )
+        .unwrap()
+        .unwrap();
+}
+
+impl OwnershipFixture {
+    fn new(kind: OwnershipFixtureKind) -> Self {
+        let tiered = matches!(kind, OwnershipFixtureKind::Tiered);
+        let equal = matches!(kind, OwnershipFixtureKind::EqualSiblings);
+        let mut group = Ledger::new(
+            111,
+            "USD",
+            &["P", "S", "T"],
+            &[
+                ("Cash", AccountType::ASSET),
+                ("InvestmentS", AccountType::ASSET),
+                ("InvestmentT", AccountType::ASSET),
+                ("Capital", AccountType::EQUITY),
+                ("NCI", AccountType::EQUITY),
+                ("Sales", AccountType::REVENUE),
+                ("Costs", AccountType::EXPENSE),
+                ("NCIIncome", AccountType::EXPENSE),
+            ],
+        );
+        for (account, role) in [
+            ("InvestmentS", "investment_in_subsidiary"),
+            ("InvestmentT", "investment_in_subsidiary"),
+            ("Capital", "contributed_capital"),
+            ("NCI", "noncontrolling_interest"),
+            ("NCIIncome", "noncontrolling_interest_income"),
+        ] {
+            group.role(account, role);
+        }
+        let before_ownership = group.book.head().unwrap();
+        record_ownership(&mut group, "P", "S", OwnershipPct::new(4, 5).unwrap());
+        let first_ownership = group.book.head().unwrap();
+        record_ownership(
+            &mut group,
+            if tiered { "S" } else { "P" },
+            "T",
+            if equal {
+                OwnershipPct::new(4, 5).unwrap()
+            } else {
+                OwnershipPct::new(3, 4).unwrap()
+            },
+        );
+        let mut parent = Ledger::new(
+            112,
+            "USD",
+            &[],
+            &[
+                ("bank", AccountType::ASSET),
+                ("shares-s", AccountType::ASSET),
+                ("shares-t", AccountType::ASSET),
+                ("owners", AccountType::EQUITY),
+            ],
+        );
+        parent.post("capital", "bank", "owners", 2_000_000, None);
+        parent.post("investment-s", "shares-s", "bank", 800_000, None);
+        if !tiered {
+            parent.post(
+                "investment-t",
+                "shares-t",
+                "bank",
+                if equal { 800_000 } else { 300_000 },
+                None,
+            );
+        }
+        let chart = [
+            ("101", AccountType::ASSET),
+            ("shares-t", AccountType::ASSET),
+            ("301", AccountType::EQUITY),
+            ("401", AccountType::REVENUE),
+            ("501", AccountType::EXPENSE),
+        ];
+        let mut first = Ledger::new(113, "USD", &[], &chart);
+        first.post("capital", "101", "301", 1_000_000, None);
+        first.post("sale", "101", "401", 100_000, None);
+        first.post("cost", "501", "101", 20_000, None);
+        if tiered {
+            first.post("investment-t", "shares-t", "101", 300_000, None);
+        }
+        let mut second = Ledger::new(114, "USD", &[], &chart);
+        second.post(
+            "capital",
+            "101",
+            "301",
+            if equal { 1_000_000 } else { 400_000 },
+            None,
+        );
+        second.post("sale", "101", "401", 50_000, None);
+        second.post("cost", "501", "101", 10_000, None);
+        Self {
+            group,
+            parent,
+            first,
+            second,
+            before_ownership,
+            first_ownership,
+        }
+    }
+
+    fn members(&mut self) -> Vec<NativeConsolidationMember> {
+        let map = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(local, group)| ((*local).into(), (*group).into()))
+                .collect()
+        };
+        let subsidiary_mapping = map(&[
+            ("101", "Cash"),
+            ("shares-t", "InvestmentT"),
+            ("301", "Capital"),
+            ("401", "Sales"),
+            ("501", "Costs"),
+        ]);
+        vec![
+            NativeConsolidationMember {
+                entity_code: "P".into(),
+                source: self.parent.source(PERIOD, None),
+                mapping_version: 1,
+                account_mapping: map(&[
+                    ("bank", "Cash"),
+                    ("shares-s", "InvestmentS"),
+                    ("shares-t", "InvestmentT"),
+                    ("owners", "Capital"),
+                ]),
+            },
+            NativeConsolidationMember {
+                entity_code: "S".into(),
+                source: self.first.source(PERIOD, None),
+                mapping_version: 1,
+                account_mapping: subsidiary_mapping.clone(),
+            },
+            NativeConsolidationMember {
+                entity_code: "T".into(),
+                source: self.second.source(PERIOD, None),
+                mapping_version: 1,
+                account_mapping: subsidiary_mapping,
+            },
+        ]
+    }
+}
+
+fn ownership_selection(bindings: &[(&str, &str, &str)]) -> NativeGroupSelection {
+    NativeGroupSelection {
+        ownership: Some(
+            bindings
+                .iter()
+                .map(
+                    |(parent, subsidiary, investment)| NativeOwnershipSelection {
+                        parent: (*parent).into(),
+                        subsidiary: (*subsidiary).into(),
+                        investment_account: (*investment).into(),
+                    },
+                )
+                .collect(),
+        ),
+    }
+}
+
+fn selected_group(
+    group: &mut Ledger,
+    members: &[NativeConsolidationMember],
+    at: Option<CommitSeq>,
+    selection: &NativeGroupSelection,
+) -> Result<NativeMultiBookConsolidation, fa_journal::Refusal> {
+    group
+        .book
+        .consolidate_member_books_selected(
+            PRINCIPAL,
+            &capability(&["read"]),
+            PERIOD,
+            at,
+            members,
+            selection,
+        )
+        .unwrap()
+}
+
+#[test]
+fn explicit_ownership_accounts_consolidate_siblings_and_preserve_canonical_order() {
+    let mut fixture = OwnershipFixture::new(OwnershipFixtureKind::Siblings);
+    let members = fixture.members();
+    let at = fixture.group.book.head().unwrap();
+    let automatic = selected_group(
+        &mut fixture.group,
+        &members,
+        Some(at),
+        &NativeGroupSelection::default(),
+    )
+    .unwrap_err();
+    assert_eq!(automatic.code, fa::consolidation::CONSOLIDATION_REFUSED);
+    let selection = ownership_selection(&[("P", "S", "InvestmentS"), ("P", "T", "InvestmentT")]);
+    let result = selected_group(&mut fixture.group, &members, Some(at), &selection).unwrap();
+    assert_eq!(value(&result.group.run.balance_sheet, "assets"), 2_420_000);
+    assert_eq!(value(&result.group.run.balance_sheet, "balance_check"), 0);
+    assert_eq!(
+        value(&result.group.run.income_statement, "net_income"),
+        94_000
+    );
+    let equity = &result.group.run.equity_reconciliations[0];
+    assert_eq!(equity.non_controlling_interest_equity, 326_000);
+    assert_eq!(equity.controlling_interest_equity, 2_094_000);
+    assert_eq!(equity.consolidated_total_equity, 2_420_000);
+    assert!(
+        result
+            .group
+            .run
+            .eliminations
+            .iter()
+            .all(|entry| entry.is_balanced())
+    );
+    assert_eq!(result.ownership.len(), 2);
+    assert_eq!(result.ownership[0].parent, "P");
+    assert_eq!(result.ownership[0].subsidiary, "S");
+    assert_eq!(result.ownership[0].investment_account, "InvestmentS");
+    assert_eq!(result.ownership[0].ownership_bps, 8_000);
+    assert_eq!(result.ownership[1].subsidiary, "T");
+    assert_eq!(result.ownership[1].investment_account, "InvestmentT");
+    assert_eq!(result.ownership[1].ownership_bps, 7_500);
+    let group_id = fixture.group.book.context().book_id;
+    for (account, expected) in [("InvestmentS", 800_000), ("InvestmentT", 300_000)] {
+        let credits: i128 = result
+            .group
+            .run
+            .eliminations
+            .iter()
+            .flat_map(|entry| &entry.legs)
+            .filter(|leg| leg.account_id == account_vid(group_id, account).0)
+            .map(|leg| leg.credits)
+            .sum();
+        assert_eq!(credits, expected);
+    }
+    let mut reversed_members = members.clone();
+    reversed_members.reverse();
+    for member in &mut reversed_members {
+        member.account_mapping.reverse();
+    }
+    let reversed_selection =
+        ownership_selection(&[("P", "T", "InvestmentT"), ("P", "S", "InvestmentS")]);
+    assert_eq!(
+        selected_group(
+            &mut fixture.group,
+            &reversed_members,
+            Some(at),
+            &reversed_selection
+        )
+        .unwrap(),
+        result
+    );
+    assert_eq!(fixture.group.book.head().unwrap(), at);
+}
+
+#[test]
+fn explicit_ownership_preserves_pooled_accounts_and_reuse_by_distinct_parents() {
+    let mut siblings = OwnershipFixture::new(OwnershipFixtureKind::Siblings);
+    let mut members = siblings.members();
+    members[0]
+        .account_mapping
+        .iter_mut()
+        .find(|(source, _)| source == "shares-t")
+        .unwrap()
+        .1 = "InvestmentS".into();
+    let selection = ownership_selection(&[("P", "S", "InvestmentS"), ("P", "T", "InvestmentS")]);
+    let pooled = selected_group(&mut siblings.group, &members, None, &selection).unwrap();
+    let automatic = selected_group(
+        &mut siblings.group,
+        &members,
+        None,
+        &NativeGroupSelection::default(),
+    )
+    .unwrap();
+    assert_eq!(pooled, automatic);
+    assert_eq!(value(&pooled.group.run.balance_sheet, "assets"), 2_420_000);
+    assert_eq!(
+        pooled.group.run.equity_reconciliations[0].non_controlling_interest_equity,
+        326_000
+    );
+
+    let mut tiered = OwnershipFixture::new(OwnershipFixtureKind::Tiered);
+    let mut members = tiered.members();
+    members[1]
+        .account_mapping
+        .iter_mut()
+        .find(|(source, _)| source == "shares-t")
+        .unwrap()
+        .1 = "InvestmentS".into();
+    let selection = ownership_selection(&[("P", "S", "InvestmentS"), ("S", "T", "InvestmentS")]);
+    let result = selected_group(&mut tiered.group, &members, None, &selection).unwrap();
+    assert_eq!(value(&result.group.run.balance_sheet, "assets"), 2_420_000);
+    assert_eq!(value(&result.group.run.balance_sheet, "balance_check"), 0);
+    // T's 40,000 earnings split 30,000/10,000. S's minority then receives
+    // 20% of its own 80,000 plus that 30,000, without re-allocating T's capital.
+    assert_eq!(
+        value(&result.group.run.income_statement, "net_income"),
+        88_000
+    );
+    assert_eq!(
+        result.group.run.equity_reconciliations[0].non_controlling_interest_equity,
+        332_000
+    );
+    assert_eq!(
+        result.group.run.equity_reconciliations[0].controlling_interest_equity,
+        2_088_000
+    );
+    assert_eq!(
+        selected_group(
+            &mut tiered.group,
+            &members,
+            None,
+            &NativeGroupSelection::default()
+        )
+        .unwrap(),
+        result
+    );
+}
+
+#[test]
+fn explicit_ownership_refuses_incomplete_duplicate_forged_and_mismatched_bindings() {
+    let mut fixture = OwnershipFixture::new(OwnershipFixtureKind::Siblings);
+    let members = fixture.members();
+    let at = fixture.group.book.head().unwrap();
+    for bindings in [
+        vec![],
+        vec![("P", "S", "InvestmentS")],
+        vec![("P", "S", "InvestmentS"), ("P", "S", "InvestmentT")],
+        vec![("P", "S", "InvestmentS"), ("S", "T", "InvestmentT")],
+        vec![("P", "S", "InvestmentS"), ("T", "P", "InvestmentT")],
+        vec![("P", "S", "InvestmentS"), ("Missing", "T", "InvestmentT")],
+        vec![("P", "S", "Missing"), ("P", "T", "InvestmentT")],
+        vec![("P", "S", "Cash"), ("P", "T", "InvestmentT")],
+        vec![("P", "S", "Capital"), ("P", "T", "InvestmentT")],
+        vec![("P", "S", "InvestmentT"), ("P", "T", "InvestmentS")],
+    ] {
+        let decision = selected_group(
+            &mut fixture.group,
+            &members,
+            Some(at),
+            &ownership_selection(&bindings),
+        );
+        assert!(
+            decision.is_err(),
+            "invalid ownership selections: {bindings:?}"
+        );
+        let refusal = decision.unwrap_err();
+        assert_eq!(refusal.code, fa::consolidation::CONSOLIDATION_REFUSED);
+        assert_eq!(fixture.group.book.head().unwrap(), at);
+    }
+    let denied = fixture
+        .group
+        .book
+        .consolidate_member_books_selected(
+            PRINCIPAL,
+            &capability(&["post"]),
+            "not-a-period",
+            None,
+            &members,
+            &ownership_selection(&[("Missing", "T", "Missing")]),
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_ne!(denied.code, fa::consolidation::CONSOLIDATION_REFUSED);
+    assert_eq!(fixture.group.book.head().unwrap(), at);
+}
+
+#[test]
+fn explicit_ownership_uses_the_selected_historical_edges_and_roles() {
+    let mut fixture = OwnershipFixture::new(OwnershipFixtureKind::Siblings);
+    let members = fixture.members();
+    let complete = ownership_selection(&[("P", "S", "InvestmentS"), ("P", "T", "InvestmentT")]);
+    let at = fixture.group.book.head().unwrap();
+    let original = selected_group(&mut fixture.group, &members, Some(at), &complete).unwrap();
+    assert!(
+        selected_group(
+            &mut fixture.group,
+            &members,
+            Some(fixture.first_ownership),
+            &complete
+        )
+        .is_err()
+    );
+    let first_only = ownership_selection(&[("P", "S", "InvestmentS")]);
+    let historical = selected_group(
+        &mut fixture.group,
+        &members,
+        Some(fixture.first_ownership),
+        &first_only,
+    )
+    .unwrap();
+    // The later ownership edge is not visible: the parent's second investment
+    // remains an asset and T's income is not allocated to a minority interest.
+    assert_eq!(
+        value(&historical.group.run.balance_sheet, "assets"),
+        2_720_000
+    );
+    assert_eq!(
+        value(&historical.group.run.income_statement, "net_income"),
+        104_000
+    );
+    assert_eq!(historical.ownership.len(), 1);
+    assert!(selected_group(&mut fixture.group, &members, Some(at), &first_only).is_err());
+    let before_edges = selected_group(
+        &mut fixture.group,
+        &members,
+        Some(fixture.before_ownership),
+        &ownership_selection(&[]),
+    )
+    .unwrap();
+    assert!(before_edges.ownership.is_empty());
+    assert_eq!(
+        value(&before_edges.group.run.balance_sheet, "assets"),
+        3_520_000
+    );
+    assert!(
+        selected_group(
+            &mut fixture.group,
+            &members,
+            Some(at),
+            &ownership_selection(&[])
+        )
+        .is_err()
+    );
+    fixture
+        .group
+        .book
+        .record_account_role(
+            &fa::account_role::AccountRoleSpec {
+                account: account_vid(fixture.group.book.context().book_id, "InvestmentS"),
+                role: "investment_in_subsidiary".into(),
+                assigned: false,
+            },
+            PRINCIPAL,
+            b"remove-investment-s",
+            &capability(&["read", "schema_change"]),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(selected_group(&mut fixture.group, &members, None, &complete).is_err());
+    assert_eq!(
+        selected_group(&mut fixture.group, &members, Some(at), &complete).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn ownership_choice_binds_the_input_even_when_carrying_amounts_are_equal() {
+    let mut fixture = OwnershipFixture::new(OwnershipFixtureKind::EqualSiblings);
+    let members = fixture.members();
+    let at = fixture.group.book.head().unwrap();
+    let direct = ownership_selection(&[("P", "S", "InvestmentS"), ("P", "T", "InvestmentT")]);
+    let swapped = ownership_selection(&[("P", "S", "InvestmentT"), ("P", "T", "InvestmentS")]);
+    let left = selected_group(&mut fixture.group, &members, Some(at), &direct).unwrap();
+    let right = selected_group(&mut fixture.group, &members, Some(at), &swapped).unwrap();
+    assert_eq!(left.members, right.members);
+    assert_eq!(left.group.run.balance_sheet, right.group.run.balance_sheet);
+    assert_eq!(
+        left.group.run.income_statement,
+        right.group.run.income_statement
+    );
+    assert_eq!(
+        left.group.run.equity_reconciliations,
+        right.group.run.equity_reconciliations
+    );
+    assert_ne!(left.ownership, right.ownership);
+    assert_ne!(left.input_digest, right.input_digest);
+    assert_ne!(left.run_digest, right.run_digest);
+    assert_eq!(fixture.group.book.head().unwrap(), at);
 }

@@ -1628,6 +1628,23 @@ impl Book {
         )))
     }
 
+    /// Bind each active ownership relationship to its historical group
+    /// investment account before the shared elimination and NCI computation.
+    pub fn consolidate_member_books_selected(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        period: &str,
+        known_at: Option<CommitSeq>,
+        members: &[crate::consolidation::native_multi_book::NativeConsolidationMember],
+        selection: &crate::consolidation::native_multi_book::NativeGroupSelection,
+    ) -> Outcome<crate::consolidation::native_multi_book::NativeMultiBookConsolidation> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.consolidate_member_books_selected(
+            &purposes, principal, capability, period, known_at, members, selection,
+        )))
+    }
+
     /// Consolidate in the historical book's shared functional currency,
     /// using independently verified retained valuations. Whole-book Read
     /// authority is required before loading complete source history.
