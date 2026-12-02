@@ -11,6 +11,9 @@
 //! validate its original sources, derive reporting-currency folds under a
 //! registered law, and retain both the original source and rate commitments.
 //! Unmatched intercompany contributions are refused, never plugged.
+//! Independently admitted group adjustments are a separate reporting-currency
+//! source: they join the mapped members before ownership and NCI are computed.
+//! They cannot stand in for derived eliminations or change their source accounts.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,6 +31,8 @@ use crate::{Account, AccountBalance};
 
 pub const MULTI_BOOK_INPUT_FORMAT: &[u8] = b"fa:multi-book-consolidation-input:v1";
 pub const MULTI_BOOK_RUN_FORMAT: &[u8] = b"fa:multi-book-consolidation-run:v1";
+const GROUP_ADJUSTMENTS_FORMAT: &[u8] = b"fa:multi-book-group-adjustments:v1";
+const ADJUSTED_INPUT_FORMAT: &[u8] = b"fa:multi-book-adjusted-input:v1";
 
 // Bound the complete request, not only each member independently. These reuse
 // the statement engine's population ceilings and additionally bound the
@@ -94,6 +99,27 @@ pub struct BookMemberInput {
     pub stock: Vec<AccountBalance>,
     pub income: Vec<AccountBalance>,
     pub intercompany: Vec<MemberIntercompanyContribution>,
+}
+
+/// Group-book adjustments attributable to one member entity. Accounts use the
+/// group chart and amounts are already in the reporting currency. Stock is an
+/// independently balanced complete fold; income is the current-period fold
+/// excluding Closing entries and their reversal lineage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupAdjustmentMember {
+    pub entity_id: Id128,
+    pub stock: Vec<AccountBalance>,
+    pub income: Vec<AccountBalance>,
+}
+
+/// Authenticated group-book activity, supplied separately from member books.
+/// The snapshot must match the group's exact coordinate. The source adapter
+/// establishes complete journal selection and independent approval; this pure
+/// type does not grant posting authority or assert that approval happened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupAdjustments {
+    pub snapshot: BookSnapshot,
+    pub members: Vec<GroupAdjustmentMember>,
 }
 
 /// A complete multi-book request. Ownership refers to group entity and
@@ -250,6 +276,30 @@ impl MultiBookConsolidationInput {
             &[&self.canonical_bytes()?],
         )))
     }
+
+    /// Bind group adjustments separately from original member-currency folds.
+    /// Existing unadjusted inputs retain their v1 bytes and digest.
+    pub fn digest_with_adjustments(
+        &self,
+        adjustments: &GroupAdjustments,
+    ) -> Result<Oid, ConcordatError> {
+        check_bounds_with_adjustments(self, Some(adjustments))?;
+        let mut w = Writer::new();
+        w.fixed(GROUP_ADJUSTMENTS_FORMAT);
+        write_snapshot(&mut w, &adjustments.snapshot);
+        let mut members: Vec<_> = adjustments.members.iter().collect();
+        members.sort_by_key(|member| member.entity_id);
+        w.list(&members, |w, member| {
+            w.fixed(&member.entity_id.0);
+            write_balances(w, &member.stock);
+            write_balances(w, &member.income);
+        });
+        let bytes = w.finish().map_err(|error| invalid(error.to_string()))?;
+        Ok(Oid(domain_digest(
+            ADJUSTED_INPUT_FORMAT,
+            &[&self.digest()?.0, &bytes],
+        )))
+    }
 }
 
 impl MultiBookConsolidationRun {
@@ -308,6 +358,13 @@ fn account_bounds(accounts: &[Account], bytes: &mut usize) -> Result<(), Concord
 }
 
 fn check_bounds(input: &MultiBookConsolidationInput) -> Result<(), ConcordatError> {
+    check_bounds_with_adjustments(input, None)
+}
+
+fn check_bounds_with_adjustments(
+    input: &MultiBookConsolidationInput,
+    adjustments: Option<&GroupAdjustments>,
+) -> Result<(), ConcordatError> {
     if input.members.is_empty() || input.members.len() > MAX_ENTITIES {
         return Err(invalid("requires 1..=1024 member books"));
     }
@@ -365,6 +422,29 @@ fn check_bounds(input: &MultiBookConsolidationInput) -> Result<(), ConcordatErro
                 .checked_mul(16)
                 .ok_or_else(|| invalid("ownership population size overflow"))?,
         )?;
+    }
+    if let Some(adjustments) = adjustments {
+        if adjustments.members.len() > input.members.len() {
+            return Err(invalid("more group adjustment entities than member books"));
+        }
+        bounded_text(
+            &adjustments.snapshot.period,
+            MAX_PERIOD_REF_BYTES,
+            "group adjustment period",
+        )?;
+        consume_budget(&mut bytes, 512)?;
+        for member in &adjustments.members {
+            consume_budget(&mut bytes, 64)?;
+            for rows in [&member.stock, &member.income] {
+                consume_budget(&mut records, rows.len())?;
+                consume_budget(
+                    &mut bytes,
+                    rows.len()
+                        .checked_mul(52)
+                        .ok_or_else(|| invalid("group adjustment population size overflow"))?,
+                )?;
+            }
+        }
     }
     Ok(())
 }
@@ -433,7 +513,8 @@ fn ownership_accounts(
 type Gross = BTreeMap<u128, (i128, i128)>;
 
 fn source_balances(
-    member: &BookMemberInput,
+    book_id: Id128,
+    functional_unit: u32,
     rows: &[AccountBalance],
     accounts: &BTreeMap<u128, &Account>,
     mapping: &BTreeMap<u128, u128>,
@@ -447,12 +528,12 @@ fn source_balances(
         let account = accounts.get(&balance.account_id).ok_or_else(|| {
             invalid(format!(
                 "book {} {label} names unknown source account {:032x}",
-                member.snapshot.book_id.to_hex(),
+                book_id.to_hex(),
                 balance.account_id
             ))
         })?;
         if !account.is_leaf
-            || balance.unit_id != member.functional_unit
+            || balance.unit_id != functional_unit
             || balance.debits < 0
             || balance.credits < 0
             || source
@@ -461,8 +542,8 @@ fn source_balances(
         {
             return Err(invalid(format!(
                 "book {} {label} requires unique leaf-account rows with nonnegative gross amounts in functional unit {}",
-                member.snapshot.book_id.to_hex(),
-                member.functional_unit
+                book_id.to_hex(),
+                functional_unit
             )));
         }
         if !AccountType(account.account_type).is_memo() {
@@ -477,7 +558,7 @@ fn source_balances(
             if balance.debits != 0 || balance.credits != 0 {
                 return Err(invalid(format!(
                     "book {} {label} has unmapped account `{}` with gross activity",
-                    member.snapshot.book_id.to_hex(),
+                    book_id.to_hex(),
                     account.code
                 )));
             }
@@ -496,7 +577,7 @@ fn source_balances(
     if label == "stock" && monetary_debits != monetary_credits {
         return Err(invalid(format!(
             "book {} {label} monetary source is not balanced independently",
-            member.snapshot.book_id.to_hex()
+            book_id.to_hex()
         )));
     }
     Ok((
@@ -505,7 +586,7 @@ fn source_balances(
             .into_iter()
             .map(|(account_id, (debits, credits))| AccountBalance {
                 account_id,
-                unit_id: member.functional_unit,
+                unit_id: functional_unit,
                 debits,
                 credits,
             })
@@ -634,10 +715,22 @@ fn prepare_sources(
                 )));
             }
         }
-        let (stock_source, stock) =
-            source_balances(member, &member.stock, &source_accounts, &mapping, "stock")?;
-        let (income_source, income) =
-            source_balances(member, &member.income, &source_accounts, &mapping, "income")?;
+        let (stock_source, stock) = source_balances(
+            member.snapshot.book_id,
+            member.functional_unit,
+            &member.stock,
+            &source_accounts,
+            &mapping,
+            "stock",
+        )?;
+        let (income_source, income) = source_balances(
+            member.snapshot.book_id,
+            member.functional_unit,
+            &member.income,
+            &source_accounts,
+            &mapping,
+            "income",
+        )?;
         let mut local_keys = BTreeSet::new();
         let mut consumed_stock = BTreeMap::new();
         let mut consumed_income = BTreeMap::new();
@@ -815,13 +908,155 @@ fn paired_contributions(
     Ok((stock_pairs, income_pairs))
 }
 
+fn merge_adjustment_rows(
+    destination: &mut Vec<AccountBalance>,
+    additions: Vec<AccountBalance>,
+) -> Result<(), ConcordatError> {
+    let mut rows: BTreeMap<_, _> = destination
+        .iter()
+        .map(|row| ((row.account_id, row.unit_id), (row.debits, row.credits)))
+        .collect();
+    for row in additions {
+        let gross = rows.entry((row.account_id, row.unit_id)).or_default();
+        gross.0 = gross
+            .0
+            .checked_add(row.debits)
+            .ok_or(ConcordatError::Overflow("group-adjusted debits"))?;
+        gross.1 = gross
+            .1
+            .checked_add(row.credits)
+            .ok_or(ConcordatError::Overflow("group-adjusted credits"))?;
+    }
+    *destination = rows
+        .into_iter()
+        .map(
+            |((account_id, unit_id), (debits, credits))| AccountBalance {
+                account_id,
+                unit_id,
+                debits,
+                credits,
+            },
+        )
+        .collect();
+    Ok(())
+}
+
+fn apply_group_adjustments(
+    input: &MultiBookConsolidationInput,
+    adjustments: &GroupAdjustments,
+    sources: &mut PreparedSources<'_>,
+) -> Result<(), ConcordatError> {
+    check_bounds_with_adjustments(input, Some(adjustments))?;
+    let snapshot = &adjustments.snapshot;
+    if snapshot.book_id != input.consolidation_book_id
+        || snapshot.branch_id != input.branch_id
+        || snapshot.known_at != input.known_at
+        || snapshot.period != input.period
+        || snapshot.effective_from != input.effective_from
+        || snapshot.effective_through != input.effective_through
+        || snapshot.source_digest.0 == [0; 32]
+    {
+        return Err(invalid(
+            "group adjustments need the exact group book, branch, prefix and period with a nonzero source digest",
+        ));
+    }
+    let accounts = chart_index(&input.accounts, "group adjustment chart")?;
+    let mapping = accounts.keys().map(|&id| (id, id)).collect();
+    let mut reserved = BTreeSet::new();
+    for owner in &input.ownership {
+        reserved.insert(owner.investment_account_id);
+        reserved.extend(owner.subsidiary_equity_account_ids.iter().copied());
+        reserved.extend(owner.nci_equity_account_id);
+        reserved.extend(owner.nci_income_account_id);
+    }
+    for endpoints in sources.pairs.values() {
+        reserved.extend(endpoints.iter().map(|endpoint| endpoint.group_account));
+    }
+    let entities: BTreeMap<_, _> = sources
+        .stock
+        .iter()
+        .enumerate()
+        .map(|(index, member)| (member.entity_id, index))
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut ordered: Vec<_> = adjustments.members.iter().collect();
+    ordered.sort_by_key(|member| member.entity_id);
+    for member in ordered {
+        let Some(&index) = entities.get(&member.entity_id) else {
+            return Err(invalid(
+                "group adjustment names an entity outside the group",
+            ));
+        };
+        if !seen.insert(member.entity_id) {
+            return Err(invalid("duplicate group adjustment entity"));
+        }
+        for row in member.stock.iter().chain(&member.income) {
+            if (row.debits != 0 || row.credits != 0) && reserved.contains(&row.account_id) {
+                return Err(invalid(format!(
+                    "group adjustment account {:032x} participates in intercompany, investment/capital or NCI derivation; retained top-side activity cannot replace derived eliminations",
+                    row.account_id
+                )));
+            }
+        }
+        // Reuse the member-source contract without treating the group as an
+        // additional entity/book. In particular, an unbalanced subsidiary
+        // adjustment cannot be concealed by an opposite parent adjustment.
+        let (stock_gross, stock) = source_balances(
+            snapshot.book_id,
+            input.reporting_unit,
+            &member.stock,
+            &accounts,
+            &mapping,
+            "stock",
+        )?;
+        let (income_gross, income) = source_balances(
+            snapshot.book_id,
+            input.reporting_unit,
+            &member.income,
+            &accounts,
+            &mapping,
+            "income",
+        )?;
+        for (account, (debits, credits)) in income_gross {
+            let available = stock_gross.get(&account).copied().unwrap_or_default();
+            if debits > available.0 || credits > available.1 {
+                return Err(invalid(
+                    "group adjustment income exceeds its cumulative gross stock population",
+                ));
+            }
+        }
+        merge_adjustment_rows(&mut sources.stock[index].balances, stock)?;
+        merge_adjustment_rows(&mut sources.income[index].balances, income)?;
+    }
+    Ok(())
+}
+
 /// Map each complete member source, match exact declared contributions, and
 /// execute the same elimination, NCI and equity-conservation engine used by
 /// single-book consolidation. It introduces no residual-account fallback.
 pub fn consolidate_multi_book(
     input: &MultiBookConsolidationInput,
 ) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    let sources = prepare_sources(input)?;
+    consolidate_multi_book_inner(input, None)
+}
+
+/// Include authenticated reporting-currency group adjustments after chart
+/// mapping and before eliminating investments or attributing earnings to NCI.
+/// The source must contain independently admitted top-side activity, never
+/// previously derived elimination postings. Source selection and approval are
+/// the adapter's responsibility; this function validates the accounting fold.
+pub fn consolidate_multi_book_with_adjustments(
+    input: &MultiBookConsolidationInput,
+    adjustments: &GroupAdjustments,
+) -> Result<MultiBookConsolidationRun, ConcordatError> {
+    consolidate_multi_book_inner(input, Some(adjustments))
+}
+
+fn consolidate_multi_book_inner(
+    input: &MultiBookConsolidationInput,
+    adjustments: Option<&GroupAdjustments>,
+) -> Result<MultiBookConsolidationRun, ConcordatError> {
+    let mut sources = prepare_sources(input)?;
     if input
         .members
         .iter()
@@ -832,6 +1067,9 @@ pub fn consolidate_multi_book(
         ));
     }
     let (stock_pairs, income_pairs) = paired_contributions(&sources.pairs, input.reporting_unit)?;
+    if let Some(adjustments) = adjustments {
+        apply_group_adjustments(input, adjustments, &mut sources)?;
+    }
     let mut accounts = input.accounts.clone();
     accounts.sort_by_key(|account| account.id);
     let mut ownership = input.ownership.clone();
@@ -863,7 +1101,10 @@ pub fn consolidate_multi_book(
     )?;
     Ok(MultiBookConsolidationRun {
         members: sources.bindings,
-        input_digest: input.digest()?,
+        input_digest: match adjustments {
+            Some(adjustments) => input.digest_with_adjustments(adjustments)?,
+            None => input.digest()?,
+        },
         run,
     })
 }
@@ -877,6 +1118,18 @@ pub fn verify_multi_book_run(
 ) -> Result<(), ConcordatError> {
     if consolidate_multi_book(input)? != *claimed {
         return Err(invalid("run differs from its replayed sources"));
+    }
+    Ok(())
+}
+
+/// Replay a run including the separately bound group adjustment population.
+pub fn verify_multi_book_run_with_adjustments(
+    input: &MultiBookConsolidationInput,
+    adjustments: &GroupAdjustments,
+    claimed: &MultiBookConsolidationRun,
+) -> Result<(), ConcordatError> {
+    if consolidate_multi_book_with_adjustments(input, adjustments)? != *claimed {
+        return Err(invalid("run differs from its replayed group adjustments"));
     }
     Ok(())
 }

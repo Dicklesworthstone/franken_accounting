@@ -38,9 +38,10 @@ use fa_time::DateDay;
 use fgdb_types::VId;
 
 pub use fa_statements::concordat::multi_book::{
-    AccountMapping, BookMemberInput, BookSnapshot, ChartMapping, MemberBinding,
-    MemberIntercompanyContribution, MultiBookConsolidationInput, MultiBookConsolidationRun,
-    consolidate_multi_book, verify_multi_book_run,
+    AccountMapping, BookMemberInput, BookSnapshot, ChartMapping, GroupAdjustmentMember,
+    GroupAdjustments, MemberBinding, MemberIntercompanyContribution, MultiBookConsolidationInput,
+    MultiBookConsolidationRun, consolidate_multi_book, consolidate_multi_book_with_adjustments,
+    verify_multi_book_run, verify_multi_book_run_with_adjustments,
 };
 
 pub const TRANSLATED_MULTI_BOOK_FORMAT: &[u8] = b"fa:translated-multi-book-consolidation:v1";
@@ -219,6 +220,29 @@ pub fn consolidate_multi_book_with_translation(
     plans: &[CurrentRateMemberTranslation],
     units: &UnitRegistry,
 ) -> Result<TranslatedMultiBookRun, ConcordatError> {
+    consolidate_translated_group(budget, input, plans, units, None)
+}
+
+/// Translate the original member folds, then include independently admitted
+/// group adjustments already denominated in reporting currency. Adjustments
+/// affect ownership/NCI but never change member translation carry or CTA.
+pub fn consolidate_multi_book_with_translation_and_adjustments(
+    budget: &mut ArithmeticBudget<'_, impl Sized>,
+    input: &MultiBookConsolidationInput,
+    plans: &[CurrentRateMemberTranslation],
+    units: &UnitRegistry,
+    adjustments: &GroupAdjustments,
+) -> Result<TranslatedMultiBookRun, ConcordatError> {
+    consolidate_translated_group(budget, input, plans, units, Some(adjustments))
+}
+
+fn consolidate_translated_group(
+    budget: &mut ArithmeticBudget<'_, impl Sized>,
+    input: &MultiBookConsolidationInput,
+    plans: &[CurrentRateMemberTranslation],
+    units: &UnitRegistry,
+    adjustments: Option<&GroupAdjustments>,
+) -> Result<TranslatedMultiBookRun, ConcordatError> {
     input.validate_sources()?;
     require_currency(units, input.reporting_unit)?;
     if plans.len() > input.members.len() {
@@ -242,7 +266,25 @@ pub fn consolidate_multi_book_with_translation(
             return Err(invalid("duplicate translation plan for a member"));
         }
     }
-    let source_input_digest = input.digest()?;
+    let source_input_digest = match adjustments {
+        Some(adjustments) => {
+            // Check the combined population bound before traversing or cloning
+            // caller adjustments. CTA remains entirely rate/source-derived.
+            let digest = input.digest_with_adjustments(adjustments)?;
+            let cta_accounts: BTreeSet<_> = plans.iter().map(|plan| plan.cta_account_id).collect();
+            if adjustments.members.iter().any(|member| {
+                member.stock.iter().chain(&member.income).any(|row| {
+                    (row.debits != 0 || row.credits != 0) && cta_accounts.contains(&row.account_id)
+                })
+            }) {
+                return Err(invalid(
+                    "group adjustments cannot post to the source-derived CTA account",
+                ));
+            }
+            digest
+        }
+        None => input.digest()?,
+    };
     let translation_plan_digest = plan_digest(input, plans, units)?;
     let mut prepared = input.clone();
     // Normalize traversal before spending the caller's shared arithmetic
@@ -276,7 +318,10 @@ pub fn consolidate_multi_book_with_translation(
         ));
     }
     translations.sort_by_key(|result| result.entity_id);
-    let group = consolidate_multi_book(&prepared)?;
+    let group = match adjustments {
+        Some(adjustments) => consolidate_multi_book_with_adjustments(&prepared, adjustments)?,
+        None => consolidate_multi_book(&prepared)?,
+    };
     Ok(TranslatedMultiBookRun {
         source_input_digest,
         translation_plan_digest,
@@ -824,6 +869,30 @@ pub fn verify_translated_multi_book_run(
     if replayed != *claimed {
         return Err(invalid(
             "translated multi-book run differs from its replayed sources",
+        ));
+    }
+    Ok(())
+}
+
+/// Replay translation and the independently bound group adjustment source.
+pub fn verify_translated_multi_book_run_with_adjustments(
+    budget: &mut ArithmeticBudget<'_, impl Sized>,
+    input: &MultiBookConsolidationInput,
+    plans: &[CurrentRateMemberTranslation],
+    units: &UnitRegistry,
+    adjustments: &GroupAdjustments,
+    claimed: &TranslatedMultiBookRun,
+) -> Result<(), ConcordatError> {
+    let replayed = consolidate_multi_book_with_translation_and_adjustments(
+        budget,
+        input,
+        plans,
+        units,
+        adjustments,
+    )?;
+    if replayed != *claimed {
+        return Err(invalid(
+            "translated run differs from its replayed group adjustments",
         ));
     }
     Ok(())

@@ -383,6 +383,61 @@ impl Fixture {
         self.ok(book, &["post", "--intent", &input]);
     }
 
+    fn group_adjustment(
+        &self,
+        key: &str,
+        entity: &str,
+        legs: &[(&str, &str, &str)],
+        reviewer: Option<&str>,
+    ) -> Json {
+        let evidence = self.evidence(&self.group, &format!("{key}-evidence.txt"));
+        let legs = legs
+            .iter()
+            .map(|(side, account, amount)| {
+                format!(
+                    r#"{{"side":"{side}","account":"{account}","amount":"{amount} USD","entity":"{entity}"}}"#,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let input = self.file(
+            &format!("{key}.json"),
+            &format!(
+                r#"{{"class":"Adjusting","idempotency_key":"{key}","effective_date":"2026-03-15","evidence":["{evidence}"],"legs":[{legs}]}}"#,
+            ),
+        );
+        let review_path = self.dir.join(format!("{key}.review"));
+        let review_path = review_path.to_str().unwrap();
+        let review = self.ok(
+            &self.group,
+            &["post", "--intent", &input, "--review-out", review_path],
+        );
+        let approval = reviewer.map(|reviewer| {
+            let approved = self.ok(
+                &self.group,
+                &[
+                    "approve",
+                    "--proposal",
+                    text(&review, "proposal_digest"),
+                    "--as",
+                    reviewer,
+                ],
+            );
+            text(&approved, "approval_vid").to_string()
+        });
+        let mut args = vec![
+            "post",
+            "--review",
+            review_path,
+            "--digest",
+            text(&review, "review_digest"),
+        ];
+        if let Some(approval) = &approval {
+            args.extend(["--approval", approval]);
+        }
+        self.ok(&self.group, &args)
+    }
+
     fn manifest(&self) -> Json {
         let mut manifest = json::parse(&format!(
             r#"{{"members":[{{"entity":"P","book":"parent","period":"FY2026-P03","known_at":{},"mapping_version":1,"accounts":{{"P100":"1000","P150":"1500","P300":"3000"}}}},{{"entity":"S","book":"subsidiary","period":"FY2026-P03","known_at":{},"mapping_version":7,"accounts":{{"S100":"1000","S300":"3000","S400":"4000","S500":"5000"}}}}]}}"#,
@@ -465,6 +520,7 @@ fn native_multi_book_cli_maps_accounts_and_replays_independent_member_prefixes()
     assert_eq!(exit, 0, "{output}");
     let report = data(&output);
     assert_group(&report, "1160.00 USD", "112.00 USD", "48.00 USD");
+    assert_eq!(report.get("group_adjustments"), Some(&Json::Null));
     for (entity, expected) in [("P", f.parent_at), ("S", f.subsidiary_at)] {
         let source = rows(&report, "member_sources")
             .iter()
@@ -515,6 +571,129 @@ fn native_multi_book_cli_maps_accounts_and_replays_independent_member_prefixes()
     );
     assert_eq!(f.head(&f.parent), f.parent_at);
     assert_eq!(f.head(&f.subsidiary), later);
+}
+
+#[test]
+fn native_multi_book_cli_includes_reviewed_group_adjustments_before_nci_and_pins_replay() {
+    let mut f = Fixture::new();
+    let manifest = f.manifest();
+    let unadjusted_at = f.group_at;
+    let (exit, output) = f.consolidate("before-adjustment.json", &manifest);
+    assert_eq!(exit, 0, "{output}");
+    let unadjusted = data(&output);
+    assert_group(&unadjusted, "1160.00 USD", "112.00 USD", "48.00 USD");
+
+    let posted = f.group_adjustment(
+        "reviewed-subsidiary-expense",
+        "S",
+        &[("debit", "5000", "50.00"), ("credit", "1000", "50.00")],
+        Some("independent-group-controller"),
+    );
+    assert_eq!(text(&posted, "class"), "Adjusting");
+    let adjusted_at = f.head(&f.group);
+    assert!(adjusted_at > unadjusted_at);
+    f.group_at = adjusted_at;
+    let (exit, output) = f.consolidate("reviewed-adjustment.json", &manifest);
+    assert_eq!(exit, 0, "{output}");
+    let adjusted = data(&output);
+    // The subsidiary earns 60 - 50 = 10. Its 20% NCI earns 2, leaving 8
+    // for the parent; applying the adjustment after NCI would report -2.
+    assert_group(&adjusted, "1110.00 USD", "102.00 USD", "8.00 USD");
+    let source = adjusted.get("group_adjustments").unwrap();
+    assert_eq!(
+        source.get("known_at"),
+        Some(&Json::Int(i128::from(adjusted_at))),
+    );
+    assert_eq!(text(source, "period"), "FY2026-P03");
+    assert_eq!(text(source, "effective_from"), "2026-03-01");
+    assert_eq!(text(source, "effective_through"), "2026-03-31");
+    assert_eq!(text(source, "source_digest").len(), 64);
+    let group_info = f.ok(&f.group, &["book", "info"]);
+    assert_eq!(text(source, "book_id"), text(&group_info, "book_id"));
+    assert_eq!(
+        adjusted.get("member_sources"),
+        unadjusted.get("member_sources"),
+        "group adjustments must not mutate or repin native member books",
+    );
+    assert_ne!(adjusted.get("run_digest"), unadjusted.get("run_digest"));
+    assert_ne!(adjusted.get("input_digest"), unadjusted.get("input_digest"));
+
+    f.group_adjustment(
+        "reviewed-subsidiary-expense-reduction",
+        "S",
+        &[("debit", "1000", "20.00"), ("credit", "5000", "20.00")],
+        Some("another-group-controller"),
+    );
+    let latest = f.head(&f.group);
+    let (exit, output) = f.consolidate("pinned-adjustment.json", &manifest);
+    assert_eq!(exit, 0, "{output}");
+    assert_eq!(data(&output), adjusted);
+
+    f.group_at = unadjusted_at;
+    let (exit, output) = f.consolidate("pinned-unadjusted.json", &manifest);
+    assert_eq!(exit, 0, "{output}");
+    assert_eq!(data(&output), unadjusted);
+
+    f.group_at = latest;
+    let (exit, output) = f.consolidate("latest-adjustments.json", &manifest);
+    assert_eq!(exit, 0, "{output}");
+    let revised = data(&output);
+    assert_group(&revised, "1130.00 USD", "106.00 USD", "24.00 USD");
+    assert_ne!(revised.get("run_digest"), adjusted.get("run_digest"));
+    assert_ne!(
+        revised
+            .get("group_adjustments")
+            .unwrap()
+            .get("source_digest"),
+        source.get("source_digest"),
+    );
+    assert_eq!(f.head(&f.group), latest, "the read posts no new entries");
+    assert_eq!(f.head(&f.parent), f.parent_at);
+    assert_eq!(f.head(&f.subsidiary), f.subsidiary_at);
+}
+
+#[test]
+fn native_multi_book_cli_refuses_unapproved_and_reserved_group_adjustments() {
+    for (name, debit, credit, reviewer) in [
+        ("unapproved", "5000", "1000", None),
+        ("nci", "5000", "3200", Some("group-controller")),
+        ("nci-income", "5900", "1000", Some("group-controller")),
+        ("investment", "1500", "1000", Some("group-controller")),
+        ("capital", "1000", "3000", Some("group-controller")),
+    ] {
+        let mut f = Fixture::new();
+        let manifest = f.manifest();
+        let original_at = f.group_at;
+        let (exit, output) = f.consolidate("baseline.json", &manifest);
+        assert_eq!(exit, 0, "{output}");
+        let baseline = data(&output);
+        f.group_adjustment(
+            name,
+            "S",
+            &[("debit", debit, "50.00"), ("credit", credit, "50.00")],
+            reviewer,
+        );
+        let latest = f.head(&f.group);
+        f.group_at = latest;
+        let (exit, output) = f.consolidate("unsupported-adjustment.json", &manifest);
+        assert_eq!(exit, 3, "{name}: {output}");
+        assert!(output.contains("FA-REF-194"), "{name}: {output}");
+        assert!(
+            output.contains(if reviewer.is_none() {
+                "approval"
+            } else {
+                "cannot change"
+            }),
+            "{name}: {output}",
+        );
+        f.group_at = original_at;
+        let (exit, output) = f.consolidate("original-still-replays.json", &manifest);
+        assert_eq!(exit, 0, "{name}: {output}");
+        assert_eq!(data(&output), baseline);
+        assert_eq!(f.head(&f.group), latest);
+        assert_eq!(f.head(&f.parent), f.parent_at);
+        assert_eq!(f.head(&f.subsidiary), f.subsidiary_at);
+    }
 }
 
 #[test]

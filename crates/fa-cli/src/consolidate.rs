@@ -462,6 +462,26 @@ fn render_consolidation_view(
     } else {
         Json::Null
     };
+    let group_adjustments = native
+        .and_then(|report| report.group_adjustments.as_ref())
+        .map_or(Json::Null, |snapshot| {
+            human.push(format!(
+                "  approved group adjustments: book {} at {} for {} (source {})",
+                snapshot.book_id.to_hex(),
+                snapshot.known_at,
+                snapshot.period,
+                hex(&snapshot.source_digest.0),
+            ));
+            obj(vec![
+                ("book_id", s(snapshot.book_id.to_hex())),
+                ("branch_id", s(snapshot.branch_id.to_hex())),
+                ("known_at", Json::Int(i128::from(snapshot.known_at))),
+                ("period", s(&snapshot.period)),
+                ("effective_from", s(snapshot.effective_from.render())),
+                ("effective_through", s(snapshot.effective_through.render())),
+                ("source_digest", s(hex(&snapshot.source_digest.0))),
+            ])
+        });
     let member_translations = if let Some(report) = native {
         let (translations, descriptions) = native_translation_presentation(book, report)?;
         human.extend(descriptions);
@@ -503,6 +523,7 @@ fn render_consolidation_view(
             native.map_or(Json::Null, |report| s(hex(&report.input_digest.0))),
         ),
         ("member_sources", member_sources),
+        ("group_adjustments", group_adjustments),
         ("member_translations", member_translations),
         ("intercompany_pairs", intercompany_pairs),
         ("ownership_bindings", ownership_bindings),

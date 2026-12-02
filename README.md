@@ -3057,6 +3057,9 @@ it does not establish GAAP conformity.
 
 ### Native member-book consolidation
 
+Reviewed group-book Adjusting and Reclassification entries now contribute in the reporting currency after member translation and before NCI, provided every entry and reversal carries evidence and independent Human approval. The `group_adjustments` run field binds the reporting-book prefix and source digest; pending entries, unsupported classes, reserved elimination or CTA accounts refuse. Derived eliminations and CTA are still calculated, not posted.
+
+
 `fa consolidate` reads a multi-entity book, or independently pinned native
 member books through a strict JSON manifest:
 

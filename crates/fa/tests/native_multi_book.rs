@@ -8,9 +8,9 @@ use fa::consolidation::native_multi_book::{
 use fa::{Book, BookKeys, Entropy};
 use fa_journal::{AccountSpec, BookSpec, PostRequest, UnitPolicy};
 use fa_model::{
-    AccountType, EntryClass, EntryOrigin, EntryPayload, EvidenceRef, Id128, LEGAL_ENTITY_DIMENSION,
-    LegPayload, OwnershipPct, RelationshipKind, RelationshipSpec, account_vid, entity_value_vid,
-    legal_entity_vid,
+    AccountType, EntryClass, EntryOrigin, EntryPayload, EntryRef, EvidenceRef, Id128,
+    LEGAL_ENTITY_DIMENSION, LegPayload, OwnershipPct, RelationshipKind, RelationshipSpec,
+    Supersession, SupersessionKind, account_vid, entity_value_vid, legal_entity_vid,
 };
 use fa_money::{Amount, Side, UnitId, UnitRegistry};
 use fa_policy::Capability;
@@ -195,6 +195,103 @@ impl Ledger {
             .consolidation_source(PRINCIPAL, &capability(&["read"]), period, at)
             .unwrap()
             .unwrap()
+    }
+
+    fn adjustment(
+        &self,
+        key: &str,
+        debit: &str,
+        credit: &str,
+        amount: i128,
+        entity: &str,
+    ) -> EntryPayload {
+        let book_id = self.book.context().book_id;
+        let legs: Vec<_> = [(Side::Debit, debit), (Side::Credit, credit)]
+            .into_iter()
+            .map(|(side, code)| {
+                let mut leg = LegPayload::simple(
+                    side,
+                    account_vid(book_id, code),
+                    Amount::new(self.unit, amount),
+                );
+                leg.dimension_set =
+                    vec![(LEGAL_ENTITY_DIMENSION, entity_value_vid(book_id, entity))];
+                leg
+            })
+            .collect();
+        EntryPayload {
+            schema_minor: fa_model::entry::SCHEMA_MINOR,
+            book_id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::ADJUSTING,
+            effective_date: day(1, 20),
+            document_date: None,
+            description: self.book.seal_text(key).unwrap(),
+            effective_period: None,
+            unit_totals: EntryPayload::fold_unit_totals(&legs).unwrap(),
+            legs,
+            control: None,
+            base_totals: None,
+            idempotency_key: key.as_bytes().to_vec(),
+            origin: EntryOrigin::Intent {
+                intent_oid: self.evidence.document_oid,
+                intent_kind: 1,
+            },
+            principal_ref: PRINCIPAL,
+            session_ref: None,
+            evidence: vec![self.evidence],
+            supersession: Vec::new(),
+            pending: None,
+            external_ids: Vec::new(),
+            extensions: Vec::new(),
+            tags: Vec::new(),
+        }
+    }
+
+    fn post_adjustment(&mut self, proposal: EntryPayload, approved: bool) -> EntryRef {
+        let approvals = if approved {
+            vec![
+                self.book
+                    .approve_entry(
+                        Capability::embedded(VId(PRINCIPAL.0 + 1), &["approve"]).unwrap(),
+                        &proposal,
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .approval(),
+            ]
+        } else {
+            Vec::new()
+        };
+        self.book
+            .post(PostRequest {
+                proposal,
+                approvals,
+                capability: capability(&["read", "post"]),
+                plan_certificate: None,
+            })
+            .unwrap()
+            .unwrap()
+            .entry_ref()
+    }
+
+    fn reverse_adjustment(&mut self, target: EntryRef, key: &str, approved: bool) -> EntryRef {
+        let (entry, _) = self.book.read_entry(target.vid).unwrap().unwrap();
+        let mut proposal = entry.proposal;
+        proposal.class = EntryClass::REVERSAL;
+        proposal.idempotency_key = key.as_bytes().to_vec();
+        proposal.description = self.book.seal_text(key).unwrap();
+        proposal.supersession = vec![Supersession {
+            target,
+            kind: SupersessionKind::Reverses,
+            reason_code: 1,
+        }];
+        for leg in &mut proposal.legs {
+            leg.side = leg.side.flipped();
+            leg.settles.clear();
+        }
+        proposal.unit_totals = EntryPayload::fold_unit_totals(&proposal.legs).unwrap();
+        self.post_adjustment(proposal, approved)
     }
 }
 
@@ -576,6 +673,182 @@ fn native_multi_book_does_not_omit_intercompany_or_group_top_side_activity() {
         ),
         64_000
     );
+}
+
+#[test]
+fn approved_group_adjustments_enter_before_nci_and_preserve_pinned_group_history() {
+    let mut fixture = Fixture::new();
+    let members = fixture.members();
+    let original_at = fixture.group.book.head().unwrap();
+    let original = fixture.run(&members, Some(original_at));
+    assert!(original.group_adjustments.is_none());
+    let proposal = fixture
+        .group
+        .adjustment("subsidiary-expense", "Costs", "Cash", 5_000, "S");
+    let entry = fixture.group.post_adjustment(proposal, true);
+    let adjusted_at = fixture.group.book.head().unwrap();
+    let adjusted = fixture.run(&members, Some(adjusted_at));
+    let source = adjusted.group_adjustments.as_ref().unwrap();
+    assert_eq!(source.book_id, fixture.group.book.context().book_id);
+    assert_eq!(source.known_at, adjusted_at.0);
+    assert_eq!(source.period, PERIOD);
+    assert_ne!(source.source_digest.0, [0; 32]);
+    assert_eq!(
+        value(&adjusted.group.run.balance_sheet, "assets"),
+        2_275_000
+    );
+    assert_eq!(
+        value(&adjusted.group.run.income_statement, "net_income"),
+        60_000
+    );
+    assert_eq!(
+        adjusted.group.run.equity_reconciliations[0].non_controlling_interest_equity,
+        215_000
+    );
+    assert_ne!(adjusted.input_digest, original.input_digest);
+    assert_eq!(fixture.run(&members, Some(original_at)), original);
+
+    fixture
+        .group
+        .reverse_adjustment(entry, "reverse-subsidiary-expense", true);
+    let restored = fixture.run(&members, None);
+    assert_eq!(
+        value(&restored.group.run.balance_sheet, "assets"),
+        2_280_000
+    );
+    assert_eq!(
+        value(&restored.group.run.income_statement, "net_income"),
+        64_000
+    );
+    assert_eq!(
+        restored.group.run.equity_reconciliations[0].non_controlling_interest_equity,
+        216_000
+    );
+    assert!(restored.group_adjustments.is_some());
+    assert_ne!(restored.input_digest, original.input_digest);
+    assert_ne!(restored.group_adjustments, adjusted.group_adjustments);
+    assert_eq!(fixture.run(&members, Some(adjusted_at)), adjusted);
+}
+
+#[test]
+fn group_adjustments_require_independent_approval_even_after_net_zero_reversal() {
+    let mut fixture = Fixture::new();
+    let members = fixture.members();
+    let proposal = fixture
+        .group
+        .adjustment("unapproved", "Costs", "Cash", 5_000, "S");
+    let entry = fixture.group.post_adjustment(proposal, false);
+    assert!(
+        fixture
+            .refuses(&members)
+            .contains("independent Human approval")
+    );
+    fixture
+        .group
+        .reverse_adjustment(entry, "approved-negation", true);
+    assert!(
+        fixture
+            .refuses(&members)
+            .contains("independent Human approval")
+    );
+}
+
+#[test]
+fn an_unapproved_group_adjustment_reversal_cannot_change_a_reviewed_run() {
+    let mut fixture = Fixture::new();
+    let members = fixture.members();
+    let proposal = fixture
+        .group
+        .adjustment("reviewed", "Costs", "Cash", 5_000, "S");
+    let entry = fixture.group.post_adjustment(proposal, true);
+    let approved_at = fixture.group.book.head().unwrap();
+    let approved = fixture.run(&members, Some(approved_at));
+    fixture
+        .group
+        .reverse_adjustment(entry, "unapproved-reversal", false);
+    assert!(
+        fixture
+            .refuses(&members)
+            .contains("independent Human approval")
+    );
+    assert_eq!(fixture.run(&members, Some(approved_at)), approved);
+}
+
+#[test]
+fn group_adjustment_approval_cannot_authorize_a_changed_proposal() {
+    let mut fixture = Fixture::new();
+    let members = fixture.members();
+    let proposal = fixture
+        .group
+        .adjustment("bound-review", "Costs", "Cash", 5_000, "S");
+    let approval = fixture
+        .group
+        .book
+        .approve_entry(
+            Capability::embedded(VId(PRINCIPAL.0 + 1), &["approve"]).unwrap(),
+            &proposal,
+        )
+        .unwrap()
+        .unwrap()
+        .approval();
+    let mut changed = proposal.clone();
+    for leg in &mut changed.legs {
+        leg.amount.mantissa = 5_001;
+    }
+    changed.unit_totals = EntryPayload::fold_unit_totals(&changed.legs).unwrap();
+    assert!(
+        fixture
+            .group
+            .book
+            .post(PostRequest {
+                proposal: changed,
+                approvals: vec![approval],
+                capability: capability(&["read", "post"]),
+                plan_certificate: None,
+            })
+            .unwrap()
+            .is_err()
+    );
+    fixture
+        .group
+        .book
+        .post(PostRequest {
+            proposal,
+            approvals: vec![approval],
+            capability: capability(&["read", "post"]),
+            plan_certificate: None,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        value(
+            &fixture.run(&members, None).group.run.income_statement,
+            "net_income"
+        ),
+        60_000
+    );
+}
+
+#[test]
+fn approved_group_adjustments_cannot_overwrite_derived_consolidation_accounts() {
+    for (debit, credit) in [
+        ("Investment", "Cash"),
+        ("Cash", "Capital"),
+        ("NCIIncome", "Cash"),
+        ("Cash", "NCI"),
+    ] {
+        let mut fixture = Fixture::new();
+        let members = fixture.members();
+        let proposal = fixture
+            .group
+            .adjustment("reserved", debit, credit, 5_000, "S");
+        fixture.group.post_adjustment(proposal, true);
+        assert!(
+            fixture
+                .refuses(&members)
+                .contains("source-bound consolidation derivations")
+        );
+    }
 }
 
 #[test]

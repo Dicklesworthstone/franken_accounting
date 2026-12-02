@@ -263,6 +263,147 @@ fn usd_cad_group_translates_before_eliminations_and_allocates_cta_to_nci() {
     verify_translated_multi_book_run(&mut budget, &input, &[plan], &units, &result).unwrap();
 }
 
+fn adjusted_run(
+    units: &UnitRegistry,
+    input: &MultiBookConsolidationInput,
+    plans: &[CurrentRateMemberTranslation],
+    adjustments: &GroupAdjustments,
+) -> Result<TranslatedMultiBookRun, fa_statements::concordat::ConcordatError> {
+    let cx = asupersync::Cx::detached_cancel_context();
+    let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
+    consolidate_multi_book_with_translation_and_adjustments(
+        &mut budget,
+        input,
+        plans,
+        units,
+        adjustments,
+    )
+}
+
+fn group_expense(input: &MultiBookConsolidationInput) -> GroupAdjustments {
+    GroupAdjustments {
+        snapshot: BookSnapshot {
+            book_id: input.consolidation_book_id,
+            branch_id: input.branch_id,
+            known_at: input.known_at,
+            period: input.period.clone(),
+            effective_from: input.effective_from,
+            effective_through: input.effective_through,
+            source_digest: Oid([77; 32]),
+        },
+        members: vec![GroupAdjustmentMember {
+            entity_id: input.members[1].entity_id,
+            stock: vec![
+                row(1000, input.reporting_unit, 0, 50),
+                row(5000, input.reporting_unit, 50, 0),
+            ],
+            income: vec![row(5000, input.reporting_unit, 50, 0)],
+        }],
+    }
+}
+
+#[test]
+fn usd_group_adjustments_follow_cad_translation_and_precede_nci_without_changing_cta() {
+    let (units, input, plan) = fixture();
+    let plans = std::slice::from_ref(&plan);
+    let baseline = run(&units, &input, plans).unwrap();
+    let adjustments = group_expense(&input);
+    let output = adjusted_run(&units, &input, plans, &adjustments).unwrap();
+    // The 50 USD expense is not multiplied by the CAD average/closing rates.
+    // The 20% minority absorbs 10 USD, leaving 40 USD to controlling income.
+    assert_eq!(value(&output.group.run.balance_sheet, "assets"), 20450);
+    assert_eq!(value(&output.group.run.balance_sheet, "liabilities"), 1500);
+    assert_eq!(
+        value(&output.group.run.balance_sheet, "total_equity"),
+        18950
+    );
+    assert_eq!(value(&output.group.run.balance_sheet, "balance_check"), 0);
+    assert_eq!(
+        value(&output.group.run.income_statement, "net_income"),
+        1112
+    );
+    assert_eq!(
+        output.group.run.equity_reconciliations[0].non_controlling_interest_equity,
+        1790
+    );
+    // Opening translation carry belongs to the foreign source book. Reporting
+    // adjustments carry separately in the group's cumulative journal fold.
+    assert_eq!(output.translations, baseline.translations);
+    assert_eq!(
+        output.translations[0]
+            .statement
+            .cta_schedule
+            .ending_cumulative_cta_credit,
+        560
+    );
+    assert_eq!(
+        output.translation_plan_digest,
+        baseline.translation_plan_digest
+    );
+    assert_ne!(output.source_input_digest, baseline.source_input_digest);
+    assert_ne!(output.group.input_digest, baseline.group.input_digest);
+    assert_eq!(
+        output.source_input_digest,
+        input.digest_with_adjustments(&adjustments).unwrap()
+    );
+
+    let cx = asupersync::Cx::detached_cancel_context();
+    let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
+    verify_translated_multi_book_run_with_adjustments(
+        &mut budget,
+        &input,
+        plans,
+        &units,
+        &adjustments,
+        &output,
+    )
+    .unwrap();
+    let mut changed = adjustments;
+    changed.snapshot.source_digest = Oid([78; 32]);
+    let same_amounts = adjusted_run(&units, &input, plans, &changed).unwrap();
+    assert_eq!(same_amounts.group.run, output.group.run);
+    assert_ne!(same_amounts.digest().unwrap(), output.digest().unwrap());
+    assert!(
+        verify_translated_multi_book_run_with_adjustments(
+            &mut budget,
+            &input,
+            plans,
+            &units,
+            &changed,
+            &output,
+        )
+        .is_err()
+    );
+    assert!(
+        verify_translated_multi_book_run(&mut budget, &input, plans, &units, &output,).is_err()
+    );
+}
+
+#[test]
+fn translated_group_adjustments_refuse_foreign_units_and_manual_cta() {
+    let (units, input, plan) = fixture();
+    let plans = std::slice::from_ref(&plan);
+    let mut adjustments = group_expense(&input);
+    for row in adjustments.members[0].stock.iter_mut() {
+        row.unit_id = units.lookup("CAD").unwrap().0;
+    }
+    adjustments.members[0].income[0].unit_id = units.lookup("CAD").unwrap().0;
+    assert!(adjusted_run(&units, &input, plans, &adjustments).is_err());
+    let mut adjustments = group_expense(&input);
+    adjustments.members[0].stock[1].account_id = plan.cta_account_id;
+    adjustments.members[0].income.clear();
+    assert!(
+        adjusted_run(&units, &input, plans, &adjustments)
+            .unwrap_err()
+            .to_string()
+            .contains("source-derived CTA")
+    );
+    // A reversed manual CTA still has gross activity and must not disappear
+    // merely because it would leave the financial result unchanged.
+    adjustments.members[0].stock = vec![row(plan.cta_account_id, input.reporting_unit, 50, 50)];
+    assert!(adjusted_run(&units, &input, plans, &adjustments).is_err());
+}
+
 #[test]
 fn translation_carries_retained_earnings_and_reports_delta_cumulative_cta() {
     let (units, mut input, mut plan) = fixture();

@@ -414,6 +414,44 @@ impl Fixture {
         .into()
     }
 
+    fn reviewed_group_adjustment(&self, key: &str, credit_account: &str) {
+        let evidence = self.evidence(&self.group, &format!("{key}-evidence.txt"));
+        let intent = self.file(
+            &format!("{key}.json"),
+            &format!(
+                r#"{{"class":"Adjusting","idempotency_key":"{key}","effective_date":"2026-03-15","evidence":["{evidence}"],"legs":[{{"side":"debit","account":"5000","amount":"50.00 USD","entity":"S"}},{{"side":"credit","account":"{credit_account}","amount":"50.00 USD","entity":"S"}}]}}"#,
+            ),
+        );
+        let path = self.dir.join(format!("{key}.review"));
+        let path = path.to_str().unwrap();
+        let review = self.ok(
+            &self.group,
+            &["post", "--intent", &intent, "--review-out", path],
+        );
+        let approval = self.ok(
+            &self.group,
+            &[
+                "approve",
+                "--proposal",
+                text(&review, "proposal_digest"),
+                "--as",
+                "independent-group-controller",
+            ],
+        );
+        self.ok(
+            &self.group,
+            &[
+                "post",
+                "--review",
+                path,
+                "--digest",
+                text(&review, "review_digest"),
+                "--approval",
+                text(&approval, "approval_vid"),
+            ],
+        );
+    }
+
     fn april(&self) -> Snapshot {
         self.post(
             Source::Subsidiary,
@@ -676,6 +714,75 @@ fn native_current_rate_cli_replays_history_for_exact_retained_earnings_and_cta()
     let (exit, output) = f.consolidate("april-missing-prior-ownership.json", &april, &selected);
     assert_eq!(exit, 3, "{output}");
     assert_eq!(f.heads(), before, "history replay is also a read");
+}
+
+#[test]
+fn native_current_rate_cli_keeps_reviewed_group_adjustments_in_usd_across_periods() {
+    let f = Fixture::new();
+    let april = f.april();
+    let march_original = f.report("march-original.json", &f.march, &[]);
+    let april_original = f.report(
+        "april-original.json",
+        &april,
+        std::slice::from_ref(&f.march),
+    );
+    assert_april(&april_original);
+
+    f.reviewed_group_adjustment("group-usd-expense", "1000");
+    let adjusted_heads = f.heads();
+    let mut march_adjusted = f.march.clone();
+    march_adjusted.group_at = adjusted_heads[0];
+    let mut april_adjusted = april.clone();
+    april_adjusted.group_at = adjusted_heads[0];
+    let march = f.report("march-group-adjustment.json", &march_adjusted, &[]);
+    // USD 50 is added after CAD translation, then 80/20 ownership is
+    // applied. It must not be multiplied by either CAD translation rate.
+    assert_group(&march, "13350.00 USD", "1790.00 USD", "1112.00 USD");
+    assert_eq!(translation(&march), translation(&march_original));
+    let adjustment_source = march.get("group_adjustments").unwrap();
+    assert_eq!(
+        adjustment_source.get("known_at"),
+        Some(&Json::Int(i128::from(adjusted_heads[0]))),
+    );
+    assert_eq!(text(adjustment_source, "source_digest").len(), 64);
+
+    let next = f.report(
+        "april-group-adjustment.json",
+        &april_adjusted,
+        std::slice::from_ref(&march_adjusted),
+    );
+    // The prior adjustment remains in cumulative stock but is not charged
+    // to April income again and does not change the member's CTA carry.
+    assert_group(&next, "14430.00 USD", "2006.00 USD", "374.40 USD");
+    assert_eq!(translation(&next), translation(&april_original));
+    assert_eq!(
+        f.report("march-still-pinned.json", &f.march, &[]),
+        march_original,
+    );
+    assert_eq!(
+        f.report(
+            "april-still-pinned.json",
+            &april,
+            std::slice::from_ref(&f.march)
+        ),
+        april_original,
+    );
+    assert_eq!(f.heads(), adjusted_heads);
+
+    // Independent approval does not authorize overwriting the current-rate
+    // calculator's CTA. The reserved route still refuses an asserted amount.
+    f.reviewed_group_adjustment("asserted-group-cta", "3300");
+    let unsupported_heads = f.heads();
+    let mut selected = march_adjusted.clone();
+    selected.group_at = unsupported_heads[0];
+    let (exit, output) = f.consolidate("asserted-cta.json", &selected, &manifest(&selected, &[]));
+    assert_eq!(exit, 3, "{output}");
+    assert!(output.contains("CTA"), "{output}");
+    assert_eq!(
+        f.report("approved-still-pinned.json", &march_adjusted, &[]),
+        march,
+    );
+    assert_eq!(f.heads(), unsupported_heads);
 }
 
 #[test]

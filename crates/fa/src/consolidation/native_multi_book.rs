@@ -11,9 +11,12 @@
 //! current-rate translation from retained Rate documents and historical capital.
 //! Translation openings come from an empty posted inception or an opaque native
 //! predecessor. Explicit report associations can pair authenticated native legs
-//! across books. Unclassified equity, aggregate pair closing attribution,
-//! adjustment layers and group top-side postings are refused explicitly.
+//! across books. Independently approved group top-side adjustments enter each
+//! entity in reporting currency after translation and before ownership/NCI.
+//! Unclassified equity, aggregate pair closing attribution, adjustment layers
+//! and derived group postings without a native basis are refused explicitly.
 
+mod adjustments;
 mod intercompany;
 mod translation;
 
@@ -45,7 +48,9 @@ use fgdb_types::{CommitSeq, VId};
 
 use super::multi_book::{
     AccountMapping, BookMemberInput, BookSnapshot, ChartMapping, MemberBinding,
-    MultiBookConsolidationInput, consolidate_multi_book, consolidate_multi_book_with_translation,
+    MultiBookConsolidationInput, consolidate_multi_book, consolidate_multi_book_with_adjustments,
+    consolidate_multi_book_with_translation,
+    consolidate_multi_book_with_translation_and_adjustments,
 };
 use super::{BookKind, CONSOLIDATION_ROUNDING, Consolidation, GroupMember};
 use crate::{AsyncBook, BookError, Outcome};
@@ -164,6 +169,9 @@ pub struct NativeMultiBookConsolidation {
     pub translations: Vec<NativeMemberTranslation>,
     pub intercompany: Vec<NativeIntercompanyPair>,
     pub ownership: Vec<NativeOwnershipBinding>,
+    /// Reporting-book top-side source, bound at the same group coordinate.
+    /// Absent when the group has no posted adjustments through this period.
+    pub group_adjustments: Option<BookSnapshot>,
     translation_carries: BTreeMap<Id128, NativeTranslationCarry>,
 }
 
@@ -459,17 +467,6 @@ fn group_at<V: Vfs + Clone>(
         Err(refusal) => return Ok(Err(refusal)),
     };
     let end = through(&period_row)?;
-    let local = fa_registers::fold_functional_stock(db, book, end, Some(at))?;
-    if local
-        .cells
-        .iter()
-        .chain(&local.pending)
-        .any(|cell| cell.debits != 0 || cell.credits != 0)
-    {
-        return Ok(Err(refused(
-            "the consolidation book has its own posted or pending activity through the selected period; native member consolidation cannot omit top-side postings",
-        )));
-    }
     let chart = chart_at(db, book, at)?;
     let account_codes: BTreeMap<_, _> = chart
         .iter()
@@ -730,6 +727,24 @@ fn group_at<V: Vfs + Clone>(
     ownership_bindings.sort_by(|left, right| {
         (&left.parent, &left.subsidiary).cmp(&(&right.parent, &right.subsidiary))
     });
+    let adjustments = match adjustments::read(
+        db,
+        cx,
+        book,
+        &period_row,
+        spec.base_unit,
+        end,
+        at,
+        &entity_by_code,
+        &roles,
+        &translation_plans
+            .iter()
+            .map(|plan| plan.cta_account_id)
+            .collect(),
+    )? {
+        Ok(adjustments) => adjustments,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     let input = MultiBookConsolidationInput {
         consolidation_book_id: book.book_id,
         branch_id: Id128::TRUNK,
@@ -743,7 +758,11 @@ fn group_at<V: Vfs + Clone>(
         ownership,
     };
     let evaluated = if translation_plans.is_empty() {
-        consolidate_multi_book(&input).map(|run| (run, None))
+        match &adjustments {
+            Some(adjustments) => consolidate_multi_book_with_adjustments(&input, adjustments),
+            None => consolidate_multi_book(&input),
+        }
+        .map(|run| (run, None))
     } else {
         let current = asupersync::Cx::current().ok_or_else(|| {
             KernelError::Corrupt("native translation arithmetic requires the caller context".into())
@@ -754,12 +773,21 @@ fn group_at<V: Vfs + Clone>(
             fa_money::rate::BudgetLimits::uniform(10_000_000, 0),
             4096,
         );
-        consolidate_multi_book_with_translation(
-            &mut budget,
-            &input,
-            &translation_plans,
-            &book.units,
-        )
+        match &adjustments {
+            Some(adjustments) => consolidate_multi_book_with_translation_and_adjustments(
+                &mut budget,
+                &input,
+                &translation_plans,
+                &book.units,
+                adjustments,
+            ),
+            None => consolidate_multi_book_with_translation(
+                &mut budget,
+                &input,
+                &translation_plans,
+                &book.units,
+            ),
+        }
         .map(|translated| (translated.group.clone(), Some(translated)))
     };
     let (run, translated) = match evaluated {
@@ -839,6 +867,7 @@ fn group_at<V: Vfs + Clone>(
         translations,
         intercompany: intercompany.reports,
         ownership: ownership_bindings,
+        group_adjustments: adjustments.map(|adjustments| adjustments.snapshot),
         translation_carries,
     }))
 }
