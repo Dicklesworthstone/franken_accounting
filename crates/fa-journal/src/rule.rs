@@ -482,7 +482,7 @@ pub async fn propose_rule_version<V: Vfs + Clone>(
                 | (_, Err(fa_model::EntryError::Sealed(_))) => {
                     return Ok(Err(Refusal::new(
                         code::EQUIVALENCE_UNVERIFIABLE,
-                        exit::REFUSAL,
+                        exit::CONFLICT,
                         "the recorded rule version has erased fields; equivalence with a re-sealed retry cannot be verified",
                         "plan §4.9 (erased fields are never claimed equal)",
                         "replay the byte-identical proposal or use a new key",
