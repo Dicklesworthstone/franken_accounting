@@ -147,6 +147,28 @@ fn verify(
 }
 
 #[test]
+fn archived_evidence_kinds_replay_and_export_with_their_original_registry() {
+    let mut h = Harness::new();
+    h.batch("original", "2026-03-10", 10_000);
+    let mut saved = h.certify(&h.request("2026-03-15")).certificate;
+    let historical =
+        crate::certificate::canonical_closure(b"fa:external-feed-registry:v1", ORIGINAL_REGISTRIES)
+            .unwrap();
+    assert_ne!(saved.registry, historical);
+    saved.registry = historical;
+    saved.digest = domain_digest(DIGEST, &[&saved.body_bytes().unwrap()]);
+    let decoded = ExternalFeedCertificate::decode(&saved.canonical_bytes().unwrap()).unwrap();
+    let bundle = produce(&mut h, &decoded);
+    verify(h.book.checkpoint_public_key(), &bundle, &decoded);
+
+    saved.registry = [0; 32];
+    assert_eq!(
+        saved.body_bytes().unwrap_err().code,
+        crate::certificate::code::CERTIFICATE_REGISTRY_UNAVAILABLE
+    );
+}
+
+#[test]
 fn external_feed_bundles_recompute_gross_detail_reversals_uncovered_and_pending_effects() {
     let mut h = Harness::new();
     let first = h.batch("first", "2026-03-10", 10_000);

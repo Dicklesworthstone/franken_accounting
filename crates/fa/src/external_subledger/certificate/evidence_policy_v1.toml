@@ -1,0 +1,385 @@
+# evidence_policy.toml — what an entry must rest on (plan §9.1–§9.3,
+# FA-INV-05 clause `evidence-minimum`): the closed Document kinds, the
+# provenance grades a document carries, the EVIDENCED_BY roles, and one
+# evidence-minimum row per entry class.
+#
+# Consumer: fa-registry (`evidence_policy` module), fa-journal (`evidence.rs`:
+# Document vertices at intake; every cited document resolved and the class's
+# minimum checked inside the posting transaction), fa-cli (`fa document add`).
+# Gate: every class in entry_classes.toml has exactly one [[minimum]] row; tags
+# and names are unique per table; a `kinds` list names only registered kinds;
+# a `documents` row requires at least one document.
+#
+# Requirements:
+#   documents       at least `min_documents` cited documents whose kind is in
+#                   `kinds` ("any" = every registered kind). Where the row
+#                   says `manual_assertion = true` (the classes plan §9.2
+#                   names), a preparer's ManualAssertion attestation over the
+#                   entry's proposal digest, with a reason code from
+#                   reason_codes.toml, satisfies the minimum instead.
+#   target          the closure is the superseded / resolved target's
+#                   (§9.2: "for a resolution, reversal, or restatement — the
+#                   target entries"); cited documents are optional and are
+#                   still resolved and linked.
+#   control_record  control classes rest on their control record and nothing
+#                   else (§9.2); they never pass through `post`.
+#
+# Additive-only: a released tag is never renumbered or reused.
+
+schema_version = 1
+
+# The largest Document payload carried in one piece (inline in an evidence
+# bundle; fa-verify bundle MAX_DOCUMENT_BYTES mirrors it). A book row holds
+# at most fa-journal MAX_INLINE_DOCUMENT_BYTES (12 KiB) of it inline: the
+# substrate refuses a row above 16384 encoded bytes, so a larger document's
+# bytes live in the book's blob store behind its inline commitment.
+max_document_bytes = 16777216
+max_mime_bytes = 128
+
+# ---- Document kinds (plan §9.1) ------------------------------------------
+[[kind]]
+tag = 1
+name = "Invoice"
+[[kind]]
+tag = 2
+name = "Bill"
+[[kind]]
+tag = 3
+name = "Receipt"
+[[kind]]
+tag = 4
+name = "Contract"
+[[kind]]
+tag = 5
+name = "BankStatement"
+[[kind]]
+tag = 6
+name = "Check"
+[[kind]]
+tag = 7
+name = "WireConfirmation"
+[[kind]]
+tag = 8
+name = "Remittance"
+[[kind]]
+tag = 9
+name = "PurchaseOrder"
+[[kind]]
+tag = 10
+name = "ReceivingReport"
+[[kind]]
+tag = 11
+name = "Rate"
+[[kind]]
+tag = 12
+name = "Confirmation"
+[[kind]]
+tag = 13
+name = "Representation"
+[[kind]]
+tag = 14
+name = "BoardMinutes"
+[[kind]]
+tag = 15
+name = "CourtOrder"
+[[kind]]
+tag = 16
+name = "Memo"
+[[kind]]
+tag = 17
+name = "Email"
+[[kind]]
+tag = 18
+name = "Spreadsheet"
+[[kind]]
+tag = 19
+name = "Image"
+[[kind]]
+tag = 20
+name = "Disclosure"
+[[kind]]
+tag = 21
+name = "Workpaper"
+[[kind]]
+tag = 22
+name = "Other"
+
+# ---- Provenance grades (plan §9.3) ---------------------------------------
+# `self_sourced`: an entry whose only evidence carries such a grade is
+# self-sourced (Agent profile: drafts only; promotion needs a reviewer's
+# attestation). The grade is recorded at intake; the draft/attestation
+# enforcement lands with drafts and attestations.
+# `intake`: whether `fa document add` may record this grade today. The others
+# are derived from a receipt chain (signature, connector transcript, rule run)
+# this slice cannot verify, so claiming them is refused.
+[[grade]]
+tag = 1
+name = "ThirdPartySigned"
+self_sourced = false
+intake = false
+[[grade]]
+tag = 2
+name = "Connector"
+self_sourced = false
+intake = false
+[[grade]]
+tag = 3
+name = "HumanUpload"
+self_sourced = false
+intake = true
+[[grade]]
+tag = 4
+name = "AgentUpload"
+self_sourced = true
+intake = true
+[[grade]]
+tag = 5
+name = "Generated"
+self_sourced = true
+intake = false
+
+# ---- EVIDENCED_BY roles (plan §4.1 relation table) -----------------------
+[[role]]
+tag = 1
+name = "Source"
+[[role]]
+tag = 2
+name = "Support"
+[[role]]
+tag = 3
+name = "Rate"
+[[role]]
+tag = 4
+name = "Contract"
+[[role]]
+tag = 5
+name = "Statement"
+[[role]]
+tag = 6
+name = "Approval"
+[[role]]
+tag = 7
+name = "Other"
+
+# ---- Evidence minimum per class (FA-INV-05 `evidence-minimum`) -----------
+# Original, Adjusting, Reclassification: named by plan §9.2.
+[[minimum]]
+class = "Original"
+requirement = "documents"
+min_documents = 1
+kinds = "any"
+manual_assertion = true
+
+# A hold is the economic claim its Resolution(Posts) later posts; the
+# resolution inherits this closure, so the hold carries the document.
+[[minimum]]
+class = "Pending"
+requirement = "documents"
+min_documents = 1
+kinds = "any"
+
+[[minimum]]
+class = "Resolution"
+requirement = "target"
+min_documents = 0
+kinds = "any"
+
+[[minimum]]
+class = "Reversal"
+requirement = "target"
+min_documents = 0
+kinds = "any"
+
+# A replacement's legs are new assertions: they need their own why.
+[[minimum]]
+class = "Replacement"
+requirement = "documents"
+min_documents = 1
+kinds = "any"
+
+[[minimum]]
+class = "Reclassification"
+requirement = "documents"
+min_documents = 1
+kinds = "any"
+manual_assertion = true
+
+[[minimum]]
+class = "Adjusting"
+requirement = "documents"
+min_documents = 1
+kinds = "any"
+manual_assertion = true
+
+[[minimum]]
+class = "Closing"
+requirement = "documents"
+min_documents = 1
+kinds = ["Workpaper", "Memo"]
+
+[[minimum]]
+class = "Allocation"
+requirement = "documents"
+min_documents = 1
+kinds = ["Workpaper", "Spreadsheet", "Memo", "Contract"]
+
+# Rates are documents (AGENTS.md accounting doctrine); a revaluation cites one.
+[[minimum]]
+class = "Revaluation"
+requirement = "documents"
+min_documents = 1
+kinds = ["Rate"]
+
+[[minimum]]
+class = "Elimination"
+requirement = "documents"
+min_documents = 1
+kinds = ["Workpaper", "Spreadsheet", "Memo", "Confirmation"]
+
+[[minimum]]
+class = "Migration"
+requirement = "documents"
+min_documents = 1
+kinds = "any"
+
+[[minimum]]
+class = "Revision"
+requirement = "documents"
+min_documents = 1
+kinds = "any"
+
+[[minimum]]
+class = "Restatement"
+requirement = "documents"
+min_documents = 1
+kinds = "any"
+
+[[minimum]]
+class = "PriorPeriodAdjustment"
+requirement = "documents"
+min_documents = 1
+kinds = "any"
+
+[[minimum]]
+class = "PeriodControl"
+requirement = "control_record"
+min_documents = 0
+kinds = "any"
+
+[[minimum]]
+class = "SchemaControl"
+requirement = "control_record"
+min_documents = 0
+kinds = "any"
+
+[[minimum]]
+class = "PolicyControl"
+requirement = "control_record"
+min_documents = 0
+kinds = "any"
+
+[[minimum]]
+class = "TimeControl"
+requirement = "control_record"
+min_documents = 0
+kinds = "any"
+
+[[minimum]]
+class = "SweepControl"
+requirement = "control_record"
+min_documents = 0
+kinds = "any"
+
+[[minimum]]
+class = "ScheduleControl"
+requirement = "control_record"
+min_documents = 0
+kinds = "any"
+
+# A MigrationRun's Open record names the legacy trial balance in its body and
+# cites it: the migration module resolves that document inside the opening
+# transaction (plan §8.6), so the class itself rests on its control record.
+[[minimum]]
+class = "MigrationControl"
+requirement = "control_record"
+min_documents = 0
+kinds = "any"
+
+# An import run is its own control record: the documents it brings in are
+# its subject, not its evidence (fa-txf).
+[[minimum]]
+class = "ImportControl"
+requirement = "control_record"
+min_documents = 0
+kinds = "any"
+
+# A hold names its authority document in its payload; the control record is
+# its evidence (fa-txf).
+[[minimum]]
+class = "HoldControl"
+requirement = "control_record"
+min_documents = 0
+kinds = "any"
+
+# A draft's records are its intent log (fa-s7x); each planned intent carries its
+# own evidence, which its promotion re-checks against the class minimum.
+[[minimum]]
+class = "DraftControl"
+requirement = "control_record"
+min_documents = 0
+kinds = "any"
+
+# A scenario's records are its counterfactual intent log (fa-k07b). Its
+# assumption documents are the Open record's proof refs, and each intent
+# carries its own evidence, which every materialization re-checks against the
+# intent class's minimum in the scratch replay.
+[[minimum]]
+class = "ScenarioControl"
+requirement = "control_record"
+min_documents = 0
+kinds = "any"
+
+# A matter's production records (fa-6l9) cite what they act on as proof refs:
+# the protective order on Open (optional) and every produced document on
+# Produce, each a document this book holds, verified at commit.
+[[minimum]]
+class = "ProductionControl"
+requirement = "control_record"
+min_documents = 0
+kinds = "any"
+
+# A statement issuance (fa-wrrw) cites its optional transmittal document as
+# its proof ref, a document this book holds, verified at commit; what it
+# issued is the retained certificate the record names.
+[[minimum]]
+class = "IssuanceControl"
+requirement = "control_record"
+min_documents = 0
+kinds = "any"
+
+# An engagement's records (fa-zgn) carry their subject in the payload; a Book
+# record's proof ref is the committed entry that makes the correction, read
+# and compared leg for leg at commit. None needs a document.
+[[minimum]]
+class = "EngagementControl"
+requirement = "control_record"
+min_documents = 0
+kinds = "any"
+
+# A restatement case's records (fa-75j4) cite their narrative and the
+# determination's authority document as proof refs, each a document this
+# book holds, verified at commit.
+[[minimum]]
+class = "CaseControl"
+requirement = "control_record"
+min_documents = 0
+kinds = "any"
+
+# A close's reviewed graph retains its draft rehearsal certificates. Native
+# effect EntryRefs are the completion records' proof refs; the kernel checks
+# those effects in the same atomic publication, without inventing documents.
+[[minimum]]
+class = "CloseControl"
+requirement = "control_record"
+min_documents = 0
+kinds = "any"

@@ -29,24 +29,30 @@ pub const MAX_EXTERNAL_FEED_CERTIFICATE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_NATIVE: usize = 1024 * 1024;
 const INPUT_COUNT: usize = 4;
 const DIGEST: &[u8] = b"fa:external-feed-certificate-digest:v1";
-const REGISTRIES: &[(&str, &str)] = &[
-    (
-        "external_subledger",
-        include_str!("../../../../registries/object_schemas/external_subledger.toml"),
-    ),
-    (
-        "attestation",
-        include_str!("../../../../registries/object_schemas/attestation.toml"),
-    ),
-    (
-        "evidence_policy",
-        include_str!("../../../../registries/evidence_policy.toml"),
-    ),
-    (
-        "redaction_contracts",
-        include_str!("../../../../registries/redaction_contracts.toml"),
-    ),
-];
+// The outer certificate binds all four documents in this exact order.
+type RegistrySources = [(&'static str, &'static str); 4];
+const REGISTRIES: &RegistrySources =
+    &registry_sources(include_str!("../../../../registries/evidence_policy.toml"));
+const ORIGINAL_REGISTRIES: &RegistrySources =
+    &registry_sources(include_str!("certificate/evidence_policy_v1.toml"));
+
+const fn registry_sources(evidence_policy: &'static str) -> RegistrySources {
+    [
+        (
+            "external_subledger",
+            include_str!("../../../../registries/object_schemas/external_subledger.toml"),
+        ),
+        (
+            "attestation",
+            include_str!("../../../../registries/object_schemas/attestation.toml"),
+        ),
+        ("evidence_policy", evidence_policy),
+        (
+            "redaction_contracts",
+            include_str!("../../../../registries/redaction_contracts.toml"),
+        ),
+    ]
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ExternalFeedCertificate {
@@ -105,6 +111,27 @@ fn bounded(parts: impl IntoIterator<Item = usize>) -> Result<usize, Refusal> {
 
 fn registry_digest() -> Result<[u8; 32], Refusal> {
     crate::certificate::canonical_closure(b"fa:external-feed-registry:v1", REGISTRIES)
+}
+
+fn certified_registries(recorded: &[u8; 32]) -> Result<&'static RegistrySources, Refusal> {
+    let current = registry_digest()?;
+    if *recorded == current {
+        return Ok(REGISTRIES);
+    }
+    if *recorded
+        == crate::certificate::canonical_closure(
+            b"fa:external-feed-registry:v1",
+            ORIGINAL_REGISTRIES,
+        )?
+    {
+        return Ok(ORIGINAL_REGISTRIES);
+    }
+    Err(crate::certificate::registry_unavailable(
+        "external-feed certificate",
+        recorded,
+        &current,
+        REGISTRIES,
+    ))
 }
 
 fn policy() -> GqlQueryPolicy {
@@ -185,7 +212,7 @@ impl ExternalFeedCertificate {
                 "portable external-feed reconciliation requires its complete original four-document native registry closure",
             ));
         }
-        for (name, text) in REGISTRIES {
+        for (name, text) in certified_registries(&self.registry)? {
             let canonical = fa_registry::toml::parse(text)
                 .map_err(|error| {
                     invalid(format!("embedded registry {name} does not parse: {error}"))
@@ -251,15 +278,7 @@ impl ExternalFeedCertificate {
 
     fn validate(&self) -> Result<(), Refusal> {
         self.request()?;
-        let current = registry_digest()?;
-        if self.registry != current {
-            return Err(crate::certificate::registry_unavailable(
-                "external-feed certificate",
-                &self.registry,
-                &current,
-                REGISTRIES,
-            ));
-        }
+        certified_registries(&self.registry)?;
         let basis = self
             .source
             .inputs

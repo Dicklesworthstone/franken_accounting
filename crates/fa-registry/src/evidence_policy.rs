@@ -377,8 +377,33 @@ mod tests {
         assert!(p.grade_by_name("AgentUpload").unwrap().self_sourced);
         assert!(!p.grade_by_name("HumanUpload").unwrap().self_sourced);
         assert!(!p.grade_by_name("ThirdPartySigned").unwrap().intake);
-        assert_eq!(p.kinds.len(), 22);
+        assert_eq!(p.kind_by_name("Other").unwrap().tag, 22);
         assert_eq!(p.role_by_tag(1).map(|r| r.name.as_str()), Some("Source"));
+    }
+
+    #[test]
+    fn waste_source_documents_have_stable_tags_and_preserve_class_minimums() {
+        let p = EvidencePolicy::embedded().unwrap();
+        let original = &p.minimum("Original").unwrap().kinds;
+        let revaluation = &p.minimum("Revaluation").unwrap().kinds;
+        for (tag, name) in [
+            (23, "ScaleTicketRegister"),
+            (24, "AirspaceSurvey"),
+            (25, "EngineeringCostEstimate"),
+            (26, "Permit"),
+            (27, "FinancialAssurance"),
+            (28, "FranchiseAgreement"),
+            (29, "HostCommunityAgreement"),
+            (30, "ActuarialReport"),
+            (31, "EmtsRinStatement"),
+            (32, "LcfsCreditStatement"),
+            (33, "CommodityIndex"),
+        ] {
+            assert_eq!(p.kind_by_name(name).unwrap().tag, tag);
+            assert_eq!(p.kind_by_tag(tag).unwrap().name, name);
+            assert!(original.admits(tag));
+            assert!(!revaluation.admits(tag));
+        }
     }
 
     /// Planted negatives: each edit of the real registry must fail to load.

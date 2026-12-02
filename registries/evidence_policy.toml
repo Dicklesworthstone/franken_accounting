@@ -104,6 +104,40 @@ name = "Workpaper"
 tag = 22
 name = "Other"
 
+[[kind]]
+tag = 23
+name = "ScaleTicketRegister"
+[[kind]]
+tag = 24
+name = "AirspaceSurvey"
+[[kind]]
+tag = 25
+name = "EngineeringCostEstimate"
+[[kind]]
+tag = 26
+name = "Permit"
+[[kind]]
+tag = 27
+name = "FinancialAssurance"
+[[kind]]
+tag = 28
+name = "FranchiseAgreement"
+[[kind]]
+tag = 29
+name = "HostCommunityAgreement"
+[[kind]]
+tag = 30
+name = "ActuarialReport"
+[[kind]]
+tag = 31
+name = "EmtsRinStatement"
+[[kind]]
+tag = 32
+name = "LcfsCreditStatement"
+[[kind]]
+tag = 33
+name = "CommodityIndex"
+
 # ---- Provenance grades (plan §9.3) ---------------------------------------
 # `self_sourced`: an entry whose only evidence carries such a grade is
 # self-sourced (Agent profile: drafts only; promotion needs a reviewer's

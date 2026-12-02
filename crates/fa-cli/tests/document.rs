@@ -85,6 +85,48 @@ fn refused(book: &Path, args: &[&str], code: &str, exit: i32) -> String {
 const RENT: &str = r#""effective_date":"2026-03-15","description":"March rent","legs":[{"side":"debit","account":"6000","amount":"1500.00 USD"},{"side":"credit","account":"1000","amount":"1500.00 USD"}]"#;
 
 #[test]
+fn waste_evidence_retains_its_typed_identity_across_intake_and_listing() -> std::io::Result<()> {
+    let dir = tmp("waste-evidence")?;
+    let book = dir.join("book");
+    ok(&book, &["book", "create", "--name", "Waste Co", "--json"]);
+    let survey = write(&dir, "survey.txt", b"North cell survey, fiscal year end");
+    let scale = write(&dir, "scale.csv", b"ticket,short_tons\n17,12.5\n");
+    let mut oids = Vec::new();
+    for (path, kind) in [(&survey, "AirspaceSurvey"), (&scale, "ScaleTicketRegister")] {
+        let row = ok(
+            &book,
+            &[
+                "document",
+                "add",
+                path,
+                "--kind",
+                kind,
+                "--grade",
+                "HumanUpload",
+                "--json",
+            ],
+        );
+        assert_eq!(field(&row, "kind"), Some(kind), "{row}");
+        oids.push(field(&row, "oid").unwrap().to_owned());
+    }
+    let listed = ok(
+        &book,
+        &[
+            "document",
+            "list",
+            "--kind",
+            "ScaleTicketRegister",
+            "--json",
+        ],
+    );
+    assert!(
+        listed.contains(&oids[1]) && !listed.contains(&oids[0]),
+        "{listed}"
+    );
+    Ok(())
+}
+
+#[test]
 fn documents_are_recorded_once_and_entries_must_cite_them() -> std::io::Result<()> {
     let dir = tmp("evidence")?;
     let book = dir.join("book");
