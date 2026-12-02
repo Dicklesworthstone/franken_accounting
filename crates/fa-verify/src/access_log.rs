@@ -29,6 +29,8 @@ use crate::state::verify_state;
 pub const SCOPE_ACCESS_LOG: &str = "access_log_complete";
 /// Wire: bytes(format), bytes(state), bytes(signed checkpoint), bytes(prefix v2).
 pub const ACCESS_LOG_PROOF_FORMAT: &[u8] = b"fa:access-log-proof:v1";
+/// Wire: bytes(format), bytes(portable v1 proof), bytes(retained certificate).
+pub const PACKAGED_ACCESS_LOG_FORMAT: &[u8] = b"fa:access-log-package:v1";
 /// Includes every component and its framing, not just the largest field.
 pub const MAX_ACCESS_PROOF_BYTES: usize = MAX_PREFIX_PROOF_BYTES;
 pub const MAX_ACCESS_STATE_BYTES: usize = 4096;
@@ -205,6 +207,43 @@ pub fn verify_access_log_certificate_output(
     let log = verify_access_log_proof(proof, trusted_keys, request, expected)?;
     check_certificate_output(output, &log)?;
     Ok(log)
+}
+
+/// Verify both parts of a packaged access-log export under an independent
+/// checkpoint trust policy and the recipient's retained certificate digest.
+pub fn verify_packaged_access_log(
+    package: &[u8],
+    trusted_keys: &[[u8; 32]],
+    request: &AccessLogRequest,
+    expected: &AccessLogExpectation,
+    expected_certificate_digest: &[u8; 32],
+) -> Result<VerifiedAccessLog, AccessLogError> {
+    if package.len() > MAX_ACCESS_PROOF_BYTES {
+        return Err(error("access.bounds", "access-log package exceeds 64 MiB"));
+    }
+    let malformed = |e: crate::codec::DecodeError| error("access.package", e);
+    let mut reader = Reader::new(package);
+    if reader.bytes(64, "package format").map_err(malformed)? != PACKAGED_ACCESS_LOG_FORMAT {
+        return Err(error(
+            "access.package",
+            "unsupported access-log package format",
+        ));
+    }
+    let proof = reader
+        .bytes(MAX_ACCESS_PROOF_BYTES, "package portable proof")
+        .map_err(malformed)?;
+    let certificate = reader
+        .bytes(MAX_ACCESS_PROOF_BYTES, "package retained certificate")
+        .map_err(malformed)?;
+    reader.finish("access-log package").map_err(malformed)?;
+    verify_access_log_certificate_output(
+        proof,
+        trusted_keys,
+        request,
+        expected,
+        certificate,
+        expected_certificate_digest,
+    )
 }
 
 fn digest_of_body(domain: &[u8], body: &[u8]) -> [u8; 32] {

@@ -420,6 +420,146 @@ fn portable_access_log_export_verifies_offline_and_preserves_its_retained_checkp
 }
 
 #[test]
+fn portable_access_log_certificate_output_matches_the_verified_history() {
+    let f = Fixture::new();
+    f.chart_and_evidence();
+    let earlier = f.checkpoint();
+    let after = f.head().to_string();
+    let reader = "retained-access-reader";
+    for name in [reader, "retained-access-other"] {
+        let authority = LaunchAuthority::new(
+            f.book.clone(),
+            None,
+            name,
+            LaunchProfile::Preparer,
+            &["read"],
+        )
+        .unwrap();
+        let (code, result) = bound(&authority, &["access", "log"]);
+        assert_eq!(code, 0, "{}", result.render());
+    }
+    let through = f.head().to_string();
+    let result = Command::new(env!("CARGO_BIN_EXE_fa"))
+        .arg("--book")
+        .arg(&f.book)
+        .args([
+            "access",
+            "log",
+            "--since",
+            &after,
+            "--through",
+            &through,
+            "--reader",
+            reader,
+            "--certify",
+            "--json",
+        ])
+        .env_remove("FA_BOOK")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(0), "{stdout}\n{stderr}");
+    let events: Vec<_> = stdout
+        .lines()
+        .map(|line| parse_line(line, &stderr))
+        .collect();
+    assert_eq!(events.len(), 2, "{stdout}");
+    assert_eq!(text(&events[0], "event"), "access_log");
+    assert_eq!(text(&events[1], "event"), "report_certificate");
+    let digest = text(&events[1], "oid");
+    let locator = format!("C:{digest}");
+    let checkpoint = f.checkpoint();
+    let before = f.head();
+    let package = f.dir.join("access-log.package");
+    let package_path = package.to_str().unwrap();
+    let (exit, _) = run(
+        &f.book,
+        &[
+            "proof",
+            "access-log",
+            "--state",
+            text(&earlier, "oid"),
+            "--certificate",
+            &locator,
+            "--out",
+            package_path,
+        ],
+    );
+    assert_eq!(
+        exit, 8,
+        "earlier checkpoint cannot cover the selected interval"
+    );
+    assert!(!package.exists());
+    exported(
+        &f.book,
+        &[
+            "access-log",
+            "--state",
+            text(&checkpoint, "oid"),
+            "--certificate",
+            &locator,
+            "--out",
+            package_path,
+        ],
+    );
+    assert_eq!(
+        f.head(),
+        before,
+        "packaging a retained certificate publishes nothing"
+    );
+
+    let key = fa_verify::blake3::hex(&f.open().checkpoint_public_key());
+    let book = fa_verify::blake3::hex(&BOOK_ID.0);
+    let branch = fa_verify::blake3::hex(&Id128::TRUNK.0);
+    let principal = format!("{:032x}", principal_vid(reader).0);
+    std::fs::rename(&f.book, f.dir.join("retained-source-book")).unwrap();
+    let verify = |pin: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"));
+        command.args([
+            "access-log",
+            package_path,
+            "--book",
+            &book,
+            "--branch",
+            &branch,
+            "--key",
+            &key,
+            "--after-seq",
+            &after,
+            "--through-seq",
+            &through,
+            "--reader",
+            &principal,
+            "--expect-checkpoint",
+            text(&checkpoint, "checkpoint_oid"),
+            "--json",
+        ]);
+        if let Some(pin) = pin {
+            command.args(["--expect-certificate", pin]);
+        }
+        let out = command.output().unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        eprintln!(
+            "recipient exit={:?} stdout={stdout} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.code(), json::parse(stdout.trim()).unwrap())
+    };
+    let (exit, accepted) = verify(Some(digest));
+    assert_eq!(exit, Some(0), "{}", accepted.render());
+    let detail = get(&get(&accepted, "checks").as_arr().unwrap()[0], "detail");
+    assert_eq!(text(detail, "verified_certificate_output"), digest);
+    assert_eq!(integer(detail, "count"), 1);
+    let (exit, refused) = verify(Some(UNKNOWN_STATE));
+    assert_eq!(exit, Some(8));
+    let detail = get(&get(&refused, "checks").as_arr().unwrap()[0], "detail");
+    assert_eq!(text(detail, "predicate"), "access.certificate_pin");
+    assert_eq!(verify(None).0, Some(2));
+}
+
+#[test]
 fn portable_access_log_export_requires_current_whole_book_read_and_produce() {
     let missing = temp_dir().join("absent-access-source");
     for grants in [&["read"][..], &["produce"][..], &[][..]] {

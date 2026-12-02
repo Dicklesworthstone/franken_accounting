@@ -15,6 +15,7 @@ use crate::json::{Json, obj, s};
 const EXAMPLE: &str = "fa proof signed-checkpoint|checkpoint|state|inclusion|consistency|suffix|prefix|access-log|balance|evidence-disclosure --state <oid|latest> [--out <new-file>] --json";
 
 const SUFFIX_EXAMPLE: &str = "fa proof suffix --state <retained-state-oid> [--next-state <oid|latest>] [--out <new-directory>] --json";
+const ACCESS_PACKAGE_EXAMPLE: &str = "fa proof access-log --certificate C:<retained-access-log-digest> [--state <oid|latest>] [--out <new-file>] --json";
 
 pub(crate) fn fixed_hex<const N: usize>(text: &str, what: &str) -> Result<[u8; N], Fail> {
     if text.len() != N * 2 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -59,6 +60,7 @@ pub(crate) fn proof_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         "--out",
         "--document",
         "--role",
+        "--certificate",
     ] {
         if args.flag_all(flag).len() > 1 {
             return Err(usage(format!("proof takes only one {flag}"), EXAMPLE));
@@ -74,7 +76,8 @@ pub(crate) fn proof_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         return Err(usage("proof takes --with-record only once", EXAMPLE));
     }
     let applicable: &[&str] = match kind {
-        "signed-checkpoint" | "checkpoint" | "state" | "prefix" | "access-log" => &[],
+        "signed-checkpoint" | "checkpoint" | "state" | "prefix" => &[],
+        "access-log" => &["--certificate"],
         "inclusion" => &["--entry"],
         "consistency" | "suffix" => &["--next-state"],
         "balance" => &["--account", "--unit", "--as-of"],
@@ -90,6 +93,7 @@ pub(crate) fn proof_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         "--document",
         "--role",
         "--chunk",
+        "--certificate",
     ] {
         if args.flag(flag).is_some() && !applicable.contains(&flag) {
             return Err(usage(
@@ -104,6 +108,18 @@ pub(crate) fn proof_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "fa proof prefix --with-record --out <new-file> --json",
         ));
     }
+    let access_certificate = args
+        .flag("--certificate")
+        .map(|value| {
+            let digest = value.strip_prefix("C:").ok_or_else(|| {
+                usage(
+                    "--certificate names a retained access-log certificate",
+                    ACCESS_PACKAGE_EXAMPLE,
+                )
+            })?;
+            fixed_hex::<32>(digest, "--certificate C:<digest>")
+        })
+        .transpose()?;
     let state = match args.flag("--state") {
         None | Some("latest") => None,
         Some(text) => Some(Oid(fixed_hex(text, "--state")?)),
@@ -352,7 +368,7 @@ pub(crate) fn proof_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         _ => return Err(usage("unknown proof kind", EXAMPLE)),
     };
-    let artifact = book.export_proof(
+    let mut artifact = book.export_proof(
         principal,
         &capability,
         ProofRequest {
@@ -360,6 +376,28 @@ pub(crate) fn proof_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             kind: proof_kind,
         },
     )??;
+    if let Some(digest) = access_certificate {
+        let retained = book.read_report_artifact(principal, &capability, &digest)??;
+        let certificate = retained.canonical_bytes()?;
+        let report = fa::AccessLogCertificate::decode(&certificate)?.report()?;
+        let state = &artifact.checkpoint.state;
+        if report.book_id != state.book_id
+            || state.branch_id != fa_model::Id128::TRUNK
+            || report.known_at > state.through_seq
+            || state
+                .access_after
+                .is_none_or(|after| report.request.since < after)
+        {
+            return Err(fa_journal::Refusal::new(
+                fa::certificate::code::CERTIFICATE_INVALID,
+                fa_journal::exit::VERIFICATION,
+                "the signed checkpoint does not cover this retained access-log certificate",
+                "plan §9.7 / §13.3 (signed access coverage and exact recorded interval)",
+                "select a same-book trunk checkpoint that covers the full interval after access coverage begins",
+            ).into());
+        }
+        artifact.bytes = package_access_log(&artifact.bytes, &certificate)?;
+    }
     // Hex doubles wire size. Keep room for the JSON response envelope and
     // checkpoint metadata; file exports retain the full 64 MiB binary limit.
     let max_inline = crate::verbs::registry()
@@ -484,6 +522,9 @@ pub(crate) fn proof_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .as_ref()
             .map_or_else(String::new, |bytes| format!("\nProof bytes (hex): {bytes}")),
     );
+    if access_certificate.is_some() {
+        human.push_str("\nThe file includes the retained access-log certificate. Pass its independently retained digest with `fa-verify access-log --expect-certificate <64-hex>`.");
+    }
     if proof_kind == ProofKind::PrefixWithRecords {
         human.push_str("\nIncludes EVERY checkpoint entry payload, not an account-filtered extract. No posted-balance or migration-visibility claim is made.");
     }
@@ -536,6 +577,27 @@ pub(crate) fn proof_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         &human,
     );
     Ok(())
+}
+
+fn package_access_log(proof: &[u8], certificate: &[u8]) -> Result<Vec<u8>, Fail> {
+    // This producer format is decoded independently by fa-verify.
+    const FORMAT: &[u8] = b"fa:access-log-package:v1";
+    let size = 12 + FORMAT.len() + proof.len() + certificate.len();
+    if size > fa::proof::MAX_PROOF_BYTES {
+        return Err(fa_journal::Refusal::new(
+            fa::proof::code::PROOF_EXPORT_LIMIT,
+            fa_journal::exit::USAGE,
+            "the proof and retained certificate exceed the 64 MiB package limit",
+            "plan §13.3 (bounded portable evidence)",
+            "export the access-log proof and certificate separately",
+        )
+        .into());
+    }
+    let mut writer = fa_model::Writer::with_capacity(size);
+    writer.bytes(FORMAT).bytes(proof).bytes(certificate);
+    writer
+        .finish()
+        .map_err(|error| Fail::Internal(format!("access-log package encoding: {error}")))
 }
 
 /// `fa proof suffix` (plan §13.2): the complete record-bearing suffix from

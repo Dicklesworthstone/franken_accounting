@@ -1129,6 +1129,52 @@ fn retained_access_certificate_checks_every_row_against_the_signed_prefix() {
 }
 
 #[test]
+fn packaged_access_log_checks_both_artifacts_and_complete_framing() {
+    use fa_verify::access_log::{PACKAGED_ACCESS_LOG_FORMAT, verify_packaged_access_log};
+
+    let proof = portable_fixture();
+    let expected = expected_source();
+    let keys = [trusted_key()];
+    let (certificate, digest) = retained_certificate(usize::MAX);
+    let pack = |certificate: &[u8]| {
+        let mut writer = Writer::default();
+        writer
+            .bytes(PACKAGED_ACCESS_LOG_FORMAT)
+            .bytes(&proof)
+            .bytes(certificate);
+        writer.buf
+    };
+    let check = |package: &[u8], pin: &[u8; 32]| {
+        verify_packaged_access_log(package, &keys, &request(), &expected, pin)
+    };
+    let valid = pack(&certificate);
+    assert_eq!(check(&valid, &digest).unwrap(), verify(request()).unwrap());
+
+    let (omitted, omitted_digest) = retained_certificate(3);
+    let incomplete = pack(&omitted);
+    assert_eq!(
+        check(&incomplete, &digest).unwrap_err().predicate,
+        "access.certificate_pin"
+    );
+    assert_eq!(
+        check(&incomplete, &omitted_digest).unwrap_err().predicate,
+        "access.certificate_rows"
+    );
+    assert_eq!(
+        check(&valid[..valid.len() - 1], &digest)
+            .unwrap_err()
+            .predicate,
+        "access.package"
+    );
+    let mut trailing = valid;
+    trailing.push(0);
+    assert_eq!(
+        check(&trailing, &digest).unwrap_err().predicate,
+        "access.package"
+    );
+}
+
+#[test]
 fn portable_cli_verifies_retained_access_output_with_both_recipient_pins() {
     use std::fs;
     use std::process::Command;

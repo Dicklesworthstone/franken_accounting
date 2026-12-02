@@ -777,10 +777,10 @@ example = "fa checkpoint create --grant witness --book ./books/myco --json"
 
 [[verb]]
 name = "proof"
-summary = "Export a recorded checkpoint, its full AccumulatorState, a self-contained access-log proof or a portable accounting proof for independent fa-verify verification."
+summary = "Export a recorded checkpoint or proof for independent fa-verify verification. With proof access-log --certificate C:<digest>, include the retained access-log certificate in the same file. The recipient supplies --expect-certificate with their independent digest."
 writes = false
 subcommands = ["signed-checkpoint", "checkpoint", "state", "inclusion", "consistency", "suffix", "prefix", "access-log", "balance", "evidence-disclosure"]
-flags = ["--state", "--next-state", "--entry", "--document", "--role", "--chunk", "--account", "--unit", "--as-of", "--out", "--grant"]
+flags = ["--state", "--next-state", "--entry", "--document", "--role", "--chunk", "--account", "--unit", "--as-of", "--certificate", "--out", "--grant"]
 switches = ["--with-record"]
 events = ["proof_exported", "proof_suffix_exported", "evidence_disclosure_exported"]
 exits = [0, 2, 3, 4, 5, 7, 8]
@@ -5244,7 +5244,7 @@ verb = "proof"
 subcommands = ["signed-checkpoint", "checkpoint", "state", "inclusion", "consistency", "suffix", "prefix", "access-log", "balance", "evidence-disclosure"]
 selector = "kind"
 positionals = []
-flags = ["--state", "--next-state", "--entry", "--document", "--role", "--chunk", "--account", "--unit", "--as-of"]
+flags = ["--state", "--next-state", "--entry", "--document", "--role", "--chunk", "--account", "--unit", "--as-of", "--certificate"]
 switches = ["--with-record"]
 required = []
 dont = ["The launch capability must include read and produce. Per-call grants, book selection and output paths are forbidden. Proofs, checkpoints and full states are returned as complete hex.", "For access-log exports, the complete inline proof contains state, signed checkpoint and every prefix payload. The recipient must independently select book, branch and recording interval for fa-verify access-log, with an optional reader ID and exact signed-checkpoint OID pin. This proves recorded attempts, not delivery. Separate state exports remain available; authenticate state_oid against the signed checkpoint because a raw checkpoint does not bind coverage boundaries.", "Judge proofs against the signed checkpoint (kind signed-checkpoint) with fa-verify --key <checkpoint_public_key>, or establish trust in the raw checkpoint independently and pass --unsigned-checkpoint; the proof never authenticates its own anchor. Complete-prefix and balance formats disclose every journal envelope and require whole-book read authority.", "A balance proof checks posted debits and credits for one account/unit from inception through an optional inclusive as_of date. It is not a financial-statement, FX, signatures or document-receipt proof."]

@@ -5,8 +5,9 @@ use super::{
 };
 use crate::access_log::{
     ACCESS_LOG_PROOF_FORMAT, AccessLogExpectation, AccessLogRequest, MAX_ACCESS_TRUSTED_KEYS,
-    SCOPE_ACCESS_LOG, VerifiedAccessLog, verify_access_log, verify_access_log_certificate_output,
-    verify_access_log_expected, verify_access_log_proof,
+    PACKAGED_ACCESS_LOG_FORMAT, SCOPE_ACCESS_LOG, VerifiedAccessLog, verify_access_log,
+    verify_access_log_certificate_output, verify_access_log_expected, verify_access_log_proof,
+    verify_packaged_access_log,
 };
 
 pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
@@ -14,7 +15,7 @@ pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
     // retain their original grammar; a portable proof requires source identity.
     let path = subject(
         args,
-        "a portable access-log proof or native v2 complete-prefix file",
+        "a portable access-log proof, package or native v2 complete-prefix file",
     )?;
     let components = match (args.one("--state"), args.one("--checkpoint")) {
         (Some(state), Some(checkpoint)) => Some((state, checkpoint)),
@@ -26,19 +27,19 @@ pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
             ));
         }
     };
-    let certificate = match (args.one("--certificate"), args.one("--expect-certificate")) {
-        (Some(path), Some(digest)) if components.is_none() => Some((
-            path,
-            identity_hex(digest, "access-log --expect-certificate")?,
-        )),
-        (None, None) => None,
-        _ => {
-            return Err(usage(
-                "access-log certificate verification requires both the file and its independent digest",
-                "use a portable proof with --certificate <file> --expect-certificate <64 hex>",
-            ));
-        }
-    };
+    let certificate_path = args.one("--certificate");
+    let certificate_digest = args
+        .one("--expect-certificate")
+        .map(|digest| identity_hex(digest, "access-log --expect-certificate"))
+        .transpose()?;
+    if (certificate_path.is_some() && certificate_digest.is_none())
+        || (components.is_some() && certificate_digest.is_some())
+    {
+        return Err(usage(
+            "access-log certificate verification requires portable input and an independent digest",
+            "pass --expect-certificate <64 hex>; use --certificate <file> only for a separate certificate",
+        ));
+    }
     let expected = match (
         args.one("--book"),
         args.one("--branch"),
@@ -102,11 +103,12 @@ pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
         principal,
     };
     let input = load(read, path, args.hex)?;
+    let format = crate::codec::Reader::new(&input)
+        .bytes(64, "proof.format")
+        .ok();
+    let packaged = format == Some(PACKAGED_ACCESS_LOG_FORMAT);
     let result = if let Some((state_path, checkpoint_path)) = components {
-        if crate::codec::Reader::new(&input)
-            .bytes(64, "proof.format")
-            .is_ok_and(|format| format == ACCESS_LOG_PROOF_FORMAT)
-        {
+        if packaged || format == Some(ACCESS_LOG_PROOF_FORMAT) {
             return Err(usage(
                 "a portable access-log proof already contains its state and signed checkpoint",
                 "omit --state and --checkpoint; supply your expected --book and --branch",
@@ -127,8 +129,17 @@ pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
                 "supply --book and --branch as 32 hex digits",
             )
         })?;
-        match certificate {
-            Some((path, digest)) => verify_access_log_certificate_output(
+        match (packaged, certificate_path, certificate_digest) {
+            (true, None, Some(digest)) => {
+                verify_packaged_access_log(&input, &keys, &request, expected, &digest)
+            }
+            (true, _, _) => {
+                return Err(usage(
+                    "the access-log package already contains its retained certificate and requires an independent digest",
+                    "pass --expect-certificate <64 hex> and omit --certificate",
+                ));
+            }
+            (false, Some(path), Some(digest)) => verify_access_log_certificate_output(
                 &input,
                 &keys,
                 &request,
@@ -136,13 +147,19 @@ pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
                 &load(read, path, args.hex)?,
                 &digest,
             ),
-            None => verify_access_log_proof(&input, &keys, &request, expected),
+            (false, None, None) => verify_access_log_proof(&input, &keys, &request, expected),
+            (false, _, _) => {
+                return Err(usage(
+                    "the access-log proof has no packaged certificate",
+                    "supply --certificate <file> with --expect-certificate <64 hex>",
+                ));
+            }
         }
     };
     let check = match result {
         Ok(log) => {
             let mut check = checked(log, expected.as_ref());
-            if let Some((_, digest)) = certificate {
+            if let Some(digest) = certificate_digest {
                 check
                     .detail
                     .push(("verified_certificate_output", h(&digest)));
