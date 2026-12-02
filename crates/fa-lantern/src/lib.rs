@@ -2124,7 +2124,7 @@ mod tests {
                             key: &[u8]| {
             let unit_totals = EntryPayload::fold_unit_totals(&legs).unwrap();
             let entry = EntryPayload {
-                schema_minor: 0,
+                schema_minor: fa_model::entry::SCHEMA_MINOR,
                 book_id: book.book_id,
                 branch_id: Id128::TRUNK,
                 class,
