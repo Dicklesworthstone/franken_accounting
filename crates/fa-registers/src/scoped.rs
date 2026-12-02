@@ -785,7 +785,7 @@ mod tests {
             })
             .expect("kernel")
             .expect("periods");
-        let period = periods[0].clone();
+        let period = periods[0].code.clone();
         let head = db.frontier().unwrap();
         let beyond = CommitSeq(head.0 + 1);
 
@@ -800,8 +800,15 @@ mod tests {
             &mut work,
         )
         .expect("frontier subtree resolves");
-        let activity = scoped_period_activity(&db, None, &book, &[period.clone()], &subtree, false)
-            .expect("matching book and frontier succeed");
+        let activity = scoped_period_activity(
+            &db,
+            None,
+            &book,
+            std::slice::from_ref(&period),
+            &subtree,
+            false,
+        )
+        .expect("matching book and frontier succeed");
         assert_eq!(activity.trial_balance.known_at, head);
 
         // Negative: future known_at rejected by resolve_account_subtree_at.
@@ -819,8 +826,15 @@ mod tests {
         // Negative: cross-book subtree rejected by scoped_period_activity.
         let mut wrong_book = subtree.clone();
         wrong_book.book_id = Id128([0x99; 16]);
-        let err = scoped_period_activity(&db, None, &book, &[period.clone()], &wrong_book, false)
-            .expect_err("cross-book subtree must be rejected");
+        let err = scoped_period_activity(
+            &db,
+            None,
+            &book,
+            std::slice::from_ref(&period),
+            &wrong_book,
+            false,
+        )
+        .expect_err("cross-book subtree must be rejected");
         assert!(matches!(err, RegisterError::InvalidSelection(_)), "{err:?}");
 
         // Negative: future known_at in subtree rejected by scoped_period_activity.
