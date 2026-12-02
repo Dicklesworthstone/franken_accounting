@@ -20,6 +20,7 @@ const MAX_IR_COLS: usize = 16;
 const MAX_IR_ROWS: usize = 4096;
 const MAX_DEFINITION_NAME_BYTES: usize = 80; // "open-items:" (11) + MAX_ACCOUNT_CODE_BYTES (64) = 75
 const MAX_LINE_CODE_BYTES: usize = 129; // 64 (line code) + 1 ('_') + 64 (residual code)
+const MAX_UNIT_CODE_BYTES: usize = 72; // 64 (fa-money unit code) + 7 ("@v65535") = 71
 const MAX_CELL_BYTES: usize = 512;
 const MAX_SCALE: u8 = 38;
 
@@ -362,7 +363,10 @@ impl StatementMarkdownIr {
         let mut tables = Vec::with_capacity(table_count);
         for _ in 0..table_count {
             let unit_id = r.u32("unit_id")?;
-            let unit_code = r.str(32, "unit_code")?.to_string();
+            let unit_code = r.str(MAX_UNIT_CODE_BYTES, "unit_code")?.to_string();
+            if unit_code.trim().is_empty() {
+                return Err(r.invalid("statement markdown IR unit_code is empty"));
+            }
             let unit_scale = r.u8("unit_scale")?;
             if unit_scale > MAX_SCALE {
                 return Err(r.invalid("statement markdown IR unit_scale exceeds maximum"));
@@ -576,10 +580,10 @@ fn validate_unit_specs(
     }
     let mut map = BTreeMap::new();
     for spec in units {
-        if spec.code.trim().is_empty() || spec.code.len() > 32 {
-            return Err(StatementError::Input(
-                "unit format code must be non-empty and at most 32 bytes".into(),
-            ));
+        if spec.code.trim().is_empty() || spec.code.len() > MAX_UNIT_CODE_BYTES {
+            return Err(StatementError::Input(format!(
+                "unit format code must be non-empty and at most {MAX_UNIT_CODE_BYTES} bytes"
+            )));
         }
         if spec.scale > MAX_SCALE {
             return Err(StatementError::Input(format!(
@@ -2092,9 +2096,36 @@ mod tests {
         assert_eq!(StatementMarkdownIr::decode(&oi_bytes).unwrap(), oi_ir);
 
         // Negative control: definition_name strictly above MAX_DEFINITION_NAME_BYTES still fails decode.
-        let mut oversized_name_ir = oi_ir;
+        let mut oversized_name_ir = oi_ir.clone();
         oversized_name_ir.definition_name = "x".repeat(MAX_DEFINITION_NAME_BYTES + 1);
         let oversized_bytes = oversized_name_ir.canonical_bytes().unwrap();
         assert!(StatementMarkdownIr::decode(&oversized_bytes).is_err());
+
+        // Legal 64-byte fa-money unit codes with @v<u16> version suffixes (up to 71 bytes)
+        // must validate and round-trip through Markdown IR decode, while empty or > 72-byte
+        // unit codes fail closed.
+        let max_unit_spelling = format!("{}@v65535", "U".repeat(64));
+        assert_eq!(max_unit_spelling.len(), 71);
+        let long_unit_spec = [UnitFormatSpec {
+            unit_id: 1,
+            code: max_unit_spelling,
+            scale: 2,
+        }];
+        let long_unit_ir = render_statement_ir(&restated, &def, &long_unit_spec).unwrap();
+        let long_unit_bytes = long_unit_ir.canonical_bytes().unwrap();
+        assert_eq!(
+            StatementMarkdownIr::decode(&long_unit_bytes).unwrap(),
+            long_unit_ir
+        );
+        let oversized_unit_spec = [UnitFormatSpec {
+            unit_id: 1,
+            code: "U".repeat(MAX_UNIT_CODE_BYTES + 1),
+            scale: 2,
+        }];
+        assert!(render_statement_ir(&restated, &def, &oversized_unit_spec).is_err());
+        let mut blank_unit_ir = oi_ir;
+        blank_unit_ir.tables[0].unit_code = "   ".into();
+        let blank_unit_bytes = blank_unit_ir.canonical_bytes().unwrap();
+        assert!(StatementMarkdownIr::decode(&blank_unit_bytes).is_err());
     }
 }

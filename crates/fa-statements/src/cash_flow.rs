@@ -438,6 +438,15 @@ pub fn evaluate_cash_flow(source: &CashFlowInput) -> Result<CashFlowStatement, S
         return Err(input("duplicate unit in cash-flow input"));
     }
     let unit_set: BTreeSet<u32> = units.iter().copied().collect();
+    if let Some(&undeclared) = source
+        .net_income_by_unit
+        .keys()
+        .find(|u| !unit_set.contains(u))
+    {
+        return Err(input(format!(
+            "cash-flow net_income_by_unit names undeclared unit {undeclared}"
+        )));
+    }
 
     let sum_cash_stock =
         |balances: &[AccountBalance], which: &str| -> Result<BTreeMap<u32, i128>, StatementError> {
@@ -1056,6 +1065,15 @@ fn evaluate_equity(
         return Err(input("duplicate unit in equity roll-forward"));
     }
     let unit_set: BTreeSet<u32> = units.iter().copied().collect();
+    if let Some(&undeclared) = source
+        .net_income_by_unit
+        .keys()
+        .find(|u| !unit_set.contains(u))
+    {
+        return Err(input(format!(
+            "equity roll-forward net_income_by_unit names undeclared unit {undeclared}"
+        )));
+    }
 
     let accounts: BTreeMap<u128, &Account> = source.accounts.iter().map(|a| (a.id, a)).collect();
     if accounts.len() != source.accounts.len() {
@@ -2058,5 +2076,36 @@ mod tests {
                 "EquityRollForward::decode must refuse {name}"
             );
         }
+
+        // Undeclared unit keys in net_income_by_unit must fail closed rather than be ignored.
+        let mut cf_extra_ni = CashFlowInput {
+            book_id: Id128([0x41; 16]),
+            branch_id: Id128::TRUNK,
+            known_at: 20,
+            label: "Extra NI".into(),
+            effective_from: DateDay(10),
+            effective_through: DateDay(20),
+            accounts: test_accounts(),
+            cash_account_ids: vec![1],
+            units: vec![1],
+            opening_cash_balances: vec![],
+            closing_cash_balances: vec![],
+            net_income_by_unit: BTreeMap::from([(1, 0), (99, 500)]),
+            cash_movements: vec![],
+            indirect_adjustments: vec![],
+        };
+        assert!(matches!(
+            evaluate_cash_flow(&cf_extra_ni),
+            Err(StatementError::Input(_))
+        ));
+        cf_extra_ni.net_income_by_unit.remove(&99);
+        assert!(evaluate_cash_flow(&cf_extra_ni).is_ok());
+
+        let mut eq_extra_ni = prior_period_equity_input();
+        eq_extra_ni.net_income_by_unit.insert(99, 500);
+        assert!(matches!(
+            evaluate_equity_roll_forward(&eq_extra_ni),
+            Err(StatementError::Input(_))
+        ));
     }
 }
