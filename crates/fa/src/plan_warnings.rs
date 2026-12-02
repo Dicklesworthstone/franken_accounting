@@ -387,8 +387,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
 mod tests {
     use super::*;
     use crate::{BookKeys, Entropy};
-    use asupersync::runtime::RuntimeBuilder;
     use asupersync::Budget;
+    use asupersync::runtime::RuntimeBuilder;
     use fa_intents::PostIntent;
     use fa_journal::{AccountSpec, BookSpec, Document, PostRequest, RevocationRequest, UnitPolicy};
     use fa_model::{AccountType, EntryOrigin, Id128, Oid, account_vid};
@@ -405,14 +405,8 @@ mod tests {
 
     #[test]
     fn day_distance_handles_extreme_i32_dates_without_overflow() {
-        assert_eq!(
-            day_distance(DateDay(i32::MIN), DateDay(i32::MAX)),
-            u32::MAX
-        );
-        assert_eq!(
-            day_distance(DateDay(i32::MAX), DateDay(i32::MIN)),
-            u32::MAX
-        );
+        assert_eq!(day_distance(DateDay(i32::MIN), DateDay(i32::MAX)), u32::MAX);
+        assert_eq!(day_distance(DateDay(i32::MAX), DateDay(i32::MIN)), u32::MAX);
         assert_eq!(
             day_distance(DateDay(i32::MIN), DateDay(0)),
             i32::MIN.unsigned_abs()
@@ -559,7 +553,8 @@ mod tests {
         let warned = book.plan_warnings(&cx, &plan, &reader).unwrap();
         assert!(
             warned.warnings.iter().any(|w| {
-                w.kind == PlanWarningKind::PossibleDuplicate && w.entries == vec![posted.entry]
+                w.kind == PlanWarningKind::PossibleDuplicate
+                    && w.entries == [posted.entry_ref().vid]
             }),
             "current whole-book read detects duplicate entry: {warned:?}"
         );

@@ -145,6 +145,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 })
             };
             let base = unit(spec.base_unit)?;
+            let base_unit_code = base.spelling();
             let mut codes: BTreeMap<VId, String> = BTreeMap::new();
             let mut accounts = Vec::new();
             // A historical export must not load or decode today's chart
@@ -197,7 +198,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                         account_code,
                         side: leg.side,
                         amount: leg.amount,
-                        unit_code: leg_unit.code.clone(),
+                        unit_code: leg_unit.spelling(),
                         unit_scale: leg_unit.scale,
                         dimensions: leg
                             .dimension_set
@@ -238,17 +239,16 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 });
             }
             // The trial balance the exported legs fold to, per account and
-            // unit, in exact checked arithmetic. Flat unit codes cannot carry
-            // two distinct versioned UnitIds simultaneously without mixing
-            // scales or silently merging balances, so refuse any collision.
+            // versioned unit, in exact checked arithmetic. A code collision
+            // still fails closed instead of adding unlike mantissas.
             let assertions = fold_format_assertions(
                 &entries,
                 effective_through,
-                (&base.code, spec.base_unit, base.scale),
+                (&base_unit_code, spec.base_unit, base.scale),
             )?;
             FormatJournal::new(
                 &spec.name,
-                &base.code,
+                &base_unit_code,
                 base.scale,
                 effective_through,
                 seq.0,
@@ -356,12 +356,9 @@ mod tests {
         let usd_v1 = fa_money::UnitId(99);
 
         // Positive control: single unit version folds exact assertions.
-        let ok = fold_format_assertions(
-            &[sample_entry(usd_v0, 2, 10_000)],
-            day,
-            ("USD", usd_v0, 2),
-        )
-        .expect("single unit version folds cleanly");
+        let ok =
+            fold_format_assertions(&[sample_entry(usd_v0, 2, 10_000)], day, ("USD", usd_v0, 2))
+                .expect("single unit version folds cleanly");
         assert_eq!(ok.len(), 2);
         assert_eq!(ok[0].amount, Amount::new(usd_v0, 10_000));
         assert_eq!(ok[0].unit_scale, 2);

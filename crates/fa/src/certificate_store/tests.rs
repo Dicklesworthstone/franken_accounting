@@ -630,12 +630,13 @@ fn scoped_certificate_store_rejects_uncommitted_prefix_and_backdated_records() {
         .certificate;
     assert!(cert_ahead.known_at > CommitSeq(head.0 + 1));
 
+    let cx = h.cx();
     let refused_retain = h
         .runtime
         .block_on(retain_scoped_period_activity(
             &mut h.book.db,
-            &h.cx(),
-            h.book.context(),
+            &cx,
+            &h.book.context,
             &cert_ahead,
             head,
         ))

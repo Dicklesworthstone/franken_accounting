@@ -798,6 +798,18 @@ fn build_statement_cash_flow(
         });
     }
 
+    // The retained income statement covers the book. This cash-flow input
+    // carries exactly the earnings for the selected native cash units.
+    let net_income_by_unit = source
+        .units()
+        .iter()
+        .map(|&unit| {
+            earnings
+                .get(&unit)
+                .map(|&net_income| (unit, net_income))
+                .ok_or_else(|| invalid("native income omits a selected unit"))
+        })
+        .collect::<Result<_, _>>()?;
     let cf_input = CashFlowInput {
         book_id: source.book_id(),
         branch_id: source.branch_id(),
@@ -810,7 +822,7 @@ fn build_statement_cash_flow(
         units: source.units().to_vec(),
         opening_cash_balances,
         closing_cash_balances,
-        net_income_by_unit: earnings.clone(),
+        net_income_by_unit,
         cash_movements,
         indirect_adjustments,
     };
