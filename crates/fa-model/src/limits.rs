@@ -108,7 +108,9 @@ pub const MAX_CASH_FLOW_POLICY_PLAN_BYTES: usize =
 pub const MAX_CONSOLIDATION_NCI_ATTRIBUTION_CELLS: usize = 2_000_000;
 /// Bounded immutable close graph; its control and task projections must also
 /// satisfy the substrate's independent transaction and row limits.
-pub const MAX_CLOSE_RUN_TASKS: usize = 16;
+/// Task count and encoded bytes are independent: large identifiers or dense
+/// dependencies can exhaust the unchanged inline graph envelope first.
+pub const MAX_CLOSE_RUN_TASKS: usize = 128;
 pub const MAX_CLOSE_RUN_TEXT_BYTES: usize = 128;
 pub const MAX_CLOSE_RUN_BYTES: usize = 12 * 1024;
 

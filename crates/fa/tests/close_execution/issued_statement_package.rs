@@ -319,18 +319,23 @@ fn complete_package_refuses_old_versions_mixed_columns_and_basis_without_publica
 #[test]
 fn complete_package_refuses_over_bound_definition_inventory_without_omitting_a_layout() {
     let mut f = Fixture::new(215);
-    for n in 0..14 {
+    let maximum = fa_model::limits::MAX_CLOSE_RUN_TASKS;
+    for n in 0..maximum - 2 {
         activate(
             &mut f,
-            &format!("company-{n:02}"),
+            &format!("company-{n:03}"),
             1,
             DateDay::from_ymd(2026, 1, 1).unwrap(),
         );
     }
     let before = f.book.head().unwrap();
     let refusal = start(&mut f, "over-bound").unwrap().unwrap_err();
-    assert!(refusal.message.contains("max_close_run_tasks=16"));
-    assert!(refusal.message.contains("17 tasks"));
+    assert!(
+        refusal
+            .message
+            .contains(&format!("max_close_run_tasks={maximum}"))
+    );
+    assert!(refusal.message.contains(&format!("{} tasks", maximum + 1)));
     assert_eq!(f.book.head().unwrap(), before);
     assert!(
         f.book

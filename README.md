@@ -1084,9 +1084,14 @@ Period tasks use the ordinary period law. Open-to-Closed requires no separate
 approver in the current registry; Closed-to-Locked requires an independent
 approval of the exact returned `proposal_digest`. Supply that approval with
 `--approval <vid>` when executing its unchanged plan. A run supports at most
-16 tasks and at most one terminal period transition, which must depend on
-every other declared task. Agent readers can inspect readiness through the
-registered `fa_close_status` MCP tool.
+128 tasks and 12 KiB of canonical graph bytes. These bounds apply independently:
+long task IDs, retained draft bindings and dense dependency lists consume the
+byte budget and can reduce the number of tasks that fit. Both limits refuse
+the complete declaration before it is published. The optional statement
+questions in a combined rehearsal retain their separate limit of 16.
+At most one terminal period transition is allowed, and it must depend on every
+other declared task. Agent readers can inspect readiness through the registered
+`fa_close_status` MCP tool.
 
 Year-end runs can also declare a native verification task before their final
 transition:

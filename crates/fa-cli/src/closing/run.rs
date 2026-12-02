@@ -127,6 +127,17 @@ fn checklist(text: &str) -> Result<CloseChecklist, Fail> {
     let rows = value
         .as_arr()
         .ok_or_else(|| usage("--tasks is a JSON array of task objects", EXAMPLE))?;
+    if rows.is_empty() || rows.len() > fa_model::limits::MAX_CLOSE_RUN_TASKS {
+        return Err(usage(
+            format!(
+                "a close graph needs 1..={} tasks (max_close_run_tasks={}); received {}",
+                fa_model::limits::MAX_CLOSE_RUN_TASKS,
+                fa_model::limits::MAX_CLOSE_RUN_TASKS,
+                rows.len(),
+            ),
+            "supply a nonempty task array within the registered count and canonical byte bounds; split larger checklists into separately named reviewed runs",
+        ));
+    }
     let mut tasks = Vec::with_capacity(rows.len());
     for row in rows {
         let Json::Obj(fields) = row else {
@@ -1012,6 +1023,33 @@ mod tests {
         match checklist(text)? {
             CloseChecklist::Explicit(tasks) => Ok(tasks),
             _ => panic!("expected explicit tasks"),
+        }
+    }
+
+    #[test]
+    fn explicit_close_checklists_accept_128_tasks_and_refuse_more_before_resolution() {
+        let input = |count| {
+            let tasks: Vec<_> = (0..count)
+                .map(|index| {
+                    format!(
+                        r#"{{"id":"t{index:03}","require_current_statement_issuance":{}}}"#,
+                        index + 1,
+                    )
+                })
+                .collect();
+            format!("[{}]", tasks.join(","))
+        };
+        for count in [127, 128] {
+            let tasks = task_definition(&input(count))
+                .unwrap_or_else(|_| panic!("valid {count}-task checklist"));
+            assert_eq!(tasks.len(), count);
+        }
+        for count in [0, 129] {
+            let Err(Fail::Usage(refusal)) = task_definition(&input(count)) else {
+                panic!("invalid {count}-task checklist must fail before source resolution");
+            };
+            assert!(refusal.message.contains("max_close_run_tasks=128"));
+            assert!(refusal.message.contains(&format!("received {count}")));
         }
     }
 

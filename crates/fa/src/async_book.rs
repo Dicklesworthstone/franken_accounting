@@ -1964,9 +1964,12 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             return Ok(Err(refusal));
         }
         if tasks.is_empty() || tasks.len() > fa_model::limits::MAX_CLOSE_RUN_TASKS {
-            return Ok(Err(crate::draft_review::invalid(
-                "a close graph needs a bounded nonempty task list",
-            )));
+            return Ok(Err(crate::draft_review::invalid(format!(
+                "a close graph needs 1..={} tasks (max_close_run_tasks={}); received {}",
+                fa_model::limits::MAX_CLOSE_RUN_TASKS,
+                fa_model::limits::MAX_CLOSE_RUN_TASKS,
+                tasks.len(),
+            ))));
         }
         let mut definition = fa_journal::CloseRunDefinition {
             name: name.into(),
@@ -2057,9 +2060,12 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         if definition.tasks.is_empty()
             || definition.tasks.len() > fa_model::limits::MAX_CLOSE_RUN_TASKS
         {
-            return Ok(Err(crate::draft_review::invalid(
-                "a close graph needs a bounded nonempty task list",
-            )));
+            return Ok(Err(crate::draft_review::invalid(format!(
+                "a close graph needs 1..={} tasks (max_close_run_tasks={}); received {}",
+                fa_model::limits::MAX_CLOSE_RUN_TASKS,
+                fa_model::limits::MAX_CLOSE_RUN_TASKS,
+                definition.tasks.len(),
+            ))));
         }
         for task in &definition.tasks {
             if let fa_journal::CloseTaskAction::RequireCurrentStatementIssuance { ordinal } =

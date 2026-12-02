@@ -204,9 +204,12 @@ value = 2000000
 
 # The canonical immutable close graph. Encoded Entry and native transaction
 # bounds apply independently to the graph and its completion publications.
+# 128 compact checkpoints fit the existing inline envelope. Long task IDs,
+# draft review bindings and dependency edges also consume its 12 KiB budget;
+# reaching that independent ceiling refuses the complete graph before writes.
 [[limit]]
 name = "max_close_run_tasks"
-value = 16
+value = 128
 [[limit]]
 name = "max_close_run_text_bytes"
 value = 128

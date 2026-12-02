@@ -281,7 +281,7 @@ fn close_run_resumes_after_directory_reopen_without_duplicate_effects() {
 }
 
 #[test]
-fn selected_close_review_survives_reopen_and_requires_an_explicit_fresh_resume() {
+fn large_reviewed_close_run_survives_reopen_and_requires_an_explicit_fresh_resume() {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -296,13 +296,18 @@ fn selected_close_review_survives_reopen_and_requires_an_explicit_fresh_resume()
     let mut f = Fixture::at(seed, Some(&directory));
     let first = f.review("first-reviewed", PLANNER, 100);
     let second = f.review("second-reviewed", PLANNER, 250);
-    f.start(
-        "reviewed",
-        vec![
-            task("first", &[], first),
-            task("second", &["first"], second),
-        ],
-    );
+    let mut tasks = vec![
+        task("first", &[], first),
+        task("second", &["first"], second),
+    ];
+    let mut previous = "second".to_string();
+    for index in 2..20 {
+        let id = format!("step-{index:02}");
+        let action = f.review(&format!("reviewed-{index:02}"), PLANNER, 50);
+        tasks.push(task(&id, &[&previous], action));
+        previous = id;
+    }
+    f.start("reviewed", tasks);
     let original = f
         .book
         .certify_close_run_rehearsal(CLOSER, &producer, "reviewed")
@@ -356,6 +361,7 @@ fn selected_close_review_survives_reopen_and_requires_an_explicit_fresh_resume()
     assert!(!first.already_recorded);
     assert_eq!(f.book.head().unwrap().0, retained_at.0 + 1);
     assert_eq!(first.run.reviews.len(), 1);
+    assert_eq!(first.run.tasks.len(), 20);
     let selection = &first.run.reviews[0];
     assert_eq!(selection.certificate, *original.certificate.digest());
     assert_eq!(
@@ -469,9 +475,26 @@ fn selected_close_review_survives_reopen_and_requires_an_explicit_fresh_resume()
         .unwrap();
     assert!(finished.run.complete);
     assert!(finished.stop.is_none());
-    assert_eq!(finished.completed.len(), 1);
+    assert_eq!(finished.completed.len(), 19);
     assert_eq!(finished.completed[0].task, "second");
-    assert_eq!(book.head().unwrap().0, retained_at.0 + 1);
+    assert_eq!(finished.completed[18].task, "step-19");
+    assert_eq!(book.head().unwrap().0, retained_at.0 + 19);
+    for (index, completed) in finished.completed.iter().enumerate() {
+        assert!(!completed.already_recorded);
+        assert_eq!(
+            completed.receipt.recorded_at.0,
+            retained_at.0 + u64::try_from(index).unwrap() + 1,
+            "each real promotion and its completion receipt publish together"
+        );
+        assert_eq!(
+            finished.run.tasks[index + 1].completion.as_ref(),
+            Some(&completed.receipt)
+        );
+        assert_eq!(
+            finished.run.tasks[index + 1].rehearsal,
+            Some(*fresh.certificate.digest())
+        );
+    }
     assert_eq!(
         finished
             .run
@@ -525,6 +548,12 @@ fn selected_close_review_survives_reopen_and_requires_an_explicit_fresh_resume()
         original_bytes,
         "durable selection must not rewrite the historical v1 review"
     );
+    assert_eq!(
+        book.replay_close_run_rehearsal(CLOSER, &producer, &fresh.certificate)
+            .unwrap()
+            .unwrap(),
+        fresh.report
+    );
     let original_retry = book
         .execute_reviewed_close_task(
             "reviewed",
@@ -538,6 +567,23 @@ fn selected_close_review_survives_reopen_and_requires_an_explicit_fresh_resume()
         .unwrap()
         .unwrap();
     assert_eq!(original_retry.receipt, first.receipt);
+    let final_retry = book
+        .execute_reviewed_close_task(
+            "reviewed",
+            "step-19",
+            closer(),
+            "Retry last receipt after restart",
+            &fresh.certificate,
+            None,
+            Vec::new(),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(final_retry.already_recorded);
+    assert_eq!(final_retry.receipt, finished.completed[18].receipt);
+    let balance = book.trial_balance_at(&[PERIOD.to_string()], None).unwrap();
+    let expense = balance.rows.iter().find(|row| row.code == "6000").unwrap();
+    assert_eq!((expense.debits, expense.credits), (1_250, 0));
     assert_eq!(book.head().unwrap(), final_head);
 }
 

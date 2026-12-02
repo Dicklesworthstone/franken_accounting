@@ -75,6 +75,130 @@ fn task<'a>(view: &'a Json, id: &str) -> &'a Json {
 }
 
 #[test]
+fn expanded_close_graph_publishes_128_tasks_and_refuses_invalid_graphs_atomically() {
+    let f = Fixture::new(false);
+    let definition = |count: usize, id_bytes: usize, first_dependency: Option<&str>| {
+        let ids: Vec<_> = (0..count)
+            .map(|index| format!("t{index:03}{}", "x".repeat(id_bytes - 4)))
+            .collect();
+        let tasks: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                let dependency = if index == 0 {
+                    first_dependency.map(str::to_string)
+                } else {
+                    Some(ids[index - 1].clone())
+                };
+                let dependencies = dependency
+                    .map(|dependency| format!("[\"{dependency}\"]"))
+                    .unwrap_or_else(|| "[]".to_string());
+                let action = if index + 1 == count {
+                    r#""transition":"close""#.to_string()
+                } else {
+                    format!(r#""verify_bank_reconciliation":"D:{:064x}""#, index + 1)
+                };
+                format!(r#"{{"id":"{id}","depends_on":{dependencies},{action}}}"#)
+            })
+            .collect();
+        format!("[{}]", tasks.join(","))
+    };
+    let before = head(&f.book);
+    for (name, source, expected) in [
+        (
+            "too-many",
+            definition(129, 4, None),
+            "max_close_run_tasks=128",
+        ),
+        (
+            "too-large",
+            definition(128, 128, None),
+            "max_close_run_bytes=12288",
+        ),
+        (
+            "cyclic",
+            definition(128, 4, Some("t127")),
+            "close_run.cycle",
+        ),
+        (
+            "missing",
+            definition(128, 4, Some("absent")),
+            "close_run.unknown_dependency",
+        ),
+    ] {
+        let path = write(&f.dir, &format!("{name}.json"), &source);
+        let (code, refusal) = run(
+            &f.book,
+            &[
+                "close",
+                "start",
+                "--run",
+                "expanded",
+                "--period",
+                PERIOD,
+                "--tasks",
+                &path,
+                "--as",
+                CONTROLLER,
+                "--grant",
+                "reconcile",
+            ],
+        );
+        assert_eq!(code, 2, "{name}: {}", refusal.render());
+        assert!(
+            refusal.render().contains(expected),
+            "{name}: {}",
+            refusal.render()
+        );
+        assert_eq!(
+            head(&f.book),
+            before,
+            "{name}: no partial graph or opening entry"
+        );
+    }
+
+    // Declaring future reconciliation checkpoints is supported. No task may
+    // claim completion until its exact manifest has native reconciliation.
+    let path = write(&f.dir, "expanded.json", &definition(128, 4, None));
+    let args = [
+        "close",
+        "start",
+        "--run",
+        "expanded",
+        "--period",
+        PERIOD,
+        "--tasks",
+        &path,
+        "--as",
+        CONTROLLER,
+        "--grant",
+        "reconcile",
+    ];
+    let opened = ok(&f.book, &args);
+    let view = get(&opened, "run");
+    let tasks = get(view, "tasks").as_arr().unwrap();
+    assert_eq!(tasks.len(), 128);
+    assert_eq!(get(view, "complete"), &Json::Bool(false));
+    for (index, task) in tasks.iter().enumerate() {
+        assert_eq!(get(task, "ready"), &Json::Bool(index == 0));
+        assert_eq!(get(task, "completion"), &Json::Null);
+    }
+    assert_eq!(head(&f.book), before + 1);
+    assert_eq!(
+        &status(&f, "expanded"),
+        view,
+        "status survives a fresh process"
+    );
+    let retry = ok(&f.book, &args);
+    assert_eq!(get(&retry, "run"), view);
+    assert_eq!(
+        head(&f.book),
+        before + 1,
+        "exact declaration retry adds nothing"
+    );
+}
+
+#[test]
 fn close_start_resolves_an_inline_statement_package_against_the_book() {
     let f = Fixture::new(false);
     let (code, refusal) = run(
