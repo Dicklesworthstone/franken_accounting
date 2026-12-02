@@ -1445,7 +1445,7 @@ mod tests {
                 "FY2026-P03",
                 fa_time::PeriodTransition::Open,
                 PRINCIPAL,
-                0,
+                1,
                 b"open-p03",
                 seal("open p03", 15),
                 &cap,

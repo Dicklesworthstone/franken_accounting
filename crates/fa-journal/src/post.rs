@@ -6642,7 +6642,7 @@ mod tests {
                 "FY2026-P03",
                 PeriodTransition::Open,
                 PREPARER,
-                0,
+                1,
                 b"open-p03",
                 seal("open p03", 5),
                 &cap,

@@ -313,14 +313,7 @@ fn reach_coordinates(
         return Err(out_of_scope("branch", value));
     }
     reach_recorded(cap, r.observes)?;
-    if let Some(held) = cap.periods() {
-        let Some(codes) = r.periods else {
-            return Err(out_of_scope("periods", "every period of the book".into()));
-        };
-        if let Some(code) = codes.iter().find(|c| !held.contains(**c)) {
-            return Err(out_of_scope("periods", format!("period `{code}`")));
-        }
-    }
+    reach_periods(cap, r.periods)?;
     if let Some(bound) = cap.effective_bound() {
         match r.through {
             None => {
@@ -382,6 +375,21 @@ pub fn reach_recorded(cap: &Capability, observes: Observes) -> Result<(), Denial
         )),
         Observes::At(_) => Ok(()),
     }
+}
+
+/// Check explicitly selected period codes before resolving the report's data.
+/// The caller still has to admit the operation and its remaining reach caveats.
+pub fn reach_periods(cap: &Capability, periods: Option<&[impl AsRef<str>]>) -> Result<(), Denial> {
+    let Some(held) = cap.periods() else {
+        return Ok(());
+    };
+    let Some(codes) = periods else {
+        return Err(out_of_scope("periods", "every period of the book".into()));
+    };
+    if let Some(code) = codes.iter().map(AsRef::as_ref).find(|c| !held.contains(*c)) {
+        return Err(out_of_scope("periods", format!("period `{code}`")));
+    }
+    Ok(())
 }
 
 /// Admit a read before any storage observation: the capability belongs to

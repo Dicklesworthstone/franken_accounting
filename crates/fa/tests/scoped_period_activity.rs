@@ -986,6 +986,21 @@ fn scoped_period_activity_folds_visible_legs_without_disclosing_full_entry() {
         .unwrap()
         .unwrap_err();
     assert_eq!(p04_read_err.code, "FA-REF-011");
+
+    let head = h.book.head(&h.cx()).unwrap();
+    let period_refusal = h
+        .book
+        .scoped_period_activity(
+            &h.cx(),
+            VId(48),
+            &p04_cap,
+            &periods,
+            Some(CommitSeq(head.0 + 1)),
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(period_refusal.code, "FA-REF-011");
+    assert!(period_refusal.message.contains("`periods`"));
     let earlier_pin_cap = h.issue_subtree_token(
         VId(49),
         Profile::Human,
@@ -1002,19 +1017,24 @@ fn scoped_period_activity_folds_visible_legs_without_disclosing_full_entry() {
         .unwrap_err();
     assert_eq!(earlier_read_err.code, "FA-REF-011");
 
-    // A pinned caller must be refused before replay validates the report or
-    // resolves its chart at an excluded frontier.
+    // Explicit recorded and period caveats refuse before replay validates the
+    // report or resolves its chart.
     let head_before_replays = h.book.head(&h.cx()).unwrap();
     let mut damaged_output = certified.certificate.clone();
     damaged_output.output_digest[0] ^= 0xFF;
-    for certificate in [&certified.certificate, &damaged_output] {
-        let refused = h
-            .book
-            .replay_scoped_period_activity(&h.cx(), VId(49), &earlier_pin_cap, certificate, None)
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(refused.code, "FA-REF-011");
-        assert!(refused.message.contains("`known_at`"));
+    for (actor, token, caveat) in [
+        (VId(49), &earlier_pin_cap, "`known_at`"),
+        (VId(48), &p04_cap, "`periods`"),
+    ] {
+        for certificate in [&certified.certificate, &damaged_output] {
+            let refused = h
+                .book
+                .replay_scoped_period_activity(&h.cx(), actor, token, certificate, None)
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(refused.code, "FA-REF-011");
+            assert!(refused.message.contains(caveat));
+        }
     }
     assert_eq!(h.book.head(&h.cx()).unwrap(), head_before_replays);
 }

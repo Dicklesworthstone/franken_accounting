@@ -446,7 +446,7 @@ fn reconcile_unchanged_at_survives_document_custody_transfer_and_rejects_tamperi
             "FY2026-P03",
             fa_time::PeriodTransition::Open,
             PREPARER,
-            0,
+            1,
             b"open-p03",
             seal("open p03", 13),
             &cap_prep,
