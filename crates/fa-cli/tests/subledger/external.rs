@@ -382,6 +382,16 @@ fn external_feed_dimensions_preserve_canonical_bytes_and_gross_cells() {
     ]));
     assert_eq!(prepared.get("detail_rows"), Some(&Json::Int(5)));
     assert_eq!(prepared.get("summary_legs"), Some(&Json::Int(4)));
+    assert_eq!(
+        prepared.get("encoded_bytes"),
+        Some(&Json::Int(i128::from(
+            std::fs::metadata(&path).unwrap().len()
+        )))
+    );
+    assert_eq!(
+        prepared.get("max_encoded_bytes"),
+        Some(&Json::Int(fa::MAX_EXTERNAL_DETAIL_BYTES as i128))
+    );
     let reordered = input
         .replace(
             r#""project":"P-7","cost_center":"OPS""#,
@@ -462,6 +472,56 @@ fn external_feed_dimensions_preserve_canonical_bytes_and_gross_cells() {
     f.ok(&args);
     assert_eq!(f.head(), at, "retry and dimensional reads add no entries");
     f.ok(&["verify", "registers", "--period", "FY2026-P03"]);
+}
+
+#[test]
+fn feed_preflight_measures_the_canonical_byte_bound_before_creating_output() {
+    let f = Fixture::new();
+    let source = |count: usize| {
+        let rows = (1..=count)
+            .map(|i| {
+                let (side, account) = if i % 2 == 1 {
+                    ("debit", "6000")
+                } else {
+                    ("credit", "2000")
+                };
+                format!(r#"{{"source_digest":"{i:064x}","account":"{account}","side":"{side}","amount":"1.00 USD"}}"#)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        f.file("sizing.json", &format!(r#"{{"feed":"daily","batch_key":"march","effective_date":"2026-03-15","rows":[{rows}]}}"#))
+    };
+    let before = f.head();
+    let measured = |count| {
+        let prepared = data(&f.ok(&["subledger", "detail", "--input", &source(count)]));
+        i128::try_from(text(&prepared, "bytes").len() / 2).unwrap()
+    };
+    // Each canonical row in this fixture has the same width. Measure two
+    // valid populations to predict the oversize result independently.
+    let small = measured(64);
+    let medium = measured(96);
+    let expected = medium + (medium - small);
+    let out = f.dir.join("oversized.bin");
+    let (exit, output) = f.run(&[
+        "subledger",
+        "detail",
+        "--input",
+        &source(128),
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(exit, 3, "{output}");
+    let refused = data(&output);
+    let refusal = refused.get("refusal").unwrap();
+    assert_eq!(text(refusal, "code"), "FA-REF-192");
+    let locus = refusal.get("where").unwrap();
+    assert_eq!(locus.get("encoded_bytes"), Some(&Json::Int(expected)));
+    assert_eq!(
+        locus.get("max_encoded_bytes"),
+        Some(&Json::Int(fa::MAX_EXTERNAL_DETAIL_BYTES as i128))
+    );
+    assert!(!out.exists());
+    assert_eq!(f.head(), before);
 }
 
 #[test]

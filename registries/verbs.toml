@@ -7522,7 +7522,7 @@ fields = ["account:hex", "unit_id:int", "dimension_set:[batch_plan_dimension]", 
 name = "external_subledger_detail"
 book = true
 doc = "Canonical source detail to retain as a Workpaper with MIME application/vnd.franken.subledger-detail.v1 and independently review. Nothing is posted or retained by this preparation command. Source digests are opaque caller assertions; summary sides are grouped without netting."
-fields = ["feed:string", "batch_key:string", "effective_date:date", "document_oid:hex", "doc_commit:hex", "kind:string", "mime:string", "detail_rows:int", "summary_legs:int", "bytes:hex", "file:string?"]
+fields = ["feed:string", "batch_key:string", "effective_date:date", "document_oid:hex", "doc_commit:hex", "kind:string", "mime:string", "detail_rows:int", "summary_legs:int", "encoded_bytes:int", "max_encoded_bytes:int", "bytes:hex", "file:string?"]
 
 [[event]]
 name = "external_subledger_reconciled"

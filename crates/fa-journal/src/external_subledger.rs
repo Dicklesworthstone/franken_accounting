@@ -104,6 +104,17 @@ fn corrupt(message: impl core::fmt::Display) -> KernelError {
     KernelError::Corrupt(format!("external subledger feed: {message}"))
 }
 
+fn check_detail_size(encoded_bytes: usize) -> Result<(), Refusal> {
+    if encoded_bytes > MAX_EXTERNAL_DETAIL_BYTES {
+        return Err(invalid(format!(
+            "detail is {encoded_bytes} bytes and exceeds the {MAX_EXTERNAL_DETAIL_BYTES}-byte posting bound; split the source into separately identified complete batches"
+        ))
+        .at("encoded_bytes", encoded_bytes)
+        .at("max_encoded_bytes", MAX_EXTERNAL_DETAIL_BYTES));
+    }
+    Ok(())
+}
+
 impl ExternalSubledgerBatch {
     fn validate(&self) -> Result<(), Refusal> {
         if !identifier(&self.feed, 64) || !identifier(&self.batch_key, 128) {
@@ -161,18 +172,12 @@ impl ExternalSubledgerBatch {
                     });
             });
         let bytes = w.finish().map_err(invalid)?;
-        if bytes.len() > MAX_EXTERNAL_DETAIL_BYTES {
-            return Err(invalid(
-                "detail exceeds the 8192-byte posting bound; split the source into separately identified complete batches",
-            ));
-        }
+        check_detail_size(bytes.len())?;
         Ok(bytes)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, Refusal> {
-        if bytes.len() > MAX_EXTERNAL_DETAIL_BYTES {
-            return Err(invalid("detail exceeds the 8192-byte posting bound"));
-        }
+        check_detail_size(bytes.len())?;
         let mut r = Reader::new(bytes);
         if r.fixed::<{ FORMAT.len() }>("external-detail.format")
             .map_err(invalid)?
