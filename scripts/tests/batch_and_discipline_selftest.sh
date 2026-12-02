@@ -59,9 +59,10 @@ manifest="${CHECK_STEP_MANIFEST:-/dev/null}"
 mkdir -p "$log_dir"
 printf 'fake check log\n' > "$log_dir/fake.log"
 digest="$(sha256sum "$log_dir/fake.log" | awk '{print $1}')"
+now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 if [ "${FAKE_CHECK_FORCE_UNRUN:-0}" = "1" ]; then
-  printf '{"step":"fake","status":"UNRUN","tree_hash":"%s","toolchain":"%s","worker":"local","started":"2026-10-20T00:00:00Z","finished":"2026-10-20T00:00:01Z","duration_secs":1,"log_digest":"%s"}\n' \
-    "$tree_hash" "$toolchain" "$digest" > "$manifest"
+  printf '{"step":"fake","status":"UNRUN","tree_hash":"%s","toolchain":"%s","worker":"local","started":"%s","finished":"%s","duration_secs":0,"log_digest":"%s"}\n' \
+    "$tree_hash" "$toolchain" "$now" "$now" "$digest" > "$manifest"
   printf 'UNRUN fake — offloader busy\n'
   printf 'FAIL fake — offloader busy\n'
   printf 'check.sh: 0 passed, 0 failed, 1 unrun\n'
@@ -70,8 +71,8 @@ if [ "${FAKE_CHECK_FORCE_UNRUN:-0}" = "1" ]; then
   exit 2
 fi
 if [ -e RED ]; then
-  printf '{"step":"fake","status":"FAIL","tree_hash":"%s","toolchain":"%s","worker":"local","started":"2026-10-20T00:00:00Z","finished":"2026-10-20T00:00:01Z","duration_secs":1,"log_digest":"%s"}\n' \
-    "$tree_hash" "$toolchain" "$digest" > "$manifest"
+  printf '{"step":"fake","status":"FAIL","tree_hash":"%s","toolchain":"%s","worker":"local","started":"%s","finished":"%s","duration_secs":0,"log_digest":"%s"}\n' \
+    "$tree_hash" "$toolchain" "$now" "$now" "$digest" > "$manifest"
   printf 'RED fake gate: RED is present\n'
   printf 'FAIL fake gate: RED is present\n'
   printf 'check.sh: 0 passed, 1 failed, 0 unrun\n'
@@ -79,8 +80,8 @@ if [ -e RED ]; then
   printf 'QUALITY GATE RED\n' >&2
   exit 7
 fi
-printf '{"step":"fake","status":"PASS","tree_hash":"%s","toolchain":"%s","worker":"local","started":"2026-10-20T00:00:00Z","finished":"2026-10-20T00:00:01Z","duration_secs":1,"log_digest":"%s"}\n' \
-  "$tree_hash" "$toolchain" "$digest" > "$manifest"
+printf '{"step":"fake","status":"PASS","tree_hash":"%s","toolchain":"%s","worker":"local","started":"%s","finished":"%s","duration_secs":0,"log_digest":"%s"}\n' \
+  "$tree_hash" "$toolchain" "$now" "$now" "$digest" > "$manifest"
 printf 'PASS fake gate\n'
 printf 'check.sh: 1 passed, 0 failed, 0 unrun\n'
 printf 'ALL GATES GREEN\n'
@@ -107,14 +108,20 @@ git commit -q -m "feat: unverified commit (fa-c1)"
 unv_sha="$(git rev-parse HEAD)"
 unv_tree="$(git rev-parse 'HEAD^{tree}')"
 if git push -q origin main 2>"$base/push.err"; then
-  fail "2: pre-push hook allowed push to main without verdict note"
+  fail "2: pre-push hook allowed push to main without tier0 note"
+fi
+grep -Fq "has no tier0 PASS note under refs/notes/fa-tier0 for its exact tree" "$base/push.err" \
+  || fail "2: pre-push hook did not print actionable tier0 refusal message"
+# Pushing to refs/heads/train/* is always allowed without a note
+git push -q origin HEAD:refs/heads/train/fa-c1-AgentA
+# Adding only a tier0 PASS note still refuses under --strict without a green verdict note
+git notes --ref=fa-tier0 add -f -m "$(printf 'tier0 v1\nverdict=pass\ntree=%s\n' "$unv_tree")" "$unv_sha"
+if git push -q origin main 2>"$base/push.err"; then
+  fail "2: strict pre-push hook allowed push to main without verdict note"
 fi
 grep -Fq "has no green verdict note for its exact tree" "$base/push.err" \
   || fail "2: pre-push hook did not print actionable refusal message"
-# Pushing to refs/heads/train/* is always allowed without a note
-git push -q origin HEAD:refs/heads/train/fa-c1-AgentA
-# Adding a tier0 PASS note and green verdict note for the exact tree allows pushing to main
-git notes --ref=fa-tier0 add -f -m "$(printf 'tier0 v1\nverdict=pass\ntree=%s\n' "$unv_tree")" "$unv_sha"
+# Adding a green verdict note for the exact tree allows pushing to main
 git notes --ref=verdicts add -f -m "$(printf 'verdict=pass\ntree=%s\n' "$unv_tree")" "$unv_sha"
 git push -q origin main
 # Remove the train ref we just used so queue is clean for batch tests
