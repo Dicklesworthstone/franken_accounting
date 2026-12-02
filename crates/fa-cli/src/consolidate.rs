@@ -470,6 +470,32 @@ fn render_consolidation_view(
         Json::Null
     };
     let intercompany_pairs = native_intercompany_presentation(book, native, &mut human)?;
+    let ownership_bindings = native.map_or(Json::Null, |report| {
+        Json::Arr(
+            report
+                .ownership
+                .iter()
+                .map(|binding| {
+                    human.push(format!(
+                        "  investment binding: {} -> {} ({} bps) uses {}",
+                        binding.parent,
+                        binding.subsidiary,
+                        binding.ownership_bps,
+                        binding.investment_account,
+                    ));
+                    obj(vec![
+                        ("parent", s(&binding.parent)),
+                        ("subsidiary", s(&binding.subsidiary)),
+                        (
+                            "ownership_bps",
+                            Json::Int(i128::from(binding.ownership_bps)),
+                        ),
+                        ("investment_account", s(&binding.investment_account)),
+                    ])
+                })
+                .collect(),
+        )
+    });
     fields.extend([
         ("multi_book", Json::Bool(native.is_some())),
         (
@@ -479,6 +505,7 @@ fn render_consolidation_view(
         ("member_sources", member_sources),
         ("member_translations", member_translations),
         ("intercompany_pairs", intercompany_pairs),
+        ("ownership_bindings", ownership_bindings),
     ]);
     out.event_with_certificate("consolidation_run", fields, &human.join("\n"), certificate);
     Ok(())

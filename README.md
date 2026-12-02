@@ -2541,8 +2541,9 @@ must share `functional_unit == book.base_unit` (plan §0.4 decision 1, `fa-viui`
 genesis (`create_book` / `fa book create --entity`) and schema evolution
 (`create_legal_entity`) refuse a mismatched entity functional currency with
 `FA-REF-003` (exit 3), whose fix keeps that entity in its own book
-(`fa book create --base-unit <its unit>`); consolidation across books is not
-available yet (fa-76hy).
+(`fa book create --base-unit <its unit>`). Native member-book consolidation
+is available through `fa consolidate --input`, including current-rate
+translation with retained Rate documents and CTA (see below).
 
 **FrankenSymPy assessment (2026-10-10, corrected after the owner's clarification).**
 The owner's own Rust projects — Franken-named or not — are eligible dependencies,
@@ -3049,12 +3050,58 @@ leaves nothing behind. Summary trial balances, functional-currency views,
 scenario branches, statement diffs and traces are not rendered yet. Over MCP,
 `render: md` returns the Markdown inline; file formats are host-only.
 
-This slice covers one book and native units. Company layouts, presentation
-rounding, cash flow and the equity roll-forward are described above; FX
-translation remains separate work. `fa consolidate` consolidates one multi-entity book's
-legal entities (plan §12.3); consolidation across books, with translation and
-CTA, is not available yet (fa-76hy). A certificate establishes replay
-and arithmetic over the journal; it does not establish GAAP conformity.
+Document rendering covers one book and native units. Company layouts,
+presentation rounding, cash flow and the equity roll-forward are described
+above. A certificate establishes replay and arithmetic over the journal;
+it does not establish GAAP conformity.
+
+### Native member-book consolidation
+
+`fa consolidate` reads a multi-entity book, or independently pinned native
+member books through a strict JSON manifest:
+
+```bash
+fa consolidate --period FY2026-P03 --input members.json \
+  --as-known-at <group-sequence> --book ./books/group --json
+```
+
+Each `members` row selects a group `entity`, a source `book` directory,
+`period`, positive numeric `known_at`, positive `mapping_version`, and an
+`accounts` object mapping local codes to group codes. Member sequences are
+independent; the group chart, account roles and period-end `OWNS` edges come
+from the selected group prefix. All gross member activity must be mapped.
+
+A parent with separate investment accounts for its subsidiaries supplies a
+top-level `ownership` array, for example this addition to the manifest:
+
+```json
+"ownership": [
+  {"parent": "P", "subsidiary": "S", "investment_account": "1500"},
+  {"parent": "P", "subsidiary": "T", "investment_account": "1600"}
+]
+```
+
+These account codes select group Asset leaves with the historical
+`investment_in_subsidiary` role. An explicit array must cover every active
+in-group ownership edge exactly once; percentages come from the journal.
+Several subsidiaries can select one pooled parent investment account, whose
+balance must reconcile to their combined controlling capital. Omission keeps
+the existing unambiguous account inference. Resolved `ownership_bindings`
+appear in human and robot output and contribute to the input/run commitments.
+Ownership chains use the same shared elimination and NCI engine.
+
+Foreign-functional members name retained closing, average and historical
+Rate OIDs in `translation`; the report includes current-rate translations,
+retained earnings and a CTA roll-forward before NCI allocation. An optional
+chronological `history` array replays prior group periods to derive opening
+carries. Each historical manifest can select its own `ownership` bindings
+against its pinned group prefix. No manifest accepts asserted rates, opening
+balances or ownership percentages.
+
+This host CLI review leaves the books unchanged. It currently refuses
+`--certify`, adjustment-layer members and group top-side postings; the native
+run commitment is not a portable report certificate or posting authority.
+Member paths cannot be opened through daemon or launch-bound requests.
 
 ### Statement issuance
 

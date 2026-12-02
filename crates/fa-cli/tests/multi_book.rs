@@ -74,40 +74,55 @@ struct Fixture {
     group: PathBuf,
     parent: PathBuf,
     subsidiary: PathBuf,
+    sibling: PathBuf,
+    has_sibling: bool,
     parent_evidence: String,
     subsidiary_evidence: String,
     group_at: u64,
     parent_at: u64,
     subsidiary_at: u64,
+    sibling_at: u64,
 }
 
 impl Fixture {
     fn new() -> Self {
+        Self::create(false)
+    }
+
+    fn with_sibling() -> Self {
+        Self::create(true)
+    }
+
+    fn create(has_sibling: bool) -> Self {
         let dir = temporary();
         let mut f = Self {
             group: dir.join("group"),
             parent: dir.join("parent"),
             subsidiary: dir.join("subsidiary"),
+            sibling: dir.join("sibling"),
+            has_sibling,
             dir,
             parent_evidence: String::new(),
             subsidiary_evidence: String::new(),
             group_at: 0,
             parent_at: 0,
             subsidiary_at: 0,
+            sibling_at: 0,
         };
-        f.ok(
-            &f.group,
-            &[
-                "book",
-                "create",
-                "--name",
-                "Group",
-                "--entity",
-                "P:Parent",
-                "--entity",
-                "S:Subsidiary",
-            ],
-        );
+        let mut group_args = vec![
+            "book",
+            "create",
+            "--name",
+            "Group",
+            "--entity",
+            "P:Parent",
+            "--entity",
+            "S:Subsidiary",
+        ];
+        if has_sibling {
+            group_args.extend(["--entity", "T:Second subsidiary"]);
+        }
+        f.ok(&f.group, &group_args);
         f.ok(
             &f.parent,
             &[
@@ -148,7 +163,18 @@ impl Fixture {
             ),
         ];
         for (book, name, chart) in charts {
-            let path = f.file(name, chart);
+            let mut chart = json::parse(chart).unwrap();
+            if has_sibling && (book == &f.group || book == &f.parent) {
+                let additional = if book == &f.group {
+                    r#"{"code":"1600","name":"Second investment","type":"Asset","unit":"USD","roles":["investment_in_subsidiary"]}"#
+                } else {
+                    r#"{"code":"P160","name":"Second parent investment","type":"Asset","unit":"USD"}"#
+                };
+                let mut accounts = rows(&chart, "accounts").to_vec();
+                accounts.push(json::parse(additional).unwrap());
+                set(&mut chart, "accounts", Json::Arr(accounts));
+            }
+            let path = f.file(name, &chart.render());
             f.ok(book, &["chart", "import", &path]);
             f.ok(book, &["period", "create", "--fiscal-year", "2026"]);
             f.ok(book, &["period", "open", "FY2026-P03"]);
@@ -204,6 +230,70 @@ impl Fixture {
                 "8000/10000",
             ],
         );
+        if has_sibling {
+            f.ok(
+                &f.sibling,
+                &[
+                    "book",
+                    "create",
+                    "--name",
+                    "Second subsidiary source",
+                    "--entity",
+                    "LOCAL-T:Second local subsidiary",
+                ],
+            );
+            let chart = f.file(
+                "sibling-chart.json",
+                r#"{"accounts":[{"code":"T100","name":"Second cash","type":"Asset","unit":"USD"},{"code":"T300","name":"Second capital","type":"Equity","unit":"USD"},{"code":"T400","name":"Second revenue","type":"Revenue","unit":"USD"},{"code":"T500","name":"Second expense","type":"Expense","unit":"USD"}]}"#,
+            );
+            f.ok(&f.sibling, &["chart", "import", &chart]);
+            f.ok(&f.sibling, &["period", "create", "--fiscal-year", "2026"]);
+            f.ok(&f.sibling, &["period", "open", "FY2026-P03"]);
+            let evidence = f.evidence(&f.sibling, "sibling-evidence.txt");
+            f.post(
+                &f.sibling,
+                "LOCAL-T",
+                &evidence,
+                "sibling-capital",
+                &[("debit", "T100", "200.00"), ("credit", "T300", "200.00")],
+            );
+            f.post(
+                &f.sibling,
+                "LOCAL-T",
+                &evidence,
+                "sibling-trade",
+                &[
+                    ("debit", "T100", "20.00"),
+                    ("debit", "T500", "10.00"),
+                    ("credit", "T400", "30.00"),
+                ],
+            );
+            f.post(
+                &f.parent,
+                "LOCAL-P",
+                &f.parent_evidence,
+                "parent-second-investment",
+                &[("debit", "P160", "150.00"), ("credit", "P100", "150.00")],
+            );
+            f.ok(
+                &f.group,
+                &[
+                    "party",
+                    "relate",
+                    "P",
+                    "T",
+                    "--kind",
+                    "owns",
+                    "--basis",
+                    "equity_voting",
+                    "--valid-from",
+                    "2026-01-01",
+                    "--pct",
+                    "7500/10000",
+                ],
+            );
+            f.sibling_at = f.head(&f.sibling);
+        }
         f.group_at = f.head(&f.group);
         f.parent_at = f.head(&f.parent);
         f.subsidiary_at = f.head(&f.subsidiary);
@@ -294,10 +384,22 @@ impl Fixture {
     }
 
     fn manifest(&self) -> Json {
-        json::parse(&format!(
+        let mut manifest = json::parse(&format!(
             r#"{{"members":[{{"entity":"P","book":"parent","period":"FY2026-P03","known_at":{},"mapping_version":1,"accounts":{{"P100":"1000","P150":"1500","P300":"3000"}}}},{{"entity":"S","book":"subsidiary","period":"FY2026-P03","known_at":{},"mapping_version":7,"accounts":{{"S100":"1000","S300":"3000","S400":"4000","S500":"5000"}}}}]}}"#,
             self.parent_at, self.subsidiary_at,
-        )).unwrap()
+        )).unwrap();
+        if self.has_sibling {
+            let mut mapping = member(&mut manifest, 0).get("accounts").unwrap().clone();
+            set(&mut mapping, "P160", Json::Str("1600".into()));
+            set(member(&mut manifest, 0), "accounts", mapping);
+            let mut members = rows(&manifest, "members").to_vec();
+            members.push(json::parse(&format!(
+                r#"{{"entity":"T","book":"sibling","period":"FY2026-P03","known_at":{},"mapping_version":3,"accounts":{{"T100":"1000","T300":"3000","T400":"4000","T500":"5000"}}}}"#,
+                self.sibling_at,
+            )).unwrap());
+            set(&mut manifest, "members", Json::Arr(members));
+        }
+        manifest
     }
 
     fn consolidate(&self, name: &str, manifest: &Json) -> (i32, String) {
@@ -318,11 +420,15 @@ impl Fixture {
 }
 
 fn assert_group(report: &Json, assets: &str, nci: &str, income: &str) {
+    assert_group_size(report, 2, assets, nci, income);
+}
+
+fn assert_group_size(report: &Json, member_count: usize, assets: &str, nci: &str, income: &str) {
     assert_eq!(report.get("multi_book"), Some(&Json::Bool(true)));
     assert_eq!(report.get("functional"), Some(&Json::Bool(true)));
     assert_eq!(text(report, "base_unit"), "USD");
-    assert_eq!(rows(report, "members").len(), 2);
-    assert_eq!(rows(report, "member_sources").len(), 2);
+    assert_eq!(rows(report, "members").len(), member_count);
+    assert_eq!(rows(report, "member_sources").len(), member_count);
     assert_eq!(text(report, "input_digest").len(), 64);
     assert_eq!(text(report, "run_digest").len(), 64);
     assert_eq!(
@@ -532,4 +638,122 @@ fn native_multi_book_cli_denies_bound_and_daemon_host_paths_before_input() {
     );
     drop(book);
     assert_eq!(f.head(&f.group), f.group_at);
+}
+
+#[test]
+fn native_multi_book_cli_assigns_distinct_investments_to_siblings_and_replays_the_group_prefix() {
+    let mut f = Fixture::with_sibling();
+    let mut input = f.manifest();
+    let (exit, output) = f.consolidate("ambiguous-investments.json", &input);
+    assert_eq!(exit, 3, "{output}");
+    assert!(
+        output.contains("several investment_in_subsidiary accounts"),
+        "{output}"
+    );
+    let ownership = json::parse(
+        r#"[{"parent":"P","subsidiary":"S","investment_account":"1500"},{"parent":"P","subsidiary":"T","investment_account":"1600"}]"#,
+    ).unwrap();
+    set(&mut input, "ownership", ownership.clone());
+    let (exit, output) = f.consolidate("selected-investments.json", &input);
+    assert_eq!(exit, 0, "{output}");
+    let report = data(&output);
+    assert_group_size(&report, 3, "1230.00 USD", "167.00 USD", "63.00 USD");
+    assert_eq!(rows(&report, "ownership_bindings").len(), 2);
+    for (binding, subsidiary, account, bps) in [
+        (&rows(&report, "ownership_bindings")[0], "S", "1500", 8_000),
+        (&rows(&report, "ownership_bindings")[1], "T", "1600", 7_500),
+    ] {
+        assert_eq!(text(binding, "parent"), "P");
+        assert_eq!(text(binding, "subsidiary"), subsidiary);
+        assert_eq!(text(binding, "investment_account"), account);
+        assert_eq!(binding.get("ownership_bps"), Some(&Json::Int(bps)));
+    }
+    let mut permuted = input.clone();
+    let Json::Arr(mut bindings) = ownership else {
+        panic!("ownership array")
+    };
+    bindings.reverse();
+    set(&mut permuted, "ownership", Json::Arr(bindings));
+    let mut members = rows(&permuted, "members").to_vec();
+    members.reverse();
+    set(&mut permuted, "members", Json::Arr(members));
+    let (exit, output) = f.consolidate("permuted-investments.json", &permuted);
+    assert_eq!(exit, 0, "{output}");
+    assert_eq!(data(&output), report);
+    assert_eq!(f.head(&f.group), f.group_at);
+    assert_eq!(f.head(&f.parent), f.parent_at);
+    assert_eq!(f.head(&f.subsidiary), f.subsidiary_at);
+    assert_eq!(f.head(&f.sibling), f.sibling_at);
+
+    f.ok(
+        &f.group,
+        &[
+            "chart",
+            "role",
+            "1600",
+            "investment_in_subsidiary",
+            "--remove",
+        ],
+    );
+    let changed_group = f.head(&f.group);
+    assert!(changed_group > f.group_at);
+    let (exit, output) = f.consolidate("historical-investments.json", &input);
+    assert_eq!(exit, 0, "{output}");
+    assert_eq!(
+        data(&output),
+        report,
+        "historical ownership resolves historical roles"
+    );
+    f.group_at = changed_group;
+    let (exit, output) = f.consolidate("missing-current-role.json", &input);
+    assert_eq!(exit, 3, "{output}");
+    assert!(output.contains("investment_in_subsidiary role"), "{output}");
+    assert_eq!(f.head(&f.group), changed_group);
+}
+
+#[test]
+fn native_multi_book_cli_requires_exact_historical_ownership_without_asserted_stakes() {
+    let f = Fixture::with_sibling();
+    let lease_name = registry().unwrap().daemon.lease.clone();
+    let sources = [&f.parent, &f.subsidiary, &f.sibling];
+    let lease_notes: Vec<_> = sources
+        .iter()
+        .map(|book| std::fs::read(book.join(&lease_name)).unwrap())
+        .collect();
+    for malformed in [
+        "null",
+        r#""automatic""#,
+        r#"[{"parent":"P","subsidiary":"S"}]"#,
+        r#"[{"parent":1,"subsidiary":"S","investment_account":"1500"}]"#,
+        r#"[{"parent":" P","subsidiary":"S","investment_account":"1500"}]"#,
+        r#"[{"parent":"P","subsidiary":"S","investment_account":"1500","ownership_bps":10000}]"#,
+        r#"[{"parent":"P","subsidiary":"S","investment_account":"1500"},{"parent":"P","subsidiary":"S","investment_account":"1600"}]"#,
+    ] {
+        let mut input = f.manifest();
+        set(&mut input, "ownership", json::parse(malformed).unwrap());
+        let (exit, output) = f.consolidate("malformed-ownership.json", &input);
+        assert_eq!(exit, 2, "{malformed}: {output}");
+        for (book, note) in sources.iter().zip(&lease_notes) {
+            assert_eq!(std::fs::read(book.join(&lease_name)).unwrap(), *note);
+        }
+    }
+    for unsupported in [
+        "[]",
+        r#"[{"parent":"P","subsidiary":"S","investment_account":"1500"}]"#,
+        r#"[{"parent":"P","subsidiary":"S","investment_account":"1500"},{"parent":"S","subsidiary":"T","investment_account":"1600"}]"#,
+        r#"[{"parent":"P","subsidiary":"S","investment_account":"1500"},{"parent":"Missing","subsidiary":"T","investment_account":"1600"}]"#,
+        r#"[{"parent":"P","subsidiary":"S","investment_account":"Missing"},{"parent":"P","subsidiary":"T","investment_account":"1600"}]"#,
+        r#"[{"parent":"P","subsidiary":"S","investment_account":"1000"},{"parent":"P","subsidiary":"T","investment_account":"1600"}]"#,
+        r#"[{"parent":"P","subsidiary":"S","investment_account":"1600"},{"parent":"P","subsidiary":"T","investment_account":"1500"}]"#,
+    ] {
+        let mut input = f.manifest();
+        set(&mut input, "ownership", json::parse(unsupported).unwrap());
+        let (exit, output) = f.consolidate("unsupported-ownership.json", &input);
+        assert_eq!(exit, 3, "{unsupported}: {output}");
+        assert!(output.contains("FA-REF-194"), "{output}");
+    }
+    assert_eq!(f.head(&f.group), f.group_at);
+    assert_eq!(f.head(&f.parent), f.parent_at);
+    assert_eq!(f.head(&f.subsidiary), f.subsidiary_at);
+    assert_eq!(f.head(&f.sibling), f.sibling_at);
 }

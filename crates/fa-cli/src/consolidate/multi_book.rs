@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 
 use fa::consolidation::native_multi_book::{
     NativeConsolidationMember, NativeConsolidationSelection, NativeCurrentRateSelection,
-    NativeIntercompanySelection, NativeMultiBookConsolidation,
+    NativeGroupSelection, NativeIntercompanySelection, NativeMultiBookConsolidation,
+    NativeOwnershipSelection,
 };
 use fa::{Book, BookKeys, Entropy};
 use fa_journal::{Refusal, exit};
@@ -25,7 +26,7 @@ use crate::cli::{
 use crate::json::Json;
 use crate::lease::{Lease, LeaseError};
 
-const HELP: &str = "fa consolidate --period FY2026-P03 --input members.json [--as-known-at <group-seq>] [--functional] --book <group-dir> --json; each member names entity, book, period, positive known_at, positive mapping_version and accounts mapping local codes to group codes; optional intercompany selects exact reciprocal entry/digest/leg and counterparty book/entry/digest/leg endpoints without supplying amounts; foreign members also name translation {cta_account, closing_rate, average_rate, historical_rates} using retained Rate OIDs; optional history contains prior {period, known_at, members} manifests in contiguous chronological order; book paths resolve against the command working directory";
+const HELP: &str = "fa consolidate --period FY2026-P03 --input members.json [--as-known-at <group-seq>] [--functional] --book <group-dir> --json; each member names entity, book, period, positive known_at, positive mapping_version and accounts mapping local codes to group codes; optional group ownership [{parent, subsidiary, investment_account}] binds every active OWNS edge to a group investment account without supplying stakes; optional intercompany selects exact reciprocal entry/digest/leg and counterparty book/entry/digest/leg endpoints without supplying amounts; foreign members also name translation {cta_account, closing_rate, average_rate, historical_rates} using retained Rate OIDs; optional history contains prior {period, known_at, members, ownership?} manifests in contiguous chronological order; book paths resolve against the command working directory";
 const MAX_MEMBERS: usize = 1024;
 const MAX_HISTORY: usize = 120;
 const MAX_HISTORICAL_RATES: usize = 65_536;
@@ -54,11 +55,13 @@ struct HistoricalPeriod {
     period: String,
     known_at: CommitSeq,
     members: Vec<MemberSpec>,
+    selection: NativeGroupSelection,
 }
 
 struct Input {
     members: Vec<MemberSpec>,
     history: Vec<HistoricalPeriod>,
+    selection: NativeGroupSelection,
 }
 
 struct MemberReader<'a> {
@@ -441,9 +444,64 @@ fn parse_members(value: &Json) -> Result<Vec<MemberSpec>, Fail> {
     Ok(specs)
 }
 
+fn group_selection(value: &Json) -> Result<NativeGroupSelection, Fail> {
+    let Some(ownership) = value.get("ownership") else {
+        return Ok(NativeGroupSelection::default());
+    };
+    let Json::Arr(bindings) = ownership else {
+        return Err(usage(
+            "group ownership must be an array of investment bindings",
+            HELP,
+        ));
+    };
+    if bindings.len() > MAX_MEMBERS {
+        return Err(usage(
+            "group ownership supports at most 1024 bindings",
+            HELP,
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    let mut ownership = Vec::with_capacity(bindings.len());
+    for binding in bindings {
+        fields(
+            binding,
+            &["parent", "subsidiary", "investment_account"],
+            "group ownership binding",
+        )?;
+        let parent = text(binding, "parent")?;
+        let subsidiary = text(binding, "subsidiary")?;
+        let investment_account = text(binding, "investment_account")?;
+        if [parent, subsidiary, investment_account]
+            .iter()
+            .any(|code| code.trim() != *code)
+        {
+            return Err(usage(
+                "ownership codes cannot contain surrounding whitespace",
+                HELP,
+            ));
+        }
+        if !seen.insert((parent, subsidiary)) {
+            return Err(usage("duplicate group ownership binding", HELP));
+        }
+        ownership.push(NativeOwnershipSelection {
+            parent: parent.to_string(),
+            subsidiary: subsidiary.to_string(),
+            investment_account: investment_account.to_string(),
+        });
+    }
+    Ok(NativeGroupSelection {
+        ownership: Some(ownership),
+    })
+}
+
 fn parse(value: &Json) -> Result<Input, Fail> {
-    fields(value, &["members", "history"], "multi-book input")?;
+    fields(
+        value,
+        &["members", "history", "ownership"],
+        "multi-book input",
+    )?;
     let members = parse_members(value)?;
+    let selection = group_selection(value)?;
     let mut history = Vec::new();
     if let Some(prior) = value.get("history") {
         let Json::Arr(prior) = prior else {
@@ -463,7 +521,7 @@ fn parse(value: &Json) -> Result<Input, Fail> {
         for prior in prior {
             fields(
                 prior,
-                &["period", "known_at", "members"],
+                &["period", "known_at", "members", "ownership"],
                 "historical group period",
             )?;
             let period = text(prior, "period")?.to_string();
@@ -485,10 +543,15 @@ fn parse(value: &Json) -> Result<Input, Fail> {
                 period,
                 known_at,
                 members: parse_members(prior)?,
+                selection: group_selection(prior)?,
             });
         }
     }
-    Ok(Input { members, history })
+    Ok(Input {
+        members,
+        history,
+        selection,
+    })
 }
 
 fn canonical(path: &Path) -> Result<PathBuf, Fail> {
@@ -643,18 +706,20 @@ fn run_period(
     specs: &[MemberSpec],
     directories: &[PathBuf],
     reader: &MemberReader<'_>,
+    selection: &NativeGroupSelection,
 ) -> Result<NativeMultiBookConsolidation, Fail> {
     let mut seen = BTreeSet::from([book.context().book_id]);
     let mut members = Vec::with_capacity(specs.len());
     for (spec, directory) in specs.iter().zip(directories) {
         members.push(source(directory, spec, reader, &mut seen)?);
     }
-    let report = book.consolidate_member_books(
+    let report = book.consolidate_member_books_selected(
         reader.principal,
         reader.capability,
         period,
         Some(known_at),
         &members,
+        selection,
     )??;
     if let Some(previous) = reader.previous {
         let next_start = previous.group.effective_through.0.checked_add(1);
@@ -737,6 +802,7 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             &prior.members,
             directories,
             &reader,
+            &prior.selection,
         )?);
     }
     let reader = MemberReader {
@@ -753,6 +819,7 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         &input.members,
         &current_directories,
         &reader,
+        &input.selection,
     )?;
     super::render_native_multi_book(&ctx.out, &book, &report)
 }

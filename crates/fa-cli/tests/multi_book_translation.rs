@@ -643,6 +643,38 @@ fn native_current_rate_cli_replays_history_for_exact_retained_earnings_and_cta()
         report,
         "fresh processes must derive identical carries from retained history",
     );
+    let ownership =
+        json::parse(r#"[{"parent":"P","subsidiary":"S","investment_account":"1500"}]"#).unwrap();
+    let mut selected = manifest(&april, std::slice::from_ref(&f.march));
+    set(&mut selected, "ownership", ownership.clone());
+    let mut prior = rows(&selected, "history")[0].clone();
+    set(&mut prior, "ownership", ownership);
+    set(&mut selected, "history", Json::Arr(vec![prior.clone()]));
+    let (exit, output) = f.consolidate("april-selected-ownership.json", &april, &selected);
+    assert_eq!(exit, 0, "{output}");
+    assert_eq!(data(&output), report);
+    assert_eq!(rows(&report, "ownership_bindings").len(), 1);
+    assert_eq!(
+        text(
+            &rows(&report, "ownership_bindings")[0],
+            "investment_account"
+        ),
+        "1500"
+    );
+    // Empty explicit lists must be checked in both periods. Silently ignoring
+    // a historical selection would reuse a carry derived from another question.
+    let mut missing_current = selected.clone();
+    set(&mut missing_current, "ownership", Json::Arr(Vec::new()));
+    let (exit, output) = f.consolidate(
+        "april-missing-current-ownership.json",
+        &april,
+        &missing_current,
+    );
+    assert_eq!(exit, 3, "{output}");
+    set(&mut prior, "ownership", Json::Arr(Vec::new()));
+    set(&mut selected, "history", Json::Arr(vec![prior]));
+    let (exit, output) = f.consolidate("april-missing-prior-ownership.json", &april, &selected);
+    assert_eq!(exit, 3, "{output}");
     assert_eq!(f.heads(), before, "history replay is also a read");
 }
 
