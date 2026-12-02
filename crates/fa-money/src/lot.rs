@@ -897,6 +897,77 @@ mod tests {
     }
 
     #[test]
+    fn resource_units_apply_only_named_within_dimension_laws() {
+        let cx = asupersync::Cx::detached_cancel_context();
+        let mut budget = crate::test_budget(&cx);
+        let reg = UnitRegistry::embedded().unwrap();
+        let laws = ConversionLaws::embedded().unwrap();
+        let id = |code| reg.lookup(code).unwrap();
+        for (from, to, law, inverse, source, expected) in [
+            (
+                "TON",
+                "KG",
+                "ShortTonsToKilograms",
+                "KilogramsToShortTons",
+                100_000_000,
+                907_184_740,
+            ),
+            (
+                "TONNE",
+                "KG",
+                "TonnesToKilograms",
+                "KilogramsToTonnes",
+                100_000_000,
+                1_000_000_000,
+            ),
+            (
+                "TON",
+                "TONNE",
+                "ShortTonsToTonnes",
+                "TonnesToShortTons",
+                100_000_000,
+                90_718_474,
+            ),
+            (
+                "YD3",
+                "M3",
+                "CubicYardsToCubicMeters",
+                "CubicMetersToCubicYards",
+                1_000_000,
+                764_554_857_984,
+            ),
+        ] {
+            let input = Amount::new(id(from), source);
+            let result =
+                convert_with_law(input, id(to), Some(law), &laws, &reg, &mut budget).unwrap();
+            assert_eq!(result, Amount::new(id(to), expected));
+            assert_eq!(
+                convert_with_law(result, id(from), Some(inverse), &laws, &reg, &mut budget)
+                    .unwrap(),
+                input
+            );
+        }
+        for unit in ["TON", "TONNE", "KG", "YD3", "M3", "MMBTU"] {
+            assert!(!reg.get(id(unit)).unwrap().allows_single_sided());
+        }
+        for credit in ["RIN", "LCFS_CREDIT"] {
+            assert!(reg.get(id(credit)).unwrap().allows_single_sided());
+        }
+        for (from, to) in [
+            ("TON", "YD3"),
+            ("M3", "TONNE"),
+            ("MMBTU", "RIN"),
+            ("RIN", "LCFS_CREDIT"),
+        ] {
+            assert!(laws.for_pair(from, to).is_empty());
+            assert!(matches!(
+                convert_with_law(Amount::new(id(from), 1), id(to), None, &laws, &reg, &mut budget),
+                Err(ConversionError::ImplicitConversionRefused { matching_laws, .. }) if matching_laws.is_empty()
+            ));
+        }
+    }
+
+    #[test]
     fn planted_negatives_over_relief_ifrs_lifo_and_implicit_unit_conversion_are_refused() {
         let candidates = vec![LotCandidate {
             entry_id: 1,

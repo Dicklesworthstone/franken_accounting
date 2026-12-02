@@ -945,7 +945,7 @@ const LEGACY_REPORT_REGISTRIES: &[(&str, &str)] = &[
         include_str!("../../../registries/rounding_laws.toml"),
     ),
     ("symbols", include_str!("../../../registries/symbols.toml")),
-    ("units", include_str!("../../../registries/units.toml")),
+    ("units", GENESIS_UNITS_SOURCE),
     ("foundations", include_str!("../../../franken-stack.lock")),
 ];
 /// Balance-explanation rendering resolves committed supersession reason codes
@@ -1005,6 +1005,42 @@ fn report_registries(selection: &ReportSelection) -> Vec<(&'static str, &'static
         ));
     }
     sources
+}
+
+// The table journaled at genesis defines the unit universe in a report. Keep
+// the exact source for books created before the resource units were appended.
+const GENESIS_UNITS_SOURCE: &str = include_str!("certificate/units_genesis.toml");
+
+fn uses_original_units(units: &fa_money::UnitRegistry) -> bool {
+    units.len() == 13
+        && units
+            .iter()
+            .eq(fa_money::UnitRegistry::with_defaults().iter())
+}
+
+fn report_registries_for_book(
+    selection: &ReportSelection,
+    units: &fa_money::UnitRegistry,
+) -> Vec<(&'static str, &'static str)> {
+    let mut sources = report_registries(selection);
+    if uses_original_units(units) {
+        for (name, source) in &mut sources {
+            if *name == "units" {
+                *source = GENESIS_UNITS_SOURCE;
+            }
+        }
+    }
+    sources
+}
+
+fn book_report_registry_digest(
+    selection: &ReportSelection,
+    units: &fa_money::UnitRegistry,
+) -> Result<[u8; 32], Refusal> {
+    canonical_closure(
+        b"fa:report-registry-closure:v2",
+        &report_registries_for_book(selection, units),
+    )
 }
 
 fn legacy_report_registries(selection: &ReportSelection) -> Vec<(&'static str, &'static str)> {
@@ -1081,6 +1117,7 @@ pub(crate) fn canonical_registry_digest(name: &str, text: &str) -> Result<[u8; 3
 /// closure commits to each read registry's canonical content, so a comment or
 /// layout edit, or an edit to a registry the report does not read, leaves the
 /// certificate and its replay unchanged (bead fa-t8gk).
+#[cfg(test)]
 fn registry_digest(selection: &ReportSelection) -> Result<[u8; 32], Refusal> {
     canonical_closure(
         b"fa:report-registry-closure:v2",
@@ -1133,8 +1170,8 @@ pub(crate) fn offline_report_registries(
             "portable report registries require a native statement, dimension-filtered trial-balance, open-item, balance-explanation, sequence-selected native trial-balance, functional trial-balance or statement, sequence-selected custom or regulatory statement, or one-book consolidation certificate",
         ));
     }
-    let sources = report_registries(&certificate.selection);
-    let current = registry_digest(&certificate.selection)?;
+    let sources = report_registries_for_book(&certificate.selection, units);
+    let current = canonical_closure(b"fa:report-registry-closure:v2", &sources)?;
     if certificate.registry_digest != current {
         return Err(registry_unavailable(
             "offline report certificate",
@@ -1145,7 +1182,7 @@ pub(crate) fn offline_report_registries(
     }
     let declared = fa_money::UnitRegistry::embedded()
         .map_err(|error| invalid(format!("embedded unit registry cannot be loaded: {error}")))?;
-    if !units.iter().eq(declared.iter()) {
+    if !units.iter().eq(declared.iter()) && !uses_original_units(units) {
         return Err(Refusal::new(
             fa_notary::code::SCOPE_UNSUPPORTED,
             exit::REFUSAL,
@@ -1231,6 +1268,9 @@ fn pre_carrying_registry_digest(selection: &ReportSelection) -> Result<[u8; 32],
     let leaves = report_registries(selection)
         .into_iter()
         .map(|(name, text)| {
+            if name == "units" {
+                return Ok((name, canonical_registry_digest(name, GENESIS_UNITS_SOURCE)?));
+            }
             if name != "fx_laws" {
                 return Ok((name, canonical_registry_digest(name, text)?));
             }
@@ -2130,7 +2170,7 @@ fn certify_selected<V: Vfs + Clone>(
         branch_id: Id128::TRUNK,
         known_at: at,
         time_selection,
-        registry_digest: match registry_digest(&selection) {
+        registry_digest: match book_report_registry_digest(&selection, &book.units) {
             Ok(closure) => closure,
             Err(refusal) => return Ok(Err(refusal)),
         },
@@ -2240,7 +2280,7 @@ pub(crate) fn replay_report<V: Vfs + Clone>(
             "native input closure omits canonical entry or migration storage at the certified prefix",
         )));
     }
-    let current = match registry_digest(&certificate.selection) {
+    let current = match book_report_registry_digest(&certificate.selection, &book.units) {
         Ok(closure) => closure,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -3979,6 +4019,29 @@ mod tests {
             selection.comparative = vec!["FY2024-P03".into()];
         }
         assert_ne!(changed.body_bytes().unwrap(), original);
+    }
+
+    #[test]
+    fn books_with_genesis_units_retain_their_original_portable_registry_closure() {
+        let units = fa_money::UnitRegistry::with_defaults();
+        let selection = ReportSelection::from(crate::StatementSelection {
+            definition: crate::StatementDefinition::embedded("balance-sheet").unwrap(),
+            periods: vec!["FY2026-P03".into()],
+            comparative: Vec::new(),
+        });
+        let mut cert = wire_fixture(selection, None);
+        cert.registry_digest = book_report_registry_digest(&cert.selection, &units).unwrap();
+        assert_ne!(
+            cert.registry_digest,
+            registry_digest(&cert.selection).unwrap()
+        );
+        let sources = offline_report_registries(&cert, &units).unwrap();
+        let expected = fa_registry::toml::parse(GENESIS_UNITS_SOURCE).unwrap();
+        assert_eq!(expected.arrays["unit"].len(), units.len());
+        assert_eq!(sources[2], ("units".into(), expected.canonical_bytes()));
+        assert!(
+            offline_report_registries(&cert, &fa_money::UnitRegistry::embedded().unwrap()).is_err()
+        );
     }
 
     #[test]

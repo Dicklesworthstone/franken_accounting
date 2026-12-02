@@ -202,34 +202,20 @@ impl Epoch {
         })
     }
 
+    #[cfg(test)]
     fn current(book_id: Id128) -> Result<Self, Refusal> {
-        Self::new(
-            book_id,
-            REPORT_REGISTRIES
-                .iter()
-                .map(|(name, text)| ((*name).into(), (*text).into()))
-                .collect(),
-        )
+        Self::from_sources(book_id, REPORT_REGISTRIES.to_vec())
     }
 
+    #[cfg(test)]
     fn for_selection(book_id: Id128, selection: &ReportSelection) -> Result<Self, Refusal> {
-        if !matches!(
-            selection,
-            ReportSelection::ExplainBalance { .. }
-                | ReportSelection::CustomStatement(_)
-                | ReportSelection::FunctionalStatement(_)
-                | ReportSelection::FunctionalTrialBalance(_)
-                | ReportSelection::FunctionalDimensionTrialBalance { .. }
-                | ReportSelection::Consolidation { .. }
-                | ReportSelection::FunctionalConsolidation { .. }
-                | ReportSelection::DeclaredConsolidation { .. }
-                | ReportSelection::DeclaredFunctionalConsolidation { .. }
-        ) {
-            return Self::current(book_id);
-        }
+        Self::from_sources(book_id, report_registries(selection))
+    }
+
+    fn from_sources(book_id: Id128, sources: Vec<(&str, &str)>) -> Result<Self, Refusal> {
         Self::new(
             book_id,
-            report_registries(selection)
+            sources
                 .into_iter()
                 .map(|(name, text)| (name.into(), text.into()))
                 .collect(),
@@ -628,7 +614,10 @@ pub(crate) fn stage<V: Vfs + Clone>(
         )?
         .and_then(|epoch| epoch.admit_for(&certificate.selection, &book.units)));
     }
-    let epoch = match Epoch::for_selection(book.book_id, &certificate.selection) {
+    let epoch = match Epoch::from_sources(
+        book.book_id,
+        report_registries_for_book(&certificate.selection, &book.units),
+    ) {
         Ok(epoch) => epoch,
         Err(refusal) => return Ok(Err(refusal)),
     };

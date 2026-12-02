@@ -2928,7 +2928,7 @@ mod tests {
 
         let conversion_laws = ConversionLaws::embedded().expect("conversion_laws.toml");
         assert_eq!(conversion_laws.implicit_conversion, "forbidden");
-        assert_eq!(conversion_laws.rows.len(), 8);
+        assert_eq!(conversion_laws.rows.len(), 16);
 
         let classes = crate::EntryClasses::embedded().expect("entry_classes.toml");
         let sup_kinds = SupersessionKinds::embedded(&classes).expect("supersession_kinds.toml");

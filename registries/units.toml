@@ -123,3 +123,71 @@ scale = 0
 kind = "count"
 rounding_default = 3
 balance_policy = "single_sided"
+
+# TON denotes a U.S. short ton (ST); TONNE is metric. Credits are statistical.
+
+[[unit]]
+id = 13
+code = "TON"
+version = 0
+scale = 8
+kind = "commodity"
+rounding_default = 3
+
+[[unit]]
+id = 14
+code = "TONNE"
+version = 0
+scale = 8
+kind = "commodity"
+rounding_default = 3
+
+[[unit]]
+id = 15
+code = "KG"
+version = 0
+scale = 6
+kind = "commodity"
+rounding_default = 3
+
+[[unit]]
+id = 16
+code = "YD3"
+version = 0
+scale = 6
+kind = "commodity"
+rounding_default = 3
+
+[[unit]]
+id = 17
+code = "M3"
+version = 0
+scale = 12
+kind = "commodity"
+rounding_default = 3
+
+[[unit]]
+id = 18
+code = "MMBTU"
+version = 0
+scale = 6
+kind = "commodity"
+rounding_default = 3
+
+[[unit]]
+id = 19
+code = "RIN"
+version = 0
+scale = 0
+kind = "count"
+rounding_default = 3
+balance_policy = "single_sided"
+
+[[unit]]
+id = 20
+code = "LCFS_CREDIT"
+version = 0
+scale = 6
+kind = "count"
+rounding_default = 3
+balance_policy = "single_sided"
