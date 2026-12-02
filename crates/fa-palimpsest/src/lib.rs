@@ -760,10 +760,52 @@ pub fn explain_lineage(
         root_vid = first_parent;
     }
 
+    // Matches the kernel's `entry_stands` law as of `as_of` (or at the full
+    // visible horizon when `as_of` is `None`): an entry stands iff no live
+    // Reversal committed at or before `as_of` targets it (a reversed reversal
+    // revives its target, which may then be reversed again by a later Reversal).
+    fn compute_node_live(
+        vid: VId,
+        as_of: Option<CommitSeq>,
+        by_vid: &BTreeMap<VId, (&Entry, CommitSeq)>,
+        reversed_by: &BTreeMap<VId, Vec<VId>>,
+        memo: &mut BTreeMap<VId, bool>,
+        visiting: &mut BTreeSet<VId>,
+    ) -> Result<bool, PalimpsestError> {
+        if let Some(&cached) = memo.get(&vid) {
+            return Ok(cached);
+        }
+        if !visiting.insert(vid) {
+            return Err(PalimpsestError::LineageCycle { vid });
+        }
+        let mut live = true;
+        if let Some(reversals) = reversed_by.get(&vid) {
+            for &rev in reversals {
+                if as_of.is_some_and(|cutoff| by_vid[&rev].1 > cutoff) {
+                    continue;
+                }
+                if compute_node_live(rev, as_of, by_vid, reversed_by, memo, visiting)? {
+                    live = false;
+                    break;
+                }
+            }
+        }
+        visiting.remove(&vid);
+        memo.insert(vid, live);
+        Ok(live)
+    }
+
+    // Sort component entries by (recorded_at, vid).
+    let mut ordered_vids: Vec<VId> = component.iter().copied().collect();
+    ordered_vids.sort_by_key(|v| (by_vid[v].1, *v));
+
     // Verify FA-INV-08.replacement-paired for every Replacement in the component:
-    // a Replacement targeting T must have a paired Reversal targeting T committed
-    // at or before the Replacement's CommitSeq.
-    for &vid in &component {
+    // each Replacement targeting T at `rep_seq` must pair 1-to-1 with a distinct
+    // Reversal targeting T committed at `rev_seq <= rep_seq` that was still live
+    // at `rep_seq` (not already neutralized by a reversal-of-reversal, and not
+    // already consumed by an earlier Replacement).
+    let mut paired_reversals: BTreeSet<VId> = BTreeSet::new();
+    for &vid in &ordered_vids {
         let (entry, rep_seq) = by_vid[&vid];
         if entry.proposal.class == EntryClass::REPLACEMENT {
             let [sup] = entry.proposal.supersession.as_slice() else {
@@ -778,49 +820,36 @@ pub fn explain_lineage(
                     target_vid: sup.target.vid,
                 });
             }
-            let has_paired_reversal = reversed_by
-                .get(&sup.target.vid)
-                .is_some_and(|revs| revs.iter().any(|rev_vid| by_vid[rev_vid].1 <= rep_seq));
-            if !has_paired_reversal {
+            let mut at_rep_memo = BTreeMap::new();
+            let mut at_rep_visiting = BTreeSet::new();
+            let mut chosen: Option<VId> = None;
+            if let Some(revs) = reversed_by.get(&sup.target.vid) {
+                for &rev_vid in revs.iter().rev() {
+                    let rev_seq = by_vid[&rev_vid].1;
+                    if rev_seq > rep_seq || paired_reversals.contains(&rev_vid) {
+                        continue;
+                    }
+                    if compute_node_live(
+                        rev_vid,
+                        Some(rep_seq),
+                        &by_vid,
+                        &reversed_by,
+                        &mut at_rep_memo,
+                        &mut at_rep_visiting,
+                    )? {
+                        chosen = Some(rev_vid);
+                        break;
+                    }
+                }
+            }
+            let Some(paired_rev) = chosen else {
                 return Err(PalimpsestError::UnpairedReplacement {
                     replacement_vid: vid,
                     target_vid: sup.target.vid,
                 });
-            }
+            };
+            paired_reversals.insert(paired_rev);
         }
-    }
-
-    // Sort component entries by (recorded_at, vid).
-    let mut ordered_vids: Vec<VId> = component.iter().copied().collect();
-    ordered_vids.sort_by_key(|v| (by_vid[v].1, *v));
-
-    // Matches the kernel's `entry_stands` law: an entry stands iff no live
-    // Reversal targets it (a reversed reversal revives its target, which may
-    // then be reversed again by a later Reversal).
-    fn compute_node_live(
-        vid: VId,
-        reversed_by: &BTreeMap<VId, Vec<VId>>,
-        memo: &mut BTreeMap<VId, bool>,
-        visiting: &mut BTreeSet<VId>,
-    ) -> Result<bool, PalimpsestError> {
-        if let Some(&cached) = memo.get(&vid) {
-            return Ok(cached);
-        }
-        if !visiting.insert(vid) {
-            return Err(PalimpsestError::LineageCycle { vid });
-        }
-        let mut live = true;
-        if let Some(reversals) = reversed_by.get(&vid) {
-            for &rev in reversals {
-                if compute_node_live(rev, reversed_by, memo, visiting)? {
-                    live = false;
-                    break;
-                }
-            }
-        }
-        visiting.remove(&vid);
-        memo.insert(vid, live);
-        Ok(live)
     }
 
     let mut live_memo: BTreeMap<VId, bool> = BTreeMap::new();
@@ -831,7 +860,14 @@ pub fn explain_lineage(
 
     for vid in ordered_vids {
         let (entry, recorded_at) = by_vid[&vid];
-        let live = compute_node_live(vid, &reversed_by, &mut live_memo, &mut live_visiting)?;
+        let live = compute_node_live(
+            vid,
+            None,
+            &by_vid,
+            &reversed_by,
+            &mut live_memo,
+            &mut live_visiting,
+        )?;
         let supersedes = entry
             .proposal
             .supersession
@@ -907,7 +943,14 @@ pub fn explain_lineage(
         });
     }
 
-    let root_live = compute_node_live(root_vid, &reversed_by, &mut live_memo, &mut live_visiting)?;
+    let root_live = compute_node_live(
+        root_vid,
+        None,
+        &by_vid,
+        &reversed_by,
+        &mut live_memo,
+        &mut live_visiting,
+    )?;
     // Walk every replacement reachable from `root_vid` (including chains where
     // a Replacement was reversed and replaced again, or where the root was
     // revived and replaced a second time) and report the latest live one.
@@ -922,7 +965,14 @@ pub fn explain_lineage(
         if !chain_seen.insert(rep_vid) {
             continue;
         }
-        if compute_node_live(rep_vid, &reversed_by, &mut live_memo, &mut live_visiting)? {
+        if compute_node_live(
+            rep_vid,
+            None,
+            &by_vid,
+            &reversed_by,
+            &mut live_memo,
+            &mut live_visiting,
+        )? {
             live_replacements.push(rep_vid);
         }
         if let Some(next_reps) = replaced_by_map.get(&rep_vid) {
@@ -1772,5 +1822,110 @@ mod tests {
             assert_eq!(net.get(&VId(6200)), Some(&100));
             assert_eq!(net.get(&VId(1000)), Some(&-100));
         }
+    }
+
+    #[test]
+    fn lineage_refuses_second_replacement_reusing_a_consumed_or_revived_reversal() {
+        let usd = UnitId(1);
+        let legs = |debit: u128, credit: u128| {
+            vec![
+                LegPayload::simple(Side::Debit, VId(debit), Amount::new(usd, 100)),
+                LegPayload::simple(Side::Credit, VId(credit), Amount::new(usd, 100)),
+            ]
+        };
+        let entry = |class, legs, supersession: Vec<Supersession>| {
+            sample_payload(class, legs, supersession)
+                .seal(Vec::new(), None)
+                .unwrap()
+        };
+        let edge = |kind, target| Supersession {
+            kind,
+            target,
+            reason_code: 2,
+        };
+
+        let e1_vid = VId(10);
+        let r1_vid = VId(11);
+        let p1_vid = VId(12);
+        let r2_vid = VId(13);
+        let r3_vid = VId(14);
+        let p2_vid = VId(15);
+
+        let e1 = entry(EntryClass::ORIGINAL, legs(6000, 1000), Vec::new());
+        let e1_ref = e1.entry_ref(e1_vid);
+        let r1 = entry(
+            EntryClass::REVERSAL,
+            legs(1000, 6000),
+            vec![edge(SupersessionKind::Reverses, e1_ref)],
+        );
+        let p1 = entry(
+            EntryClass::REPLACEMENT,
+            legs(6100, 1000),
+            vec![edge(SupersessionKind::Replaces, e1_ref)],
+        );
+        let r2 = entry(
+            EntryClass::REVERSAL,
+            legs(1000, 6100),
+            vec![edge(SupersessionKind::Reverses, p1.entry_ref(p1_vid))],
+        );
+        let r3 = entry(
+            EntryClass::REVERSAL,
+            legs(6000, 1000),
+            vec![edge(SupersessionKind::Reverses, r1.entry_ref(r1_vid))],
+        );
+        let p2 = entry(
+            EntryClass::REPLACEMENT,
+            legs(6200, 1000),
+            vec![edge(SupersessionKind::Replaces, e1_ref)],
+        );
+
+        // Negative 1: two Replacements sharing one single Reversal must fail.
+        let double_rep = vec![
+            (e1_vid, e1.clone(), CommitSeq(1)),
+            (r1_vid, r1.clone(), CommitSeq(2)),
+            (p1_vid, p1.clone(), CommitSeq(2)),
+            (p2_vid, p2.clone(), CommitSeq(2)),
+        ];
+        assert_eq!(
+            explain_lineage(&double_rep, e1_vid, None),
+            Err(PalimpsestError::UnpairedReplacement {
+                replacement_vid: p2_vid,
+                target_vid: e1_vid,
+            })
+        );
+
+        // Negative 2: Replacement after an earlier Reversal was reversed (root revived)
+        // with no new paired Reversal must fail.
+        let revived_unpaired = vec![
+            (e1_vid, e1.clone(), CommitSeq(1)),
+            (r1_vid, r1.clone(), CommitSeq(2)),
+            (r3_vid, r3.clone(), CommitSeq(3)),
+            (p2_vid, p2.clone(), CommitSeq(4)),
+        ];
+        assert_eq!(
+            explain_lineage(&revived_unpaired, e1_vid, None),
+            Err(PalimpsestError::UnpairedReplacement {
+                replacement_vid: p2_vid,
+                target_vid: e1_vid,
+            })
+        );
+
+        // Negative 3: after (r1, p1), reversing p1 and r1 (reviving e1) and then
+        // posting p2 without r4 must fail.
+        let revived_after_pair = vec![
+            (e1_vid, e1, CommitSeq(1)),
+            (r1_vid, r1, CommitSeq(2)),
+            (p1_vid, p1, CommitSeq(2)),
+            (r2_vid, r2, CommitSeq(3)),
+            (r3_vid, r3, CommitSeq(4)),
+            (p2_vid, p2, CommitSeq(5)),
+        ];
+        assert_eq!(
+            explain_lineage(&revived_after_pair, e1_vid, None),
+            Err(PalimpsestError::UnpairedReplacement {
+                replacement_vid: p2_vid,
+                target_vid: e1_vid,
+            })
+        );
     }
 }
