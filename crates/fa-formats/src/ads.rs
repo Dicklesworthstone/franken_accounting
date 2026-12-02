@@ -663,9 +663,15 @@ pub fn read_ads_package(
             assertions.clone()
         },
     )?;
-    // A scoped package holds exactly its account's extract: every entry
-    // names the account and every balance is the account's own.
+    // A scoped package holds exactly its account's extract: the account must
+    // exist in the chart, every entry names it, and every balance is its own.
     if let Some(code) = &account_scope {
+        if !journal.accounts.iter().any(|a| &a.code == code) {
+            return Err(FormatError::UnknownAccount {
+                format: FMT,
+                account_code: code.clone(),
+            });
+        }
         if journal
             .entries
             .iter()

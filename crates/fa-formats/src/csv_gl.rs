@@ -40,6 +40,11 @@ pub fn write_csv_gl(journal: &FormatJournal) -> String {
     };
     let escaped_metadata = metadata_needs_escape(&journal.coordinate.book_name)
         || metadata_needs_escape(&journal.coordinate.base_unit_code)
+        || journal
+            .coordinate
+            .account_scope
+            .as_deref()
+            .is_some_and(metadata_needs_escape)
         || journal.accounts.iter().any(|account| {
             metadata_needs_escape(&account.code)
                 || metadata_needs_escape(&account.name)
@@ -50,11 +55,15 @@ pub fn write_csv_gl(journal: &FormatJournal) -> String {
                 || metadata_needs_escape(&assertion.unit_code)
         });
     let text = |value: &str| encode_metadata(value, escaped_metadata);
+    let scope_metadata = match &journal.coordinate.account_scope {
+        Some(code) => format!("|account_scope={}", text(code)),
+        None => String::new(),
+    };
     if escaped_metadata {
         out.push_str("# fa_csv_text_encoding_v1|percent-utf8\n");
     }
     out.push_str(&format!(
-        "# fa_csv_gl_v1|book={}|base={}@{}|effective_through={}|known_at={}|entries={}|content_digest={}|certificate_digest={}{}\n",
+        "# fa_csv_gl_v1|book={}|base={}@{}|effective_through={}|known_at={}|entries={}|content_digest={}|certificate_digest={}{}{}\n",
         text(&journal.coordinate.book_name),
         text(&journal.coordinate.base_unit_code),
         journal.coordinate.base_unit_scale,
@@ -64,6 +73,7 @@ pub fn write_csv_gl(journal: &FormatJournal) -> String {
         hex_encode(&journal.coordinate.content_digest),
         hex_encode(&journal.coordinate.certificate_digest),
         dimension_metadata,
+        scope_metadata,
     ));
     for acct in &journal.accounts {
         let side_s = match acct.normal_side {
@@ -228,6 +238,7 @@ fn read_csv_gl_records(
     let mut expected_content: Option<[u8; 32]> = None;
     let mut expected_cert: Option<[u8; 32]> = None;
     let mut expected_entry_count = None;
+    let mut account_scope: Option<String> = None;
     let mut saw_coord_meta = false;
     let mut saw_header = false;
     let mut escaped_metadata = false;
@@ -333,6 +344,14 @@ fn read_csv_gl_records(
                         });
                     }
                     dimension_encoding = true;
+                } else if let Some(v) = kv.strip_prefix("account_scope=") {
+                    if account_scope.is_some() {
+                        return Err(FormatError::Parse {
+                            format: FMT_CSV,
+                            detail: "duplicate account_scope declaration in CSV header".into(),
+                        });
+                    }
+                    account_scope = Some(text(v)?);
                 }
             }
             continue;
@@ -632,7 +651,7 @@ fn read_csv_gl_records(
         }
         *field = Some(String::new());
     }
-    let journal = FormatJournal::new(
+    let mut journal = FormatJournal::new(
         &book_name,
         &base_unit_code,
         base_unit_scale,
@@ -642,6 +661,9 @@ fn read_csv_gl_records(
         entries,
         assertions,
     )?;
+    if let Some(code) = account_scope.clone() {
+        journal.apply_account_scope(FMT_CSV, code)?;
+    }
 
     let coord = ExportCoordinate {
         book_name,
@@ -652,7 +674,7 @@ fn read_csv_gl_records(
         entry_count: journal.entries.len() as u64,
         content_digest: exp_content,
         certificate_digest: exp_cert,
-        account_scope: None,
+        account_scope,
     };
     coord.verify(&journal.coordinate.content_digest)?;
 
@@ -722,8 +744,12 @@ pub fn write_ndjson_gl_stream(journal: &FormatJournal) -> Result<String, FormatE
     } else {
         String::new()
     };
+    let scope_metadata = match &journal.coordinate.account_scope {
+        Some(code) => format!(",\"account_scope\":\"{}\"", json_escape(code)),
+        None => String::new(),
+    };
     out.push_str(&format!(
-        "{{\"event\":\"gl_stream_header\",\"book_name\":\"{}\",\"base_unit\":\"{}\",\"base_unit_scale\":{},\"effective_through\":\"{}\",\"known_at_seq\":{},\"entry_count\":{},\"content_digest\":\"{}\",\"certificate_digest\":\"{}\"{}}}\n",
+        "{{\"event\":\"gl_stream_header\",\"book_name\":\"{}\",\"base_unit\":\"{}\",\"base_unit_scale\":{},\"effective_through\":\"{}\",\"known_at_seq\":{},\"entry_count\":{},\"content_digest\":\"{}\",\"certificate_digest\":\"{}\"{}{}}}\n",
         json_escape(&journal.coordinate.book_name),
         json_escape(&journal.coordinate.base_unit_code),
         journal.coordinate.base_unit_scale,
@@ -733,6 +759,7 @@ pub fn write_ndjson_gl_stream(journal: &FormatJournal) -> Result<String, FormatE
         hex_encode(&journal.coordinate.content_digest),
         hex_encode(&journal.coordinate.certificate_digest),
         dimension_metadata,
+        scope_metadata,
     ));
 
     let mut row_count = 0usize;
@@ -911,5 +938,177 @@ mod tests {
             "{\"event\":\"gl_stream_footer\",\"note\":\"\\\"row_count\\\":0\",\"row_count\":9}\n",
         );
         assert!(verify_ndjson_gl_stream(spoofed_footer_count).is_err());
+    }
+
+    #[test]
+    fn csv_gl_and_ndjson_round_trip_scoped_journals_and_reject_scope_tampering() {
+        use super::{read_csv_gl, write_csv_gl, write_ndjson_gl_stream};
+        use crate::{
+            ExportCoordinate, FormatAccount, FormatAssertion, FormatEntry, FormatError,
+            FormatJournal, FormatLeg, UnitCatalog, hex_encode,
+        };
+        use fa_model::{AccountType, EntryClass};
+        use fa_money::{Amount, Side};
+        use fa_time::DateDay;
+
+        let units = UnitCatalog::embedded().unwrap();
+        let (usd, scale) = units.lookup_code("USD").unwrap();
+        let day = DateDay::from_ymd(2026, 3, 15).unwrap();
+        let accounts = vec![
+            FormatAccount {
+                code: "1000|A".into(),
+                name: "Cash".into(),
+                account_type: AccountType::ASSET,
+                normal_side: Side::Debit,
+                roles: Vec::new(),
+            },
+            FormatAccount {
+                code: "4000".into(),
+                name: "Revenue".into(),
+                account_type: AccountType::REVENUE,
+                normal_side: Side::Credit,
+                roles: Vec::new(),
+            },
+            FormatAccount {
+                code: "5000".into(),
+                name: "Expense".into(),
+                account_type: AccountType::EXPENSE,
+                normal_side: Side::Debit,
+                roles: Vec::new(),
+            },
+        ];
+        let entries = vec![
+            FormatEntry {
+                entry_id: "E-1".into(),
+                effective_date: day,
+                recorded_seq: 1,
+                class: EntryClass::ORIGINAL,
+                description: "Sale".into(),
+                migrated_from: None,
+                legs: vec![
+                    FormatLeg {
+                        account_code: "1000|A".into(),
+                        side: Side::Debit,
+                        amount: Amount::new(usd, 10_000),
+                        unit_code: "USD".into(),
+                        unit_scale: scale,
+                        memo: None,
+                        dimensions: Vec::new(),
+                    },
+                    FormatLeg {
+                        account_code: "4000".into(),
+                        side: Side::Credit,
+                        amount: Amount::new(usd, 10_000),
+                        unit_code: "USD".into(),
+                        unit_scale: scale,
+                        memo: None,
+                        dimensions: Vec::new(),
+                    },
+                ],
+            },
+            FormatEntry {
+                entry_id: "E-2".into(),
+                effective_date: day,
+                recorded_seq: 2,
+                class: EntryClass::ORIGINAL,
+                description: "Reclass".into(),
+                migrated_from: None,
+                legs: vec![
+                    FormatLeg {
+                        account_code: "5000".into(),
+                        side: Side::Debit,
+                        amount: Amount::new(usd, 2_500),
+                        unit_code: "USD".into(),
+                        unit_scale: scale,
+                        memo: None,
+                        dimensions: Vec::new(),
+                    },
+                    FormatLeg {
+                        account_code: "4000".into(),
+                        side: Side::Credit,
+                        amount: Amount::new(usd, 2_500),
+                        unit_code: "USD".into(),
+                        unit_scale: scale,
+                        memo: None,
+                        dimensions: Vec::new(),
+                    },
+                ],
+            },
+        ];
+        let whole = FormatJournal::new(
+            "ScopeBook",
+            "USD",
+            scale,
+            DateDay::from_ymd(2026, 3, 31).unwrap(),
+            2,
+            accounts,
+            entries,
+            vec![FormatAssertion {
+                account_code: "1000|A".into(),
+                as_of: DateDay::from_ymd(2026, 3, 31).unwrap(),
+                side: Side::Debit,
+                amount: Amount::new(usd, 10_000),
+                unit_code: "USD".into(),
+                unit_scale: scale,
+            }],
+        )
+        .unwrap();
+        assert!(!write_csv_gl(&whole).contains("account_scope="));
+        assert!(!write_ndjson_gl_stream(&whole).unwrap().contains("account_scope"));
+
+        let scoped = whole.scoped_to_account("1000|A").unwrap();
+        let csv = write_csv_gl(&scoped);
+        assert!(csv.contains("|account_scope=1000%7CA"));
+        let restored = read_csv_gl(&csv, &units).unwrap();
+        assert_eq!(restored, scoped);
+
+        // Stripping account_scope must fail certificate verification.
+        let stripped = csv.replace("|account_scope=1000%7CA", "");
+        assert!(matches!(
+            read_csv_gl(&stripped, &units),
+            Err(FormatError::CertificateMismatch { .. })
+        ));
+
+        // Duplicate account_scope must be refused.
+        let dup = csv.replace(
+            "|account_scope=1000%7CA",
+            "|account_scope=1000%7CA|account_scope=1000%7CA",
+        );
+        assert!(matches!(
+            read_csv_gl(&dup, &units),
+            Err(FormatError::Parse { ref detail, .. }) if detail.contains("duplicate account_scope")
+        ));
+
+        // Smuggling an out-of-scope entry must be refused by scope check.
+        let mut smuggled = csv.replace("entries=1|", "entries=2|");
+        smuggled.push_str("E-2,1,2026-03-15,2,1,4000,D,25.00,USD,2,Foreign,,\n");
+        smuggled.push_str("E-2,2,2026-03-15,2,1,4000,C,25.00,USD,2,Foreign,,\n");
+        assert!(matches!(
+            read_csv_gl(&smuggled, &units),
+            Err(FormatError::Parse { ref detail, .. }) if detail.contains("scoped to account 1000|A")
+        ));
+
+        // NDJSON stream header carries account_scope so a consumer can recompute certificate_digest.
+        let ndjson = write_ndjson_gl_stream(&scoped).unwrap();
+        assert_eq!(verify_ndjson_gl_stream(&ndjson).unwrap(), 2);
+        let header = fa_model::json::parse(ndjson.lines().next().unwrap()).unwrap();
+        assert_eq!(
+            header.get("account_scope").and_then(fa_model::json::Json::as_str),
+            Some("1000|A")
+        );
+        let recomputed = ExportCoordinate::compute_digest(
+            &scoped.coordinate.book_name,
+            &scoped.coordinate.base_unit_code,
+            scoped.coordinate.base_unit_scale,
+            scoped.coordinate.effective_through,
+            scoped.coordinate.known_at_seq,
+            scoped.coordinate.entry_count,
+            &scoped.coordinate.content_digest,
+            header.get("account_scope").and_then(fa_model::json::Json::as_str),
+        );
+        assert_eq!(
+            header.get("certificate_digest").and_then(fa_model::json::Json::as_str),
+            Some(hex_encode(&recomputed).as_str())
+        );
     }
 }

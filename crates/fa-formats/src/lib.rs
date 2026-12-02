@@ -563,6 +563,16 @@ impl FormatJournal {
     /// still balances, the chart rows those entries name, and that account's
     /// assertions. Its certificate binds the account (`account_scope`).
     pub fn scoped_to_account(self, code: &str) -> Result<Self, FormatError> {
+        if let Some(existing) = &self.coordinate.account_scope
+            && existing != code
+        {
+            return Err(FormatError::Parse {
+                format: "export",
+                detail: format!(
+                    "cannot re-scope an extract already scoped to account {existing} to a different account {code}"
+                ),
+            });
+        }
         if !self.accounts.iter().any(|a| a.code == code) {
             return Err(FormatError::UnknownAccount {
                 format: "export",
@@ -616,6 +626,49 @@ impl FormatJournal {
             entries,
             assertions,
         })
+    }
+
+    /// Validate and bind a declared `account_scope` to a parsed journal:
+    /// the scoped account must appear in the chart, every entry must contain
+    /// at least one leg on it, and every assertion must target it.
+    pub(crate) fn apply_account_scope(
+        &mut self,
+        format: &'static str,
+        code: String,
+    ) -> Result<(), FormatError> {
+        if !self.accounts.iter().any(|a| a.code == code) {
+            return Err(FormatError::UnknownAccount {
+                format,
+                account_code: code,
+            });
+        }
+        if self
+            .entries
+            .iter()
+            .any(|e| !e.legs.iter().any(|l| l.account_code == code))
+            || self.assertions.iter().any(|a| a.account_code != code)
+        {
+            return Err(FormatError::Parse {
+                format,
+                detail: format!(
+                    "extract scoped to account {code} holds an entry or balance assertion outside that account"
+                ),
+            });
+        }
+        let coordinate = &self.coordinate;
+        let scoped = ExportCoordinate::compute_digest(
+            &coordinate.book_name,
+            &coordinate.base_unit_code,
+            coordinate.base_unit_scale,
+            coordinate.effective_through,
+            coordinate.known_at_seq,
+            coordinate.entry_count,
+            &coordinate.content_digest,
+            Some(&code),
+        );
+        self.coordinate.certificate_digest = scoped;
+        self.coordinate.account_scope = Some(code);
+        Ok(())
     }
 
     /// Canonical BLAKE3 digest of `(accounts, entries, assertions)`.
@@ -1425,6 +1478,45 @@ mod iso_date_tests {
         assert!(matches!(
             super::verify_round_trip_identity("coord-regression", &original, &drifted),
             Err(FormatError::RoundTripMismatch { ref detail, .. }) if detail.contains("coordinate differs")
+        ));
+    }
+
+    #[test]
+    fn scoped_to_account_is_idempotent_and_refuses_rescoping_to_different_account() {
+        let accounts = vec![
+            super::FormatAccount {
+                code: "1000".into(),
+                name: "Cash".into(),
+                account_type: super::AccountType::ASSET,
+                normal_side: super::Side::Debit,
+                roles: Vec::new(),
+            },
+            super::FormatAccount {
+                code: "4000".into(),
+                name: "Revenue".into(),
+                account_type: super::AccountType::REVENUE,
+                normal_side: super::Side::Credit,
+                roles: Vec::new(),
+            },
+        ];
+        let cutoff = DateDay::from_ymd(2026, 3, 31).unwrap();
+        let whole = super::FormatJournal::new(
+            "BookA",
+            "USD",
+            2,
+            cutoff,
+            10,
+            accounts,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let scoped = whole.scoped_to_account("1000").unwrap();
+        let rescope_same = scoped.clone().scoped_to_account("1000").unwrap();
+        assert_eq!(rescope_same, scoped);
+        assert!(matches!(
+            scoped.scoped_to_account("4000"),
+            Err(FormatError::Parse { ref detail, .. }) if detail.contains("cannot re-scope")
         ));
     }
 }

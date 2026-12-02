@@ -24,7 +24,7 @@ mod text;
 
 use self::text::{
     beancount_memo_suffix, escape_quotes, hledger_description, inline_text_metadata,
-    write_book_name,
+    write_account_scope, write_book_name,
 };
 
 use crate::{
@@ -154,6 +154,9 @@ pub fn write_beancount(journal: &FormatJournal) -> Result<String, FormatError> {
         "; fa_certificate_digest: {}\n",
         hex_encode(&journal.coordinate.certificate_digest)
     ));
+    if let Some(code) = &journal.coordinate.account_scope {
+        write_account_scope(&mut out, code);
+    }
     out.push_str(&format!(
         "option \"title\" \"{}\"\n",
         escape_quotes(&journal.coordinate.book_name)
@@ -453,6 +456,7 @@ pub fn read_beancount(text: &str, units: &UnitCatalog) -> Result<FormatJournal, 
     let mut known_at_seq = 0u64;
     let mut expected_content_digest: Option<[u8; 32]> = None;
     let mut expected_cert_digest: Option<[u8; 32]> = None;
+    let mut account_scope: Option<String> = None;
 
     let mut accounts: Vec<FormatAccount> = Vec::new();
     let mut entries: Vec<FormatEntry> = Vec::new();
@@ -493,6 +497,22 @@ pub fn read_beancount(text: &str, units: &UnitCatalog) -> Result<FormatJournal, 
                 expected_content_digest = Some(hex_decode(FMT, v.trim())?);
             } else if let Some(v) = c.strip_prefix("fa_certificate_digest:") {
                 expected_cert_digest = Some(hex_decode(FMT, v.trim())?);
+            } else if let Some(v) = c.strip_prefix("fa_account_scope:") {
+                if account_scope.is_some() {
+                    return Err(FormatError::Parse {
+                        format: FMT,
+                        detail: "duplicate fa_account_scope declaration".into(),
+                    });
+                }
+                account_scope = Some(v.trim().to_owned());
+            } else if let Some(v) = c.strip_prefix("fa_account_scope_hex_v1:") {
+                if account_scope.is_some() {
+                    return Err(FormatError::Parse {
+                        format: FMT,
+                        detail: "duplicate fa_account_scope declaration".into(),
+                    });
+                }
+                account_scope = Some(decode_text_hex(FMT, v.trim())?);
             }
             i += 1;
             continue;
@@ -724,7 +744,7 @@ pub fn read_beancount(text: &str, units: &UnitCatalog) -> Result<FormatJournal, 
             detail: "Beancount content and certificate digests must be supplied together".into(),
         });
     };
-    let journal = FormatJournal::new(
+    let mut journal = FormatJournal::new(
         &book_name,
         &base_unit_code,
         base_unit_scale,
@@ -734,6 +754,9 @@ pub fn read_beancount(text: &str, units: &UnitCatalog) -> Result<FormatJournal, 
         entries,
         assertions,
     )?;
+    if let Some(code) = account_scope {
+        journal.apply_account_scope(FMT, code)?;
+    }
     journal.coordinate.verify(&exp_content)?;
     if journal.coordinate.certificate_digest != exp_cert {
         return Err(FormatError::CertificateMismatch {
@@ -778,9 +801,13 @@ pub fn write_hledger(journal: &FormatJournal) -> Result<String, FormatError> {
         hex_encode(&journal.coordinate.content_digest)
     ));
     out.push_str(&format!(
-        "; fa_certificate_digest: {}\n\n",
+        "; fa_certificate_digest: {}\n",
         hex_encode(&journal.coordinate.certificate_digest)
     ));
+    if let Some(code) = &journal.coordinate.account_scope {
+        write_account_scope(&mut out, code);
+    }
+    out.push('\n');
 
     let mut acct_type_by_code = BTreeMap::new();
     let mut names = AccountNames::default();
@@ -875,6 +902,7 @@ pub fn read_hledger(text: &str, units: &UnitCatalog) -> Result<FormatJournal, Fo
     let mut base_unit_scale = 2u8;
     let mut effective_through = DateDay(0);
     let mut known_at_seq = 0u64;
+    let mut account_scope: Option<String> = None;
 
     let mut accounts: Vec<FormatAccount> = Vec::new();
     let mut entries: Vec<FormatEntry> = Vec::new();
@@ -909,6 +937,22 @@ pub fn read_hledger(text: &str, units: &UnitCatalog) -> Result<FormatJournal, Fo
                     format: FMT,
                     detail: format!("invalid fa_known_at_seq in {c:?}"),
                 })?;
+            } else if let Some(v) = c.strip_prefix("fa_account_scope:") {
+                if account_scope.is_some() {
+                    return Err(FormatError::Parse {
+                        format: FMT,
+                        detail: "duplicate fa_account_scope declaration".into(),
+                    });
+                }
+                account_scope = Some(v.trim().to_owned());
+            } else if let Some(v) = c.strip_prefix("fa_account_scope_hex_v1:") {
+                if account_scope.is_some() {
+                    return Err(FormatError::Parse {
+                        format: FMT,
+                        detail: "duplicate fa_account_scope declaration".into(),
+                    });
+                }
+                account_scope = Some(decode_text_hex(FMT, v.trim())?);
             }
             i += 1;
             continue;
@@ -1085,7 +1129,7 @@ pub fn read_hledger(text: &str, units: &UnitCatalog) -> Result<FormatJournal, Fo
         });
     }
 
-    FormatJournal::new(
+    let mut journal = FormatJournal::new(
         &book_name,
         &base_unit_code,
         base_unit_scale,
@@ -1094,7 +1138,11 @@ pub fn read_hledger(text: &str, units: &UnitCatalog) -> Result<FormatJournal, Fo
         accounts,
         entries,
         Vec::new(),
-    )
+    )?;
+    if let Some(code) = account_scope {
+        journal.apply_account_scope(FMT, code)?;
+    }
+    Ok(journal)
 }
 
 /// Compare FrankenAccounting balances against an external oracle's `(account_code, unit_code) -> signed_mantissa`
@@ -1270,5 +1318,132 @@ account Assets:A1000  ; fa_code:1000 fa_type:Asset fa_name:Cash
             let j = base_journal(bad_hl);
             assert!(write_hledger(&j).is_err(), "hledger admitted {bad_hl:?}");
         }
+    }
+
+    #[test]
+    fn beancount_and_hledger_round_trip_scoped_journals_and_reject_tampering() {
+        let units = UnitCatalog::embedded().unwrap();
+        let (usd, scale) = units.lookup_code("USD").unwrap();
+        let day = DateDay::from_ymd(2026, 3, 15).unwrap();
+        let whole = FormatJournal::new(
+            "ScopePlain",
+            "USD",
+            scale,
+            DateDay::from_ymd(2026, 3, 31).unwrap(),
+            2,
+            vec![
+                FormatAccount {
+                    code: "1000".into(),
+                    name: "Cash".into(),
+                    account_type: AccountType::ASSET,
+                    normal_side: Side::Debit,
+                    roles: Vec::new(),
+                },
+                FormatAccount {
+                    code: "4000".into(),
+                    name: "Revenue".into(),
+                    account_type: AccountType::REVENUE,
+                    normal_side: Side::Credit,
+                    roles: Vec::new(),
+                },
+                FormatAccount {
+                    code: "5000".into(),
+                    name: "Expense".into(),
+                    account_type: AccountType::EXPENSE,
+                    normal_side: Side::Debit,
+                    roles: Vec::new(),
+                },
+            ],
+            vec![
+                FormatEntry {
+                    entry_id: "E-1".into(),
+                    effective_date: day,
+                    recorded_seq: 1,
+                    class: EntryClass::ORIGINAL,
+                    description: "Sale".into(),
+                    migrated_from: None,
+                    legs: vec![
+                        FormatLeg {
+                            account_code: "1000".into(),
+                            side: Side::Debit,
+                            amount: Amount::new(usd, 10_000),
+                            unit_code: "USD".into(),
+                            unit_scale: scale,
+                            memo: None,
+                            dimensions: Vec::new(),
+                        },
+                        FormatLeg {
+                            account_code: "4000".into(),
+                            side: Side::Credit,
+                            amount: Amount::new(usd, 10_000),
+                            unit_code: "USD".into(),
+                            unit_scale: scale,
+                            memo: None,
+                            dimensions: Vec::new(),
+                        },
+                    ],
+                },
+                FormatEntry {
+                    entry_id: "E-2".into(),
+                    effective_date: day,
+                    recorded_seq: 2,
+                    class: EntryClass::ORIGINAL,
+                    description: "Other".into(),
+                    migrated_from: None,
+                    legs: vec![
+                        FormatLeg {
+                            account_code: "5000".into(),
+                            side: Side::Debit,
+                            amount: Amount::new(usd, 5_000),
+                            unit_code: "USD".into(),
+                            unit_scale: scale,
+                            memo: None,
+                            dimensions: Vec::new(),
+                        },
+                        FormatLeg {
+                            account_code: "4000".into(),
+                            side: Side::Credit,
+                            amount: Amount::new(usd, 5_000),
+                            unit_code: "USD".into(),
+                            unit_scale: scale,
+                            memo: None,
+                            dimensions: Vec::new(),
+                        },
+                    ],
+                },
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(!write_beancount(&whole).unwrap().contains("fa_account_scope"));
+        assert!(!write_hledger(&whole).unwrap().contains("fa_account_scope"));
+
+        let scoped = whole.scoped_to_account("1000").unwrap();
+        let bc = write_beancount(&scoped).unwrap();
+        assert!(bc.contains("; fa_account_scope: 1000\n"));
+        assert_eq!(read_beancount(&bc, &units).unwrap(), scoped);
+
+        let hl = write_hledger(&scoped).unwrap();
+        assert!(hl.contains("; fa_account_scope: 1000\n"));
+        assert_eq!(read_hledger(&hl, &units).unwrap(), scoped);
+
+        // Stripping scope from Beancount fails certificate verification.
+        let stripped = bc.replace("; fa_account_scope: 1000\n", "");
+        assert!(matches!(
+            read_beancount(&stripped, &units),
+            Err(FormatError::CertificateMismatch { .. })
+        ));
+
+        // Duplicate scope declaration is refused in both formats.
+        let dup_bc = bc.replace(
+            "; fa_account_scope: 1000\n",
+            "; fa_account_scope: 1000\n; fa_account_scope: 1000\n",
+        );
+        assert!(read_beancount(&dup_bc, &units).is_err());
+        let dup_hl = hl.replace(
+            "; fa_account_scope: 1000\n",
+            "; fa_account_scope: 1000\n; fa_account_scope: 1000\n",
+        );
+        assert!(read_hledger(&dup_hl, &units).is_err());
     }
 }

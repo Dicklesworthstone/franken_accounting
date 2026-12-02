@@ -1792,6 +1792,14 @@ fn write_format_journal_xbrl_profile(
     attribution: Option<&XbrlEquityAttribution>,
     activity: Option<&XbrlReportInputs>,
 ) -> Result<String, FormatError> {
+    if let Some(code) = &journal.coordinate.account_scope {
+        return Err(FormatError::Parse {
+            format: "xbrl_gl_instance_v1",
+            detail: format!(
+                "XBRL financial statements require a whole-book journal, not a single-account extract scoped to {code:?}"
+            ),
+        });
+    }
     journal
         .coordinate
         .verify(&FormatJournal::compute_content_digest(
@@ -3190,5 +3198,24 @@ mod tests {
             .expect("cancelling intermediate above i128::MAX must succeed");
         assert_eq!(report.checks_passed, 1);
         assert_eq!(report.rows[0].computed_mantissa, i128::MAX);
+    }
+
+    #[test]
+    fn xbrl_refuses_single_account_scoped_journals_across_all_profiles() {
+        let journal = equity_journal(true, 2_500);
+        let scoped = journal.scoped_to_account("1000").unwrap();
+        let empty_equity = XbrlEquityAttribution::default();
+        assert!(matches!(
+            write_format_journal_xbrl_xml(&scoped),
+            Err(FormatError::Parse { ref detail, .. }) if detail.contains("whole-book journal")
+        ));
+        assert!(matches!(
+            write_format_journal_xbrl_xml_with_equity(&scoped, &empty_equity),
+            Err(FormatError::Parse { ref detail, .. }) if detail.contains("whole-book journal")
+        ));
+        assert!(matches!(
+            write_legacy_format_journal_xbrl_xml(&scoped),
+            Err(FormatError::Parse { ref detail, .. }) if detail.contains("whole-book journal")
+        ));
     }
 }

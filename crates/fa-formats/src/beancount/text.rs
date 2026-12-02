@@ -23,6 +23,17 @@ pub(crate) fn write_book_name(out: &mut String, name: &str) {
     }
 }
 
+pub(crate) fn write_account_scope(out: &mut String, code: &str) {
+    if comment_text_is_lossless(code) {
+        out.push_str(&format!("; fa_account_scope: {code}\n"));
+    } else {
+        out.push_str(&format!(
+            "; fa_account_scope_hex_v1: {}\n",
+            encode_text_hex(code)
+        ));
+    }
+}
+
 /// Complete the posting line, retaining an absent memo separately from an
 /// empty one. A source newline must never become another posting.
 pub(crate) fn beancount_memo_suffix(memo: Option<&str>) -> String {

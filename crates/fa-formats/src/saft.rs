@@ -60,6 +60,12 @@ pub fn write_saft_xml(journal: &FormatJournal) -> Result<String, FormatError> {
         "    <CertificateDigest>{}</CertificateDigest>\n",
         hex_encode(&journal.coordinate.certificate_digest)
     ));
+    if let Some(code) = &journal.coordinate.account_scope {
+        xml.push_str(&format!(
+            "    <AccountScope>{}</AccountScope>\n",
+            xml_escape(code)
+        ));
+    }
     if dimensions {
         xml.push_str(&format!(
             "    <fa:DimensionEncoding>{DIMENSION_ENCODING}</fa:DimensionEncoding>\n"
@@ -89,6 +95,14 @@ pub fn write_saft_xml(journal: &FormatJournal) -> Result<String, FormatError> {
         ));
         xml.push_str(&format!("        <NormalSide>{side_str}</NormalSide>\n"));
         if !acct.roles.is_empty() {
+            for role in &acct.roles {
+                if role.is_empty() || role.contains(',') {
+                    return Err(FormatError::Parse {
+                        format: FMT,
+                        detail: format!("invalid account role {role:?} on account {}", acct.code),
+                    });
+                }
+            }
             xml.push_str(&format!(
                 "        <AccountRolesV1>{}</AccountRolesV1>\n",
                 xml_escape(&acct.roles.join(",")),
@@ -302,6 +316,8 @@ pub fn read_saft_xml(xml: &str, units: &UnitCatalog) -> Result<FormatJournal, Fo
         FMT,
         extract_first_block(FMT, header_block, "CertificateDigest")?,
     )?;
+    let account_scope =
+        extract_optional_block(FMT, header_block, "AccountScope")?.map(xml_unescape);
 
     let master_block = extract_first_block(FMT, xml, "MasterFiles")?;
     let gl_accts_block = extract_first_block(FMT, master_block, "GeneralLedgerAccounts")?;
@@ -321,15 +337,25 @@ pub fn read_saft_xml(xml: &str, units: &UnitCatalog) -> Result<FormatJournal, Fo
                 });
             }
         };
+        let roles = match extract_optional_block(FMT, acct_block, "AccountRolesV1")? {
+            Some(text) => {
+                let parsed: Vec<String> = text.split(',').map(xml_unescape).collect();
+                if parsed.iter().any(String::is_empty) {
+                    return Err(FormatError::Parse {
+                        format: FMT,
+                        detail: format!("empty role in <AccountRolesV1> on account {code}"),
+                    });
+                }
+                parsed
+            }
+            None => Vec::new(),
+        };
         accounts.push(FormatAccount {
             code,
             name,
             account_type,
             normal_side,
-            roles: extract_optional_block(FMT, acct_block, "AccountRolesV1")?
-                .into_iter()
-                .flat_map(|text| text.split(',').map(xml_unescape))
-                .collect(),
+            roles,
         });
     }
 
@@ -487,7 +513,7 @@ pub fn read_saft_xml(xml: &str, units: &UnitCatalog) -> Result<FormatJournal, Fo
         });
     }
 
-    let journal = FormatJournal::new(
+    let mut journal = FormatJournal::new(
         &book_name,
         &base_unit_code,
         base_unit_scale,
@@ -497,6 +523,9 @@ pub fn read_saft_xml(xml: &str, units: &UnitCatalog) -> Result<FormatJournal, Fo
         entries,
         assertions,
     )?;
+    if let Some(code) = account_scope.clone() {
+        journal.apply_account_scope(FMT, code)?;
+    }
 
     let expected_coord = ExportCoordinate {
         book_name,
@@ -507,7 +536,7 @@ pub fn read_saft_xml(xml: &str, units: &UnitCatalog) -> Result<FormatJournal, Fo
         entry_count: journal.entries.len() as u64,
         content_digest: expected_content,
         certificate_digest: expected_cert,
-        account_scope: None,
+        account_scope,
     };
     expected_coord.verify(&journal.coordinate.content_digest)?;
     if journal.coordinate.certificate_digest != expected_cert {
@@ -778,5 +807,63 @@ mod tests {
                 "duplicating {expected_tag} must be refused"
             );
         }
+    }
+
+    #[test]
+    fn saft_round_trips_scoped_journals_and_validates_scope_and_roles() {
+        let (mut journal, units, whole_xml) = sample_saft();
+        assert!(!whole_xml.contains("<AccountScope>"));
+
+        let scoped = journal.clone().scoped_to_account("1000").unwrap();
+        let scoped_xml = write_saft_xml(&scoped).unwrap();
+        assert!(scoped_xml.contains("<AccountScope>1000</AccountScope>"));
+        assert_eq!(read_saft_xml(&scoped_xml, &units).unwrap(), scoped);
+
+        // Stripping <AccountScope> must fail certificate verification.
+        let stripped = scoped_xml.replace("    <AccountScope>1000</AccountScope>\n", "");
+        assert!(matches!(
+            read_saft_xml(&stripped, &units),
+            Err(FormatError::CertificateMismatch { .. })
+        ));
+
+        // Duplicate <AccountScope> must be refused.
+        let dup = scoped_xml.replace(
+            "<AccountScope>1000</AccountScope>",
+            "<AccountScope>1000</AccountScope><AccountScope>1000</AccountScope>",
+        );
+        assert!(matches!(
+            read_saft_xml(&dup, &units),
+            Err(FormatError::Parse { ref detail, .. }) if detail.contains("duplicate tag <AccountScope>")
+        ));
+
+        // Out-of-scope entry smuggled into a scoped SAF-T file must be refused.
+        let smuggled = scoped_xml
+            .replace("<NumberOfEntries>1</NumberOfEntries>", "<NumberOfEntries>2</NumberOfEntries>")
+            .replace(
+                "  </GeneralLedgerEntries>",
+                "    <Transaction>\n      <TransactionID>E-FOREIGN</TransactionID>\n      <TransactionDate>2026-03-16</TransactionDate>\n      <RecordedSeq>2</RecordedSeq>\n      <EntryClass>1</EntryClass>\n      <Description>Foreign</Description>\n      <Line>\n        <RecordID>1</RecordID>\n        <AccountID>4000</AccountID>\n        <DebitAmount>10.00</DebitAmount>\n        <CurrencyCode>USD</CurrencyCode>\n      </Line>\n      <Line>\n        <RecordID>2</RecordID>\n        <AccountID>4000</AccountID>\n        <CreditAmount>10.00</CreditAmount>\n        <CurrencyCode>USD</CurrencyCode>\n      </Line>\n    </Transaction>\n  </GeneralLedgerEntries>",
+            );
+        assert!(matches!(
+            read_saft_xml(&smuggled, &units),
+            Err(FormatError::Parse { ref detail, .. }) if detail.contains("scoped to account 1000")
+        ));
+
+        // Malformed roles (empty or containing comma) must be refused on write, and empty <AccountRolesV1> on read.
+        for bad_role in ["", "a,b"] {
+            journal.accounts[0].roles = vec![bad_role.into()];
+            assert!(
+                write_saft_xml(&journal).is_err(),
+                "write_saft_xml admitted malformed role {bad_role:?}"
+            );
+        }
+        let empty_roles_xml = whole_xml.replacen(
+            "<NormalSide>Debit</NormalSide>",
+            "<NormalSide>Debit</NormalSide>\n        <AccountRolesV1></AccountRolesV1>",
+            1,
+        );
+        assert!(matches!(
+            read_saft_xml(&empty_roles_xml, &units),
+            Err(FormatError::Parse { ref detail, .. }) if detail.contains("empty role")
+        ));
     }
 }
