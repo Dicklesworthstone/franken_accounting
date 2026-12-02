@@ -2173,11 +2173,9 @@ fn rich_leg_fields_without_a_law_are_refused_not_admitted() {
     converted.legs[0].base_amount = Some(Amount::new(h.usd, 10));
     let mut entity = base.clone();
     let mut tagged = base.clone();
-    // Dimension 1 is the legal entity (fa-bvx), 12 the party, and 2..=9
-    // the registered kinds (fa-ficc): each has its law. An id no dimension
-    // holds has none.
+    // A dimension outside the registered set has no posting law.
     let mut dimensioned = base;
-    dimensioned.legs[0].dimension_set = vec![(13, VId(99))];
+    dimensioned.legs[0].dimension_set = vec![(u32::MAX, VId(99))];
     for (what, p) in [("base_amount", converted), ("dimension_set", dimensioned)] {
         let r = h.post(h.request(p, &["post"])).unwrap_err();
         assert_eq!((r.code, r.exit), ("FA-REF-102", exit::REFUSAL), "{what}");

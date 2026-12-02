@@ -25,6 +25,83 @@ mod portable;
 mod application;
 
 #[test]
+fn waste_feed_keeps_independent_site_cell_route_contract_and_vintage_values() {
+    let f = Fixture::new();
+    let mut values = Vec::new();
+    for (id, kind) in [
+        (13, "site"),
+        (14, "cell"),
+        (15, "route"),
+        (16, "contract"),
+        (17, "vintage"),
+    ] {
+        let added = data(&f.ok(&["dimension", "add", kind, "A", "--name", "A"]));
+        let value = added.get("value").unwrap();
+        assert_eq!(value.get("dimension_id"), Some(&Json::Int(id)));
+        values.push((id, text(value, "vid")));
+    }
+    f.ok(&["dimension", "add", "site", "B", "--name", "B"]);
+    f.ok(&["dimension", "require", "site", "6000"]);
+    let source = f.file("waste.json", &format!(
+        r#"{{"feed":"scale-tickets","batch_key":"march","effective_date":"2026-03-15","rows":[
+        {{"source_digest":"{}","account":"6000","side":"debit","amount":"60.00 USD","dimensions":{{"vintage":"A","contract":"A","route":"A","cell":"A","site":"A"}}}},
+        {{"source_digest":"{}","account":"6000","side":"debit","amount":"40.00 USD","dimensions":{{"site":"B"}}}},
+        {{"source_digest":"{}","account":"2000","side":"credit","amount":"100.00 USD","party":"V-1"}}]}}"#,
+        "01".repeat(32), "02".repeat(32), "03".repeat(32)
+    ));
+    let retained = f.dir.join("waste.bin");
+    f.ok(&[
+        "subledger",
+        "detail",
+        "--input",
+        &source,
+        "--out",
+        retained.to_str().unwrap(),
+    ]);
+    let doc = data(&f.ok(&[
+        "document",
+        "add",
+        retained.to_str().unwrap(),
+        "--kind",
+        "Workpaper",
+        "--grade",
+        "HumanUpload",
+    ]));
+    let oid = text(&doc, "oid");
+    f.ok(&["attest", "review", &oid, "--as", "reviewer"]);
+    let entry = data(&f.ok(&[
+        "subledger",
+        "feed",
+        "--document",
+        &format!("D:{oid}"),
+        "--date",
+        "2026-03-15",
+        "--key",
+        "waste-march",
+    ]));
+    let report = data(&f.ok(&["subledger", "verify-feed", &text(&entry, "vid")]));
+    assert_eq!(report.get("reconciled"), Some(&Json::Bool(true)));
+    let first = rows(&report, "summary_legs")
+        .iter()
+        .find(|leg| text(leg, "amount") == "60.00 USD")
+        .unwrap();
+    let dimensions = rows(first, "dimension_set");
+    assert_eq!(dimensions.len(), values.len());
+    for (dimension, (id, vid)) in dimensions.iter().zip(values) {
+        assert_eq!(dimension.get("dimension"), Some(&Json::Int(id)));
+        assert_eq!(text(dimension, "value"), vid);
+    }
+    for (site, expected) in [("site=A", "60.00 USD"), ("site=B", "40.00 USD")] {
+        let tb = data(&f.ok(&["tb", "--period", "FY2026-P03", "--dimension", site]));
+        let costs = rows(&tb, "rows")
+            .iter()
+            .find(|row| text(row, "code") == "6000")
+            .unwrap();
+        assert_eq!(text(costs, "debits"), expected);
+    }
+}
+
+#[test]
 fn bound_reader_can_reconcile_but_cannot_register_a_control() {
     use fa_cli::authority::{LaunchAuthority, LaunchProfile};
     use fa_cli::cli::{Books, Files, Stdin, run_with_authority};
