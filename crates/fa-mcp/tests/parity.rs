@@ -523,9 +523,47 @@ fn closing_reads_lower_to_exact_history_and_mutations_remain_host_only() {
         mcp.tool_for("close", Some("status")).unwrap().wire_name(),
         "fa_close_status"
     );
+    let rehearse = mcp.tool_for("close", Some("dry-run")).unwrap();
+    assert_eq!(rehearse.wire_name(), "fa_close_dry_run");
+    let rehearsal_args = json!({
+        "period": ["FY2026-P03"],
+        "as_known_at": "17",
+        "include_recurring": true,
+        "staged_draft": ["z-fees", "a-bills"],
+    });
+    let invocation = rehearse.invocation(&mcp, reg, &rehearsal_args).unwrap();
     assert_eq!(
-        mcp.tool_for("close", Some("dry-run")).unwrap().wire_name(),
-        "fa_close_dry_run"
+        invocation.argv,
+        vec![
+            "close",
+            "dry-run",
+            "--period",
+            "FY2026-P03",
+            "--as-known-at",
+            "17",
+            "--staged-draft",
+            "z-fees",
+            "--staged-draft",
+            "a-bills",
+            "--include-recurring",
+            "--json",
+        ]
+    );
+    assert!(invocation.stdin.is_none());
+    let translated = mcp
+        .command_to_call(
+            reg,
+            "fa close dry-run --include-recurring --period FY2026-P03 --as-known-at 17 \
+             --staged-draft z-fees --staged-draft a-bills --json",
+        )
+        .unwrap();
+    assert_eq!(translated.tool, "fa_close_dry_run");
+    assert_eq!(translated.arguments, rehearsal_args);
+    let schema = rehearse.input_schema(&mcp, reg);
+    assert_eq!(schema["properties"]["draft"]["type"], json!("string"));
+    assert_eq!(
+        schema["properties"]["staged_draft"]["type"],
+        json!(["string", "array"])
     );
     let routes = mcp.tool_for("close", Some("routes")).unwrap();
     assert_eq!(routes.wire_name(), "fa_close_routes");

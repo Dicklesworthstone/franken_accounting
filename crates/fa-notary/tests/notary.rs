@@ -4332,7 +4332,10 @@ fn bundle_document_reads_must_reproduce_the_journal_citation() {
         .unwrap()
         .unwrap();
     let oid = h.evidence[0].document_oid;
-    let doc = read_document(&h.db, &oid).unwrap().unwrap();
+    let doc = read_document(&h.db, &oid)
+        .unwrap()
+        .unwrap()
+        .expect("the journal citation refers to the recorded fixture document");
     let view = RedactedView::derive(&doc, 1, &[(0, 10)]);
     let assemble = |read, inline_documents| {
         fa_notary::bundle::assemble(

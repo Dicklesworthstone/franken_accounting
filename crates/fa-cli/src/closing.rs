@@ -51,6 +51,7 @@ const FLAGS: &[&str] = &[
     "--as-of",
     "--as-known-at",
     "--draft",
+    "--staged-draft",
     "--scenario",
     "--certificate-out",
     "--run",
@@ -69,19 +70,29 @@ const SWITCHES: &[&str] = &[
     "--case-review",
     "--certify",
     "--allocate-open-items",
+    "--include-recurring",
 ];
 
 pub(crate) fn close_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    if args.positional.len() != 2 {
+    let [_, subcommand] = args.positional.as_slice() else {
         return Err(usage(
             "close needs one subcommand and named options",
             EXAMPLE,
         ));
+    };
+    if subcommand != "dry-run"
+        && (args.switch("--include-recurring") || args.flag("--staged-draft").is_some())
+    {
+        return Err(usage(
+            "--include-recurring and --staged-draft apply only to a close dry-run",
+            draft_review::RECURRING_EXAMPLE,
+        ));
     }
-    match args.positional[1].as_str() {
+    match subcommand.as_str() {
         "map" => set_routes(ctx, args),
         "routes" => show_routes(ctx, args),
         "year-end" => year_end(ctx, args),
+        "dry-run" if args.switch("--include-recurring") => draft_review::run_recurring(ctx, args),
         "dry-run" if args.flag("--run").is_some() => rehearsal::run(ctx, args),
         "dry-run" if args.flag("--draft").is_some() => draft_review::run(ctx, args),
         "dry-run" => draft_review::discover_assets(ctx, args),
@@ -167,7 +178,12 @@ fn options(args: &Args, flags: &[&str], switches: &[&str]) -> Result<(), Fail> {
         if values.len() > 1
             && !matches!(
                 *flag,
-                "--route" | "--evidence" | "--approval" | "--statement" | "--comparative"
+                "--route"
+                    | "--evidence"
+                    | "--approval"
+                    | "--statement"
+                    | "--comparative"
+                    | "--staged-draft"
             )
         {
             return Err(usage(format!("{flag} must be supplied only once"), EXAMPLE));

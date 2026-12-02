@@ -1593,6 +1593,22 @@ pub fn build_server(config: ServerConfig) -> Result<Server, ServerError> {
 mod tests {
     use super::*;
 
+    fn temp_dir(label: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "fa-mcp-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return path,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("{}: {error}", path.display()),
+            }
+        }
+    }
+
     fn config() -> ServerConfig {
         ServerConfig {
             book: Some(PathBuf::from("/nonexistent/book")),
@@ -1828,19 +1844,7 @@ mod tests {
 
     #[test]
     fn finding_resource_labels_its_fresh_preview_and_discovers_retained_run_listing() {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let directory = loop {
-            let path = std::env::temp_dir().join(format!(
-                "fa-mcp-finding-resource-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            ));
-            match std::fs::create_dir(&path) {
-                Ok(()) => break path,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => panic!("{}: {error}", path.display()),
-            }
-        };
+        let directory = temp_dir("finding-resource");
         let book = directory.join("book");
         let run_cli = |argv: &[&str]| -> JsonValue {
             let mut full: Vec<String> = argv.iter().map(|s| (*s).into()).collect();
@@ -2774,17 +2778,17 @@ mod tests {
         // An output path inside --files need not exist beforehand, while escaping --files is refused.
         let tool = adapter
             .mcp
-            .tools
-            .iter()
-            .find(|t| t.is_host_path_property("output"))
-            .expect("at least one MCP tool exposes an output path property");
+            .tool_by_wire("fa_time_period_transition")
+            .expect("registered period plan tool");
         assert!(
-            forbidden_tool_argument(tool, &json!({"output": "new-report.bin"}), &adapter.authority)
-                .is_none()
+            tool.property_names_with_files(adapter.reg, true)
+                .contains(&"plan_out".into())
         );
-        assert!(
-            forbidden_tool_argument(tool, &json!({"output": "../escape.bin"}), &adapter.authority)
-                .is_some()
-        );
+        for property in ["plan_out", "output"] {
+            let inside = json!({(property): "new-report.bin"});
+            assert!(forbidden_tool_argument(tool, &inside, &adapter.authority).is_none());
+            let outside = json!({(property): "../escape.bin"});
+            assert!(forbidden_tool_argument(tool, &outside, &adapter.authority).is_some());
+        }
     }
 }

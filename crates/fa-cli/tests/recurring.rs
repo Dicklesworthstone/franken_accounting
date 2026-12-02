@@ -269,9 +269,47 @@ fn a_saved_recurring_plan_requires_independent_approval_then_lists_and_cancels_a
 
     ok(&book, &["period", "create", "--fiscal-year", "2026"]);
     ok(&book, &["period", "open", "FY2026-P01"]);
+    let mut draft_plan_ids = Vec::new();
+    for (draft, amount) in [("z-fees", "7.55"), ("a-bills", "19.00")] {
+        ok(&book, &["draft", "new", draft, "--date", "2026-01-20"]);
+        let intent = write(
+            &dir,
+            &format!("{draft}.json"),
+            &format!(
+                r#"{{"effective_date":"2026-01-20","description":"January {draft}","idempotency_key":"{draft}","evidence":["{}"],"legs":[{{"side":"debit","account":"6000","amount":"{amount} USD"}},{{"side":"credit","account":"1000","amount":"{amount} USD"}}]}}"#,
+                text(&document, "oid")
+            ),
+        );
+        let planned = ok(&book, &["draft", "plan", draft, "--intent", &intent]);
+        draft_plan_ids.push(text(&planned, "control_entry").to_owned());
+    }
+    let rehearsal_args = [
+        "close",
+        "dry-run",
+        "--include-recurring",
+        "--period",
+        "FY2026-P01",
+        "--staged-draft",
+        "z-fees",
+        "--staged-draft",
+        "a-bills",
+    ];
+    let before_tick = head(&book);
+    let before_tick_arg = before_tick.to_string();
+    let (exit, missing_time) = run(
+        &book,
+        &[
+            &rehearsal_args[..],
+            &["--as-known-at", &before_tick_arg][..],
+        ]
+        .concat(),
+    );
+    assert_eq!(exit, 6, "{}", missing_time.render());
+    assert!(text(&missing_time, "message").contains("TimeEvidence"));
+    assert_eq!(head(&book), before_tick);
     let keys = fa::BookKeys::load(&book.join("book.keys")).unwrap();
     let open = || fa::Book::open_dir(&book, keys.clone(), fa::Entropy::production()).unwrap();
-    {
+    let tick = {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
             .unwrap();
@@ -281,8 +319,66 @@ fn a_saved_recurring_plan_requires_independent_approval_then_lists_and_cancels_a
         runtime
             .block_on(open().record_tick(&cx, tick.unix_ns(), true, &witness))
             .unwrap()
-            .unwrap();
+            .unwrap()
+    };
+    let at = head(&book);
+    let at_arg = at.to_string();
+    let rehearsal = ok(
+        &book,
+        &[&rehearsal_args[..], &["--as-known-at", &at_arg][..]].concat(),
+    );
+    assert_eq!(text(&rehearsal, "event"), "close_recurring_rehearsal");
+    assert_eq!(integer(&rehearsal, "source_known_at"), at);
+    assert_eq!(integer(get(&rehearsal, "coordinate"), "known_at"), at);
+    assert_eq!(
+        text(get(&rehearsal, "time_evidence"), "entry"),
+        format!("{:032x}", tick.entry_ref.vid.0)
+    );
+    let recurring = get(&rehearsal, "recurring").as_arr().unwrap();
+    assert_eq!(recurring.len(), 1);
+    assert_eq!(text(&recurring[0], "schedule"), "rent");
+    assert_eq!(text(&recurring[0], "date"), "2026-01-31");
+    assert_eq!(
+        text(get(&recurring[0], "creation"), "entry"),
+        text(&created, "control_entry")
+    );
+    let staged = get(&rehearsal, "drafts").as_arr().unwrap();
+    assert_eq!(staged.len(), 2);
+    for ((draft, name), plan) in staged
+        .iter()
+        .zip(["z-fees", "a-bills"])
+        .zip(&draft_plan_ids)
+    {
+        assert_eq!(text(draft, "name"), name);
+        let plans = get(draft, "plans").as_arr().unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(text(&plans[0], "entry"), plan);
+        assert_eq!(get(draft, "effects").as_arr().unwrap().len(), 1);
     }
+    assert!(integer(&staged[0], "scratch_seq") < integer(&staged[1], "scratch_seq"));
+    assert_eq!(
+        integer(&staged[1], "scratch_seq"),
+        integer(&rehearsal, "scratch_known_at")
+    );
+    let rows = get(&rehearsal, "rows").as_arr().unwrap();
+    let rent = rows.iter().find(|row| text(row, "code") == "6000").unwrap();
+    assert_eq!(text(rent, "debits"), "150.00 USD");
+    assert_eq!(
+        head(&book),
+        at,
+        "the hypothetical effects stay out of trunk"
+    );
+    let (exit, repeated_draft) = run(
+        &book,
+        &[
+            &rehearsal_args[..],
+            &["--as-known-at", &at_arg, "--staged-draft", "z-fees"][..],
+        ]
+        .concat(),
+    );
+    assert_eq!(exit, 2, "{}", repeated_draft.render());
+    assert_eq!(head(&book), at);
+
     let swept = ok(&book, &["sweep", "now"]);
     assert_eq!(integer(&swept, "recurring_posted"), 1);
     let executed_at = head(&book);

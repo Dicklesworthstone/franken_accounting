@@ -140,11 +140,15 @@ fn period_only_close_discovery_preserves_read_only_stdio_authority() {
         ],
     );
     reader.discover();
-    for invalid in [0, before + 1] {
+    for (invalid, include_recurring) in [(0, false), (before + 1, false), (before + 1, true)] {
         let (error, body, _) = call_tool(
             &mut reader,
             "fa_close_dry_run",
-            json!({"period": PERIOD, "as_known_at": invalid.to_string()}),
+            json!({
+                "period": PERIOD,
+                "as_known_at": invalid.to_string(),
+                "include_recurring": include_recurring,
+            }),
         );
         assert!(error, "unrecorded sequence {invalid}: {body}");
         let refused = structured_error(&body);
@@ -166,10 +170,30 @@ fn period_only_close_discovery_preserves_read_only_stdio_authority() {
     assert_eq!(metadata["events"], json!(["close_asset_charges"]));
     assert_eq!(metadata["authority"]["ops"], json!(["read"]));
     assert_eq!(metadata["certificate"], JsonValue::Null);
+
+    let (error, body, result) = call_tool(
+        &mut reader,
+        "fa_close_dry_run",
+        json!({"period": PERIOD, "as_known_at": before.to_string(), "include_recurring": true}),
+    );
+    assert!(!error, "{body}");
+    let data = wire(&body);
+    assert_eq!(data["period"], json!(PERIOD));
+    assert_eq!(data["through"], json!("2026-03-31"));
+    assert_eq!(data["source_known_at"], json!(before));
+    assert_eq!(data["scratch_known_at"], json!(before));
+    assert_eq!(data["time_evidence"], JsonValue::Null);
+    assert_eq!(data["recurring"], json!([]));
+    assert_eq!(data["drafts"], json!([]));
+    let metadata = envelope(&result);
+    assert_eq!(metadata["events"], json!(["close_recurring_rehearsal"]));
+    assert_eq!(metadata["coordinate"]["known_at"], json!(before));
+    assert_eq!(metadata["authority"]["ops"], json!(["read"]));
+    assert_eq!(metadata["certificate"], JsonValue::Null);
     assert_eq!(reader.finish(), 0);
     assert_eq!(
         access_receipts_since(&fixture.book_arg, before, "close-checklist-reader"),
-        ["close dry-run"],
+        ["close dry-run", "close dry-run"],
     );
 }
 

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fa::{PostBatch, PostIntent};
-use fa_model::{EvidenceRef, Oid, domain_digest};
+use fa_model::{EntryRef, EvidenceRef, Oid, domain_digest};
 use fa_money::{Amount, UnitId};
 use fa_policy::Op;
 use fgdb_types::CommitSeq;
@@ -11,12 +11,14 @@ use fgdb_types::CommitSeq;
 use super::{known_at, options, required};
 use crate::args::Args;
 use crate::cli::{
-    Ctx, Fail, Out, hex, parse_digest, parse_vid, plan_batch_into_draft, render_amount, usage,
+    Ctx, Fail, Out, hex, parse_digest, parse_vid, plan_batch_into_draft, render_amount,
+    trial_balance_rows, usage,
 };
 use crate::json::{Json, obj, s};
 
 const EXAMPLE: &str = "fa close dry-run --period FY2026-P12 --draft close-12 [--as-known-at <seq>] [--certify] --json";
 const ASSET_EXAMPLE: &str = "fa close dry-run --period FY2026-P12 [--as-known-at <seq>] --json";
+pub(super) const RECURRING_EXAMPLE: &str = "fa close dry-run --include-recurring --period FY2026-P12 --as-known-at <seq> [--staged-draft NAME]... --json";
 const STAGE_EXAMPLE: &str = "fa close stage-assets --period FY2026-P12 --as-known-at <seq> --draft <name> --key <batch-key> [--schedule-entry <vid>] --evidence <schedule-entry>=D:<oid>";
 
 pub(super) fn discover_assets(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
@@ -58,6 +60,153 @@ fn require_recorded_prefix(book: &fa::Book, seq: CommitSeq, example: &str) -> Re
             example,
         ));
     }
+    Ok(())
+}
+
+fn entry_reference(entry: &EntryRef) -> Json {
+    obj(vec![
+        ("entry", s(format!("{:032x}", entry.vid.0))),
+        ("digest", s(hex(&entry.entry_digest))),
+    ])
+}
+
+pub(super) fn run_recurring(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    options(
+        args,
+        &["--period", "--as-known-at", "--staged-draft"],
+        &["--include-recurring"],
+    )?;
+    if args
+        .flag("--branch")
+        .is_some_and(|branch| branch != "trunk")
+    {
+        return Err(usage(
+            "recurring close rehearsal requires a trunk prefix",
+            RECURRING_EXAMPLE,
+        ));
+    }
+    let period = required(args, "--period")?;
+    let seq = known_at(args)?.ok_or_else(|| {
+        usage(
+            "recurring close rehearsal requires a recorded sequence",
+            RECURRING_EXAMPLE,
+        )
+    })?;
+    let drafts = args
+        .flag_all("--staged-draft")
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let principal = ctx.principal(args);
+    let capability = ctx.capability(args, &["read"])?;
+    fa_policy::reach(
+        &capability,
+        &fa_policy::Reach {
+            observes: fa_policy::Observes::At(seq),
+            ..fa_policy::Reach::whole_book(true)
+        },
+        None,
+    )
+    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        book.read_scope(principal, &capability)??;
+        require_recorded_prefix(book, seq, RECURRING_EXAMPLE)
+    })?;
+    let report = book.rehearse_recurring_close_with_drafts(&capability, period, seq, drafts)??;
+    let inputs = &report.recurring.inputs;
+    if inputs.occurrences.len() != report.recurring.entries.len() {
+        return Err(Fail::Internal(
+            "recurring rehearsal returned a different number of sources and effects".into(),
+        ));
+    }
+    let recurring = inputs
+        .occurrences
+        .iter()
+        .zip(&report.recurring.entries)
+        .map(|(source, entry)| {
+            obj(vec![
+                ("schedule", s(&source.schedule_name)),
+                ("creation", entry_reference(&source.creation)),
+                ("index", Json::Int(i128::from(source.index))),
+                ("date", s(source.date.render())),
+                ("proposal_digest", s(hex(&source.proposal_digest))),
+                ("effect", entry_reference(entry)),
+            ])
+        })
+        .collect();
+    let staged = report
+        .drafts
+        .iter()
+        .map(|draft| {
+            obj(vec![
+                ("name", s(&draft.source.body.name)),
+                ("open", entry_reference(&draft.source.open.entry_ref)),
+                (
+                    "plans",
+                    Json::Arr(
+                        draft
+                            .source
+                            .plans
+                            .iter()
+                            .map(|plan| entry_reference(&plan.entry_ref))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "scratch_seq",
+                    Json::Int(i128::from(draft.batch.recorded_at.0)),
+                ),
+                (
+                    "effects",
+                    Json::Arr(draft.batch.entries.iter().map(entry_reference).collect()),
+                ),
+            ])
+        })
+        .collect();
+    let rows = trial_balance_rows(&report.trial_balance, &book.context().units)?;
+    let out = &ctx.out;
+    let mut human = format!(
+        "Hypothetical close for {period} from sequence {} with {} recurring occurrences and {} staged drafts",
+        seq.0,
+        inputs.occurrences.len(),
+        report.drafts.len(),
+    );
+    for row in &rows {
+        use std::fmt::Write;
+        let field = |key| row.get(key).and_then(Json::as_str).unwrap_or_default();
+        let _ = write!(
+            human,
+            "\n{}  {}  {}",
+            field("code"),
+            field("name"),
+            field("net")
+        );
+    }
+    out.at_prefix(&book, seq);
+    out.effective(format!("period:{period}"));
+    out.event(
+        "close_recurring_rehearsal",
+        vec![
+            ("period", s(&inputs.period)),
+            ("source_known_at", Json::Int(i128::from(seq.0))),
+            (
+                "scratch_known_at",
+                Json::Int(i128::from(report.trial_balance.known_at.0)),
+            ),
+            ("through", s(inputs.through.render())),
+            (
+                "time_evidence",
+                inputs
+                    .time_evidence
+                    .as_ref()
+                    .map_or(Json::Null, entry_reference),
+            ),
+            ("recurring", Json::Arr(recurring)),
+            ("drafts", Json::Arr(staged)),
+            ("rows", Json::Arr(rows)),
+        ],
+        &human,
+    );
     Ok(())
 }
 

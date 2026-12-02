@@ -16884,6 +16884,41 @@ fn render_trial_balance_filtered(
     )
 }
 
+pub(crate) fn trial_balance_rows(
+    tb: &fa_registers::TrialBalance,
+    units: &fa_money::UnitRegistry,
+) -> Result<Vec<Json>, Fail> {
+    let render =
+        |unit, mantissa| render_amount(Amount::new(fa_money::UnitId(unit), mantissa), units);
+    tb.rows
+        .iter()
+        .map(|row| {
+            Ok(obj(vec![
+                ("code", s(&row.code)),
+                ("name", s(&row.name)),
+                ("type", s(row.account_type.name().unwrap_or("?"))),
+                ("debits", s(render(row.unit_id, row.debits)?)),
+                ("credits", s(render(row.unit_id, row.credits)?)),
+                (
+                    "net",
+                    s(render(
+                        row.unit_id,
+                        tb_net(&row.code, row.debits, row.credits)?,
+                    )?),
+                ),
+                (
+                    "debits_pending",
+                    s(render(row.unit_id, row.debits_pending)?),
+                ),
+                (
+                    "credits_pending",
+                    s(render(row.unit_id, row.credits_pending)?),
+                ),
+            ]))
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_trial_balance_inner(
     out: &Out,
@@ -16908,25 +16943,7 @@ fn render_trial_balance_inner(
         _ => periods_selector(periods),
     });
     let render = |unit: u32, m: i128| render_amount(Amount::new(fa_money::UnitId(unit), m), units);
-    let rows: Vec<Json> = tb
-        .rows
-        .iter()
-        .map(|r| {
-            Ok(obj(vec![
-                ("code", s(&r.code)),
-                ("name", s(&r.name)),
-                ("type", s(r.account_type.name().unwrap_or("?"))),
-                ("debits", s(render(r.unit_id, r.debits)?)),
-                ("credits", s(render(r.unit_id, r.credits)?)),
-                (
-                    "net",
-                    s(render(r.unit_id, tb_net(&r.code, r.debits, r.credits)?)?),
-                ),
-                ("debits_pending", s(render(r.unit_id, r.debits_pending)?)),
-                ("credits_pending", s(render(r.unit_id, r.credits_pending)?)),
-            ]))
-        })
-        .collect::<Result<_, Fail>>()?;
+    let rows = trial_balance_rows(tb, units)?;
     let pending_totals: Vec<Json> = tb
         .pending_unit_totals
         .iter()

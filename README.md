@@ -946,6 +946,20 @@ For a normal period, the MCP `fa_macro_prepare_close` call without a run
 includes the period list, trial balance and asset checklist at one recorded
 snapshot. The transition proposal and register verification inspect current state.
 
+To preview approved recurring entries followed by staged drafts, select a
+recorded sequence that contains the draft plans. When recurring entries are
+due, that sequence must also include a corroborated clock tick covering the
+period's last day. Repeat `--staged-draft` in execution order.
+
+```sh
+fa close dry-run --include-recurring --period FY2026-P03 --as-known-at "$SEQ" \
+  --staged-draft depreciation-march --staged-draft fx-march --json
+```
+
+The `close_recurring_rehearsal` result lists the original schedule, clock and
+draft references, hypothetical entries, and exact closing balances. Use
+`fa_close_dry_run` over MCP with `include_recurring` and a `staged_draft` array.
+
 To stage the checklist, open an owned draft. Pass the checklist's `known_at`
 and an explicit `--evidence <schedule-entry>=D:<oid>` binding for every due
 schedule. Use the `schedule_entry` value from the checklist. Every cited

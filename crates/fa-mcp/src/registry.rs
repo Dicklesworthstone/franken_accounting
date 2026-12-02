@@ -4378,23 +4378,18 @@ mod tests {
 
     #[test]
     fn integer_flags_reject_floating_point_numbers_directly() {
-        let reg = fa_cli::verbs::registry().unwrap();
-        let mcp = McpRegistry::parse(SOURCE, reg).unwrap();
-        let flag = mcp
-            .integer_flags
-            .first()
-            .expect("registry declares integer flags");
-        let prop = property(flag);
-        let tool = mcp
-            .tools
-            .iter()
-            .find(|t| t.allowed_flags.iter().any(|f| f == flag))
-            .expect("tool using integer flag");
-        let mut args = serde_json::Map::new();
-        args.insert(prop.clone(), json!(1.5));
+        let (mcp, reg) = embedded();
+        let tool = mcp.tool_by_wire("fa_notary_production").unwrap();
+        let arguments =
+            |start: JsonValue| json!({"action": "open", "target": "Matter", "start": start});
+        let integer = tool.invocation(&mcp, reg, &arguments(json!(1))).unwrap();
+        assert_eq!(
+            integer.argv,
+            ["production", "open", "Matter", "--start", "1", "--json"]
+        );
         let err = tool
-            .invocation(&mcp, reg, &JsonValue::Object(args))
+            .invocation(&mcp, reg, &arguments(json!(1.5)))
             .expect_err("float on integer flag must fail argv conversion");
-        assert!(err.message.contains(&prop), "{}", err.message);
+        assert!(err.message.contains("`start`"), "{}", err.message);
     }
 }

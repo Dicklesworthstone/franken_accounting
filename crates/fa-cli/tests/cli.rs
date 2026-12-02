@@ -13252,6 +13252,35 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     );
     assert_eq!(code, 0, "{out}");
     assert_eq!(run(true, &["statement", "issuances"]).0, 0);
+    let (code, request) = run(
+        true,
+        &[
+            "principal",
+            "key",
+            "retire",
+            "--prepare-retirement",
+            "--as",
+            "key-holder",
+        ],
+    );
+    assert_eq!(code, 0, "{request}");
+    let (code, receipt) = run(
+        true,
+        &[
+            "principal",
+            "key",
+            "retire",
+            "--sign-key",
+            &principal_key,
+            "--as",
+            "key-holder",
+        ],
+    );
+    assert_eq!(code, 0, "{receipt}");
+    assert_eq!(
+        text(&doc(&receipt), "key_id"),
+        text(&doc(&request), "key_id")
+    );
     // A restatement case (fa-75j4): opened, determined, read.
     assert_eq!(
         run(
@@ -15836,6 +15865,22 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
         "lease ended",
     ]);
     let cancelled_at = int(&stopped, "recorded_at").unwrap().to_string();
+    for (operation, items) in [
+        ("dry-run", "charges"),
+        ("fx-rates", "scopes"),
+        ("bank-coverage", "manifest_oids"),
+    ] {
+        let report = run_feed(&[
+            "close",
+            operation,
+            "--period",
+            "FY2026-P03",
+            "--as-known-at",
+            &cancelled_at,
+        ]);
+        assert_eq!(text(&report, "period"), "FY2026-P03");
+        assert!(arr(&report, items).is_empty());
+    }
     run_feed(&[
         "close",
         "dry-run",
