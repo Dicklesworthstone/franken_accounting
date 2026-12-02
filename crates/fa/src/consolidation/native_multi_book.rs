@@ -547,7 +547,14 @@ fn group_at<V: Vfs + Clone>(
             return Ok(Err(refused("a group entity occurs more than once")));
         }
         let source = &member.source;
-        match translation::plan_for_member(member, entity_id, spec.base_unit, &book.units, &chart) {
+        match translation::plan_for_member(
+            member,
+            entity_id,
+            at,
+            spec.base_unit,
+            &book.units,
+            &chart,
+        ) {
             Ok(Some(plan)) => translation_plans.push(plan),
             Ok(None) => {}
             Err(refusal) => return Ok(Err(refusal)),
@@ -856,6 +863,7 @@ fn group_at<V: Vfs + Clone>(
         selected,
         translated.map_or_else(Vec::new, |run| run.translations),
         &group.entity_codes,
+        at,
         run_digest,
     )?;
     Ok(Ok(NativeMultiBookConsolidation {

@@ -699,6 +699,20 @@ fn native_current_rate_cli_replays_history_for_exact_retained_earnings_and_cta()
         ),
         "1500"
     );
+    // The prior CAD balances belong to the subsidiary in this group. A fresh
+    // Worker cannot assign its carry to the parent by relabeling both members.
+    let mut reassigned = selected.clone();
+    let mut members = rows(&reassigned, "members").to_vec();
+    set(&mut members[0], "entity", Json::Str("S".into()));
+    set(&mut members[1], "entity", Json::Str("P".into()));
+    set(&mut reassigned, "members", Json::Arr(members));
+    let (exit, output) = f.consolidate("april-reassigned-entity.json", &april, &reassigned);
+    assert_eq!(exit, 3, "{output}");
+    assert!(
+        output.contains("different consolidation book or legal entity"),
+        "{output}"
+    );
+
     // Empty explicit lists must be checked in both periods. Silently ignoring
     // a historical selection would reuse a carry derived from another question.
     let mut missing_current = selected.clone();

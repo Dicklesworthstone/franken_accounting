@@ -301,9 +301,9 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    fn group(seed: u8) -> Ledger {
         let mut group = Ledger::new(
-            111,
+            seed,
             "USD",
             &["P", "S"],
             &[
@@ -347,6 +347,11 @@ impl Fixture {
             )
             .unwrap()
             .unwrap();
+        group
+    }
+
+    fn new() -> Self {
+        let group = Self::group(111);
         let mut parent = Ledger::new(
             112,
             "USD",
@@ -639,6 +644,49 @@ fn native_predecessor_carries_reported_earnings_and_delta_cta_into_next_period()
             .subsidiary
             .refuses("FY2026-P03", None, &selection)
             .contains("immediately preceding period")
+    );
+}
+
+#[test]
+fn native_carry_requires_the_original_group_entity_and_nondecreasing_group_prefix() {
+    let mut fixture = Fixture::new();
+    let january = fixture.january();
+    let selection = fixture.february(january.translation_carry(fixture.foreign_id()));
+    let mut members = fixture.members(FEBRUARY, &selection, None);
+    let read = cap(&["read"]);
+    let mut other = Fixture::group(114);
+    let refusal = other
+        .book
+        .consolidate_member_books(PRINCIPAL, &read, FEBRUARY, None, &members)
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        refusal
+            .message
+            .contains("different consolidation book or legal entity")
+    );
+
+    let earlier = CommitSeq(january.group.known_at.0 - 1);
+    let refusal = fixture
+        .group
+        .book
+        .consolidate_member_books(PRINCIPAL, &read, FEBRUARY, Some(earlier), &members)
+        .unwrap()
+        .unwrap_err();
+    assert!(refusal.message.contains("later consolidation book prefix"));
+
+    members[0].entity_code = "S".into();
+    members[1].entity_code = "P".into();
+    let refusal = fixture
+        .group
+        .book
+        .consolidate_member_books(PRINCIPAL, &read, FEBRUARY, None, &members)
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        refusal
+            .message
+            .contains("different consolidation book or legal entity")
     );
 }
 

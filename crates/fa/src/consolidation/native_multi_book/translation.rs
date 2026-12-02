@@ -72,6 +72,7 @@ pub struct NativeMemberTranslation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeTranslationCarry {
     source: BookSnapshot,
+    group: TranslationGroupCoordinate,
     functional_unit: UnitId,
     reporting_unit: UnitId,
     units_digest: [u8; 32],
@@ -121,8 +122,17 @@ impl NativeMultiBookConsolidation {
     }
 }
 
+/// The entity identity is derived from the consolidation book ID and entity
+/// code. Its journal prefix is independent of the foreign member's prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TranslationGroupCoordinate {
+    entity: Id128,
+    known_at: CommitSeq,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct PreparedTranslation {
+    opening_group: Option<TranslationGroupCoordinate>,
     reporting_unit: UnitId,
     retained_account: u128,
     retained_code: String,
@@ -723,6 +733,7 @@ fn finish_preparation(
         &[&writer.finish().map_err(encoding)?],
     ));
     Ok(Ok(PreparedTranslation {
+        opening_group: selected.opening.as_ref().map(|carry| carry.group),
         reporting_unit: selected.reporting_unit,
         retained_account: basis.retained_account,
         retained_code: basis.retained_code,
@@ -744,6 +755,7 @@ fn finish_preparation(
 pub(super) fn plan_for_member(
     member: &NativeConsolidationMember,
     entity_id: Id128,
+    group_known_at: CommitSeq,
     reporting_unit: UnitId,
     group_units: &fa_money::UnitRegistry,
     group_chart: &[Account],
@@ -765,6 +777,18 @@ pub(super) fn plan_for_member(
         }
         return Ok(None);
     };
+    if let Some(prior) = prepared.opening_group {
+        if prior.entity != entity_id {
+            return Err(invalid(
+                "the translation carry belongs to a different consolidation book or legal entity; replay the predecessor for this group entity",
+            ));
+        }
+        if prior.known_at > group_known_at {
+            return Err(invalid(
+                "the predecessor translation uses a later consolidation book prefix than the requested run",
+            ));
+        }
+    }
     if source.functional_unit == reporting_unit || prepared.reporting_unit != reporting_unit {
         return Err(invalid(
             "the native translation reporting currency differs from the group or translates an at-par member",
@@ -821,6 +845,7 @@ pub(super) fn reports_and_carries(
     selected: &[NativeConsolidationMember],
     translated: Vec<MemberTranslationResult>,
     entities: &BTreeMap<Id128, String>,
+    group_known_at: CommitSeq,
     run_digest: Oid,
 ) -> Result<
     (
@@ -845,6 +870,10 @@ pub(super) fn reports_and_carries(
             .as_ref()
             .ok_or_else(|| corrupt("native translation basis is missing"))?;
         let carry = NativeTranslationCarry {
+            group: TranslationGroupCoordinate {
+                entity: result.entity_id,
+                known_at: group_known_at,
+            },
             source: source.snapshot.clone(),
             functional_unit: source.functional_unit,
             reporting_unit: prepared.reporting_unit,
