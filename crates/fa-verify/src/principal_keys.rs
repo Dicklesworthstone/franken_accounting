@@ -142,6 +142,14 @@ impl KeyGeneration {
                 self.generation
             ));
         }
+        if let Some(before) = previous
+            && (self.book_id != before.book_id || self.principal != before.principal)
+        {
+            return Err(format!(
+                "generation {expected} does not match generation {}'s book or principal",
+                before.generation
+            ));
+        }
         let message = self.registration();
         ed25519::verify(&self.public_key, &message, &self.possession).map_err(|e| {
             format!(
@@ -239,4 +247,38 @@ pub(crate) fn chain_grade(chain: &[KeyGeneration]) -> Result<(), String> {
         previous = Some(key);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_gen(book_id: [u8; 16], principal: u128, generation: u32) -> KeyGeneration {
+        KeyGeneration {
+            book_id,
+            principal,
+            generation,
+            public_key: [9; 32],
+            possession: [0; 64],
+            endorsement: (generation > 0).then_some([0; 64]),
+        }
+    }
+
+    #[test]
+    fn admit_refuses_cross_book_or_cross_principal_rotation() {
+        let gen0 = dummy_gen([1; 16], 7, 0);
+
+        let wrong_book = dummy_gen([2; 16], 7, 1);
+        let err = wrong_book.admit(Some(&gen0), 1).unwrap_err();
+        assert!(err.contains("book or principal"), "{err}");
+
+        let wrong_principal = dummy_gen([1; 16], 8, 1);
+        let err = wrong_principal.admit(Some(&gen0), 1).unwrap_err();
+        assert!(err.contains("book or principal"), "{err}");
+
+        // Matching book and principal proceeds to cryptographic possession check.
+        let matching = dummy_gen([1; 16], 7, 1);
+        let err = matching.admit(Some(&gen0), 1).unwrap_err();
+        assert!(err.contains("possession proof"), "{err}");
+    }
 }
