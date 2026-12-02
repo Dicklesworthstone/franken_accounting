@@ -387,6 +387,133 @@ fn prepare_close_macro_discovers_due_asset_charges_at_trial_balance_snapshot() {
 }
 
 #[test]
+fn prepare_close_macro_previews_staged_drafts_at_the_inventory_prefix() {
+    let fixture = Fixture::new();
+    let names = ["z's first", "--robot"];
+    let mut plans = Vec::new();
+    for (index, (name, amount)) in names.iter().zip(["15.00 USD", "5.00 USD"]).enumerate() {
+        cli_data(&[
+            "draft",
+            "new",
+            "--book",
+            &fixture.book_arg,
+            "--json",
+            "--",
+            name,
+        ]);
+        let key = format!("macro-close-forecast-{index}");
+        let input = fixture.dir.join(format!("{key}.json"));
+        std::fs::write(&input, intent(&key, amount).to_string()).unwrap();
+        plans.push(wire(&cli_data(&[
+            "post",
+            "--intent",
+            input.to_str().unwrap(),
+            "--evidence",
+            &fixture.evidence,
+            &format!("--draft={name}"),
+            "--book",
+            &fixture.book_arg,
+            "--json",
+        ])));
+    }
+    let before = head(&fixture.book_arg);
+    let original = wire(&fixture.trial_balance());
+    let mut mcp = Mcp::start_with(
+        &fixture.book,
+        &[
+            "--cluster",
+            "fa.close",
+            "--principal",
+            "macro-forecast-reader",
+        ],
+    );
+    mcp.discover();
+    let (error, text, result) = call_tool(
+        &mut mcp,
+        "fa_macro_prepare_close",
+        json!({"period": PERIOD, "include_recurring": true, "staged_draft": names}),
+    );
+    assert!(!error, "{text}");
+    let payload = wire(&text);
+    let steps = payload["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 6);
+    let pinned = &steps[0]["coordinate"]["known_at"];
+    assert_eq!(&steps[1]["coordinate"]["known_at"], pinned);
+    assert_eq!(&steps[4]["coordinate"]["known_at"], pinned);
+    assert!(steps[3]["coordinate"]["known_at"].as_u64().unwrap() > pinned.as_u64().unwrap());
+    let preview = &steps[5];
+    assert_eq!(preview["step"], "close_recurring_rehearsal");
+    assert_eq!(preview["events"], json!(["close_recurring_rehearsal"]));
+    assert_eq!(preview["tool"], "fa_close_dry_run");
+    assert_eq!(&preview["coordinate"]["known_at"], pinned);
+    assert_eq!(&preview["data"]["source_known_at"], pinned);
+    assert_eq!(preview["data"]["recurring"], json!([]));
+    let drafts = preview["data"]["drafts"].as_array().unwrap();
+    assert_eq!(drafts.len(), 2);
+    for ((draft, name), plan) in drafts.iter().zip(names).zip(&plans) {
+        assert_eq!(draft["name"], name);
+        assert_eq!(draft["plans"][0]["entry"], plan["control_entry"]);
+        assert_eq!(draft["effects"][0]["entry"], plan["entry"]);
+    }
+    let amount = preview["data"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["code"] == "6000")
+        .unwrap();
+    assert_eq!(amount["debits"], "20.00 USD");
+    let words = fa_mcp::registry::shell_split(preview["command"].as_str().unwrap());
+    let sequence = pinned.as_u64().unwrap().to_string();
+    assert_eq!(
+        words,
+        [
+            "fa",
+            "close",
+            "dry-run",
+            "--include-recurring",
+            "--period",
+            PERIOD,
+            "--staged-draft",
+            names[0],
+            "--staged-draft=--robot",
+            "--as-known-at",
+            &sequence,
+        ]
+    );
+    assert_eq!(envelope(&result)["coordinate"], steps[3]["coordinate"]);
+    assert_eq!(payload["certificates"], json!([]));
+    let (error, direct, result) = call_tool(
+        &mut mcp,
+        "fa_close_dry_run",
+        json!({
+            "period": PERIOD,
+            "include_recurring": true,
+            "staged_draft": names,
+            "as_known_at": sequence,
+        }),
+    );
+    assert!(!error, "{direct}");
+    assert_eq!(wire(&direct), preview["data"]);
+    assert_eq!(envelope(&result)["coordinate"], preview["coordinate"]);
+    assert_eq!(mcp.finish(), 0);
+    let receipts = access_receipts_since(&fixture.book_arg, before, "macro-forecast-reader");
+    assert!(
+        receipts.ends_with(&[
+            "close dry-run".to_owned(),
+            "close dry-run".to_owned(),
+            "close dry-run".to_owned(),
+        ]),
+        "{receipts:?}"
+    );
+    for plan in plans {
+        fixture.assert_unposted(plan["entry"].as_str().unwrap());
+    }
+    let mut after = wire(&fixture.trial_balance());
+    after["known_at"] = original["known_at"].clone();
+    assert_eq!(after, original);
+}
+
+#[test]
 fn draft_rehearsal_over_stdio_preserves_agent_plans_and_retained_replay() {
     let fixture = Fixture::new();
     let human_name = "human-close-review";

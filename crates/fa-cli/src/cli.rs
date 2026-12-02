@@ -5905,7 +5905,9 @@ fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             // Class admission must precede that observation too.
             fa_policy::require_class(&capability, Some(EntryClass::PERIOD_CONTROL))
                 .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-            let bound_preview = ctx.authority().is_some() && period_plan_only("period", args);
+            let plan_only = period_plan_only("period", args);
+            let read_only_bound_preview =
+                ctx.authority().is_some() && plan_only && !capability.holds(op);
             let mut book = ctx.books.open(args)?;
             let transition_key = |book: &Book| -> Result<Vec<u8>, Fail> {
                 if let Some(key) = args.flag("--key") {
@@ -5914,12 +5916,12 @@ fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 // The visible period row's version starts at its state
                 // transition. Reopening can return to the same state name,
                 // while unrelated approvals do not change this version.
-                let version = if bound_preview {
+                let version = if read_only_bound_preview {
                     book.read_scope(who, &capability)??
                         .period_at(code, None)??
                         .map(|period| period.created_at)
                 } else {
-                    book.period_transition_version(code, transition, who, &capability)??
+                    book.period_transition_version(code, transition, who, &capability, plan_only)??
                 }
                 .map_or(0, |seq| seq.0);
                 let digest = fa_model::domain_digest(
@@ -14054,6 +14056,7 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             return Err(usage("--fiscal-year must be a year", "--fiscal-year 2026"));
         }
         if args.flag("--fiscal-year").is_none() && args.flag_all("--period").is_empty() {
+            let _ = ctx.books.locate(args)?;
             return Err(usage(
                 "no periods selected",
                 "--period FY2026-P03 (repeatable) or --fiscal-year 2026",

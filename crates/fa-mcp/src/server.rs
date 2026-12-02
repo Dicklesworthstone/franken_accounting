@@ -8,7 +8,7 @@
 //! The adapter keeps the session's [`Memory`] for the detectors that need
 //! what this session has seen.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -32,7 +32,7 @@ use crate::dispatch::{self, Reply, to_wire};
 use crate::errors::StructuredError;
 use crate::registry::{
     Invocation, MACROS, MacroSpec, McpRegistry, RESOURCES, ToolSpec, UNAVAILABLE_RESOURCES,
-    macro_by_wire,
+    macro_by_wire, push_value_flag,
 };
 
 /// The law registries `resource://fa/laws` serves verbatim (the TOML the
@@ -444,7 +444,7 @@ impl Adapter {
                 format!("example: {}", spec.example),
             ));
         };
-        let declared: Vec<&str> = spec.properties.iter().map(|(k, _)| *k).collect();
+        let declared: Vec<&str> = spec.properties.iter().map(|(k, _, _)| *k).collect();
         for key in object.keys() {
             if !declared.contains(&key.as_str()) {
                 let fix = match fa_cli::args::nearest(key, &declared) {
@@ -494,6 +494,56 @@ impl Adapter {
             "fa.macro.prepare_close" => {
                 let period = get_str("period", true)?.unwrap_or_default();
                 let run = get_str("run", false)?;
+                let include_recurring = match object.get("include_recurring") {
+                    None => false,
+                    Some(JsonValue::Bool(include)) => *include,
+                    Some(_) => {
+                        return Err(StructuredError::arguments(
+                            "`include_recurring` must be a boolean",
+                            "set include_recurring to true to request a standalone forecast",
+                        ));
+                    }
+                };
+                let staged_draft = object.get("staged_draft");
+                if (include_recurring && run.is_some())
+                    || (!include_recurring && staged_draft.is_some())
+                {
+                    return Err(StructuredError::arguments(
+                        "`staged_draft` requires `include_recurring`, which cannot be combined with `run`",
+                        "choose a standalone forecast with include_recurring or an existing run",
+                    ));
+                }
+                let draft_list: &[JsonValue] = match staged_draft {
+                    None => &[],
+                    Some(JsonValue::Array(list)) => list.as_slice(),
+                    Some(_) => {
+                        return Err(StructuredError::arguments(
+                            "`staged_draft` must be an array of draft names",
+                            "supply draft names in the order they should run",
+                        ));
+                    }
+                };
+                let mut distinct = BTreeSet::new();
+                let mut staged_args = Vec::new();
+                for item in draft_list {
+                    let Some(name) = item.as_str().filter(|name| {
+                        !name.is_empty()
+                            && name.trim() == *name
+                            && !name.chars().any(char::is_control)
+                    }) else {
+                        return Err(StructuredError::arguments(
+                            "`staged_draft` takes non-empty names without surrounding whitespace or control characters",
+                            "supply the exact names shown by draft list",
+                        ));
+                    };
+                    if !distinct.insert(name) {
+                        return Err(StructuredError::arguments(
+                            "`staged_draft` names must be distinct",
+                            "list each open draft once in execution order",
+                        ));
+                    }
+                    push_value_flag(&mut staged_args, "--staged-draft", name);
+                }
                 let mut steps = vec![
                     (
                         "period_list",
@@ -556,8 +606,24 @@ impl Adapter {
                     steps.push((
                         "close_asset_charges",
                         "fa_close_dry_run",
-                        vec!["close".into(), "dry-run".into(), "--period".into(), period],
+                        vec![
+                            "close".into(),
+                            "dry-run".into(),
+                            "--period".into(),
+                            period.clone(),
+                        ],
                     ));
+                    if include_recurring {
+                        let mut argv = vec![
+                            "close".into(),
+                            "dry-run".into(),
+                            "--include-recurring".into(),
+                            "--period".into(),
+                            period,
+                        ];
+                        argv.extend(staged_args);
+                        steps.push(("close_recurring_rehearsal", "fa_close_dry_run", argv));
+                    }
                 }
                 steps
             }
@@ -685,7 +751,12 @@ impl Adapter {
             if report_step && let Some(known_at) = report_known_at {
                 raw_argv.extend(["--as-known-at".into(), known_at.to_string()]);
             }
-            if standalone_close && matches!(step_name, "trial_balance" | "close_asset_charges") {
+            if standalone_close
+                && matches!(
+                    step_name,
+                    "trial_balance" | "close_asset_charges" | "close_recurring_rehearsal"
+                )
+            {
                 let period_list = step_records.first().ok_or_else(|| {
                     StructuredError::foundation("the close preparation has no period inventory")
                 })?;
@@ -805,7 +876,10 @@ impl Adapter {
             // historical financial reports with that later frontier.
             if !step_coordinate.is_null()
                 && (!certifies_period || report_step)
-                && step_name != "close_asset_charges"
+                && !matches!(
+                    step_name,
+                    "close_asset_charges" | "close_recurring_rehearsal"
+                )
             {
                 last_coordinate = step_coordinate.clone();
             }
@@ -829,7 +903,7 @@ impl Adapter {
             step_records.push(json!({
                 "step": step_name,
                 "tool": tool_wire,
-                "command": format!("fa {}", raw_argv.join(" ")),
+                "command": macro_command(&raw_argv),
                 "events": reply.lines.iter().map(|l| l.event.clone()).collect::<Vec<_>>(),
                 "coordinate": step_coordinate,
                 "certificate": step_cert,
@@ -1143,6 +1217,25 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn macro_command(argv: &[String]) -> String {
+    let mut command = String::from("fa");
+    for word in argv {
+        command.push(' ');
+        if !word.is_empty()
+            && word
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:/=@+".contains(&byte))
+        {
+            command.push_str(word);
+        } else {
+            command.push('\'');
+            command.push_str(&word.replace('\'', "'\\''"));
+            command.push('\'');
+        }
+    }
+    command
 }
 
 /// The same authority-first refusal applies before dispatch and when the
@@ -1642,38 +1735,46 @@ mod tests {
 
     #[test]
     fn final_discovery_fits_the_protocol_with_maximum_launch_identity_and_all_clusters() {
-        let mut launch = config();
-        // Quotes exercise JSON expansion at the maximum admitted byte length.
-        launch.principal = "\"".repeat(256);
-        let adapter = Adapter::new(launch.clone()).expect("maximum launch identity");
-        launch.clusters = adapter
-            .mcp
-            .clusters
-            .iter()
-            .filter(|cluster| cluster.on_demand)
-            .map(|cluster| cluster.name.clone())
-            .collect();
-        let server = build_server(launch).expect("a usable server, without opening the book");
-        let discovery = server.server_discovery().expect("final protocol discovery");
-        let instructions = discovery
-            .instructions()
-            .expect("accounting guidance")
-            .as_str();
-        assert!(fastmcp_rust::ServerInstructions::new(instructions).is_ok());
-        assert!(instructions.contains("tools/list"));
-        assert!(instructions.contains("resources/list"));
-        assert!(instructions.contains("FA-REF-013"));
-        assert!(instructions.contains("never invent balancing legs"));
-        assert!(instructions.contains(&adapter.authority_json().to_string()));
-        for cluster in &adapter.mcp.clusters {
-            assert!(instructions.contains(&cluster.name), "{}", cluster.name);
-            assert!(instructions.contains(&cluster.doc), "{}", cluster.name);
-        }
-        for workflow in MACROS {
-            assert!(instructions.contains(&workflow.wire_name()));
-        }
-        for (uri, _) in RESOURCES {
-            assert!(instructions.contains(uri), "{uri}");
+        for profile in [LaunchProfile::Agent, LaunchProfile::Preparer] {
+            let mut launch = config();
+            // Quotes exercise JSON expansion at the maximum admitted byte length.
+            launch.principal = "\"".repeat(256);
+            launch.profile = profile;
+            launch.grants = profile
+                .ceiling()
+                .iter()
+                .map(|op| op.name().into())
+                .collect();
+            let adapter = Adapter::new(launch.clone()).expect("maximum launch identity");
+            launch.clusters = adapter
+                .mcp
+                .clusters
+                .iter()
+                .filter(|cluster| cluster.on_demand)
+                .map(|cluster| cluster.name.clone())
+                .collect();
+            let server = build_server(launch).expect("a usable server, without opening the book");
+            let discovery = server.server_discovery().expect("final protocol discovery");
+            let instructions = discovery
+                .instructions()
+                .expect("accounting guidance")
+                .as_str();
+            assert!(fastmcp_rust::ServerInstructions::new(instructions).is_ok());
+            assert!(instructions.contains("tools/list"));
+            assert!(instructions.contains("resources/list"));
+            assert!(instructions.contains("FA-REF-013"));
+            assert!(instructions.contains("never invent balancing legs"));
+            assert!(instructions.contains(&adapter.authority_json().to_string()));
+            for cluster in &adapter.mcp.clusters {
+                assert!(instructions.contains(&cluster.name), "{}", cluster.name);
+                assert!(instructions.contains(&cluster.doc), "{}", cluster.name);
+            }
+            for workflow in MACROS {
+                assert!(instructions.contains(&workflow.wire_name()));
+            }
+            for (uri, _) in RESOURCES {
+                assert!(instructions.contains(uri), "{uri}");
+            }
         }
     }
 
@@ -2185,6 +2286,15 @@ mod tests {
         let mac = macro_by_wire("fa_macro_prepare_close").unwrap();
         let schema = mac.input_schema();
         assert_eq!(schema["properties"]["run"]["type"], json!("string"));
+        assert_eq!(
+            schema["properties"]["include_recurring"]["type"],
+            json!("boolean")
+        );
+        assert_eq!(schema["properties"]["staged_draft"]["type"], json!("array"));
+        assert_eq!(
+            schema["properties"]["staged_draft"]["items"]["type"],
+            json!("string")
+        );
         assert_eq!(schema["required"], json!(["period"]));
         assert!(!mac.publishes);
         for run in [
@@ -2198,6 +2308,23 @@ mod tests {
                 .call_macro(mac, &json!({"period": "FY2026-P03", "run": run}))
                 .expect_err("invalid run is refused before opening the absent book");
             assert_eq!(error.exit, 2, "{error:?}");
+            assert_eq!(error.detector.as_deref(), Some("arguments"));
+        }
+        for mut arguments in [
+            json!({"include_recurring": "true"}),
+            json!({"include_recurring": null}),
+            json!({"include_recurring": true, "run": "march-close"}),
+            json!({"staged_draft": ["fees"]}),
+            json!({"include_recurring": true, "staged_draft": "fees"}),
+            json!({"include_recurring": true, "staged_draft": [true]}),
+            json!({"include_recurring": true, "staged_draft": [" fees"]}),
+            json!({"include_recurring": true, "staged_draft": ["fees", "fees"]}),
+        ] {
+            arguments["period"] = json!("FY2026-P03");
+            let error = adapter
+                .call_macro(mac, &arguments)
+                .expect_err("invalid preview arguments must refuse before opening the absent book");
+            assert_eq!(error.exit, 2, "{arguments}: {error:?}");
             assert_eq!(error.detector.as_deref(), Some("arguments"));
         }
         let no_read = Adapter::new(ServerConfig {

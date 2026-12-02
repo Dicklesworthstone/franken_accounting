@@ -1956,11 +1956,12 @@ impl Book {
         transition: PeriodTransition,
         principal: VId,
         capability: &fa_journal::Capability,
+        plan_only: bool,
     ) -> Outcome<Option<CommitSeq>> {
         let purposes = self.purposes();
         with_store!(&self.store, core => core.query(&purposes, |db, book| {
             Ok(fa_journal::period::period_transition_version(
-                db, &purposes, book, period_code, transition, principal, capability,
+                db, &purposes, book, period_code, transition, principal, capability, plan_only,
             )?)
         }))
     }

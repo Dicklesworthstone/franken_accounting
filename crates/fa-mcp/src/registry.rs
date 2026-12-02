@@ -111,11 +111,18 @@ pub struct MacroSpec {
     pub id: &'static str,
     pub name: &'static str,
     pub summary: &'static str,
-    pub properties: &'static [(&'static str, &'static str)],
+    pub properties: &'static [(&'static str, MacroProperty, &'static str)],
     pub required: &'static [&'static str],
     pub example: &'static str,
     /// Whether a successful run retains certificates in the book.
     pub publishes: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MacroProperty {
+    Text,
+    Boolean,
+    TextList,
 }
 
 /// The workflow macros the server exposes (plan §15.4).
@@ -123,15 +130,27 @@ pub const MACROS: &[MacroSpec] = &[
     MacroSpec {
         id: "fa.macro.prepare_close",
         name: "prepare_close",
-        summary: "Inspect period state, compute the period's trial balance, and verify derived registers against the fold. With run, inspect its durable task status and rehearse the remaining reviewed monetary tasks together; the period must match the run. Without run, use one snapshot for the period list, trial balance and normal-period asset checklist, and prepare a Scheduled period-close proposal. Use fa_close_stage_assets with explicit evidence to stage that checklist. Use fa_close_dry_run with certify: true to retain a combined run review.",
+        summary: "Inspect the period, compute its trial balance and verify registers. With run, rehearse its remaining reviewed tasks. Without run, prepare a Scheduled close proposal and discover due asset charges. Set include_recurring to preview due recurrence and staged_draft effects at the trial balance sequence. Stage asset charges with fa_close_stage_assets and explicit evidence. Retain a run review with fa_close_dry_run and certify: true.",
         properties: &[
             (
                 "period",
+                MacroProperty::Text,
                 "fiscal period code to prepare for close (for example `FY2026-P03`); must match the immutable period when run is supplied",
             ),
             (
                 "run",
+                MacroProperty::Text,
                 "optional existing close-run name; rehearse its complete remaining task graph, preserving dependencies and completed receipts (for example `march-close`)",
+            ),
+            (
+                "include_recurring",
+                MacroProperty::Boolean,
+                "preview due recurring entries at the normal period's inventory snapshot; omit run",
+            ),
+            (
+                "staged_draft",
+                MacroProperty::TextList,
+                "optional ordered list of distinct staged draft names to rehearse after recurring entries; requires include_recurring",
             ),
         ],
         required: &["period"],
@@ -145,10 +164,12 @@ pub const MACROS: &[MacroSpec] = &[
         properties: &[
             (
                 "account",
+                MacroProperty::Text,
                 "account code to inspect for open items and cash matching (for example `1000` or `1200`)",
             ),
             (
                 "period",
+                MacroProperty::Text,
                 "optional fiscal period code for a trial-balance check (for example `FY2026-P03`)",
             ),
         ],
@@ -163,10 +184,12 @@ pub const MACROS: &[MacroSpec] = &[
         properties: &[
             (
                 "account",
+                MacroProperty::Text,
                 "leaf account code to investigate (for example `1000`)",
             ),
             (
                 "period",
+                MacroProperty::Text,
                 "fiscal period code to explain (for example `FY2026-P03`)",
             ),
         ],
@@ -180,6 +203,7 @@ pub const MACROS: &[MacroSpec] = &[
         summary: "Retain certified trial-balance, balance-sheet, and income-statement reports at the trial balance's recorded frontier, then verify the current entry accumulator. Each step records its coordinate and provenance.",
         properties: &[(
             "period",
+            MacroProperty::Text,
             "fiscal period code for the certified audit package (for example `FY2026-P03`)",
         )],
         required: &["period"],
@@ -233,14 +257,15 @@ impl MacroSpec {
     #[must_use]
     pub fn input_schema(&self) -> JsonValue {
         let mut props = JsonMap::new();
-        for (name, desc) in self.properties {
-            props.insert(
-                (*name).to_string(),
-                json!({
-                    "type": "string",
-                    "description": *desc,
+        for (name, property, desc) in self.properties {
+            let schema = match property {
+                MacroProperty::Text => json!({"type": "string", "description": desc}),
+                MacroProperty::Boolean => json!({"type": "boolean", "description": desc}),
+                MacroProperty::TextList => json!({
+                    "type": "array", "items": {"type": "string"}, "description": desc,
                 }),
-            );
+            };
+            props.insert((*name).to_string(), schema);
         }
         let required: Vec<String> = self.required.iter().map(|s| (*s).to_string()).collect();
         json!({
@@ -408,6 +433,16 @@ fn opt_strs(t: &Table, key: &str, what: &str) -> Result<Option<Vec<String>>, Str
 #[must_use]
 pub fn property(flag: &str) -> String {
     flag.trim_start_matches("--").replace('-', "_")
+}
+
+/// Preserve a string as one flag value through the CLI's alias and correction
+/// passes. Those passes inspect standalone option-shaped tokens.
+pub(crate) fn push_value_flag(argv: &mut Vec<String>, flag: &str, value: &str) {
+    if value.starts_with("--") {
+        argv.push(format!("{flag}={value}"));
+    } else {
+        argv.extend([flag.to_owned(), value.to_owned()]);
+    }
 }
 
 impl McpRegistry {
@@ -1808,8 +1843,7 @@ impl ToolSpec {
                                 fix: format!("`{prop}`: [\"…\", …]"),
                             });
                         };
-                        argv.push(f.clone());
-                        argv.push(v.clone());
+                        push_value_flag(&mut argv, f, v);
                     }
                 }
                 Some(JsonValue::Array(_)) => {
@@ -1829,8 +1863,7 @@ impl ToolSpec {
                             fix: "supply the complete declared CSV layout as a JSON string; host layout paths and stdin aliases are not accepted".into(),
                         });
                     }
-                    argv.push(f.clone());
-                    argv.push(v.clone());
+                    push_value_flag(&mut argv, f, v);
                 }
                 Some(other) => {
                     return Err(ArgError {
@@ -4238,7 +4271,7 @@ mod tests {
             .tool_by_wire("fa_close_year_end")
             .expect("governed year-end draft tool");
         assert!(mcp.cluster("fa.close").unwrap().on_demand);
-        assert_eq!(mcp.tools_of("fa.close").count(), 6);
+        assert_eq!(mcp.tools_of("fa.close").count(), 7);
         assert_eq!(
             mcp.tool_for("close", Some("status")).unwrap().wire_name(),
             "fa_close_status"

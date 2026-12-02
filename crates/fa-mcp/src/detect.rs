@@ -203,10 +203,7 @@ fn instant_day(value: &str) -> Option<String> {
         if rest.is_empty() {
             return None;
         }
-        if rest.starts_with(['T', 't', ' '])
-            || rest.ends_with(['Z', 'z'])
-            || rest.contains('+')
-        {
+        if rest.starts_with(['T', 't', ' ']) || rest.ends_with(['Z', 'z']) || rest.contains('+') {
             return Some(value[..10].to_string());
         }
         return None;
@@ -1751,7 +1748,17 @@ mod tests {
         assert_eq!(e.detector.as_deref(), Some("instant_for_date"));
 
         let mut memory = Memory::default();
-        let first = intent("2026-02-15", "k-closed", json!("50.00 USD"));
+        // `intent(...)` hardcodes 1500.00 USD on the credit leg, so build a
+        // balanced 50.00 USD entry whose legs match the reordered/uppercase retry.
+        let first = json!({"intent": {
+            "effective_date": "2026-02-15",
+            "idempotency_key": "k-closed",
+            "description": "rent",
+            "legs": [
+                {"side": "debit", "account": "6000", "amount": "50.00 USD"},
+                {"side": "credit", "account": "1000", "amount": "50.00 USD"}
+            ]
+        }});
         remember(
             &mut memory,
             &post,

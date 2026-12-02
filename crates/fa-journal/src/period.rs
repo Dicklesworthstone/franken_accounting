@@ -1656,8 +1656,10 @@ fn admit_transition<V: asupersync::fs::Vfs + Clone>(
 }
 
 /// Read the selected period version for a transition's generated request key.
-/// Apply the same current authority and reach as the direct transition before
-/// reading the period row.
+/// Apply the same current authority and reach as the transition before reading
+/// the period row; direct writes additionally require [`fa_policy::admit_direct_write`]
+/// while `plan_only` previews admit `requires_dry_run` preparation capabilities.
+#[allow(clippy::too_many_arguments)]
 pub fn period_transition_version<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     ctx: &PurposeContexts,
@@ -1666,11 +1668,12 @@ pub fn period_transition_version<V: asupersync::fs::Vfs + Clone>(
     transition: PeriodTransition,
     principal: VId,
     capability: &Capability,
+    plan_only: bool,
 ) -> Outcome<Option<CommitSeq>> {
     ctx.query()
         .checkpoint()
         .map_err(WriteTxnError::Interrupted)?;
-    if let Err(denial) = fa_policy::admit_direct_write(capability) {
+    if !plan_only && let Err(denial) = fa_policy::admit_direct_write(capability) {
         return Ok(Err(policy::refusal(&denial)));
     }
     if let Err(refusal) =

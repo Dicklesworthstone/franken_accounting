@@ -959,6 +959,9 @@ fa close dry-run --include-recurring --period FY2026-P03 --as-known-at "$SEQ" \
 The `close_recurring_rehearsal` result lists the original schedule, clock and
 draft references, hypothetical entries, and exact closing balances. Use
 `fa_close_dry_run` over MCP with `include_recurring` and a `staged_draft` array.
+Set the same options on `fa_macro_prepare_close` to include the forecast at
+the macro's period inventory and trial-balance sequence. Omit `run` for this
+standalone forecast.
 
 To stage the checklist, open an owned draft. Pass the checklist's `known_at`
 and an explicit `--evidence <schedule-entry>=D:<oid>` binding for every due
