@@ -852,11 +852,14 @@ fn add_dag_edge(
     adj: &mut [Vec<usize>],
     rev_adj: &mut [Vec<usize>],
     edge: DagEdge,
-) {
+    meter: &mut Meter<'_>,
+) -> Result<(), Error> {
+    meter.step(1)?;
     let idx = edges.len();
     adj[edge.from].push(idx);
     rev_adj[edge.to].push(idx);
     edges.push(edge);
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -946,6 +949,7 @@ fn trace_libr(
                 .ok_or(Error::Overflow("account withdrawal"))?;
         }
         for &a in &active_assets {
+            meter.step(1)?;
             let mid = balances.get(&a).copied().unwrap_or(0);
             if mid > 0 {
                 hold_caps[b_idx].insert(a, mid.min(source_amount));
@@ -979,19 +983,31 @@ fn trace_libr(
     let v_held_sink = 1usize;
     let v_diss_sink = 2usize;
     let state_base = 3usize;
+    let state_slots = num_batches
+        .checked_add(1)
+        .and_then(|steps| steps.checked_mul(a_count))
+        .ok_or(Error::Limit("max_steps"))?;
+    let arrive_base = state_base
+        .checked_add(state_slots)
+        .ok_or(Error::Limit("max_steps"))?;
+    let arrive_slots = num_batches
+        .checked_mul(a_count)
+        .ok_or(Error::Limit("max_steps"))?;
+    let mut next_vertex = arrive_base
+        .checked_add(arrive_slots)
+        .ok_or(Error::Limit("max_steps"))?;
     let state_node =
         |a: u128, step: usize| -> usize { state_base + step * a_count + asset_idx[&a] };
-    let arrive_base = state_base + (num_batches + 1) * a_count;
     let arrive_node =
         |a: u128, b_idx: usize| -> usize { arrive_base + b_idx * a_count + asset_idx[&a] };
-    let mut next_vertex = arrive_base + num_batches * a_count;
     let mut diss_nodes: Vec<(usize, usize, Transfer)> = Vec::new();
     let mut rep_nodes: Vec<(usize, usize, Transfer)> = Vec::new();
     for (b_idx, batch) in batches.iter().enumerate().skip(b_source) {
         for &t in *batch {
+            meter.step(1)?;
             if b_idx > b_source && assets.contains(&t.from) && !assets.contains(&t.to) {
                 diss_nodes.push((next_vertex, b_idx, t));
-                next_vertex += 1;
+                next_vertex = next_vertex.checked_add(1).ok_or(Error::Limit("max_steps"))?;
             }
             if b_idx > b_source
                 && !assets.contains(&t.from)
@@ -999,10 +1015,15 @@ fn trace_libr(
                 && replenish_entries.contains(&t.entry)
             {
                 rep_nodes.push((next_vertex, b_idx, t));
-                next_vertex += 1;
+                next_vertex = next_vertex.checked_add(1).ok_or(Error::Limit("max_steps"))?;
             }
         }
     }
+
+    // Charge vertex table size before allocating adj/rev_adj so wide multi-asset
+    // histories fail closed on max_steps or cancellation rather than allocating unbounded RAM.
+    let vertex_work = u64::try_from(next_vertex).map_err(|_| Error::Limit("max_steps"))?;
+    meter.step(vertex_work)?;
 
     let mut edges: Vec<DagEdge> = Vec::new();
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); next_vertex];
@@ -1029,7 +1050,8 @@ fn trace_libr(
                     }),
                     terminal: None,
                 },
-            );
+                meter,
+            )?;
         }
     }
     if let Some(&survive) = survive_caps[b_source].get(&source_account) {
@@ -1046,7 +1068,8 @@ fn trace_libr(
                 hop: None,
                 terminal: None,
             },
-        );
+            meter,
+        )?;
     }
 
     // Subsequent batches b_source + 1 .. num_batches.
@@ -1067,7 +1090,8 @@ fn trace_libr(
                         hop: None,
                         terminal: None,
                     },
-                );
+                    meter,
+                )?;
             }
         }
         // Priority 1: asset-to-asset transfer edges (cost 1).
@@ -1090,7 +1114,8 @@ fn trace_libr(
                         }),
                         terminal: None,
                     },
-                );
+                    meter,
+                )?;
             }
         }
         // Arrival survival edges (cost 0).
@@ -1109,7 +1134,8 @@ fn trace_libr(
                         hop: None,
                         terminal: None,
                     },
-                );
+                    meter,
+                )?;
             }
         }
     }
@@ -1129,10 +1155,12 @@ fn trace_libr(
                 hop: None,
                 terminal: None,
             },
-        );
+            meter,
+        )?;
     }
     for &(r_node, r_b_idx, t_rep) in &rep_nodes {
         for &(d_node, d_b_idx, t_diss) in &diss_nodes {
+            meter.step(1)?;
             if d_b_idx < r_b_idx && t_diss.from == source_account {
                 add_dag_edge(
                     &mut edges,
@@ -1147,7 +1175,8 @@ fn trace_libr(
                         hop: None,
                         terminal: None,
                     },
-                );
+                    meter,
+                )?;
             }
         }
         add_dag_edge(
@@ -1167,7 +1196,8 @@ fn trace_libr(
                 }),
                 terminal: None,
             },
-        );
+            meter,
+        )?;
     }
 
     // Final HeldSink edges at step = num_batches.
@@ -1187,7 +1217,8 @@ fn trace_libr(
                     hop: None,
                     terminal: Some((a, Disposition::Held)),
                 },
-            );
+                meter,
+            )?;
         }
     }
 
@@ -1252,6 +1283,7 @@ fn trace_libr(
     // source amount: exact, never a clamp of a reported amount.
     let mut cut_capacity = 0i128;
     for e in &edges {
+        meter.step(1)?;
         if reachable[e.from] && !reachable[e.to] {
             cut_capacity = cut_capacity
                 .checked_add(e.cap)
@@ -1278,7 +1310,8 @@ fn trace_libr(
                     hop: None,
                     terminal: Some((a, Disposition::RepaidOverdraft)),
                 },
-            );
+                meter,
+            )?;
         }
     }
     for &(d_node, _, t) in &diss_nodes {
@@ -1299,7 +1332,8 @@ fn trace_libr(
                 }),
                 terminal: Some((t.to, Disposition::Spent)),
             },
-        );
+            meter,
+        )?;
     }
 
     let mut total_flow = held_flow;
@@ -2028,5 +2062,115 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sum(&wf_lifo, 1, Disposition::Held), 100);
+    }
+
+    #[test]
+    fn libr_dag_construction_and_replenishment_respect_max_steps_and_cancellation() {
+        // 1. Wide multi-asset graph: 40 distinct asset accounts over 40 batches produces
+        //    > 3,200 DAG vertices. A tight max_steps budget must fail closed BEFORE
+        //    unmetered DAG construction or vertex-table allocation can bypass it.
+        let mut assets = BTreeSet::new();
+        let mut wide_edges = Vec::new();
+        for i in 1u128..=40 {
+            assets.insert(i);
+            wide_edges.push(t(i, 999, i, 100));
+        }
+        let mut charged = 0u64;
+        let refused = trace_with_options(
+            &wide_edges,
+            &assets,
+            (1, 1),
+            Law::Libr,
+            IntradayOrder::StatementOrdinal,
+            &BTreeSet::new(),
+            Limits {
+                max_steps: 400,
+                ..limits()
+            },
+            &mut |steps| {
+                charged = charged.checked_add(steps).unwrap();
+                Ok(())
+            },
+            allocate,
+        );
+        assert_eq!(refused, Err(Error::Limit("max_steps")));
+        assert!(charged <= 400, "steps charged before refusal: {charged}");
+
+        // Positive control: with an adequate step budget, the exact same wide graph
+        // succeeds and reconciles its reported steps with caller-charged steps.
+        let mut full_charged = 0u64;
+        let ok = trace_with_options(
+            &wide_edges,
+            &assets,
+            (1, 1),
+            Law::Libr,
+            IntradayOrder::StatementOrdinal,
+            &BTreeSet::new(),
+            limits(),
+            &mut |steps| {
+                full_charged = full_charged.checked_add(steps).unwrap();
+                Ok(())
+            },
+            allocate,
+        )
+        .unwrap();
+        assert_eq!(sum(&ok, 1, Disposition::Held), 100);
+        assert_eq!(full_charged, ok.steps);
+        assert!(ok.steps > 3_200, "expected metered DAG work, got {}", ok.steps);
+
+        // 2. Replenishment cross-product (diss_nodes x rep_nodes): 20 spends followed by
+        //    20 replenishments create 400 cross-product checks; a tight max_steps budget
+        //    must stop cleanly inside the metered replenishment loop.
+        let rep_assets = BTreeSet::from([1u128]);
+        let mut rep_edges = vec![t(1, 999, 1, 1_000)];
+        let mut rep_entries = BTreeSet::new();
+        for i in 0u128..20 {
+            rep_edges.push(t(2 + i, 1, 888, 10));
+        }
+        for i in 0u128..20 {
+            let entry = 100 + i;
+            rep_entries.insert(entry);
+            rep_edges.push(t(entry, 999, 1, 10));
+        }
+        let mut rep_full_charged = 0u64;
+        let rep_ok = trace_with_options(
+            &rep_edges,
+            &rep_assets,
+            (1, 1),
+            Law::Libr,
+            IntradayOrder::StatementOrdinal,
+            &rep_entries,
+            limits(),
+            &mut |steps| {
+                rep_full_charged = rep_full_charged.checked_add(steps).unwrap();
+                Ok(())
+            },
+            allocate,
+        )
+        .unwrap();
+        assert_eq!(sum(&rep_ok, 1, Disposition::Held), 1_000);
+        assert_eq!(rep_full_charged, rep_ok.steps);
+        assert!(
+            rep_ok.steps > 800,
+            "replenishment cross-product must be metered, got {}",
+            rep_ok.steps
+        );
+
+        let tight = rep_ok.steps / 2;
+        let rep_refused = trace_with_options(
+            &rep_edges,
+            &rep_assets,
+            (1, 1),
+            Law::Libr,
+            IntradayOrder::StatementOrdinal,
+            &rep_entries,
+            Limits {
+                max_steps: tight,
+                ..limits()
+            },
+            &mut |_| Ok(()),
+            allocate,
+        );
+        assert_eq!(rep_refused, Err(Error::Limit("max_steps")));
     }
 }
