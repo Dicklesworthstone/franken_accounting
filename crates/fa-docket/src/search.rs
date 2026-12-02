@@ -314,7 +314,7 @@ impl FslxSegment {
         let mut postings = BTreeMap::new();
         let mut prev_term: Option<String> = None;
         for _ in 0..term_count {
-            let term = r.str(256, "term")?.to_string();
+            let term = r.str(MAX_TEXT_BYTES, "term")?.to_string();
             if prev_term.as_ref().is_some_and(|prev| prev >= &term) {
                 return Err(r.invalid("FSLX segment terms must be strictly ascending and unique"));
             }
@@ -339,7 +339,8 @@ impl FslxSegment {
                     return Err(r.invalid("FSLX posting term_freq must be non-zero"));
                 }
                 let first_char_offset = r.u32("first_char_offset")?;
-                if (first_char_offset as usize) > doc.text.len() {
+                let offset = first_char_offset as usize;
+                if offset > doc.text.len() || !doc.text.is_char_boundary(offset) {
                     return Err(r.invalid("FSLX posting first_char_offset out of bounds"));
                 }
                 prev_doc_ordinal = Some(doc_ordinal);
@@ -588,8 +589,25 @@ impl QuillLexicalIndex {
         let expected_digest = expected_manifest.digest()?;
         let actual_digest = actual_manifest.digest()?;
 
+        let segments_consistent = self.segments.iter().all(|seg| {
+            seg.from_seq <= seg.through_seq
+                && seg
+                    .docs
+                    .iter()
+                    .all(|d| d.subject_ref.is_none_or(|s| live_subject_keys.contains(&s)))
+                && *seg == FslxSegment::build(seg.from_seq, seg.through_seq, seg.docs.clone())
+        });
+        let deltas_consistent = self.delta_records.iter().all(|d| {
+            d.subject_ref
+                .is_none_or(|s| live_subject_keys.contains(&s))
+                && d.token_len == tokenize_with_offsets(&d.text).len() as u32
+        });
+
         if expected_manifest.corpus_hash != actual_manifest.corpus_hash
-            || expected_digest != actual_digest
+            || expected_manifest.indexed_record_count != actual_manifest.indexed_record_count
+            || expected_manifest.erased_record_count != actual_manifest.erased_record_count
+            || !segments_consistent
+            || !deltas_consistent
         {
             return Err(SearchError::VerificationDrift(Box::new(
                 VerificationDriftDetails {
@@ -1065,5 +1083,83 @@ mod tests {
         }
         // Rarer terms (df=35 vs df=95) must have substantially higher IDF, not collapse to a plateau.
         assert!(bm25_idf_micro(100, 35) > bm25_idf_micro(100, 95) * 10);
+    }
+
+    #[test]
+    fn fslx_segment_round_trips_long_tokens_and_rejects_non_char_boundary_offset() {
+        let long_token = "a".repeat(300);
+        let doc = FslxDocEntry {
+            id: SearchRecordId::Entry(VId(77)),
+            recorded_at: 1,
+            subject_ref: None,
+            token_len: 0,
+            text: format!("prefix {long_token} suffix"),
+        };
+        let seg = FslxSegment::build(0, 1, vec![doc]);
+        let bytes = seg.canonical_bytes().unwrap();
+        let decoded = FslxSegment::decode(&bytes).unwrap();
+        assert_eq!(decoded, seg);
+
+        // Corrupt first_char_offset pointing into the middle of a multi-byte UTF-8 character
+        // must be rejected at decode time.
+        let utf8_doc = FslxDocEntry {
+            id: SearchRecordId::Entry(VId(78)),
+            recorded_at: 1,
+            subject_ref: None,
+            token_len: 1,
+            text: "élan".into(), // 'é' occupies bytes 0..2, so offset 1 is not a char boundary
+        };
+        let mut w = Writer::new();
+        w.fixed(FSLX_SEGMENT_FORMAT)
+            .u64(0)
+            .u64(1)
+            .list(std::slice::from_ref(&utf8_doc), |w, d| {
+                d.id.write_to(w);
+                w.u64(d.recorded_at)
+                    .opt(d.subject_ref.as_ref(), |w, subj| {
+                        w.fixed(&subj.0);
+                    })
+                    .u32(d.token_len)
+                    .str(&d.text);
+            })
+            .list(&[("élan", &[(0u32, 1u32, 1u32)][..])], |w, (term, list)| {
+                w.str(term).list(list, |w, &(ord, tf, off)| {
+                    w.u32(ord).u32(tf).u32(off);
+                });
+            });
+        let bad_bytes = w.finish().unwrap();
+        assert!(FslxSegment::decode(&bad_bytes).is_err());
+    }
+
+    #[test]
+    fn verify_against_journal_accepts_delta_and_flushed_segments_and_catches_tampered_postings() {
+        let book_id = Id128([0x44; 16]);
+        let (mut records, live_keys) = fixture_records();
+        let (mut idx, _) =
+            QuillLexicalIndex::rebuild_deterministic(book_id, 10, &records, &live_keys).unwrap();
+
+        let delta_rec = SearchIndexableRecord {
+            id: SearchRecordId::Entry(VId(103)),
+            recorded_at: 11,
+            subject_ref: None,
+            text: "Wire settlement confirmation for lithography equipment".into(),
+        };
+        records.push(delta_rec.clone());
+        idx.append_delta(delta_rec);
+
+        // Unflushed delta still verifies cleanly against the updated journal.
+        let receipt_delta = idx.verify_against_journal(&records, &live_keys).unwrap();
+        assert_eq!(receipt_delta.indexed_record_count, 6);
+
+        // Flushed multi-segment index also verifies cleanly.
+        idx.flush_delta_segment();
+        assert_eq!(idx.segments.len(), 2);
+        let receipt_flushed = idx.verify_against_journal(&records, &live_keys).unwrap();
+        assert_eq!(receipt_flushed.indexed_record_count, 6);
+
+        // Tampering with a segment's postings without touching its docs is caught as drift.
+        idx.segments[1].postings.remove("lithography");
+        let err = idx.verify_against_journal(&records, &live_keys).unwrap_err();
+        assert!(matches!(err, SearchError::VerificationDrift(_)));
     }
 }

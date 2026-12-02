@@ -942,13 +942,39 @@ fn has_pdf_name(haystack: &[u8], name: &[u8]) -> bool {
     false
 }
 
+fn find_standard_filter(pdf_bytes: &[u8]) -> Option<usize> {
+    let mut pos = 0usize;
+    while let Some(rel) = find_subslice(&pdf_bytes[pos..], b"/Filter") {
+        let filter_start = pos + rel;
+        let mut i = filter_start + b"/Filter".len();
+        if i < pdf_bytes.len()
+            && !pdf_bytes[i].is_ascii_whitespace()
+            && !is_pdf_delimiter(pdf_bytes[i])
+        {
+            pos = i;
+            continue;
+        }
+        while i < pdf_bytes.len() && pdf_bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if pdf_bytes[i..].starts_with(b"/Standard") {
+            let after = i + b"/Standard".len();
+            if after >= pdf_bytes.len()
+                || pdf_bytes[after].is_ascii_whitespace()
+                || is_pdf_delimiter(pdf_bytes[after])
+            {
+                return Some(filter_start);
+            }
+        }
+        pos = filter_start + b"/Filter".len();
+    }
+    None
+}
+
 /// Returns `true` if `pdf_bytes` declares a Standard Security encryption dictionary.
 #[must_use]
 pub fn is_standard_security_encrypted(pdf_bytes: &[u8]) -> bool {
-    has_pdf_name(pdf_bytes, b"/Encrypt")
-        && find_subslice(pdf_bytes, b"/Filter /Standard")
-            .or_else(|| find_subslice(pdf_bytes, b"/Filter/Standard"))
-            .is_some()
+    has_pdf_name(pdf_bytes, b"/Encrypt") && find_standard_filter(pdf_bytes).is_some()
 }
 
 fn parse_int_entry(dict: &[u8], key: &[u8]) -> Option<i32> {
@@ -1126,9 +1152,7 @@ pub fn recover_file_encryption_key_v5_r5(
 /// Decrypt all encrypted streams of a Standard Security (`/Filter /Standard /V 5 /R 5`)
 /// PDF using the empty user password.
 pub fn decrypt_pdf_standard_security(pdf_bytes: &[u8]) -> Result<Vec<u8>, PdfCryptoError> {
-    let filter_pos = find_subslice(pdf_bytes, b"/Filter /Standard")
-        .or_else(|| find_subslice(pdf_bytes, b"/Filter/Standard"))
-        .ok_or(PdfCryptoError::NotStandardSecurity)?;
+    let filter_pos = find_standard_filter(pdf_bytes).ok_or(PdfCryptoError::NotStandardSecurity)?;
 
     let win_start = filter_pos.saturating_sub(1024);
     let win_end = (filter_pos + 1536).min(pdf_bytes.len());
@@ -1156,7 +1180,10 @@ pub fn decrypt_pdf_standard_security(pdf_bytes: &[u8]) -> Result<Vec<u8>, PdfCry
             break;
         };
         let stream_kw = cursor + rel_stream;
-        if stream_kw >= 3 && &pdf_bytes[stream_kw - 3..stream_kw] == b"end" {
+        if stream_kw > 0
+            && !pdf_bytes[stream_kw - 1].is_ascii_whitespace()
+            && pdf_bytes[stream_kw - 1] != b'>'
+        {
             out.extend_from_slice(&pdf_bytes[cursor..stream_kw + 6]);
             cursor = stream_kw + 6;
             continue;
@@ -1343,31 +1370,60 @@ fn skip_pdf_dict(bytes: &[u8], start_after_open: usize) -> usize {
 
 fn extract_text_from_content_stream(stream: &[u8], out: &mut String) {
     let mut pos = 0usize;
-    while let Some(rel_bt) = find_subslice(&stream[pos..], b"BT") {
-        let bt_start = pos + rel_bt;
-        let before_ok = bt_start == 0 || !stream[bt_start - 1].is_ascii_alphanumeric();
-        let after_bt = bt_start + 2;
-        let after_ok = after_bt >= stream.len() || !stream[after_bt].is_ascii_alphanumeric();
-        if !before_ok || !after_ok {
-            pos = after_bt;
-            continue;
+    while pos < stream.len() {
+        match stream[pos] {
+            b'(' => {
+                let (_, next) = parse_pdf_literal_string(stream, pos + 1);
+                pos = next;
+                continue;
+            }
+            b'<' if pos + 1 < stream.len() && stream[pos + 1] == b'<' => {
+                pos = skip_pdf_dict(stream, pos + 2);
+                continue;
+            }
+            b'<' => {
+                let (_, next) = parse_pdf_hex_string(stream, pos + 1);
+                pos = next;
+                continue;
+            }
+            b'%' => {
+                pos += 1;
+                while pos < stream.len() && stream[pos] != b'\n' && stream[pos] != b'\r' {
+                    pos += 1;
+                }
+                continue;
+            }
+            b'B' if pos + 1 < stream.len()
+                && stream[pos + 1] == b'T'
+                && (pos == 0 || !stream[pos - 1].is_ascii_alphanumeric())
+                && (pos + 2 >= stream.len() || !stream[pos + 2].is_ascii_alphanumeric()) => {}
+            _ => {
+                pos += 1;
+                continue;
+            }
         }
 
-        let mut bpos = after_bt;
+        let mut bpos = pos + 2;
         let mut block_text = String::new();
+        let mut last_text_start: Option<usize> = None;
         while bpos < stream.len() {
             let b = stream[bpos];
             if b == b'(' {
+                let start = block_text.len();
                 let (s, next) = parse_pdf_literal_string(stream, bpos + 1);
                 block_text.push_str(&s);
+                last_text_start = Some(start);
                 bpos = next;
             } else if b == b'<' && bpos + 1 < stream.len() && stream[bpos + 1] == b'<' {
                 bpos = skip_pdf_dict(stream, bpos + 2);
             } else if b == b'<' {
+                let start = block_text.len();
                 let (s, next) = parse_pdf_hex_string(stream, bpos + 1);
                 block_text.push_str(&s);
+                last_text_start = Some(start);
                 bpos = next;
             } else if b == b'[' {
+                let start = block_text.len();
                 bpos += 1;
                 while bpos < stream.len() && stream[bpos] != b']' {
                     if stream[bpos] == b'(' {
@@ -1398,6 +1454,7 @@ fn extract_text_from_content_stream(stream: &[u8], out: &mut String) {
                 if bpos < stream.len() && stream[bpos] == b']' {
                     bpos += 1;
                 }
+                last_text_start = Some(start);
             } else if b == b'%' {
                 bpos += 1;
                 while bpos < stream.len() && stream[bpos] != b'\n' && stream[bpos] != b'\r' {
@@ -1415,9 +1472,14 @@ fn extract_text_from_content_stream(stream: &[u8], out: &mut String) {
                 if !block_text.is_empty() && !block_text.ends_with('\n') {
                     block_text.push('\n');
                 }
+                last_text_start = None;
                 bpos += 2;
-            } else if b == b'\'' {
-                if !block_text.is_empty() && !block_text.ends_with('\n') {
+            } else if b == b'\'' || b == b'"' {
+                if let Some(start) = last_text_start.take() {
+                    if start > 0 && !block_text[..start].ends_with('\n') {
+                        block_text.insert(start, '\n');
+                    }
+                } else if !block_text.is_empty() && !block_text.ends_with('\n') {
                     block_text.push('\n');
                 }
                 bpos += 1;
@@ -1470,14 +1532,17 @@ pub fn extract_pdf_text_string(pdf_bytes: &[u8]) -> Result<String, Refusal> {
 
     while let Some(rel_stream) = find_subslice(&bytes[cursor..], b"stream") {
         let stream_kw = cursor + rel_stream;
-        if stream_kw >= 3 && &bytes[stream_kw - 3..stream_kw] == b"end" {
+        if stream_kw > 0
+            && !bytes[stream_kw - 1].is_ascii_whitespace()
+            && bytes[stream_kw - 1] != b'>'
+        {
             cursor = stream_kw + 6;
             continue;
         }
         let obj_header = &bytes[cursor..stream_kw];
         let dict_offset = rfind_subslice(obj_header, b"endobj").map_or(0, |p| p + 6);
         let dict_slice = &obj_header[dict_offset..];
-        let is_flate = find_subslice(dict_slice, b"/FlateDecode").is_some();
+        let is_flate = has_pdf_name(dict_slice, b"/FlateDecode");
 
         let mut data_start = stream_kw + 6;
         if data_start < bytes.len() && bytes[data_start] == b'\r' {
@@ -2834,5 +2899,30 @@ mod tests {
         let dec = decrypt_pdf_standard_security(&enc).unwrap();
         assert!(!is_standard_security_encrypted(&dec));
         assert!(find_subslice(&dec, b"/EncryptMetadata").is_some());
+
+        // Multiline /Filter\n/Standard is recognized while prefix collisions like
+        // /Filter /StandardPlus are rejected.
+        assert!(is_standard_security_encrypted(
+            b"%PDF-1.7\n<< /Encrypt 1 0 R /Filter\n  /Standard >>"
+        ));
+        assert!(!is_standard_security_encrypted(
+            b"%PDF-1.7\n<< /Encrypt 1 0 R /Filter /StandardPlus >>"
+        ));
+    }
+
+    #[test]
+    fn pdf_text_layer_ignores_bt_in_comments_handles_quote_operator_and_upstream_words() {
+        let stream = b"% BT (COMMENT FAKE) Tj ET\n/Span << /ActualText (BT) >> BDC BT (LINE ONE) Tj (LINE TWO) ' 0 0 (LINE THREE) \" ET";
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(
+            b"%PDF-1.7\n1 0 obj\n<< /Producer (upstream\nengine) /Length ",
+        );
+        pdf.extend_from_slice(stream.len().to_string().as_bytes());
+        pdf.extend_from_slice(b" >>\nstream\n");
+        pdf.extend_from_slice(stream);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+        let text = extract_pdf_text_string(&pdf).unwrap();
+        assert_eq!(text, "LINE ONE\nLINE TWO\nLINE THREE");
     }
 }
