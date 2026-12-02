@@ -1,5 +1,7 @@
 //! Approved recurring fixed entries. Time is supplied only by committed ticks.
 
+mod recognize;
+
 use fa::{RecurringPlan, RecurringRecorded, RecurringSpec};
 use fa_model::{ApprovalRef, EntryClass};
 use fa_time::{DateDay, MonthEndPolicy};
@@ -12,6 +14,9 @@ use crate::json::{Json, obj, s};
 
 const HELP: &str = "fa schedule recurring create <name> --template <entry.json|-> --every-months N --month-end PreserveDay|ClampToMonthEnd|LastDayStaysLast [--end YYYY-MM-DD] --dry-run [--plan-out <new-file>]; then create <name> --plan <file|hex|-> --approval <vid>; or list; or cancel <name> --reason <text>";
 const FLAGS: &[&str] = &[
+    "--account",
+    "--source",
+    "--start",
     "--template",
     "--every-months",
     "--month-end",
@@ -79,6 +84,7 @@ fn recorded(name: &str, value: &RecurringRecorded) -> Vec<(&'static str, Json)> 
 
 pub(crate) fn schedule_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     match args.positional.get(1).map(String::as_str) {
+        Some("recognize") => recognize::forecast(ctx, args),
         Some("asset") => crate::asset::schedule_cmd(ctx, args),
         Some("recurring") => match args.positional.get(2).map(String::as_str) {
             Some("create") => create(ctx, args),
@@ -88,7 +94,7 @@ pub(crate) fn schedule_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         },
         Some("sweep") => sweep(ctx, args),
         _ => Err(usage(
-            "schedule needs asset (create, show or list), recurring (create, list or cancel) or sweep",
+            "schedule needs asset, recurring, recognize or sweep",
             HELP,
         )),
     }

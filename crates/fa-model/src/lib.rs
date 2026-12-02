@@ -45,6 +45,7 @@ pub mod obligation;
 pub mod proportional;
 pub mod rea;
 pub mod revaluation;
+pub mod service_recognition;
 pub mod symbols;
 pub mod unit;
 pub mod valuation;

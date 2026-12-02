@@ -31947,3 +31947,6 @@ fn large_canon_rule_survives_reopen_activation_posting_and_certified_replay() ->
     );
     Ok(())
 }
+
+#[path = "cli/service_recognition.rs"]
+mod service_recognition;
