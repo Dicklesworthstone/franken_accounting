@@ -531,15 +531,15 @@ fn plaintext_writers_refuse_unsafe_unit_tokens_at_every_emitted_position() {
                     account_code: "1000".into(),
                     as_of: base.coordinate.effective_through,
                     side: Side::Credit,
-                    amount: Amount::new(UnitId(0), 1_234_567),
+                    amount: Amount::new(UnitId(100), 1_234_567),
                     unit_code: code.into(),
                     unit_scale: 2,
                 }]
             } else {
                 Vec::new()
             };
-            // Recompute both digests: rejection must be due to the actual
-            // unit spelling, not a stale certificate or an invalid fold.
+            // The assertion names a separate unit so the fold is consistent.
+            // Recompute both digests to isolate the writer's token grammar.
             let source = FormatJournal::new(
                 "Unit tokens",
                 if position == "base" { code } else { "USD" },

@@ -230,19 +230,25 @@ pub struct UnitCatalog {
 impl UnitCatalog {
     /// Construct a `UnitCatalog` from the embedded `registries/units.toml`.
     pub fn embedded() -> Result<Self, FormatError> {
-        let units = fa_registry::parse_units(include_str!("../../../registries/units.toml"))
-            .map_err(|e| FormatError::Parse {
-                format: "units.toml",
-                detail: e.to_string(),
-            })?;
+        let units = fa_money::UnitRegistry::embedded().map_err(|e| FormatError::Parse {
+            format: "units.toml",
+            detail: e.to_string(),
+        })?;
+        Ok(Self::from_registry(&units))
+    }
+
+    /// Construct the format lookup from an exact unit table. Retained
+    /// artifacts use the bare spelling for version zero and `CODE@vN` for
+    /// later versions. Adding a new version leaves old bytes unambiguous.
+    pub fn from_registry(units: &fa_money::UnitRegistry) -> Self {
         let mut by_code = BTreeMap::new();
         let mut by_id = BTreeMap::new();
-        for u in units {
-            let uid = UnitId(u.id);
-            by_code.insert(u.code.clone(), (uid, u.scale));
-            by_id.insert(uid, (u.code, u.scale));
+        for (id, unit) in units.iter() {
+            let spelling = unit.spelling();
+            by_code.insert(spelling.clone(), (id, unit.scale));
+            by_id.insert(id, (spelling, unit.scale));
         }
-        Ok(Self { by_code, by_id })
+        Self { by_code, by_id }
     }
 
     pub fn lookup_code(&self, code: &str) -> Option<(UnitId, u8)> {
@@ -789,34 +795,59 @@ impl FormatJournal {
     /// compute exact signed `(Dr - Cr)` balances per `(account_code, unit_code)`.
     pub fn fold_balances(&self) -> Result<BTreeMap<(String, String), i128>, FormatError> {
         self.validate_dimensions()?;
-        // A currency code denotes one scale throughout the extract. Adding raw
-        // mantissas with different scales could certify an unbalanced decimal
-        // export; neither the fold nor a writer may silently rescale it.
-        let mut unit_scales = BTreeMap::from([(
+        // A spelling denotes one exact unit throughout the extract. A fold
+        // keyed by spelling must neither merge identities nor split one unit
+        // across aliases.
+        let mut units_by_code = BTreeMap::from([(
             self.coordinate.base_unit_code.as_str(),
-            self.coordinate.base_unit_scale,
+            (None, self.coordinate.base_unit_scale),
         )]);
-        for (code, scale) in self
+        let mut codes_by_unit = BTreeMap::new();
+        for (code, unit, scale) in self
             .entries
             .iter()
             .flat_map(|entry| {
                 entry
                     .legs
                     .iter()
-                    .map(|leg| (leg.unit_code.as_str(), leg.unit_scale))
+                    .map(|leg| (leg.unit_code.as_str(), leg.amount.unit, leg.unit_scale))
             })
-            .chain(
-                self.assertions
-                    .iter()
-                    .map(|assertion| (assertion.unit_code.as_str(), assertion.unit_scale)),
-            )
+            .chain(self.assertions.iter().map(|assertion| {
+                (
+                    assertion.unit_code.as_str(),
+                    assertion.amount.unit,
+                    assertion.unit_scale,
+                )
+            }))
         {
-            if let Some(previous) = unit_scales.insert(code, scale)
-                && previous != scale
+            if let Some((previous_unit, previous_scale)) =
+                units_by_code.insert(code, (Some(unit), scale))
+            {
+                if previous_scale != scale {
+                    return Err(FormatError::Parse {
+                        format: "FormatJournal",
+                        detail: format!(
+                            "unit {code:?} has inconsistent scales {previous_scale} and {scale}"
+                        ),
+                    });
+                }
+                if let Some(previous_unit) = previous_unit
+                    && previous_unit != unit
+                {
+                    return Err(FormatError::Parse {
+                        format: "FormatJournal",
+                        detail: format!("unit {code:?} names both {previous_unit} and {unit}"),
+                    });
+                }
+            }
+            if let Some(previous_code) = codes_by_unit.insert(unit, code)
+                && previous_code != code
             {
                 return Err(FormatError::Parse {
                     format: "FormatJournal",
-                    detail: format!("unit {code:?} has inconsistent scales {previous} and {scale}"),
+                    detail: format!(
+                        "{unit} has conflicting spellings {previous_code:?} and {code:?}"
+                    ),
                 });
             }
         }

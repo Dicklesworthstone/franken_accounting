@@ -1870,6 +1870,103 @@ fn ads_v3_preserves_delimiters_controls_unicode_and_empty_optional_text() {
 }
 
 #[test]
+fn ads_and_saft_preserve_distinct_precision_versions_of_the_same_unit() {
+    let mut registry = fa_money::UnitRegistry::embedded().unwrap();
+    let original_id = registry.lookup("USD").unwrap();
+    let original = registry.get(original_id).unwrap().clone();
+    let versioned_id = registry
+        .register(fa_money::Unit {
+            version: 1,
+            scale: 4,
+            ..original
+        })
+        .unwrap();
+    let catalog = UnitCatalog::from_registry(&registry);
+    assert_eq!(registry.lookup("USD"), Some(versioned_id));
+    assert_eq!(catalog.lookup_code("USD"), Some((original_id, 2)));
+    assert_eq!(catalog.lookup_code("USD@v1"), Some((versioned_id, 4)));
+    assert_eq!(catalog.lookup_id(original_id), Some(("USD", 2)));
+    assert_eq!(catalog.lookup_id(versioned_id), Some(("USD@v1", 4)));
+
+    let mut fixture = sample_multi_unit_journal();
+    let mut historical = fixture.entries.remove(0);
+    historical.legs.retain(|leg| leg.amount.unit == original_id);
+    assert_eq!(historical.legs.len(), 2);
+    let mut successor = historical.clone();
+    successor.entry_id = "E-VERSION-1".into();
+    successor.recorded_seq = 2;
+    for leg in &mut successor.legs {
+        leg.unit_code = registry.get(versioned_id).unwrap().spelling();
+        leg.unit_scale = 4;
+        leg.amount = Amount::new(versioned_id, 12_345);
+    }
+    let entries = vec![historical, successor];
+    let cutoff = fixture.coordinate.effective_through;
+    let assertions = entries
+        .iter()
+        .flat_map(|entry| &entry.legs)
+        .map(|leg| FormatAssertion {
+            account_code: leg.account_code.clone(),
+            as_of: cutoff,
+            side: leg.side,
+            amount: leg.amount,
+            unit_code: leg.unit_code.clone(),
+            unit_scale: leg.unit_scale,
+        })
+        .collect();
+    let journal = FormatJournal::new(
+        "Precision epochs",
+        "USD",
+        2,
+        cutoff,
+        2,
+        fixture.accounts,
+        entries,
+        assertions,
+    )
+    .unwrap();
+    let balances = journal.fold_balances().unwrap();
+    assert_eq!(balances.get(&("1000".into(), "USD".into())), Some(&250_000));
+    assert_eq!(
+        balances.get(&("1000".into(), "USD@v1".into())),
+        Some(&12_345)
+    );
+
+    let ads = write_ads_package(&journal).unwrap();
+    let restored_ads = read_ads_package(&ads, &catalog).unwrap();
+    verify_round_trip_identity("ads", &journal, &restored_ads).unwrap();
+    assert_eq!(write_ads_package(&restored_ads).unwrap(), ads);
+    assert!(matches!(
+        read_ads_package(&ads, &UnitCatalog::embedded().unwrap()),
+        Err(FormatError::UnknownUnit { unit, .. }) if unit == "USD@v1"
+    ));
+
+    let saft = write_saft_xml(&journal).unwrap();
+    let restored_saft = read_saft_xml(&saft, &catalog).unwrap();
+    verify_round_trip_identity("saft", &journal, &restored_saft).unwrap();
+    assert_eq!(write_saft_xml(&restored_saft).unwrap(), saft);
+}
+
+#[test]
+fn format_fold_refuses_ambiguous_unit_identity_at_the_same_scale() {
+    let mut colliding = sample_multi_unit_journal();
+    colliding.entries[0].legs[0].amount.unit = UnitId(1);
+    assert!(matches!(
+        colliding.fold_balances(),
+        Err(FormatError::Parse { detail, .. }) if detail.contains("names both unit#")
+    ));
+
+    let mut aliased = sample_multi_unit_journal();
+    let mut alias = aliased.assertions[0].clone();
+    alias.unit_code.push_str("@v0");
+    aliased.assertions.push(alias);
+    assert!(matches!(
+        aliased.fold_balances(),
+        Err(FormatError::Parse { detail, .. }) if detail.contains("has conflicting spellings")
+    ));
+}
+
+#[test]
 fn ads_reader_refuses_conflicting_headers_line_numbers_and_metadata() {
     let units = UnitCatalog::embedded().unwrap();
     let package = write_ads_package(&sample_multi_unit_journal()).unwrap();
