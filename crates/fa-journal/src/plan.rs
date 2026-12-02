@@ -1716,11 +1716,11 @@ mod tests {
         let eur_rep = make_proposal(
             EntryClass::REPLACEMENT,
             vec![
-                fx_leg(Side::Debit, rent_eur, 2_000, 2_200),
-                fx_leg(Side::Credit, cash_eur, 2_000, 2_200),
+                LegPayload::simple(Side::Debit, rent_usd, Amount::new(usd, 1_100)),
+                LegPayload::simple(Side::Credit, cash_usd, Amount::new(usd, 1_100)),
             ],
-            Some(fx_totals(2_200)),
-            vec![inv_ref, rate_ref],
+            None,
+            vec![inv_ref],
             vec![Supersession {
                 target: eur_orig,
                 kind: SupersessionKind::Replaces,

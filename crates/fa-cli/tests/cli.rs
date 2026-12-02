@@ -253,6 +253,20 @@ fn an_identical_period_transition_retry_is_the_recorded_outcome() -> std::io::Re
     let (code, out, _) = fa(Some(&book), &["period", "open", "FY2026-P03", "--json"]);
     assert_eq!(code, 7, "a keyless second open is a new request: {out}");
     assert!(out.contains("\"refusal_id\":\"FA-REF-040\""), "{out}");
+
+    let closed = ok(&["period", "soft-close", "FY2026-P03", "--json"]);
+    assert_eq!(field(&closed, "event"), Some("period_transitioned"));
+    assert_eq!(text(&doc(&closed), "to"), "SoftClosed");
+    let original = ok(&open);
+    assert_eq!(field(&original, "event"), Some("recorded"), "{original}");
+    assert_eq!(field(&original, "vid"), Some(entry.as_str()), "{original}");
+    assert_eq!(
+        int(&doc(&original), "recorded_at"),
+        int(&doc(&first), "recorded_at")
+    );
+    assert_eq!(field(&original, "known_at"), field(&closed, "known_at"));
+    let verified = doc(&ok(&["verify", "periods", "--json"]));
+    assert_eq!(int(&verified, "transitions_checked"), Some(2));
     Ok(())
 }
 
@@ -15813,13 +15827,23 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
         arr(&run_feed(&["schedule", "recurring", "list"]), "schedules").len(),
         1
     );
-    run_feed(&[
+    let stopped = run_feed(&[
         "schedule",
         "recurring",
         "cancel",
         "rent",
         "--reason",
         "lease ended",
+    ]);
+    let cancelled_at = int(&stopped, "recorded_at").unwrap().to_string();
+    run_feed(&[
+        "close",
+        "dry-run",
+        "--include-recurring",
+        "--period",
+        "FY2026-P03",
+        "--as-known-at",
+        &cancelled_at,
     ]);
     let batch = write(
         &dir,

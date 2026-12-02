@@ -6548,6 +6548,7 @@ mod tests {
         let calendar = FiscalCalendar::monthly("cal", 1, 1).unwrap();
         let symbols = SymbolTable::compiled();
         let opening_date = DateDay::from_ymd(2026, 1, 1).unwrap();
+        let go_live_date = DateDay::from_ymd(2026, 3, 1).unwrap();
         let spec = BookSpec {
             book_id: Id128([0x34; 16]),
             name: "post-target-admissibility".into(),
@@ -6555,7 +6556,7 @@ mod tests {
             calendar: calendar.clone(),
             time_zone_policy: None,
             entities: Vec::new(),
-            opening_date: Some(opening_date),
+            opening_date: Some(go_live_date),
         };
         runtime
             .block_on(crate::genesis::create_book(
@@ -6843,6 +6844,26 @@ mod tests {
             source_approved_by: None,
             batch_oid: inv.oid,
         };
+        let mig_digest = mig_prop.proposal_digest().unwrap();
+        let mig_approvals: Vec<_> = [REVIEWER, VId(3)]
+            .into_iter()
+            .map(|approver| {
+                runtime
+                    .block_on(crate::policy::record_approval(
+                        &mut db,
+                        &ctx,
+                        &book,
+                        crate::policy::ApprovalRequest {
+                            capability: Capability::embedded(approver, &["approve"]).unwrap(),
+                            approved_proposal_digest: mig_digest,
+                            role: 0,
+                        },
+                    ))
+                    .unwrap()
+                    .unwrap()
+                    .approval()
+            })
+            .collect();
         let mig_ref = runtime
             .block_on(post(
                 &mut db,
@@ -6850,7 +6871,7 @@ mod tests {
                 &book,
                 PostRequest {
                     proposal: mig_prop,
-                    approvals: vec![],
+                    approvals: mig_approvals,
                     capability: cap,
                     plan_certificate: None,
                 },
