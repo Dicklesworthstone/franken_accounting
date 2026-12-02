@@ -5500,6 +5500,31 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    /// Recover one visible monetary entry by its original posting namespace and
+    /// key, including corrections whose entry identity derives from their target.
+    pub fn lookup_posted_entry_at_head(
+        &mut self,
+        cx: &PurposeContexts,
+        reader: VId,
+        capability: &fa_policy::Capability,
+        posting_principal: VId,
+        key: &[u8],
+    ) -> Outcome<Option<(VId, Entry, CommitSeq)>> {
+        let query = cx.query();
+        query.checkpoint().map_err(BookError::Context)?;
+        query.with_restriction(|| {
+            Ok(fa_journal::policy::lookup_posted_entry_at_head(
+                &mut self.db,
+                cx,
+                &self.context,
+                reader,
+                capability,
+                posting_principal,
+                key,
+            )?)
+        })
+    }
+
     pub fn superseded_by(
         &self,
         cx: &PurposeContexts,

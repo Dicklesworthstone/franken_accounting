@@ -995,14 +995,14 @@ example = "fa recover projections --dry-run --book ./books/myco --json"
 
 [[verb]]
 name = "entry"
-summary = "Read a committed entry by vid, or recover a visible Original or Adjusting posting by its original principal and key."
+summary = "Read a committed entry by vid, or recover a visible monetary posting by its original principal and key."
 writes = false
 subcommands = ["show", "lookup"]
 flags = []
 switches = []
 events = ["entry", "entry_lookup_unknown"]
 exits = [0, 2, 4, 5, 7]
-usage = ["entry show <vid-hex>", "entry lookup <original-posting-principal> <idempotency-key>   (read at HEAD using the current reader's capability after grant rotation. Returns the verified entry, original recorded_at and legs for a visible Original or Adjusting posting, including external-feed summaries. A missing, inaccessible or unsupported posting yields entry_lookup_unknown. Unknown is never evidence that a retry is safe. Target-derived corrections and batch outcome keys require separate reconciliation.)"]
+usage = ["entry show <vid-hex>", "entry lookup <original-posting-principal> <idempotency-key>   (read at HEAD using the current reader's capability after grant rotation. Returns the verified entry, original recorded_at and legs for a visible Original, Adjusting, Pending, Reversal, Replacement or Resolution. Corrections and hold resolutions use their checked single-entry outcome claim. The two entries of an atomic correction have distinct keys. An unavailable claim for a legacy target-derived entry, a batch outcome key or an inaccessible posting yields entry_lookup_unknown. Unknown is never evidence that a retry is safe.)"]
 example = "fa entry show 3f2a… --book ./books/myco --json"
 
 [[verb]]
@@ -2703,7 +2703,7 @@ fields = ["period:string", "status:string", "available:bool", "through:seq?", "s
 [[event]]
 name = "entry_lookup_unknown"
 book = true
-doc = "No matching Original or Adjusting entry is visible to this reader by its original posting principal and key. The publication outcome remains unknown."
+doc = "No supported monetary posting can be verified for this reader under the original posting principal and key. The publication outcome remains unknown."
 fields = ["status:string"]
 
 [[event]]

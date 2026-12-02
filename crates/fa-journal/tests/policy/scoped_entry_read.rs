@@ -67,6 +67,52 @@ fn assert_invisible(h: &mut Harness, capability: &Capability, vid: VId) {
 }
 
 #[test]
+fn key_recovery_refuses_a_redirected_or_rewritten_single_entry_claim() {
+    let mut h = harness();
+    let key = b"recovery-original";
+    let entry = original(&mut h, key);
+    let other = original(&mut h, b"recovery-unrelated");
+    let read = |h: &mut Harness| {
+        let ctx = h.ctx();
+        let head = h.db.frontier().unwrap();
+        let answer = fa_journal::policy::lookup_posted_entry_at_head(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            PREPARER,
+            &both_accounts(),
+            PREPARER,
+            key,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ctx.outstanding_obligations(), 0);
+        assert_eq!(h.db.frontier().unwrap(), head);
+        answer.map(|(vid, value, _)| value.entry_ref(vid))
+    };
+    assert_eq!(read(&mut h), Some(entry));
+    let claim = fa_model::intent_outcome_vid(h.book.book_id, &PREPARER.0.to_le_bytes(), key);
+    // Restoring the original pointer still leaves a rewritten outcome. Neither
+    // version can establish the original atomic publication.
+    for target in [other.vid, entry.vid] {
+        let mut forged = WriteBatch::new(relation::IN_BOOK);
+        forged.set_vertex_property(
+            claim,
+            property::TARGET_REF,
+            Some(
+                fa_journal::rows::scalar_bytes(
+                    "redirected outcome",
+                    target.0.to_le_bytes().to_vec(),
+                )
+                .unwrap(),
+            ),
+        );
+        write(&mut h, forged);
+        assert_eq!(read(&mut h), None);
+    }
+}
+
+#[test]
 fn scoped_head_read_returns_the_complete_entry_only_when_every_leg_is_visible() {
     let mut h = harness();
     let (travel, meals) = h.install_subtree();

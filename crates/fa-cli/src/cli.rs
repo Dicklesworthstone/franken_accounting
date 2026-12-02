@@ -24830,17 +24830,6 @@ enum EntrySelector<'a> {
     PostingKey { principal: VId, key: &'a str },
 }
 
-impl EntrySelector<'_> {
-    fn vid(&self, book: Id128) -> VId {
-        match self {
-            Self::Vid(_, vid) => *vid,
-            Self::PostingKey { principal, key } => {
-                fa_model::entry_vid(book, &principal.0.to_le_bytes(), key.as_bytes())
-            }
-        }
-    }
-}
-
 fn entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let out = &ctx.out;
     match args.positional.get(1).map(String::as_str) {
@@ -24884,51 +24873,51 @@ fn entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let who = ctx.principal(args);
             let capability = ctx.capability(args, &["read"])?;
             let mut scoped_entry = None;
+            let mut keyed_entry = None;
             let book = ctx.books.open_admitted(args, |book| {
-                if capability.is_scoped() {
-                    // Admit the complete entry from scalar scope metadata before
-                    // opening its protected payload or recording this delivery.
-                    let vid = selector.vid(book.context().book_id);
-                    scoped_entry =
-                        Some(book.read_entry_scoped_at_head(who, &capability, vid)??);
-                } else {
-                    book.read_scope(who, &capability)??;
+                match selector {
+                    EntrySelector::PostingKey { principal, key } => {
+                        keyed_entry = book.lookup_posted_entry_at_head(
+                            who,
+                            &capability,
+                            principal,
+                            key.as_bytes(),
+                        )??;
+                    }
+                    EntrySelector::Vid(_, vid) if capability.is_scoped() => {
+                        scoped_entry =
+                            Some(book.read_entry_scoped_at_head(who, &capability, vid)??);
+                    }
+                    EntrySelector::Vid(_, _) => {
+                        book.read_scope(who, &capability)??;
+                    }
                 }
                 Ok(())
             })?;
             let units = &book.context().units;
             let seal_key = &book.context().seal_key;
-            // `entry` accepts no historical or branch selectors. A scoped
-            // target is either wholly visible at HEAD or indistinguishable
-            // from absence; unrestricted reads retain their existing path.
-            let vid = selector.vid(book.context().book_id);
-            let selected = match scoped_entry {
-                Some(entry) => entry,
-                None => book
-                    .read_scope(who, &capability)??
-                    .read_entry(vid, None)??,
-            };
             let canonical_vid;
-            let vid_s = match selector {
-                EntrySelector::Vid(text, _) => text,
-                EntrySelector::PostingKey { principal, key } => {
-                    let matched = selected.as_ref().is_some_and(|(entry, _)| {
-                        let proposal = &entry.proposal;
-                        matches!(proposal.class, EntryClass::ORIGINAL | EntryClass::ADJUSTING)
-                            && proposal.book_id == book.context().book_id
-                            && proposal.principal_ref == principal
-                            && proposal.idempotency_key == key.as_bytes()
-                    });
-                    if !matched {
+            let (vid_s, selected) = match selector {
+                EntrySelector::Vid(text, vid) => (
+                    text,
+                    match scoped_entry {
+                        Some(entry) => entry,
+                        None => book
+                            .read_scope(who, &capability)??
+                            .read_entry(vid, None)??,
+                    },
+                ),
+                EntrySelector::PostingKey { .. } => {
+                    let Some((vid, entry, at)) = keyed_entry else {
                         out.event(
                             "entry_lookup_unknown",
                             vec![("status", s("Unknown"))],
-                            "No matching Original or Adjusting entry is visible. The posting outcome remains unknown.",
+                            "No matching posting is visible. The publication outcome remains unknown.",
                         );
                         return Ok(());
-                    }
+                    };
                     canonical_vid = format!("{:032x}", vid.0);
-                    &canonical_vid
+                    (canonical_vid.as_str(), Some((entry, at)))
                 }
             };
             match selected {

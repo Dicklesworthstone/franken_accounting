@@ -452,6 +452,107 @@ fn entry_lookup_recovers_visible_effects_after_grant_rotation() {
 }
 
 #[test]
+fn entry_lookup_recovers_target_derived_corrections_and_resolutions() {
+    let f = Fixture::new();
+    let receipt = f.ok(&[
+        "document",
+        "add",
+        "receipt.txt",
+        "--kind",
+        "Receipt",
+        "--grade",
+        "HumanUpload",
+    ]);
+    let evidence = text(data(&receipt), "oid");
+    let legs = r#"[{"side":"debit","account":"1000","amount":"9.00 USD"},{"side":"credit","account":"4000","amount":"9.00 USD"}]"#;
+    let intent = |key: &str| {
+        format!(
+            r#"{{"idempotency_key":"{key}","effective_date":"2026-03-10","evidence":["{evidence}"],"legs":{legs}}}"#
+        )
+    };
+    std::fs::write(
+        f.dir.join("corrected.json"),
+        format!(
+            r#"{{"idempotency_key":"sale-corrected","effective_date":"2026-03-10","legs":{legs}}}"#
+        ),
+    )
+    .unwrap();
+    let pair = f.ok(&[
+        "reverse",
+        text(data(&f.march), "vid"),
+        "--reason",
+        "WrongAmount",
+        "--key",
+        "sale-reversed",
+        "--replace-with",
+        "corrected.json",
+        "--evidence",
+        evidence,
+    ]);
+    std::fs::write(f.dir.join("hold.json"), intent("customer-hold")).unwrap();
+    let hold = f.ok(&["reserve", "--intent", "hold.json"]);
+    let resolution = f.ok(&[
+        "post-reserve",
+        text(data(&hold), "vid"),
+        "--date",
+        "2026-03-11",
+        "--amount",
+        "3.00 USD",
+        "--key",
+        "settled-hold",
+        "--evidence",
+        evidence,
+    ]);
+    let (reader, _) = f.issue("recovery-reader", &["--period", "FY2026-P03"]);
+    let (excluded, _) = f.issue("other-period-reader", &["--period", "FY2026-P04"]);
+    let lookup = |token: &str, poster: &str, key: &str| {
+        f.ok(&["--token", token, "entry", "lookup", poster, key])
+    };
+    for (key, class, publication, vid_field) in [
+        ("sale-reversed", "Reversal", &pair, "reversal"),
+        ("sale-corrected", "Replacement", &pair, "replacement"),
+        ("customer-hold", "Pending", &hold, "vid"),
+        ("settled-hold", "Resolution", &resolution, "vid"),
+    ] {
+        let expected = f.ok(&["entry", "show", text(data(publication), vid_field)]);
+        let result = lookup(&reader, "operator", key);
+        assert_eq!(text(data(&result), "class"), class);
+        assert_eq!(data(&result), data(&expected));
+        assert_eq!(
+            data(&result).get("recorded_at"),
+            data(publication).get("recorded_at")
+        );
+        assert_eq!(
+            text(&lookup(&excluded, "operator", key), "event"),
+            "entry_lookup_unknown"
+        );
+        assert_eq!(
+            text(&lookup(&reader, "different-poster", key), "event"),
+            "entry_lookup_unknown"
+        );
+    }
+    std::fs::write(
+        f.dir.join("batch.json"),
+        format!(
+            r#"{{"idempotency_key":"batch-key","intents":[{}]}}"#,
+            intent("member-key")
+        ),
+    )
+    .unwrap();
+    f.ok(&["batch", "--intent", "batch.json"]);
+    let unknown = lookup(&reader, "operator", "absent");
+    assert_eq!(text(&unknown, "event"), "entry_lookup_unknown");
+    assert_eq!(
+        data(&lookup(&reader, "operator", "batch-key")),
+        data(&unknown)
+    );
+    assert_eq!(
+        text(&lookup(&reader, "operator", "member-key"), "event"),
+        "entry"
+    );
+}
+
+#[test]
 fn entry_show_admits_whole_entries_and_never_discloses_partial_legs() {
     let f = Fixture::new();
     let march_vid = text(data(&f.march), "vid");

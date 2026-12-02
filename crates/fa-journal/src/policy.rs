@@ -2488,6 +2488,48 @@ pub fn read_entry_scoped_at_head<V: asupersync::fs::Vfs + Clone>(
     capability: &Capability,
     vid: VId,
 ) -> Outcome<Option<(Entry, CommitSeq)>> {
+    Ok(
+        read_selected_entry_at_head(db, ctx, book, principal, capability, EntryRead::Vid(vid))?
+            .map(|selected| selected.map(|(_, entry, at)| (entry, at))),
+    )
+}
+
+enum EntryRead<'a> {
+    Vid(VId),
+    PostingKey(VId, &'a [u8]),
+}
+
+/// Recover a committed monetary entry under the reader's current authority.
+/// The posting principal is a namespace selector. Its privilege is never used.
+/// A batch key, an invisible entry or a missing claim for a target-derived
+/// legacy posting all leave the publication outcome unknown.
+pub fn lookup_posted_entry_at_head<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    reader: VId,
+    capability: &Capability,
+    posting_principal: VId,
+    key: &[u8],
+) -> Outcome<Option<(VId, Entry, CommitSeq)>> {
+    read_selected_entry_at_head(
+        db,
+        ctx,
+        book,
+        reader,
+        capability,
+        EntryRead::PostingKey(posting_principal, key),
+    )
+}
+
+fn read_selected_entry_at_head<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    principal: VId,
+    capability: &Capability,
+    selector: EntryRead<'_>,
+) -> Outcome<Option<(VId, Entry, CommitSeq)>> {
     if let Err(d) = fa_policy::admit_read(capability, principal, book.book_id) {
         return Ok(Err(refusal(&d)));
     }
@@ -2539,6 +2581,34 @@ pub fn read_entry_scoped_at_head<V: asupersync::fs::Vfs + Clone>(
     let txn = db.begin(&txn_cx)?;
     let result = query.with_restriction(|| -> Result<_, KernelError> {
         query.checkpoint().map_err(WriteTxnError::Interrupted)?;
+        let (vid, has_claim) = match selector {
+            EntryRead::Vid(vid) => (vid, false),
+            EntryRead::PostingKey(poster, key) => {
+                if key.is_empty() || key.len() > fa_model::limits::MAX_IDEMPOTENCY_KEY_BYTES {
+                    return Ok(None);
+                }
+                let scope = poster.0.to_le_bytes();
+                let outcome = fa_model::intent_outcome_vid(book.book_id, &scope, key);
+                match txn.vertex_has_label(db, outcome, label::INTENT_OUTCOME)? {
+                    // A legacy normal-key entry can predate the common claim.
+                    None => (entry_vid(book.book_id, &scope, key), false),
+                    Some(false) => return Ok(None),
+                    Some(true) => {
+                        // Read only the scalar target, as in witness_named_key.
+                        // Leave the claim and batch member payloads unopened.
+                        let Some(CanonicalScalar::Bytes(bytes)) =
+                            txn.vertex_property(db, outcome, property::TARGET_REF)?
+                        else {
+                            return Ok(None);
+                        };
+                        let Ok(target) = <[u8; 16]>::try_from(bytes.as_slice()) else {
+                            return Ok(None);
+                        };
+                        (VId(u128::from_le_bytes(target)), true)
+                    }
+                }
+            }
+        };
         let Some(footprint) = scoped_entry_metadata(&txn, db, &query, &book, capability, vid)?
         else {
             return Ok(None);
@@ -2619,7 +2689,37 @@ pub fn read_entry_scoped_at_head<V: asupersync::fs::Vfs + Clone>(
         {
             return Ok(None);
         }
-        Ok(Some((entry, row.created_at)))
+        if let EntryRead::PostingKey(poster, key) = selector {
+            // Validate the claim only after the entire target passes read scope.
+            let normal_key = matches!(
+                p.class,
+                EntryClass::ORIGINAL | EntryClass::ADJUSTING | EntryClass::PENDING
+            );
+            let target_key = matches!(
+                p.class,
+                EntryClass::RESOLUTION | EntryClass::REVERSAL | EntryClass::REPLACEMENT
+            );
+            if !(normal_key || (target_key && has_claim))
+                || p.principal_ref != poster
+                || p.idempotency_key.as_slice() != key
+                || !crate::outcome::original(db, &row)?
+            {
+                return Ok(None);
+            }
+            // Rebuilt legacy claims also prove their original source marker.
+            // A point read cannot load unrelated transactions for a scoped
+            // reader when the required native history window has retired.
+            let verified = match crate::outcome::verify_recorded(db, &query, &book, &row, &entry) {
+                Err(KernelError::Read(fgdb::ReadError::DeltaCursorRetired { .. })) => {
+                    return Ok(None);
+                }
+                other => scoped_entry_or_absent(other)?,
+            };
+            if verified != Some(true) {
+                return Ok(None);
+            }
+        }
+        Ok(Some((vid, entry, row.created_at)))
     });
     txn.abort();
     Ok(Ok(result?))

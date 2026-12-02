@@ -5530,6 +5530,22 @@ impl Book {
         ))
     }
 
+    /// Look up a single monetary publication at HEAD after grant rotation. The
+    /// original posting principal and key identify the request; the current
+    /// reader's complete entry scope governs its visibility.
+    pub fn lookup_posted_entry_at_head(
+        &mut self,
+        reader: VId,
+        capability: &fa_policy::Capability,
+        posting_principal: VId,
+        key: &[u8],
+    ) -> Outcome<Option<(VId, Entry, CommitSeq)>> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => core.lookup_posted_entry_at_head(
+            &purposes, reader, capability, posting_principal, key,
+        ))
+    }
+
     /// Every committed entry in this book that supersedes `vid`, in recorded order.
     pub fn superseded_by(&self, vid: VId) -> Result<Vec<fa_model::Supersession>, BookError> {
         with_store!(&self.store, core => core.superseded_by(&self.purposes(), vid))
