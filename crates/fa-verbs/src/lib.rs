@@ -1518,12 +1518,24 @@ fn scalar_admits(s: Scalar, v: &Json) -> bool {
             };
             let digits = number.strip_prefix('-').unwrap_or(number);
             let (whole, frac) = digits.split_once('.').unwrap_or((digits, "0"));
+            let (code, version_ok) = match unit.split_once("@v") {
+                Some((code, ver)) => (
+                    code,
+                    !ver.is_empty()
+                        && ver.bytes().all(|b| b.is_ascii_digit())
+                        && ver.parse::<u16>().is_ok(),
+                ),
+                None => (unit, true),
+            };
             !whole.is_empty()
                 && !frac.is_empty()
                 && whole.bytes().all(|b| b.is_ascii_digit())
                 && frac.bytes().all(|b| b.is_ascii_digit())
-                && !unit.is_empty()
-                && unit.bytes().all(|b| b.is_ascii_alphanumeric())
+                && version_ok
+                && !code.is_empty()
+                && code.len() <= 64
+                && !code.contains("@v")
+                && !code.chars().any(|c| c.is_whitespace() || c.is_control())
         }
         _ => false,
     }
@@ -1968,7 +1980,18 @@ mod tests {
             ("1500.00 USD", true),
             ("-2100.00 USD", true),
             ("1500 JPY", true),
+            ("1.23 X-UNIT@v1", true),
+            ("1.23 USD@v0", true),
+            ("10.00 SHARE_A", true),
             ("1500.00", false),
+            ("1500.00 ", false),
+            ("1500.00 X UNIT", false),
+            ("1500.00 USD\u{a0}", false),
+            ("1500.00 USD@v", false),
+            ("1500.00 USD@v+1", false),
+            ("1500.00 USD@v99999", false),
+            ("1500.00 USD@v1@v2", false),
+            ("1500.00 @v1", false),
             ("1.5e3 USD", false),
             (" USD", false),
         ] {
