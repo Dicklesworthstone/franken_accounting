@@ -2026,6 +2026,33 @@ impl Book {
         ))
     }
 
+    /// Prepare a public signing transcript for a fully admitted entry
+    /// ([`AsyncBook::prepare_entry_approval_signature`]).
+    pub fn prepare_entry_approval_signature(
+        &self,
+        capability: &fa_journal::Capability,
+        proposal: &fa_model::EntryPayload,
+    ) -> Outcome<ApprovalSigningRequest> {
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.prepare_entry_approval_signature(
+            &purposes, capability, proposal,
+        ))
+    }
+
+    /// Publish the reviewed entry's approval with the client's signature
+    /// ([`AsyncBook::approve_entry_detached`]).
+    pub fn approve_entry_detached(
+        &mut self,
+        capability: fa_journal::Capability,
+        proposal: &fa_model::EntryPayload,
+        signature: fa_policy::PrincipalSignature,
+    ) -> Outcome<fa_journal::Approved> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.approve_entry_detached(
+            &purposes, capability, proposal, signature,
+        )))
+    }
+
     /// Record an externally signed approval under current authority
     /// ([`AsyncBook::approve_detached`]). Only the public signature crosses
     /// this boundary; the handle never receives or retains the client's key.

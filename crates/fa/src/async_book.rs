@@ -1236,12 +1236,36 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         capability: &fa_journal::Capability,
         proposal_digest: [u8; 32],
     ) -> Outcome<crate::book::ApprovalSigningRequest> {
+        self.prepare_approval_signature_for(cx, capability, None, || Ok(proposal_digest))
+    }
+
+    /// Prepare a client's signing transcript from the complete entry. The
+    /// entry supplies both the digest and the scope admitted before key lookup.
+    pub fn prepare_entry_approval_signature(
+        &self,
+        cx: &PurposeContexts,
+        capability: &fa_journal::Capability,
+        proposal: &fa_model::EntryPayload,
+    ) -> Outcome<crate::book::ApprovalSigningRequest> {
+        self.prepare_approval_signature_for(cx, capability, Some(proposal), || {
+            proposal.proposal_digest().map_err(KernelError::from)
+        })
+    }
+
+    fn prepare_approval_signature_for(
+        &self,
+        cx: &PurposeContexts,
+        capability: &fa_journal::Capability,
+        proposal: Option<&fa_model::EntryPayload>,
+        digest: impl FnOnce() -> Result<[u8; 32], KernelError>,
+    ) -> Outcome<crate::book::ApprovalSigningRequest> {
         self.query(cx, |db, context| {
             if let Err(refusal) =
-                fa_journal::policy::admit_approval(db, context, capability, None)?
+                fa_journal::policy::admit_approval(db, context, capability, proposal)?
             {
                 return Ok(Err(refusal));
             }
+            let proposal_digest = digest()?;
             let chain = fa_journal::read_principal_keys(db, context, capability.holder())?;
             let Some(current) = chain.last() else {
                 return Ok(Err(fa_journal::Refusal::new(
@@ -1300,6 +1324,31 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 approved_proposal_digest: proposal_digest,
                 role: 0,
             },
+            Some(fa_journal::SignedBy {
+                signature,
+                verifier: &crate::book::PRINCIPAL_SIGNATURES,
+            }),
+        )
+        .await?)
+    }
+
+    /// Verify a remote reviewer's signature in the transaction admitting
+    /// the full entry, current delegated authority and registered key.
+    pub async fn approve_entry_detached(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: fa_journal::Capability,
+        proposal: &fa_model::EntryPayload,
+        signature: fa_policy::PrincipalSignature,
+    ) -> Outcome<fa_journal::Approved> {
+        cx.commit().checkpoint().map_err(BookError::Context)?;
+        Ok(fa_journal::record_signed_approval_for(
+            &mut self.db,
+            cx,
+            &self.context,
+            capability,
+            proposal,
+            0,
             Some(fa_journal::SignedBy {
                 signature,
                 verifier: &crate::book::PRINCIPAL_SIGNATURES,

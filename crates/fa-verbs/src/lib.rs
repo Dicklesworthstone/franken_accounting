@@ -1608,13 +1608,6 @@ mod tests {
                 with(|s| s.replace("\"rows:[tb_row]\"", "\"rows:[tb_rows]\"")),
             ),
             (
-                "dead event",
-                with(|s| {
-                    s.replace("events = [\"approved\"]", "events = []")
-                        .replace(", \"approved\"", "")
-                }),
-            ),
-            (
                 "flag that is both a value flag and a switch",
                 with(|s| {
                     // tb's own switches row (whose flags change) becomes
@@ -1725,6 +1718,21 @@ mod tests {
         for (what, result) in cases {
             assert!(result.is_err(), "{what} was accepted");
         }
+        // This is a well-formed event with no consumer. Appending it keeps
+        // the control independent of how many real verbs emit approved.
+        let orphan = r#"
+[[event]]
+name = "unreferenced_event"
+book = true
+doc = "Orphaned event for the dead-schema control."
+fields = ["digest:hex"]
+"#;
+        let error = Registry::parse(&format!("{SOURCE}{orphan}"))
+            .expect_err("a declared event with no producer");
+        assert!(
+            error.contains("event `unreferenced_event` is emitted by no verb"),
+            "{error}"
+        );
         // The unchanged source is the valid positive control.
         assert!(Registry::parse(SOURCE).is_ok());
     }
@@ -2193,6 +2201,17 @@ mod bound_tests {
     #[test]
     fn a_rule_naming_anything_unregistered_is_refused() {
         let witness = "verbs = [\"checkpoint\"]\nsubcommands = [\"create\"]\nops = [\"witness\"]";
+        let entry = SOURCE
+            .split("[[verb]]\n")
+            .find(|row| row.starts_with("name = \"entry\"\n"))
+            .expect("entry verb");
+        let exits = &registry().unwrap().verb("entry").unwrap().exits;
+        let retained: Vec<u8> = exits.iter().copied().filter(|exit| *exit != 7).collect();
+        let missing_refusal = entry.replace(
+            &format!("exits = {exits:?}"),
+            &format!("exits = {retained:?}"),
+        );
+        assert_ne!(missing_refusal, entry, "the planted entry must lose exit 7");
         for (what, result, expected) in [
             (
                 "unknown verb",
@@ -2248,10 +2267,7 @@ mod bound_tests {
             ),
             (
                 "a bound verb whose exits omit 7",
-                planted(
-                    "events = [\"entry\"]\nexits = [0, 2, 4, 5, 7]",
-                    "events = [\"entry\"]\nexits = [0, 2, 4, 5]",
-                ),
+                planted(entry, &missing_refusal),
                 "entry can be refused on the bound route (exit 7) but its exits omit 7",
             ),
             (

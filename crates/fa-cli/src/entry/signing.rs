@@ -127,7 +127,6 @@ pub(super) fn approve(
     files: &Files,
     mut send: impl FnMut(&Args) -> Result<Response, Fail>,
 ) -> Result<Response, Fail> {
-    let digest = principal::single_approval_digest(parsed)?;
     if parsed.flag_all("--sign-key").len() != 1
         || parsed.flag("--approval-signature").is_some()
         || parsed.switch("--prepare-signature")
@@ -161,6 +160,35 @@ pub(super) fn approve(
         })?;
     let mut commit = parsed.clone();
     commit.flags.remove("--sign-key");
+    if parsed.flag("--review").is_some()
+        && (!capability.holds(Op::Read) || !capability.holds(Op::Approve))
+    {
+        return Err(usage(
+            "a delegated entry reviewer needs both read and approve",
+            APPROVAL_SIGNING_EXAMPLE,
+        ));
+    }
+    let digest = match principal::signing_target(parsed, files, false)? {
+        principal::SigningTarget::Digest(digest) => digest,
+        principal::SigningTarget::Entry(review) => {
+            if review.proposal().book_id != expected_book {
+                return Err(usage(
+                    "the reviewed entry belongs to a different book than the issued approval token",
+                    APPROVAL_SIGNING_EXAMPLE,
+                ));
+            }
+            // Freeze one canonical copy for both requests. The server receives
+            // neither a client path nor a second read of a file or stream.
+            let bytes = review
+                .canonical_bytes()
+                .map_err(|error| invalid(error.to_string()))?;
+            commit.flags.insert("--review".into(), vec![hex(&bytes)]);
+            review
+                .proposal()
+                .proposal_digest()
+                .map_err(|error| invalid(error.to_string()))?
+        }
+    };
     let mut prepare = commit.clone();
     prepare.flags.remove("--format");
     prepare.switches.retain(|switch| switch != "--json");

@@ -5,7 +5,7 @@
 //! signs its approvals; the kernel refuses its unsigned ones.
 //!
 //! Key creation and registration read or write a secret on the host and
-//! remain direct-only. Single proposal approvals can use a detached signature
+//! remain direct-only. Single proposal and native entry approvals can use a detached signature
 //! through `fad`; the client retains its key and the daemon verifies it.
 
 use fa_time::DateDay;
@@ -205,7 +205,7 @@ fn key_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Public-only preparation and detached submission of a single digest approval.
+/// Public preparation and detached submission for one digest or reviewed entry.
 /// The kernel reconstructs the approval under current authority at publication;
 /// no client-supplied body, epoch or identity is taken as authoritative.
 pub(crate) fn detached_approval(ctx: &mut Ctx<'_>, args: &Args) -> Result<bool, Fail> {
@@ -214,7 +214,6 @@ pub(crate) fn detached_approval(ctx: &mut Ctx<'_>, args: &Args) -> Result<bool, 
     if !prepare && signature.is_none() {
         return Ok(false);
     }
-    let digest = single_approval_digest(args)?;
     if args.flag("--sign-key").is_some()
         || (prepare && signature.is_some())
         || args.flag_all("--approval-signature").len() > 1
@@ -225,10 +224,34 @@ pub(crate) fn detached_approval(ctx: &mut Ctx<'_>, args: &Args) -> Result<bool, 
         ));
     }
     let signature = signature.map(decode_approval_signature).transpose()?;
-    let capability = ctx.capability(args, &["approve"])?;
-    let mut book = ctx.books.open(args)?;
+    let is_review = args.flag("--review").is_some();
+    let operations: &[&str] = if is_review {
+        &["read", "approve"]
+    } else {
+        &["approve"]
+    };
+    let capability = ctx.capability(args, operations)?;
+    let target = signing_target(
+        args,
+        &ctx.files,
+        ctx.authority().is_some() || ctx.routed_through_daemon(),
+    )?;
+    let mut book = match &target {
+        SigningTarget::Digest(_) => ctx.books.open(args)?,
+        SigningTarget::Entry(entry) => ctx.books.open_admitted(args, |book| {
+            book.admit_entry_approval(&capability, entry.proposal())??;
+            Ok(())
+        })?,
+    };
     if prepare {
-        let request = book.prepare_approval_signature(&capability, digest)??;
+        let request = match &target {
+            SigningTarget::Digest(digest) => {
+                book.prepare_approval_signature(&capability, *digest)??
+            }
+            SigningTarget::Entry(entry) => {
+                book.prepare_entry_approval_signature(&capability, entry.proposal())??
+            }
+        };
         let body = request.approval.canonical_bytes().map_err(|error| {
             Fail::Internal(format!("cannot encode the admitted approval: {error}"))
         })?;
@@ -244,7 +267,14 @@ pub(crate) fn detached_approval(ctx: &mut Ctx<'_>, args: &Args) -> Result<bool, 
             "Approval signing request prepared; no approval was recorded. Sign with the client's registered key and submit the unchanged proposal with --approval-signature.",
         );
     } else if let Some(signature) = signature {
-        let approved = book.approve_detached(capability, digest, signature)??;
+        let approved = match &target {
+            SigningTarget::Digest(digest) => {
+                book.approve_detached(capability, *digest, signature)??
+            }
+            SigningTarget::Entry(entry) => {
+                book.approve_entry_detached(capability, entry.proposal(), signature)??
+            }
+        };
         crate::cli::emit_approved(&ctx.out, &book, approved)?;
     }
     Ok(true)
@@ -252,9 +282,40 @@ pub(crate) fn detached_approval(ctx: &mut Ctx<'_>, args: &Args) -> Result<bool, 
 
 pub(crate) const APPROVAL_SIGNING_EXAMPLE: &str = "fa approve --proposal <64-hex> --sign-key <client key file> --token <holder token> --book <dir> --via fad";
 
-/// A single, independently chosen proposal is the supported detached profile.
-/// Review artifacts and groups have their own admission semantics and cannot
-/// silently become an approval of a daemon-selected digest.
+pub(crate) enum SigningTarget {
+    Digest([u8; 32]),
+    Entry(Box<fa::PostIntent>),
+}
+
+/// Only a complete, approval-free native entry can establish payload scope.
+/// Other review formats retain their own admission rules.
+pub(crate) fn signing_target(
+    args: &Args,
+    files: &Files,
+    bound: bool,
+) -> Result<SigningTarget, Fail> {
+    let Some(path) = args.flag("--review") else {
+        return single_approval_digest(args).map(SigningTarget::Digest);
+    };
+    if args.positional.as_slice() != ["approve"]
+        || args.flag_all("--review").len() != 1
+        || args.flag_all("--digest").len() != 1
+        || args.flag("--proposal").is_some()
+        || args.flag("--proposals").is_some()
+    {
+        return Err(usage(
+            "detached entry signing requires one --review with its independent --digest",
+            APPROVAL_SIGNING_EXAMPLE,
+        ));
+    }
+    let digest =
+        crate::cli::parse_digest(args.require("--digest", "<review_digest>")?, "--digest")?;
+    let bytes = crate::cli::read_review_bytes(files, path, bound)?;
+    Ok(SigningTarget::Entry(Box::new(
+        crate::cli::checked_entry_approval_review(&bytes, digest)?,
+    )))
+}
+
 pub(crate) fn single_approval_digest(args: &Args) -> Result<[u8; 32], Fail> {
     if args.positional.as_slice() != ["approve"]
         || args.flag_all("--proposal").len() != 1
@@ -263,7 +324,7 @@ pub(crate) fn single_approval_digest(args: &Args) -> Result<[u8; 32], Fail> {
             .any(|flag| args.flag(flag).is_some())
     {
         return Err(usage(
-            "client signing through fad requires exactly one approve --proposal <64-hex>; reviews and groups require their existing direct signing workflow",
+            "supply one --proposal digest or a native entry --review with its --digest; grouped proposals require direct signing",
             APPROVAL_SIGNING_EXAMPLE,
         ));
     }

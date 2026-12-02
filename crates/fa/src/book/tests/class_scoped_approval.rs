@@ -253,10 +253,51 @@ fn scoped_entry_preflight_and_signed_approval_share_complete_payload_admission()
     assert_eq!(signed.code, preflight.code);
     assert_eq!(book.head().unwrap(), before);
 
+    let public = book
+        .prepare_entry_approval_signature(&capability, &proposal)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        public.approval.approved_proposal_digest,
+        proposal.proposal_digest().unwrap()
+    );
+    assert_eq!(book.head().unwrap(), before);
+    assert!(
+        book.prepare_approval_signature(&capability, public.approval.approved_proposal_digest)
+            .unwrap()
+            .is_err()
+    );
+    let signature = detached_signature(&public, &key);
+    for wrong_target in [&outside, &excessive, &foreign] {
+        assert!(
+            book.prepare_entry_approval_signature(&capability, wrong_target)
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            book.approve_entry_detached(capability.clone(), wrong_target, signature)
+                .unwrap()
+                .is_err()
+        );
+    }
+    let mut substituted = proposal.clone();
+    substituted.idempotency_key = b"different-review".to_vec();
+    assert!(
+        book.approve_entry_detached(capability.clone(), &substituted, signature)
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(book.head().unwrap(), before);
+    let remote = book
+        .approve_entry_detached(capability.clone(), &proposal, signature)
+        .unwrap()
+        .unwrap();
     let approved = book
         .approve_entry_signed(capability.clone(), &proposal, &key)
         .unwrap()
         .unwrap();
+    assert_eq!(remote.approval(), approved.approval());
+    assert_eq!(remote.recorded_at(), approved.recorded_at());
     retained_signed_approval(
         &book,
         &approved,

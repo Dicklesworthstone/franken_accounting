@@ -11954,16 +11954,12 @@ fn approve_any_review_bytes(
     }
 }
 
-/// Approve the exact sealed entry, without reconstructing its description,
-/// replacing its evidence or deriving a class from a caller-supplied flag.
-/// This is an approval of a supplied proposal, not a posting rehearsal or
-/// a claim that its source observations or accounting laws still hold.
-fn approve_post_review_bytes(
-    ctx: &mut Ctx<'_>,
-    args: &Args,
+/// Validate the portable, approval-free entry and the independently held
+/// review digest before deriving the proposal a direct or remote caller signs.
+pub(crate) fn checked_entry_approval_review(
     bytes: &[u8],
     expected_digest: [u8; 32],
-) -> Result<(), Fail> {
+) -> Result<PostIntent, Fail> {
     let review = PostIntent::decode_review(bytes).map_err(|error| {
         usage(
             format!("invalid entry approval review: {error}"),
@@ -11986,6 +11982,20 @@ fn approve_post_review_bytes(
             "approve the original unapproved review; supply each returned approval only when restoring it for posting",
         ));
     }
+    Ok(review)
+}
+
+/// Approve the exact sealed entry, without reconstructing its description,
+/// replacing its evidence or deriving a class from a caller-supplied flag.
+/// This is an approval of a supplied proposal, not a posting rehearsal or
+/// a claim that its source observations or accounting laws still hold.
+fn approve_post_review_bytes(
+    ctx: &mut Ctx<'_>,
+    args: &Args,
+    bytes: &[u8],
+    expected_digest: [u8; 32],
+) -> Result<(), Fail> {
+    let review = checked_entry_approval_review(bytes, expected_digest)?;
     let capability = ctx.capability(args, &["read", "approve"])?;
     // Judge the supplied proposal's actor, operation, book, class and amount
     // ceilings before opening storage. Account subtrees and calendar periods
