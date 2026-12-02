@@ -7,7 +7,7 @@ use fa_money::{Amount, RoundingLaw, Side, UnitKind};
 use fa_time::{DateDay, PeriodKind};
 
 use crate::args::Args;
-use crate::cli::{Ctx, Fail, hex, known_at_read_flag, parse_vid, render_amount, usage};
+use crate::cli::{Ctx, Fail, hex, parse_vid, render_amount, usage};
 use crate::json::{Json, obj, s};
 
 const USAGE: &str = "fa schedule recognize --account <deferred revenue liability> --source <funding entry VID> --leg <ordinal> --start <first service date> --end <last service date, inclusive> [--rounding-law HalfEven] [--as-known-at SEQ]";
@@ -81,16 +81,7 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .ok_or_else(|| usage("choose a registered rounding law", USAGE))?;
     let cap = ctx.capability(args, &["read"])?;
     let who = cap.holder();
-    let mut selected = None;
-    let mut book = ctx.books.open_admitted(args, |book| {
-        let scope = book.read_scope(who, &cap)??;
-        let (requested, _) = known_at_read_flag(args, book, &ctx.out, &cap)?;
-        selected = Some(scope.admit_whole_book(requested)??);
-        Ok(())
-    })?;
-    let at = selected.ok_or_else(|| {
-        Fail::Internal("recognition forecast is missing its admitted prefix".into())
-    })?;
+    let (mut book, at) = ctx.books.open_whole_book_at(args, &ctx.out, &cap)?;
     book.prepare_report_history(who, &cap, Some(at))??;
     let account = account_vid(book.context().book_id, code);
     let funding = book.open_items_report(Some(account), Some(at))?;

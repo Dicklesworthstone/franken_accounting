@@ -1336,6 +1336,31 @@ impl BookSource<'_> {
         Ok(book)
     }
 
+    /// Admit a trunk report at the requested prefix before access recording or
+    /// coordinate stamping. Carry the authorized instant resolution across the
+    /// stamp, which resets timing evidence for a freshly opened book.
+    pub(crate) fn open_whole_book_at(
+        &mut self,
+        args: &Args,
+        out: &Out,
+        capability: &Capability,
+    ) -> Result<(BookRef<'_>, CommitSeq), Fail> {
+        let mut selected = None;
+        let book = self.open_admitted(args, |book| {
+            let scope = book.read_scope(capability.holder(), capability)??;
+            let (requested, _) = known_at_read_flag(args, book, out, capability)?;
+            let time = out.said.borrow_mut().time_selection.take();
+            let at = scope.admit_whole_book(requested)??;
+            selected = Some((at, time));
+            Ok(())
+        })?;
+        let (at, time) =
+            selected.ok_or_else(|| Fail::Internal("missing admitted whole-book prefix".into()))?;
+        out.time_selection(time.as_ref());
+        out.known_at(at);
+        Ok((book, at))
+    }
+
     pub(crate) fn prepare_create(&mut self, dir: &Path) -> Result<(), Fail> {
         match &mut self.books {
             Books::Dir => {

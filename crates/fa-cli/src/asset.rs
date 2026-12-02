@@ -17,8 +17,8 @@ use fgdb_types::VId;
 use crate::args::Args;
 use crate::cli::{
     Ctx, Fail, Files, Out, RetainedReview, check_post_planning_options, emit_post_plan,
-    emit_posted, hex, known_at_read_flag, parse_digest, parse_vid, plan_intent_into_draft,
-    read_review_bytes, render_amount, usage, write_review_file,
+    emit_posted, hex, parse_digest, parse_vid, plan_intent_into_draft, read_review_bytes,
+    render_amount, usage, write_review_file,
 };
 use crate::json::{Json, obj, s};
 
@@ -284,16 +284,7 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     options(args, &["--as-known-at"], &[])?;
     let capability = ctx.capability(args, &["read"])?;
-    let mut book = ctx.books.open_admitted(args, |book| {
-        fa_policy::admit_read(&capability, capability.holder(), book.context().book_id)
-            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-        book.read_scope(capability.holder(), &capability)??;
-        Ok(())
-    })?;
-    let (requested, _) = known_at_read_flag(args, &book, &ctx.out, &capability)?;
-    let at = book
-        .read_scope(capability.holder(), &capability)??
-        .admit_whole_book(requested)??;
+    let (mut book, at) = ctx.books.open_whole_book_at(args, &ctx.out, &capability)?;
     let schedules = book.asset_schedules(Some(at), &capability)??;
     let mut rows = Vec::new();
     let mut human = Vec::new();
@@ -331,16 +322,7 @@ fn register(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     options(args, &["--as-known-at"], &[])?;
     let capability = ctx.capability(args, &["read"])?;
-    let mut book = ctx.books.open_admitted(args, |book| {
-        fa_policy::admit_read(&capability, capability.holder(), book.context().book_id)
-            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-        book.read_scope(capability.holder(), &capability)??;
-        Ok(())
-    })?;
-    let (requested, _) = known_at_read_flag(args, &book, &ctx.out, &capability)?;
-    let at = book
-        .read_scope(capability.holder(), &capability)??
-        .admit_whole_book(requested)??;
+    let (mut book, at) = ctx.books.open_whole_book_at(args, &ctx.out, &capability)?;
     let register = book.asset_register(Some(at), &capability)??;
     let mut rows = Vec::with_capacity(register.rows.len());
     let mut human = vec![format!(

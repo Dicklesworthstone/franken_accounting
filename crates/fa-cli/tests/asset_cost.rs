@@ -1736,3 +1736,79 @@ fn consumption_forecast_starts_after_booked_coverage_and_revises_only_future_cha
     assert_eq!(text(&rows(data(&out), "periods")[0], "charge"), "30.00 USD");
     assert_eq!(head(&f.book), at);
 }
+
+#[test]
+fn whole_book_schedule_reads_admit_the_prefix_before_disclosing_book_coordinates() {
+    let f = Fixture::new();
+    f.schedule("press", "depreciation", "0.00 USD");
+    let allowed = head(&f.book).to_string();
+    let token = f.path("prefix-reader.token");
+    ok(
+        &f.book,
+        "issue read token limited to the selected prefix",
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "prefix-reader",
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--known-at-most",
+            &allowed,
+            "--out",
+            &token,
+            "--grant",
+            "issue_capability",
+        ],
+    );
+    for command in [
+        vec!["schedule", "asset", "show", "press"],
+        vec!["schedule", "asset", "list"],
+        vec!["schedule", "asset", "register"],
+        vec![
+            "schedule",
+            "asset",
+            "consumption",
+            "press",
+            "--from-json",
+            "-",
+        ],
+        vec![
+            "schedule",
+            "recognize",
+            "--account",
+            "2300",
+            "--source",
+            "00000000000000000000000000000001",
+            "--leg",
+            "1",
+            "--start",
+            "2026-01-01",
+            "--end",
+            "2026-01-31",
+        ],
+    ] {
+        let mut args = command;
+        args.extend(["--token", &token, "--as-known-at", "HEAD"]);
+        let refusal = call(&f.book, "refuse HEAD above the token ceiling", &args, 7);
+        assert_eq!(text(data(&refusal), "refusal_id"), code::CAPABILITY);
+        assert_eq!(refusal.get("book"), Some(&Json::Null));
+        assert_eq!(refusal.get("coordinate"), Some(&Json::Null));
+    }
+    let admitted = ok(
+        &f.book,
+        "read the allowed historical register",
+        &[
+            "schedule",
+            "asset",
+            "register",
+            "--token",
+            &token,
+            "--as-known-at",
+            &allowed,
+        ],
+    );
+    assert_eq!(integer(data(&admitted), "known_at").to_string(), allowed);
+}

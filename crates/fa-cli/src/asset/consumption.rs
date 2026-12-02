@@ -3,7 +3,7 @@
 use fa_money::{Amount, UnitKind, UnitRegistry, bounded::consumption::ConsumptionSchedule};
 use fa_time::PeriodKind;
 
-use super::{known_at_read_flag, options, stored_json};
+use super::{options, stored_json};
 use crate::args::Args;
 use crate::cli::{Ctx, Fail, parse_json, render_amount, usage};
 use crate::fx::strict_object;
@@ -37,14 +37,7 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let path = args.require("--from-json", "<forecast.json|->")?;
     let cap = ctx.capability(args, &["read"])?;
     let who = cap.holder();
-    let mut book = ctx.books.open_admitted(args, |book| {
-        fa_policy::admit_read(&cap, who, book.context().book_id)
-            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-        book.read_scope(who, &cap)??;
-        Ok(())
-    })?;
-    let (requested, _) = known_at_read_flag(args, &book, &ctx.out, &cap)?;
-    let at = book.read_scope(who, &cap)??.admit_whole_book(requested)??;
+    let (mut book, at) = ctx.books.open_whole_book_at(args, &ctx.out, &cap)?;
     let register = book.asset_register(Some(at), &cap)??;
     let asset = register
         .rows
