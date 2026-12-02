@@ -1537,15 +1537,15 @@ pub async fn activate_rule_version<V: Vfs + Clone>(
             approvals: cited,
             already_recorded: false,
         })),
-        Err(WriteTxnError::Write(
-            fgdb::WriteError::FirstCommitterWins { detail, .. },
-        )) => Ok(Err(Refusal::new(
-            code::CONFLICT,
-            exit::CONFLICT,
-            format!("a rule activation witness changed: {detail}"),
-            "FG-LAW-FCW-01",
-            "plan the activation again against the current frontier",
-        ))),
+        Err(WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { detail, .. })) => {
+            Ok(Err(Refusal::new(
+                code::CONFLICT,
+                exit::CONFLICT,
+                format!("a rule activation witness changed: {detail}"),
+                "FG-LAW-FCW-01",
+                "plan the activation again against the current frontier",
+            )))
+        }
         Err(WriteTxnError::Write(fgdb::WriteError::CompareAndSetMismatch(_))) => {
             Ok(Err(Refusal::new(
                 code::CONFLICT,

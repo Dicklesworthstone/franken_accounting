@@ -386,7 +386,7 @@ mod tests {
 
     #[test]
     fn repeat_upload_preserves_original_recorded_at_after_custody_transfer_and_detects_missing_receipt()
-    {
+     {
         const UPLOADER: VId = VId(91);
         const CUSTODIAN_B: VId = VId(92);
 
@@ -472,9 +472,7 @@ mod tests {
         let receipt_vid = crate::custody::custody_vid(book.book_id, &first.oid, 0);
         let mut tamper = WriteBatch::new(relation::CUSTODY_OF);
         tamper.delete_vertex(receipt_vid);
-        runtime
-            .block_on(db.write(&ctx.commit(), tamper))
-            .unwrap();
+        runtime.block_on(db.write(&ctx.commit(), tamper)).unwrap();
         let err = runtime
             .block_on(upload_document(&mut db, &ctx, &book, &cap, req))
             .unwrap()

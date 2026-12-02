@@ -574,7 +574,13 @@ fn reconcile_unchanged_at_survives_document_custody_transfer_and_rejects_tamperi
         .unwrap();
     let after_transfer = moved.recorded_at;
     let doc_vid = document_vid(&uploaded.oid);
-    assert!(db.vertex_at(doc_vid, after_transfer).unwrap().unwrap().created_at > posted_at);
+    assert!(
+        db.vertex_at(doc_vid, after_transfer)
+            .unwrap()
+            .unwrap()
+            .created_at
+            > posted_at
+    );
     assert_eq!(
         reconcile_unchanged_at(&db, &book, target, after_transfer)
             .unwrap()
@@ -586,9 +592,7 @@ fn reconcile_unchanged_at_survives_document_custody_transfer_and_rejects_tamperi
     // vertex after publication MUST be rejected.
     let mut inject = WriteBatch::new(relation::IN_BOOK);
     inject.set_vertex_property(doc_vid, property::STATE, Some(CanonicalScalar::Int(99)));
-    runtime
-        .block_on(db.write(&ctx.commit(), inject))
-        .unwrap();
+    runtime.block_on(db.write(&ctx.commit(), inject)).unwrap();
     let after_inject = db.frontier().unwrap();
     assert!(
         reconcile_unchanged_at(&db, &book, target, after_inject)
@@ -602,10 +606,12 @@ fn reconcile_unchanged_at_survives_document_custody_transfer_and_rejects_tamperi
     // `CUSTODY_LEN` back to 1 (despite a later `created_at`) MUST be rejected.
     let mut regress = WriteBatch::new(relation::IN_BOOK);
     regress.set_vertex_property(doc_vid, property::STATE, None);
-    regress.set_vertex_property(doc_vid, property::CUSTODY_LEN, Some(CanonicalScalar::Int(1)));
-    runtime
-        .block_on(db.write(&ctx.commit(), regress))
-        .unwrap();
+    regress.set_vertex_property(
+        doc_vid,
+        property::CUSTODY_LEN,
+        Some(CanonicalScalar::Int(1)),
+    );
+    runtime.block_on(db.write(&ctx.commit(), regress)).unwrap();
     let after_regress = db.frontier().unwrap();
     assert!(
         reconcile_unchanged_at(&db, &book, target, after_regress)

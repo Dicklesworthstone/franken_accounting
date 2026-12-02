@@ -1085,15 +1085,17 @@ mod tests {
             witness_policy_oid: None,
             time_evidence_oid: None,
         };
-        let cp_a = TransparencyCheckpoint::sign(cp_body.clone(), &[&key_a as &dyn CheckpointSigner])
-            .unwrap();
+        let cp_a =
+            TransparencyCheckpoint::sign(cp_body.clone(), &[&key_a as &dyn CheckpointSigner])
+                .unwrap();
         let stored_cp_a = StoredCheckpoint {
             vid: VId(900),
             oid: cp_a.oid().unwrap(),
             bytes: cp_a.canonical_bytes().unwrap(),
             checkpoint: cp_a,
         };
-        let cp_b = TransparencyCheckpoint::sign(cp_body, &[&key_b as &dyn CheckpointSigner]).unwrap();
+        let cp_b =
+            TransparencyCheckpoint::sign(cp_body, &[&key_b as &dyn CheckpointSigner]).unwrap();
         let stored_cp_b = StoredCheckpoint {
             vid: VId(901),
             oid: cp_b.oid().unwrap(),
@@ -1132,56 +1134,66 @@ mod tests {
             digest: [0xEE; 32],
         };
 
-        assert!(Fre902Package::generate(
-            "   ",
-            &bundle,
-            &stored_cp_a,
-            &receipt,
-            &key_a.public_key(),
-            &[],
-            &kinds,
-        )
-        .is_err());
-        assert!(Fre902Package::generate(
-            "MATTER-SEC",
-            &wrong_bundle,
-            &stored_cp_a,
-            &receipt,
-            &key_a.public_key(),
-            &[],
-            &kinds,
-        )
-        .is_err());
-        assert!(Fre902Package::generate(
-            "MATTER-SEC",
-            &bundle,
-            &stored_cp_a,
-            &receipt,
-            &key_b.public_key(),
-            &[],
-            &kinds,
-        )
-        .is_err());
-        assert!(Fre902Package::generate(
-            "MATTER-SEC",
-            &bundle,
-            &stored_cp_b,
-            &receipt,
-            &key_a.public_key(),
-            &[],
-            &kinds,
-        )
-        .is_err());
-        assert!(Fre902Package::generate(
-            "MATTER-SEC",
-            &bundle,
-            &stored_cp_a,
-            &receipt,
-            &key_a.public_key(),
-            &other_matter_assignment,
-            &kinds,
-        )
-        .is_err());
+        assert!(
+            Fre902Package::generate(
+                "   ",
+                &bundle,
+                &stored_cp_a,
+                &receipt,
+                &key_a.public_key(),
+                &[],
+                &kinds,
+            )
+            .is_err()
+        );
+        assert!(
+            Fre902Package::generate(
+                "MATTER-SEC",
+                &wrong_bundle,
+                &stored_cp_a,
+                &receipt,
+                &key_a.public_key(),
+                &[],
+                &kinds,
+            )
+            .is_err()
+        );
+        assert!(
+            Fre902Package::generate(
+                "MATTER-SEC",
+                &bundle,
+                &stored_cp_a,
+                &receipt,
+                &key_b.public_key(),
+                &[],
+                &kinds,
+            )
+            .is_err()
+        );
+        assert!(
+            Fre902Package::generate(
+                "MATTER-SEC",
+                &bundle,
+                &stored_cp_b,
+                &receipt,
+                &key_a.public_key(),
+                &[],
+                &kinds,
+            )
+            .is_err()
+        );
+        assert!(
+            Fre902Package::generate(
+                "MATTER-SEC",
+                &bundle,
+                &stored_cp_a,
+                &receipt,
+                &key_a.public_key(),
+                &other_matter_assignment,
+                &kinds,
+            )
+            .is_err()
+        );
 
         // Redacted-in-part document cannot also be logged as WithheldInFull.
         let mut redacted_meta = BTreeMap::new();

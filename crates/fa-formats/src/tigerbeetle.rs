@@ -668,10 +668,8 @@ mod tests {
 
     #[test]
     fn tigerbeetle_refuses_nonpositive_amounts_duplicate_pending_ids_and_truncating_version() {
-        let truncated_ver = TIGERBEETLE_CORPUS_TOML.replace(
-            "schema_version = 1",
-            "schema_version = 4294967297",
-        );
+        let truncated_ver =
+            TIGERBEETLE_CORPUS_TOML.replace("schema_version = 1", "schema_version = 4294967297");
         assert!(TbCorpus::parse(&truncated_ver).is_err());
 
         let base = TbCorpus::embedded().unwrap().scenarios[0].clone();

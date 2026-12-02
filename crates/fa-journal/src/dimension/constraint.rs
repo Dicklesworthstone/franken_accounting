@@ -629,15 +629,15 @@ pub async fn record_dimension_constraint<V: Vfs + Clone>(
             recorded_at: Some(recorded_at),
             already_recorded: false,
         })),
-        Err(WriteTxnError::Write(
-            fgdb::WriteError::FirstCommitterWins { detail, .. },
-        )) => Ok(Err(Refusal::new(
-            code::CONFLICT,
-            exit::CONFLICT,
-            format!("a dimension constraint witness changed: {detail}"),
-            "FG-LAW-FCW-01",
-            "retry against the current frontier",
-        ))),
+        Err(WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { detail, .. })) => {
+            Ok(Err(Refusal::new(
+                code::CONFLICT,
+                exit::CONFLICT,
+                format!("a dimension constraint witness changed: {detail}"),
+                "FG-LAW-FCW-01",
+                "retry against the current frontier",
+            )))
+        }
         Err(WriteTxnError::Write(fgdb::WriteError::CompareAndSetMismatch(_))) => {
             Ok(Err(Refusal::new(
                 code::CONFLICT,

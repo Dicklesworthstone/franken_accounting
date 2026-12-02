@@ -842,18 +842,42 @@ pub fn translate_current_rate_oracle(
             Ok(())
         };
         match (line.kind, line.side) {
-            (OracleTranslationKind::Asset, Side::Debit) => accum(&mut total_assets, true, "assets")?,
-            (OracleTranslationKind::Asset, Side::Credit) => accum(&mut total_assets, false, "assets")?,
-            (OracleTranslationKind::Liability, Side::Credit) => accum(&mut total_liabilities, true, "liabilities")?,
-            (OracleTranslationKind::Liability, Side::Debit) => accum(&mut total_liabilities, false, "liabilities")?,
-            (OracleTranslationKind::ContributedEquity { .. }, Side::Credit) => accum(&mut total_equity, true, "equity")?,
-            (OracleTranslationKind::ContributedEquity { .. }, Side::Debit) => accum(&mut total_equity, false, "equity")?,
-            (OracleTranslationKind::Revenue, Side::Credit) => accum(&mut total_revenue, true, "revenue")?,
-            (OracleTranslationKind::Revenue, Side::Debit) => accum(&mut total_revenue, false, "revenue")?,
-            (OracleTranslationKind::Expense, Side::Debit) => accum(&mut total_expense, true, "expense")?,
-            (OracleTranslationKind::Expense, Side::Credit) => accum(&mut total_expense, false, "expense")?,
-            (OracleTranslationKind::Dividend { .. }, Side::Debit) => accum(&mut total_dividends, true, "dividends")?,
-            (OracleTranslationKind::Dividend { .. }, Side::Credit) => accum(&mut total_dividends, false, "dividends")?,
+            (OracleTranslationKind::Asset, Side::Debit) => {
+                accum(&mut total_assets, true, "assets")?
+            }
+            (OracleTranslationKind::Asset, Side::Credit) => {
+                accum(&mut total_assets, false, "assets")?
+            }
+            (OracleTranslationKind::Liability, Side::Credit) => {
+                accum(&mut total_liabilities, true, "liabilities")?
+            }
+            (OracleTranslationKind::Liability, Side::Debit) => {
+                accum(&mut total_liabilities, false, "liabilities")?
+            }
+            (OracleTranslationKind::ContributedEquity { .. }, Side::Credit) => {
+                accum(&mut total_equity, true, "equity")?
+            }
+            (OracleTranslationKind::ContributedEquity { .. }, Side::Debit) => {
+                accum(&mut total_equity, false, "equity")?
+            }
+            (OracleTranslationKind::Revenue, Side::Credit) => {
+                accum(&mut total_revenue, true, "revenue")?
+            }
+            (OracleTranslationKind::Revenue, Side::Debit) => {
+                accum(&mut total_revenue, false, "revenue")?
+            }
+            (OracleTranslationKind::Expense, Side::Debit) => {
+                accum(&mut total_expense, true, "expense")?
+            }
+            (OracleTranslationKind::Expense, Side::Credit) => {
+                accum(&mut total_expense, false, "expense")?
+            }
+            (OracleTranslationKind::Dividend { .. }, Side::Debit) => {
+                accum(&mut total_dividends, true, "dividends")?
+            }
+            (OracleTranslationKind::Dividend { .. }, Side::Credit) => {
+                accum(&mut total_dividends, false, "dividends")?
+            }
         }
     }
 

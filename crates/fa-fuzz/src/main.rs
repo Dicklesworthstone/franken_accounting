@@ -264,8 +264,14 @@ mod tests {
             "dir\\with\"quote\t/bundle-min.bin",
             "fa_fuzz_smoke --target bundle --replay dir\\with\"quote\t/bundle-min.bin",
         );
-        assert!(line.contains("\"input\":\"dir\\\\with\\\"quote\\n/bundle-input.bin\""), "{line}");
-        assert!(line.contains("\"minimized\":\"dir\\\\with\\\"quote\\t/bundle-min.bin\""), "{line}");
+        assert!(
+            line.contains("\"input\":\"dir\\\\with\\\"quote\\n/bundle-input.bin\""),
+            "{line}"
+        );
+        assert!(
+            line.contains("\"minimized\":\"dir\\\\with\\\"quote\\t/bundle-min.bin\""),
+            "{line}"
+        );
         assert!(!line.contains('\n'), "{line}");
     }
 }

@@ -1855,7 +1855,11 @@ mod tests {
         for digit in 1u8..=9 {
             for _ in 0..200 {
                 let cents = rng.benford_cents(digit, &mut used);
-                assert_ne!(cents % 100, 0, "round dollar leaked for digit {digit}: {cents}");
+                assert_ne!(
+                    cents % 100,
+                    0,
+                    "round dollar leaked for digit {digit}: {cents}"
+                );
                 assert!(cents < 750_000, "exceeded structuring floor: {cents}");
                 let first = cents.to_string().as_bytes()[0] - b'0';
                 assert_eq!(first, digit, "leading digit drifted for {cents}");

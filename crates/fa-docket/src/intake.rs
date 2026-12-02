@@ -1441,9 +1441,7 @@ fn extract_text_from_content_stream(stream: &[u8], out: &mut String) {
                         bpos = next;
                     } else if stream[bpos] == b'%' {
                         bpos += 1;
-                        while bpos < stream.len()
-                            && stream[bpos] != b'\n'
-                            && stream[bpos] != b'\r'
+                        while bpos < stream.len() && stream[bpos] != b'\n' && stream[bpos] != b'\r'
                         {
                             bpos += 1;
                         }
@@ -2882,7 +2880,10 @@ mod tests {
     #[test]
     fn pdf_security_dict_parses_exact_name_boundaries_and_clears_all_encrypt_keys() {
         // /V1 and /U1 are distinct PDF Names, not /V = 1 or /U.
-        assert_eq!(parse_int_entry(b"<< /V1 9 /V 5 /R2 8 /R 5 >>", b"/V"), Some(5));
+        assert_eq!(
+            parse_int_entry(b"<< /V1 9 /V 5 /R2 8 /R 5 >>", b"/V"),
+            Some(5)
+        );
         assert_eq!(parse_int_entry(b"<< /V5 >>", b"/V"), None);
         assert_eq!(
             parse_pdf_byte_string_after(b"<< /U1 <dead> /U <4142> >>", "/U").unwrap(),
@@ -2914,9 +2915,7 @@ mod tests {
     fn pdf_text_layer_ignores_bt_in_comments_handles_quote_operator_and_upstream_words() {
         let stream = b"% BT (COMMENT FAKE) Tj ET\n/Span << /ActualText (BT) >> BDC BT (LINE ONE) Tj (LINE TWO) ' 0 0 (LINE THREE) \" ET";
         let mut pdf = Vec::new();
-        pdf.extend_from_slice(
-            b"%PDF-1.7\n1 0 obj\n<< /Producer (upstream\nengine) /Length ",
-        );
+        pdf.extend_from_slice(b"%PDF-1.7\n1 0 obj\n<< /Producer (upstream\nengine) /Length ");
         pdf.extend_from_slice(stream.len().to_string().as_bytes());
         pdf.extend_from_slice(b" >>\nstream\n");
         pdf.extend_from_slice(stream);

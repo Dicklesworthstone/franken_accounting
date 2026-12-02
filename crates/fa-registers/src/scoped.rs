@@ -691,7 +691,9 @@ mod tests {
     use super::*;
     use asupersync::Budget;
     use asupersync::runtime::RuntimeBuilder;
-    use fa_journal::{AccountSpec, BookSpec, Capability, UnitPolicy, create_book, create_periods, install_chart};
+    use fa_journal::{
+        AccountSpec, BookSpec, Capability, UnitPolicy, create_book, create_periods, install_chart,
+    };
     use fa_model::{Erasable, SealKey, SymbolTable};
     use fa_money::UnitRegistry;
     use fa_time::FiscalCalendar;
@@ -791,15 +793,9 @@ mod tests {
 
         // Positive control: frontier known_at and matching book succeed.
         let mut work = ScopedReadWork::default();
-        let subtree = resolve_account_subtree_at(
-            &db,
-            None,
-            &book,
-            &["1000".to_string()],
-            head,
-            &mut work,
-        )
-        .expect("frontier subtree resolves");
+        let subtree =
+            resolve_account_subtree_at(&db, None, &book, &["1000".to_string()], head, &mut work)
+                .expect("frontier subtree resolves");
         let activity = scoped_period_activity(
             &db,
             None,

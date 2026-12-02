@@ -212,8 +212,9 @@ impl Constitution {
             let id = req_str(R, t, "id")?.to_string();
             let number = u8::try_from(req_int(R, t, "number")?)
                 .map_err(|_| invalid(R, "constraint number out of range"))?;
-            let expected_num = u8::try_from(idx + 1)
-                .map_err(|_| invalid(R, "expected 14 constraints (FA-CON-01..14), too many rows"))?;
+            let expected_num = u8::try_from(idx + 1).map_err(|_| {
+                invalid(R, "expected 14 constraints (FA-CON-01..14), too many rows")
+            })?;
             let expected_id = format!("FA-CON-{expected_num:02}");
             if number != expected_num || id != expected_id {
                 return Err(invalid(
@@ -1326,8 +1327,8 @@ impl SloRegistry {
             }
             // Derivability law (§17 & Appendix G Law 1): a gate below
             // `barrier_count * pinned_fsync_p50_us` is a registry error.
-            let barrier_floor = u128::from(op_class.barrier_count)
-                * u128::from(pinned_fsync_p50_us);
+            let barrier_floor =
+                u128::from(op_class.barrier_count) * u128::from(pinned_fsync_p50_us);
             if u128::from(target_p50_us) < barrier_floor {
                 return Err(invalid(
                     R,
@@ -3504,7 +3505,8 @@ mod tests {
 
         // Zero max_bytes_per_leg must be refused (previously accepted via u64::try_from(0)).
         let op_costs = OperationCosts::embedded().expect("operation_costs.toml");
-        let zero_leg_bytes = SLO_TOML.replacen("max_bytes_per_leg = ", "max_bytes_per_leg = 0 # ", 1);
+        let zero_leg_bytes =
+            SLO_TOML.replacen("max_bytes_per_leg = ", "max_bytes_per_leg = 0 # ", 1);
         assert_ne!(zero_leg_bytes, SLO_TOML);
         let err = SloRegistry::parse(&zero_leg_bytes, &op_costs)
             .expect_err("max_bytes_per_leg = 0 must fail");
@@ -3538,7 +3540,10 @@ mod tests {
         assert_ne!(overflow_slo, SLO_TOML);
         let err = SloRegistry::parse(&overflow_slo, &op_costs)
             .expect_err("u64 overflow in barrier_count * pinned_fsync_p50_us must fail");
-        assert!(err.to_string().contains("derivability law violation"), "{err}");
+        assert!(
+            err.to_string().contains("derivability law violation"),
+            "{err}"
+        );
 
         // Non-string refusal_citation in lot_laws.toml must be rejected.
         let bad_ref_cit = LOT_LAWS_TOML.replacen(
@@ -3547,8 +3552,7 @@ mod tests {
             1,
         );
         assert_ne!(bad_ref_cit, LOT_LAWS_TOML);
-        let err = LotLaws::parse(&bad_ref_cit)
-            .expect_err("non-string refusal_citation must fail");
+        let err = LotLaws::parse(&bad_ref_cit).expect_err("non-string refusal_citation must fail");
         assert!(err.to_string().contains("refusal_citation"), "{err}");
     }
 }

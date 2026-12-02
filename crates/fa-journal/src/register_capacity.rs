@@ -856,8 +856,7 @@ fn carry<V: asupersync::fs::Vfs + Clone>(
             }
         }
         let book_id = cells.book_id;
-        usable = usable
-            && cells.absorb(&entries, |vid| entry_at(db, book_id, vid, history.at))?;
+        usable = usable && cells.absorb(&entries, |vid| entry_at(db, book_id, vid, history.at))?;
     }
     Ok(Some(CapacityHistory {
         at,

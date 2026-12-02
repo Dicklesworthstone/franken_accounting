@@ -593,7 +593,12 @@ fn is_expr_boundary(lexed: &Lexed<'_>, i: usize) -> bool {
 /// Widen an amount reference across arithmetic, unary operators, grouping
 /// parentheses, and non-`COUNT` function calls up to the enclosing comparison
 /// or clause boundary within `item`.
-fn amount_operand(lexed: &Lexed<'_>, start: usize, end: usize, item: Range<usize>) -> (usize, usize) {
+fn amount_operand(
+    lexed: &Lexed<'_>,
+    start: usize,
+    end: usize,
+    item: Range<usize>,
+) -> (usize, usize) {
     let (mut start, mut end) = grouped_reference(lexed, start, end);
     loop {
         let prev = (start, end);
@@ -638,9 +643,7 @@ fn amount_operand(lexed: &Lexed<'_>, start: usize, end: usize, item: Range<usize
                         && lexed.tokens[start - 1].depth == depth
                         && lexed.punct(start - 1, ',')))
                 && (end == close
-                    || (end < close
-                        && lexed.tokens[end].depth == depth
-                        && lexed.punct(end, ',')))
+                    || (end < close && lexed.tokens[end].depth == depth && lexed.punct(end, ',')))
             {
                 start = open - 1;
                 end = close + 1;

@@ -276,7 +276,10 @@ mod tests {
         // Unbounded caller limits must saturate rather than overflow or wrap.
         assert!(e.fits(usize::MAX));
         let mut r_max = Reader::new(&b);
-        assert_eq!(Erasable::<String>::decode(&mut r_max, usize::MAX).unwrap(), e);
+        assert_eq!(
+            Erasable::<String>::decode(&mut r_max, usize::MAX).unwrap(),
+            e
+        );
         r_max.finish().unwrap();
     }
 

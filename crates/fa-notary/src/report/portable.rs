@@ -981,7 +981,9 @@ mod tests {
         let mut wrong_digest = body_digest;
         wrong_digest[0] ^= 1;
         let bad_origin = make_bundle(wrong_digest, 20_000);
-        assert!(authenticate_report_bundle(&bad_origin, &[signer.public_key()], None, None).is_err());
+        assert!(
+            authenticate_report_bundle(&bad_origin, &[signer.public_key()], None, None).is_err()
+        );
 
         // Mismatched opening_date vs effective_day MUST fail.
         let bad_date = make_bundle(body_digest, 20_001);

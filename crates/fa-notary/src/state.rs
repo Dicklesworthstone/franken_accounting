@@ -2405,48 +2405,49 @@ mod tests {
             .expect("kernel");
         first.expect("first checkpoint");
 
-        let plant_receipt = |db: &mut Database<fgdb::MemVfs>, vid: VId, doc: u8, bad_digest: bool| {
-            let event = fa_journal::custody::CustodyEvent {
-                book_id,
-                document_oid: Oid([doc; 32]),
-                index: 0,
-                prev_digest: [0; 32],
-                body: fa_journal::custody::CustodyBody::Receipt {
-                    source: fa_model::IntakeSource::Email {
-                        message_id: format!("msg-{doc}"),
+        let plant_receipt =
+            |db: &mut Database<fgdb::MemVfs>, vid: VId, doc: u8, bad_digest: bool| {
+                let event = fa_journal::custody::CustodyEvent {
+                    book_id,
+                    document_oid: Oid([doc; 32]),
+                    index: 0,
+                    prev_digest: [0; 32],
+                    body: fa_journal::custody::CustodyBody::Receipt {
+                        source: fa_model::IntakeSource::Email {
+                            message_id: format!("msg-{doc}"),
+                        },
+                        received_by: VId(7),
+                        digest_at_receipt: [doc ^ 0xff; 32],
+                        run_ref: None,
                     },
-                    received_by: VId(7),
-                    digest_at_receipt: [doc ^ 0xff; 32],
-                    run_ref: None,
-                },
+                };
+                let payload = event.canonical_bytes().expect("payload");
+                let digest = if bad_digest {
+                    [0xde; 32]
+                } else {
+                    event.digest().expect("digest")
+                };
+                let mut props = vec![
+                    (
+                        property::FA_PAYLOAD,
+                        CanonicalScalar::bytes(payload).expect("payload scalar"),
+                    ),
+                    (
+                        property::FA_DIGEST,
+                        CanonicalScalar::bytes(digest.to_vec()).expect("digest scalar"),
+                    ),
+                    (
+                        property::BOOK_ID,
+                        CanonicalScalar::bytes(book_id.0.to_vec()).expect("book scalar"),
+                    ),
+                ];
+                props.sort_by_key(|(k, _)| k.0);
+                let mut batch = WriteBatch::new(relation::DERIVED_FROM);
+                batch.create_vertex(vid, vec![label::IMPORT_RECEIPT], props);
+                runtime
+                    .block_on(db.write(&ctx.commit(), batch))
+                    .expect("write receipt");
             };
-            let payload = event.canonical_bytes().expect("payload");
-            let digest = if bad_digest {
-                [0xde; 32]
-            } else {
-                event.digest().expect("digest")
-            };
-            let mut props = vec![
-                (
-                    property::FA_PAYLOAD,
-                    CanonicalScalar::bytes(payload).expect("payload scalar"),
-                ),
-                (
-                    property::FA_DIGEST,
-                    CanonicalScalar::bytes(digest.to_vec()).expect("digest scalar"),
-                ),
-                (
-                    property::BOOK_ID,
-                    CanonicalScalar::bytes(book_id.0.to_vec()).expect("book scalar"),
-                ),
-            ];
-            props.sort_by_key(|(k, _)| k.0);
-            let mut batch = WriteBatch::new(relation::DERIVED_FROM);
-            batch.create_vertex(vid, vec![label::IMPORT_RECEIPT], props);
-            runtime
-                .block_on(db.write(&ctx.commit(), batch))
-                .expect("write receipt");
-        };
 
         // Positive control: a well-formed new receipt uses the carried fast path.
         plant_receipt(&mut db, VId(201), 1, false);

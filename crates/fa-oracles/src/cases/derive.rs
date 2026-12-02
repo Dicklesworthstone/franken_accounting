@@ -1655,7 +1655,9 @@ pub fn benford_mad(
         ));
     }
     if bands[0] < 0 || bands[0] > bands[1] || bands[1] > bands[2] {
-        return Err(bad("benford MAD bands must satisfy 0 <= close <= acceptable <= marginal"));
+        return Err(bad(
+            "benford MAD bands must satisfy 0 <= close <= acceptable <= marginal",
+        ));
     }
     let total: i128 = counts
         .iter()

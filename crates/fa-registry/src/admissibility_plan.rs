@@ -406,8 +406,9 @@ mod tests {
             .expect_err("empty W() must fail");
         assert!(err.contains("empty W()"), "{err}");
 
-        let err = parse_single_decision("Original", PeriodState::Closed, "W(post_closed, 1, extra)")
-            .expect_err("extra W() argument must fail");
+        let err =
+            parse_single_decision("Original", PeriodState::Closed, "W(post_closed, 1, extra)")
+                .expect_err("extra W() argument must fail");
         assert!(err.contains("unexpected extra"), "{err}");
 
         let err = parse_plan_cell(

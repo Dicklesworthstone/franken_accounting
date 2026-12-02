@@ -613,7 +613,9 @@ pub(crate) fn protected_record_row(row: &VertexRow) -> bool {
 }
 
 pub(crate) fn has_record_labels(labels: &[fgdb_delta_types::LabelId]) -> bool {
-    labels.iter().any(|candidate| RECORD_LABELS.contains(candidate))
+    labels
+        .iter()
+        .any(|candidate| RECORD_LABELS.contains(candidate))
 }
 
 fn record_row(row: &VertexRow) -> bool {
@@ -1797,10 +1799,8 @@ mod tests {
             vec![(VId(30), receipt(3, 7), CommitSeq(5))],
         )
         .unwrap();
-        let dup_ext = journal.extend_with_records(
-            CommitSeq(6),
-            vec![(VId(30), review(), CommitSeq(6))],
-        );
+        let dup_ext =
+            journal.extend_with_records(CommitSeq(6), vec![(VId(30), review(), CommitSeq(6))]);
         assert!(
             matches!(&dup_ext, Err(KernelError::Corrupt(why)) if why.contains("duplicate record identity")),
             "{dup_ext:?}"

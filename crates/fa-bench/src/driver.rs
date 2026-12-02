@@ -522,7 +522,10 @@ pub fn run_sample(
         }
         Scale::PerRound(per_round) if workload == "endurance_sustained_post" => {
             let stated = per_round.checked_mul(args.rounds).ok_or_else(|| {
-                format!("{workload} stated work overflows u64 for {} rounds", args.rounds)
+                format!(
+                    "{workload} stated work overflows u64 for {} rounds",
+                    args.rounds
+                )
             })?;
             let dir = args.dir.ok_or_else(|| {
                 format!("{workload} writes a directory book: --dir <new directory>")
@@ -546,7 +549,10 @@ pub fn run_sample(
         }
         Scale::PerRound(per_round) => {
             let stated = per_round.checked_mul(args.rounds).ok_or_else(|| {
-                format!("{workload} stated work overflows u64 for {} rounds", args.rounds)
+                format!(
+                    "{workload} stated work overflows u64 for {} rounds",
+                    args.rounds
+                )
             })?;
             let dir = args.dir.ok_or_else(|| {
                 format!("{workload} writes a directory book: --dir <new directory>")

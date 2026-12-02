@@ -740,7 +740,9 @@ mod tests {
                 proposal,
                 Vec::new(),
             ))
-            .expect("malformed caller proposal must return a typed refusal, not KernelError::Corrupt");
+            .expect(
+                "malformed caller proposal must return a typed refusal, not KernelError::Corrupt",
+            );
         let refusal = outcome.expect_err("malformed payload must be refused");
         assert_eq!(refusal.code, code::STRUCTURE);
         assert_eq!(refusal.exit, exit::USAGE);

@@ -1141,7 +1141,9 @@ fn native(lexed: &Lexed<'_>, selectors: &Selectors) -> Result<Native, Refusal> {
             "MATCH (l:Leg)-[:POSTS_TO]->(a:Account) RETURN a.code, COUNT(*) AS legs",
         ));
     }
-    if let Some(call) = (1..lexed.tokens.len()).find(|&i| clause_word(lexed, i) && lexed.word(i, "CALL")) {
+    if let Some(call) =
+        (1..lexed.tokens.len()).find(|&i| clause_word(lexed, i) && lexed.word(i, "CALL"))
+    {
         return pipeline::compile(lexed, selectors, call);
     }
     let tail = (1..lexed.tokens.len())

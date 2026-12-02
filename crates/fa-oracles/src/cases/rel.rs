@@ -264,9 +264,9 @@ pub fn legs_of(book: &super::book::BookVariant, subject: &str) -> Result<Vec<Rel
             })?;
             let minor = super::amount::parse_amount(&l.amount_literal, scale)
                 .map_err(|e| format!("leg {}#{}: {e:?}", l.intent, l.ordinal))?;
-            let magnitude = minor
-                .checked_abs()
-                .ok_or_else(|| format!("leg {}#{}: magnitude overflows i128", l.intent, l.ordinal))?;
+            let magnitude = minor.checked_abs().ok_or_else(|| {
+                format!("leg {}#{}: magnitude overflows i128", l.intent, l.ordinal)
+            })?;
             Ok(RelLeg {
                 ordinal: l.ordinal,
                 account: l.account.clone(),
@@ -395,8 +395,14 @@ mod tests {
         let vids: BTreeMap<String, u128> = [("1500".into(), 42)].into();
 
         let lo = expect_rel(&min, &legs, &vids).unwrap();
-        assert_eq!((lo.unit.as_str(), lo.magnitude, lo.ordinals), ("USD", 500, vec![1]));
+        assert_eq!(
+            (lo.unit.as_str(), lo.magnitude, lo.ordinals),
+            ("USD", 500, vec![1])
+        );
         let hi = expect_rel(&max, &legs, &vids).unwrap();
-        assert_eq!((hi.unit.as_str(), hi.magnitude, hi.ordinals), ("EUR", 100, vec![0]));
+        assert_eq!(
+            (hi.unit.as_str(), hi.magnitude, hi.ordinals),
+            ("EUR", 100, vec![0])
+        );
     }
 }

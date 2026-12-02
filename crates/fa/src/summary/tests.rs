@@ -646,7 +646,14 @@ fn summary_amount_arithmetic_checks_overflow_and_keeps_every_output_field_bound(
 #[test]
 fn promoted_summary_excluded_from_leaf_only_selection_is_reported_as_uncovered() {
     let mut h = Harness::new();
-    h.pair("before-promotion", "2026-03-10", "bank", "capital", h.usd, 100);
+    h.pair(
+        "before-promotion",
+        "2026-03-10",
+        "bank",
+        "capital",
+        h.usd,
+        100,
+    );
     let cx = h.cx();
     let schema = fa_journal::Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap();
     h.runtime
@@ -713,5 +720,8 @@ fn promoted_summary_excluded_from_leaf_only_selection_is_reported_as_uncovered()
     );
     assert!(with_promoted.is_complete_and_balanced());
     assert!(with_promoted.uncovered_leaves.is_empty());
-    assert_eq!(columns(group(&with_promoted, "bank"), h.usd), [100, 0, 0, 0]);
+    assert_eq!(
+        columns(group(&with_promoted, "bank"), h.usd),
+        [100, 0, 0, 0]
+    );
 }

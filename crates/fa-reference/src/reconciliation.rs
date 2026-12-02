@@ -51,8 +51,11 @@ pub fn naive_fallback_match(
             if entry.signed_mantissa != line.signed_mantissa {
                 continue;
             }
-            let day_delta = i64::from(line.booking_date.0).abs_diff(i64::from(entry.effective_date.0));
-            if max_date_window_days < 0 || day_delta > u64::try_from(max_date_window_days).unwrap_or(0) {
+            let day_delta =
+                i64::from(line.booking_date.0).abs_diff(i64::from(entry.effective_date.0));
+            if max_date_window_days < 0
+                || day_delta > u64::try_from(max_date_window_days).unwrap_or(0)
+            {
                 continue;
             }
             let entry_ref = entry.reference.trim().to_ascii_lowercase();

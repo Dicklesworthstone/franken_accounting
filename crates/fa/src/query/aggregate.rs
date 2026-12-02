@@ -1081,7 +1081,8 @@ mod tests {
         assert_eq!(desc.into_iter().rev().collect::<Vec<_>>(), asc);
 
         // Integer averages mixing Null, negative fractions, positive fractions, and whole ints.
-        let int_val = |n: i64| GraphAggregateValue::Value(GraphValue::Scalar(CanonicalScalar::Int(n)));
+        let int_val =
+            |n: i64| GraphAggregateValue::Value(GraphValue::Scalar(CanonicalScalar::Int(n)));
         let avg_int = plan(
             vec![
                 ("group", Value::Key(0)),

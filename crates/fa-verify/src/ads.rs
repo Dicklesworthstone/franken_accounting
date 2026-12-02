@@ -2915,38 +2915,78 @@ mod tests {
         // A single-unit proven entry cannot be labeled with two distinct currency codes.
         let single_unit = matching_record(&book, 100, [9, 9], 11);
         let forged_two_codes = matching_extract(&single_unit, 7, ["USD", "EUR"], 0);
-        assert!(!same(&forged_two_codes, &single_unit, &book, &Units::default()));
+        assert!(!same(
+            &forged_two_codes,
+            &single_unit,
+            &book,
+            &Units::default()
+        ));
         let mut matcher = ProvenMatcher::new([(7, single_unit.clone())], book);
-        assert!(matcher.take(&forged_two_codes, &Units::default(), |_| {}).is_none());
+        assert!(
+            matcher
+                .take(&forged_two_codes, &Units::default(), |_| {})
+                .is_none()
+        );
 
         // A two-unit proven entry cannot collapse both units onto one currency code.
         let two_units = matching_record(&book, 100, [4, 5], 11);
         let forged_one_code = matching_extract(&two_units, 7, ["USD", "USD"], 0);
-        assert!(!same(&forged_one_code, &two_units, &book, &Units::default()));
+        assert!(!same(
+            &forged_one_code,
+            &two_units,
+            &book,
+            &Units::default()
+        ));
         let mut matcher = ProvenMatcher::new([(7, two_units.clone())], book);
-        assert!(matcher.take(&forged_one_code, &Units::default(), |_| {}).is_none());
+        assert!(
+            matcher
+                .take(&forged_one_code, &Units::default(), |_| {})
+                .is_none()
+        );
 
         // Multi-currency entries spilling past two distinct units still reject
         // late collisions and accept bijective mappings.
         let multi = balanced_matching_record(&book, &[1, 2, 3, 4]);
         let late_code_collision =
             balanced_matching_extract(&multi, &["USD", "EUR", "GBP", "EUR"], false);
-        assert!(!same(&late_code_collision, &multi, &book, &Units::default()));
+        assert!(!same(
+            &late_code_collision,
+            &multi,
+            &book,
+            &Units::default()
+        ));
         let mut matcher = ProvenMatcher::new([(7, multi.clone())], book);
-        assert!(matcher.take(&late_code_collision, &Units::default(), |_| {}).is_none());
+        assert!(
+            matcher
+                .take(&late_code_collision, &Units::default(), |_| {})
+                .is_none()
+        );
 
         let repeated_id = balanced_matching_record(&book, &[1, 2, 3, 3]);
         let late_id_collision =
             balanced_matching_extract(&repeated_id, &["USD", "EUR", "GBP", "CHF"], false);
-        assert!(!same(&late_id_collision, &repeated_id, &book, &Units::default()));
+        assert!(!same(
+            &late_id_collision,
+            &repeated_id,
+            &book,
+            &Units::default()
+        ));
         let mut matcher = ProvenMatcher::new([(7, repeated_id.clone())], book);
-        assert!(matcher.take(&late_id_collision, &Units::default(), |_| {}).is_none());
+        assert!(
+            matcher
+                .take(&late_id_collision, &Units::default(), |_| {})
+                .is_none()
+        );
 
         let valid_multi =
             balanced_matching_extract(&repeated_id, &["USD", "EUR", "GBP", "GBP"], false);
         assert!(same(&valid_multi, &repeated_id, &book, &Units::default()));
         let mut matcher = ProvenMatcher::new([(7, repeated_id)], book);
-        assert!(matcher.take(&valid_multi, &Units::default(), |_| {}).is_some());
+        assert!(
+            matcher
+                .take(&valid_multi, &Units::default(), |_| {})
+                .is_some()
+        );
     }
 
     #[test]

@@ -1240,9 +1240,7 @@ fn assemble_inner(
             }
             needed.insert(*run_ref);
         } else if entry.proposal.class == EntryClass::MIGRATION {
-            return Ok(Err(refused(
-                "a migration entry lacks a migration origin",
-            )));
+            return Ok(Err(refused("a migration entry lacks a migration origin")));
         }
         if entry.proposal.class == EntryClass::MIGRATION_CONTROL
             && let Some(ControlPayload::MigrationControl {
@@ -2825,12 +2823,9 @@ mod format_tests {
         let mut bad_proposal = chunk_entry.proposal;
         bad_proposal.class = EntryClass::ORIGINAL;
         let bad_entry = bad_proposal.seal(Vec::new(), None).unwrap();
-        let bad_journal = Journal::from_records(
-            book,
-            CommitSeq(3),
-            vec![(VId(2), bad_entry, CommitSeq(3))],
-        )
-        .unwrap();
+        let bad_journal =
+            Journal::from_records(book, CommitSeq(3), vec![(VId(2), bad_entry, CommitSeq(3))])
+                .unwrap();
         let bad_cp = TransparencyCheckpoint::sign(
             CheckpointBody {
                 statement: bad_journal.statement(),

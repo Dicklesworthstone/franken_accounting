@@ -2717,10 +2717,8 @@ mod tests {
         ensure_keys_parent_dir(Path::new("book.keys"))
             .expect("bare relative keys filename has empty parent and must not fail");
 
-        let nested_parent = std::env::temp_dir().join(format!(
-            "fa-demo-keys-parent-{}-nested",
-            std::process::id()
-        ));
+        let nested_parent =
+            std::env::temp_dir().join(format!("fa-demo-keys-parent-{}-nested", std::process::id()));
         let keys_path = nested_parent.join("book.keys");
         ensure_keys_parent_dir(&keys_path).expect("nested parent should be created");
         assert!(nested_parent.is_dir());

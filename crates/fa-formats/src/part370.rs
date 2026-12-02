@@ -598,13 +598,13 @@ pub fn generate_part370_bundle(book: &Part370BankBook) -> Result<Part370OutputBu
                 }
                 _ => 1,
             };
-            let capacity_limit = book
-                .sdia_mantissa
-                .checked_mul(cap_multiplier)
-                .ok_or_else(|| FormatError::Overflow {
-                    format: "fdic_part370_v1",
-                    detail: "insurance limit overflow".into(),
-                })?;
+            let capacity_limit =
+                book.sdia_mantissa
+                    .checked_mul(cap_multiplier)
+                    .ok_or_else(|| FormatError::Overflow {
+                        format: "fdic_part370_v1",
+                        detail: "insurance limit overflow".into(),
+                    })?;
 
             let key = (edge.cs_unique_id.clone(), orc);
             let rem = remaining_insurance
@@ -1291,6 +1291,9 @@ mod tests {
         let mut book_rev = make_book("DEP-0001", "DEP-3001");
         book_rev.participants.reverse();
         let b_rev = generate_part370_bundle(&book_rev).unwrap();
-        assert_eq!(b_rev.account_participant_file, b_early.account_participant_file);
+        assert_eq!(
+            b_rev.account_participant_file,
+            b_early.account_participant_file
+        );
     }
 }

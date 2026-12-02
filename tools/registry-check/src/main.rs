@@ -502,9 +502,9 @@ pub fn check_verbs(text: &str, exits: &ExitCodes) -> Result<(usize, usize, usize
                 ));
             };
             if let Some(raw_sub) = d.get("subcommand") {
-                let sub = raw_sub
-                    .as_str()
-                    .ok_or_else(|| format!("{F}: [[dangerous]] on `{verb}` has non-string `subcommand`"))?;
+                let sub = raw_sub.as_str().ok_or_else(|| {
+                    format!("{F}: [[dangerous]] on `{verb}` has non-string `subcommand`")
+                })?;
                 if !declared_subs.iter().any(|s| s == sub) {
                     return Err(format!(
                         "{F}: [[dangerous]] references unknown subcommand `{verb} {sub}`"
@@ -1368,9 +1368,7 @@ fn is_valid_bead_suffix(suffix: &str) -> bool {
     {
         return false;
     }
-    parts.all(|child| {
-        (1..=4).contains(&child.len()) && child.bytes().all(|b| b.is_ascii_digit())
-    })
+    parts.all(|child| (1..=4).contains(&child.len()) && child.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn scan_text_for_bead_ids(text: &str, ids: &mut BTreeSet<String>) {
@@ -2960,9 +2958,6 @@ per_procedure_confusion = ["jet.round_amounts:90:0:0:1200"]
         assert!(!ids.contains("fa-0hs4..1"), "{ids:?}");
         assert!(!ids.contains("fa-12"), "{ids:?}");
 
-        assert_eq!(
-            escape_json_str("a\"b\\c\nd\x01"),
-            "a\\\"b\\\\c\\nd\\u0001"
-        );
+        assert_eq!(escape_json_str("a\"b\\c\nd\x01"), "a\\\"b\\\\c\\nd\\u0001");
     }
 }

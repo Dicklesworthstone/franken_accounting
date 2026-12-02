@@ -1662,13 +1662,7 @@ mod tests {
         let mut forged_matches = reg;
         forged_matches.active_matches.pop();
         assert!(matches!(
-            verify_reconciliation_register(
-                &forged_matches,
-                &[b1, b2],
-                &[e1, e2],
-                &matches,
-                epoch,
-            ),
+            verify_reconciliation_register(&forged_matches, &[b1, b2], &[e1, e2], &matches, epoch,),
             Err(ReconciliationError::VerificationFailed(_))
         ));
     }

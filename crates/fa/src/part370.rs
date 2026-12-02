@@ -508,11 +508,25 @@ mod tests {
             external_ids: Vec::new(),
         };
         runtime
-            .block_on(book.create_party(&cx, &bank_party, principal, d1, b"party-bank", &schema_cap))
+            .block_on(book.create_party(
+                &cx,
+                &bank_party,
+                principal,
+                d1,
+                b"party-bank",
+                &schema_cap,
+            ))
             .unwrap()
             .unwrap();
         runtime
-            .block_on(book.create_party(&cx, &cust_party, principal, d1, b"party-cust", &schema_cap))
+            .block_on(book.create_party(
+                &cx,
+                &cust_party,
+                principal,
+                d1,
+                b"party-cust",
+                &schema_cap,
+            ))
             .unwrap()
             .unwrap();
 
@@ -547,7 +561,13 @@ mod tests {
             valid_from: d1,
         };
         runtime
-            .block_on(book.record_deposit_profile(&cx, &profile, principal, b"prof-dep1", &schema_cap))
+            .block_on(book.record_deposit_profile(
+                &cx,
+                &profile,
+                principal,
+                b"prof-dep1",
+                &schema_cap,
+            ))
             .unwrap()
             .unwrap();
 

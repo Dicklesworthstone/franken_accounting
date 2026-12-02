@@ -1134,10 +1134,7 @@ impl<'a> Parser<'a, '_> {
                 .as_deref()
                 .is_some_and(|c| !c.is_empty() && c < opened.as_str())
             {
-                errs.push(r.err(
-                    LoadErrorKind::WrongType,
-                    "`closed` cannot precede `opened`",
-                ));
+                errs.push(r.err(LoadErrorKind::WrongType, "`closed` cannot precede `opened`"));
             }
             out.push(AccountDef {
                 code,
@@ -1698,7 +1695,10 @@ fn parse_relation(token: &str, reg: &Registries) -> Result<Relation, (LoadErrorK
             "`valid_from` and `valid_to` are YYYY-MM-DD dates".into(),
         ));
     }
-    if valid_to.as_deref().is_some_and(|to| to < valid_from.as_str()) {
+    if valid_to
+        .as_deref()
+        .is_some_and(|to| to < valid_from.as_str())
+    {
         return Err((
             LoadErrorKind::WrongType,
             "`valid_to` cannot precede `valid_from`".into(),

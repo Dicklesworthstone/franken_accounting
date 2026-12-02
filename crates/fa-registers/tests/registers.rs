@@ -3229,13 +3229,8 @@ fn lifetime_limit_cell_rejects_spurious_or_malformed_effective_period() {
         let db = &mut h.db;
         let book = &h.book;
         let day = DateDay::from_ymd(2026, 1, 1).unwrap();
-        let description = Erasable::seal(
-            &"chart".to_string(),
-            None,
-            &book.seal_key,
-            [7; 32],
-            [8; 24],
-        );
+        let description =
+            Erasable::seal(&"chart".to_string(), None, &book.seal_key, [7; 32], [8; 24]);
         h.runtime
             .block_on(async move {
                 install_chart(
@@ -3281,7 +3276,11 @@ fn lifetime_limit_cell_rejects_spurious_or_malformed_effective_period() {
 
     // Malformed non-text effective_period on a lifetime cell is also drift.
     let mut batch = WriteBatch::new(relation::IN_BOOK);
-    batch.set_vertex_property(cell_a, property::EFFECTIVE_PERIOD, Some(CanonicalScalar::Int(7)));
+    batch.set_vertex_property(
+        cell_a,
+        property::EFFECTIVE_PERIOD,
+        Some(CanonicalScalar::Int(7)),
+    );
     h.write_derived(batch);
     let malformed = fa_registers::verify_availability(&h.db, &h.book, None).unwrap();
     assert!(!malformed.is_green(), "{malformed:?}");

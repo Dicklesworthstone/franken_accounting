@@ -1451,7 +1451,11 @@ fn compare_aging(
     }
     for (key, ev, av) in [
         ("total_debits", expected.total_debits, actual.total_debits),
-        ("total_credits", expected.total_credits, actual.total_credits),
+        (
+            "total_credits",
+            expected.total_credits,
+            actual.total_credits,
+        ),
         (
             "total_items",
             i128::from(expected.total_items),

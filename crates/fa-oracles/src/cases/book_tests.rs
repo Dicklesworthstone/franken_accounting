@@ -1140,7 +1140,11 @@ fn inverted_dates_duplicate_relation_keys_and_duplicate_step_approvers_are_refus
         1,
     );
     let errs = refused_native(&bad_closed);
-    native_err(&errs, LoadErrorKind::WrongType, "`closed` cannot precede `opened`");
+    native_err(
+        &errs,
+        LoadErrorKind::WrongType,
+        "`closed` cannot precede `opened`",
+    );
 
     // Duplicate relation key and valid_to < valid_from are refused.
     let dup_rel = PARTIES.replace(
@@ -1148,19 +1152,31 @@ fn inverted_dates_duplicate_relation_keys_and_duplicate_step_approvers_are_refus
         "valid_from=1999-06-30;valid_from=2000-01-01;pct=1/2",
     );
     let errs = refused_native(&format!("{NATIVE}\n{dup_rel}"));
-    native_err(&errs, LoadErrorKind::DuplicateLabel, "duplicate relation key `valid_from`");
+    native_err(
+        &errs,
+        LoadErrorKind::DuplicateLabel,
+        "duplicate relation key `valid_from`",
+    );
 
     let rev_rel = PARTIES.replace(
         "valid_from=1999-06-30;pct=1/2",
         "valid_from=2000-06-30;valid_to=2000-01-01;pct=1/2",
     );
     let errs = refused_native(&format!("{NATIVE}\n{rev_rel}"));
-    native_err(&errs, LoadErrorKind::WrongType, "`valid_to` cannot precede `valid_from`");
+    native_err(
+        &errs,
+        LoadErrorKind::WrongType,
+        "`valid_to` cannot precede `valid_from`",
+    );
 
     // Allocation source side is validated even without explicit allocation_total.
     let bad_alloc = "[[intent]]\nid = \"ALLOC-BAD\"\nfact = \"synthetic\"\nclass = \"Allocation\"\nprincipal = \"gen-acct-manager-1\"\neffective_date = \"2001-09-30\"\nallocation_law = \"EqualSplitResidualFirst\"\nallocation_targets = [\"1510\"]\nallocation_source = \"1500\"\nallocation_source_side = \"sideways\"\n";
     let errs = refused_native(&format!("{NATIVE}\n{bad_alloc}"));
-    native_err(&errs, LoadErrorKind::UnknownValue, "`allocation_source_side = \"sideways\"`");
+    native_err(
+        &errs,
+        LoadErrorKind::UnknownValue,
+        "`allocation_source_side = \"sideways\"`",
+    );
 
     // Duplicate approvers on a two-approver migration step are refused.
     let dup_approvers = MIGRATION_MIN.replace(
@@ -1181,5 +1197,9 @@ fn inverted_dates_duplicate_relation_keys_and_duplicate_step_approvers_are_refus
     let mut files = case_with(&[("books/native.toml", &format!("{NATIVE}\n{bad_bt}"))]);
     files.push(("rules/sales.rule".into(), "rule sales {}\n".into()));
     let errs = load(&files).expect_err("refused");
-    native_err(&errs, LoadErrorKind::WrongType, "`from=2001-09-30` cannot follow `to=2001-07-01`");
+    native_err(
+        &errs,
+        LoadErrorKind::WrongType,
+        "`from=2001-09-30` cannot follow `to=2001-07-01`",
+    );
 }

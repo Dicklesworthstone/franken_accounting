@@ -476,15 +476,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            relieve_lots_oracle(
-                &big_lots,
-                1,
-                1,
-                "FIFO",
-                None,
-                RefRounding::HalfEven,
-                &[],
-            ),
+            relieve_lots_oracle(&big_lots, 1, 1, "FIFO", None, RefRounding::HalfEven, &[],),
             Err("overflow".into())
         );
     }

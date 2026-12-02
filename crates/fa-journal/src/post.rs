@@ -6570,11 +6570,8 @@ mod tests {
             seal_key: SealKey([0x35; 32]),
             symbols,
         };
-        let cap = Capability::embedded(
-            PREPARER,
-            &["post", "schema_change", "close", "migrate"],
-        )
-        .unwrap();
+        let cap =
+            Capability::embedded(PREPARER, &["post", "schema_change", "close", "migrate"]).unwrap();
         let cap_rev = Capability::embedded(REVIEWER, &["approve"]).unwrap();
         let day = DateDay::from_ymd(2026, 3, 15).unwrap();
         let seal = |text: &str, nonce: u8| {
@@ -6586,39 +6583,36 @@ mod tests {
                 [nonce; 24],
             )
         };
-        let open_leaf = |db: &mut Database<_>,
-                         code_str: &str,
-                         account_type: u8,
-                         key: &[u8],
-                         nonce: u8| {
-            let acc_spec = AccountSpec {
-                code: code_str.into(),
-                name: code_str.into(),
-                account_type,
-                normal_balance: 0,
-                is_leaf: true,
-                unit_policy: UnitPolicy::Single(usd),
-                parent_code: None,
-                limit: None,
+        let open_leaf =
+            |db: &mut Database<_>, code_str: &str, account_type: u8, key: &[u8], nonce: u8| {
+                let acc_spec = AccountSpec {
+                    code: code_str.into(),
+                    name: code_str.into(),
+                    account_type,
+                    normal_balance: 0,
+                    is_leaf: true,
+                    unit_policy: UnitPolicy::Single(usd),
+                    parent_code: None,
+                    limit: None,
+                };
+                runtime
+                    .block_on(crate::chart::open_account(
+                        db,
+                        &ctx,
+                        &book,
+                        &acc_spec,
+                        opening_date,
+                        None,
+                        PREPARER,
+                        day,
+                        key,
+                        seal(code_str, nonce),
+                        &cap,
+                    ))
+                    .unwrap()
+                    .unwrap()
+                    .account_vid
             };
-            runtime
-                .block_on(crate::chart::open_account(
-                    db,
-                    &ctx,
-                    &book,
-                    &acc_spec,
-                    opening_date,
-                    None,
-                    PREPARER,
-                    day,
-                    key,
-                    seal(code_str, nonce),
-                    &cap,
-                ))
-                .unwrap()
-                .unwrap()
-                .account_vid
-        };
         let cash = open_leaf(&mut db, "1000", 1, b"cash", 1);
         let rent = open_leaf(&mut db, "6100", 5, b"rent", 2);
         let misc = open_leaf(&mut db, "6200", 5, b"misc", 3);
@@ -6735,7 +6729,14 @@ mod tests {
                 &ctx,
                 &book,
                 PostRequest {
-                    proposal: mk_entry(EntryClass::ORIGINAL, std_legs.clone(), None, vec![], b"orig", 10),
+                    proposal: mk_entry(
+                        EntryClass::ORIGINAL,
+                        std_legs.clone(),
+                        None,
+                        vec![],
+                        b"orig",
+                        10,
+                    ),
                     approvals: vec![],
                     capability: cap.clone(),
                     plan_certificate: None,
@@ -6923,22 +6924,17 @@ mod tests {
         let txn = db.begin(&txn_cx).unwrap();
 
         // Non-Entry VId (account vertex) must return a lawful Refusal, never KernelError::Corrupt.
-        let r_reclass = reclassification_admissible(
-            &txn,
-            &db,
-            &book,
-            usd,
-            non_entry,
-            &reclass_prop(non_entry),
-        )
-        .expect("non-Entry target must refuse, not error as Corrupt")
-        .expect_err("account VId is not a committed entry");
+        let r_reclass =
+            reclassification_admissible(&txn, &db, &book, usd, non_entry, &reclass_prop(non_entry))
+                .expect("non-Entry target must refuse, not error as Corrupt")
+                .expect_err("account VId is not a committed entry");
         assert_eq!(r_reclass.code, code::RECLASSIFICATION_SHAPE);
         assert_eq!(r_reclass.exit, exit::REFUSAL);
 
-        let r_rev_non_entry = revision_admissible(&txn, &db, &book, non_entry, &rev_prop(non_entry))
-            .expect("non-Entry target must refuse, not error as Corrupt")
-            .expect_err("account VId is not a committed entry");
+        let r_rev_non_entry =
+            revision_admissible(&txn, &db, &book, non_entry, &rev_prop(non_entry))
+                .expect("non-Entry target must refuse, not error as Corrupt")
+                .expect_err("account VId is not a committed entry");
         assert_eq!(r_rev_non_entry.code, code::REVISION_SHAPE);
         assert_eq!(r_rev_non_entry.exit, exit::REFUSAL);
 

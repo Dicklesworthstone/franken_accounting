@@ -1715,10 +1715,7 @@ fn constant_time_token_comparison_and_stalled_writer_deadline() {
             Poll::Pending
         }
 
-        fn poll_shutdown(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
@@ -1847,10 +1844,7 @@ fn constant_time_token_comparison_and_stalled_writer_deadline() {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
@@ -2004,10 +1998,7 @@ fn accepted_stop_blocks_new_requests_and_ticks_while_flushing_reply() {
             }
         }
 
-        fn poll_shutdown(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
@@ -2025,8 +2016,7 @@ fn accepted_stop_blocks_new_requests_and_ticks_while_flushing_reply() {
         ) -> Poll<std::io::Result<(Self::Stream, Option<PeerCred>)>> {
             let mut guard = self.queue.lock().unwrap();
             let ready = guard.front().is_some_and(|(_, gate)| {
-                gate.as_ref()
-                    .is_none_or(|gate| gate.load(Ordering::SeqCst))
+                gate.as_ref().is_none_or(|gate| gate.load(Ordering::SeqCst))
             });
             if ready {
                 let (stream, _) = guard.pop_front().unwrap();
@@ -2163,6 +2153,14 @@ fn accepted_stop_blocks_new_requests_and_ticks_while_flushing_reply() {
         "late peer must never be accepted after stop is accepted"
     );
     assert_eq!(timings.len(), 2);
-    assert!(timings.iter().any(|t| t.ended == Ended::Idle && t.requests == 1));
-    assert!(timings.iter().any(|t| t.ended == Ended::Closed && t.requests == 0));
+    assert!(
+        timings
+            .iter()
+            .any(|t| t.ended == Ended::Idle && t.requests == 1)
+    );
+    assert!(
+        timings
+            .iter()
+            .any(|t| t.ended == Ended::Closed && t.requests == 0)
+    );
 }

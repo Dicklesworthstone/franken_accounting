@@ -958,9 +958,18 @@ pub async fn open_scenario<V: asupersync::fs::Vfs + Clone>(
         vec![],
     );
     txn.write(db, in_case)?;
-    Ok(finish(db, ctx, book, txn, &req.capability, &proposal, scenario, evid)
-        .await?
-        .map(|recorded| recorded.with_open_details(fork_at, fork.from, assumptions)))
+    Ok(finish(
+        db,
+        ctx,
+        book,
+        txn,
+        &req.capability,
+        &proposal,
+        scenario,
+        evid,
+    )
+    .await?
+    .map(|recorded| recorded.with_open_details(fork_at, fork.from, assumptions)))
 }
 
 /// Admit `capability` to run an intent in a scenario before anything is read
@@ -1369,7 +1378,17 @@ pub async fn plan_into_scenario<V: asupersync::fs::Vfs + Clone>(
         vec![],
     );
     txn.write(db, in_case)?;
-    finish(db, ctx, book, txn, &req.capability, &proposal, scenario, evid).await
+    finish(
+        db,
+        ctx,
+        book,
+        txn,
+        &req.capability,
+        &proposal,
+        scenario,
+        evid,
+    )
+    .await
 }
 
 /// Discard the open scenario `name`: its owner, or a reviewer holding
@@ -1457,7 +1476,17 @@ pub async fn discard_scenario<V: asupersync::fs::Vfs + Clone>(
         vec![],
     );
     txn.write(db, in_case)?;
-    finish(db, ctx, book, txn, &req.capability, &proposal, scenario, evid).await
+    finish(
+        db,
+        ctx,
+        book,
+        txn,
+        &req.capability,
+        &proposal,
+        scenario,
+        evid,
+    )
+    .await
 }
 
 /// The scenario `name` as its records state it at the head.

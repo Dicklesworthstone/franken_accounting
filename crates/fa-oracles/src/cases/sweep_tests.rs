@@ -471,9 +471,7 @@ fn cf_adding_period_state_on_unbranched_parent_uses_changed_state() {
         .expect("F6a");
     let table = enumerate(&case, e, t).expect("F6a's table");
     assert!(
-        !table
-            .attrs
-            .contains(&BranchAttribute::PeriodStateAtCommit),
+        !table.attrs.contains(&BranchAttribute::PeriodStateAtCommit),
         "parent table must not branch period_state_at_commit"
     );
 

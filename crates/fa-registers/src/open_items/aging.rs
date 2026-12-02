@@ -734,7 +734,11 @@ mod tests {
         assert!(report.unscheduled.is_empty());
         // A schedule that does not total the leg, or that uses negative or zero
         // installments to sum to the leg, is corruption, not a report.
-        for bad_amounts in [[(10, 300), (-20, 600)], [(-20, 1_500), (10, -500)], [(-20, 1_000), (10, 0)]] {
+        for bad_amounts in [
+            [(10, 300), (-20, 600)],
+            [(-20, 1_500), (10, -500)],
+            [(-20, 1_000), (10, 0)],
+        ] {
             let bad = ObligationTerms::from([((VId(1), 0), schedule(bad_amounts))]);
             assert!(matches!(
                 age_by_due_date(

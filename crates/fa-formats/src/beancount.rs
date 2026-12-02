@@ -703,7 +703,9 @@ pub fn read_beancount(text: &str, units: &UnitCatalog) -> Result<FormatJournal, 
                             Side::Credit,
                             signed.checked_neg().ok_or_else(|| FormatError::Overflow {
                                 format: FMT,
-                                detail: format!("posting magnitude overflow for account {acct_code}"),
+                                detail: format!(
+                                    "posting magnitude overflow for account {acct_code}"
+                                ),
                             })?,
                         )
                     };
@@ -1415,7 +1417,11 @@ account Assets:A1000  ; fa_code:1000 fa_type:Asset fa_name:Cash
             Vec::new(),
         )
         .unwrap();
-        assert!(!write_beancount(&whole).unwrap().contains("fa_account_scope"));
+        assert!(
+            !write_beancount(&whole)
+                .unwrap()
+                .contains("fa_account_scope")
+        );
         assert!(!write_hledger(&whole).unwrap().contains("fa_account_scope"));
 
         let scoped = whole.scoped_to_account("1000").unwrap();

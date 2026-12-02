@@ -45,7 +45,9 @@ use crate::KernelError;
 use crate::genesis::{AccountSpec, BookContext, UnitPolicy};
 use crate::limit::{BalanceLimit, LimitCell, LimitScope, limit_cell_vid, period_cell_vid};
 use crate::refusal::{Outcome, Refusal, code, exit};
-use crate::rows::{AccountRow, PeriodRow, book_root, bytes, edge_id, prop, scalar_bytes, scalar_text};
+use crate::rows::{
+    AccountRow, PeriodRow, book_root, bytes, edge_id, prop, scalar_bytes, scalar_text,
+};
 
 /// Optional effectivity and lifecycle metadata for an Account vertex (plan §5.6, fa-up7).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

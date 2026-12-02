@@ -1459,7 +1459,10 @@ mod tests {
                 CanonicalScalar::bytes(raw).expect("scalar"),
             )],
         };
-        assert!(matches!(decode_required(&row), Err(KernelError::Corrupt(_))));
+        assert!(matches!(
+            decode_required(&row),
+            Err(KernelError::Corrupt(_))
+        ));
     }
 
     #[test]

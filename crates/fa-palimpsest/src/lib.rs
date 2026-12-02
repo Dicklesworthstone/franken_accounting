@@ -692,7 +692,12 @@ pub fn explain_lineage(
         }
     }
     let order_key = |v: &VId| (by_vid[v].1, *v);
-    for adj in [&mut parents, &mut children, &mut reversed_by, &mut replaced_by_map] {
+    for adj in [
+        &mut parents,
+        &mut children,
+        &mut reversed_by,
+        &mut replaced_by_map,
+    ] {
         for vids in adj.values_mut() {
             vids.sort_by_key(order_key);
         }
@@ -1674,7 +1679,8 @@ mod tests {
         };
 
         // Test both VId(R3) < VId(R1) and VId(R3) > VId(R1).
-        for (r1_vid, r2_vid, r3_vid) in [(VId(100), VId(101), VId(20)), (VId(20), VId(21), VId(100))]
+        for (r1_vid, r2_vid, r3_vid) in
+            [(VId(100), VId(101), VId(20)), (VId(20), VId(21), VId(100))]
         {
             let e1_vid = VId(10);
             let e1 = sample_payload(EntryClass::ORIGINAL, rent.clone(), Vec::new())
@@ -1705,7 +1711,10 @@ mod tests {
                     .iter()
                     .find(|s| s.vid == e1_vid)
                     .expect("root present");
-                assert_eq!(e1_summary.live, expected_live, "seq={seq:?} r1={r1_vid:?} r3={r3_vid:?}");
+                assert_eq!(
+                    e1_summary.live, expected_live,
+                    "seq={seq:?} r1={r1_vid:?} r3={r3_vid:?}"
+                );
                 assert_eq!(report.fully_reversed, !expected_live, "seq={seq:?}");
                 let net: BTreeMap<VId, i128> = report
                     .net_positions

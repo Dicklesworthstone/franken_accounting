@@ -758,11 +758,8 @@ mod tests {
 
         // parse_concordance_dat symmetrically refuses interior thorn quotes and empty exhibit items.
         let valid_dat = write_concordance_dat(&recs).unwrap();
-        let with_interior_quote = valid_dat.replacen(
-            "Px-12",
-            &format!("Px{CONCORDANCE_QUOTE}12"),
-            1,
-        );
+        let with_interior_quote =
+            valid_dat.replacen("Px-12", &format!("Px{CONCORDANCE_QUOTE}12"), 1);
         assert!(parse_concordance_dat(&with_interior_quote).is_err());
         let with_empty_exhibit = valid_dat.replacen("Px-12;", "Px-12;;", 1);
         assert!(parse_concordance_dat(&with_empty_exhibit).is_err());

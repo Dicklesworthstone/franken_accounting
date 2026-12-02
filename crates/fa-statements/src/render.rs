@@ -2984,15 +2984,9 @@ mod tests {
             amount_mantissa: 5_000,
             entry_count: 1,
         }];
-        let exhibit = render_flow_of_funds_diagram(
-            Id128([0x44; 16]),
-            5,
-            "A&B<1>",
-            2,
-            &fof_nodes,
-            &fof_edges,
-        )
-        .unwrap();
+        let exhibit =
+            render_flow_of_funds_diagram(Id128([0x44; 16]), 5, "A&B<1>", 2, &fof_nodes, &fof_edges)
+                .unwrap();
         assert!(!exhibit.svg.contains("A&B<1>"));
         assert!(exhibit.svg.contains("A&amp;B&lt;1&gt;"));
         assert!(exhibit.markdown.contains("Cash &quot;Main&quot;"));

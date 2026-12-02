@@ -1391,7 +1391,10 @@ pub fn relative_size_factor_by_account(
         for l in &r.legs {
             let mag = l.mantissa.unsigned_abs();
             if l.debit && mag > 0 {
-                groups.entry((l.account.clone(), l.unit)).or_default().push(mag);
+                groups
+                    .entry((l.account.clone(), l.unit))
+                    .or_default()
+                    .push(mag);
             }
         }
     }
@@ -1467,9 +1470,9 @@ pub fn naive_mad_table_1e9(counts: &[u64], expected_1e9: &[i128]) -> i128 {
 #[must_use]
 pub fn naive_chi_square_table_1e6(counts: &[u64], expected_1e9: &[i128]) -> i128 {
     use crate::Int;
-    let n = counts
-        .iter()
-        .fold(Int::zero(), |acc, &c| acc.add(&Int::from_u128(u128::from(c))));
+    let n = counts.iter().fold(Int::zero(), |acc, &c| {
+        acc.add(&Int::from_u128(u128::from(c)))
+    });
     if n.is_zero() {
         return 0;
     }

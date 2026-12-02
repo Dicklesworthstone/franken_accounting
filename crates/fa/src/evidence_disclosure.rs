@@ -164,8 +164,8 @@ impl Book {
         if let Err(refusal) = self.admit_current(capability)? {
             return Ok(Err(refusal));
         }
-        if let Err(refusal) =
-            disclosure::validate_request(requested_chunks).map_err(|e| invalid_request(e.to_string()))
+        if let Err(refusal) = disclosure::validate_request(requested_chunks)
+            .map_err(|e| invalid_request(e.to_string()))
         {
             return Ok(Err(refusal));
         }
@@ -252,8 +252,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
 mod tests {
     use super::*;
     use crate::{BookKeys, Entropy};
-    use asupersync::runtime::RuntimeBuilder;
     use asupersync::Budget;
+    use asupersync::runtime::RuntimeBuilder;
     use fa_journal::BookSpec;
     use fa_model::Oid;
     use fa_money::UnitRegistry;
@@ -398,12 +398,9 @@ mod tests {
         for bad_chunks in [&[][..], &[2, 1][..]] {
             assert_eq!(
                 runtime
-                    .block_on(async_book.export_evidence_disclosure(
-                        &cx,
-                        &a_expired,
-                        req,
-                        bad_chunks,
-                    ))
+                    .block_on(
+                        async_book.export_evidence_disclosure(&cx, &a_expired, req, bad_chunks,)
+                    )
                     .unwrap()
                     .unwrap_err()
                     .code,

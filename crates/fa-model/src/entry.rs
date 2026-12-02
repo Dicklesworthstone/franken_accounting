@@ -3624,8 +3624,9 @@ mod tests {
         // Changing either external id value or subject breaks equivalence.
         let mut p3 = p2.clone();
         p3.external_ids[0].id = seal("INV-3", 7);
-        p3.external_ids
-            .sort_by(|a, b| (&a.system, a.id.field_digest()).cmp(&(&b.system, b.id.field_digest())));
+        p3.external_ids.sort_by(|a, b| {
+            (&a.system, a.id.field_digest()).cmp(&(&b.system, b.id.field_digest()))
+        });
         assert_ne!(
             p1.semantic_digest(&KEY).unwrap(),
             p3.semantic_digest(&KEY).unwrap()

@@ -723,10 +723,8 @@ impl JudgmentCache {
                 existing_epochs.insert(security_policy_epoch);
             }
             None => {
-                self.commits.insert(
-                    seq,
-                    (mutated_keys, BTreeSet::from([security_policy_epoch])),
-                );
+                self.commits
+                    .insert(seq, (mutated_keys, BTreeSet::from([security_policy_epoch])));
             }
         }
     }
@@ -1042,12 +1040,13 @@ impl PermitGate {
                 commit_at: target.commit_at,
             });
         }
-        let cached = cache
-            .judgments
-            .get(&permit.judgment_id)
-            .ok_or(PermitDenial::UnknownJudgment {
-                judgment_id: permit.judgment_id,
-            })?;
+        let cached =
+            cache
+                .judgments
+                .get(&permit.judgment_id)
+                .ok_or(PermitDenial::UnknownJudgment {
+                    judgment_id: permit.judgment_id,
+                })?;
         if cached.book_id != permit.book_id {
             return Err(PermitDenial::BookMismatch {
                 expected_book: permit.book_id,
@@ -1854,10 +1853,7 @@ mod tests {
         let fresh_hold = Id128([8; 16]);
         pool.reserve(fresh_hold, 80).unwrap();
         pool.commit_hold(fresh_hold, 50).unwrap();
-        assert_eq!(
-            (pool.held(), pool.available(), pool.spent()),
-            (0, 330, 170)
-        );
+        assert_eq!((pool.held(), pool.available(), pool.spent()), (0, 330, 170));
         assert_eq!(
             pool.reserve(fresh_hold, 10),
             Err(RightViolation::DuplicateReceipt {
@@ -1991,8 +1987,14 @@ mod tests {
         // Refusal 7: a known_at-pinned capability cannot obtain a write permit.
         let pinned_cap = cap.clone().known_at_most(CommitSeq(15));
         assert!(matches!(
-            SingleUsePermit::issue(&pinned_cap, Id128([3; 16]), Op::Post, &judgment, CommitSeq(15))
-                .unwrap(),
+            SingleUsePermit::issue(
+                &pinned_cap,
+                Id128([3; 16]),
+                Op::Post,
+                &judgment,
+                CommitSeq(15)
+            )
+            .unwrap(),
             Err(PermitDenial::Policy(Denial::OutOfScope {
                 caveat: "known_at",
                 ..

@@ -267,7 +267,9 @@ impl BookToBookBridge {
                 let reason_code = BookToBookReasonCode::from_tag(reason_tag, &r)?;
                 let net_delta = r.i128("exp.net_delta")?;
                 if net_delta == 0 {
-                    return Err(r.invalid("book-to-book bridge explanation net_delta cannot be zero"));
+                    return Err(
+                        r.invalid("book-to-book bridge explanation net_delta cannot be zero")
+                    );
                 }
                 exp_sum
                     .add(net_delta, false)
@@ -305,12 +307,14 @@ impl BookToBookBridge {
                 ));
             }
             if parent_net.checked_add(adjustments_net) != Some(layered_net) {
-                return Err(
-                    r.invalid("book-to-book bridge row parent_net + adjustments_net != layered_net"),
-                );
+                return Err(r.invalid(
+                    "book-to-book bridge row parent_net + adjustments_net != layered_net",
+                ));
             }
             if !seen_cells.insert((account_id, unit_id)) {
-                return Err(r.invalid("book-to-book bridge duplicates an (account_id, unit_id) cell"));
+                return Err(
+                    r.invalid("book-to-book bridge duplicates an (account_id, unit_id) cell")
+                );
             }
             let row = BookToBookBridgeRow {
                 account_id,
@@ -3947,7 +3951,8 @@ mod tests {
 
     #[test]
     #[allow(clippy::arithmetic_side_effects)]
-    fn multi_seed_tiered_consolidation_differential_preserves_equity_conservation_and_determinism() {
+    fn multi_seed_tiered_consolidation_differential_preserves_equity_conservation_and_determinism()
+    {
         let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut next_u64 = || {
             state ^= state << 13;
@@ -4106,13 +4111,13 @@ mod tests {
             let s_nci_res = s_comb_res - s_ctrl_res;
             let s_ctrl_earn = round_bps_share(s_comb_earn, p_bps, p_law).unwrap();
             let s_nci_earn = s_comb_earn - s_ctrl_earn;
-            let expected_nci = (t_cap - s_inv)
+            let expected_nci =
+                (t_cap - s_inv) + (s_cap - p_inv) + t_nci_res + s_nci_res + t_nci_earn + s_nci_earn;
+            let expected_total_eq = p_cap
                 + (s_cap - p_inv)
-                + t_nci_res
-                + s_nci_res
-                + t_nci_earn
-                + s_nci_earn;
-            let expected_total_eq = p_cap + (s_cap - p_inv) + (t_cap - s_inv) + s_res + t_res
+                + (t_cap - s_inv)
+                + s_res
+                + t_res
                 + (s_rev - s_exp)
                 + (t_rev - t_exp);
             let eq = &run.equity_reconciliations[0];
@@ -4199,7 +4204,8 @@ mod tests {
         };
         let err = consolidate(&input).unwrap_err();
         assert!(
-            err.to_string().contains("both a group account and a declared pair's account"),
+            err.to_string()
+                .contains("both a group account and a declared pair's account"),
             "unexpected error: {err}"
         );
     }
@@ -4282,7 +4288,8 @@ mod tests {
         ];
         let err = match_intercompany_pairs(&members, &pairs, &[1]).unwrap_err();
         assert!(
-            err.to_string().contains("reuses an (entity, account) endpoint"),
+            err.to_string()
+                .contains("reuses an (entity, account) endpoint"),
             "unexpected error: {err}"
         );
 

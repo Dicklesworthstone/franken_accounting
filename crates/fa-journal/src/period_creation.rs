@@ -22,7 +22,9 @@ use crate::genesis::{BookContext, BookSpec, list_accounts};
 use crate::limit::{LimitCell, LimitScope, period_cell_vid};
 use crate::policy;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{AccountRow, PeriodRow, book_root, bytes, edge_id, kind_tag, scalar_bytes, scalar_text};
+use crate::rows::{
+    AccountRow, PeriodRow, book_root, bytes, edge_id, kind_tag, scalar_bytes, scalar_text,
+};
 
 /// Additive SchemaChange subkind; independent of the ControlPayload tag.
 pub const SCHEMA_CHANGE_CREATE_PERIODS: u16 = 13;

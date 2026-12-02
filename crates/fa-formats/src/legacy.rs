@@ -2963,11 +2963,7 @@ fn beancount_posting(
                     "`{number}`: invalid digit groups or decimal mark; Beancount requires `.` decimal and 3-digit `,` groups"
                 ))
             })?;
-            let signed_plain = if negative {
-                format!("-{plain}")
-            } else {
-                plain
-            };
+            let signed_plain = if negative { format!("-{plain}") } else { plain };
             let signed = parse_exact_decimal(FMT, &signed_plain, scale)?;
             let (side, mantissa) = match signed.cmp(&0) {
                 std::cmp::Ordering::Equal => return Ok(()),
@@ -6194,9 +6190,7 @@ SAP-501,12/11/2025,2025-11-12T20:00:00Z,0000800000,-1900.25,Year-end AR billing,
         assert_eq!(ok_batch.chunks[0].legs[0].amount.mantissa, 10_000);
         assert_eq!(ok_batch.chunks[0].legs[0].side, Side::Credit);
         for bad_amt in ["-USD+100.00", "+USD-100.00", "+USD+100.00", "-USD-100.00"] {
-            let ledger = format!(
-                "2026-01-05 Double sign test\n  1000  {bad_amt}\n  3000\n"
-            );
+            let ledger = format!("2026-01-05 Double sign test\n  1000  {bad_amt}\n  3000\n");
             assert!(
                 matches!(
                     parse_hledger_journal(&ledger, &units, &map),

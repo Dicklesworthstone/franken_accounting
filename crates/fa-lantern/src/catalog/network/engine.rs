@@ -1007,7 +1007,9 @@ fn trace_libr(
             meter.step(1)?;
             if b_idx > b_source && assets.contains(&t.from) && !assets.contains(&t.to) {
                 diss_nodes.push((next_vertex, b_idx, t));
-                next_vertex = next_vertex.checked_add(1).ok_or(Error::Limit("max_steps"))?;
+                next_vertex = next_vertex
+                    .checked_add(1)
+                    .ok_or(Error::Limit("max_steps"))?;
             }
             if b_idx > b_source
                 && !assets.contains(&t.from)
@@ -1015,7 +1017,9 @@ fn trace_libr(
                 && replenish_entries.contains(&t.entry)
             {
                 rep_nodes.push((next_vertex, b_idx, t));
-                next_vertex = next_vertex.checked_add(1).ok_or(Error::Limit("max_steps"))?;
+                next_vertex = next_vertex
+                    .checked_add(1)
+                    .ok_or(Error::Limit("max_steps"))?;
             }
         }
     }
@@ -2116,7 +2120,11 @@ mod tests {
         .unwrap();
         assert_eq!(sum(&ok, 1, Disposition::Held), 100);
         assert_eq!(full_charged, ok.steps);
-        assert!(ok.steps > 3_200, "expected metered DAG work, got {}", ok.steps);
+        assert!(
+            ok.steps > 3_200,
+            "expected metered DAG work, got {}",
+            ok.steps
+        );
 
         // 2. Replenishment cross-product (diss_nodes x rep_nodes): 20 spends followed by
         //    20 replenishments create 400 cross-product checks; a tight max_steps budget

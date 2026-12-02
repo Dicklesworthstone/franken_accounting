@@ -1054,7 +1054,11 @@ mod tests {
         )
         .unwrap();
         assert!(!write_csv_gl(&whole).contains("account_scope="));
-        assert!(!write_ndjson_gl_stream(&whole).unwrap().contains("account_scope"));
+        assert!(
+            !write_ndjson_gl_stream(&whole)
+                .unwrap()
+                .contains("account_scope")
+        );
 
         let scoped = whole.scoped_to_account("1000|A").unwrap();
         let csv = write_csv_gl(&scoped);
@@ -1093,7 +1097,9 @@ mod tests {
         assert_eq!(verify_ndjson_gl_stream(&ndjson).unwrap(), 2);
         let header = fa_model::json::parse(ndjson.lines().next().unwrap()).unwrap();
         assert_eq!(
-            header.get("account_scope").and_then(fa_model::json::Json::as_str),
+            header
+                .get("account_scope")
+                .and_then(fa_model::json::Json::as_str),
             Some("1000|A")
         );
         let recomputed = ExportCoordinate::compute_digest(
@@ -1104,10 +1110,14 @@ mod tests {
             scoped.coordinate.known_at_seq,
             scoped.coordinate.entry_count,
             &scoped.coordinate.content_digest,
-            header.get("account_scope").and_then(fa_model::json::Json::as_str),
+            header
+                .get("account_scope")
+                .and_then(fa_model::json::Json::as_str),
         );
         assert_eq!(
-            header.get("certificate_digest").and_then(fa_model::json::Json::as_str),
+            header
+                .get("certificate_digest")
+                .and_then(fa_model::json::Json::as_str),
             Some(hex_encode(&recomputed).as_str())
         );
     }

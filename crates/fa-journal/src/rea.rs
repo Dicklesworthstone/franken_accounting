@@ -3234,10 +3234,12 @@ mod tests {
             b"tamper-dup-holdco",
         );
         let mut batch = WriteBatch::new(relation::IN_BOOK);
-        batch.create_vertex(dup_vid, vec![label::ENTRY], entry_mirrors(&dup_entry).unwrap());
-        let dup_head = runtime
-            .block_on(db.write(&ctx.commit(), batch))
-            .unwrap();
+        batch.create_vertex(
+            dup_vid,
+            vec![label::ENTRY],
+            entry_mirrors(&dup_entry).unwrap(),
+        );
+        let dup_head = runtime.block_on(db.write(&ctx.commit(), batch)).unwrap();
         assert!(matches!(
             read_rea_at(&db, &book, dup_head),
             Err(KernelError::Corrupt(msg)) if msg.contains("duplicate LegalEntity")

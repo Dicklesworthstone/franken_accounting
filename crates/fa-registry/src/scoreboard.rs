@@ -1234,18 +1234,19 @@ mod tests {
         assert!(err.contains("proxy probe"), "{err}");
 
         // Non-string optional fields (bead, artifact) must be refused instead of silently ignored.
-        let non_str_bead = SCOREBOARD.replacen("expected = \"works\"\n", "expected = \"works\"\nbead = 123\n", 1);
+        let non_str_bead = SCOREBOARD.replacen(
+            "expected = \"works\"\n",
+            "expected = \"works\"\nbead = 123\n",
+            1,
+        );
         assert_ne!(non_str_bead, SCOREBOARD);
         let err = Scoreboard::parse(&non_str_bead, &exits, &refusals)
             .expect_err("non-string bead must fail")
             .to_string();
         assert!(err.contains("`bead` must be a string"), "{err}");
 
-        let non_str_artifact = SCOREBOARD.replacen(
-            "artifact = \"FA-ART-LAB-01\"",
-            "artifact = 42",
-            1,
-        );
+        let non_str_artifact =
+            SCOREBOARD.replacen("artifact = \"FA-ART-LAB-01\"", "artifact = 42", 1);
         assert_ne!(non_str_artifact, SCOREBOARD);
         let err = Scoreboard::parse(&non_str_artifact, &exits, &refusals)
             .expect_err("non-string artifact must fail")

@@ -1315,7 +1315,7 @@ mod tests {
     use asupersync::runtime::RuntimeBuilder;
     use fa_model::entry::SCHEMA_MINOR;
     use fa_model::{
-        BaseTotals, EntryOrigin, EntryPayload, EvidenceRef, Erasable, LegPayload, Oid, SealKey,
+        BaseTotals, EntryOrigin, EntryPayload, Erasable, EvidenceRef, LegPayload, Oid, SealKey,
         Supersession, SupersessionKind, SymbolTable,
     };
     use fa_money::{Amount, RoundingLaw, Side, UnitRegistry};
@@ -1325,14 +1325,13 @@ mod tests {
     use fgdb_types::ids::DatabaseSecurityNamespaceId;
 
     use crate::fx::{
-        FxLawId, FxRateDocument, FxRatePurpose, FxRateTerms, RATE_DOCUMENT_KIND,
-        RATE_EVIDENCE_ROLE,
+        FxLawId, FxRateDocument, FxRatePurpose, FxRateTerms, RATE_DOCUMENT_KIND, RATE_EVIDENCE_ROLE,
     };
     use crate::genesis::{AccountSpec, UnitPolicy};
 
     #[test]
     fn commit_replacement_plan_refuses_metadata_rebase_for_aggregate_reversal_and_allows_point_only()
-    {
+     {
         const PRINCIPAL: VId = VId(81);
         const REVIEWER: VId = VId(82);
 

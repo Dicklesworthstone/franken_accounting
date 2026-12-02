@@ -858,7 +858,11 @@ fn extreme_exponents_dates_and_domain_violations_return_errors_not_panics() {
         Err(DeriveError::Overflow)
     );
     assert_eq!(
-        eval("scale", &[("k", &max_i128), ("precision", &min_i128)], &["1"]),
+        eval(
+            "scale",
+            &[("k", &max_i128), ("precision", &min_i128)],
+            &["1"]
+        ),
         Err(DeriveError::Overflow)
     );
     assert_eq!(
@@ -868,11 +872,19 @@ fn extreme_exponents_dates_and_domain_violations_return_errors_not_panics() {
 
     // round_residue: negative power is refused; power + scale overflow is refused
     assert!(matches!(
-        eval("round_residue", &[("power", "-1"), ("unit", "USD")], &["100"]),
+        eval(
+            "round_residue",
+            &[("power", "-1"), ("unit", "USD")],
+            &["100"]
+        ),
         Err(DeriveError::BadParam(_))
     ));
     assert_eq!(
-        eval("round_residue", &[("power", &max_i128), ("unit", "USD")], &["100"]),
+        eval(
+            "round_residue",
+            &[("power", &max_i128), ("unit", "USD")],
+            &["100"]
+        ),
         Err(DeriveError::Overflow)
     );
 
@@ -945,7 +957,12 @@ fn extreme_exponents_dates_and_domain_violations_return_errors_not_panics() {
         Err(DeriveError::BadParam(_))
     ));
     assert!(matches!(
-        benford_mad(&[600, 0, 0, 0, 0, 0, 0, 0, 0], &BENFORD_1E9, 10, [15, 12, 6]),
+        benford_mad(
+            &[600, 0, 0, 0, 0, 0, 0, 0, 0],
+            &BENFORD_1E9,
+            10,
+            [15, 12, 6]
+        ),
         Err(DeriveError::BadParam(_))
     ));
     assert_eq!(

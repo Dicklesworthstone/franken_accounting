@@ -192,10 +192,7 @@ mod tests {
         assert_eq!(
             fill(
                 "{inputs} on {variant}",
-                &[
-                    ("inputs", "{variant}".into()),
-                    ("variant", "native".into()),
-                ]
+                &[("inputs", "{variant}".into()), ("variant", "native".into()),]
             ),
             Ok("{variant} on native".into())
         );

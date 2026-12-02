@@ -864,6 +864,9 @@ mod tests {
         let bad_tracking = LEDGER.replacen("tracking = \"fa-z5u\"", "tracking = 42", 1);
         assert_ne!(bad_tracking, LEDGER);
         let err = Ledger::parse(&bad_tracking).expect_err("non-string tracking must fail");
-        assert!(err.to_string().contains("`tracking` must be a string"), "{err}");
+        assert!(
+            err.to_string().contains("`tracking` must be a string"),
+            "{err}"
+        );
     }
 }

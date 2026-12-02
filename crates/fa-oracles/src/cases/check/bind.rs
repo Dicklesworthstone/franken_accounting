@@ -377,7 +377,8 @@ mod tests {
             "a non-[[row]] table must not be hashed as a [[row]] block"
         );
 
-        let split_by_other_table = "[[row]]\ncomplaint = \"c1\"\n[meta]\nkey = \"v\"\n[[row]]\ncomplaint = \"c1\"\n";
+        let split_by_other_table =
+            "[[row]]\ncomplaint = \"c1\"\n[meta]\nkey = \"v\"\n[[row]]\ncomplaint = \"c1\"\n";
         assert!(rows_block_sha256(split_by_other_table, "c1").is_err());
     }
 }

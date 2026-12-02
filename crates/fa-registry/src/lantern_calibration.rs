@@ -259,7 +259,9 @@ fn parse_row(t: &Table) -> Result<CalibrationRow, RegistryError> {
     if clean_flagged > clean_entries {
         return Err(invalid(
             R,
-            format!("{id}: clean_flagged ({clean_flagged}) exceeds clean_entries ({clean_entries})"),
+            format!(
+                "{id}: clean_flagged ({clean_flagged}) exceeds clean_entries ({clean_entries})"
+            ),
         ));
     }
     Ok(CalibrationRow {

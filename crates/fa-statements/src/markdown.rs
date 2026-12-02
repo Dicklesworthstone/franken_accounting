@@ -2015,7 +2015,10 @@ mod tests {
             "escaped header missing in: {header_line}"
         );
         assert_eq!(
-            ir.markdown.lines().filter(|l| l.starts_with("| Code")).count(),
+            ir.markdown
+                .lines()
+                .filter(|l| l.starts_with("| Code"))
+                .count(),
             1
         );
 
@@ -2049,7 +2052,8 @@ mod tests {
         orig.lines.extend(eur_lines);
         let err = render_restatement_diff_ir(&orig, &restated, &def, &units).unwrap_err();
         assert!(
-            err.to_string().contains("currently_stated missing primary amount")
+            err.to_string()
+                .contains("currently_stated missing primary amount")
                 && err.to_string().contains("unit 2"),
             "unexpected error: {err}"
         );

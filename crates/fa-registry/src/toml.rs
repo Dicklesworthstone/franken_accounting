@@ -478,7 +478,10 @@ name = "neg"
                                     .next()
                                     .ok_or_else(|| err(line, "truncated unicode escape"))?;
                                 let d = ch.to_digit(16).ok_or_else(|| {
-                                    err(line, &format!("invalid hex digit `{ch}` in unicode escape"))
+                                    err(
+                                        line,
+                                        &format!("invalid hex digit `{ch}` in unicode escape"),
+                                    )
                                 })?;
                                 code = (code << 4) | d;
                             }

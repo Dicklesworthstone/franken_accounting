@@ -1687,9 +1687,8 @@ fn amount_aliases_are_scoped_across_with_union_and_same_clause_rebind() {
 
     // When pinned, rebinding `x` to a count in RETURN must still mark `MAX(x)`
     // as an exact amount aggregate (`amount: true`).
-    let (_, n) = native(
-        "MATCH (l:Leg {unit_id: 1}) WITH l.amount AS x RETURN COUNT(x) AS x, MAX(x) AS top",
-    );
+    let (_, n) =
+        native("MATCH (l:Leg {unit_id: 1}) WITH l.amount AS x RETURN COUNT(x) AS x, MAX(x) AS top");
     let plan = n.aggregation().expect("exact aggregation plan");
     assert_eq!(
         plan.columns[1].value,
@@ -1709,13 +1708,15 @@ fn amount_aliases_are_scoped_across_with_union_and_same_clause_rebind() {
     );
 
     // Projecting an amount alias forward through WITH preserves its provenance.
-    let (_, n) = native("MATCH (l:Leg {unit_id: 1}) WITH l.amount AS x WITH x RETURN MAX(x) AS top");
+    let (_, n) =
+        native("MATCH (l:Leg {unit_id: 1}) WITH l.amount AS x WITH x RETURN MAX(x) AS top");
     assert!(n.aggregation().is_some());
     let r = refused("MATCH (l:Leg) WITH l.amount AS x WITH x RETURN MAX(x) AS top");
     assert_eq!(r.law, Law::Amount, "{r:?}");
 
     // Aggregating an amount alias in WITH is still refused by the compiler.
-    let r = refused("MATCH (l:Leg {unit_id: 1}) WITH l.amount AS x WITH SUM(x) AS total RETURN total");
+    let r =
+        refused("MATCH (l:Leg {unit_id: 1}) WITH l.amount AS x WITH SUM(x) AS total RETURN total");
     assert_eq!(r.law, Law::Profile, "{r:?}");
 }
 

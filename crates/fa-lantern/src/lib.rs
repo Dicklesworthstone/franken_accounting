@@ -1886,75 +1886,74 @@ mod tests {
             approvals: Vec::new(),
         };
 
-        let make_posting =
-            |vid: VId, acct: VId, amount: i128, party: Option<VId>, key: &[u8]| {
-                let mut debit = LegPayload::simple(Side::Debit, acct, Amount::new(usd, 100));
-                if let Some(p) = party {
-                    debit.dimension_set.push((PARTY_DIMENSION, p));
-                }
-                let credit = LegPayload::simple(Side::Credit, cash_vid, Amount::new(usd, 100));
-                let legs = vec![debit, credit];
-                let unit_totals = EntryPayload::fold_unit_totals(&legs).unwrap();
-                let mut sealed = EntryPayload {
-                    schema_minor: 0,
-                    book_id: book.book_id,
-                    branch_id: Id128::TRUNK,
-                    class: EntryClass::ORIGINAL,
-                    effective_date: DateDay::from_ymd(2026, 1, 15).unwrap(),
-                    document_date: None,
-                    description: Erasable::seal(
-                        &"posting".to_string(),
-                        None,
-                        &book.seal_key,
-                        [2; 32],
-                        [2; 24],
-                    ),
-                    effective_period: None,
-                    unit_totals,
-                    legs,
-                    control: None,
-                    base_totals: None,
-                    idempotency_key: key.to_vec(),
-                    origin: EntryOrigin::Intent {
-                        intent_oid: Oid([2; 32]),
-                        intent_kind: 1,
-                    },
-                    principal_ref: VId(7),
-                    session_ref: None,
-                    evidence: Vec::new(),
-                    supersession: Vec::new(),
-                    pending: None,
-                    external_ids: Vec::new(),
-                    extensions: Vec::new(),
-                    tags: Vec::new(),
-                }
-                .seal(Vec::new(), None)
-                .unwrap();
-                for leg in &mut sealed.proposal.legs {
-                    leg.amount.mantissa = amount;
-                }
-                SnapshotEntry {
-                    vid,
-                    entry: sealed,
-                    recorded_at: CommitSeq(2),
-                    period: "FY2026-P01".into(),
-                    approvals: Vec::new(),
-                }
-            };
+        let make_posting = |vid: VId, acct: VId, amount: i128, party: Option<VId>, key: &[u8]| {
+            let mut debit = LegPayload::simple(Side::Debit, acct, Amount::new(usd, 100));
+            if let Some(p) = party {
+                debit.dimension_set.push((PARTY_DIMENSION, p));
+            }
+            let credit = LegPayload::simple(Side::Credit, cash_vid, Amount::new(usd, 100));
+            let legs = vec![debit, credit];
+            let unit_totals = EntryPayload::fold_unit_totals(&legs).unwrap();
+            let mut sealed = EntryPayload {
+                schema_minor: 0,
+                book_id: book.book_id,
+                branch_id: Id128::TRUNK,
+                class: EntryClass::ORIGINAL,
+                effective_date: DateDay::from_ymd(2026, 1, 15).unwrap(),
+                document_date: None,
+                description: Erasable::seal(
+                    &"posting".to_string(),
+                    None,
+                    &book.seal_key,
+                    [2; 32],
+                    [2; 24],
+                ),
+                effective_period: None,
+                unit_totals,
+                legs,
+                control: None,
+                base_totals: None,
+                idempotency_key: key.to_vec(),
+                origin: EntryOrigin::Intent {
+                    intent_oid: Oid([2; 32]),
+                    intent_kind: 1,
+                },
+                principal_ref: VId(7),
+                session_ref: None,
+                evidence: Vec::new(),
+                supersession: Vec::new(),
+                pending: None,
+                external_ids: Vec::new(),
+                extensions: Vec::new(),
+                tags: Vec::new(),
+            }
+            .seal(Vec::new(), None)
+            .unwrap();
+            for leg in &mut sealed.proposal.legs {
+                leg.amount.mantissa = amount;
+            }
+            SnapshotEntry {
+                vid,
+                entry: sealed,
+                recorded_at: CommitSeq(2),
+                period: "FY2026-P01".into(),
+                approvals: Vec::new(),
+            }
+        };
 
-        snapshot.entries.push(make_role(VId(1), inv_vid, "inventory", b"r-inv"));
-        snapshot.entries.push(make_role(VId(2), pay_vid, "payroll", b"r-pay"));
+        snapshot
+            .entries
+            .push(make_role(VId(1), inv_vid, "inventory", b"r-inv"));
+        snapshot
+            .entries
+            .push(make_role(VId(2), pay_vid, "payroll", b"r-pay"));
         snapshot.fold_roles().unwrap();
 
         // 1. i128::MIN leg refuses with Overflow rather than wrapping to negative.
         let mut min_snap = snapshot.clone();
-        min_snap.entries.push(make_posting(
-            VId(10),
-            inv_vid,
-            i128::MIN,
-            None,
-            b"min-inv",
-        ));
+        min_snap
+            .entries
+            .push(make_posting(VId(10), inv_vid, i128::MIN, None, b"min-inv"));
         assert!(matches!(
             run_over(&min_snap, &book, &aging::InventoryAging::new().unwrap()),
             Err(LanternError::Overflow(_))
@@ -1975,13 +1974,7 @@ mod tests {
                     dimension_value_vid: vid,
                     code: code.into(),
                     kind: PartyKind::Employee,
-                    name: Erasable::seal(
-                        &code.to_string(),
-                        None,
-                        &book.seal_key,
-                        [3; 32],
-                        [3; 24],
-                    ),
+                    name: Erasable::seal(&code.to_string(), None, &book.seal_key, [3; 32], [3; 24]),
                     identifiers: Vec::new(),
                     external_ids: Vec::new(),
                     created_at: CommitSeq(1),
@@ -2368,13 +2361,7 @@ mod tests {
                     dimension_value_vid: vid,
                     code: code.into(),
                     kind: PartyKind::Employee,
-                    name: Erasable::seal(
-                        &code.to_string(),
-                        None,
-                        &book.seal_key,
-                        [6; 32],
-                        [6; 24],
-                    ),
+                    name: Erasable::seal(&code.to_string(), None, &book.seal_key, [6; 32], [6; 24]),
                     identifiers: Vec::new(),
                     external_ids: Vec::new(),
                     created_at: CommitSeq(1),

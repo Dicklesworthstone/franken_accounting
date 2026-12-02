@@ -955,10 +955,7 @@ impl Registry {
         }
         let d = &self.daemon;
         let plain_filename = |name: &str| {
-            !name.is_empty()
-                && name != "."
-                && name != ".."
-                && !name.contains(['/', '\\', '\0'])
+            !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
         };
         if d.protocol < 1
             || d.max_frame_bytes == 0
@@ -1864,8 +1861,10 @@ mod tests {
         assert!(r.check_line(&no_data).is_err(), "{no_data}");
         let beside = booked("recorded", RECORDED).replace(r#""v":1"#, r#""v":1,"vid":"00ff""#);
         assert!(r.check_line(&beside).is_err(), "{beside}");
-        let dup_event = booked("recorded", RECORDED)
-            .replace(r#""event":"recorded""#, r#""event":"recorded","event":"error""#);
+        let dup_event = booked("recorded", RECORDED).replace(
+            r#""event":"recorded""#,
+            r#""event":"recorded","event":"error""#,
+        );
         assert!(r.check_line(&dup_event).is_err(), "{dup_event}");
         let stale = booked("recorded", RECORDED).replace(r#""v":1"#, r#""v":2"#);
         assert!(r.check_line(&stale).is_err(), "{stale}");
@@ -2019,7 +2018,11 @@ mod tests {
                 "accepted invalid date {bad_date}"
             );
         }
-        let deep = format!("{}string{}", "[".repeat(MAX_TYPE_DEPTH + 2), "]".repeat(MAX_TYPE_DEPTH + 2));
+        let deep = format!(
+            "{}string{}",
+            "[".repeat(MAX_TYPE_DEPTH + 2),
+            "]".repeat(MAX_TYPE_DEPTH + 2)
+        );
         assert!(Type::parse(&deep).is_err());
     }
 }

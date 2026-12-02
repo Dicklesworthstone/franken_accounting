@@ -1846,7 +1846,8 @@ mod tests {
     }
 
     #[test]
-    fn evaluate_regulatory_edits_refuses_duplicate_or_ragged_lines_and_handles_cancelling_extremes() {
+    fn evaluate_regulatory_edits_refuses_duplicate_or_ragged_lines_and_handles_cancelling_extremes()
+    {
         let rc = RegulatoryScheduleDefinition::ffiec_041_schedule_rc_2026q1();
         let rc_input = StatementInput {
             book_id: Id128([1; 16]),
@@ -1903,7 +1904,10 @@ mod tests {
         let mut ragged = base_stmt.clone();
         ragged.lines[0].amounts.push(0);
         let rag_err = evaluate_regulatory_edits(&ragged, "FFIEC041:RC@2026Q1", &edits).unwrap_err();
-        assert!(rag_err.to_string().contains("expected 1 columns"), "{rag_err}");
+        assert!(
+            rag_err.to_string().contains("expected 1 columns"),
+            "{rag_err}"
+        );
 
         // Malformed edit rule must be refused even when the statement has no columns/units.
         let mut empty_stmt = base_stmt.clone();
@@ -1925,9 +1929,7 @@ mod tests {
                 weight: 1,
             }],
         };
-        assert!(
-            evaluate_regulatory_edits(&empty_stmt, "FFIEC041@2026Q1", &[bad_edit]).is_err()
-        );
+        assert!(evaluate_regulatory_edits(&empty_stmt, "FFIEC041@2026Q1", &[bad_edit]).is_err());
 
         // Wide exact Sum avoids order-dependent intermediate overflow when cancelling terms
         // keep the exact sum inside i128 (including negating i128::MIN).

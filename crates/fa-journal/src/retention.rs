@@ -2006,7 +2006,10 @@ mod tests {
         )
         .expect("kernel")
         .expect_err("u64::MAX cut must stay inside created_at + u64::MAX floor");
-        assert_eq!((refused.code, refused.exit), (RETENTION_FLOOR_ACTIVE, exit::SAFETY));
+        assert_eq!(
+            (refused.code, refused.exit),
+            (RETENTION_FLOOR_ACTIVE, exit::SAFETY)
+        );
         assert!(refused.message.contains(&hex(&activated.policy_oid.0)));
     }
 }

@@ -294,7 +294,7 @@ impl CashFlowStatement {
         }
         if cash_account_ids.is_empty() || cash_account_ids.windows(2).any(|w| w[0] >= w[1]) {
             return Err(
-                r.invalid("cash flow cash_account_ids must be non-empty and strictly ascending"),
+                r.invalid("cash flow cash_account_ids must be non-empty and strictly ascending")
             );
         }
         if units.is_empty() || units.windows(2).any(|w| w[0].unit_id >= w[1].unit_id) {
@@ -311,7 +311,9 @@ impl CashFlowStatement {
                     || sec.outflows < 0
                     || sec.inflows.checked_sub(sec.outflows) != Some(sec.net)
                 {
-                    return Err(r.invalid("cash flow section inflows/outflows/net invariant violated"));
+                    return Err(
+                        r.invalid("cash flow section inflows/outflows/net invariant violated")
+                    );
                 }
             }
             let mut net_change_sum = Sum::ZERO;
@@ -327,7 +329,7 @@ impl CashFlowStatement {
             }
             if net_change_sum.value() != Some(u.net_cash_change) {
                 return Err(
-                    r.invalid("cash flow net_cash_change does not equal sum of activity sections"),
+                    r.invalid("cash flow net_cash_change does not equal sum of activity sections")
                 );
             }
             let mut tie_out = Sum::ZERO;
@@ -342,7 +344,7 @@ impl CashFlowStatement {
                 .ok_or_else(|| r.invalid("cash flow tie-out overflow"))?;
             if tie_out.value() != Some(0) || u.cash_tie_out_residual != 0 {
                 return Err(
-                    r.invalid("cash flow opening + net_change != closing or nonzero residual"),
+                    r.invalid("cash flow opening + net_change != closing or nonzero residual")
                 );
             }
             let mut ind_op_sum = Sum::ZERO;
@@ -358,7 +360,7 @@ impl CashFlowStatement {
             }
             if ind_op_sum.value() != Some(u.indirect_operating_cash) {
                 return Err(
-                    r.invalid("cash flow indirect_operating_cash does not equal bridge sum"),
+                    r.invalid("cash flow indirect_operating_cash does not equal bridge sum")
                 );
             }
             if u.indirect_operating_cash.checked_sub(u.operating.net) != Some(0)
@@ -947,7 +949,7 @@ impl EquityRollForward {
         }
         if units.is_empty() || units.windows(2).any(|w| w[0].unit_id >= w[1].unit_id) {
             return Err(
-                r.invalid("equity roll-forward units must be non-empty and strictly ascending"),
+                r.invalid("equity roll-forward units must be non-empty and strictly ascending")
             );
         }
         for u in &units {

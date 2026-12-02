@@ -598,8 +598,7 @@ impl QuillLexicalIndex {
                 && *seg == FslxSegment::build(seg.from_seq, seg.through_seq, seg.docs.clone())
         });
         let deltas_consistent = self.delta_records.iter().all(|d| {
-            d.subject_ref
-                .is_none_or(|s| live_subject_keys.contains(&s))
+            d.subject_ref.is_none_or(|s| live_subject_keys.contains(&s))
                 && d.token_len == tokenize_with_offsets(&d.text).len() as u32
         });
 
@@ -1122,11 +1121,14 @@ mod tests {
                     .u32(d.token_len)
                     .str(&d.text);
             })
-            .list(&[("élan", &[(0u32, 1u32, 1u32)][..])], |w, (term, list)| {
-                w.str(term).list(list, |w, &(ord, tf, off)| {
-                    w.u32(ord).u32(tf).u32(off);
-                });
-            });
+            .list(
+                &[("élan", &[(0u32, 1u32, 1u32)][..])],
+                |w, (term, list)| {
+                    w.str(term).list(list, |w, &(ord, tf, off)| {
+                        w.u32(ord).u32(tf).u32(off);
+                    });
+                },
+            );
         let bad_bytes = w.finish().unwrap();
         assert!(FslxSegment::decode(&bad_bytes).is_err());
     }
@@ -1159,7 +1161,9 @@ mod tests {
 
         // Tampering with a segment's postings without touching its docs is caught as drift.
         idx.segments[1].postings.remove("lithography");
-        let err = idx.verify_against_journal(&records, &live_keys).unwrap_err();
+        let err = idx
+            .verify_against_journal(&records, &live_keys)
+            .unwrap_err();
         assert!(matches!(err, SearchError::VerificationDrift(_)));
     }
 }
