@@ -49,6 +49,19 @@ Count all original deliveries in the window, including batches subsequently reve
 
 The JSON check named `external_feed_population` records the extract identifier, window, and BLAKE3 digest of the exact manifest bytes. Its result establishes agreement with that recipient-held declaration. The source system's own extraction controls establish which upstream records the declaration covers.
 
+## Post several reviewed detail documents together
+
+Pass an ordered JSON array to `fa subledger feed --input members.json --key march-routes --json`. The batch has its own retry key. Each member names a retained detail Workpaper, its effective date, its posting key, and optionally a description.
+
+```json
+[
+  {"document":"D:<first-detail-oid>","date":"2026-03-15","key":"route-1-march"},
+  {"document":"D:<second-detail-oid>","date":"2026-03-15","key":"route-2-march"}
+]
+```
+
+Each Workpaper must pass the same independent review as a single feed. The posting kernel publishes every member at one commit sequence, or publishes none. An exact retry returns the original batch outcome and ordered entry IDs. Each ID can then be checked with `fa subledger verify-feed <vid>`. Use `--dry-run --plan-out routes.plan` to save a plan for `fa commit --plan routes.plan`. To include ordinary entries with external feeds in one batch, use `fa post --intent` with a native PostBatch, setting `external_subledger` on the source-derived members.
+
 ## Retain and check the declaration in a live book
 
 Use the source extract to prepare a JSON declaration. Each child names its batch key and detail Workpaper commitment (`doc_commit` from `fa subledger detail`). Each gross cell names a GL code and two exact unit-bearing amounts. Include `dimension_set` when the cell has dimensions, using objects with an integer `dimension` and its hex vertex `value`. Include all offsetting cells.

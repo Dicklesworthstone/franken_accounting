@@ -10,11 +10,12 @@ use fa_time::DateDay;
 
 use crate::args::Args;
 use crate::cli::{
-    Ctx, Fail, hex, known_at_read_flag, parse_json, parse_vid, post_document, render_amount, usage,
+    Ctx, Fail, check_post_planning_options, hex, known_at_read_flag, parse_json, parse_vid,
+    post_document, render_amount, usage,
 };
 use crate::json::{Json, obj, s};
 
-const HELP: &str = "fa subledger reconcile-feed <feed> --control <account> --as-of YYYY-MM-DD [--as-known-at <seq>] [--certify | --certificate-out <new-file>]; fa subledger detail --input <batch.json|-> [--out <new-file>]; retain the bytes with fa document add <detail-file> --kind Workpaper --mime application/vnd.franken.subledger-detail.v1 and obtain an independent Reviewed attestation; fa subledger feed --document D:<oid> --date YYYY-MM-DD --key K [--draft <name> | --dry-run --plan-out <new-file>]; fa subledger verify-feed <entry> [--as-known-at <seq>]";
+const HELP: &str = "fa subledger reconcile-feed <feed> --control <account> --as-of YYYY-MM-DD [--as-known-at <seq>] [--certify | --certificate-out <new-file>]; fa subledger detail --input <batch.json|-> [--out <new-file>]; retain the bytes with fa document add <detail-file> --kind Workpaper --mime application/vnd.franken.subledger-detail.v1 and obtain an independent Reviewed attestation; fa subledger feed --document D:<oid> --date YYYY-MM-DD --key K [--draft <name> | --dry-run --plan-out <new-file>]; fa subledger feed --input <members.json|-> --key <batch-key> [--draft <name> | --dry-run [--plan-out <new-file>]]; fa subledger verify-feed <entry> [--as-known-at <seq>]";
 const FLAGS: &[&str] = &[
     "--input",
     "--out",
@@ -209,7 +210,78 @@ fn detail(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     Ok(())
 }
 
+/// Both forms use the same retained-detail preparation and native posting laws.
+fn feed_member(document: &str, date: &str, key: &str, description: Option<&str>) -> Json {
+    let mut fields = vec![
+        ("class", s("Original")),
+        ("effective_date", s(date)),
+        ("idempotency_key", s(key)),
+        ("external_subledger", s(document)),
+    ];
+    if let Some(description) = description {
+        fields.push(("description", s(description)));
+    }
+    obj(fields)
+}
+
+fn feed_batch(key: &str, input: &Json) -> Result<Json, Fail> {
+    let members = input.as_arr().ok_or_else(|| {
+        usage(
+            "external feed batch input must be an array of members",
+            HELP,
+        )
+    })?;
+    if members.is_empty() || members.len() > fa_model::limits::MAX_BATCH_ENTRIES {
+        return Err(usage(
+            format!(
+                "external feed batch must contain 1..={} members",
+                fa_model::limits::MAX_BATCH_ENTRIES
+            ),
+            HELP,
+        ));
+    }
+    let mut intents = Vec::with_capacity(members.len());
+    for (index, row) in members.iter().enumerate() {
+        let name = format!("external feed batch member {index}");
+        fields(row, &["document", "date", "key", "description"], &name)?;
+        let required = |field| {
+            row.get(field)
+                .and_then(Json::as_str)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| usage(format!("{name}: {field} must be a nonempty string"), HELP))
+        };
+        let description = row
+            .get("description")
+            .map(|value| {
+                value
+                    .as_str()
+                    .ok_or_else(|| usage(format!("{name}: description must be a string"), HELP))
+            })
+            .transpose()?;
+        intents.push(feed_member(
+            required("document")?,
+            required("date")?,
+            required("key")?,
+            description,
+        ));
+    }
+    Ok(obj(vec![
+        ("idempotency_key", s(key)),
+        ("intents", Json::Arr(intents)),
+    ]))
+}
+
 fn feed(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    if args.positional.len() != 2 {
+        return Err(usage("subledger feed takes named inputs only", HELP));
+    }
+    if let Some(path) = args.flag("--input") {
+        options(args, &["--input", "--key", "--plan-out", "--draft"], true)?;
+        check_post_planning_options(args)?;
+        let key = args.require("--key", "stable batch idempotency key")?;
+        let input = parse_json(path, &ctx.files.read_text(path)?)?;
+        return post_document(ctx, args, None, feed_batch(key, &input)?);
+    }
     options(
         args,
         &[
@@ -222,22 +294,11 @@ fn feed(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ],
         true,
     )?;
-    if args.positional.len() != 2 {
-        return Err(usage("subledger feed takes named inputs only", HELP));
-    }
     let document = args.require("--document", "D:<reviewed detail document oid>")?;
     let date = args.require("--date", "the detail batch's effective date")?;
     let key = args.require("--key", "stable posting idempotency key")?;
-    let mut input = vec![
-        ("class", s("Original")),
-        ("effective_date", s(date)),
-        ("idempotency_key", s(key)),
-        ("external_subledger", s(document)),
-    ];
-    if let Some(description) = args.flag("--description") {
-        input.push(("description", s(description)));
-    }
-    post_document(ctx, args, Some(EntryClass::ORIGINAL), obj(input))
+    let input = feed_member(document, date, key, args.flag("--description"));
+    post_document(ctx, args, Some(EntryClass::ORIGINAL), input)
 }
 
 /// Retained source reads are admitted by the shared posting front door before

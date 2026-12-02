@@ -115,35 +115,109 @@ fn event_data(output: &str, expected: &str) -> Json {
         .clone()
 }
 
+fn retain_daily_detail(f: &Fixture, key: &str) -> (String, String) {
+    let input = f.file(&format!("{key}.json"), &format!(
+        r#"{{"feed":"daily","batch_key":"{key}","effective_date":"2026-03-15","rows":[{{"source_digest":"{}","account":"6000","side":"debit","amount":"1.00 USD"}},{{"source_digest":"{}","account":"2000","side":"credit","amount":"1.00 USD"}}]}}"#,
+        "01".repeat(32), "02".repeat(32),
+    ));
+    let path = f.dir.join(format!("{key}.bin"));
+    let prepared = data(&f.ok(&[
+        "subledger",
+        "detail",
+        "--input",
+        &input,
+        "--out",
+        path.to_str().unwrap(),
+    ]));
+    let doc = data(&f.ok(&[
+        "document",
+        "add",
+        path.to_str().unwrap(),
+        "--kind",
+        "Workpaper",
+        "--grade",
+        "HumanUpload",
+    ]));
+    let oid = text(&doc, "oid");
+    (oid, text(&prepared, "doc_commit"))
+}
+
+#[test]
+fn external_feed_batch_posts_all_reviewed_sources_at_one_sequence_or_none() {
+    let f = Fixture::new();
+    let (first, _) = retain_daily_detail(&f, "route-1");
+    let (second, _) = retain_daily_detail(&f, "route-2");
+    f.ok(&["attest", "review", &first, "--as", "reviewer"]);
+    let input = f.file("feed-members.json", &format!(
+        r#"[{{"document":"D:{first}","date":"2026-03-15","key":"post-route-1"}},{{"document":"D:{second}","date":"2026-03-15","key":"post-route-2"}}]"#
+    ));
+    let args = ["subledger", "feed", "--key", "routes", "--input", &input];
+    let before = f.head();
+    let (exit, refusal) = f.run(&args);
+    assert_eq!(exit, 3, "{refusal}");
+    assert!(refusal.contains("FA-REF-192"), "{refusal}");
+    assert_eq!(
+        f.head(),
+        before,
+        "a later unreviewed source cannot partially publish"
+    );
+
+    f.ok(&["attest", "review", &second, "--as", "reviewer"]);
+    let before = f.head().parse::<i128>().unwrap();
+    let duplicate = f.file("duplicate-source.json", &format!(
+        r#"[{{"document":"D:{first}","date":"2026-03-15","key":"post-route-1"}},{{"document":"D:{first}","date":"2026-03-15","key":"another-member-key"}}]"#
+    ));
+    let (exit, refusal) = f.run(&[
+        "subledger",
+        "feed",
+        "--key",
+        "routes",
+        "--input",
+        &duplicate,
+    ]);
+    assert_eq!(exit, 3, "{refusal}");
+    assert!(refusal.contains("FA-REF-192"), "{refusal}");
+    assert_eq!(
+        f.head(),
+        before.to_string(),
+        "duplicate delivery within the batch rolls back both members"
+    );
+
+    let mut rehearse = args.to_vec();
+    rehearse.push("--dry-run");
+    event_data(&f.ok(&rehearse), "batch_plan");
+    assert_eq!(f.head(), before.to_string());
+
+    let posted = event_data(&f.ok(&args), "batch_posted");
+    let at = before + 1;
+    assert_eq!(posted.get("recorded_at"), Some(&Json::Int(at)));
+    assert_eq!(posted.get("already_recorded"), Some(&Json::Bool(false)));
+    let members = rows(&posted, "members");
+    assert_eq!(members.len(), 2);
+    for (member, expected) in members.iter().zip(["route-1", "route-2"]) {
+        let report = data(&f.ok(&["subledger", "verify-feed", &text(member, "vid")]));
+        assert_eq!(text(&report, "batch_key"), expected);
+        assert_eq!(report.get("reconciled"), Some(&Json::Bool(true)));
+    }
+    let retry = event_data(&f.ok(&args), "batch_posted");
+    assert_eq!(retry.get("already_recorded"), Some(&Json::Bool(true)));
+    assert_eq!(retry.get("outcome"), posted.get("outcome"));
+    let retried = rows(&retry, "members");
+    assert_eq!(retried.len(), members.len());
+    for (original, recorded) in members.iter().zip(retried) {
+        assert_eq!(original.get("vid"), recorded.get("vid"));
+        assert_eq!(original.get("entry_digest"), recorded.get("entry_digest"));
+    }
+    assert_eq!(f.head(), at.to_string());
+}
+
 #[test]
 fn reviewed_parent_detects_missing_and_unexpected_deliveries_at_a_fixed_prefix() {
     let f = Fixture::new();
     let batch = |key: &str| {
-        let input = f.file(&format!("{key}.json"), &format!(
-            r#"{{"feed":"daily","batch_key":"{key}","effective_date":"2026-03-15","rows":[{{"source_digest":"{}","account":"6000","side":"debit","amount":"1.00 USD"}},{{"source_digest":"{}","account":"2000","side":"credit","amount":"1.00 USD"}}]}}"#,
-            "01".repeat(32), "02".repeat(32),
-        ));
-        let path = f.dir.join(format!("{key}.bin"));
-        let prepared = data(&f.ok(&[
-            "subledger",
-            "detail",
-            "--input",
-            &input,
-            "--out",
-            path.to_str().unwrap(),
-        ]));
-        let doc = data(&f.ok(&[
-            "document",
-            "add",
-            path.to_str().unwrap(),
-            "--kind",
-            "Workpaper",
-            "--grade",
-            "HumanUpload",
-        ]));
-        let oid = text(&doc, "oid");
+        let (oid, commitment) = retain_daily_detail(&f, key);
         f.ok(&["attest", "review", &oid, "--as", "reviewer"]);
-        (oid, text(&prepared, "doc_commit"))
+        (oid, commitment)
     };
     let (child, commit) = batch("expected");
     let (extra, _) = batch("extra");
