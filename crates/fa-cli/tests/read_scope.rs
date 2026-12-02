@@ -388,6 +388,70 @@ fn scoped_tokens_read_inside_their_caveats_and_are_refused_outside_them() {
 }
 
 #[test]
+fn entry_lookup_recovers_visible_effects_after_grant_rotation() {
+    let f = Fixture::new();
+    let receipt = f.ok(&[
+        "document",
+        "add",
+        "receipt.txt",
+        "--kind",
+        "Receipt",
+        "--grade",
+        "HumanUpload",
+    ]);
+    let (writer, commitment) = f.issue_ops("posting-worker", &["read", "post"], &[]);
+    // The fixture already posted this key under a different principal.
+    let publication = f.ok(&[
+        "--token",
+        &writer,
+        "post",
+        "--intent",
+        "march.json",
+        "--evidence",
+        text(data(&receipt), "oid"),
+    ]);
+    let expected = f.ok(&["entry", "show", text(data(&publication), "vid")]);
+    f.ok(&[
+        "capability",
+        "revoke",
+        "--commitment",
+        &commitment,
+        "--grant",
+        "issue_capability",
+        "--yes",
+    ]);
+    let (reader, _) = f.issue("replacement-reader", &["--period", "FY2026-P03"]);
+    let lookup =
+        |principal: &str, key: &str| f.ok(&["--token", &reader, "entry", "lookup", principal, key]);
+    let result = lookup("posting-worker", "march");
+    assert_eq!(text(&result, "event"), "entry");
+    assert_eq!(data(&result), data(&expected));
+    assert_eq!(result.get("book"), expected.get("book"));
+    let other = lookup("operator", "march");
+    assert_eq!(data(&other).get("vid"), data(&f.march).get("vid"));
+    assert_ne!(data(&result).get("vid"), data(&other).get("vid"));
+    // Invisible, wrong namespace, and absent targets must be indistinguishable.
+    for (principal, key) in [
+        ("operator", "april"),
+        ("another-worker", "march"),
+        ("posting-worker", "missing"),
+    ] {
+        let event = lookup(principal, key);
+        assert_eq!(text(&event, "event"), "entry_lookup_unknown");
+        assert_eq!(
+            data(&event),
+            &json::obj(vec![("status", json::s("Unknown"))])
+        );
+    }
+    for key in ["march", "missing"] {
+        let (exit, event) = f.run(&["--token", &writer, "entry", "lookup", "posting-worker", key]);
+        assert_eq!(exit, 7, "{event:?}");
+        assert_eq!(event.get("book"), Some(&Json::Null));
+        assert_eq!(event.get("coordinate"), Some(&Json::Null));
+    }
+}
+
+#[test]
 fn entry_show_admits_whole_entries_and_never_discloses_partial_legs() {
     let f = Fixture::new();
     let march_vid = text(data(&f.march), "vid");

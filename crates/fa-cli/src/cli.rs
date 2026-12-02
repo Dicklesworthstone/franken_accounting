@@ -24823,22 +24823,64 @@ fn recover_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
 }
 
+/// A posting principal identifies the original namespace. The current
+/// capability alone grants visibility of the resulting complete entry.
+enum EntrySelector<'a> {
+    Vid(&'a str, VId),
+    PostingKey { principal: VId, key: &'a str },
+}
+
+impl EntrySelector<'_> {
+    fn vid(&self, book: Id128) -> VId {
+        match self {
+            Self::Vid(_, vid) => *vid,
+            Self::PostingKey { principal, key } => {
+                fa_model::entry_vid(book, &principal.0.to_le_bytes(), key.as_bytes())
+            }
+        }
+    }
+}
+
 fn entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let out = &ctx.out;
     match args.positional.get(1).map(String::as_str) {
-        Some("show") => {
-            let vid_s = args.positional.get(2).ok_or_else(|| {
-                usage(
-                    "entry show needs a vid (32 hex)",
-                    "fa entry show <vid> --book <dir>",
-                )
-            })?;
-            let vid = u128::from_str_radix(vid_s, 16).map_err(|_| {
-                usage(
-                    format!("`{vid_s}` is not a 32-hex vid"),
-                    "use the `vid` from the posted event",
-                )
-            })?;
+        Some(command @ ("show" | "lookup")) => {
+            let selector = if command == "lookup" {
+                const EXAMPLE: &str = "fa entry lookup <original-posting-principal> <idempotency-key> --book <dir> --json";
+                let [_, _, principal, key] = args.positional.as_slice() else {
+                    return Err(usage(
+                        "entry lookup requires the posting principal and exact key",
+                        EXAMPLE,
+                    ));
+                };
+                if principal.is_empty()
+                    || key.is_empty()
+                    || key.len() > fa_model::limits::MAX_IDEMPOTENCY_KEY_BYTES
+                {
+                    return Err(usage(
+                        "supply a nonempty principal and a bounded posting key",
+                        EXAMPLE,
+                    ));
+                }
+                EntrySelector::PostingKey {
+                    principal: principal_vid(principal),
+                    key,
+                }
+            } else {
+                let vid_s = args.positional.get(2).ok_or_else(|| {
+                    usage(
+                        "entry show needs a vid (32 hex)",
+                        "fa entry show <vid> --book <dir>",
+                    )
+                })?;
+                let vid = u128::from_str_radix(vid_s, 16).map_err(|_| {
+                    usage(
+                        format!("`{vid_s}` is not a 32-hex vid"),
+                        "use the `vid` from the posted event",
+                    )
+                })?;
+                EntrySelector::Vid(vid_s, VId(vid))
+            };
             let who = ctx.principal(args);
             let capability = ctx.capability(args, &["read"])?;
             let mut scoped_entry = None;
@@ -24846,8 +24888,9 @@ fn entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 if capability.is_scoped() {
                     // Admit the complete entry from scalar scope metadata before
                     // opening its protected payload or recording this delivery.
+                    let vid = selector.vid(book.context().book_id);
                     scoped_entry =
-                        Some(book.read_entry_scoped_at_head(who, &capability, VId(vid))??);
+                        Some(book.read_entry_scoped_at_head(who, &capability, vid)??);
                 } else {
                     book.read_scope(who, &capability)??;
                 }
@@ -24858,11 +24901,35 @@ fn entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             // `entry` accepts no historical or branch selectors. A scoped
             // target is either wholly visible at HEAD or indistinguishable
             // from absence; unrestricted reads retain their existing path.
+            let vid = selector.vid(book.context().book_id);
             let selected = match scoped_entry {
                 Some(entry) => entry,
                 None => book
                     .read_scope(who, &capability)??
-                    .read_entry(VId(vid), None)??,
+                    .read_entry(vid, None)??,
+            };
+            let canonical_vid;
+            let vid_s = match selector {
+                EntrySelector::Vid(text, _) => text,
+                EntrySelector::PostingKey { principal, key } => {
+                    let matched = selected.as_ref().is_some_and(|(entry, _)| {
+                        let proposal = &entry.proposal;
+                        matches!(proposal.class, EntryClass::ORIGINAL | EntryClass::ADJUSTING)
+                            && proposal.book_id == book.context().book_id
+                            && proposal.principal_ref == principal
+                            && proposal.idempotency_key == key.as_bytes()
+                    });
+                    if !matched {
+                        out.event(
+                            "entry_lookup_unknown",
+                            vec![("status", s("Unknown"))],
+                            "No matching Original or Adjusting entry is visible. The posting outcome remains unknown.",
+                        );
+                        return Ok(());
+                    }
+                    canonical_vid = format!("{:032x}", vid.0);
+                    &canonical_vid
+                }
             };
             match selected {
                 None => {

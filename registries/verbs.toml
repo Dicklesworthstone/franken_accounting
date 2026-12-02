@@ -995,14 +995,14 @@ example = "fa recover projections --dry-run --book ./books/myco --json"
 
 [[verb]]
 name = "entry"
-summary = "Read one committed entry back by its vid, verifying its digests."
+summary = "Read a committed entry by vid, or recover a visible Original or Adjusting posting by its original principal and key."
 writes = false
-subcommands = ["show"]
+subcommands = ["show", "lookup"]
 flags = []
 switches = []
-events = ["entry"]
+events = ["entry", "entry_lookup_unknown"]
 exits = [0, 2, 4, 5, 7]
-usage = ["entry show <vid-hex>"]
+usage = ["entry show <vid-hex>", "entry lookup <original-posting-principal> <idempotency-key>   (read at HEAD using the current reader's capability after grant rotation. Returns the verified entry, original recorded_at and legs for a visible Original or Adjusting posting, including external-feed summaries. A missing, inaccessible or unsupported posting yields entry_lookup_unknown. Unknown is never evidence that a retry is safe. Target-derived corrections and batch outcome keys require separate reconciliation.)"]
 example = "fa entry show 3f2a… --book ./books/myco --json"
 
 [[verb]]
@@ -2687,6 +2687,12 @@ fields = ["known_at:seq", "periods:[functional_register_verification]"]
 name = "functional_register_verification"
 doc = "One functional cache's independent journal-prefix verification: status is absent, verified_prefix or drift; through is the snapshot's input frontier when available. stale is true for absence or unread Entry activity and false for drift; lag_entries counts book-wide Entry births after through at the selected observation, including controls and staged migrations, never projection-only commits."
 fields = ["period:string", "status:string", "available:bool", "through:seq?", "stale:bool", "lag_entries:int", "findings:[string]"]
+
+[[event]]
+name = "entry_lookup_unknown"
+book = true
+doc = "No matching Original or Adjusting entry is visible to this reader by its original posting principal and key. The publication outcome remains unknown."
+fields = ["status:string"]
 
 [[event]]
 name = "entry"
