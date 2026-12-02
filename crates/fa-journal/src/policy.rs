@@ -2192,32 +2192,20 @@ fn current_for_book<'c, V: asupersync::fs::Vfs + Clone>(
 }
 
 /// Compile the capability's `accounts` caveat for this book (plan §14.2):
-/// each root code's account vid and its `CHILD_OF` descendants, walked from
-/// the roots downward, so the compile reads only accounts inside the scope
-/// and observes nothing the caveat does not already name. It takes a
-/// [`Current`] proof: a token expired or revoked now never reaches the
-/// chart. `None` when the capability carries no `accounts` caveat. A root
-/// the chart lacks contributes only its own vid, which names no account, so
-/// every act on a real account is refused under it.
+/// each root code's account vid and its `CHILD_OF` descendants at the
+/// [`Current`] validation frontier, walked from the roots downward, so the
+/// compile reads only accounts inside the scope and observes nothing the
+/// caveat does not already name. It takes a [`Current`] proof: a token
+/// expired or revoked now never reaches the chart. `None` when the capability
+/// carries no `accounts` caveat. A root the chart lacks contributes only its
+/// own vid, which names no account, so every act on a real account is refused
+/// under it.
 pub fn account_scope<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
     current: &Current<'_>,
 ) -> Result<Option<AccountScope>, KernelError> {
-    let Some(roots) = current.capability.accounts() else {
-        return Ok(None);
-    };
-    let mut members = BTreeSet::new();
-    let mut pending: Vec<VId> = roots
-        .iter()
-        .map(|code| account_vid(book.book_id, code))
-        .collect();
-    while let Some(vid) = pending.pop() {
-        if members.insert(vid) {
-            pending.extend(db.in_neighbours(vid, relation::CHILD_OF)?);
-        }
-    }
-    Ok(Some(AccountScope::compiled(members)))
+    account_scope_at(db, book, current, current.at())
 }
 
 /// Compile the capability's `accounts` caveat for this book at recorded prefix

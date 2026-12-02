@@ -2020,7 +2020,9 @@ fn a_lock_approval_from_a_superseded_epoch_is_stale() {
 #[test]
 fn a_soft_closed_reopen_needs_one_approver_and_a_case_bound_reopen_fails_closed() {
     let mut h = harness();
-    h.transition(PeriodTransition::SoftClose, b"sc");
+    let first_sc = h
+        .transition_with(PeriodTransition::SoftClose, b"sc", &period_cap(), &[])
+        .expect("soft-close");
     let reopen = PeriodTransition::Reopen {
         to: PeriodState::Open,
     };
@@ -2036,13 +2038,26 @@ fn a_soft_closed_reopen_needs_one_approver_and_a_case_bound_reopen_fails_closed(
     h.transition_with(reopen, b"ro", &period_cap(), &[alice])
         .expect("reopened under one approver");
     assert_eq!(h.march_state(), PeriodState::Open);
-    // A control entry's identity derives from its key: reusing `sc` for the
-    // next soft-close is refused before staging, and nothing moves.
-    let r = h
+    let frontier_after_reopen = h.db.frontier().unwrap();
+    // An exact retry of `sc` returns the original recorded outcome without
+    // re-applying the transition; reusing `sc` for a different transition is
+    // refused as a key conflict, and in neither case does March move.
+    let retry_sc = h
         .transition_with(PeriodTransition::SoftClose, b"sc", &period_cap(), &[])
-        .unwrap_err();
-    assert_eq!((r.code, r.exit), ("FA-REF-100", exit::USAGE));
+        .expect("exact retry returns recorded outcome");
+    assert!(retry_sc.already_recorded);
+    assert_eq!(retry_sc.from, PeriodState::Open);
+    assert_eq!(retry_sc.to, PeriodState::SoftClosed);
+    assert_eq!(retry_sc.recorded_at, first_sc.recorded_at);
+    assert_eq!(retry_sc.control_entry, first_sc.control_entry);
     assert_eq!(h.march_state(), PeriodState::Open);
+    assert_eq!(h.db.frontier().unwrap(), frontier_after_reopen);
+    let r = h
+        .transition_with(PeriodTransition::Close, b"sc", &period_cap(), &[])
+        .unwrap_err();
+    assert_eq!((r.code, r.exit), ("FA-REF-032", exit::CONFLICT));
+    assert_eq!(h.march_state(), PeriodState::Open);
+    assert_eq!(h.db.frontier().unwrap(), frontier_after_reopen);
     // Closed -> Reopen is case-bound (Appendix C W(reopen, 2, case)): with two
     // distinct Human approvers it still refuses, because no case exists to
     // decide the case_preparer exclusion. Fail closed, never exempt.
@@ -2636,6 +2651,89 @@ fn a_revoked_or_expired_scoped_token_learns_nothing_about_its_subtree() {
         assert_eq!(inside, outside, "the probes are indistinguishable");
         assert_eq!(h.db.frontier().unwrap(), before);
     }
+}
+
+#[test]
+fn account_scope_at_respects_historical_chart_prefix() {
+    let mut h = harness();
+    let (travel, meals) = h.install_subtree();
+    let root = account_vid(h.book.book_id, "6100");
+    let seq_before = h.db.frontier().unwrap();
+
+    let lodging = account_vid(h.book.book_id, "6130");
+    let spec = AccountSpec {
+        code: "6130".into(),
+        name: "6130".into(),
+        account_type: 5,
+        normal_balance: 0,
+        is_leaf: true,
+        unit_policy: UnitPolicy::Single(h.usd),
+        parent_code: Some("6100".into()),
+        limit: None,
+    };
+    let opened = DateDay::from_ymd(2026, 1, 1).unwrap();
+    let description = h.seal("open 6130", 0x63);
+    let ctx = h.ctx();
+    {
+        let db = &mut h.db;
+        let book = &h.book;
+        h.runtime
+            .block_on(async move {
+                fa_journal::chart::open_account(
+                    db,
+                    &ctx,
+                    book,
+                    &spec,
+                    opened,
+                    None,
+                    PREPARER,
+                    opened,
+                    b"open-6130",
+                    description,
+                    &Capability::embedded(PREPARER, &["schema_change"]).unwrap(),
+                )
+                .await
+            })
+            .expect("kernel")
+            .expect("opening child account 6130 succeeds");
+    }
+    let seq_after = h.db.frontier().unwrap();
+    assert!(seq_after > seq_before);
+
+    let scoped_cap = human(PREPARER, &["post"]).for_accounts(&["6100"]).unwrap();
+    let current = fa_journal::policy::current_at(&h.db, &h.book, &scoped_cap)
+        .unwrap()
+        .expect("current");
+
+    let before_scope = fa_journal::policy::account_scope_at(&h.db, &h.book, &current, seq_before)
+        .unwrap()
+        .expect("scoped before");
+    assert!(before_scope.contains(root));
+    assert!(before_scope.contains(travel));
+    assert!(before_scope.contains(meals));
+    assert!(
+        !before_scope.contains(lodging),
+        "child account opened after seq_before must not appear at seq_before"
+    );
+
+    let after_scope = fa_journal::policy::account_scope_at(&h.db, &h.book, &current, seq_after)
+        .unwrap()
+        .expect("scoped after");
+    assert!(after_scope.contains(lodging));
+    let head_scope = fa_journal::policy::account_scope(&h.db, &h.book, &current)
+        .unwrap()
+        .expect("scoped head");
+    assert_eq!(after_scope.members(), head_scope.members());
+
+    let unscoped_cap = human(PREPARER, &["post"]);
+    let unscoped_current = fa_journal::policy::current_at(&h.db, &h.book, &unscoped_cap)
+        .unwrap()
+        .expect("current");
+    assert!(
+        fa_journal::policy::account_scope_at(&h.db, &h.book, &unscoped_current, seq_after)
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// WhiteCreek 3559 (planted negative): a `known_at`-pinned read never loads
