@@ -237,6 +237,274 @@ fn close_bank_coverage_reuses_the_admitted_historical_prefix_over_stdio() {
 }
 
 #[test]
+fn prepare_close_macro_includes_attested_bank_coverage_at_the_inventory_prefix() {
+    let fixture = Fixture::new();
+    let run = |args: &[&str]| {
+        wire(&cli_data(
+            &[args, &["--book", &fixture.book_arg, "--json"]].concat(),
+        ))
+    };
+    let party = fixture.dir.join("bank-party.json");
+    std::fs::write(
+        &party,
+        r#"{"code":"BANK-PARTY","kind":"Bank","name":"Operating bank"}"#,
+    )
+    .unwrap();
+    run(&["party", "add", party.to_str().unwrap()]);
+    let instrument = fixture.dir.join("bank-instrument.json");
+    std::fs::write(
+        &instrument,
+        r#"{"code":"OPERATING-CLOSE","name":"Operating cash","kind":"BankAccount","unit":"USD","held_at":"BANK-PARTY","mirrors":"1000"}"#,
+    )
+    .unwrap();
+    let registered = run(&["instrument", "add", instrument.to_str().unwrap()]);
+
+    let principal = "macro-bank-coverage-reader";
+    let launch = [
+        "--principal",
+        principal,
+        "--grant",
+        "read",
+        "--grant",
+        "verify",
+        "--grant",
+        "reconcile",
+    ];
+    let prepare = |mcp: &mut Mcp| {
+        mcp.discover();
+        call_tool(
+            mcp,
+            "fa_macro_prepare_close",
+            json!({"period": PERIOD, "include_bank_coverage": true}),
+        )
+    };
+    let before_missing = head(&fixture.book_arg);
+    let mut mcp = Mcp::start_with(&fixture.book, &launch);
+    let (error, body, _) = prepare(&mut mcp);
+    assert!(error, "unreconciled bank must refuse: {body}");
+    assert_eq!(structured_error(&body)["exit"], 6);
+    assert!(body.contains("OPERATING-CLOSE"), "{body}");
+    assert_eq!(mcp.finish(), 0);
+    access_receipts_since(&fixture.book_arg, before_missing, principal);
+
+    let statement = fixture.dir.join("operating.mt940");
+    std::fs::write(
+        &statement,
+        ":20:OPERATING-CLOSE\n:25:OPERATING-ACCOUNT\n:28C:1\n:60F:C260301USD0,\n:62F:C260331USD0,\n",
+    )
+    .unwrap();
+    let imported = run(&[
+        "bank",
+        "import",
+        statement.to_str().unwrap(),
+        "--bank-format",
+        "mt940",
+        "--account",
+        "1000",
+    ]);
+    let manifest = imported["manifest_oid"].as_str().unwrap();
+    let reviewed = head(&fixture.book_arg).to_string();
+    let reconciled = run(&[
+        "bank",
+        "reconcile",
+        "--import",
+        manifest,
+        "--source-known-at",
+        &reviewed,
+        "--grant",
+        "privileged",
+        "--as",
+        "statement-reviewer",
+        "--yes",
+    ]);
+    let before = head(&fixture.book_arg);
+    let mut mcp = Mcp::start_with(&fixture.book, &launch);
+    let (error, body, result) = prepare(&mut mcp);
+    assert!(!error, "{body}");
+    let reply = wire(&body);
+    let steps = reply["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 6);
+    let known_at = &steps[0]["coordinate"]["known_at"];
+    assert_eq!(&steps[1]["coordinate"]["known_at"], known_at);
+    let bank = &steps[5];
+    assert_eq!(bank["step"], "close_bank_coverage");
+    assert_eq!(bank["tool"], "fa_bank_close_coverage");
+    assert_eq!(&bank["coordinate"]["known_at"], known_at);
+    assert_eq!(&bank["data"]["coverage"]["verified_at"], known_at);
+    assert_eq!(bank["data"]["manifest_oids"], json!([manifest]));
+    let covered = &bank["data"]["coverage"]["instruments"][0];
+    assert_eq!(covered["code"], "OPERATING-CLOSE");
+    assert_eq!(covered["instrument"], registered["target"]);
+    assert_eq!(
+        covered["attestation"]["vid"],
+        reconciled["reconciliation"]["attestation_vid"]
+    );
+    assert_eq!(envelope(&result)["coordinate"], steps[3]["coordinate"]);
+    assert_eq!(reply["certificates"], json!([]));
+    assert_eq!(mcp.finish(), 0);
+    assert_eq!(
+        access_receipts_since(&fixture.book_arg, before, principal)
+            .last()
+            .map(String::as_str),
+        Some("close bank-coverage")
+    );
+    let at = known_at.as_u64().unwrap().to_string();
+    assert_eq!(
+        bank["data"],
+        run(&[
+            "close",
+            "bank-coverage",
+            "--period",
+            PERIOD,
+            "--as-known-at",
+            &at
+        ])
+    );
+}
+
+#[test]
+fn prepare_close_macro_lists_fx_rate_bindings_at_the_inventory_prefix() {
+    let fixture = Fixture::with_chart(
+        r#"{"accounts":[
+        {"code":"1200","name":"EUR Receivable","type":"Asset","unit":"EUR"},
+        {"code":"1290","name":"Receivable Valuation","type":"Asset","unit":"USD"},
+        {"code":"4000","name":"EUR Revenue","type":"Revenue","unit":"EUR"},
+        {"code":"4700","name":"Unrealized Gain","type":"Revenue","unit":"USD"}
+    ]}"#,
+    );
+    let run = |args: &[&str]| {
+        let mut argv = args.to_vec();
+        argv.extend(["--book", &fixture.book_arg, "--json"]);
+        wire(&cli_data(&argv))
+    };
+    run(&[
+        "fx",
+        "routes",
+        "set",
+        "--route",
+        "1200:1290:4700",
+        "--effective-from",
+        "2026-03-01",
+        "--key",
+        "macro-fx-route",
+        "--yes",
+    ]);
+    let rate = fixture.dir.join("march-spot.json");
+    std::fs::write(
+        &rate,
+        r#"{"base_unit":"USD","quote_unit":"EUR","rate_num":"11","rate_den":"10","rounding":"HalfEven","as_of":"2026-03-05","retrieved_at_ns":1767571200000000000,"purpose":"spot_close","source":"March spot quote"}"#,
+    )
+    .unwrap();
+    let rate = run(&["fx", "rate", "add", "--from-json", rate.to_str().unwrap()]);
+    let intent = fixture.dir.join("march-foreign-receivable.json");
+    std::fs::write(
+        &intent,
+        json!({
+            "effective_date": "2026-03-05",
+            "idempotency_key": "macro-fx-receivable",
+            "legs": [
+                {"side": "debit", "account": "1200", "amount": "100.00 EUR"},
+                {"side": "credit", "account": "4000", "amount": "100.00 EUR"}
+            ],
+            "fx": {
+                "law": "SpotClose",
+                "rates": [format!("D:{}", rate["oid"].as_str().unwrap())]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    run(&[
+        "post",
+        "--intent",
+        intent.to_str().unwrap(),
+        "--evidence",
+        &fixture.evidence,
+        "--yes",
+    ]);
+
+    let prepare = |mcp: &mut Mcp| {
+        mcp.discover();
+        call_tool(
+            mcp,
+            "fa_macro_prepare_close",
+            json!({"period": PERIOD, "include_fx_rates": true}),
+        )
+    };
+    let principal = "macro-fx-reader";
+    let before_refusal = head(&fixture.book_arg);
+    let mut mcp = Mcp::start_with(
+        &fixture.book,
+        &[
+            "--principal",
+            principal,
+            "--grant",
+            "read",
+            "--grant",
+            "verify",
+        ],
+    );
+    let (error, body, _) = prepare(&mut mcp);
+    assert!(error, "missing Post must refuse FX discovery: {body}");
+    assert_eq!(structured_error(&body)["exit"], 7);
+    assert_eq!(mcp.finish(), 0);
+    access_receipts_since(&fixture.book_arg, before_refusal, principal);
+
+    let before = head(&fixture.book_arg);
+    let mut mcp = Mcp::start_with(
+        &fixture.book,
+        &[
+            "--principal",
+            principal,
+            "--grant",
+            "read",
+            "--grant",
+            "post",
+            "--grant",
+            "verify",
+        ],
+    );
+    let (error, body, result) = prepare(&mut mcp);
+    assert!(!error, "{body}");
+    let reply = wire(&body);
+    let steps = reply["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 6);
+    let known_at = &steps[0]["coordinate"]["known_at"];
+    assert_eq!(&steps[1]["coordinate"]["known_at"], known_at);
+    let fx = &steps[5];
+    assert_eq!(fx["step"], "close_fx_rates");
+    assert_eq!(fx["tool"], "fa_draft_close_fx_rates");
+    assert_eq!(&fx["coordinate"]["known_at"], known_at);
+    let data = &fx["data"];
+    assert_eq!(&data["known_at"], known_at);
+    assert_eq!(data["closing_date"], "2026-03-31");
+    assert_eq!(data["prepared"], false);
+    let scopes = data["scopes"].as_array().unwrap();
+    assert_eq!(scopes.len(), 1);
+    assert_eq!(scopes[0]["account"], "1200");
+    assert_eq!(scopes[0]["unit"], "EUR");
+    for field in ["entity", "rate_document", "source_digest", "delta", "noop"] {
+        assert_eq!(scopes[0].get(field), Some(&JsonValue::Null), "{field}");
+    }
+    assert_eq!(envelope(&result)["coordinate"], steps[3]["coordinate"]);
+    assert_eq!(reply["certificates"], json!([]));
+    assert_eq!(mcp.finish(), 0);
+    access_receipts_since(&fixture.book_arg, before, principal);
+    let at = known_at.as_u64().unwrap().to_string();
+    assert_eq!(
+        *data,
+        run(&[
+            "close",
+            "fx-rates",
+            "--period",
+            PERIOD,
+            "--as-known-at",
+            &at
+        ])
+    );
+}
+
+#[test]
 fn prepare_close_macro_discovers_due_asset_charges_at_trial_balance_snapshot() {
     let fixture = Fixture::with_chart(
         r#"{"accounts":[

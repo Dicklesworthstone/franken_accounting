@@ -130,7 +130,7 @@ pub const MACROS: &[MacroSpec] = &[
     MacroSpec {
         id: "fa.macro.prepare_close",
         name: "prepare_close",
-        summary: "Inspect the period, compute its trial balance and verify registers. With run, rehearse its remaining reviewed tasks. Without run, prepare a Scheduled close proposal and discover due asset charges. Set include_recurring to preview due recurrence and staged_draft effects at the trial balance sequence. Stage asset charges with fa_close_stage_assets and explicit evidence. Retain a run review with fa_close_dry_run and certify: true.",
+        summary: "Inspect the period, trial balance and registers. Rehearse a named run's remaining tasks or preview a Scheduled close and discover due asset charges. Optional standalone steps use the trial balance sequence. Stage charges with fa_close_stage_assets and explicit evidence. Retain a run review with fa_close_dry_run and certify: true.",
         properties: &[
             (
                 "period",
@@ -151,6 +151,16 @@ pub const MACROS: &[MacroSpec] = &[
                 "staged_draft",
                 MacroProperty::TextList,
                 "optional ordered list of distinct staged draft names to rehearse after recurring entries; requires include_recurring",
+            ),
+            (
+                "include_bank_coverage",
+                MacroProperty::Boolean,
+                "verify the complete retained bank reconciliation coverage at the period inventory sequence; requires Read and Reconcile; omit run",
+            ),
+            (
+                "include_fx_rates",
+                MacroProperty::Boolean,
+                "list the accounts and legal entities that need explicit FX Rate bindings; requires Read and Post; omit run",
             ),
         ],
         required: &["period"],

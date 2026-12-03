@@ -981,7 +981,10 @@ prefix. Use each row's account and entity IDs to supply one
 `--rate-binding <account-vid>[/<entity-vid>]=D:<oid>` per row on a second
 call. The command verifies the entire selection and returns each native source
 digest, delta and no-op status. It also runs over MCP as
-`fa_draft_close_fx_rates`.
+`fa_draft_close_fx_rates`. Set `include_fx_rates: true` on
+`fa_macro_prepare_close` without `run` to list the required bindings at its
+trial-balance sequence. Use the selected Rate documents to evaluate or stage
+those scopes.
 
 Pass the complete set of `--rate-binding` values to `fa close stage-fx` with
 the same period and recorded sequence, a batch `--key`, and an owned
@@ -1019,6 +1022,9 @@ prefix. It requires Read and Reconcile. Copy `manifest_oids` into a task's
 give `close start` the source sequence through `--as-known-at`. The run
 retains the exact selected OIDs. Discovery refuses missing, competing, or
 drifted reconciliations. The MCP tool is `fa_bank_close_coverage`.
+Set `include_bank_coverage: true` on `fa_macro_prepare_close` without `run`
+to check the same coverage at the macro's trial-balance sequence. The step
+returns the selected `manifest_oids` for the close task.
 
 Run `fa close start --run march --period FY2026-P03 --tasks close-tasks.json`
 with `--as-known-at <seq>` set to a recorded sequence after the drafts were

@@ -494,24 +494,37 @@ impl Adapter {
             "fa.macro.prepare_close" => {
                 let period = get_str("period", true)?.unwrap_or_default();
                 let run = get_str("run", false)?;
-                let include_recurring = match object.get("include_recurring") {
-                    None => false,
-                    Some(JsonValue::Bool(include)) => *include,
-                    Some(_) => {
-                        return Err(StructuredError::arguments(
-                            "`include_recurring` must be a boolean",
-                            "set include_recurring to true to request a standalone forecast",
-                        ));
-                    }
+                let get_switch = |name: &str| match object.get(name) {
+                    None => Ok(false),
+                    Some(JsonValue::Bool(include)) => Ok(*include),
+                    Some(_) => Err(StructuredError::arguments(
+                        format!("`{name}` must be a boolean"),
+                        format!("use `{name}: true` to include the step, or omit the argument"),
+                    )),
                 };
+                let include_recurring = get_switch("include_recurring")?;
+                let include_bank_coverage = get_switch("include_bank_coverage")?;
+                let include_fx_rates = get_switch("include_fx_rates")?;
                 let staged_draft = object.get("staged_draft");
-                if (include_recurring && run.is_some())
-                    || (!include_recurring && staged_draft.is_some())
-                {
+                if staged_draft.is_some() && !include_recurring {
                     return Err(StructuredError::arguments(
-                        "`staged_draft` requires `include_recurring`, which cannot be combined with `run`",
-                        "choose a standalone forecast with include_recurring or an existing run",
+                        "`staged_draft` requires `include_recurring`",
+                        "set include_recurring to preview the staged drafts in a standalone forecast",
                     ));
+                }
+                if run.is_some() {
+                    for (name, enabled) in [
+                        ("include_recurring", include_recurring),
+                        ("include_bank_coverage", include_bank_coverage),
+                        ("include_fx_rates", include_fx_rates),
+                    ] {
+                        if enabled {
+                            return Err(StructuredError::arguments(
+                                format!("`{name}` cannot be combined with `run`"),
+                                "inspect the run's declared tasks, or omit run to prepare a standalone close",
+                            ));
+                        }
+                    }
                 }
                 let draft_list: &[JsonValue] = match staged_draft {
                     None => &[],
@@ -613,6 +626,30 @@ impl Adapter {
                             period.clone(),
                         ],
                     ));
+                    if include_bank_coverage {
+                        steps.push((
+                            "close_bank_coverage",
+                            "fa_bank_close_coverage",
+                            vec![
+                                "close".into(),
+                                "bank-coverage".into(),
+                                "--period".into(),
+                                period.clone(),
+                            ],
+                        ));
+                    }
+                    if include_fx_rates {
+                        steps.push((
+                            "close_fx_rates",
+                            "fa_draft_close_fx_rates",
+                            vec![
+                                "close".into(),
+                                "fx-rates".into(),
+                                "--period".into(),
+                                period.clone(),
+                            ],
+                        ));
+                    }
                     if include_recurring {
                         let mut argv = vec![
                             "close".into(),
@@ -745,31 +782,34 @@ impl Adapter {
         let certifies_period = spec.id == "fa.macro.certify_period_reports";
         let standalone_close = spec.id == "fa.macro.prepare_close" && object.get("run").is_none();
         let mut report_known_at: Option<u64> = None;
+        let mut close_inventory_at: Option<u64> = None;
 
         for (step_name, tool_wire, mut raw_argv) in raw_steps {
             let report_step = certifies_period && step_name != "verify_accumulator";
             if report_step && let Some(known_at) = report_known_at {
                 raw_argv.extend(["--as-known-at".into(), known_at.to_string()]);
             }
-            if standalone_close
-                && matches!(
-                    step_name,
-                    "trial_balance" | "close_asset_charges" | "close_recurring_rehearsal"
-                )
+            let close_detail = matches!(
+                step_name,
+                "close_asset_charges"
+                    | "close_bank_coverage"
+                    | "close_fx_rates"
+                    | "close_recurring_rehearsal"
+            );
+            let pinned_close_at = if standalone_close
+                && (step_name == "trial_balance" || close_detail)
             {
-                let period_list = step_records.first().ok_or_else(|| {
-                    StructuredError::foundation("the close preparation has no period inventory")
+                let known_at = close_inventory_at.ok_or_else(|| {
+                    StructuredError::foundation("the period inventory has no recorded frontier")
                 })?;
-                let known_at = period_list["coordinate"]["known_at"]
-                    .as_u64()
-                    .ok_or_else(|| {
-                        StructuredError::foundation("the period inventory has no recorded frontier")
-                    })?;
                 if step_name == "close_asset_charges" {
                     let period = object["period"].as_str();
-                    let periods = period_list["data"]["periods"].as_array().ok_or_else(|| {
-                        StructuredError::foundation("the period inventory has no period rows")
-                    })?;
+                    let periods = step_records
+                        .first()
+                        .and_then(|inventory| inventory["data"]["periods"].as_array())
+                        .ok_or_else(|| {
+                            StructuredError::foundation("the period inventory has no period rows")
+                        })?;
                     let kind = periods
                         .iter()
                         .find(|row| row["code"].as_str() == period)
@@ -783,10 +823,13 @@ impl Adapter {
                         continue;
                     }
                 }
-                // The inventory fixes calendar membership before either fold.
+                // The inventory fixes calendar membership and the source prefix.
                 // Bound receipt or intervening commits cannot move the basis.
                 raw_argv.extend(["--as-known-at".into(), known_at.to_string()]);
-            }
+                Some(known_at)
+            } else {
+                None
+            };
             let mut argv = raw_argv.clone();
             argv.push("--json".into());
             let inv = Invocation { argv, stdin: None };
@@ -817,6 +860,23 @@ impl Adapter {
                     "the dispatcher exited 0 without a robot line",
                 ));
             };
+            if standalone_close && step_name == "period_list" {
+                close_inventory_at =
+                    match last.line.get("coordinate").and_then(|c| c.get("known_at")) {
+                        Some(Json::Int(value)) => u64::try_from(*value).ok(),
+                        _ => None,
+                    };
+            }
+            if let Some(known_at) = pinned_close_at {
+                let expected = Json::Int(i128::from(known_at));
+                if reply.lines.iter().any(|line| {
+                    line.line.get("coordinate").and_then(|c| c.get("known_at")) != Some(&expected)
+                }) {
+                    return Err(StructuredError::foundation(format!(
+                        "the close preparation step `{step_name}` did not report inventory sequence {known_at}"
+                    )));
+                }
+            }
             if report_step {
                 // Retaining a certificate and recording the next access receipt
                 // both advance HEAD. A real posting may also interleave between
@@ -874,13 +934,7 @@ impl Adapter {
             // The accumulator check intentionally verifies current history.
             // Keep its coordinate in the step record without relabelling the
             // historical financial reports with that later frontier.
-            if !step_coordinate.is_null()
-                && (!certifies_period || report_step)
-                && !matches!(
-                    step_name,
-                    "close_asset_charges" | "close_recurring_rehearsal"
-                )
-            {
+            if !step_coordinate.is_null() && (!certifies_period || report_step) && !close_detail {
                 last_coordinate = step_coordinate.clone();
             }
             let step_cert = last
@@ -2290,6 +2344,14 @@ mod tests {
             schema["properties"]["include_recurring"]["type"],
             json!("boolean")
         );
+        assert_eq!(
+            schema["properties"]["include_bank_coverage"]["type"],
+            json!("boolean")
+        );
+        assert_eq!(
+            schema["properties"]["include_fx_rates"]["type"],
+            json!("boolean")
+        );
         assert_eq!(schema["properties"]["staged_draft"]["type"], json!("array"));
         assert_eq!(
             schema["properties"]["staged_draft"]["items"]["type"],
@@ -2319,6 +2381,12 @@ mod tests {
             json!({"include_recurring": true, "staged_draft": [true]}),
             json!({"include_recurring": true, "staged_draft": [" fees"]}),
             json!({"include_recurring": true, "staged_draft": ["fees", "fees"]}),
+            json!({"include_bank_coverage": "true"}),
+            json!({"include_bank_coverage": null}),
+            json!({"include_bank_coverage": true, "run": "march-close"}),
+            json!({"include_fx_rates": "true"}),
+            json!({"include_fx_rates": null}),
+            json!({"include_fx_rates": true, "run": "march-close"}),
         ] {
             arguments["period"] = json!("FY2026-P03");
             let error = adapter
