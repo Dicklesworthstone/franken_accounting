@@ -1581,3 +1581,88 @@ fn pre_stamp_certify_and_scoped_tb_gates_refuse_without_access_or_head_leak() {
         );
     }
 }
+
+#[test]
+fn verify_close_commits_access_before_observation_and_refuses_future_prefix() {
+    let f = Fixture::new(true);
+    f.post("open-revenue", "1000", "4000", "250.00");
+    let token_path = f.dir.join("close-verifier.token");
+    let token_str = token_path.to_str().unwrap().to_string();
+    ok(
+        &f.book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "close-verifier",
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--op",
+            "verify",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+            "--grant",
+            "verify",
+            "--out",
+            &token_str,
+        ],
+    );
+
+    // Explicit head + 1 refuses before committing an AccessEvent rather than
+    // accepting the AccessEvent's own sequence.
+    let before_future = head(&f.book);
+    let future_seq = (before_future + 1).to_string();
+    let (code, denied_future) = run(
+        &f.book,
+        &[
+            "--token",
+            &token_str,
+            "verify",
+            "close",
+            "FY2026",
+            "--as-known-at",
+            &future_seq,
+        ],
+    );
+    assert_eq!(code, 2, "{}", denied_future.render());
+    assert!(
+        text(&denied_future, "message").contains("outside this book's recorded history"),
+        "{}",
+        denied_future.render()
+    );
+    assert!(
+        matches!(denied_future.get("coordinate"), None | Some(Json::Null)),
+        "{}",
+        denied_future.render()
+    );
+    assert!(
+        matches!(denied_future.get("book"), None | Some(Json::Null)),
+        "{}",
+        denied_future.render()
+    );
+    assert_eq!(head(&f.book), before_future);
+
+    // An admitted verify close that returns exit 8 (unclosed nominal balances)
+    // must still have committed its AccessEvent before observing balances.
+    let (code, unclosed) = run(
+        &f.book,
+        &["--token", &token_str, "verify", "close", "FY2026"],
+    );
+    assert_eq!(code, 8, "{}", unclosed.render());
+    assert_eq!(head(&f.book), before_future + 1);
+    let log = ok(
+        &f.book,
+        &["access", "log", "--since", &before_future.to_string()],
+    );
+    assert_eq!(integer(&log, "count"), 1, "{}", log.render());
+    assert_eq!(
+        integer(unclosed.get("coordinate").unwrap(), "known_at"),
+        before_future + 1,
+        "{}",
+        unclosed.render()
+    );
+}

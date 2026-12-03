@@ -1113,3 +1113,172 @@ fn a_pinned_reader_can_read_its_historical_access_prefix_but_not_head() {
         assert_eq!(f.head(), before);
     }
 }
+
+#[test]
+fn export_and_verify_export_commit_access_before_observation_and_preserve_time_evidence() {
+    use asupersync::Budget;
+    use asupersync::runtime::RuntimeBuilder;
+
+    const LOWER_NS: u64 = 1_773_576_000_000_000_000;
+    const UPPER_NS: u64 = 1_773_576_010_000_000_000;
+    const INSTANT: &str = "2026-03-15T12:00:05Z";
+
+    let f = Fixture::new();
+    let book_dir = f.dir.join("book");
+    let (lower_seq, upper_seq) = {
+        let keys = fa::BookKeys::load(&book_dir.join("book.keys")).unwrap();
+        let mut book = fa::Book::open_dir(&book_dir, keys, fa::Entropy::deterministic(77)).unwrap();
+        let runtime = RuntimeBuilder::new().build().unwrap();
+        let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+        let witness =
+            fa::Capability::embedded(fa_model::principal_vid("export-time-witness"), &["witness"])
+                .unwrap();
+        let lower = runtime
+            .block_on(book.record_tick(&cx, LOWER_NS, true, &witness))
+            .unwrap()
+            .unwrap();
+        let upper = runtime
+            .block_on(book.record_tick(&cx, UPPER_NS, true, &witness))
+            .unwrap()
+            .unwrap();
+        (
+            i128::from(lower.recorded_at.0),
+            i128::from(upper.recorded_at.0),
+        )
+    };
+
+    // 1. Instant --as-known-at on `fa export` must preserve `coordinate.time_evidence`.
+    let instant_export = f.ok(&[
+        "export",
+        "ndjson",
+        "--period",
+        "FY2026-P03",
+        "--as-known-at",
+        INSTANT,
+    ]);
+    let coord = instant_export.get("coordinate").unwrap();
+    assert_eq!(number(coord, "known_at"), lower_seq);
+    let time = coord.get("time_evidence").unwrap();
+    assert_eq!(
+        time.get("lower").and_then(|t| t.get("recorded_at")),
+        Some(&Json::Int(lower_seq)),
+        "{}",
+        instant_export.render()
+    );
+    assert_eq!(
+        time.get("upper").and_then(|t| t.get("recorded_at")),
+        Some(&Json::Int(upper_seq)),
+        "{}",
+        instant_export.render()
+    );
+
+    // Export a valid file at the current prefix and build a tampered copy.
+    let exported = f.ok(&[
+        "export",
+        "ndjson",
+        "--period",
+        "FY2026-P03",
+        "--out",
+        "good.ndjson",
+    ]);
+    let exported_seq = number(data(&exported), "known_at");
+    let raw = std::fs::read_to_string(f.dir.join("good.ndjson")).unwrap();
+    let tampered = raw.replace("5.00", "6.00");
+    assert_ne!(tampered, raw);
+    std::fs::write(f.dir.join("tampered.ndjson"), tampered).unwrap();
+
+    // Issue pinned (historical) and unrestricted tokens, then advance HEAD beyond pin.
+    let pin = f.head();
+    let pin_str = pin.to_string();
+    f.ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "pinned-exporter",
+        "--profile",
+        "human",
+        "--op",
+        "read",
+        "--op",
+        "produce",
+        "--known-at-most",
+        &pin_str,
+        "--out",
+        "pinned-export.token",
+        "--grant",
+        "issue_capability",
+        "--grant",
+        "read",
+        "--grant",
+        "produce",
+    ]);
+    let (exporter, _) = f.issue("open-exporter", &["read", "produce", "verify"]);
+    assert!(f.head() > pin);
+
+    // 2. Explicit head + 1 refuses before committing an AccessEvent.
+    let before_future = f.head();
+    let future_seq = (before_future + 1).to_string();
+    let (exit, denied_future) = f.run(&[
+        "--token",
+        &exporter,
+        "export",
+        "ndjson",
+        "--period",
+        "FY2026-P03",
+        "--as-known-at",
+        &future_seq,
+    ]);
+    assert_eq!(exit, 2, "{}", denied_future.render());
+    assert!(
+        text(data(&denied_future), "message").contains("beyond book head"),
+        "{}",
+        denied_future.render()
+    );
+    assert_eq!(denied_future.get("coordinate"), Some(&Json::Null));
+    assert_eq!(denied_future.get("book"), Some(&Json::Null));
+    assert_eq!(f.head(), before_future);
+
+    // 3. A pinned historical export error after admission records AccessEvent
+    //    and keeps the pinned coordinate rather than leaking HEAD.
+    let before_pinned_err = f.head();
+    let (exit, pinned_err) = f.run(&[
+        "--token",
+        "pinned-export.token",
+        "export",
+        "ads",
+        "--account",
+        "NO_SUCH_ACCT",
+        "--period",
+        "FY2026-P03",
+        "--as-known-at",
+        &pin_str,
+    ]);
+    assert_eq!(exit, 2, "{}", pinned_err.render());
+    assert_eq!(f.head(), before_pinned_err + 1);
+    assert_eq!(
+        number(pinned_err.get("coordinate").unwrap(), "known_at"),
+        pin,
+        "{}",
+        pinned_err.render()
+    );
+
+    // 4. `verify export` on a tampered file commits its AccessEvent before
+    //    observing the journal and stamps the claimed prefix, never a later HEAD.
+    let before_verify = f.head();
+    let (exit, failed_verify) = f.run(&[
+        "--token",
+        &exporter,
+        "verify",
+        "export",
+        "ndjson",
+        "tampered.ndjson",
+    ]);
+    assert_eq!(exit, 8, "{}", failed_verify.render());
+    assert_eq!(f.head(), before_verify + 1);
+    assert_eq!(
+        number(failed_verify.get("coordinate").unwrap(), "known_at"),
+        exported_seq,
+        "{}",
+        failed_verify.render()
+    );
+}

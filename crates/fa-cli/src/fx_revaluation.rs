@@ -396,21 +396,29 @@ pub(crate) fn show_routes(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let effective = day(args, "--as-of")?;
     let capability = ctx.capability(args, &["read"])?;
     require_ops(&capability, &[Op::Read])?;
-    let mut selected = None;
+    let mut admitted_at = None;
     let out = &ctx.out;
-    ctx.books.open_admitted(args, |book| {
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         admit_read(book, &capability)?;
         let (requested_at, _) = known_at_read_flag(args, book, out, &capability)?;
         let at = book
             .read_scope(capability.holder(), &capability)??
             .admit_whole_book(requested_at)??;
-        let routes = book.fx_revaluation_routes_at(effective, Some(at), &capability)??;
-        let accounts = book.accounts_at(at, &capability)??;
-        selected = Some((at, routes, accounts));
+        if requested_at.is_some() && at > book.head()? {
+            return Err(Fail::Refusal(fa_journal::Refusal::new(
+                fa_journal::refusal::code::STRUCTURE,
+                fa_journal::exit::USAGE,
+                "FX route history cannot select a future recorded sequence",
+                "plan §7.1 (recorded prefixes)",
+                "select HEAD or an existing recorded sequence",
+            )));
+        }
+        admitted_at = Some(at);
         Ok(())
     })?;
-    let (at, routes, accounts) =
-        selected.ok_or_else(|| Fail::Internal("FX route history is missing".into()))?;
+    let at = admitted_at.ok_or_else(|| Fail::Internal("FX route history is missing".into()))?;
+    let routes = book.fx_revaluation_routes_at(effective, Some(at), &capability)??;
+    let accounts = book.accounts_at(at, &capability)??;
     let accounts: BTreeMap<_, _> = accounts
         .into_iter()
         .map(|row| (row.vid, row.code))
@@ -451,7 +459,7 @@ pub(crate) fn show_routes(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     } else {
         human.push("No FX routes were effective at this recorded prefix.".into());
     }
-    ctx.out.known_at(at);
+    ctx.out.at_prefix(&book, at);
     ctx.out.effective(format!("as-of:{effective}"));
     ctx.out.event(
         "fx_routes",

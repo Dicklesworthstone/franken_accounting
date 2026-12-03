@@ -1941,6 +1941,10 @@ fn current_read_authority_precedes_rate_and_review_file_access_even_for_historic
         route_pin
     );
     assert_eq!(
+        integer(historical.get("coordinate").unwrap(), "known_at").to_string(),
+        route_pin
+    );
+    assert_eq!(
         text(data(&historical), "digest"),
         text(data(&f.routes), "digest")
     );
@@ -1960,6 +1964,7 @@ fn current_read_authority_precedes_rate_and_review_file_access_even_for_historic
         route_codes,
         BTreeMap::from([("1200", ("1290", "4700")), ("2200", ("2290", "6700"))])
     );
+    let before_denied = head(&f.book);
     let (status, denied) = run(
         &f.book,
         &[
@@ -1975,11 +1980,74 @@ fn current_read_authority_precedes_rate_and_review_file_access_even_for_historic
     );
     assert_eq!(status, 7, "{}", denied.render());
     assert!(text(data(&denied), "message").contains("known_at"));
+    assert!(
+        matches!(denied.get("coordinate"), None | Some(Json::Null)),
+        "{}",
+        denied.render()
+    );
+    assert!(
+        matches!(denied.get("book"), None | Some(Json::Null)),
+        "{}",
+        denied.render()
+    );
+    assert_eq!(head(&f.book), before_denied);
     assert_eq!(
         head(&f.book),
         before + access_events_since(&f.book, before),
         "only the token session's AccessEvents were written"
     );
+
+    // An explicit future sequence (head + 1) must refuse before AccessEvent
+    // advances HEAD to that sequence.
+    let open_reader = f.path("open-route-reader.token");
+    ok(
+        &f.book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "fx-open-route-reader",
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+            "--out",
+            &open_reader,
+        ],
+    );
+    let before_future = head(&f.book);
+    let future_seq = (before_future + 1).to_string();
+    let (status, denied_future) = run(
+        &f.book,
+        &[
+            "--token",
+            &open_reader,
+            "fx",
+            "routes",
+            "show",
+            "--as-of",
+            "2026-01-31",
+            "--as-known-at",
+            &future_seq,
+        ],
+        None,
+    );
+    assert_eq!(status, 2, "{}", denied_future.render());
+    assert!(
+        text(data(&denied_future), "message").contains("cannot select a future recorded sequence"),
+        "{}",
+        denied_future.render()
+    );
+    assert!(
+        matches!(denied_future.get("coordinate"), None | Some(Json::Null)),
+        "{}",
+        denied_future.render()
+    );
+    assert_eq!(head(&f.book), before_future);
 }
 
 #[test]

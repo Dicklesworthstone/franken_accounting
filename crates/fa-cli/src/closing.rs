@@ -956,14 +956,24 @@ pub(crate) fn verify_close(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     )?;
     let requested_at = known_at(args)?;
     let capability = ctx.capability(args, &["read", "verify"])?;
-    let mut verification = None;
-    let book = ctx.books.open_admitted(args, |book| {
-        verification = Some(book.verify_year_end_close(year, requested_at, &capability)??);
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        let at = book
+            .read_scope(capability.holder(), &capability)??
+            .admit_whole_book(requested_at)??;
+        let head = book.head()?;
+        if requested_at.is_some() && (at.0 == 0 || at > head) {
+            return Err(Fail::Refusal(fa_journal::Refusal::new(
+                fa_journal::refusal::code::STRUCTURE,
+                fa_journal::exit::USAGE,
+                "closing verification selects a prefix outside this book's recorded history",
+                "plan §7.1 / §7.5 (closing verification uses one retained prefix)",
+                format!("select a recorded sequence from 1 through {}", head.0),
+            )));
+        }
         Ok(())
     })?;
-    let verification =
-        verification.ok_or_else(|| Fail::Internal("close verification is missing".into()))?;
-    ctx.out.known_at(verification.known_at);
+    let verification = book.verify_year_end_close(year, requested_at, &capability)??;
+    ctx.out.at_prefix(&book, verification.known_at);
     ctx.out.effective(format!("fiscal-year:{year}"));
     let fields = vec![
         ("fiscal_year", Json::Int(i128::from(year))),

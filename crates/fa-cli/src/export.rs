@@ -33,6 +33,19 @@ fn proof_files(format: &str) -> (&'static str, &'static str) {
     }
 }
 
+fn reject_future_known_at(book: &fa::Book, seq: fgdb_types::CommitSeq) -> Result<(), Fail> {
+    let head = book.head()?;
+    if seq > head {
+        return Err(Fail::Book(fa::BookError::Registers(
+            fa_registers::RegisterError::InvalidSelection(format!(
+                "known-at sequence {} is beyond book head {}",
+                seq.0, head.0
+            )),
+        )));
+    }
+    Ok(())
+}
+
 /// One output file of an export: its name in the package and its bytes.
 struct ExportFile {
     name: &'static str,
@@ -147,7 +160,7 @@ pub(crate) fn export_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut proved = None;
     let mut requested = None;
     let out = &ctx.out;
-    let mut book = ctx.books.open_admitted(args, |book| {
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         let known_at = if with_proofs {
             match capability.known_at_pin() {
                 Some(pin) => Some(pin.min(book.head()?)),
@@ -156,14 +169,18 @@ pub(crate) fn export_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         } else {
             known_at_read_flag(args, book, out, &capability)?.0
         };
-        book.read_scope(capability.holder(), &capability)??
+        let seq = book
+            .read_scope(capability.holder(), &capability)??
             .admit_report(&selection.clone().into(), known_at)??;
+        if known_at.is_some() {
+            reject_future_known_at(book, seq)?;
+        }
         requested = Some(known_at);
         Ok(())
     })?;
     let requested = requested.flatten();
     if let Some(seq) = requested {
-        ctx.out.known_at(seq);
+        ctx.out.at_prefix(&book, seq);
     }
     // open_admitted commits the access receipt after admission. Only now may
     // an export observe its journal or construct proof bytes; HEAD resolves
@@ -216,7 +233,7 @@ pub(crate) fn export_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 .into());
             };
             let through = produced.checkpoint.checkpoint.body.statement.through_seq;
-            ctx.out.known_at(through);
+            ctx.out.at_prefix(&book, through);
             proved = Some((produced, hex(&book.checkpoint_public_key())));
             Some(through)
         } else {
@@ -384,7 +401,7 @@ pub(crate) fn export_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let out = &ctx.out;
     let coordinate = &journal.coordinate;
-    out.known_at(fgdb_types::CommitSeq(coordinate.known_at_seq));
+    out.at_prefix(&book, fgdb_types::CommitSeq(coordinate.known_at_seq));
     out.effective(format!("as-of:{}", coordinate.effective_through.render()));
     let listed = files_json(&files, output.is_none());
     if format == "saft" {
@@ -694,14 +711,18 @@ fn export_part370_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let who = capability.holder();
     let mut known_at = None;
     let out = &ctx.out;
-    let book = ctx.books.open_admitted(args, |book| {
+    let book = ctx.books.open_admitted_unstamped(args, |book| {
         crate::rea::admit_read(book, who, &capability)?;
-        known_at = Some(known_at_read_flag(args, book, out, &capability)?.0);
+        let at = known_at_read_flag(args, book, out, &capability)?.0;
+        if let Some(seq) = at {
+            reject_future_known_at(book, seq)?;
+        }
+        known_at = Some(at);
         Ok(())
     })?;
     let known_at = known_at.flatten();
     if let Some(seq) = known_at {
-        ctx.out.known_at(seq);
+        ctx.out.at_prefix(&book, seq);
     }
     let bank = book.part370_book(as_of, known_at, &capability)??;
     let (bundle, files, owners) = part370_package(&bank)?;
@@ -741,7 +762,7 @@ fn export_part370_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
     }
     let out = &ctx.out;
-    out.known_at(fgdb_types::CommitSeq(coordinate.known_at_seq));
+    out.at_prefix(&book, fgdb_types::CommitSeq(coordinate.known_at_seq));
     out.effective(format!("as-of:{}", bundle.effective_date.render()));
     out.event(
         "part370_exported",
@@ -970,67 +991,82 @@ fn export_warehouse_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         None
     };
 
-    let mut prepared: Option<(Vec<u8>, [u8; 32], fa_formats::FormatJournal)> = None;
-    let _book = ctx.books.open_admitted(args, |book| {
-        let principal = capability.holder();
-        if let Some(report_path) = report_arg {
+    let principal = capability.holder();
+    let mut requested = None;
+    let out = &ctx.out;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        if report_arg.is_some() {
             let _ = book.read_scope(principal, &capability)??;
-            let cert_bytes = crate::notary::read_certificate_bytes(
-                book,
-                &ctx.files,
-                report_path,
-                principal,
-                &capability,
-            )?;
-            let artifact = replay_warehouse_report(book, &capability, &cert_bytes)?;
-            let seq = artifact.known_at();
-            let through = book
-                .periods()?
-                .into_iter()
-                .filter(|p| p.created_at <= seq)
-                .map(|p| DateDay(p.end.0 - 1))
-                .max()
-                .or_else(|| book.spec().ok().and_then(|s| s.opening_date))
-                .unwrap_or(DateDay(0));
-            let _ = book
-                .read_scope(principal, &capability)??
-                .admit_report(&fa::TrialBalanceSelection::AsOf(through).into(), Some(seq))??;
-            let journal = book.format_journal(&capability, through, Some(seq))??;
-            prepared = Some((cert_bytes, *artifact.digest(), journal));
         } else if let Some(selection) = &selection {
             let scope = book.read_scope(principal, &capability)??;
-            let known_at = known_at_read_flag(args, book, &ctx.out, &capability)?.0;
+            let known_at = known_at_read_flag(args, book, out, &capability)?.0;
             let seq = scope.admit_report(&selection.clone().into(), known_at)??;
-            let through = match selection {
-                fa::TrialBalanceSelection::Periods(periods) => {
-                    let code = &periods[0];
-                    let period = scope.period_at(code, Some(seq))??.ok_or_else(|| {
-                        usage(
-                            format!("no period `{code}` in this book at {}", seq.0),
-                            "select a period recorded at the requested known-at sequence",
-                        )
-                    })?;
-                    DateDay(period.end.0 - 1)
-                }
-                fa::TrialBalanceSelection::AsOf(day) => *day,
-                fa::TrialBalanceSelection::Activity(_) => {
-                    return Err(Fail::Internal(
-                        "an export cannot select period activity".into(),
-                    ));
-                }
-            };
-            let journal = book.format_journal(&capability, through, Some(seq))??;
-            let stream = fa_formats::csv_gl::write_ndjson_gl_stream(&journal)
-                .map_err(|e| Fail::Internal(format!("warehouse ndjson writer: {e}")))?;
-            let cert_digest = journal.coordinate.certificate_digest;
-            prepared = Some((stream.into_bytes(), cert_digest, journal));
+            if known_at.is_some() {
+                reject_future_known_at(book, seq)?;
+            }
+            requested = Some(known_at);
         }
         Ok(())
     })?;
-    let (report_bytes, cert_digest, journal) =
-        prepared.ok_or_else(|| Fail::Internal("warehouse export selection is missing".into()))?;
-    ctx.out
-        .known_at(fgdb_types::CommitSeq(journal.coordinate.known_at_seq));
+    let (report_bytes, cert_digest, journal) = if let Some(report_path) = report_arg {
+        let cert_bytes = crate::notary::read_certificate_bytes(
+            &book,
+            &ctx.files,
+            report_path,
+            principal,
+            &capability,
+        )?;
+        let artifact = replay_warehouse_report(&mut book, &capability, &cert_bytes)?;
+        let seq = artifact.known_at();
+        let through = book
+            .periods()?
+            .into_iter()
+            .filter(|p| p.created_at <= seq)
+            .map(|p| DateDay(p.end.0 - 1))
+            .max()
+            .or_else(|| book.spec().ok().and_then(|s| s.opening_date))
+            .unwrap_or(DateDay(0));
+        let _ = book
+            .read_scope(principal, &capability)??
+            .admit_report(&fa::TrialBalanceSelection::AsOf(through).into(), Some(seq))??;
+        let journal = book.format_journal(&capability, through, Some(seq))??;
+        (cert_bytes, *artifact.digest(), journal)
+    } else if let Some(selection) = &selection {
+        let requested_at = requested.flatten();
+        let scope = book.read_scope(principal, &capability)??;
+        let seq = scope.admit_report(&selection.clone().into(), requested_at)??;
+        let through = match selection {
+            fa::TrialBalanceSelection::Periods(periods) => {
+                let code = &periods[0];
+                let period = scope.period_at(code, Some(seq))??.ok_or_else(|| {
+                    usage(
+                        format!("no period `{code}` in this book at {}", seq.0),
+                        "select a period recorded at the requested known-at sequence",
+                    )
+                })?;
+                DateDay(period.end.0 - 1)
+            }
+            fa::TrialBalanceSelection::AsOf(day) => *day,
+            fa::TrialBalanceSelection::Activity(_) => {
+                return Err(Fail::Internal(
+                    "an export cannot select period activity".into(),
+                ));
+            }
+        };
+        let journal = book.format_journal(&capability, through, Some(seq))??;
+        let stream = fa_formats::csv_gl::write_ndjson_gl_stream(&journal)
+            .map_err(|e| Fail::Internal(format!("warehouse ndjson writer: {e}")))?;
+        let cert_digest = journal.coordinate.certificate_digest;
+        (stream.into_bytes(), cert_digest, journal)
+    } else {
+        return Err(Fail::Internal(
+            "warehouse export selection is missing".into(),
+        ));
+    };
+    ctx.out.at_prefix(
+        &book,
+        fgdb_types::CommitSeq(journal.coordinate.known_at_seq),
+    );
     let receipt = fa_formats::fwc::invoke_fwc_warehouse_export(
         std::path::Path::new("fwc"),
         connector,
@@ -1072,7 +1108,7 @@ fn export_warehouse_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )?;
     }
     let out = &ctx.out;
-    out.known_at(fgdb_types::CommitSeq(coordinate.known_at_seq));
+    out.at_prefix(&book, fgdb_types::CommitSeq(coordinate.known_at_seq));
     let listed = files_json(&files, output.is_none());
     out.event(
         "journal_exported",
@@ -1290,20 +1326,25 @@ pub(crate) fn verify_export(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             (ndjson_coordinate(first).map_err(&failed)?, "framing")
         }
     };
-    let mut selected = None;
-    let book = ctx.books.open_admitted(args, |book| {
+    let mut admitted_seq = None;
+    let book = ctx.books.open_admitted_unstamped(args, |book| {
         let scope = book.read_scope(capability.holder(), &capability)??;
         let selection = fa::TrialBalanceSelection::AsOf(claimed.effective_through);
         let seq = scope.admit_report(
             &selection.into(),
             Some(fgdb_types::CommitSeq(claimed.known_at)),
         )??;
-        selected =
-            Some(book.format_journal(&capability, claimed.effective_through, Some(seq))??);
+        reject_future_known_at(book, seq)?;
+        admitted_seq = Some(seq);
         Ok(())
     })?;
-    let journal =
-        selected.ok_or_else(|| Fail::Internal("verify export selection is missing".into()))?;
+    let seq =
+        admitted_seq.ok_or_else(|| Fail::Internal("verify export selection is missing".into()))?;
+    let journal = book.format_journal(&capability, claimed.effective_through, Some(seq))??;
+    ctx.out.at_prefix(
+        &book,
+        fgdb_types::CommitSeq(journal.coordinate.known_at_seq),
+    );
     let coordinate = &journal.coordinate;
     let book_digest = hex(&coordinate.certificate_digest);
     if let Some(claimed_digest) = &claimed.certificate_digest
@@ -1373,8 +1414,7 @@ pub(crate) fn verify_export(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
         .refold_digest()
         .map_err(|e| Fail::Internal(format!("refold digest: {e}")))?;
     let out = &ctx.out;
-    out.at_book(&book)?;
-    out.known_at(fgdb_types::CommitSeq(coordinate.known_at_seq));
+    out.at_prefix(&book, fgdb_types::CommitSeq(coordinate.known_at_seq));
     out.effective(format!("as-of:{}", coordinate.effective_through.render()));
     if format == "saft" {
         out.warn(SAFT_PROFILE);
@@ -1695,28 +1735,33 @@ fn verify_warehouse_export(ctx: &mut Ctx<'_>, args: &Args, path: &str) -> Result
     .map_err(|e| failed(format!("warehouse receipt effective_through: {e}")))?;
     let known_at =
         known_at_raw.ok_or_else(|| failed("warehouse receipt has no known_at_seq".into()))?;
-    let mut selected = None;
-    let book = ctx.books.open_admitted(args, |book| {
+    let mut admitted_seq = None;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         let scope = book.read_scope(capability.holder(), &capability)??;
         let selection = fa::TrialBalanceSelection::AsOf(effective_through);
         let seq =
             scope.admit_report(&selection.into(), Some(fgdb_types::CommitSeq(known_at)))??;
-        let journal = book.format_journal(&capability, effective_through, Some(seq))??;
-        if receipt.report_certificate_digest != journal.coordinate.certificate_digest {
-            let cert_bytes = book
-                .read_report_artifact(
-                    capability.holder(),
-                    &capability,
-                    &receipt.report_certificate_digest,
-                )??
-                .canonical_bytes()?;
-            replay_warehouse_report(book, &capability, &cert_bytes)?;
-        }
-        selected = Some(journal);
+        reject_future_known_at(book, seq)?;
+        admitted_seq = Some(seq);
         Ok(())
     })?;
-    let journal = selected
+    let seq = admitted_seq
         .ok_or_else(|| Fail::Internal("verify warehouse export selection is missing".into()))?;
+    let journal = book.format_journal(&capability, effective_through, Some(seq))??;
+    if receipt.report_certificate_digest != journal.coordinate.certificate_digest {
+        let cert_bytes = book
+            .read_report_artifact(
+                capability.holder(),
+                &capability,
+                &receipt.report_certificate_digest,
+            )??
+            .canonical_bytes()?;
+        replay_warehouse_report(&mut book, &capability, &cert_bytes)?;
+    }
+    ctx.out.at_prefix(
+        &book,
+        fgdb_types::CommitSeq(journal.coordinate.known_at_seq),
+    );
     let expected = render_warehouse_receipt_file(
         &receipt,
         &canonical_bytes,
@@ -1738,8 +1783,7 @@ fn verify_warehouse_export(ctx: &mut Ctx<'_>, args: &Args, path: &str) -> Result
         .map_err(|e| Fail::Internal(format!("refold digest: {e}")))?;
     let coordinate = &journal.coordinate;
     let out = &ctx.out;
-    out.at_book(&book)?;
-    out.known_at(fgdb_types::CommitSeq(coordinate.known_at_seq));
+    out.at_prefix(&book, fgdb_types::CommitSeq(coordinate.known_at_seq));
     out.event(
         "export_verified",
         vec![
