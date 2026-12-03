@@ -122,17 +122,25 @@ fn close_tick(book: &mut Book, date: &str) {
 }
 
 fn recurring_lease(fixture: &mut Fixture, name: &str) {
-    let authority = cap(ADMIN, &["read", "post"]);
+    create_recurring_lease(
+        fixture,
+        name,
+        &cap(ADMIN, &["read", "post"]),
+        DateDay::parse("2026-02-15").unwrap(),
+    );
+}
+
+fn create_recurring_lease(fixture: &mut Fixture, name: &str, authority: &Capability, end: DateDay) {
     let spec = fa::RecurringSpec {
         name: name.into(),
         template: fixture.expense(day(), ADMIN, 100, b"reviewed-lease-template"),
         every_months: 1,
         month_end: MonthEndPolicy::ClampToMonthEnd,
-        end: Some(DateDay::parse("2026-02-15").unwrap()),
+        end: Some(end),
     };
     let plan = fixture
         .book
-        .plan_recurring(&authority, spec)
+        .plan_recurring(authority, spec)
         .unwrap()
         .unwrap();
     let approved = fixture
@@ -143,7 +151,7 @@ fn recurring_lease(fixture: &mut Fixture, name: &str) {
         .approval();
     fixture
         .book
-        .create_recurring(&authority, plan, vec![approved])
+        .create_recurring(authority, plan, vec![approved])
         .unwrap()
         .unwrap();
 }
@@ -165,6 +173,85 @@ fn retain_run_review(book: &mut Book) -> fa::CertifiedCloseRunRehearsal {
         .unwrap()
         .unwrap();
     review
+}
+
+#[test]
+fn close_run_replays_recurring_batch_at_one_capability_basis() {
+    let mut f = Fixture::with_time_zone(None, Some(TimeZonePolicy::Utc));
+    for month in 2..=8 {
+        open_month(&mut f.book, &format!("FY2026-P{month:02}"));
+    }
+    let period = "FY2026-P08";
+    let expiry = CommitSeq(f.book.head().unwrap().0 + 8);
+    let planner = cap(ADMIN, &["read", "post"]).expiring_at(expiry);
+    create_recurring_lease(
+        &mut f,
+        "lease",
+        &planner,
+        DateDay::parse("2026-08-15").unwrap(),
+    );
+    close_tick(&mut f.book, "2026-08-31");
+    let source = f.book.head().unwrap();
+    assert!(source < expiry && CommitSeq(source.0 + 7) >= expiry);
+    let forecast = f
+        .book
+        .rehearse_recurring_close_with_drafts(&producer(), period, source, Vec::new())
+        .unwrap()
+        .unwrap();
+    assert_eq!(forecast.recurring.entries.len(), 8);
+    assert_eq!(forecast.trial_balance.known_at, CommitSeq(source.0 + 1));
+    assert_eq!(
+        forecast.trial_balance.unit_totals.get(&f.usd.0),
+        Some(&(800, 800))
+    );
+    assert_eq!(f.book.head().unwrap(), source);
+
+    f.book
+        .start_close_run(
+            executor(),
+            RUN,
+            period,
+            vec![recurring_task(source)],
+            "August lease catch-up",
+        )
+        .unwrap()
+        .unwrap();
+    let reviewed = retain_run_review(&mut f.book);
+    let [recurring] = reviewed.report.tasks.as_slice() else {
+        panic!("one recurring close task");
+    };
+    let CloseTaskRehearsalOutcome::Rehearsed {
+        batch_outcome,
+        entries,
+        ..
+    } = &recurring.outcome
+    else {
+        panic!("reviewed recurring batch");
+    };
+    assert_eq!(*entries, forecast.recurring.entries);
+    let system = recurring_executor(&f.book);
+    let before = f.book.head().unwrap();
+    assert!(before < expiry);
+    let recorded = f
+        .book
+        .execute_reviewed_close_task(
+            RUN,
+            "recurring",
+            system,
+            "August lease catch-up",
+            &reviewed.certificate,
+            None,
+            vec![],
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(recorded.receipt.effect, *batch_outcome);
+    assert_eq!(recorded.receipt.recorded_at, CommitSeq(before.0 + 1));
+    assert_eq!(f.book.head().unwrap(), recorded.receipt.recorded_at);
+    assert_eq!(
+        f.book.recurring_schedules(&producer()).unwrap().unwrap()[0].next_index,
+        8
+    );
 }
 
 #[test]
@@ -381,6 +468,40 @@ fn close_run_refuses_changed_recurring_inputs_before_publication() {
             recurring_lease(&mut f, "another-lease");
         }
         let head = f.book.head().unwrap();
+        let retry = f
+            .book
+            .start_close_run(
+                executor(),
+                RUN,
+                FEBRUARY,
+                vec![recurring_task(source)],
+                "February close",
+            )
+            .unwrap()
+            .unwrap();
+        assert!(retry.opened_at < head);
+        let stale_name = "stale-february-close";
+        let refusal = f
+            .book
+            .start_close_run(
+                executor(),
+                stale_name,
+                FEBRUARY,
+                vec![recurring_task(source)],
+                "February close",
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refusal.code, fa_journal::refusal::code::PLAN_INVALIDATED);
+        assert!(
+            f.book
+                .close_run_status(stale_name, &executor())
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(f.book.head().unwrap(), head);
+
         let system = recurring_executor(&f.book);
         let refusal = f
             .book

@@ -1096,15 +1096,35 @@ async fn open_close_run<V: Vfs + Clone>(
             "the close run's period does not exist in this book",
         )));
     }
-    for task in &body.tasks {
-        if let CloseTaskBodyAction::PostRecurring(selection) = &task.action
-            && selection.source_known_at > txn.basis()
-        {
+    let recurring_selection = body.tasks.iter().find_map(|task| match &task.action {
+        CloseTaskBodyAction::PostRecurring(selection) => Some(selection),
+        _ => None,
+    });
+    if let Some(selection) = recurring_selection {
+        if selection.source_known_at > txn.basis() {
             txn.abort();
             return Ok(Err(invalid(
                 "the recurring task selects a future recorded prefix",
             )));
         }
+        if let Err(denial) = fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None)
+        {
+            txn.abort();
+            return Ok(Err(policy::refusal(&denial)));
+        }
+        if let Err(refusal) = crate::recurring::validate_close_selection(
+            db,
+            cx,
+            book,
+            &body.period,
+            selection,
+            txn.basis(),
+        )? {
+            txn.abort();
+            return Ok(Err(refusal));
+        }
+    }
+    for task in &body.tasks {
         if let Err(refusal) = validate_draft(
             db,
             cx,
@@ -1189,7 +1209,14 @@ async fn open_close_run<V: Vfs + Clone>(
         return Ok(Ok(None));
     }
     txn.write_ordered(db, batches)?;
-    if let Err(denial) = fa_policy::current(capability, db.frontier()?) {
+    let frontier = db.frontier()?;
+    if recurring_selection.is_some()
+        && let Err(refusal) = crate::post::check_aggregate_basis(txn.basis(), frontier)
+    {
+        txn.abort();
+        return Ok(Err(refusal));
+    }
+    if let Err(denial) = fa_policy::current(capability, frontier) {
         txn.abort();
         return Ok(Err(policy::refusal(&denial)));
     }

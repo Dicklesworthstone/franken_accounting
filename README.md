@@ -949,7 +949,8 @@ snapshot. The transition proposal and register verification inspect current stat
 To preview approved recurring entries followed by staged drafts, select a
 recorded sequence that contains the draft plans. When recurring entries are
 due, that sequence must also include a corroborated clock tick covering the
-period's last day. Repeat `--staged-draft` in execution order.
+period's last day. The forecast posts the due occurrences in one scratch
+transaction before applying the drafts. Repeat `--staged-draft` in execution order.
 
 ```sh
 fa close dry-run --include-recurring --period FY2026-P03 --as-known-at "$SEQ" \
@@ -1097,9 +1098,9 @@ before publishing a task. A retention or approval commit alone is allowed;
 later contributing entries invalidate the review even when offsetting entries
 restore the same net balances.
 
-To post recurring entries as part of a durable close, use the recorded sequence
-returned by `close dry-run --include-recurring --period FY2026-P03` in a task
-such as `{"id":"recurring","post_recurring":123}` when there are due occurrences.
+To post recurring entries as part of a durable close, use the forecast's
+`source_known_at` in a task such as `{"id":"recurring","post_recurring":123}`
+when the forecast lists due occurrences.
 Make the other tasks depend on it, directly or through their prerequisites.
 The combined review binds the complete set due through period end, including
 overdue occurrences, to that prefix's approved schedules and corroborated

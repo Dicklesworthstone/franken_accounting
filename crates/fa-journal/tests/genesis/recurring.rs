@@ -254,9 +254,9 @@ fn recurring_close_rehearsal_rechecks_draft_limits_after_the_recurring_effect() 
         .unwrap();
     assert_eq!(standalone.batch.entries, vec![draft]);
 
-    let refusal = mixed_rehearsal(&mut h, at, &["limited-draft"])
-        .err()
-        .expect("the combined effect exceeds availability");
+    let Err(refusal) = mixed_rehearsal(&mut h, at, &["limited-draft"]) else {
+        panic!("the combined rehearsal must refuse the availability breach");
+    };
     assert_eq!(refusal.code, code::AVAILABILITY_LOWER);
     assert!(
         refusal
@@ -319,11 +319,13 @@ fn recurring_close_inputs_match_native_mint_and_retain_the_pre_progress_prefix()
     let (scratch, rehearse) = rehearse_close(&mut h, &april_code, head).unwrap();
     assert_eq!(rehearse.inputs, april);
     assert_eq!(rehearse.seq_map.translate(head), Some(head));
-    assert_eq!(scratch.frontier().unwrap(), CommitSeq(head.0 + 2));
+    let batch_at = CommitSeq(head.0 + 1);
+    assert_eq!(scratch.frontier().unwrap(), batch_at);
     assert_eq!(rehearse.entries.len(), 2);
     for (entry_ref, input) in rehearse.entries.iter().zip(&april.occurrences) {
         assert_eq!(entry_ref.vid, input.occurrence);
-        let (entry, _) = read_entry(&scratch, entry_ref.vid).unwrap().unwrap();
+        let (entry, recorded_at) = read_entry(&scratch, entry_ref.vid).unwrap().unwrap();
+        assert_eq!(recorded_at, batch_at);
         assert_eq!(
             entry.proposal.proposal_digest().unwrap(),
             input.proposal_digest
@@ -381,9 +383,9 @@ fn recurring_close_rehearsal_refuses_an_inadmissible_member_without_publishing_a
         rehearse_close(&mut h, &march, at).unwrap().1.entries.len(),
         1
     );
-    let refused = rehearse_close(&mut h, &april, at)
-        .err()
-        .expect("the second period is not open");
+    let Err(refused) = rehearse_close(&mut h, &april, at) else {
+        panic!("the rehearsal must refuse the second occurrence in a future period");
+    };
     assert!(
         refused
             .detail
