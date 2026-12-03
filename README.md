@@ -580,8 +580,13 @@ in the on-demand `fa.subledger` MCP cluster, with launch authority enforced.
 Use `fa subledger verify --certify` with the selected subledger and cutoff to
 retain its native reconciliation certificate.
 
-For external summary feeds, recipients can check a certified reconciliation against
-an independently retained source extract, including its batch keys, detail
+External summary feeds have two read-only checks. `fa subledger verify-feed <entry>`
+recomputes one posted feed entry from its retained, independently reviewed detail
+Workpaper. `fa subledger reconcile-feed <feed> --control <account> --as-of YYYY-MM-DD`
+compares every reviewed batch of the feed with the complete control account, and
+`--certify` retains that reconciliation. Neither shows that the source system
+delivered every batch. For that, recipients can check a certified reconciliation
+against an independently retained source extract, including its batch keys, detail
 Workpapers, row count and gross debit and credit totals. See the
 [external-feed population manifest](docs/external_feed_manifest.md).
 
