@@ -627,6 +627,187 @@ fn fully_completed_issuance_task_remains_rehearsable_after_later_monetary_activi
 }
 
 #[test]
+fn issued_statement_close_stays_current_after_controller_capability_rotation() {
+    let mut f = Fixture::new(237);
+    post(&mut f, b"statement-source", "6000", "1000", 1_000);
+    let (issuance, _, _) = issue(&mut f);
+    let original = f
+        .book
+        .verify_statement_issuance_checkpoint(PERIOD, 1, None, &closer())
+        .unwrap()
+        .unwrap();
+    let controller = |key| {
+        Capability::new(CLOSER, Profile::Human, &[Op::Read, Op::Close], ADMIN)
+            .unwrap()
+            .holder_bound(fa_policy::possession_digest(&[key; 32]))
+    };
+    let first = controller(1);
+    let successor = controller(2);
+    let steward = cap(ADMIN, &["read", "close", "issue_capability"]);
+    f.book
+        .issue_capability(
+            steward.clone(),
+            first.clone(),
+            day(),
+            b"first-controller-grant",
+            "Grant authority to the first close controller",
+        )
+        .unwrap()
+        .unwrap();
+    let first_check = f
+        .book
+        .verify_statement_issuance_checkpoint(PERIOD, 1, None, &first)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_check.source_digest(), original.source_digest());
+    f.book
+        .revoke_capability(
+            steward.clone(),
+            first.commitment().unwrap(),
+            day(),
+            b"revoke-first-controller",
+            "Retire authority of the first close controller",
+        )
+        .unwrap()
+        .unwrap();
+    f.book
+        .issue_capability(
+            steward,
+            successor.clone(),
+            day(),
+            b"successor-controller-grant",
+            "Grant authority to the successor close controller",
+        )
+        .unwrap()
+        .unwrap();
+    let known_at = f.book.head().unwrap();
+    let revoked = f
+        .book
+        .verify_statement_issuance_checkpoint(PERIOD, 1, Some(first_check.known_at()), &first)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(revoked.code, fa_policy::denial::code::REVOKED);
+    let current = f
+        .book
+        .verify_statement_issuance_checkpoint(PERIOD, 1, None, &successor)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.known_at(), known_at);
+    assert_eq!(current.issuance(), &issuance);
+    assert_eq!(current.source_digest(), original.source_digest());
+
+    let opened = f
+        .book
+        .start_close_run(
+            successor.clone(),
+            "authority-rotation",
+            PERIOD,
+            tasks(false),
+            "Close after rotating controller authority",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(opened.opened_at.0, known_at.0 + 1);
+    let rehearsal = f
+        .book
+        .close_run_rehearsal(CLOSER, &successor, "authority-rotation")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        &rehearsal.tasks[0].outcome,
+        CloseTaskRehearsalOutcome::CurrentStatementIssuance {
+            issuance: vid,
+            source_digest,
+            ..
+        } if *vid == issuance.vid && source_digest == original.source_digest()
+    ));
+    assert_eq!(f.book.head().unwrap(), opened.opened_at);
+}
+
+#[test]
+fn issued_statement_close_stays_current_after_approver_key_rotation() {
+    let mut f = Fixture::new(238);
+    post(&mut f, b"signed-statement-source", "6000", "1000", 1_000);
+    let first_seed = [72; 32];
+    let first_key = fa::SigningKey::from_seed(&first_seed);
+    let next_key = fa::SigningKey::from_seed(&[73; 32]);
+    let approver = cap(CLOSER, &["approve"]);
+    f.book
+        .register_principal_key(
+            approver.clone(),
+            &first_key,
+            None,
+            day(),
+            b"first-statement-signing-key",
+            "Register the statement approver's signing key",
+        )
+        .unwrap()
+        .unwrap();
+    f.book
+        .sign_with_principal_key(fa::SigningKey::from_seed(&first_seed));
+    let (issuance, _, _) = issue(&mut f);
+    let original = f
+        .book
+        .verify_statement_issuance_checkpoint(PERIOD, 1, None, &closer())
+        .unwrap()
+        .unwrap();
+
+    let rotation = f
+        .book
+        .register_principal_key(
+            approver.clone(),
+            &next_key,
+            Some(&first_key),
+            day(),
+            b"rotate-statement-signing-key",
+            "Rotate the statement approver's signing key",
+        )
+        .unwrap()
+        .unwrap();
+    let retirement = f
+        .book
+        .retire_principal_key(
+            approver,
+            &next_key,
+            day(),
+            b"retire-statement-signing-key",
+            "Retire the approver's second signing key",
+        )
+        .unwrap()
+        .unwrap();
+    for (selector, expected) in [
+        (Some(rotation.recorded_at), rotation.recorded_at),
+        (None, retirement.recorded_at),
+    ] {
+        let checkpoint = f
+            .book
+            .verify_statement_issuance_checkpoint(PERIOD, 1, selector, &closer())
+            .unwrap()
+            .unwrap();
+        assert_eq!(checkpoint.known_at(), expected);
+        assert_eq!(checkpoint.issuance(), &issuance);
+        assert_eq!(checkpoint.source_digest(), original.source_digest());
+    }
+
+    f.start("approver-key-rotation", tasks(false));
+    let opened_at = f.book.head().unwrap();
+    let rehearsal = f
+        .book
+        .close_run_rehearsal(CLOSER, &closer(), "approver-key-rotation")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        &rehearsal.tasks[0].outcome,
+        CloseTaskRehearsalOutcome::CurrentStatementIssuance {
+            issuance: vid,
+            source_digest,
+            ..
+        } if *vid == issuance.vid && source_digest == original.source_digest()
+    ));
+    assert_eq!(f.book.head().unwrap(), opened_at);
+}
+
+#[test]
 fn combined_rehearsal_rejects_an_issuance_invalidated_by_a_hypothetical_draft() {
     let mut f = Fixture::new(235);
     post(&mut f, b"statement-source", "6000", "1000", 1_000);

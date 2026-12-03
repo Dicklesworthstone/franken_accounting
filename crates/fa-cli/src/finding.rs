@@ -336,6 +336,13 @@ fn runs(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 Ok(FindingRunCursor::decode(&bytes)?)
             })
             .transpose()?;
+        if let Some(cursor) = request.after.as_ref()
+            && request.known_at.is_some_and(|at| at != cursor.known_at())
+        {
+            return Err(invalid(
+                "finding inventory continuation has a different book or cutoff",
+            ));
+        }
         let selected = request
             .after
             .as_ref()

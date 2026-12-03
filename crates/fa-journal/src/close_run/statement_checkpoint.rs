@@ -334,17 +334,22 @@ fn source_checkpoint_at<V: Vfs + Clone>(
                     "statement source contains an inauthentic journal entry",
                 ));
             }
-            if !entry.proposal.legs.is_empty()
-                || !matches!(
-                    entry.proposal.class,
-                    EntryClass::CLOSE_CONTROL
-                        | EntryClass::PERIOD_CONTROL
-                        | EntryClass::ISSUANCE_CONTROL
-                        | EntryClass::DRAFT_CONTROL
-                        | EntryClass::SCENARIO_CONTROL
-                        | EntryClass::TIME_CONTROL
-                )
-            {
+            // Capability and signing-key events govern current authority.
+            // The retained report still uses its original accounting basis.
+            let metadata_only = match entry.proposal.class {
+                EntryClass::CLOSE_CONTROL
+                | EntryClass::PERIOD_CONTROL
+                | EntryClass::ISSUANCE_CONTROL
+                | EntryClass::DRAFT_CONTROL
+                | EntryClass::SCENARIO_CONTROL
+                | EntryClass::TIME_CONTROL => true,
+                EntryClass::POLICY_CONTROL => {
+                    crate::outcome::verify_capability_recorded_at(db, row, &entry, at)?
+                        || crate::outcome::verify_principal_key_recorded_at(db, row, &entry, at)?
+                }
+                _ => false,
+            };
+            if !entry.proposal.legs.is_empty() || !metadata_only {
                 return Ok(Err(unavailable(
                     "accounting source changed after the issued statement was certified",
                 )));

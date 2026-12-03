@@ -1550,3 +1550,615 @@ fn instant_reads_preserve_time_evidence_and_refuse_future_prefix_on_asset_subled
         );
     }
 }
+
+/// Batch 5 fresh-eyes regressions (doctrine 8):
+/// - `fa post --review` must enforce Op::Post, AgentOnTrunk, `requires_dry_run`
+///   (without `--dry-run`), and current token status before reading `--review`,
+///   stamping the coordinate, or logging an AccessEvent.
+/// - `explain entry|lineage|evidence|period|register`, `entry show`, and
+///   `trace --render` must judge scope/pin caveats inside `open_admitted`,
+///   never stamping HEAD or logging an AccessEvent on out-of-scope refusal.
+/// - `capability revoke` and `recover projections` must refuse `--requires-dry-run`
+///   inside `open_admitted` with zero AccessEvent.
+/// - `verify export part370` must validate the package files before committing an
+///   AccessEvent.
+#[test]
+fn post_review_and_explain_refuse_without_leaking_head_or_access_event() {
+    let f = Fixture::new();
+    // Create a second intent and seal it as a review, plus record a posted vid.
+    std::fs::write(
+        f.dir.join("sale2.json"),
+        r#"{"idempotency_key":"sale-review","effective_date":"2026-03-12","legs":[{"side":"debit","account":"1000","amount":"9.00 USD"},{"side":"credit","account":"4000","amount":"9.00 USD"}]}"#,
+    )
+    .unwrap();
+    let posted = f.ok(&["post", "--intent", "sale2.json", "--evidence", &f.evidence]);
+    let entry_vid = text(data(&posted), "vid").to_string();
+    std::fs::write(
+        f.dir.join("sale3.json"),
+        r#"{"idempotency_key":"sale-review-3","effective_date":"2026-03-13","legs":[{"side":"debit","account":"1000","amount":"11.00 USD"},{"side":"credit","account":"4000","amount":"11.00 USD"}]}"#,
+    )
+    .unwrap();
+    let reviewed = f.ok(&[
+        "post",
+        "--intent",
+        "sale3.json",
+        "--evidence",
+        &f.evidence,
+        "--review-out",
+        "sale3.review",
+    ]);
+    let review_digest = text(data(&reviewed), "review_digest").to_string();
+
+    let (reader, _) = f.issue("batch5-reader", &["read"]);
+    let (verifier, _) = f.issue("batch5-verifier", &["read", "verify"]);
+    let (revoked_poster, revoked_commit) = f.issue("batch5-revoked", &["read", "post"]);
+    f.ok(&[
+        "capability",
+        "revoke",
+        "--commitment",
+        &revoked_commit,
+        "--grant",
+        "issue_capability",
+    ]);
+
+    // Human token holding post/verify/schema_change/issue_capability with --requires-dry-run.
+    let dry_run_token = "batch5-dry-run.token";
+    f.ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "batch5-dry-run",
+        "--profile",
+        "human",
+        "--op",
+        "read",
+        "--grant",
+        "read",
+        "--op",
+        "post",
+        "--grant",
+        "post",
+        "--op",
+        "verify",
+        "--grant",
+        "verify",
+        "--op",
+        "schema_change",
+        "--grant",
+        "schema_change",
+        "--op",
+        "issue_capability",
+        "--grant",
+        "issue_capability",
+        "--requires-dry-run",
+        "--out",
+        dry_run_token,
+        "--grant",
+        "issue_capability",
+    ]);
+
+    // Agent token holding post (cannot post directly to trunk).
+    let agent_token = "batch5-agent.token";
+    f.ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "batch5-agent",
+        "--profile",
+        "agent",
+        "--op",
+        "read",
+        "--grant",
+        "read",
+        "--op",
+        "post",
+        "--grant",
+        "post",
+        "--out",
+        agent_token,
+        "--grant",
+        "issue_capability",
+    ]);
+
+    // Period-scoped reader (only FY2026-P03) and pinned reader.
+    let march_token = "batch5-march.token";
+    f.ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "batch5-march",
+        "--profile",
+        "human",
+        "--op",
+        "read",
+        "--grant",
+        "read",
+        "--period",
+        "FY2026-P03",
+        "--out",
+        march_token,
+        "--grant",
+        "issue_capability",
+    ]);
+    let pin = f.head().to_string();
+    let pinned_token = "batch5-pinned.token";
+    f.ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "batch5-pinned",
+        "--profile",
+        "human",
+        "--op",
+        "read",
+        "--grant",
+        "read",
+        "--known-at-most",
+        &pin,
+        "--out",
+        pinned_token,
+        "--grant",
+        "issue_capability",
+    ]);
+
+    let before = f.head();
+    let zero_digest = "00".repeat(32);
+    for (label, expected_exit, expected_needle, args) in [
+        (
+            "post --review read-only token refuses before file read",
+            7,
+            "post",
+            vec![
+                "--token",
+                reader.as_str(),
+                "post",
+                "--review",
+                "does-not-exist.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "post --review requires_dry_run without --dry-run refuses pre-stamp",
+            7,
+            "requires_dry_run",
+            vec![
+                "--token",
+                dry_run_token,
+                "post",
+                "--review",
+                "sale3.review",
+                "--digest",
+                review_digest.as_str(),
+            ],
+        ),
+        (
+            "post --review revoked token refuses before file read",
+            7,
+            "revoked",
+            vec![
+                "--token",
+                revoked_poster.as_str(),
+                "post",
+                "--review",
+                "does-not-exist.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "post --review agent without --dry-run refuses before file read",
+            7,
+            "Agent",
+            vec![
+                "--token",
+                agent_token,
+                "post",
+                "--review",
+                "does-not-exist.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "capability revoke requires_dry_run refuses pre-stamp",
+            7,
+            "requires_dry_run",
+            vec![
+                "--token",
+                dry_run_token,
+                "capability",
+                "revoke",
+                "--commitment",
+                revoked_commit.as_str(),
+            ],
+        ),
+        (
+            "recover projections requires_dry_run refuses pre-stamp",
+            7,
+            "requires_dry_run",
+            vec!["--token", dry_run_token, "recover", "projections", "--yes"],
+        ),
+        (
+            "explain entry period-scoped refuses pre-stamp",
+            7,
+            "`periods`",
+            vec![
+                "--token",
+                march_token,
+                "explain",
+                "entry",
+                entry_vid.as_str(),
+            ],
+        ),
+        (
+            "explain lineage period-scoped refuses pre-stamp",
+            7,
+            "`periods`",
+            vec![
+                "--token",
+                march_token,
+                "explain",
+                "lineage",
+                entry_vid.as_str(),
+            ],
+        ),
+        (
+            "explain evidence period-scoped refuses pre-stamp",
+            7,
+            "`periods`",
+            vec![
+                "--token",
+                march_token,
+                "explain",
+                "evidence",
+                entry_vid.as_str(),
+            ],
+        ),
+        (
+            "explain period out-of-scope refuses pre-stamp",
+            7,
+            "`periods`",
+            vec!["--token", march_token, "explain", "period", "FY2026-P04"],
+        ),
+        (
+            "explain register out-of-scope refuses pre-stamp",
+            7,
+            "`periods`",
+            vec![
+                "--token",
+                march_token,
+                "explain",
+                "register",
+                "1000",
+                "--period",
+                "FY2026-P04",
+            ],
+        ),
+        (
+            "entry show period-scoped refuses pre-stamp",
+            7,
+            "`periods`",
+            vec!["--token", march_token, "entry", "show", entry_vid.as_str()],
+        ),
+        (
+            "trace --render period-scoped refuses pre-stamp",
+            7,
+            "`periods`",
+            vec![
+                "--token",
+                march_token,
+                "trace",
+                "libr",
+                "--account",
+                "1000",
+                "--source",
+                entry_vid.as_str(),
+                "--render",
+                "md",
+            ],
+        ),
+        (
+            "explain entry pinned token refuses pre-stamp",
+            7,
+            "`known_at`",
+            vec![
+                "--token",
+                pinned_token,
+                "explain",
+                "entry",
+                entry_vid.as_str(),
+            ],
+        ),
+        (
+            "explain register pinned token at pin refuses pre-stamp",
+            7,
+            "`known_at`",
+            vec![
+                "--token",
+                pinned_token,
+                "explain",
+                "register",
+                "1000",
+                "--period",
+                "FY2026-P03",
+                "--as-known-at",
+                pin.as_str(),
+            ],
+        ),
+        (
+            "verify export part370 missing package commits no AccessEvent",
+            2,
+            "not a regular file",
+            vec![
+                "--token",
+                verifier.as_str(),
+                "verify",
+                "export",
+                "part370",
+                "missing-part370-dir",
+            ],
+        ),
+    ] {
+        let (exit, refused) = f.run(&args);
+        assert_eq!(exit, expected_exit, "{label}: {}", refused.render());
+        assert!(
+            text(data(&refused), "message").contains(expected_needle),
+            "{label}: expected `{expected_needle}` in {}",
+            refused.render()
+        );
+        assert_eq!(
+            refused.get("book"),
+            Some(&Json::Null),
+            "{label} leaked book: {}",
+            refused.render()
+        );
+        assert_eq!(
+            refused.get("coordinate"),
+            Some(&Json::Null),
+            "{label} leaked coordinate: {}",
+            refused.render()
+        );
+        assert_eq!(
+            f.head(),
+            before,
+            "{label} must not log AccessEvent on refusal"
+        );
+    }
+}
+
+/// Batch 5 fresh-eyes regressions: explicit `head + 1` on `access log --since`,
+/// `statement lint`, `statement diff --after`, `verify fx-conversion|usage|periods|search`,
+/// `search`, `open-items` (plain & `--certify`), `gl detail --certify`,
+/// `explain lineage|register`, and `procedure run` must all refuse before a
+/// bound `AccessEvent` advances HEAD.
+#[test]
+fn batch5_future_known_at_and_since_refuse_before_access_event() {
+    let f = Fixture::new();
+    std::fs::write(
+        f.dir.join("sale-b5.json"),
+        r#"{"idempotency_key":"sale-b5","effective_date":"2026-03-14","legs":[{"side":"debit","account":"1000","amount":"4.00 USD"},{"side":"credit","account":"4000","amount":"4.00 USD"}]}"#,
+    )
+    .unwrap();
+    let posted = f.ok(&[
+        "post",
+        "--intent",
+        "sale-b5.json",
+        "--evidence",
+        &f.evidence,
+    ]);
+    let entry_vid = text(data(&posted), "vid").to_string();
+    let (auditor, _) = f.issue("batch5-auditor", &["read", "verify", "produce"]);
+
+    let before = f.head();
+    let future = (before + 1).to_string();
+    for (label, expected_exit, args) in [
+        (
+            "access log --since head+1",
+            2,
+            vec![
+                "--token",
+                auditor.as_str(),
+                "access",
+                "log",
+                "--since",
+                future.as_str(),
+            ],
+        ),
+        (
+            "statement lint --as-known-at head+1",
+            2,
+            vec![
+                "--token",
+                auditor.as_str(),
+                "statement",
+                "lint",
+                "--definition",
+                "balance-sheet",
+                "--as-known-at",
+                future.as_str(),
+            ],
+        ),
+        (
+            "statement diff --after head+1",
+            3,
+            vec![
+                "--token",
+                auditor.as_str(),
+                "statement",
+                "diff",
+                "--definition",
+                "balance-sheet",
+                "--for",
+                "FY2026-P03",
+                "--before",
+                "1",
+                "--after",
+                future.as_str(),
+            ],
+        ),
+        (
+            "verify fx-conversion --as-known-at head+1",
+            3,
+            vec![
+                "--token",
+                auditor.as_str(),
+                "verify",
+                "fx-conversion",
+                "--as-known-at",
+                future.as_str(),
+            ],
+        ),
+        (
+            "verify usage --as-known-at head+1",
+            2,
+            vec![
+                "--token",
+                auditor.as_str(),
+                "verify",
+                "usage",
+                "--as-known-at",
+                future.as_str(),
+            ],
+        ),
+        (
+            "verify periods --as-known-at head+1",
+            2,
+            vec![
+                "--token",
+                auditor.as_str(),
+                "verify",
+                "periods",
+                "--as-known-at",
+                future.as_str(),
+            ],
+        ),
+        (
+            "verify search --as-known-at head+1",
+            2,
+            vec![
+                "--token",
+                auditor.as_str(),
+                "verify",
+                "search",
+                "--as-known-at",
+                future.as_str(),
+            ],
+        ),
+        (
+            "search --as-known-at head+1",
+            2,
+            vec![
+                "--token",
+                auditor.as_str(),
+                "search",
+                "sale",
+                "--as-known-at",
+                future.as_str(),
+            ],
+        ),
+        (
+            "open-items --as-known-at head+1",
+            2,
+            vec![
+                "--token",
+                auditor.as_str(),
+                "open-items",
+                "--as-known-at",
+                future.as_str(),
+            ],
+        ),
+        (
+            "open-items --certify --as-known-at head+1",
+            2,
+            vec![
+                "--token",
+                auditor.as_str(),
+                "open-items",
+                "--certify",
+                "--as-known-at",
+                future.as_str(),
+            ],
+        ),
+        (
+            "gl detail --certify --as-known-at head+1",
+            2,
+            vec![
+                "--token",
+                auditor.as_str(),
+                "gl",
+                "detail",
+                "--account",
+                "1000",
+                "--from",
+                "2026-03-01",
+                "--to",
+                "2026-03-31",
+                "--certify",
+                "--as-known-at",
+                future.as_str(),
+            ],
+        ),
+        (
+            "explain lineage --as-known-at head+1",
+            2,
+            vec![
+                "--token",
+                auditor.as_str(),
+                "explain",
+                "lineage",
+                entry_vid.as_str(),
+                "--as-known-at",
+                future.as_str(),
+            ],
+        ),
+        (
+            "explain register --as-known-at head+1",
+            2,
+            vec![
+                "--token",
+                auditor.as_str(),
+                "explain",
+                "register",
+                "1000",
+                "--period",
+                "FY2026-P03",
+                "--as-known-at",
+                future.as_str(),
+            ],
+        ),
+        (
+            "procedure run --known-at head+1",
+            2,
+            vec![
+                "--token",
+                auditor.as_str(),
+                "procedure",
+                "run",
+                "jet.round_amounts",
+                "--known-at",
+                future.as_str(),
+            ],
+        ),
+    ] {
+        let (exit, refused) = f.run(&args);
+        assert_eq!(exit, expected_exit, "{label}: {}", refused.render());
+        assert_eq!(
+            refused.get("book"),
+            Some(&Json::Null),
+            "{label} leaked book: {}",
+            refused.render()
+        );
+        assert_eq!(
+            refused.get("coordinate"),
+            Some(&Json::Null),
+            "{label} leaked coordinate: {}",
+            refused.render()
+        );
+        assert_eq!(
+            f.head(),
+            before,
+            "{label} must not log AccessEvent on future seq"
+        );
+    }
+}

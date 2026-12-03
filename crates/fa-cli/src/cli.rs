@@ -6463,6 +6463,13 @@ fn capability_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let revoked_commitment = parse_digest(commitment_text, "--commitment")?;
             let capability = ctx.capability(args, &["read"])?;
             let mut book = ctx.books.open_admitted(args, |book| {
+                if capability.profile() == fa_policy::Profile::Agent {
+                    return Err(Fail::Refusal(fa_journal::policy::refusal(
+                        &fa_policy::Denial::AgentOnTrunk,
+                    )));
+                }
+                fa_policy::admit_direct_write(&capability)
+                    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
                 admit_whole_book_read_class(
                     book,
                     &capability,
@@ -6824,6 +6831,13 @@ fn capability_issue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut opening = args.clone();
     opening.flags.remove("--branch");
     let mut book = ctx.books.open_admitted(&opening, |book| {
+        if issuer.profile() == fa_policy::Profile::Agent {
+            return Err(Fail::Refusal(fa_journal::policy::refusal(
+                &fa_policy::Denial::AgentOnTrunk,
+            )));
+        }
+        fa_policy::admit_direct_write(&issuer)
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         admit_whole_book_read_class(
             book,
             &issuer,
@@ -10300,6 +10314,30 @@ fn post_review(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             POST_REVIEW_EXAMPLE,
         ));
     }
+    let dry_run = args.switch("--dry-run");
+    // The capability `fa commit --plan` acts under, so a plan made here
+    // commits unchanged. Admit static authority and current token status
+    // before reading `--review` or opening the book (doctrine 8).
+    let capability = ctx.capability(args, &["post"])?;
+    fa_policy::require(
+        &capability,
+        fa_policy::Op::Post,
+        "posting a restored review",
+    )
+    .and_then(|()| {
+        if dry_run {
+            Ok(())
+        } else {
+            fa_policy::admit_direct_write(&capability)
+        }
+    })
+    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    if !dry_run && capability.profile() == fa_policy::Profile::Agent {
+        return Err(Fail::Refusal(fa_journal::policy::refusal(
+            &fa_policy::Denial::AgentOnTrunk,
+        )));
+    }
+    ctx.books.admit_current_before_input(args, &capability)?;
     let review = restore_post_review(ctx, args)?;
     let digest = review
         .proposal()
@@ -10336,11 +10374,38 @@ fn post_review(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         approvals,
     )
     .map_err(|e| usage(format!("post review approvals: {e}"), POST_REVIEW_EXAMPLE))?;
-    // The capability `fa commit --plan` acts under, so a plan made here
-    // commits unchanged.
-    let capability = ctx.capability(args, &["post"])?;
     let out = &ctx.out;
-    let mut book = ctx.books.open_admitted(args, |_| Ok(()))?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        let explicit: Vec<_> = intent
+            .proposal()
+            .legs
+            .iter()
+            .map(|leg| (leg.amount.unit, leg.amount.mantissa))
+            .collect();
+        let policy_intent = fa_policy::Intent {
+            principal: intent.proposal().principal_ref,
+            trunk: intent.proposal().branch_id == Id128::TRUNK,
+            op: fa_policy::Op::Post,
+            book: book.context().book_id,
+            legs: &explicit,
+        };
+        let base = if dry_run {
+            fa_policy::admit_base_for_plan(&capability, &policy_intent)
+        } else {
+            fa_policy::admit_base(&capability, &policy_intent)
+        };
+        base.and_then(|()| {
+            fa_policy::reach_class(
+                &capability,
+                &fa_policy::Reach::whole_book(true),
+                None,
+                intent.proposal().class,
+            )
+        })
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.admit_current(&capability)??;
+        Ok(())
+    })?;
     let plan = book.plan(intent, &capability)??;
     if balancing && plan.certificate().proposal_digest != digest {
         return Err(Fail::Refusal(fa_journal::refusal::Refusal::new(
@@ -10351,7 +10416,7 @@ fn post_review(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "create a fresh --balancing review, inspect its requested and moved amounts, then obtain approvals for its new proposal_digest",
         )));
     }
-    if args.switch("--dry-run") {
+    if dry_run {
         return emit_post_plan(out, &book, &ctx.files, args, &plan, &capability);
     }
     let posted = book.commit_plan(plan, &capability)??;
@@ -14954,16 +15019,29 @@ fn statement_lint(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let definition = args.require("--definition", "the definition to lint")?;
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read"])?;
-    let book = ctx
-        .books
-        .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let (requested, _) = known_at_flag(args, &book, &ctx.out)?;
-    let at = match requested {
-        Some(seq) => seq,
-        None => book.head()?,
-    };
+    let mut admitted_at = None;
+    let book = ctx.books.open_admitted_unstamped(args, |book| {
+        let scope = book.read_scope(who, &cap)??;
+        let (requested, _) = known_at_read_flag(args, book, &ctx.out, &cap)?;
+        let at = scope.admit_whole_book(requested)??;
+        if let Some(seq) = requested
+            && seq > book.head()?
+        {
+            return Err(Fail::Refusal(fa_journal::Refusal::new(
+                fa_journal::refusal::code::STRUCTURE,
+                fa_journal::exit::USAGE,
+                "chart history cannot select a future recorded sequence",
+                "plan §4.3 (journaled chart history)",
+                "select an existing recorded sequence",
+            )));
+        }
+        admitted_at = Some(at);
+        Ok(())
+    })?;
+    let at =
+        admitted_at.ok_or_else(|| Fail::Internal("statement lint known-at is missing".into()))?;
     let report = book.lint_statement(definition, at, &cap)??;
-    ctx.out.at_book(&book)?;
+    ctx.out.at_prefix(&book, at);
     render_statement_lint(ctx, &report, at)
 }
 
@@ -15253,7 +15331,19 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     &[]
                 },
                 Some(before),
-            )
+            )?;
+            let head = book.head()?;
+            let resolved_after = after.unwrap_or(head);
+            if before > resolved_after || resolved_after > head {
+                return Err(Fail::Refusal(fa_journal::Refusal::new(
+                    fa::statements::STATEMENT_INVALID,
+                    exit::REFUSAL,
+                    "comparison needs before <= after <= observed book head",
+                    "plan §8.3 / §12.5 (same statement question at two recorded frontiers)",
+                    "use the same book, branch, definition, periods, valuation basis and units on both sides, with before <= after; compare policy or presentation changes separately",
+                )));
+            }
+            Ok(())
         })?;
         let comparison = StatementDiffRequest {
             selection,
@@ -17573,7 +17663,9 @@ fn verify_fx_conversion(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let principal = ctx.principal(args);
     let capability = ctx.capability(args, &["read", "verify"])?;
-    let mut book = ctx.books.open_admitted(args, |book| {
+    let out = &ctx.out;
+    let mut resolved_known_at = None;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         fa_policy::admit_read(&capability, principal, book.context().book_id)
             .and_then(|()| {
                 fa_policy::require(
@@ -17585,12 +17677,19 @@ fn verify_fx_conversion(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .and_then(|()| fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None))
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         book.read_scope(principal, &capability)??;
+        let (known_at, _) = known_at_flag(args, book, out)?;
+        reject_future_functional_prefix(book, known_at)?;
+        resolved_known_at = Some(known_at);
         Ok(())
     })?;
-    let out = &ctx.out;
-    let (known_at, _) = known_at_flag(args, &book, out)?;
+    let known_at = resolved_known_at.flatten();
+    if let Some(seq) = known_at {
+        out.at_prefix(&book, seq);
+    } else {
+        out.at_book(&book)?;
+    }
     let v = book.verify_fx_conversions_with_history(&capability, known_at)??;
-    out.known_at(v.known_at);
+    out.at_prefix(&book, v.known_at);
     let valued: u64 = v.checked.values().sum();
     let fields = vec![
         ("known_at", Json::Int(i128::from(v.known_at.0))),
@@ -17696,17 +17795,41 @@ fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 ));
             }
             let capability = ctx.capability(args, &["read", "verify"])?;
-            let mut book = ctx.books.open_admitted(args, |book| {
+            let mut resolved_known_at = None;
+            let mut book = ctx.books.open_admitted_unstamped(args, |book| {
                 admit_whole_book_read(
                     book,
                     &capability,
                     &[fa_policy::Op::Verify],
                     "verifying daily usage",
-                )
+                )?;
+                let (known_at, _) = known_at_flag(args, book, out)?;
+                if let Some(seq) = known_at {
+                    let head = book.head()?;
+                    if seq > head {
+                        return Err(Fail::Refusal(fa_journal::Refusal::new(
+                            fa_journal::refusal::code::STRUCTURE,
+                            fa_journal::exit::USAGE,
+                            format!(
+                                "usage verification prefix {} exceeds the current head {}",
+                                seq.0, head.0
+                            ),
+                            "plan §7.1 / §14.2 (usage is checked at one recorded prefix)",
+                            format!("select a recorded sequence at or before {}", head.0),
+                        )));
+                    }
+                }
+                resolved_known_at = Some(known_at);
+                Ok(())
             })?;
-            let (known_at, _) = known_at_flag(args, &book, out)?;
+            let known_at = resolved_known_at.flatten();
+            if let Some(seq) = known_at {
+                out.at_prefix(&book, seq);
+            } else {
+                out.at_book(&book)?;
+            }
             let verified = verify_usage_at(&mut book, &capability, known_at)?;
-            out.known_at(verified.known_at);
+            out.at_prefix(&book, verified.known_at);
             out.event(
                 "usage_verified",
                 usage_fields(&verified),
@@ -18153,7 +18276,8 @@ fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             }
             let principal = ctx.principal(args);
             let capability = ctx.capability(args, &["read", "verify"])?;
-            let mut book = ctx.books.open_admitted(args, |book| {
+            let mut resolved_known_at = None;
+            let mut book = ctx.books.open_admitted_unstamped(args, |book| {
                 // Admit current whole-book authority on trunk before branch
                 // selection, timestamp resolution, or native history loading.
                 fa_policy::admit_read(&capability, principal, book.context().book_id)
@@ -18169,9 +18293,31 @@ fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     })
                     .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
                 book.read_scope(principal, &capability)??;
+                let (known_at, _) = known_at_flag(args, book, out)?;
+                if let Some(seq) = known_at {
+                    let head = book.head()?;
+                    if seq > head {
+                        return Err(Fail::Refusal(fa_journal::Refusal::new(
+                            fa_journal::refusal::code::STRUCTURE,
+                            fa_journal::exit::USAGE,
+                            format!(
+                                "verification prefix {} exceeds the book head {}",
+                                seq.0, head.0
+                            ),
+                            "plan §7.1 (recorded prefixes)",
+                            format!("verify at or before {}", head.0),
+                        )));
+                    }
+                }
+                resolved_known_at = Some(known_at);
                 Ok(())
             })?;
-            let (known_at, _) = known_at_flag(args, &book, out)?;
+            let known_at = resolved_known_at.flatten();
+            if let Some(seq) = known_at {
+                out.at_prefix(&book, seq);
+            } else {
+                out.at_book(&book)?;
+            }
             let verified = match book.verify_periods_with_history(principal, &capability, known_at)
             {
                 Ok(result) => result?,
@@ -18189,7 +18335,7 @@ fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             };
             let history = verified.history;
             let v = verified.periods;
-            out.known_at(v.known_at);
+            out.at_prefix(&book, v.known_at);
             let periods: Vec<Json> = v
                 .periods
                 .iter()
@@ -18392,10 +18538,14 @@ pub(crate) fn open_items_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
                 capability,
                 "certifying and retaining an open-items report",
             )?;
-            if !is_scenario_branch {
-                resolved_coordinate = Some(known_at_read_flag(args, book, out, capability)?);
-            }
-            prepare_native_certificate_history(book, capability, None)?;
+            let known_at = if !is_scenario_branch {
+                let coordinate = known_at_read_flag(args, book, out, capability)?;
+                resolved_coordinate = Some(coordinate);
+                coordinate.0
+            } else {
+                None
+            };
+            prepare_native_certificate_history(book, capability, known_at)?;
         } else {
             let scope = book.read_scope(who, &read_cap)??;
             if !is_scenario_branch {
@@ -18408,6 +18558,17 @@ pub(crate) fn open_items_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
                         .map(|code| account_vid(book.context().book_id, code));
                     scope.admit_report(&ReportSelection::OpenItems { account }, coordinate.0)??
                 };
+                if let Some(requested) = coordinate.0 {
+                    let head = book.head()?;
+                    if requested > head {
+                        return Err(Fail::Book(BookError::Registers(
+                            fa_registers::RegisterError::InvalidSelection(format!(
+                                "known-at sequence {} is beyond book head {}",
+                                requested.0, head.0
+                            )),
+                        )));
+                    }
+                }
                 resolved_coordinate = Some(coordinate);
                 admitted_seq = Some(seq);
             }
@@ -21038,6 +21199,10 @@ fn open_gl_book<'a>(
     certify: bool,
     prefix_read: bool,
 ) -> Result<BookRef<'a>, Fail> {
+    let is_scenario_branch = args
+        .flag("--branch")
+        .is_some_and(|branch| branch != "trunk");
+    let sub = args.positional.get(1).map(String::as_str);
     let mut admitted_prefix = None;
     let admit_report = |book: &mut Book| -> Result<(), Fail> {
         if certify {
@@ -21058,7 +21223,16 @@ fn open_gl_book<'a>(
             fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None)
                 .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         }
-        book.prepare_report_history(who, capability, None)??;
+        let known_at = if !is_scenario_branch {
+            if certify && sub != Some("lots") {
+                gl_known_at(args, book, out)?
+            } else {
+                known_at_flag(args, book, out)?.0
+            }
+        } else {
+            None
+        };
+        book.prepare_report_history(who, capability, known_at)??;
         Ok(())
     };
     if prefix_read {
@@ -23379,13 +23553,12 @@ fn explain_entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let vid = parse_entry_target(raw, example)?;
     let who = ctx.principal(args);
     let read_cap = ctx.capability(args, &["read"])?;
+    // The entry's period is known only once it is read, so a scoped or pinned
+    // token is refused before the book is stamped or logged (doctrine 8, fa-0x0).
     let book = ctx.books.open_admitted(args, |book| {
-        book.read_scope(who, &read_cap)??;
+        book.read_scope(who, &read_cap)??.admit_whole_book(None)??;
         Ok(())
     })?;
-    // The entry's period is known only once it is read, so a scoped token
-    // is refused before the read (doctrine 8, fa-0x0).
-    book.read_scope(who, &read_cap)??.admit_whole_book(None)??;
     let (entry, recorded_at) = book.read_entry(vid)?.ok_or_else(|| {
         usage(
             format!("no entry {:032x} in this book", vid.0),
@@ -23547,15 +23720,26 @@ fn explain_lineage_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let vid = parse_entry_target(raw, example)?;
     let who = ctx.principal(args);
     let read_cap = ctx.capability(args, &["read"])?;
-    let book = ctx.books.open_admitted(args, |book| {
-        book.read_scope(who, &read_cap)??;
+    let mut resolved_known_at = None;
+    let mut admitted_seq = None;
+    let book = ctx.books.open_admitted_unstamped(args, |book| {
+        // A lineage walks entries whose periods are known only once read
+        // (doctrine 8, fa-0x0). Admit the selected prefix before stamping or
+        // committing an AccessEvent.
+        let scope = book.read_scope(who, &read_cap)??;
+        let (known_at, _) = known_at_read_flag(args, book, out, &read_cap)?;
+        let seq = scope.admit_whole_book(known_at)??;
+        reject_future_whole_book_prefix(book, known_at)?;
+        resolved_known_at = Some(known_at);
+        admitted_seq = Some(seq);
         Ok(())
     })?;
-    let (known_at, _) = known_at_flag(args, &book, out)?;
-    // A lineage walks entries whose periods are known only once read
-    // (doctrine 8, fa-0x0).
-    book.read_scope(who, &read_cap)??
-        .admit_whole_book(known_at)??;
+    let known_at = resolved_known_at.flatten();
+    if let Some(seq) = admitted_seq {
+        out.at_prefix(&book, seq);
+    } else {
+        out.at_book(&book)?;
+    }
     let report = book.explain_entry_lineage(vid, known_at)?.ok_or_else(|| {
         usage(
             format!("no entry {:032x} in this book", vid.0),
@@ -23570,7 +23754,7 @@ fn explain_lineage_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .max()
             .unwrap_or(CommitSeq(0))
     });
-    out.known_at(seq);
+    out.at_prefix(&book, seq);
     let accounts: std::collections::BTreeMap<VId, fa_journal::AccountRow> =
         book.accounts()?.into_iter().map(|a| (a.vid, a)).collect();
     let units = &book.context().units;
@@ -23765,13 +23949,12 @@ fn explain_evidence_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let vid = parse_entry_target(raw, example)?;
     let who = ctx.principal(args);
     let read_cap = ctx.capability(args, &["read"])?;
-    let book = ctx.books.open_admitted(args, |book| {
-        book.read_scope(who, &read_cap)??;
-        Ok(())
-    })?;
     // An entry's evidence: its period is known only once it is read
     // (doctrine 8, fa-0x0).
-    book.read_scope(who, &read_cap)??.admit_whole_book(None)??;
+    let book = ctx.books.open_admitted(args, |book| {
+        book.read_scope(who, &read_cap)??.admit_whole_book(None)??;
+        Ok(())
+    })?;
     let ex = book.explain_entry_evidence(vid)?.ok_or_else(|| {
         usage(
             format!("no entry {:032x} in this book", vid.0),
@@ -24208,14 +24391,13 @@ fn explain_period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let who = ctx.principal(args);
     let read_cap = ctx.capability(args, &["read"])?;
+    // It reaches its one period, judged before the calendar, head coordinate,
+    // or access receipt is touched (doctrine 8, fa-0x0).
     let book = ctx.books.open_admitted(args, |book| {
-        book.read_scope(who, &read_cap)??;
+        book.read_scope(who, &read_cap)??
+            .admit_periods(&[code.as_str()], None)??;
         Ok(())
     })?;
-    // It reaches its one period, judged before the calendar or the period's
-    // history is read (doctrine 8, fa-0x0).
-    book.read_scope(who, &read_cap)??
-        .admit_periods(&[code.as_str()], None)??;
     let periods = book.periods()?;
     let Some(period) = periods.iter().find(|p| p.code == *code) else {
         let codes: Vec<&str> = periods.iter().map(|p| p.code.as_str()).collect();
@@ -24326,18 +24508,34 @@ fn explain_register_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let period = args.require("--period", "FY2026-P01")?;
     let who = ctx.principal(args);
     let read_cap = ctx.capability(args, &["read"])?;
-    let book = ctx.books.open_admitted(args, |book| {
-        book.read_scope(who, &read_cap)??;
-        Ok(())
-    })?;
-    let (known_at, _) = known_at_flag(args, &book, out)?;
-    // It reaches its one period at its frontier, and verifies the stored
-    // cells as they are at the head, so a known-at pin refuses it
-    // (doctrine 8, fa-0x0).
-    {
+    let mut resolved_known_at = None;
+    let book = ctx.books.open_admitted_unstamped(args, |book| {
+        // It reaches its one period at its frontier, and verifies the stored
+        // cells as they are at the head, so a known-at pin refuses it
+        // (doctrine 8, fa-0x0).
         let scope = book.read_scope(who, &read_cap)??;
+        let (known_at, _) = known_at_read_flag(args, book, out, &read_cap)?;
         scope.admit_periods(&[period], known_at)??;
         scope.admit_periods(&[period], None)??;
+        if let Some(seq) = known_at {
+            let head = book.head()?;
+            if seq > head {
+                return Err(Fail::Book(BookError::Registers(
+                    fa_registers::RegisterError::InvalidSelection(format!(
+                        "known-at sequence {} is beyond book head {}",
+                        seq.0, head.0
+                    )),
+                )));
+            }
+        }
+        resolved_known_at = Some(known_at);
+        Ok(())
+    })?;
+    let known_at = resolved_known_at.flatten();
+    if let Some(seq) = known_at {
+        out.at_prefix(&book, seq);
+    } else {
+        out.at_book(&book)?;
     }
     let unit_filter: Option<(u32, String)> = match args.flag("--unit") {
         None => None,
@@ -25511,6 +25709,15 @@ fn recover_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let principal = ctx.principal(args);
             let capability = ctx.capability(args, &["read", "verify", "schema_change"])?;
             let mut book = ctx.books.open_admitted(args, |book| {
+                if capability.profile() == fa_policy::Profile::Agent {
+                    return Err(Fail::Refusal(fa_journal::policy::refusal(
+                        &fa_policy::Denial::AgentOnTrunk,
+                    )));
+                }
+                if !dry_run {
+                    fa_policy::admit_direct_write(&capability)
+                        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+                }
                 admit_whole_book_read(
                     book,
                     &capability,
@@ -25658,8 +25865,12 @@ fn entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             })?;
             let who = ctx.principal(args);
             let capability = ctx.capability(args, &["read"])?;
+            // The entry's period is known only once it is read, so a
+            // `periods` or `effective` caveat refuses the read before it,
+            // and a known-at pin refuses the head (doctrine 8, fa-0x0).
             let book = ctx.books.open_admitted(args, |book| {
-                book.read_scope(who, &capability)??;
+                book.read_scope(who, &capability)??
+                    .admit_whole_book(None)??;
                 Ok(())
             })?;
             let units = &book.context().units;
@@ -26150,19 +26361,23 @@ fn trace_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 .map_err(|e| usage(format!("--effective-through: {e:?}"), FIX))?;
             let who = ctx.principal(args);
             let read_cap = ctx.capability(args, &["read"])?;
-            let book = ctx.books.open_admitted(args, |book| {
-                book.read_scope(who, &read_cap)??;
+            let mut resolved_known_at = None;
+            let book = ctx.books.open_admitted_unstamped(args, |book| {
+                let scope = book.read_scope(who, &read_cap)??;
+                let (known_at, requested_utc_ns) =
+                    known_at_read_flag(args, book, &ctx.out, &read_cap)?;
+                if requested_utc_ns.is_some() {
+                    return Err(usage(
+                        "procedures run at a recorded sequence, not at an instant",
+                        "--known-at HEAD or --known-at <commit sequence>",
+                    ));
+                }
+                scope.admit_whole_book(known_at)??;
+                reject_future_whole_book_prefix(book, known_at)?;
+                resolved_known_at = Some(known_at);
                 Ok(())
             })?;
-            let (known_at, requested_utc_ns) = known_at_flag(args, &book, &ctx.out)?;
-            if requested_utc_ns.is_some() {
-                return Err(usage(
-                    "procedures run at a recorded sequence, not at an instant",
-                    "--known-at HEAD or --known-at <commit sequence>",
-                ));
-            }
-            book.read_scope(who, &read_cap)??
-                .admit_whole_book(known_at)??;
+            let known_at = resolved_known_at.flatten();
             let account = account_vid(book.context().book_id, account_code);
             let exhibit: fa::FlowOfFundsExhibit =
                 book.flow_of_funds_exhibit(account, source_vid, known_at, effective_through)?;
@@ -26479,7 +26694,7 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             };
             let mut resolved_known_at = None;
             let mut book = if let Some(cap) = &protected_cap {
-                ctx.books.open_admitted(args, |book| {
+                ctx.books.open_admitted_unstamped(args, |book| {
                     book.read_scope(who, cap)??;
                     let (at, requested_utc_ns) = known_at_flag(args, book, out)?;
                     if requested_utc_ns.is_some() {
@@ -26487,6 +26702,21 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                             "procedures run at a recorded sequence, not at an instant",
                             "--known-at HEAD or --known-at <commit sequence>",
                         ));
+                    }
+                    if let Some(seq) = at {
+                        let head = book.head()?;
+                        if seq > head {
+                            return Err(Fail::Refusal(fa_journal::Refusal::new(
+                                fa_journal::refusal::code::STRUCTURE,
+                                fa_journal::exit::USAGE,
+                                format!(
+                                    "report prefix {} exceeds the current head {}",
+                                    seq.0, head.0
+                                ),
+                                "plan §7.1 / §13.6 (reports select one retained prefix)",
+                                format!("select a recorded sequence at or before {}", head.0),
+                            )));
+                        }
                     }
                     resolved_known_at = Some(at);
                     Ok(())
@@ -26507,6 +26737,13 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     at
                 }
             };
+            if protected_cap.is_some() {
+                if let Some(seq) = known_at {
+                    out.at_prefix(&book, seq);
+                } else {
+                    out.at_book(&book)?;
+                }
+            }
             let inputs = fa_lantern::catalog::Inputs {
                 account: args
                     .flag("--account")
@@ -27752,10 +27989,20 @@ fn migrate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         "fa migrate show <run_key_or_vid> --book <dir> --json",
                     )
                 })?;
-            let book = ctx
-                .books
-                .open_admitted(args, |book| admit_migration(book, who, &capability, false))?;
-            let (known_at, _requested_utc_ns) = known_at_flag(args, &book, &ctx.out)?;
+            let mut resolved_known_at = None;
+            let book = ctx.books.open_admitted_unstamped(args, |book| {
+                admit_migration(book, who, &capability, false)?;
+                let (known_at, _requested_utc_ns) = known_at_flag(args, book, &ctx.out)?;
+                reject_future_whole_book_prefix(book, known_at)?;
+                resolved_known_at = Some(known_at);
+                Ok(())
+            })?;
+            let known_at = resolved_known_at.flatten();
+            if let Some(seq) = known_at {
+                ctx.out.at_prefix(&book, seq);
+            } else {
+                ctx.out.at_book(&book)?;
+            }
             let run_vid = resolve_migration_run_vid(book.context().book_id, run_str);
             let Some(run) = book.migration_run(run_vid, known_at)? else {
                 return Err(Refusal::new(
@@ -27768,7 +28015,6 @@ fn migrate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 .into());
             };
             let tie = book.migration_tie_out(&run, known_at)?;
-            ctx.out.at_book(&book)?;
             let units = &book.context().units;
             let run_hex = format!("{:032x}", run.vid.0);
             let chunks_json: Vec<Json> = tie
@@ -28006,18 +28252,38 @@ fn verify_search(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let who = ctx.principal(args);
     let capability = ctx.capability(args, &["read", "verify"])?;
-    let mut book = ctx.books.open_admitted(args, |book| {
+    let mut resolved_known_at = None;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         admit_whole_book_read(
             book,
             &capability,
             &[fa_policy::Op::Verify],
             "verifying the full-text search index",
-        )
+        )?;
+        let (known_at, _) = known_at_flag(args, book, &ctx.out)?;
+        if let Some(seq) = known_at {
+            let head = book.head()?;
+            if seq > head {
+                return Err(Fail::Book(BookError::Registers(
+                    fa_registers::RegisterError::InvalidSelection(format!(
+                        "known-at sequence {} is beyond book head {}",
+                        seq.0, head.0
+                    )),
+                )));
+            }
+        }
+        resolved_known_at = Some(known_at);
+        Ok(())
     })?;
-    let (known_at, _) = known_at_flag(args, &book, &ctx.out)?;
+    let known_at = resolved_known_at.flatten();
+    if let Some(seq) = known_at {
+        ctx.out.at_prefix(&book, seq);
+    } else {
+        ctx.out.at_book(&book)?;
+    }
     let records = gather_search_records(&mut book, who, &capability, known_at, |_| true)?;
     let v = book.verify_search(known_at, &records)?;
-    ctx.out.known_at(v.known_at);
+    ctx.out.at_prefix(&book, v.known_at);
     ctx.out.event(
         "search_verified",
         vec![
@@ -28160,13 +28426,33 @@ fn search_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let wants = |wanted: fa::SearchRecordKind| kind.is_none_or(|only| only == wanted);
     let who = ctx.principal(args);
     let capability = ctx.capability(args, &["read"])?;
-    let mut book = ctx.books.open_admitted(args, |book| {
-        admit_whole_book_read(book, &capability, &[], "searching the journal")
+    let mut resolved_known_at = None;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        admit_whole_book_read(book, &capability, &[], "searching the journal")?;
+        let (known_at, _) = known_at_flag(args, book, &ctx.out)?;
+        if let Some(seq) = known_at {
+            let head = book.head()?;
+            if seq > head {
+                return Err(Fail::Book(BookError::Registers(
+                    fa_registers::RegisterError::InvalidSelection(format!(
+                        "known-at sequence {} is beyond book head {}",
+                        seq.0, head.0
+                    )),
+                )));
+            }
+        }
+        resolved_known_at = Some(known_at);
+        Ok(())
     })?;
-    let (known_at, _) = known_at_flag(args, &book, &ctx.out)?;
+    let known_at = resolved_known_at.flatten();
+    if let Some(seq) = known_at {
+        ctx.out.at_prefix(&book, seq);
+    } else {
+        ctx.out.at_book(&book)?;
+    }
     let records = gather_search_records(&mut book, who, &capability, known_at, wants)?;
     let results = book.search(query, known_at, &records, kind)?;
-    ctx.out.known_at(results.known_at);
+    ctx.out.at_prefix(&book, results.known_at);
     let shown = &results.hits[..results.hits.len().min(limit)];
     let hits: Vec<Json> = shown
         .iter()

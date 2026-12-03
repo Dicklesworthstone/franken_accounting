@@ -106,8 +106,8 @@ fn log(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         book.read_scope(who, &capability)??;
+        let head = book.head()?;
         if let Some(at) = through {
-            let head = book.head()?;
             if at > head {
                 return Err(Fail::Refusal(fa_journal::Refusal::new(
                     fa_journal::refusal::code::STRUCTURE,
@@ -117,6 +117,14 @@ fn log(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     format!("select a recorded sequence at or before {}", head.0),
                 )));
             }
+        } else if since.0 > 0 && since > head {
+            return Err(Fail::Refusal(fa_journal::Refusal::new(
+                fa_journal::refusal::code::STRUCTURE,
+                fa_journal::exit::USAGE,
+                "access-log interval exceeds the selected book prefix",
+                "plan §9.7 / §13.6 (access-log reads select one retained interval)",
+                format!("select an interval at or before {}", head.0),
+            )));
         }
         Ok(())
     })?;

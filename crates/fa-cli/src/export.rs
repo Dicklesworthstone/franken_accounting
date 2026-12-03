@@ -723,8 +723,9 @@ fn export_part370_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut known_at = None;
     let out = &ctx.out;
     let book = ctx.books.open_admitted_unstamped(args, |book| {
-        crate::rea::admit_read(book, who, &capability)?;
+        let scope = book.read_scope(who, &capability)??;
         let at = known_at_read_flag(args, book, out, &capability)?.0;
+        let _ = scope.admit_whole_book(at)??;
         if let Some(seq) = at {
             reject_future_known_at(book, seq)?;
         }
@@ -1498,14 +1499,7 @@ fn verify_part370_export(ctx: &mut Ctx<'_>, args: &Args, path: &str) -> Result<(
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
     }
     let who = capability.holder();
-    let mut pre_access_head = None;
-    let book = ctx.books.open_admitted_unstamped(args, |book| {
-        crate::rea::admit_read(book, who, &capability)?;
-        pre_access_head = Some(book.head()?);
-        Ok(())
-    })?;
-    let pre_access_head = pre_access_head
-        .ok_or_else(|| Fail::Internal("Part 370 pre-access head is missing".into()))?;
+    ctx.books.admit_current_before_input(args, &capability)?;
     for name in PART370_FILES {
         let inner = format!("{path}/{name}");
         let regular = std::fs::symlink_metadata(ctx.files.resolve(&inner))
@@ -1580,14 +1574,12 @@ fn verify_part370_export(ctx: &mut Ctx<'_>, args: &Args, path: &str) -> Result<(
         });
     }
     let seq = fgdb_types::CommitSeq(known_at);
-    if seq > pre_access_head {
-        return Err(Fail::Book(fa::BookError::Registers(
-            fa_registers::RegisterError::InvalidSelection(format!(
-                "known-at sequence {} is beyond book head {}",
-                seq.0, pre_access_head.0
-            )),
-        )));
-    }
+    let book = ctx.books.open_admitted_unstamped(args, |book| {
+        let scope = book.read_scope(who, &capability)??;
+        let _ = scope.admit_whole_book(Some(seq))??;
+        reject_future_known_at(book, seq)?;
+        Ok(())
+    })?;
     let bank = book.part370_book(effective_date, Some(seq), &capability)??;
     ctx.out.at_prefix(&book, seq);
     let coordinate = &bank.coordinate;

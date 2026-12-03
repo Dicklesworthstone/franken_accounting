@@ -1141,10 +1141,19 @@ pub(crate) fn verify_capability_recorded<V: Vfs + Clone>(
     row: &VertexRow,
     entry: &Entry,
 ) -> Result<bool, KernelError> {
+    verify_capability_recorded_at(db, row, entry, db.frontier()?)
+}
+
+pub(crate) fn verify_capability_recorded_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    row: &VertexRow,
+    entry: &Entry,
+    at: CommitSeq,
+) -> Result<bool, KernelError> {
     if !capability_control(entry, row.vid) {
         return Ok(false);
     }
-    verify_control_claim(db, row, entry)
+    verify_control_claim_at(db, row, entry, at)
 }
 
 /// A principal-key lifecycle record at its target-derived identity: a
@@ -1214,17 +1223,28 @@ pub(crate) fn verify_principal_key_recorded<V: Vfs + Clone>(
     row: &VertexRow,
     entry: &Entry,
 ) -> Result<bool, KernelError> {
+    verify_principal_key_recorded_at(db, row, entry, db.frontier()?)
+}
+
+pub(crate) fn verify_principal_key_recorded_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    row: &VertexRow,
+    entry: &Entry,
+    at: CommitSeq,
+) -> Result<bool, KernelError> {
     if !principal_key_control(entry, row.vid) {
         return Ok(false);
     }
     // Retirement has no legacy form. Its outcome must be present and
     // authenticated as part of the same publication as the control.
     if crate::principal_key::retirement_of(&entry.proposal).is_some()
-        && db.vertex(entry_outcome_vid(&entry.proposal))?.is_none()
+        && db
+            .vertex_at(entry_outcome_vid(&entry.proposal), at)?
+            .is_none()
     {
         return Ok(false);
     }
-    verify_control_claim(db, row, entry)
+    verify_control_claim_at(db, row, entry, at)
 }
 
 fn verify_control_claim<V: Vfs + Clone>(
