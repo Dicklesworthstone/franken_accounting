@@ -464,22 +464,18 @@ pub(crate) fn admit(proposal: &EntryPayload) -> Result<Option<AllocationPosting>
 /// Every declared destination, including one receiving zero, must satisfy the
 /// ordinary account, subledger and dimension laws. Scope is checked before
 /// reading any declared target, so a zero share cannot bypass authorization.
-pub(crate) fn witness_targets<V: asupersync::fs::Vfs + Clone>(
-    txn: &WriteTxn,
-    db: &Database<V>,
+pub(crate) fn admit_target_scope(
     book: &BookContext,
     basis: &AllocationPosting,
     proposal: &EntryPayload,
     capability: &fa_policy::Capability,
     scope: Option<&fa_policy::AccountScope>,
-) -> Outcome<()> {
+    branch: Id128,
+) -> Result<EntryPayload, Refusal> {
     let mut declared = proposal.clone();
     declared.legs.clear();
     for index in 0..basis.request.targets.len() {
-        let cell = match basis.target_cell(index) {
-            Ok(cell) => cell,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
+        let cell = basis.target_cell(index)?;
         // A positive placeholder invokes per-leg legality only; it is never
         // balanced, published, checked against limits or treated as an effect.
         let mut leg = LegPayload::simple(
@@ -490,9 +486,27 @@ pub(crate) fn witness_targets<V: asupersync::fs::Vfs + Clone>(
         leg.dimension_set = cell.dimensions;
         declared.legs.push(leg);
     }
-    if let Err(denial) = crate::policy::payload_reach(capability, book, &declared, scope) {
-        return Ok(Err(crate::policy::refusal(&denial)));
-    }
+    crate::policy::payload_reach_in_branch(capability, book, &declared, scope, branch)
+        .map_err(|denial| crate::policy::refusal(&denial))?;
+    Ok(declared)
+}
+
+/// Check account and dimension legality for every admitted destination.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn witness_targets<V: asupersync::fs::Vfs + Clone>(
+    txn: &WriteTxn,
+    db: &Database<V>,
+    book: &BookContext,
+    basis: &AllocationPosting,
+    proposal: &EntryPayload,
+    capability: &fa_policy::Capability,
+    scope: Option<&fa_policy::AccountScope>,
+    branch: Id128,
+) -> Outcome<()> {
+    let declared = match admit_target_scope(book, basis, proposal, capability, scope, branch) {
+        Ok(declared) => declared,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     let spec = crate::genesis::read_book_spec(db)?
         .ok_or_else(|| KernelError::Corrupt("no book spec on the root".into()))?;
     match crate::entity::leg_entities(&spec, &declared.legs) {

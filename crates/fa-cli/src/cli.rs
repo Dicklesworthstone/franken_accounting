@@ -12861,6 +12861,12 @@ fn stage_allocation_review(ctx: &mut Ctx<'_>, args: &Args, draft: &str) -> Resul
         ));
     }
     let capability = ctx.capability(args, &["read", "post"])?;
+    fa_policy::require(
+        &capability,
+        fa_policy::Op::Read,
+        "restoring an allocation review",
+    )
+    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
     let review_arg = args.require("--review", "<file|-|hex>")?;
     let digest = parse_digest(
         args.require("--digest", "<64-hex review_digest>")?,
@@ -12897,10 +12903,10 @@ fn stage_allocation_review(ctx: &mut Ctx<'_>, args: &Args, draft: &str) -> Resul
         .collect::<Result<Vec<_>, Fail>>()?;
     let intent = PostIntent::new(review.proposal().clone(), approvals)
         .map_err(|e| usage(format!("invalid reviewed allocation intent: {e}"), EXAMPLE))?;
-    let who = ctx.principal(args);
-    let mut book = ctx
-        .books
-        .open_admitted_unstamped(args, |book| admit_allocation(book, who, &capability))?;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        book.admit_current(&capability)??;
+        Ok(())
+    })?;
     // Native Plan admission checks ownership, the retained driver, the
     // exact reviewed legs and the current posting laws in one rehearsal.
     plan_intent_into_draft(&ctx.out, &mut book, capability, draft, intent)

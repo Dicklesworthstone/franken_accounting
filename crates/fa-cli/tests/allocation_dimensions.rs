@@ -236,6 +236,119 @@ impl Fixture {
 const TARGETS: &str = r#"[{"account":"6100","weight":3,"dimensions":{"cost_center":"ENG"}},{"account":"6100","weight":2,"dimensions":{"cost_center":"SALES"}}]"#;
 
 #[test]
+fn staged_allocation_review_rehearses_and_promotes_exact_effects() {
+    let f = Fixture::new();
+    let intent = f.allocation(
+        "staged-rent",
+        r#""total":"100.00 USD","source_side":"credit""#,
+        r#""method":"largest_remainder""#,
+        TARGETS,
+    );
+    let (review, path) = f.review("staged-rent", &intent);
+    f.import_driver(&path, "staged-rent");
+    let draft = "march-rent-allocation";
+    ok(&f.book, &["draft", "new", draft]);
+    let request = [
+        "allocate",
+        "--review",
+        &path,
+        "--digest",
+        text(&review, "review_digest"),
+        "--draft",
+        draft,
+    ];
+    let before_plan = f.head();
+    let mut invalid = request;
+    let wrong_digest = "0".repeat(64);
+    invalid[4] = &wrong_digest;
+    assert_eq!(run(&f.book, &invalid).0, 6);
+    assert_eq!(f.head(), before_plan);
+
+    let staged = ok(&f.book, &request);
+    assert_eq!(text(&staged, "event"), "draft_planned");
+    assert_eq!(
+        text(&staged, "proposal_digest"),
+        text(&review, "proposal_digest")
+    );
+    assert_eq!(f.head(), before_plan + 1);
+    let retry = ok(&f.book, &request);
+    assert_eq!(
+        text(&retry, "control_entry"),
+        text(&staged, "control_entry")
+    );
+    assert_eq!(get(&retry, "already_recorded"), &Json::Bool(true));
+    assert_eq!(f.head(), before_plan + 1);
+
+    let another = f.allocation(
+        "second-rent",
+        r#""total":"100.00 USD","source_side":"credit""#,
+        r#""method":"largest_remainder""#,
+        TARGETS,
+    );
+    let (other_review, other_path) = f.review("second-rent", &another);
+    let (exit, refusal) = run(
+        &f.book,
+        &[
+            "allocate",
+            "--review",
+            &other_path,
+            "--digest",
+            text(&other_review, "review_digest"),
+            "--draft",
+            draft,
+        ],
+    );
+    assert_eq!(exit, 2, "{}", refusal.render());
+    assert!(refusal.render().contains("cannot join a batch"));
+    assert_eq!(f.head(), before_plan + 1);
+
+    let at = f.head().to_string();
+    let rehearsed = ok(
+        &f.book,
+        &[
+            "close",
+            "dry-run",
+            "--include-recurring",
+            "--period",
+            "FY2026-P03",
+            "--staged-draft",
+            draft,
+            "--as-known-at",
+            &at,
+        ],
+    );
+    let drafts = get(&rehearsed, "drafts").as_arr().unwrap();
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(text(&drafts[0], "name"), draft);
+    let effects = get(&drafts[0], "effects").as_arr().unwrap();
+    assert_eq!(effects.len(), 1);
+    assert_eq!(text(&effects[0], "entry"), text(&staged, "entry"));
+    assert_eq!(f.head(), before_plan + 1);
+    f.assert_cell("SHARED", "100.00 USD", "0.00 USD");
+
+    assert_eq!(
+        run(&f.book, &["draft", "promote", draft, "--yes"]).0,
+        7,
+        "the preparer cannot promote their own draft"
+    );
+    assert_eq!(f.head(), before_plan + 1);
+    ok(
+        &f.book,
+        &["draft", "promote", draft, "--as", "controller", "--yes"],
+    );
+    f.assert_cell("SHARED", "100.00 USD", "100.00 USD");
+    f.assert_cell("ENG", "60.00 USD", "0.00 USD");
+    f.assert_cell("SALES", "40.00 USD", "0.00 USD");
+    let afterward = f.head();
+    let retry_after_promotion = ok(&f.book, &request);
+    assert_eq!(
+        text(&retry_after_promotion, "control_entry"),
+        text(&staged, "control_entry")
+    );
+    assert_eq!(f.head(), afterward);
+}
+
+#[test]
 fn two_key_allocation_preserves_exact_values_through_review_approval_and_posting() {
     let f = Fixture::new();
     let targets = r#"[{"account":"6100","basis":1,"value":10,"dimensions":{"cost_center":"ENG"}},{"account":"6100","basis":"1","value":"340282366920938463463374607431768211455","dimensions":{"cost_center":"SALES"}}]"#;

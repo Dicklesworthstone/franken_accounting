@@ -1004,6 +1004,16 @@ rechecks current exposure before retaining the proposal. If the unchanged
 calculation has zero adjustment, staging reports `fx_revaluation_noop`.
 MCP offers `fa_draft_stage_fx` for staging and `fa_fx_revalue` for review.
 
+For an explicit-total allocation, prepare an exact allocation review with
+`fa allocate --intent <intent.json> --review-out <review>`. Rehearse that review
+with `fa allocate --review <review> --digest <review-digest> --dry-run` to retain
+the driver Workpaper when needed. Then use `fa allocate --review <review>
+--digest <review-digest> --draft <owned-draft>` to stage the reviewed entry in an
+otherwise empty draft. MCP accepts the same review bytes, digest and draft
+through `fa_post_allocate`. Include the draft in the close rehearsal and use
+an independent reviewer for promotion. Balance-derived reviews continue
+through their source-revalidating allocation command.
+
 Once the drafts are staged, a controller can use their names directly in
 `close-tasks.json`:
 

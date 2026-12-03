@@ -125,6 +125,142 @@ fn intent(key: &str, amount: &str) -> JsonValue {
 }
 
 #[test]
+fn allocate_stage_review_uses_owned_draft_over_stdio() {
+    let fixture = Fixture::with_chart(
+        r#"{"accounts":[
+            {"code":"6000","name":"Shared Rent","type":"Expense","unit":"USD"},
+            {"code":"6100","name":"Operations Rent","type":"Expense","unit":"USD"},
+            {"code":"6200","name":"Field Rent","type":"Expense","unit":"USD"}
+        ]}"#,
+    );
+    let principal = "allocation-preparer";
+    let run = |args: &[&str]| {
+        let mut argv = args.to_vec();
+        argv.extend(["--book", &fixture.book_arg, "--json"]);
+        wire(&cli_data(&argv))
+    };
+    let file = fixture.dir.join("allocate-rent.json");
+    std::fs::write(
+        &file,
+        r#"{"source":"6000","total":"25.00 USD","source_side":"credit","effective_date":"2026-03-10","idempotency_key":"mcp-allocation-review","targets":[{"account":"6100","weight":10000},{"account":"6200","weight":1}]}"#,
+    )
+    .unwrap();
+    let review = run(&[
+        "allocate",
+        "--intent",
+        file.to_str().unwrap(),
+        "--review-only",
+        "--as",
+        principal,
+    ]);
+    let bytes = review["bytes"].as_str().unwrap();
+    let digest = review["review_digest"].as_str().unwrap();
+    assert_eq!(review["legs"].as_array().unwrap().len(), 2, "{review}");
+    run(&[
+        "allocate",
+        "--review",
+        bytes,
+        "--digest",
+        digest,
+        "--dry-run",
+        "--as",
+        principal,
+    ]);
+    run(&[
+        "draft",
+        "new",
+        "foreign-allocation",
+        "--as",
+        "other-preparer",
+    ]);
+    let draft = "owned-allocation";
+    run(&["draft", "new", draft, "--as", principal]);
+    let book_info = run(&["book", "info"]);
+    let book_id = u128::from_str_radix(book_info["book_id"].as_str().unwrap(), 16).unwrap();
+    let branch = fa::draft_branch(fa::Id128(book_id.to_be_bytes()), draft).to_hex();
+    let issue = |name, covers_zero_target| {
+        let token = fixture.dir.join(name);
+        let mut args = vec![
+            "capability",
+            "issue",
+            "--holder",
+            principal,
+            "--profile",
+            "agent",
+            "--op",
+            "read",
+            "--op",
+            "post",
+            "--branch",
+            &branch,
+            "--account",
+            "6000",
+            "--account",
+            "6100",
+            "--out",
+            token.to_str().unwrap(),
+            "--as",
+            "steward",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+            "--grant",
+            "post",
+        ];
+        if covers_zero_target {
+            args.extend(["--account", "6200"]);
+        }
+        run(&args);
+        token
+    };
+    let restricted = issue("restricted-allocation.token", false);
+    let complete = issue("complete-allocation.token", true);
+    let mut mcp = Mcp::start_with(&fixture.book, &["--token", restricted.to_str().unwrap()]);
+    mcp.discover();
+
+    let (error, body, _) = call_tool(
+        &mut mcp,
+        "fa_post_allocate",
+        json!({"review":bytes, "digest":digest, "draft":"foreign-allocation"}),
+    );
+    assert!(error, "{body}");
+    assert_eq!(structured_error(&body)["exit"], 7);
+    let (error, body, _) = call_tool(
+        &mut mcp,
+        "fa_post_allocate",
+        json!({"review":bytes, "digest":digest, "draft":draft}),
+    );
+    assert!(error, "scope must cover the zero-share target: {body}");
+    let refusal = structured_error(&body);
+    assert_eq!(refusal["exit"], 7);
+    assert!(
+        refusal["message"]
+            .as_str()
+            .unwrap()
+            .contains("does not admit account "),
+        "{body}"
+    );
+    assert_eq!(mcp.finish(), 0);
+    let owned = wire(&fixture.draft(draft));
+    assert_eq!(owned["intents"], json!([]));
+
+    let mut mcp = Mcp::start_with(&fixture.book, &["--token", complete.to_str().unwrap()]);
+    mcp.discover();
+    let (error, body, _) = call_tool(
+        &mut mcp,
+        "fa_post_allocate",
+        json!({"review":bytes, "digest":digest, "draft":draft}),
+    );
+    assert!(!error, "{body}");
+    let staged = wire(&body);
+    assert_eq!(staged["name"], draft);
+    assert_eq!(staged["proposal_digest"], review["proposal_digest"]);
+    assert_eq!(mcp.finish(), 0);
+    fixture.assert_unposted(staged["entry"].as_str().unwrap());
+}
+
+#[test]
 fn period_only_close_discovery_preserves_read_only_stdio_authority() {
     let fixture = Fixture::new();
     let before = head(&fixture.book_arg);

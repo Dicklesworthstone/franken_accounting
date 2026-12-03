@@ -1209,6 +1209,15 @@ pub(crate) enum Admission {
 }
 
 impl Admission {
+    fn effect_branch(self, proposal_branch: Id128) -> Id128 {
+        match self {
+            Self::PlanDraft(token) => token.branch(),
+            Self::Promote(token) => token.branch(),
+            Self::ScratchDraft(token) => token.branch(),
+            _ => proposal_branch,
+        }
+    }
+
     /// Source derivation is part of an already authorized native draft act
     /// only when the retained capability is explicitly confined to the same
     /// private token's branch. Callers still run `authorize_request` first.
@@ -1260,12 +1269,7 @@ pub(crate) fn authorize_request<V: asupersync::fs::Vfs + Clone>(
             value: "a direct commit without a verified plan certificate".into(),
         })));
     }
-    let branch = match admission {
-        Admission::PlanDraft(token) => token.branch(),
-        Admission::Promote(token) => token.branch(),
-        Admission::ScratchDraft(token) => token.branch(),
-        _ => proposal.branch_id,
-    };
+    let branch = admission.effect_branch(proposal.branch_id);
     let scope = match authorize_effects_in_branch(
         db,
         book,
@@ -3950,6 +3954,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
             proposal,
             &req.capability,
             scope.as_ref(),
+            admission.effect_branch(proposal.branch_id),
         )?
     {
         txn.abort();
