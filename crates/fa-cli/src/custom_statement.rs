@@ -485,6 +485,7 @@ fn report(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 "reading a reported company statement",
             )?;
         }
+        let _ = book.read_scope(who, &cap)??;
         let (known_at, instant) = known_at_read_flag(args, book, out, &cap)?;
         if instant.is_some() {
             return Err(usage(

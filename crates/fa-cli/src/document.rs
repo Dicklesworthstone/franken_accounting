@@ -176,10 +176,28 @@ fn list_docs(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read"])?;
-    let book = ctx
-        .books
-        .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let (known_at, _) = crate::cli::known_at_flag(args, &book, &ctx.out)?;
+    let mut requested = None;
+    let out = &ctx.out;
+    let book = ctx.books.open_admitted_unstamped(args, |book| {
+        crate::rea::admit_read(book, who, &cap)?;
+        let (at, _) = crate::cli::known_at_flag(args, book, out)?;
+        if let Some(seq) = at {
+            let head = book.head()?;
+            if seq > head {
+                return Err(Fail::Book(fa::BookError::Registers(
+                    fa_registers::RegisterError::InvalidSelection(format!(
+                        "known-at sequence {} is beyond book head {}",
+                        seq.0, head.0
+                    )),
+                )));
+            }
+        }
+        requested = Some(at);
+        Ok(())
+    })?;
+    let known_at = requested.flatten();
+    let at = known_at.unwrap_or(book.head()?);
+    ctx.out.at_prefix(&book, at);
     let documents: Vec<_> = book
         .documents(known_at)??
         .into_iter()
@@ -193,11 +211,7 @@ fn list_docs(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .iter()
         .map(|d| format!("{} {:>8} bytes  {}", hex(&d.oid.0), d.size, d.mime))
         .collect();
-    // open_admitted stamped the coordinate; stamping again here would drop
-    // the instant resolution an --as-known-at <RFC3339> recorded.
-    if let Some(seq) = known_at {
-        ctx.out.known_at(seq);
-    }
+    ctx.out.at_prefix(&book, at);
     ctx.out.event(
         "documents",
         vec![

@@ -1395,4 +1395,58 @@ fn instant_reads_preserve_time_evidence_and_refuse_future_prefix_on_asset_subled
             "{label} must not log AccessEvent on future seq"
         );
     }
+
+    // 3. Explicit head + 1 on `access log --through`, `document list --as-known-at`,
+    //    and `query ... AS KNOWN AT` must refuse before committing an AccessEvent.
+    let before = f.head();
+    let future = (before + 1).to_string();
+    let query_stmt = format!("CALL fa.access_log AS KNOWN AT {future}");
+    for (label, args) in [
+        (
+            "access log --through",
+            vec![
+                "--token",
+                reader.as_str(),
+                "access",
+                "log",
+                "--through",
+                future.as_str(),
+            ],
+        ),
+        (
+            "document list --as-known-at",
+            vec![
+                "--token",
+                reader.as_str(),
+                "document",
+                "list",
+                "--as-known-at",
+                future.as_str(),
+            ],
+        ),
+        (
+            "query AS KNOWN AT",
+            vec!["--token", reader.as_str(), "query", query_stmt.as_str()],
+        ),
+    ] {
+        let (exit, refused) = f.run(&args);
+        assert_eq!(exit, 2, "{label}: {}", refused.render());
+        assert_eq!(
+            refused.get("coordinate"),
+            Some(&Json::Null),
+            "{label}: {}",
+            refused.render()
+        );
+        assert_eq!(
+            refused.get("book"),
+            Some(&Json::Null),
+            "{label}: {}",
+            refused.render()
+        );
+        assert_eq!(
+            f.head(),
+            before,
+            "{label} must not log AccessEvent on future seq"
+        );
+    }
 }

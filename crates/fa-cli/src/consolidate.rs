@@ -82,6 +82,18 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
                 ),
             ));
         }
+        if let Some(seq) = seq {
+            let head = book.head()?;
+            if seq > head {
+                return Err(Fail::Refusal(fa_journal::Refusal::new(
+                    fa_journal::refusal::code::STRUCTURE,
+                    fa_journal::exit::USAGE,
+                    format!("known-at {} is beyond the book head {}", seq.0, head.0),
+                    "plan §7.5 (recorded/effective report coordinates)",
+                    "select a retained known-at frontier at or before the book head",
+                )));
+            }
+        }
         known_at = Some(seq);
         Ok(())
     })?;
@@ -1073,7 +1085,20 @@ fn recon_book_to_book(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 )
             });
         }
-        known_at = Some(known_at_read_flag(args, book, out, &capability)?.0);
+        let at = known_at_read_flag(args, book, out, &capability)?.0;
+        if let Some(seq) = at {
+            let head = book.head()?;
+            if seq > head {
+                return Err(Fail::Refusal(fa_journal::Refusal::new(
+                    fa_journal::refusal::code::STRUCTURE,
+                    fa_journal::exit::USAGE,
+                    format!("known-at {} is beyond the book head {}", seq.0, head.0),
+                    "plan §7.5 (recorded/effective report coordinates)",
+                    "select a retained known-at frontier at or before the book head",
+                )));
+            }
+        }
+        known_at = Some(at);
         Ok(())
     })?;
     let parent_mode = parent_mode

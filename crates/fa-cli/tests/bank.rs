@@ -4663,6 +4663,62 @@ fn warehouse_export_runs_the_hosts_fwc_and_verifies_its_receipt() {
         &["finding", "record", "graph.kiting", "--grant", "reconcile"],
     );
     assert_eq!(integer(data(&recorded), "finding_count"), 1);
+
+    // Forging outer TOML coordinate fields (`known_at_seq` or `effective_through`)
+    // on a `--report` warehouse receipt must fail verification (exit 8) even when
+    // the forged sequence exists on this book and `canonical_hex` is untouched.
+    let orig_receipt = std::fs::read_to_string(&receipt_path).unwrap();
+    let orig_seq = integer(exp_data, "known_at");
+    let later_seq = head(&f.book);
+    assert!(later_seq > orig_seq);
+    let forged_seq_receipt = orig_receipt.replacen(
+        &format!("known_at_seq = {orig_seq}"),
+        &format!("known_at_seq = {later_seq}"),
+        1,
+    );
+    assert_ne!(forged_seq_receipt, orig_receipt);
+    let forged_seq_path = f.dir.join("warehouse-receipt-forged-seq.toml");
+    std::fs::write(&forged_seq_path, forged_seq_receipt).unwrap();
+    let (fs_code, fs_out) = run_wh(
+        &bin,
+        &[
+            "verify",
+            "export",
+            "warehouse",
+            forged_seq_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(fs_code, 8, "{}", fs_out.render());
+    assert!(
+        text(data(&fs_out), "message").contains("known_at_seq"),
+        "{}",
+        fs_out.render()
+    );
+
+    let orig_through = text(exp_data, "effective_through");
+    let forged_date_receipt = orig_receipt.replacen(
+        &format!("effective_through = \"{orig_through}\""),
+        "effective_through = \"2099-12-31\"",
+        1,
+    );
+    assert_ne!(forged_date_receipt, orig_receipt);
+    let forged_date_path = f.dir.join("warehouse-receipt-forged-date.toml");
+    std::fs::write(&forged_date_path, forged_date_receipt).unwrap();
+    let (fd_code, fd_out) = run_wh(
+        &bin,
+        &[
+            "verify",
+            "export",
+            "warehouse",
+            forged_date_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(fd_code, 8, "{}", fd_out.render());
+    assert!(
+        text(data(&fd_out), "message").contains("effective_through"),
+        "{}",
+        fd_out.render()
+    );
     let digest = text(data(&recorded), "certificate");
     let kiting_bin = f.dir.join("wh-kiting");
     std::fs::create_dir(&kiting_bin).unwrap();

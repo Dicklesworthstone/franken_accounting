@@ -25,6 +25,7 @@ const ACTION_FIELDS: &[&str] = &[
     "verify_bank_reconciliation",
     "verify_bank_instrument_coverage",
     "require_current_statement_issuance",
+    "post_recurring",
 ];
 
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
@@ -244,6 +245,23 @@ fn task_definition(text: &str) -> Result<Vec<TaskInput>, Fail> {
                     EXAMPLE,
                 ));
             }
+            ("post_recurring", Json::Int(value)) => {
+                let seq = u64::try_from(*value)
+                    .ok()
+                    .filter(|seq| *seq > 0)
+                    .ok_or_else(|| {
+                        usage("post_recurring needs a positive recorded sequence", EXAMPLE)
+                    })?;
+                ReviewedCloseAction::PostRecurring {
+                    source_known_at: fgdb_types::CommitSeq(seq),
+                }
+            }
+            ("post_recurring", _) => {
+                return Err(usage(
+                    "post_recurring must be an integer recorded sequence",
+                    EXAMPLE,
+                ));
+            }
             _ => return Err(Fail::Internal("unrecognized close action".into())),
         };
         tasks.push(TaskInput {
@@ -327,6 +345,14 @@ fn view_json(view: &CloseRunView) -> Json {
                     ),
                     Some(CloseTaskBodyAction::RequireCurrentStatementIssuance { .. }) => (
                         "require-current-statement-issuance",
+                        Json::Null,
+                        Json::Null,
+                        Json::Null,
+                        Json::Null,
+                        Json::Null,
+                    ),
+                    Some(CloseTaskBodyAction::PostRecurring(_)) => (
+                        "post-recurring",
                         Json::Null,
                         Json::Null,
                         Json::Null,
@@ -926,13 +952,17 @@ pub(super) fn step(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "pass --plan <file> and the approvals of its proposal_digest",
         ));
     }
-    let principal = ctx.principal(args);
+    let mut principal = ctx.principal(args);
     let ops: &[&str] = if preview || args.flag("--plan").is_some() {
         &["read", "close"]
     } else {
         &["read", "close", "approve"]
     };
-    let capability = ctx.capability(args, ops)?;
+    let mut capability = ctx.capability(args, ops)?;
+    let embedded_system_step = ctx.authority().is_none()
+        && !ctx.routed_through_daemon()
+        && args.flag("--as") == Some("system")
+        && args.flag("--rehearsal").is_some();
     let mut book = ctx.books.open_admitted(args, |book| {
         admit_close_control(book, principal, &capability, preview)
     })?;
@@ -1005,6 +1035,30 @@ pub(super) fn step(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ("file", args.flag("--plan-out").map_or(Json::Null, s)),
         ], &format!("close {name}/{task}: {} → {}; review proposal {}, then execute these unchanged plan bytes with the transition's required approvals", plan.from.name(), plan.to.name(), hex(&digest)));
         return Ok(());
+    }
+    // The embedded owner can invoke the book's existing System recurring
+    // admission for this exact reviewed task. A client's bound authority is
+    // never converted to System, and this grants no other task effects.
+    if embedded_system_step {
+        let view = book
+            .close_run_status(name, &capability)??
+            .ok_or_else(|| usage(format!("close run {name} does not exist"), EXAMPLE))?;
+        if view.body.tasks.iter().any(|body| {
+            body.id == task && matches!(body.action, CloseTaskBodyAction::PostRecurring(_))
+        }) {
+            principal = fa_journal::rows::system_principal(book.context().book_id);
+            capability = fa_policy::Capability::new(
+                principal,
+                fa_policy::Profile::System,
+                &[
+                    fa_policy::Op::Read,
+                    fa_policy::Op::Close,
+                    fa_policy::Op::Post,
+                ],
+                principal,
+            )
+            .map_err(|error| Fail::Internal(error.to_string()))?;
+        }
     }
     let plan = args
         .flag("--plan")
@@ -1118,6 +1172,10 @@ mod tests {
             r#"[{"id":"x","verify_bank_instrument_coverage":["D:00"]}]"#,
             r#"[{"id":"x","verify_bank_instrument_coverage":[],"transition":"close"}]"#,
             r#"[{"id":"x","verify_bank_instrument_coverage":[],"verify_bank_reconciliation":"D:00"}]"#,
+            r#"[{"id":"x","post_recurring":0}]"#,
+            r#"[{"id":"x","post_recurring":-1}]"#,
+            r#"[{"id":"x","post_recurring":"12"}]"#,
+            r#"[{"id":"x","post_recurring":12,"transition":"close"}]"#,
         ] {
             assert!(task_definition(text).is_err(), "{text}");
         }
@@ -1133,6 +1191,19 @@ mod tests {
             TaskAction::Reviewed(ReviewedCloseAction::PeriodTransition(
                 PeriodTransition::Lock
             ))
+        );
+    }
+
+    #[test]
+    fn recurring_close_task_selects_the_exact_recorded_prefix() {
+        let tasks =
+            task_definition(r#"[{"id":"recurring","post_recurring":18446744073709551615}]"#)
+                .unwrap_or_else(|_| panic!("a bounded recorded sequence parses"));
+        assert_eq!(
+            tasks[0].action,
+            TaskAction::Reviewed(ReviewedCloseAction::PostRecurring {
+                source_known_at: fgdb_types::CommitSeq(u64::MAX),
+            })
         );
     }
 

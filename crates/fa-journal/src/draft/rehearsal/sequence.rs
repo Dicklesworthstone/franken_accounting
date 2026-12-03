@@ -3,7 +3,10 @@
 //! the older hypothetical database as though that were the authority frontier.
 
 use super::*;
-use crate::recurring::{RecurringCloseRehearsal, rehearse_recurring_close_into};
+use crate::recurring::{
+    RecurringCloseRehearsal, rehearse_recurring_close_into, stage_reviewed_close,
+};
+use fa_model::close_run::RecurringCloseSelection;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftSequenceRehearsalRequest {
@@ -25,6 +28,20 @@ pub struct DraftRehearsalStep {
 pub struct DraftSequenceRehearsal {
     pub seq_map: SeqMap,
     pub steps: Vec<DraftRehearsalStep>,
+}
+
+/// The recurring input committed by the close graph, distinguished from the
+/// moving census used by a standalone close forecast.
+pub struct ReviewedRecurringTask<'a> {
+    pub period: &'a str,
+    pub task: VId,
+    pub selection: &'a RecurringCloseSelection,
+}
+
+/// Pending monetary effects in one replay of a durable close graph.
+pub struct CloseEffectsRehearsal {
+    pub sequence: DraftSequenceRehearsal,
+    pub recurring: Option<BatchPosted>,
 }
 
 /// The ordered recurring effects and draft publications on the same replay
@@ -152,7 +169,102 @@ pub async fn rehearse_recurring_and_drafts_into<V: Vfs + Clone>(
     Ok(Ok((target, RecurringDraftRehearsal { recurring, drafts })))
 }
 
-/// Both callers own the replay and have already admitted the original
+/// Replay a durable close graph's pending monetary effects. The recurring task
+/// uses the same single outcome publication as live execution, without
+/// claiming that a scratch reviewer has System or close execution authority.
+pub async fn rehearse_close_effects_into<V: Vfs + Clone>(
+    source: &mut Database<V>,
+    mut target: Database<MemVfs>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    reviewer: &Capability,
+    request: DraftSequenceRehearsalRequest,
+    recurring: Option<ReviewedRecurringTask<'_>>,
+) -> Outcome<(Database<MemVfs>, CloseEffectsRehearsal)> {
+    let Some(recurring) = recurring else {
+        return Ok(
+            rehearse_drafts_into(source, target, cx, book, reviewer, request)
+                .await?
+                .map(|(target, sequence)| {
+                    (
+                        target,
+                        CloseEffectsRehearsal {
+                            sequence,
+                            recurring: None,
+                        },
+                    )
+                }),
+        );
+    };
+    let scope = match crate::policy::admit_reads(source, book, reviewer.holder(), reviewer)? {
+        Ok(scope) => scope,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if let Err(refusal) = scope.whole_book(request.known_at) {
+        return Ok(Err(refusal));
+    }
+    if let Err(refusal) = check_sequence(&request.names) {
+        return Ok(Err(refusal));
+    }
+    if target.frontier()? != CommitSeq(0)
+        || !crate::op_witness::vertices_at(&target, CommitSeq(0))?.is_empty()
+    {
+        return Ok(Err(usage(
+            "a close rehearsal requires an empty memory database at sequence zero",
+            "create a fresh open_memory database for this rehearsal",
+        )));
+    }
+    let seq_map = match crate::scratch::replay_into_preserving_publications(
+        source,
+        &mut target,
+        cx,
+        book,
+        request.known_at,
+    )
+    .await?
+    {
+        Ok(map) => map,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if target.frontier()? != request.known_at {
+        return Err(corrupt(
+            "close effects replay selected a different source prefix",
+        ));
+    }
+    let mut staged =
+        match stage_reviewed_close(&mut target, cx, book, recurring.period, recurring.selection)? {
+            Ok(staged) => staged,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+    let outcome = match staged.stage_outcome(&mut target, cx, book, recurring.task)? {
+        Ok(outcome) => outcome,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let entries = staged.entries.clone();
+    let recorded_at = match staged.commit(&mut target, cx, None).await? {
+        Ok(seq) => seq,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let steps = match apply_draft_sequence(source, &mut target, cx, book, &request, 0).await? {
+        Ok(steps) => steps,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    Ok(Ok((
+        target,
+        CloseEffectsRehearsal {
+            sequence: DraftSequenceRehearsal { seq_map, steps },
+            recurring: Some(BatchPosted {
+                outcome,
+                entries,
+                periods: Vec::new(),
+                recorded_at,
+                already_recorded: false,
+            }),
+        },
+    )))
+}
+
+/// The callers own the replay and have already admitted the original
 /// source. They return the target only if every ordered effect succeeds.
 async fn apply_draft_sequence<V: Vfs + Clone>(
     source: &Database<V>,

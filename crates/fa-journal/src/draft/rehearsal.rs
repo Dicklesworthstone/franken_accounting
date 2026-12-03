@@ -20,8 +20,9 @@ use crate::scratch::SeqMap;
 
 mod sequence;
 pub use sequence::{
-    DraftRehearsalStep, DraftSequenceRehearsal, DraftSequenceRehearsalRequest,
-    RecurringDraftRehearsal, rehearse_drafts_into, rehearse_recurring_and_drafts_into,
+    CloseEffectsRehearsal, DraftRehearsalStep, DraftSequenceRehearsal,
+    DraftSequenceRehearsalRequest, RecurringDraftRehearsal, ReviewedRecurringTask,
+    rehearse_close_effects_into, rehearse_drafts_into, rehearse_recurring_and_drafts_into,
 };
 
 const SOURCE_FORMAT: &[u8] = b"fa:draft-rehearsal-source:v1";

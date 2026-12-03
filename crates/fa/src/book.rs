@@ -4342,16 +4342,17 @@ impl Book {
         )))
     }
 
-    /// Rehearse multiple complete drafts in one freshly owned scratch book.
+    /// Rehearse a close graph's monetary effects in one owned scratch book.
     /// Original-source current authority is admitted before allocation or
     /// observation and never replaced by the historical scratch policy.
-    pub(crate) fn rehearse_drafts_at(
+    pub(crate) fn rehearse_close_effects_at(
         &mut self,
         principal: VId,
         capability: &fa_journal::Capability,
         names: Vec<String>,
         known_at: CommitSeq,
-    ) -> Outcome<(Book, fa_journal::draft::DraftSequenceRehearsal)> {
+        recurring: Option<fa_journal::draft::ReviewedRecurringTask<'_>>,
+    ) -> Outcome<(Book, fa_journal::draft::CloseEffectsRehearsal)> {
         if let Err(refusal) = self.read_scope(principal, capability)? {
             return Ok(Err(refusal));
         }
@@ -4379,33 +4380,36 @@ impl Book {
         let entropy = Entropy::production();
         let rehearsed = match &mut self.store {
             Store::Memory(core) => scratch_runtime
-                .block_on(core.rehearse_drafts_into(
+                .block_on(core.rehearse_close_effects_into(
                     &scratch_purposes,
                     target,
                     &keys,
                     capability,
                     request,
                     entropy,
+                    recurring,
                 ))?
                 .map(|(copy, rehearsal)| (Store::Memory(copy), rehearsal)),
             Store::Dir(core) => scratch_runtime
-                .block_on(core.rehearse_drafts_into(
+                .block_on(core.rehearse_close_effects_into(
                     &scratch_purposes,
                     target,
                     &keys,
                     capability,
                     request,
                     entropy,
+                    recurring,
                 ))?
                 .map(|(copy, rehearsal)| (Store::ScratchDir(copy), rehearsal)),
             Store::ScratchDir(core) => scratch_runtime
-                .block_on(core.rehearse_drafts_into(
+                .block_on(core.rehearse_close_effects_into(
                     &scratch_purposes,
                     target,
                     &keys,
                     capability,
                     request,
                     entropy,
+                    recurring,
                 ))?
                 .map(|(copy, rehearsal)| (Store::ScratchDir(copy), rehearsal)),
         };

@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 
 use asupersync::fs::Vfs;
+use fa_model::close_run::{RecurringCloseSelection, close_task_entries_digest};
 use fa_model::entry::{RECURRING_OCCURRENCE_EXTENSION, RECURRING_SCHEDULE_EXTENSION};
 use fa_model::symbols::{label, property, relation};
 use fa_model::{
@@ -26,9 +27,10 @@ use fgdb_delta_types::{DeltaRow, ElementId};
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CanonicalScalar, CommitSeq, MarkerRef, VId};
 
+use crate::batch::{AggregateProofs, MemberPreparation, OutcomeBody, TemplateByteTracker};
 use crate::genesis::BookContext;
 use crate::policy;
-use crate::post::{PostPreparation, PostRequest};
+use crate::post::{Admission, PostPreparation, PostRequest};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
 use crate::rows::{bytes, edge_id, scalar_bytes, scalar_text};
 use crate::sweep::{SweepRequest, Tick, conflict, decode_entry};
@@ -244,6 +246,7 @@ pub(crate) struct Executing {
     schedule: VId,
     index: u64,
     tick: Tick,
+    reviewed_close: bool,
 }
 
 fn corrupt(why: impl Into<String>) -> KernelError {
@@ -1312,7 +1315,7 @@ pub fn discover_recurring_close_inputs<V: Vfs + Clone>(
         Ok(at) => at,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    Ok(read_close_inputs_at(db, ctx, book, period, at, limit)?.map(|plan| plan.inputs))
+    Ok(read_close_inputs_at(db, ctx, book, period, at, limit, None)?.map(|plan| plan.inputs))
 }
 
 struct RecurringClosePlan {
@@ -1321,6 +1324,11 @@ struct RecurringClosePlan {
     tick: Option<Tick>,
 }
 
+const CLOSE_LIMIT: NonZeroUsize = match NonZeroUsize::new(fa_model::limits::MAX_BATCH_ENTRIES) {
+    Some(limit) => limit,
+    None => panic!("the registered native batch bound is zero"),
+};
+
 fn read_close_inputs_at<V: Vfs + Clone>(
     db: &Database<V>,
     ctx: &PurposeContexts,
@@ -1328,6 +1336,7 @@ fn read_close_inputs_at<V: Vfs + Clone>(
     period: &str,
     at: CommitSeq,
     limit: NonZeroUsize,
+    retained_tick: Option<(Tick, EntryRef)>,
 ) -> Outcome<RecurringClosePlan> {
     ctx.query().with_restriction(|| {
         let Some(period) = crate::period_creation::canonical_period_at(db, book, period, at)?
@@ -1371,16 +1380,27 @@ fn read_close_inputs_at<V: Vfs + Clone>(
                         "raise the discovery bound or have the authorized sweeper resolve overdue occurrences before choosing a new prefix",
                     )));
                 }
-                let (tick, _) = match time {
-                    Some(time) => time,
-                    None => match close_time_evidence(db, at, fold.latest_tick, through)? {
-                        Ok(verified) => {
-                            time = Some(verified);
-                            verified
+                if time.is_none() {
+                    if crate::sweep::latest_tick_at(db, Some(at))? != fold.latest_tick.map(|(_, tick)| tick) {
+                        return Err(corrupt("latest TimeEvidence differs from its journal fold"));
+                    }
+                    let verified = match retained_tick {
+                        Some((tick, expected)) => {
+                            match authenticate_close_tick(db, at, tick, through, None)? {
+                                Ok((_, actual)) if expected != actual => {
+                                    return Err(corrupt("retained close tick identity changed"));
+                                }
+                                result => result,
+                            }
                         }
+                        None => close_time_evidence(db, at, fold.latest_tick, through)?,
+                    };
+                    time = match verified {
+                        Ok(verified) => Some(verified),
                         Err(refusal) => return Ok(Err(refusal)),
-                    },
-                };
+                    };
+                }
+                let (tick, _) = time.ok_or_else(|| corrupt("close tick was not selected"))?;
                 occurrences.push(RecurringCloseOccurrence {
                     schedule,
                     schedule_name: record.plan.spec.name.clone(),
@@ -1434,11 +1454,7 @@ pub async fn rehearse_recurring_close_into<V: Vfs + Clone>(
     if let Err(refusal) = crate::scratch::ensure_history(source, ctx).await? {
         return Ok(Err(refusal));
     }
-    const LIMIT: NonZeroUsize = match NonZeroUsize::new(fa_model::limits::MAX_BATCH_ENTRIES) {
-        Some(limit) => limit,
-        None => panic!("the registered native batch bound is zero"),
-    };
-    let original = match read_close_inputs_at(source, ctx, book, period, at, LIMIT)? {
+    let original = match read_close_inputs_at(source, ctx, book, period, at, CLOSE_LIMIT, None)? {
         Ok(plan) => plan.inputs,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -1454,13 +1470,14 @@ pub async fn rehearse_recurring_close_into<V: Vfs + Clone>(
         Ok(map) => map,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let copied =
-        read_close_inputs_at(&target, ctx, book, period, at, LIMIT)?.map_err(|refusal| {
+    let copied = read_close_inputs_at(&target, ctx, book, period, at, CLOSE_LIMIT, None)?.map_err(
+        |refusal| {
             corrupt(format!(
                 "scratch refused original close inputs: {}",
                 refusal.message
             ))
-        })?;
+        },
+    )?;
     if copied.inputs != original || target.frontier()? != at {
         return Err(corrupt(
             "scratch recurring inputs differ from their original prefix",
@@ -1479,6 +1496,7 @@ pub async fn rehearse_recurring_close_into<V: Vfs + Clone>(
             schedule: candidate.schedule,
             index: candidate.index,
             tick,
+            reviewed_close: false,
         };
         let request = occurrence_request(&record.plan, token)?;
         let preparation = crate::post::prepare_recurring(&mut target, ctx, book, request, token)?;
@@ -1518,43 +1536,51 @@ fn close_time_evidence<V: Vfs + Clone>(
     folded: Option<(CommitSeq, Tick)>,
     through: DateDay,
 ) -> Outcome<(Tick, EntryRef)> {
-    let projected = crate::sweep::latest_tick_at(db, Some(at))?;
-    if projected != folded.map(|(_, tick)| tick) {
-        return Err(corrupt("latest TimeEvidence differs from its journal fold"));
-    }
-    let unavailable = || {
-        Refusal::new(
-            code::PLAN_INVALIDATED,
-            exit::CONFLICT,
-            format!(
-                "no latest TimeEvidence certifies the close cutoff {through} at sequence {}",
-                at.0
-            ),
-            "plan §7.1a, §7.5 and §7.6 (committed civil time for scheduled close effects)",
-            "journal a corroborated tick covering the final day in the book's time zone and select a prefix containing it",
-        )
-    };
     let Some((seq, tick)) = folded else {
-        return Ok(Err(unavailable()));
+        return Ok(Err(close_tick_unavailable(at, through)));
     };
+    authenticate_close_tick(db, at, tick, through, Some(seq))
+}
+
+fn close_tick_unavailable(at: CommitSeq, through: DateDay) -> Refusal {
+    Refusal::new(
+        code::PLAN_INVALIDATED,
+        exit::CONFLICT,
+        format!(
+            "no latest TimeEvidence certifies the close cutoff {through} at sequence {}",
+            at.0
+        ),
+        "plan §7.1a, §7.5 and §7.6 (committed civil time for scheduled close effects)",
+        "journal a corroborated tick covering the final day in the book's time zone and select a prefix containing it",
+    )
+}
+
+fn authenticate_close_tick<V: Vfs + Clone>(
+    db: &Database<V>,
+    at: CommitSeq,
+    tick: Tick,
+    through: DateDay,
+    expected_seq: Option<CommitSeq>,
+) -> Outcome<(Tick, EntryRef)> {
     let row = db
         .vertex_at(tick.entry, at)?
-        .ok_or_else(|| corrupt("latest TimeEvidence is missing"))?;
+        .ok_or_else(|| corrupt("selected TimeEvidence is missing"))?;
     let entry = crate::entry_storage::decode_at(db, &row, at)?;
-    if row.created_at != seq
+    if expected_seq.is_some_and(|seq| seq != row.created_at)
         || !crate::entry_storage::mirrors_match(&row, &entry)?
         || !crate::outcome::verify_control_recorded_at(db, &row, &entry, at)?
     {
         return Err(corrupt(
-            "latest TimeEvidence is not its original control outcome",
+            "selected TimeEvidence is not its original control outcome",
         ));
     }
     if !matches!(
         entry.proposal.control,
         Some(ControlPayload::TimeTick {
+            observed_utc_ns,
             monotonic_ok: true,
             ..
-        })
+        }) if observed_utc_ns == tick.observed_utc_ns
     ) {
         return Ok(Err(crate::sweep::uncorroborated(tick)));
     }
@@ -1562,9 +1588,373 @@ fn close_time_evidence<V: Vfs + Clone>(
         .and_then(|spec| spec.time_zone_policy)
         .ok_or_else(|| corrupt("schedule book has no time-zone policy"))?;
     if time_zone.civil_date(tick.observed_utc_ns) < through {
-        return Ok(Err(unavailable()));
+        return Ok(Err(close_tick_unavailable(at, through)));
     }
     Ok(Ok((tick, entry.entry_ref(row.vid))))
+}
+
+fn close_selection_changed(message: &str) -> Refusal {
+    Refusal::new(
+        code::PLAN_INVALIDATED,
+        exit::CONFLICT,
+        message,
+        "plan §7.5 and §7.6 (exact reviewed recurring close effects)",
+        "prepare a new close run from the current recurring inventory and review its complete effects",
+    )
+}
+
+/// A completed recurring task is still sufficient for the terminal period
+/// action only while the current period has no unminted due occurrences.
+pub(crate) fn close_cutoff_is_clear<V: Vfs + Clone>(
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    period: &str,
+    at: CommitSeq,
+) -> Result<bool, KernelError> {
+    let plan = read_close_inputs_at(db, ctx, book, period, at, NonZeroUsize::MIN, None)?;
+    Ok(plan.is_ok_and(|plan| plan.inputs.occurrences.is_empty()))
+}
+
+pub(crate) struct StagedRecurringClose {
+    pub(crate) txn: WriteTxn,
+    pub(crate) tracker: TemplateByteTracker,
+    pub(crate) entries: Vec<EntryRef>,
+    planners: BTreeMap<VId, Capability>,
+}
+
+pub(crate) fn close_outcome_key(book: &BookContext, task: VId) -> ([u8; 32], VId) {
+    let key = domain_digest(
+        b"fa:close-recurring-outcome-key:v1",
+        &[&task.0.to_le_bytes()],
+    );
+    let system = crate::rows::system_principal(book.book_id);
+    (
+        key,
+        fa_model::intent_outcome_vid(book.book_id, &system.0.to_le_bytes(), &key),
+    )
+}
+
+impl StagedRecurringClose {
+    pub(crate) fn stage_outcome<V: Vfs + Clone>(
+        &mut self,
+        db: &mut Database<V>,
+        ctx: &PurposeContexts,
+        book: &BookContext,
+        task: VId,
+    ) -> Outcome<VId> {
+        let (key, effect) = close_outcome_key(book, task);
+        let system = crate::rows::system_principal(book.book_id);
+        let legacy = entry_vid(book.book_id, &system.0.to_le_bytes(), &key);
+        if self
+            .txn
+            .vertex_has_label(db, effect, label::INTENT_OUTCOME)?
+            .is_some()
+            || self
+                .txn
+                .vertex_has_label(db, legacy, label::ENTRY)?
+                .is_some()
+        {
+            return Ok(Err(crate::outcome::key_conflict()));
+        }
+        if let Err(refusal) =
+            crate::outcome::require_unused_legacy_key(&self.txn, db, book, effect)?
+        {
+            return Ok(Err(refusal));
+        }
+        let mut batch = WriteBatch::new(relation::IN_BATCH);
+        let members: Vec<_> = self.entries.iter().map(|entry| entry.vid).collect();
+        crate::batch::stage_outcome_tracked(
+            &ctx.query(),
+            &mut batch,
+            &mut self.tracker,
+            book.book_id,
+            effect,
+            &OutcomeBody {
+                request_digest: crate::batch::request_digest(&key, &members),
+                entries: self.entries.clone(),
+            },
+        )?;
+        for member in members {
+            self.tracker.add_edge(relation::IN_BATCH, &[]);
+            batch.add_edge(
+                edge_id(relation::IN_BATCH, member, effect),
+                member,
+                effect,
+                vec![],
+            );
+        }
+        if self.tracker.total_bytes() > fa_model::limits::MAX_BATCH_TEMPLATE_BYTES {
+            return Ok(Err(crate::batch::batch_byte_budget_refusal(
+                self.tracker.total_bytes(),
+                None,
+                self.entries.len(),
+            )));
+        }
+        self.txn.write_ordered(db, vec![batch])?;
+        Ok(Ok(effect))
+    }
+
+    pub(crate) async fn commit<V: Vfs + Clone>(
+        self,
+        db: &mut Database<V>,
+        ctx: &PurposeContexts,
+        executor: Option<&Capability>,
+    ) -> Outcome<CommitSeq> {
+        let frontier = db.frontier()?;
+        if let Err(refusal) = crate::post::check_aggregate_basis(self.txn.basis(), frontier) {
+            self.txn.abort();
+            return Ok(Err(refusal));
+        }
+        for authority in self.planners.values().chain(executor) {
+            if let Err(denial) = fa_policy::current(authority, frontier) {
+                self.txn.abort();
+                return Ok(Err(policy::refusal(&denial)));
+            }
+        }
+        let mut txn = self.txn;
+        match txn.commit(db, &ctx.commit()).await {
+            Ok(seq) => Ok(Ok(seq)),
+            Err(WriteTxnError::Write(
+                fgdb::WriteError::FirstCommitterWins { .. }
+                | fgdb::WriteError::AlreadyLive { .. }
+                | fgdb::WriteError::IdentitySpent { .. }
+                | fgdb::WriteError::CompareAndSetMismatch(_),
+            )) => Ok(Err(close_selection_changed(
+                "a recurring close witness changed before publication",
+            ))),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+fn reviewed_close_plan_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    period: &str,
+    selection: &RecurringCloseSelection,
+    at: CommitSeq,
+) -> Outcome<RecurringClosePlan> {
+    if selection.source_known_at.0 == 0 || selection.source_known_at > at {
+        return Ok(Err(close_selection_changed(
+            "the recurring review does not select a recorded source prefix",
+        )));
+    }
+    let (original, tick) = match read_close_inputs_at(
+        db,
+        ctx,
+        book,
+        period,
+        selection.source_known_at,
+        CLOSE_LIMIT,
+        None,
+    )? {
+        Ok(RecurringClosePlan { inputs, tick, .. }) => (inputs, tick),
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let Some((tick, reference)) = tick.zip(original.time_evidence) else {
+        return Ok(Err(close_selection_changed(
+            "the reviewed prefix has no due recurring occurrences",
+        )));
+    };
+    if original.occurrences.len() != selection.entry_count as usize {
+        return Ok(Err(close_selection_changed(
+            "the recorded recurring inventory differs from the reviewed count",
+        )));
+    }
+    let mut current = match read_close_inputs_at(
+        db,
+        ctx,
+        book,
+        period,
+        at,
+        CLOSE_LIMIT,
+        Some((tick, reference)),
+    )? {
+        Ok(plan) => plan,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    current.inputs.known_at = selection.source_known_at;
+    if current.inputs != original {
+        return Ok(Err(close_selection_changed(
+            "the due recurring inventory differs from the reviewed source",
+        )));
+    }
+    Ok(Ok(current))
+}
+
+/// Stage the complete reviewed set through the same native posting and
+/// schedule advancement used by the ordinary sweeper. The caller has already
+/// admitted the current System executor or owns a newly replayed scratch book.
+pub(crate) fn stage_reviewed_close<V: Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    period: &str,
+    selection: &RecurringCloseSelection,
+) -> Outcome<StagedRecurringClose> {
+    let current = match reviewed_close_plan_at(db, ctx, book, period, selection, db.frontier()?)? {
+        Ok(plan) => plan,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let tick = current
+        .tick
+        .ok_or_else(|| corrupt("verified close plan has no tick"))?;
+    let mut txn = None;
+    let mut reconciliation = None;
+    let mut tracker = TemplateByteTracker::default();
+    let mut entries = Vec::with_capacity(current.inputs.occurrences.len());
+    let mut planners = BTreeMap::new();
+    let mut accounts = BTreeSet::new();
+    for (index, candidate) in current.inputs.occurrences.iter().enumerate() {
+        let record = current
+            .records
+            .get(&candidate.schedule)
+            .ok_or_else(|| corrupt("reviewed close schedule is missing"))?;
+        let token = Executing {
+            schedule: candidate.schedule,
+            index: candidate.index,
+            tick,
+            reviewed_close: true,
+        };
+        let request = occurrence_request(&record.plan, token)?;
+        let admission = Admission::Recurring(token);
+        let proofs = AggregateProofs::default();
+        let prepared = match crate::post::prepare_member(
+            db,
+            ctx,
+            book,
+            request,
+            admission,
+            MemberPreparation {
+                txn: txn.take(),
+                proofs,
+            },
+            Some(std::mem::take(&mut tracker)),
+            &mut reconciliation,
+        )? {
+            Ok(PostPreparation::Ready(prepared)) => prepared,
+            Ok(PostPreparation::AlreadyRecorded(_)) => {
+                return Ok(Err(close_selection_changed(
+                    "a reviewed recurring occurrence already exists outside this close task",
+                )));
+            }
+            Err(refusal) => {
+                return Ok(Err(refusal
+                    .at("schedule", candidate.schedule_name.as_str())
+                    .at("occurrence_index", candidate.index)));
+            }
+        };
+        accounts.extend(
+            prepared
+                .entry()
+                .proposal
+                .legs
+                .iter()
+                .map(|leg| leg.account_ref),
+        );
+        let (staged, member, next_tracker) = prepared.into_member(false, proofs, admission)?;
+        if next_tracker.total_bytes() > fa_model::limits::MAX_BATCH_TEMPLATE_BYTES {
+            staged.abort();
+            return Ok(Err(crate::batch::batch_byte_budget_refusal(
+                next_tracker.total_bytes(),
+                Some(index),
+                current.inputs.occurrences.len(),
+            )));
+        }
+        if member.entry_ref.vid != candidate.occurrence {
+            staged.abort();
+            return Err(corrupt(
+                "reviewed close minted a different occurrence identity",
+            ));
+        }
+        entries.push(member.entry_ref);
+        planners
+            .entry(candidate.schedule)
+            .or_insert_with(|| record.plan.capability.clone());
+        tracker = next_tracker;
+        txn = Some(staged);
+    }
+    let txn = txn.ok_or_else(|| corrupt("verified close staged no recurrence"))?;
+    if close_task_entries_digest(&entries)? != selection.entries_digest {
+        txn.abort();
+        return Ok(Err(close_selection_changed(
+            "the native recurring effects differ from the close review",
+        )));
+    }
+    if let Err(refusal) = crate::register_capacity::admit(
+        &txn,
+        db,
+        ctx,
+        book.book_id,
+        &accounts,
+        entries.iter().map(|entry| entry.vid),
+    )? {
+        txn.abort();
+        return Ok(Err(refusal));
+    }
+    Ok(Ok(StagedRecurringClose {
+        txn,
+        tracker,
+        entries,
+        planners,
+    }))
+}
+
+/// Authenticate the ordered effects against their original selected schedule
+/// and tick and check that the batch linked them at its one publication.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_close_outcome<V: Vfs + Clone>(
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    period: &str,
+    selection: &RecurringCloseSelection,
+    effect: VId,
+    entries: &[EntryRef],
+    seq: CommitSeq,
+) -> Result<(), KernelError> {
+    let before = seq
+        .0
+        .checked_sub(1)
+        .map(CommitSeq)
+        .ok_or_else(|| corrupt("recurring outcome has no preceding prefix"))?;
+    let plan = reviewed_close_plan_at(db, ctx, book, period, selection, before)?
+        .map_err(|refusal| corrupt(format!("retained close selection: {}", refusal.message)))?;
+    let tick = plan
+        .tick
+        .ok_or_else(|| corrupt("recurring outcome has no original tick"))?;
+    if plan.inputs.occurrences.len() != entries.len() {
+        return Err(corrupt(
+            "recurring outcome differs from the original occurrence count",
+        ));
+    }
+    for (candidate, expected) in plan.inputs.occurrences.iter().zip(entries) {
+        let row = db
+            .vertex_at(expected.vid, seq)?
+            .ok_or_else(|| corrupt("recurring outcome member is absent at publication"))?;
+        let entry = crate::entry_storage::decode_at(db, &row, seq)?;
+        let linked = db.edge_at(edge_id(relation::IN_BATCH, expected.vid, effect), seq)?;
+        if expected.vid != candidate.occurrence
+            || row.created_at != seq
+            || entry.entry_ref(row.vid) != *expected
+            || entry.proposal.proposal_digest()? != candidate.proposal_digest
+            || marker(&entry.proposal)? != Some((candidate.schedule, candidate.index, tick.entry))
+            || !crate::entry_storage::mirrors_match(&row, &entry)?
+            || linked.is_none_or(|edge| {
+                edge.entry.created_at != seq
+                    || edge.entry.src != expected.vid
+                    || edge.entry.dst != effect
+                    || edge.entry.relation != relation::IN_BATCH
+            })
+        {
+            return Err(corrupt(
+                "recurring outcome member differs from its exact native publication",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub async fn cancel_recurring<V: Vfs + Clone>(
@@ -1723,8 +2113,8 @@ pub(crate) fn admission(
 }
 
 /// Native posting calls this after its ordinary capability witness and before
-/// reading accounting data. Both schedule cancellation and a newer tick make
-/// the transaction conflict; the complete effects must equal the bound body.
+/// reading accounting data. A normal sweep witnesses the latest tick. An
+/// explicitly reviewed close carries its authenticated historical tick.
 pub(crate) fn witness<V: Vfs + Clone>(
     txn: &WriteTxn,
     db: &Database<V>,
@@ -1754,12 +2144,14 @@ pub(crate) fn witness<V: Vfs + Clone>(
             "schedule was cancelled or another sweep advanced it",
         )));
     }
-    let (_, latest) = crate::sweep::tick_witness(txn, db)?;
-    if latest != Some(token.tick) {
-        return Ok(Err(conflict(
-            "recurring tick",
-            "the committed tick changed",
-        )));
+    if !token.reviewed_close {
+        let (_, latest) = crate::sweep::tick_witness(txn, db)?;
+        if latest != Some(token.tick) {
+            return Ok(Err(conflict(
+                "recurring tick",
+                "the committed tick changed",
+            )));
+        }
     }
     let Some(tick_row) = txn.vertex(db, token.tick.entry)? else {
         return Err(corrupt("executing tick vanished"));
@@ -1786,6 +2178,7 @@ pub(crate) fn witness<V: Vfs + Clone>(
 pub(crate) fn stage_progress<V: Vfs + Clone>(
     txn: &mut WriteTxn,
     db: &mut Database<V>,
+    tracker: &mut TemplateByteTracker,
     token: Executing,
     entry: VId,
 ) -> Result<(), KernelError> {
@@ -1794,6 +2187,13 @@ pub(crate) fn stage_progress<V: Vfs + Clone>(
         .checked_add(1)
         .ok_or_else(|| corrupt("index overflow"))?;
     let mut stage = WriteBatch::new(relation::IN_CASE);
+    tracker.set_vertex_property(
+        relation::IN_CASE,
+        token.schedule,
+        property::ORDINAL,
+        Some(CanonicalScalar::Int(before)),
+        Some(CanonicalScalar::Int(after)),
+    );
     stage.compare_and_set_vertex_property(
         token.schedule,
         property::ORDINAL,
@@ -1807,6 +2207,7 @@ pub(crate) fn stage_progress<V: Vfs + Clone>(
         token.schedule,
         vec![],
     );
+    tracker.add_edge(relation::IN_CASE, &[]);
     txn.write(db, stage)?;
     Ok(())
 }
@@ -1911,6 +2312,7 @@ pub async fn sweep_recurring_batch_with_history<V: Vfs + Clone>(
                 schedule,
                 index: record.next_index,
                 tick,
+                reviewed_close: false,
             };
             let request = occurrence_request(&record.plan, token)?;
             let preparation = crate::post::prepare_recurring(db, ctx, book, request, token)?;

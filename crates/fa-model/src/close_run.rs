@@ -9,7 +9,7 @@ use fgdb_types::{CommitSeq, VId};
 use crate::canon::Reason;
 use crate::ids::{Id128, domain_digest};
 use crate::limits::{MAX_CLOSE_RUN_BYTES, MAX_CLOSE_RUN_TASKS, MAX_CLOSE_RUN_TEXT_BYTES};
-use crate::{DecodeError, EncodeError, Oid, Reader, Writer};
+use crate::{DecodeError, EncodeError, EntryRef, Oid, Reader, Writer};
 
 pub const CLOSE_RUN_VERSION: u16 = 1;
 pub const CLOSE_RUN_DIGEST_DOMAIN: &[u8] = b"fa:close-run:v1";
@@ -17,6 +17,20 @@ pub const CLOSE_TASK_DIGEST_DOMAIN: &[u8] = b"fa:close-task:v1";
 /// Each explicitly selected bank manifest consumes 32 bytes of the existing
 /// close-graph envelope. Headers and other tasks further constrain actual runs.
 pub const MAX_BANK_INSTRUMENT_COVERAGE: usize = MAX_CLOSE_RUN_BYTES / 32;
+
+/// The complete ordered recurrence effect set reviewed at one immutable prefix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecurringCloseSelection {
+    pub source_known_at: CommitSeq,
+    pub entry_count: u32,
+    pub entries_digest: [u8; 32],
+}
+
+pub fn close_task_entries_digest(entries: &[EntryRef]) -> Result<[u8; 32], EncodeError> {
+    let mut w = Writer::new();
+    w.list(entries, |w, entry| entry.encode(w));
+    Ok(domain_digest(b"fa:close-task-entries:v1", &[&w.finish()?]))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloseRunBody {
@@ -65,6 +79,8 @@ pub enum CloseTaskBodyAction {
     /// Authenticate this period's issued statement and require its accounting
     /// source to remain unchanged through the terminal transition.
     RequireCurrentStatementIssuance { ordinal: u32 },
+    /// Publish the reviewed period's complete due recurrence set atomically.
+    PostRecurring(RecurringCloseSelection),
 }
 
 fn invalid(what: &'static str) -> DecodeError {
@@ -137,6 +153,14 @@ impl CloseTaskBody {
                     return Err(invalid("close_task.bank_manifest_inventory"));
                 }
             }
+            CloseTaskBodyAction::PostRecurring(selection) => {
+                if selection.source_known_at.0 == 0
+                    || selection.entry_count == 0
+                    || selection.entry_count as usize > crate::limits::MAX_BATCH_ENTRIES
+                {
+                    return Err(invalid("close_task.recurring_selection"));
+                }
+            }
         }
         Ok(())
     }
@@ -184,6 +208,12 @@ impl CloseTaskBody {
             }
             CloseTaskBodyAction::RequireCurrentStatementIssuance { ordinal } => {
                 w.u8(5).u32(*ordinal);
+            }
+            CloseTaskBodyAction::PostRecurring(selection) => {
+                w.u8(6)
+                    .u64(selection.source_known_at.0)
+                    .u32(selection.entry_count)
+                    .fixed(&selection.entries_digest);
             }
         }
     }
@@ -245,6 +275,11 @@ impl CloseTaskBody {
             5 => CloseTaskBodyAction::RequireCurrentStatementIssuance {
                 ordinal: r.u32("close_task.issuance_ordinal")?,
             },
+            6 => CloseTaskBodyAction::PostRecurring(RecurringCloseSelection {
+                source_known_at: CommitSeq(r.u64("close_task.recurring_source_known_at")?),
+                entry_count: r.u32("close_task.recurring_entry_count")?,
+                entries_digest: r.fixed("close_task.recurring_entries_digest")?,
+            }),
             _ => return Err(r.invalid("close_task.action")),
         };
         let task = Self {
@@ -341,7 +376,13 @@ impl CloseRunBody {
         }
         let mut bank_manifests = std::collections::BTreeSet::new();
         let mut issuances = std::collections::BTreeSet::new();
-        for task in &self.tasks {
+        let mut recurrence = None;
+        for (index, task) in self.tasks.iter().enumerate() {
+            if matches!(task.action, CloseTaskBodyAction::PostRecurring(_))
+                && recurrence.replace(index).is_some()
+            {
+                return Err(invalid("close_run.duplicate_recurring_task"));
+            }
             if let CloseTaskBodyAction::RequireCurrentStatementIssuance { ordinal } = task.action
                 && !issuances.insert(ordinal)
             {
@@ -351,6 +392,13 @@ impl CloseRunBody {
                 && !bank_manifests.insert(manifest_oid.0)
             {
                 return Err(invalid("close_run.duplicate_bank_verification"));
+            }
+        }
+        if let Some(index) = recurrence {
+            for (other, task) in self.tasks.iter().enumerate() {
+                if other != index && !ancestors_of(task)?[index] {
+                    return Err(invalid("close_run.recurring_task_must_precede_other_tasks"));
+                }
             }
         }
         for checkpoint in self.tasks.iter().filter(|task| {

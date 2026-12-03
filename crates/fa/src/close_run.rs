@@ -10,6 +10,7 @@ use fa_journal::{Refusal, TransitionPlan};
 use fa_model::{ApprovalRef, CloseTaskBodyAction};
 use fa_policy::{Capability, Intent, Op, Reach};
 use fa_time::PeriodTransition;
+use fgdb_types::CommitSeq;
 
 use crate::{
     Book, BookError, CloseRunRehearsal, CloseRunRehearsalCertificate, CloseTaskRehearsalOutcome,
@@ -43,6 +44,9 @@ pub enum ReviewedCloseAction {
     /// source has not changed. The facade also replays its complete report;
     /// the native prerequisite authenticates issuance and source currentness.
     RequireCurrentStatementIssuance { ordinal: u32 },
+    /// Post the complete set of approved, unminted occurrences due through
+    /// the close period, selected at this retained journal prefix.
+    PostRecurring { source_known_at: CommitSeq },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -692,7 +696,8 @@ impl Book {
                 | CloseTaskBodyAction::VerifyYearEndClose { .. }
                 | CloseTaskBodyAction::VerifyBankReconciliation { .. }
                 | CloseTaskBodyAction::VerifyBankInstrumentCoverage { .. }
-                | CloseTaskBodyAction::RequireCurrentStatementIssuance { .. } => (None, Vec::new()),
+                | CloseTaskBodyAction::RequireCurrentStatementIssuance { .. }
+                | CloseTaskBodyAction::PostRecurring(_) => (None, Vec::new()),
                 CloseTaskBodyAction::PeriodTransition { to } => match transition_input.as_ref() {
                     None => {
                         return Ok(Ok(CloseRunExecution {

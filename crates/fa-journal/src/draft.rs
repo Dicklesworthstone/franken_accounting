@@ -73,10 +73,10 @@ pub use batch::plan_batch_into_draft;
 pub use correction::plan_correction_into_draft;
 pub(crate) use rehearsal::Rehearsing;
 pub use rehearsal::{
-    DraftRehearsal, DraftRehearsalRequest, DraftRehearsalSource, DraftRehearsalStep,
-    DraftSequenceRehearsal, DraftSequenceRehearsalRequest, DraftSourceRecord,
-    RecurringDraftRehearsal, rehearse_draft_into, rehearse_drafts_into,
-    rehearse_recurring_and_drafts_into,
+    CloseEffectsRehearsal, DraftRehearsal, DraftRehearsalRequest, DraftRehearsalSource,
+    DraftRehearsalStep, DraftSequenceRehearsal, DraftSequenceRehearsalRequest, DraftSourceRecord,
+    RecurringDraftRehearsal, ReviewedRecurringTask, rehearse_close_effects_into,
+    rehearse_draft_into, rehearse_drafts_into, rehearse_recurring_and_drafts_into,
 };
 pub use reversal_source::admit_reversal_source;
 

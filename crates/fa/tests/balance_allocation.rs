@@ -321,6 +321,71 @@ fn journal_balance_to_review_native_plan_commit_and_exact_retry() {
 }
 
 #[test]
+fn allocation_source_digest_matches_the_legacy_posted_leg_order() {
+    let mut h = Harness::new();
+    h.movement("debit-first", "source", "offset", h.usd, 900, "2026-03-25");
+    h.movement(
+        "credit-second",
+        "offset",
+        "source",
+        h.usd,
+        340,
+        "2026-03-05",
+    );
+    h.movement("other-unit", "source", "offset", h.eur, 70, "2026-03-15");
+    h.movement("debit-last", "source", "offset", h.usd, 200, "2026-03-02");
+    let request = h.request();
+    let prepared = h.prepare(&request);
+    let report = h
+        .book
+        .explain_balance(
+            &h.cx(),
+            request.source,
+            &request.period,
+            Some(prepared.known_at()),
+        )
+        .unwrap();
+    let cell = report
+        .cells
+        .iter()
+        .find(|cell| cell.key.unit_id == request.unit.0)
+        .unwrap();
+    let mut transcript = fa_model::Writer::new();
+    transcript
+        .fixed(&BOOK.0)
+        .u128(request.source.0)
+        .str(&request.period)
+        .u32(request.unit.0)
+        .u32(0); // The fixture selects the empty dimension set.
+    let mut count = 0;
+    for leg in report.contributions.iter().filter(|leg| {
+        leg.column == fa_registers::explain::Column::Posted && leg.unit_id == request.unit.0
+    }) {
+        transcript
+            .u128(leg.entry.0)
+            .fixed(&leg.entry_digest)
+            .u16(leg.ordinal)
+            .u64(leg.recorded_at.0)
+            .u64(leg.visible_at.0)
+            .u8(match leg.side {
+                Side::Debit => 0,
+                Side::Credit => 1,
+            })
+            .i128(leg.mantissa);
+        count += 1;
+    }
+    assert_eq!(count, 3);
+    transcript.u64(count).i128(cell.debits).i128(cell.credits);
+    assert_eq!(
+        prepared.source_digest(),
+        fa_model::domain_digest(
+            b"fa:balance-allocation-source:v1",
+            &[&transcript.finish().unwrap()],
+        ),
+    );
+}
+
+#[test]
 fn credit_balance_is_redistributed_with_the_opposite_source_side() {
     let mut h = Harness::new();
     h.movement("credit-pool", "offset", "source", h.usd, 7, "2026-03-10");

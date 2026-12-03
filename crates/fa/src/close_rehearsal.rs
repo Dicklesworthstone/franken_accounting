@@ -304,12 +304,7 @@ fn authorize(book: &Book, principal: VId, capability: &Capability, produce: bool
 }
 
 fn entries_digest(entries: &[EntryRef]) -> Result<[u8; 32], Refusal> {
-    let mut w = Writer::new();
-    w.list(entries, |w, entry| entry.encode(w));
-    Ok(domain_digest(
-        b"fa:close-task-entries:v1",
-        &[&w.finish().map_err(encoded)?],
-    ))
+    fa_model::close_run::close_task_entries_digest(entries).map_err(encoded)
 }
 
 fn check_review(
@@ -1154,11 +1149,28 @@ impl Book {
                 _ => None,
             })
             .collect();
-        let (mut scratch, seq_map_digest, steps) = if names.is_empty() {
-            (None, None, Vec::new())
-        } else {
-            let (scratch, sequence) =
-                match self.rehearse_drafts_at(principal, capability, names, source_at)? {
+        let mut recurring = None;
+        let mut recurring_id = None;
+        for task in &ordered {
+            if let CloseTaskBodyAction::PostRecurring(selection) = &task.action {
+                let Some(state) = view.tasks.iter().find(|state| state.id == task.id) else {
+                    return Ok(Err(invalid("the recurring task has no native identity")));
+                };
+                recurring_id = Some(task.id.as_str());
+                recurring = Some(fa_journal::draft::ReviewedRecurringTask {
+                    period: &view.body.period,
+                    task: state.vid,
+                    selection,
+                });
+            }
+        }
+        let (mut scratch, seq_map_digest, steps, mut recurring_batch) =
+            if names.is_empty() && recurring.is_none() {
+                (None, None, Vec::new(), None)
+            } else {
+                let (scratch, effects) = match self
+                    .rehearse_close_effects_at(principal, capability, names, source_at, recurring)?
+                {
                     Ok(rehearsed) => rehearsed,
                     Err(refusal) => {
                         let index = refusal.detail.as_ref().and_then(|detail| {
@@ -1172,33 +1184,39 @@ impl Book {
                             })
                         });
                         return Ok(Err(
-                            match index.and_then(|index| pending_drafts.get(index)) {
-                                Some(task) => in_task(&task.id, refusal),
+                            match index
+                                .and_then(|index| pending_drafts.get(index))
+                                .map(|task| task.id.as_str())
+                                .or(recurring_id)
+                            {
+                                Some(id) => in_task(id, refusal),
                                 None => refusal,
                             },
                         ));
                     }
                 };
-            if sequence.steps.len() != pending_drafts.len()
-                || sequence.seq_map.source_book != view.body.book_id
-                || sequence.seq_map.source_prefix != source_at
-                || !sequence.seq_map.is_monotone()
-                || sequence
-                    .seq_map
-                    .pairs
-                    .iter()
-                    .any(|pair| pair.source_seq != pair.scratch_seq)
-            {
-                return Ok(Err(invalid(
-                    "the complete native rehearsal changed its source map or task count",
-                )));
-            }
-            (
-                Some(scratch),
-                Some(sequence.seq_map.digest()?),
-                sequence.steps,
-            )
-        };
+                let sequence = effects.sequence;
+                if sequence.steps.len() != pending_drafts.len()
+                    || sequence.seq_map.source_book != view.body.book_id
+                    || sequence.seq_map.source_prefix != source_at
+                    || !sequence.seq_map.is_monotone()
+                    || sequence
+                        .seq_map
+                        .pairs
+                        .iter()
+                        .any(|pair| pair.source_seq != pair.scratch_seq)
+                {
+                    return Ok(Err(invalid(
+                        "the complete native rehearsal changed its source map or task count",
+                    )));
+                }
+                (
+                    Some(scratch),
+                    Some(sequence.seq_map.digest()?),
+                    sequence.steps,
+                    effects.recurring,
+                )
+            };
         let mut steps = steps.into_iter();
         let mut rehearsal_at = source_at;
         for task in ordered {
@@ -1314,6 +1332,19 @@ impl Book {
                 }
                 CloseTaskBodyAction::PeriodTransition { to } => {
                     CloseTaskRehearsalOutcome::AwaitingNativeTransitionReview { to: *to }
+                }
+                CloseTaskBodyAction::PostRecurring(_) => {
+                    let Some(batch) = recurring_batch.take() else {
+                        return Ok(Err(invalid(
+                            "the native rehearsal omitted the recurring batch",
+                        )));
+                    };
+                    rehearsal_at = batch.recorded_at;
+                    CloseTaskRehearsalOutcome::Rehearsed {
+                        batch_outcome: batch.outcome,
+                        recorded_at: batch.recorded_at,
+                        entries: batch.entries,
+                    }
                 }
                 CloseTaskBodyAction::PromoteDraft {
                     certificate_digest, ..

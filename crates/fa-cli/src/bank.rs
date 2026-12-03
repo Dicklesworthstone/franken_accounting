@@ -544,7 +544,19 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         book.read_scope(capability.holder(), &capability)??;
-        known_at = Some(known_at_read_flag(args, book, out, &capability)?.0);
+        let at = known_at_read_flag(args, book, out, &capability)?.0;
+        if let Some(seq) = at {
+            let head = book.head()?;
+            if seq > head {
+                return Err(Fail::Book(fa::BookError::Registers(
+                    fa_registers::RegisterError::InvalidSelection(format!(
+                        "known-at sequence {} is beyond book head {}",
+                        seq.0, head.0
+                    )),
+                )));
+            }
+        }
+        known_at = Some(at);
         Ok(())
     })?;
     let known_at = known_at.flatten();
@@ -1094,7 +1106,19 @@ fn confirmation_status(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         book.read_scope(capability.holder(), &capability)??;
-        known_at = Some(known_at_read_flag(args, book, out, &capability)?.0);
+        let at = known_at_read_flag(args, book, out, &capability)?.0;
+        if let Some(seq) = at {
+            let head = book.head()?;
+            if seq > head {
+                return Err(Fail::Book(fa::BookError::Registers(
+                    fa_registers::RegisterError::InvalidSelection(format!(
+                        "known-at sequence {} is beyond book head {}",
+                        seq.0, head.0
+                    )),
+                )));
+            }
+        }
+        known_at = Some(at);
         Ok(())
     })?;
     let known_at = known_at.flatten();

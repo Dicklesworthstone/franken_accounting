@@ -84,7 +84,7 @@ fn log(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         fa_policy::admit_direct_write(&capability)
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
     }
-    let mut book = ctx.books.open_admitted(args, |book| {
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         let (_audit, check): (fa::access_log::AccessAuditRecord, _) =
             fa::access_log::audit_access_log_read(book.context().book_id, &capability);
         check.map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
@@ -106,10 +106,22 @@ fn log(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         book.read_scope(who, &capability)??;
+        if let Some(at) = through {
+            let head = book.head()?;
+            if at > head {
+                return Err(Fail::Refusal(fa_journal::Refusal::new(
+                    fa_journal::refusal::code::STRUCTURE,
+                    fa_journal::exit::USAGE,
+                    format!("report prefix {} exceeds the current head {}", at.0, head.0),
+                    "plan §7.1 / §13.6 (reports select one retained prefix)",
+                    format!("select a recorded sequence at or before {}", head.0),
+                )));
+            }
+        }
         Ok(())
     })?;
     if let Some(at) = through {
-        ctx.out.known_at(at);
+        ctx.out.at_prefix(&book, at);
     }
     book.prepare_report_history(who, &capability, through)??;
     if certify {
@@ -123,6 +135,7 @@ fn log(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             &capability,
         )?;
         let digest = hex(artifact.digest());
+        ctx.out.at_prefix(&book, certified.report.known_at);
         render(&ctx.out, &certified.report, Some(&digest));
         crate::notary::emit_report_artifact(
             &ctx.out,
@@ -134,6 +147,7 @@ fn log(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         );
     } else {
         let report = book.read_access_log(who, &capability, &request)??;
+        ctx.out.at_prefix(&book, report.known_at);
         render(&ctx.out, &report, None);
     }
     Ok(())

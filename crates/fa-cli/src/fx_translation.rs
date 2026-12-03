@@ -195,10 +195,9 @@ fn admit_fx_prefix(
     capability: &Capability,
     operation: &'static str,
 ) -> Result<fgdb_types::CommitSeq, Fail> {
+    let scope = book.read_scope(capability.holder(), capability)??;
     let (requested_at, _) = known_at_read_flag(args, book, out, capability)?;
-    let at = book
-        .read_scope(capability.holder(), capability)??
-        .admit_whole_book(requested_at)??;
+    let at = scope.admit_whole_book(requested_at)??;
     if requested_at.is_some() && at > book.head()? {
         return Err(Fail::Refusal(fa_journal::Refusal::new(
             fa_journal::refusal::code::STRUCTURE,
@@ -549,6 +548,7 @@ pub(crate) fn translate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     })?;
     let at =
         admitted_at.ok_or_else(|| Fail::Internal("FX translation prefix is missing".into()))?;
+    ctx.out.at_prefix(&book, at);
 
     let units = book.context().units.clone();
     let functional_unit = book.spec()?.base_unit;
@@ -953,6 +953,7 @@ pub(crate) fn remeasure(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     })?;
     let at =
         admitted_at.ok_or_else(|| Fail::Internal("FX remeasurement prefix is missing".into()))?;
+    ctx.out.at_prefix(&book, at);
 
     let units = book.context().units.clone();
     let functional_unit = book.spec()?.base_unit;

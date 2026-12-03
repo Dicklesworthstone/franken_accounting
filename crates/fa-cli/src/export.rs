@@ -46,6 +46,17 @@ fn reject_future_known_at(book: &fa::Book, seq: fgdb_types::CommitSeq) -> Result
     Ok(())
 }
 
+fn warehouse_report_through(book: &fa::Book, seq: fgdb_types::CommitSeq) -> Result<DateDay, Fail> {
+    Ok(book
+        .periods()?
+        .into_iter()
+        .filter(|p| p.created_at <= seq)
+        .map(|p| DateDay(p.end.0 - 1))
+        .max()
+        .or_else(|| book.spec().ok().and_then(|s| s.opening_date))
+        .unwrap_or(DateDay(0)))
+}
+
 /// One output file of an export: its name in the package and its bytes.
 struct ExportFile {
     name: &'static str,
@@ -1018,14 +1029,7 @@ fn export_warehouse_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )?;
         let artifact = replay_warehouse_report(&mut book, &capability, &cert_bytes)?;
         let seq = artifact.known_at();
-        let through = book
-            .periods()?
-            .into_iter()
-            .filter(|p| p.created_at <= seq)
-            .map(|p| DateDay(p.end.0 - 1))
-            .max()
-            .or_else(|| book.spec().ok().and_then(|s| s.opening_date))
-            .unwrap_or(DateDay(0));
+        let through = warehouse_report_through(&book, seq)?;
         let _ = book
             .read_scope(principal, &capability)??
             .admit_report(&fa::TrialBalanceSelection::AsOf(through).into(), Some(seq))??;
@@ -1494,9 +1498,14 @@ fn verify_part370_export(ctx: &mut Ctx<'_>, args: &Args, path: &str) -> Result<(
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
     }
     let who = capability.holder();
-    let book = ctx
-        .books
-        .open_admitted(args, |book| crate::rea::admit_read(book, who, &capability))?;
+    let mut pre_access_head = None;
+    let book = ctx.books.open_admitted_unstamped(args, |book| {
+        crate::rea::admit_read(book, who, &capability)?;
+        pre_access_head = Some(book.head()?);
+        Ok(())
+    })?;
+    let pre_access_head = pre_access_head
+        .ok_or_else(|| Fail::Internal("Part 370 pre-access head is missing".into()))?;
     for name in PART370_FILES {
         let inner = format!("{path}/{name}");
         let regular = std::fs::symlink_metadata(ctx.files.resolve(&inner))
@@ -1571,7 +1580,16 @@ fn verify_part370_export(ctx: &mut Ctx<'_>, args: &Args, path: &str) -> Result<(
         });
     }
     let seq = fgdb_types::CommitSeq(known_at);
+    if seq > pre_access_head {
+        return Err(Fail::Book(fa::BookError::Registers(
+            fa_registers::RegisterError::InvalidSelection(format!(
+                "known-at sequence {} is beyond book head {}",
+                seq.0, pre_access_head.0
+            )),
+        )));
+    }
     let bank = book.part370_book(effective_date, Some(seq), &capability)??;
+    ctx.out.at_prefix(&book, seq);
     let coordinate = &bank.coordinate;
     let book_digest = hex(&coordinate.certificate_digest);
     if claimed_journal != book_digest {
@@ -1618,8 +1636,7 @@ fn verify_part370_export(ctx: &mut Ctx<'_>, args: &Args, path: &str) -> Result<(
         .refold_digest()
         .map_err(|e| Fail::Internal(format!("refold digest: {e}")))?;
     let out = &ctx.out;
-    out.at_book(&book)?;
-    out.known_at(seq);
+    out.at_prefix(&book, seq);
     out.effective(format!("as-of:{}", effective_date.render()));
     out.event(
         "export_verified",
@@ -1748,6 +1765,10 @@ fn verify_warehouse_export(ctx: &mut Ctx<'_>, args: &Args, path: &str) -> Result
     let seq = admitted_seq
         .ok_or_else(|| Fail::Internal("verify warehouse export selection is missing".into()))?;
     let journal = book.format_journal(&capability, effective_through, Some(seq))??;
+    ctx.out.at_prefix(
+        &book,
+        fgdb_types::CommitSeq(journal.coordinate.known_at_seq),
+    );
     if receipt.report_certificate_digest != journal.coordinate.certificate_digest {
         let cert_bytes = book
             .read_report_artifact(
@@ -1756,12 +1777,23 @@ fn verify_warehouse_export(ctx: &mut Ctx<'_>, args: &Args, path: &str) -> Result
                 &receipt.report_certificate_digest,
             )??
             .canonical_bytes()?;
-        replay_warehouse_report(&mut book, &capability, &cert_bytes)?;
+        let artifact = replay_warehouse_report(&mut book, &capability, &cert_bytes)?;
+        if artifact.known_at() != seq {
+            return Err(failed(format!(
+                "warehouse receipt known_at_seq {} does not match its certified report's known_at {}",
+                seq.0,
+                artifact.known_at().0,
+            )));
+        }
+        let expected_through = warehouse_report_through(&book, seq)?;
+        if effective_through != expected_through {
+            return Err(failed(format!(
+                "warehouse receipt effective_through {} does not match its certified report's coordinate {}",
+                effective_through.render(),
+                expected_through.render(),
+            )));
+        }
     }
-    ctx.out.at_prefix(
-        &book,
-        fgdb_types::CommitSeq(journal.coordinate.known_at_seq),
-    );
     let expected = render_warehouse_receipt_file(
         &receipt,
         &canonical_bytes,

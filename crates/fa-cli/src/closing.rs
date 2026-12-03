@@ -960,15 +960,26 @@ pub(crate) fn verify_close(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let at = book
             .read_scope(capability.holder(), &capability)??
             .admit_whole_book(requested_at)??;
-        let head = book.head()?;
-        if requested_at.is_some() && (at.0 == 0 || at > head) {
-            return Err(Fail::Refusal(fa_journal::Refusal::new(
-                fa_journal::refusal::code::STRUCTURE,
-                fa_journal::exit::USAGE,
-                "closing verification selects a prefix outside this book's recorded history",
-                "plan §7.1 / §7.5 (closing verification uses one retained prefix)",
-                format!("select a recorded sequence from 1 through {}", head.0),
-            )));
+        if requested_at.is_some() {
+            if at.0 == 0 {
+                return Err(Fail::Refusal(fa_journal::Refusal::new(
+                    fa_journal::refusal::code::STRUCTURE,
+                    fa_journal::exit::USAGE,
+                    "closing verification selects a prefix outside this book's recorded history",
+                    "plan §7.1 / §7.5 (closing verification uses one retained prefix)",
+                    "select a recorded sequence of at least 1",
+                )));
+            }
+            let head = book.head()?;
+            if at > head {
+                return Err(Fail::Refusal(fa_journal::Refusal::new(
+                    fa_journal::refusal::code::STRUCTURE,
+                    fa_journal::exit::USAGE,
+                    "closing verification selects a prefix outside this book's recorded history",
+                    "plan §7.1 / §7.5 (closing verification uses one retained prefix)",
+                    format!("select a recorded sequence from 1 through {}", head.0),
+                )));
+            }
         }
         Ok(())
     })?;

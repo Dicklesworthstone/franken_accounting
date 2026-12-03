@@ -204,7 +204,8 @@ pub(crate) fn query_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             &["read"]
         },
     )?;
-    let mut book = ctx.books.open_admitted(args, |book| {
+    let is_trunk = args.flag("--branch").is_none_or(|branch| branch == "trunk");
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         if certify {
             // CLI certification retains an artifact at HEAD. The library's
             // read-only certification can honor a historical pin, but a
@@ -216,7 +217,7 @@ pub(crate) fn query_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 &capability,
                 &[fa_policy::Op::Produce],
                 "certifying a query",
-            )
+            )?;
         } else {
             let mut reach = fa_policy::Reach::whole_book(true);
             reach.observes = native_observation(args, &profiled);
@@ -224,14 +225,25 @@ pub(crate) fn query_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 .and_then(|()| fa_policy::reach(&capability, &reach, None))
                 .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
             book.read_scope(capability.holder(), &capability)??;
-            Ok(())
         }
+        if is_trunk && let QueryKnownAt::Seq(seq) = &profiled.known_at {
+            let head = book.head()?;
+            if *seq > head.0 {
+                return Err(Fail::Book(fa::BookError::Registers(
+                    fa_registers::RegisterError::InvalidSelection(format!(
+                        "known-at sequence {} is beyond book head {}",
+                        seq, head.0
+                    )),
+                )));
+            }
+        }
+        Ok(())
     })?;
     if let QueryKnownAt::Seq(seq) = &profiled.known_at {
         // Admission permitted this recorded sequence, not disclosure of the
         // current frontier. Keep failures (such as a missing historical
         // period or a native parse refusal) at that same authorized coordinate.
-        ctx.out.known_at(CommitSeq(*seq));
+        ctx.out.at_prefix(&book, CommitSeq(*seq));
     }
     let known_at = match &profiled.known_at {
         QueryKnownAt::Head => book.head()?,
@@ -275,6 +287,7 @@ pub(crate) fn query_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             seq
         }
     };
+    ctx.out.at_prefix(&book, known_at);
     if certify {
         let holder = capability.holder();
         // Certifying replays retained history: the stock trial balance and

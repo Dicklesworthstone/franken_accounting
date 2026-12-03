@@ -2185,6 +2185,19 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 crate::ReviewedCloseAction::PeriodTransition(transition) => {
                     fa_journal::CloseTaskAction::PeriodTransition(transition)
                 }
+                crate::ReviewedCloseAction::PostRecurring { source_known_at } => {
+                    let rehearsal = match self
+                        .rehearse_recurring_close(cx, capability, period, source_known_at)
+                        .await?
+                    {
+                        Ok(rehearsal) => rehearsal,
+                        Err(refusal) => return Ok(Err(refusal)),
+                    };
+                    fa_journal::CloseTaskAction::PostRecurring {
+                        source_known_at,
+                        expected_entries: rehearsal.entries,
+                    }
+                }
                 crate::ReviewedCloseAction::DraftCertificate(digest) => {
                     let reviewed = match reviews.iter().find(|review| review.digest() == &digest) {
                         Some(review) => {
@@ -2249,6 +2262,24 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             )));
         }
         for task in &definition.tasks {
+            if let fa_journal::CloseTaskAction::PostRecurring {
+                source_known_at,
+                expected_entries,
+            } = &task.action
+            {
+                let rehearsal = match self
+                    .rehearse_recurring_close(cx, capability, &definition.period, *source_known_at)
+                    .await?
+                {
+                    Ok(rehearsal) => rehearsal,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                if rehearsal.entries != *expected_entries {
+                    return Ok(Err(crate::draft_review::invalid(
+                        "the recurring task effects do not match the retained source replay",
+                    )));
+                }
+            }
             if let fa_journal::CloseTaskAction::RequireCurrentStatementIssuance { ordinal } =
                 task.action
                 && let Err(refusal) = self
@@ -4959,10 +4990,11 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         )))
     }
 
-    /// Apply an ordered collection of whole drafts in one owned target. The
+    /// Apply the close graph's ordered monetary effects in one owned target. The
     /// current reviewer is admitted on this original source, never on its
     /// historical scratch copy. Each planner still passes native admission.
-    pub(crate) async fn rehearse_drafts_into(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn rehearse_close_effects_into(
         &mut self,
         cx: &PurposeContexts,
         target: Database<fgdb::MemVfs>,
@@ -4970,18 +5002,20 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         reviewer: &fa_journal::Capability,
         request: fa_journal::draft::DraftSequenceRehearsalRequest,
         entropy: Entropy,
+        recurring: Option<fa_journal::draft::ReviewedRecurringTask<'_>>,
     ) -> Outcome<(
         AsyncBook<fgdb::MemVfs, B>,
-        fa_journal::draft::DraftSequenceRehearsal,
+        fa_journal::draft::CloseEffectsRehearsal,
     )> {
         cx.commit().checkpoint().map_err(BookError::Context)?;
-        let (target, rehearsal) = match fa_journal::draft::rehearse_drafts_into(
+        let (target, rehearsal) = match fa_journal::draft::rehearse_close_effects_into(
             &mut self.db,
             target,
             cx,
             &self.context,
             reviewer,
             request,
+            recurring,
         )
         .await?
         {

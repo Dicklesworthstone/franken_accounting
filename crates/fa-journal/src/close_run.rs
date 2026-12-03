@@ -10,11 +10,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::fs::Vfs;
+use fa_model::close_run::{RecurringCloseSelection, close_task_entries_digest};
 use fa_model::symbols::{label, property, relation};
 use fa_model::{
     ApprovalRef, CloseRunBody, CloseTaskBody, CloseTaskBodyAction, ControlKind, ControlPayload,
     Entry, EntryClass, EntryOrigin, EntryPayload, EntryRef, Erasable, Id128, Oid, Reader, TypedRef,
-    Writer, close_run_vid, close_task_vid, domain_digest, entry_mirrors, entry_vid, period_vid,
+    close_run_vid, close_task_vid, domain_digest, entry_mirrors, entry_vid, period_vid,
     report_certificate_vid,
 };
 use fa_policy::{Capability, Intent, Op};
@@ -75,6 +76,10 @@ pub enum CloseTaskAction {
     },
     RequireCurrentStatementIssuance {
         ordinal: u32,
+    },
+    PostRecurring {
+        source_known_at: CommitSeq,
+        expected_entries: Vec<EntryRef>,
     },
     /// Future task kinds are explicitly refused, never marked complete.
     Unsupported(String),
@@ -322,12 +327,7 @@ fn admit<V: Vfs + Clone>(
 }
 
 fn entries_digest(entries: &[EntryRef]) -> Result<[u8; 32], KernelError> {
-    let mut w = Writer::new();
-    w.list(entries, |w, entry| entry.encode(w));
-    Ok(domain_digest(
-        b"fa:close-task-entries:v1",
-        &[&w.finish().map_err(encode)?],
-    ))
+    close_task_entries_digest(entries).map_err(encode)
 }
 
 fn admit_bank_checkpoints<V: Vfs + Clone>(
@@ -500,6 +500,29 @@ fn definition_body(
             }
             CloseTaskAction::RequireCurrentStatementIssuance { ordinal } => {
                 CloseTaskBodyAction::RequireCurrentStatementIssuance { ordinal: *ordinal }
+            }
+            CloseTaskAction::PostRecurring {
+                source_known_at,
+                expected_entries,
+            } => {
+                if expected_entries.is_empty()
+                    || expected_entries.len() > fa_model::limits::MAX_BATCH_ENTRIES
+                    || expected_entries
+                        .iter()
+                        .map(|entry| entry.vid)
+                        .collect::<BTreeSet<_>>()
+                        .len()
+                        != expected_entries.len()
+                {
+                    return Ok(Err(invalid(
+                        "a recurring close task needs a bounded, complete and distinct effect list",
+                    )));
+                }
+                CloseTaskBodyAction::PostRecurring(RecurringCloseSelection {
+                    source_known_at: *source_known_at,
+                    entry_count: expected_entries.len() as u32,
+                    entries_digest: entries_digest(expected_entries)?,
+                })
             }
             CloseTaskAction::PromoteDraft {
                 source,
@@ -1074,6 +1097,14 @@ async fn open_close_run<V: Vfs + Clone>(
         )));
     }
     for task in &body.tasks {
+        if let CloseTaskBodyAction::PostRecurring(selection) = &task.action
+            && selection.source_known_at > txn.basis()
+        {
+            txn.abort();
+            return Ok(Err(invalid(
+                "the recurring task selects a future recorded prefix",
+            )));
+        }
         if let Err(refusal) = validate_draft(
             db,
             cx,
@@ -1381,6 +1412,11 @@ fn read_view<V: Vfs + Clone>(
                         "an accounting verification must retain its native effect and complete source basis",
                     ));
                 }
+                (CloseTaskBodyAction::PostRecurring(_), [TypedRef::Vertex(_)]) => {
+                    return Err(corrupt(
+                        "a recurring completion must retain its combined review",
+                    ));
+                }
                 (_, [TypedRef::Vertex(effect)]) => (*effect, None, None),
                 (_, [TypedRef::Vertex(effect), TypedRef::Object(review)]) => {
                     (*effect, None, Some(review.0))
@@ -1397,6 +1433,7 @@ fn read_view<V: Vfs + Clone>(
                 book,
                 &body.period,
                 task,
+                *object_ref,
                 effect,
                 *seq,
                 p.principal_ref,
@@ -1667,11 +1704,55 @@ fn verify_effect<V: Vfs + Clone>(
     book: &BookContext,
     period: &str,
     task: &CloseTaskBody,
+    task_vid: VId,
     effect: VId,
     seq: CommitSeq,
     principal: VId,
     checkpoint: Option<[u8; 32]>,
 ) -> Result<(), KernelError> {
+    if let CloseTaskBodyAction::PostRecurring(selection) = &task.action {
+        let (key, expected) = crate::recurring::close_outcome_key(book, task_vid);
+        if effect != expected || principal != crate::rows::system_principal(book.book_id) {
+            return Err(corrupt(
+                "recurring completion has the wrong native outcome or executor",
+            ));
+        }
+        let row = db
+            .vertex(effect)?
+            .ok_or_else(|| corrupt("recurring completion has no outcome"))?;
+        if !crate::outcome::original(db, &row)? {
+            return Err(corrupt(
+                "recurring completion outcome is not its original publication",
+            ));
+        }
+        let Some((outcome, recorded_at)) = crate::batch::read_outcome(db, &cx.query(), effect)?
+        else {
+            return Err(corrupt(
+                "recurring completion has no ordered native outcome",
+            ));
+        };
+        let vids: Vec<_> = outcome.entries.iter().map(|entry| entry.vid).collect();
+        if outcome.request_digest != crate::batch::request_digest(&key, &vids)
+            || outcome.entries.len() != selection.entry_count as usize
+            || entries_digest(&outcome.entries)? != selection.entries_digest
+            || recorded_at != seq
+            || selection.source_known_at >= seq
+        {
+            return Err(corrupt(
+                "recurring completion differs from its reviewed atomic effects",
+            ));
+        }
+        return crate::recurring::verify_close_outcome(
+            db,
+            cx,
+            book,
+            period,
+            selection,
+            effect,
+            &outcome.entries,
+            seq,
+        );
+    }
     if let CloseTaskBodyAction::RequireCurrentStatementIssuance { ordinal } = task.action {
         let at = CommitSeq(
             seq.0
@@ -1850,7 +1931,8 @@ fn verify_effect<V: Vfs + Clone>(
         CloseTaskBodyAction::VerifyYearEndClose { .. }
         | CloseTaskBodyAction::VerifyBankReconciliation { .. }
         | CloseTaskBodyAction::VerifyBankInstrumentCoverage { .. }
-        | CloseTaskBodyAction::RequireCurrentStatementIssuance { .. } => {
+        | CloseTaskBodyAction::RequireCurrentStatementIssuance { .. }
+        | CloseTaskBodyAction::PostRecurring(_) => {
             return Err(corrupt(
                 "accounting verification escaped its native source check",
             ));
@@ -1884,6 +1966,7 @@ fn check_accounting_checkpoints<V: Vfs + Clone>(
                 | CloseTaskBodyAction::VerifyBankReconciliation { .. }
                 | CloseTaskBodyAction::VerifyBankInstrumentCoverage { .. }
                 | CloseTaskBodyAction::RequireCurrentStatementIssuance { .. }
+                | CloseTaskBodyAction::PostRecurring(_)
         ) {
             continue;
         }
@@ -1896,6 +1979,15 @@ fn check_accounting_checkpoints<V: Vfs + Clone>(
         else {
             continue;
         };
+        if matches!(body.action, CloseTaskBodyAction::PostRecurring(_)) {
+            if !crate::recurring::close_cutoff_is_clear(db, cx, book, &view.body.period, at)? {
+                return Ok(Err(review_invalidated(
+                    "new unminted recurring occurrences invalidate the terminal close",
+                )
+                .at("task", body.id.as_str())));
+            }
+            continue;
+        }
         let row = db
             .vertex(receipt.record)?
             .ok_or_else(|| corrupt("verified close receipt disappeared"))?;
@@ -2034,6 +2126,7 @@ fn validate_task_review<V: Vfs + Clone>(
                         matches!(
                             task.action,
                             CloseTaskBodyAction::RequireCurrentStatementIssuance { .. }
+                                | CloseTaskBodyAction::PostRecurring(_)
                         )
                     }))
             {
@@ -2336,7 +2429,8 @@ impl TaskCompletion {
             }
             (
                 CloseTaskBodyAction::PromoteDraft { .. }
-                | CloseTaskBodyAction::PeriodTransition { .. },
+                | CloseTaskBodyAction::PeriodTransition { .. }
+                | CloseTaskBodyAction::PostRecurring(_),
                 None,
             ) => {}
             _ => {
@@ -2370,9 +2464,23 @@ impl TaskCompletion {
                     "the bound close certificate is no longer retained",
                 )));
             }
+        } else if let CloseTaskBodyAction::PostRecurring(selection) = &body.action {
+            let Some(entries) = entries else {
+                return Err(corrupt(
+                    "recurring close completion lacks its native entry effects",
+                ));
+            };
+            if effect != crate::recurring::close_outcome_key(book, selected.vid).1
+                || entries.len() != selection.entry_count as usize
+                || entries_digest(entries)? != selection.entries_digest
+            {
+                return Ok(Err(review_invalidated(
+                    "the recurring close effects changed before publication",
+                )));
+            }
         } else if entries.is_some() {
             return Err(corrupt(
-                "a non-draft completion unexpectedly carries draft entries",
+                "a close completion unexpectedly carries monetary entries",
             ));
         }
         let mut batch = WriteBatch::new(relation::IN_CASE);
@@ -2514,6 +2622,61 @@ impl TaskCompletion {
     }
 }
 
+async fn execute_recurring_task<V: Vfs + Clone>(
+    db: &mut Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    task_vid: VId,
+    completion: &TaskCompletion,
+    selection: &RecurringCloseSelection,
+) -> Outcome<CommitSeq> {
+    let capability = &completion.capability;
+    let key = fa_policy::sod::control_key("SweepControl", None, "Recurring");
+    if let Err(denial) = fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None) {
+        return Ok(Err(policy::refusal(&denial)));
+    }
+    let request = crate::sweep::SweepRequest {
+        capability: capability.clone(),
+        principal_ref: capability.holder(),
+        max_batch: selection.entry_count as usize,
+    };
+    if let Err(refusal) = cx
+        .query()
+        .with_restriction(|| crate::sweep::admit_sweep(db, book, &request, &key))?
+    {
+        return Ok(Err(refusal));
+    }
+    let mut staged = match crate::recurring::stage_reviewed_close(
+        db,
+        cx,
+        book,
+        &completion.view.body.period,
+        selection,
+    )? {
+        Ok(staged) => staged,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let effect = match staged.stage_outcome(db, cx, book, task_vid)? {
+        Ok(effect) => effect,
+        Err(refusal) => {
+            staged.txn.abort();
+            return Ok(Err(refusal));
+        }
+    };
+    if let Err(refusal) = completion.stage(
+        &mut staged.txn,
+        &mut staged.tracker,
+        db,
+        cx,
+        book,
+        (effect, Some(&staged.entries)),
+    )? {
+        staged.txn.abort();
+        return Ok(Err(refusal));
+    }
+    staged.commit(db, cx, Some(capability)).await
+}
+
 /// Execute one ready task. All normal native admission and approval laws
 /// apply. An identical retry returns its original receipt without posting.
 pub async fn execute_close_task<V: Vfs + Clone>(
@@ -2575,6 +2738,13 @@ pub async fn execute_close_task<V: Vfs + Clone>(
     {
         return Ok(Err(invalid(
             "verification tasks take no transition plan or approval references",
+        )));
+    }
+    if matches!(body.action, CloseTaskBodyAction::PostRecurring(_))
+        && (request.transition_plan.is_some() || !request.approvals.is_empty())
+    {
+        return Ok(Err(invalid(
+            "recurring close tasks use the original schedule approvals and take no transition plan or extra approval references",
         )));
     }
     if let CloseTaskBodyAction::PeriodTransition { to } = &body.action {
@@ -2697,6 +2867,13 @@ pub async fn execute_close_task<V: Vfs + Clone>(
         verification,
     };
     match &body.action {
+        CloseTaskBodyAction::PostRecurring(selection) => {
+            if let Err(refusal) =
+                execute_recurring_task(db, cx, book, task.vid, &completion, selection).await?
+            {
+                return Ok(Err(refusal.at("task", task_id)));
+            }
+        }
         CloseTaskBodyAction::PromoteDraft {
             name: draft_name, ..
         } => {

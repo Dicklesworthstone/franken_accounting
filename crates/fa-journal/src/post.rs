@@ -5459,7 +5459,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
     let effects_digest = effect_hasher.finalize().0;
 
     if let Admission::Recurring(token) = admission {
-        crate::recurring::stage_progress(&mut txn, db, token, evid)?;
+        crate::recurring::stage_progress(&mut txn, db, &mut template_tracker, token, evid)?;
     }
     let append_only = !had_carried
         && paired_reversal.is_none()
