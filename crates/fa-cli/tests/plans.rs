@@ -2557,8 +2557,8 @@ fn period_dry_run_refuses_contradictory_plan_approval_and_plan_out_flags() {
     assert_eq!(head(&f.book), before);
     let encoded = text(&planned, "bytes");
 
-    // Combining --dry-run with --plan must be a usage refusal (exit 2), never
-    // an internal error (exit 5) from missing --reason.
+    // Combining --dry-run with --plan must be a usage refusal (exit 2) before
+    // opening the book, never an internal error (exit 5) from missing --reason.
     let (code, err_plan) = run(
         &f.book,
         &["period", "close", "FY2026-P03", "--plan", "-", "--dry-run"],
@@ -2566,15 +2566,23 @@ fn period_dry_run_refuses_contradictory_plan_approval_and_plan_out_flags() {
     );
     assert_eq!(code, 2, "{}", err_plan.render());
     assert!(
-        err_plan.render().contains("commits nothing"),
+        err_plan
+            .render()
+            .contains("cannot be combined with --plan-out, --plan, or --approval"),
+        "{}",
+        err_plan.render()
+    );
+    assert!(
+        matches!(err_plan.get("book"), None | Some(Json::Null)),
         "{}",
         err_plan.render()
     );
     assert_eq!(head(&f.book), before);
 
-    // Combining --dry-run with --approval must refuse rather than silently
-    // ignoring the supplied approval.
-    let (code, err_approval) = run(
+    // Combining --dry-run with --approval must refuse before opening the book
+    // rather than silently ignoring the supplied approval (unconfirmed is gated
+    // by FA-REF-007; once confirmed with --yes, the flag conflict refuses exit 2).
+    let (code, err_approval_unconfirmed) = run(
         &f.book,
         &[
             "period",
@@ -2588,16 +2596,49 @@ fn period_dry_run_refuses_contradictory_plan_approval_and_plan_out_flags() {
         ],
         None,
     );
+    assert_eq!(code, 7, "{}", err_approval_unconfirmed.render());
+    assert!(
+        matches!(
+            err_approval_unconfirmed.get("book"),
+            None | Some(Json::Null)
+        ),
+        "{}",
+        err_approval_unconfirmed.render()
+    );
+    assert_eq!(head(&f.book), before);
+
+    let (code, err_approval) = run(
+        &f.book,
+        &[
+            "period",
+            "close",
+            "FY2026-P03",
+            "--reason",
+            "Scheduled",
+            "--dry-run",
+            "--approval",
+            "00000000000000000000000000000001",
+            "--yes",
+        ],
+        None,
+    );
     assert_eq!(code, 2, "{}", err_approval.render());
     assert!(
-        err_approval.render().contains("commits nothing"),
+        err_approval
+            .render()
+            .contains("cannot be combined with --plan-out, --plan, or --approval"),
+        "{}",
+        err_approval.render()
+    );
+    assert!(
+        matches!(err_approval.get("book"), None | Some(Json::Null)),
         "{}",
         err_approval.render()
     );
     assert_eq!(head(&f.book), before);
 
-    // Combining --dry-run with --plan-out must refuse rather than silently
-    // skipping creation of the requested output file.
+    // Combining --dry-run with --plan-out must refuse before opening the book
+    // rather than silently skipping creation of the requested output file.
     let plan_file = f.dir.join("never-written.period-plan");
     let plan_path = plan_file.to_str().unwrap();
     let (code, err_plan_out) = run(
@@ -2616,7 +2657,14 @@ fn period_dry_run_refuses_contradictory_plan_approval_and_plan_out_flags() {
     );
     assert_eq!(code, 2, "{}", err_plan_out.render());
     assert!(
-        err_plan_out.render().contains("writes no file"),
+        err_plan_out
+            .render()
+            .contains("cannot be combined with --plan-out, --plan, or --approval"),
+        "{}",
+        err_plan_out.render()
+    );
+    assert!(
+        matches!(err_plan_out.get("book"), None | Some(Json::Null)),
         "{}",
         err_plan_out.render()
     );

@@ -3349,8 +3349,13 @@ fn fx_translate_computes_verified_current_rate_translation_cta_and_recycling_pla
     );
     assert_eq!(status, 7, "{}", denied_head.render());
     assert!(
-        denied_head.get("coordinate").is_none(),
+        matches!(denied_head.get("coordinate"), None | Some(Json::Null)),
         "denied read must not stamp book coordinate: {}",
+        denied_head.render()
+    );
+    assert!(
+        matches!(denied_head.get("book"), None | Some(Json::Null)),
+        "denied read must not disclose book id: {}",
         denied_head.render()
     );
     assert_eq!(head(&book), before_denied);

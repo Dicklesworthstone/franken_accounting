@@ -5960,22 +5960,6 @@ fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             // resolve against the caller's working directory, as every file
             // argument does (a daemon writes and reads the client's).
             if args.switch("--dry-run") {
-                if args.flag("--plan").is_some() || !approval_flags.is_empty() {
-                    return Err(usage(
-                        "--dry-run plans a transition and commits nothing",
-                        format!(
-                            "commit it with `fa period {t} {code} --plan <file> [--approval <vid>]...`"
-                        ),
-                    ));
-                }
-                if args.flag("--plan-out").is_some() {
-                    return Err(usage(
-                        "--dry-run writes no file; do not combine it with --plan-out",
-                        format!(
-                            "use `fa period {t} {code} --plan-out <file>` to write a plan file, or `--dry-run` for canonical hex on stdout"
-                        ),
-                    ));
-                }
                 let key = transition_key(&book)?;
                 // Read-only sessions may inspect the state-machine proposal.
                 // Select that limited scope before execution; never turn an
