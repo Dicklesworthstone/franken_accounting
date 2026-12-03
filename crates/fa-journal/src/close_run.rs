@@ -293,6 +293,16 @@ fn admit<V: Vfs + Clone>(
     capability: &Capability,
     transition: Option<&str>,
 ) -> Outcome<()> {
+    admit_at(db, book, capability, transition, None)
+}
+
+fn admit_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    capability: &Capability,
+    transition: Option<&str>,
+    known_at: Option<CommitSeq>,
+) -> Outcome<()> {
     let op = transition
         .map(|transition| {
             policy::steward()?
@@ -317,7 +327,14 @@ fn admit<V: Vfs + Clone>(
                 },
                 EntryClass::CLOSE_CONTROL,
             ),
-            None => fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None),
+            None => fa_policy::reach(
+                capability,
+                &fa_policy::Reach {
+                    observes: known_at.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
+                    ..fa_policy::Reach::whole_book(true)
+                },
+                None,
+            ),
         },
     );
     if let Err(denial) = permission {
@@ -597,6 +614,8 @@ fn certificate_row(row: &VertexRow, book: &BookContext, digest: &[u8; 32]) -> bo
         )
 }
 
+/// Validate the draft source and return its review digest if publication is
+/// still required before Open.
 fn validate_draft<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &PurposeContexts,
@@ -604,7 +623,7 @@ fn validate_draft<V: Vfs + Clone>(
     period: &str,
     task: &CloseTaskBody,
     pending_reviews: &[[u8; 32]],
-) -> Outcome<()> {
+) -> Outcome<Option<[u8; 32]>> {
     let CloseTaskBodyAction::PromoteDraft {
         draft,
         name,
@@ -616,17 +635,18 @@ fn validate_draft<V: Vfs + Clone>(
         ..
     } = &task.action
     else {
-        return Ok(Ok(()));
+        return Ok(Ok(None));
     };
     let retained = db.vertex(report_certificate_vid(book.book_id, certificate_digest))?;
-    if !match retained {
-        Some(row) => certificate_row(&row, book, certificate_digest),
-        None => pending_reviews.contains(certificate_digest),
-    } {
-        return Ok(Err(invalid(
-            "the exact reviewed draft certificate is not retained in this book",
-        )));
-    }
+    let to_retain = match retained {
+        Some(row) if certificate_row(&row, book, certificate_digest) => None,
+        None if pending_reviews.contains(certificate_digest) => Some(*certificate_digest),
+        _ => {
+            return Ok(Err(invalid(
+                "the exact reviewed draft certificate is not retained in this book",
+            )));
+        }
+    };
     let original = match crate::draft::capture_close_source(
         db,
         cx,
@@ -699,7 +719,7 @@ fn validate_draft<V: Vfs + Clone>(
             )));
         }
     }
-    Ok(Ok(()))
+    Ok(Ok(to_retain))
 }
 
 #[derive(Clone, Copy)]
@@ -1112,6 +1132,46 @@ async fn open_close_run<V: Vfs + Clone>(
             txn.abort();
             return Ok(Err(policy::refusal(&denial)));
         }
+    }
+    let mut unretained_reviews = BTreeSet::new();
+    for task in &body.tasks {
+        match validate_draft(
+            db,
+            cx,
+            book,
+            &body.period,
+            task,
+            pending_reviews.unwrap_or_default(),
+        )? {
+            Ok(review) => unretained_reviews.extend(review),
+            Err(refusal) => {
+                txn.abort();
+                return Ok(Err(refusal));
+            }
+        }
+    }
+    // Pending review retentions precede Open. Test its authority at the
+    // earliest possible opening basis before the caller retains anything.
+    let opening_basis = txn
+        .basis()
+        .0
+        .checked_add(unretained_reviews.len() as u64)
+        .map(CommitSeq)
+        .ok_or_else(|| corrupt("the new run has no representable opening basis"))?;
+    if let Err(denial) = fa_policy::current(capability, opening_basis) {
+        txn.abort();
+        return Ok(Err(
+            policy::refusal(&denial).at("earliest_opening_basis", opening_basis.0)
+        ));
+    }
+    if let Some(selection) = recurring_selection {
+        // Open and the combined review publish before the recurring task,
+        // which is first in the DAG.
+        let earliest_execution_basis = opening_basis
+            .0
+            .checked_add(2)
+            .map(CommitSeq)
+            .ok_or_else(|| corrupt("the new run has no representable execution basis"))?;
         if let Err(refusal) = crate::recurring::validate_close_selection(
             db,
             cx,
@@ -1119,19 +1179,7 @@ async fn open_close_run<V: Vfs + Clone>(
             &body.period,
             selection,
             txn.basis(),
-        )? {
-            txn.abort();
-            return Ok(Err(refusal));
-        }
-    }
-    for task in &body.tasks {
-        if let Err(refusal) = validate_draft(
-            db,
-            cx,
-            book,
-            &body.period,
-            task,
-            pending_reviews.unwrap_or_default(),
+            earliest_execution_basis,
         )? {
             txn.abort();
             return Ok(Err(refusal));

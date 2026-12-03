@@ -434,6 +434,26 @@ fn zero_net_activity_invalidates_issued_statement_and_a_prepared_terminal_transi
             .unwrap(),
         basis,
     );
+    let auditor = cap(CLOSER, &["read"]).known_at_most(basis.known_at());
+    assert_eq!(
+        f.book
+            .verify_statement_issuance_checkpoint(PERIOD, 1, Some(basis.known_at()), &auditor)
+            .unwrap()
+            .unwrap(),
+        basis,
+    );
+    for (selection, capability) in [
+        (Some(before), auditor),
+        (None, cap(CLOSER, &["read"]).known_at_most(before)),
+    ] {
+        let refusal = f
+            .book
+            .verify_statement_issuance_checkpoint(PERIOD, 1, selection, &capability)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refusal.code, code::CAPABILITY);
+    }
+    assert_eq!(f.book.head().unwrap(), before);
     assert!(
         f.book
             .certify_close_run_rehearsal(CLOSER, &producer, "issued")
@@ -462,6 +482,27 @@ fn zero_net_activity_invalidates_issued_statement_and_a_prepared_terminal_transi
         .unwrap()
         .unwrap()
         .unwrap();
+    let opening_retry = |book: &mut Book, name, description| {
+        book.start_close_run(closer(), name, PERIOD, tasks(true), description)
+            .unwrap()
+    };
+    assert_eq!(
+        opening_retry(&mut f.book, "issued", "Reviewed January close").unwrap(),
+        status,
+    );
+    assert_eq!(
+        opening_retry(&mut f.book, "issued", "Different opening description")
+            .unwrap_err()
+            .code,
+        code::IDEMPOTENCY_CONFLICT,
+    );
+    assert_eq!(
+        opening_retry(&mut f.book, "new-run", "Reviewed January close")
+            .unwrap_err()
+            .code,
+        code::PLAN_INVALIDATED,
+    );
+    assert_eq!(f.book.head().unwrap(), before);
     assert!(!status.complete);
     assert_eq!(
         status

@@ -1939,8 +1939,22 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         capability: &fa_journal::Capability,
         writing: bool,
     ) -> Outcome<()> {
-        if let Err(denial) = fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None)
-        {
+        self.prepare_close_history_at(cx, capability, writing, None)
+            .await
+    }
+
+    async fn prepare_close_history_at(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &fa_journal::Capability,
+        writing: bool,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<()> {
+        let reach = fa_policy::Reach {
+            observes: known_at.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
+            ..fa_policy::Reach::whole_book(true)
+        };
+        if let Err(denial) = fa_policy::reach(capability, &reach, None) {
             return Ok(Err(fa_journal::policy::refusal(&denial)));
         }
         if writing {
@@ -2127,6 +2141,43 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         .await?)
     }
 
+    /// Check issued statements at the opening basis. The caller has already
+    /// admitted current whole-book Read and Close. On a retry the run's
+    /// creation sequence selects the historical check; the journal still
+    /// authenticates the opening and compares the complete request.
+    async fn verify_close_open_issuances(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &fa_journal::Capability,
+        name: &str,
+        period: &str,
+        ordinals: impl Iterator<Item = u32>,
+    ) -> Outcome<()> {
+        let mut ordinals = ordinals.peekable();
+        if ordinals.peek().is_none() {
+            return Ok(Ok(()));
+        }
+        let known_at = self.query(cx, |db, book| {
+            let run = fa_model::ids::close_run_vid(book.book_id, name);
+            let Some(row) = db.vertex(run).map_err(KernelError::from)? else {
+                return Ok(None);
+            };
+            let basis = row.created_at.0.checked_sub(1).ok_or_else(|| {
+                KernelError::Corrupt("the close run has no recorded opening basis".into())
+            })?;
+            Ok(Some(CommitSeq(basis)))
+        })?;
+        for ordinal in ordinals {
+            if let Err(refusal) = self
+                .verify_statement_issuance_checkpoint(cx, period, ordinal, known_at, capability)
+                .await?
+            {
+                return Ok(Err(refusal));
+            }
+        }
+        Ok(Ok(()))
+    }
+
     async fn reviewed_close_definition(
         &mut self,
         cx: &PurposeContexts,
@@ -2157,6 +2208,18 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 "a close graph needs a bounded nonempty task list",
             )));
         }
+        let ordinals = tasks.iter().filter_map(|task| match task.action {
+            crate::ReviewedCloseAction::RequireCurrentStatementIssuance { ordinal } => {
+                Some(ordinal)
+            }
+            _ => None,
+        });
+        if let Err(refusal) = self
+            .verify_close_open_issuances(cx, capability, name, period, ordinals)
+            .await?
+        {
+            return Ok(Err(refusal));
+        }
         let mut definition = fa_journal::CloseRunDefinition {
             name: name.into(),
             period: period.into(),
@@ -2165,12 +2228,6 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         for task in tasks {
             let action = match task.action {
                 crate::ReviewedCloseAction::RequireCurrentStatementIssuance { ordinal } => {
-                    if let Err(refusal) = self
-                        .verify_statement_issuance_checkpoint(cx, period, ordinal, None, capability)
-                        .await?
-                    {
-                        return Ok(Err(refusal));
-                    }
                     fa_journal::CloseTaskAction::RequireCurrentStatementIssuance { ordinal }
                 }
                 crate::ReviewedCloseAction::VerifyYearEndClose { fiscal_year } => {
@@ -2261,6 +2318,27 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 "a close graph needs a bounded nonempty task list",
             )));
         }
+        let ordinals = definition
+            .tasks
+            .iter()
+            .filter_map(|task| match task.action {
+                fa_journal::CloseTaskAction::RequireCurrentStatementIssuance { ordinal } => {
+                    Some(ordinal)
+                }
+                _ => None,
+            });
+        if let Err(refusal) = self
+            .verify_close_open_issuances(
+                cx,
+                capability,
+                &definition.name,
+                &definition.period,
+                ordinals,
+            )
+            .await?
+        {
+            return Ok(Err(refusal));
+        }
         for task in &definition.tasks {
             if let fa_journal::CloseTaskAction::PostRecurring {
                 source_known_at,
@@ -2279,20 +2357,6 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                         "the recurring task effects do not match the retained source replay",
                     )));
                 }
-            }
-            if let fa_journal::CloseTaskAction::RequireCurrentStatementIssuance { ordinal } =
-                task.action
-                && let Err(refusal) = self
-                    .verify_statement_issuance_checkpoint(
-                        cx,
-                        &definition.period,
-                        ordinal,
-                        None,
-                        capability,
-                    )
-                    .await?
-            {
-                return Ok(Err(refusal));
             }
             if let fa_journal::CloseTaskAction::PromoteDraft {
                 source,
@@ -2375,7 +2439,10 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         known_at: Option<CommitSeq>,
         capability: &fa_journal::Capability,
     ) -> Outcome<fa_journal::close_run::StatementIssuanceCheckpoint> {
-        if let Err(refusal) = self.prepare_close_history(cx, capability, false).await? {
+        if let Err(refusal) = self
+            .prepare_close_history_at(cx, capability, false, known_at)
+            .await?
+        {
             return Ok(Err(refusal));
         }
         let checkpoint = match self.query(cx, |db, book| {
@@ -2442,7 +2509,10 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         at: CommitSeq,
         capability: &fa_journal::Capability,
     ) -> Outcome<fa_journal::close_run::StatementIssuanceCheckpoint> {
-        if let Err(refusal) = self.prepare_close_history(cx, capability, false).await? {
+        if let Err(refusal) = self
+            .prepare_close_history_at(cx, capability, false, Some(at))
+            .await?
+        {
             return Ok(Err(refusal));
         }
         self.query(cx, |db, book| {
@@ -2471,7 +2541,10 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         ) {
             return Ok(Err(fa_journal::policy::refusal(&denial)));
         }
-        if let Err(refusal) = self.prepare_close_history(cx, capability, false).await? {
+        if let Err(refusal) = self
+            .prepare_close_history_at(cx, capability, false, known_at)
+            .await?
+        {
             return Ok(Err(refusal));
         }
         self.query(cx, |db, book| {
@@ -2507,7 +2580,10 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         ) {
             return Ok(Err(fa_journal::policy::refusal(&denial)));
         }
-        if let Err(refusal) = self.prepare_close_history(cx, capability, false).await? {
+        if let Err(refusal) = self
+            .prepare_close_history_at(cx, capability, false, known_at)
+            .await?
+        {
             return Ok(Err(refusal));
         }
         self.query(cx, |db, book| {

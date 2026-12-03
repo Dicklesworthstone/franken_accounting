@@ -176,6 +176,170 @@ fn retain_run_review(book: &mut Book) -> fa::CertifiedCloseRunRehearsal {
 }
 
 #[test]
+fn close_run_checks_the_recurring_planners_earliest_execution_basis() {
+    for can_execute in [false, true] {
+        let mut f = Fixture::with_time_zone(None, Some(TimeZonePolicy::Utc));
+        open_month(&mut f.book, FEBRUARY);
+        // Approval, schedule creation and the clock tick establish the source.
+        // Opening and review retention advance it by two more publications.
+        let latest_start = CommitSeq(f.book.head().unwrap().0 + 3);
+        let expiry = CommitSeq(latest_start.0 + 2 + u64::from(can_execute));
+        let authority = cap(ADMIN, &["read", "post"]).expiring_at(expiry);
+        create_recurring_lease(
+            &mut f,
+            "lease",
+            &authority,
+            DateDay::parse("2026-02-15").unwrap(),
+        );
+        close_tick(&mut f.book, "2026-02-28");
+        let source = f.book.head().unwrap();
+        assert_eq!(source, latest_start);
+        let forecast = f
+            .book
+            .rehearse_recurring_close(&producer(), FEBRUARY, source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(forecast.entries.len(), 2);
+
+        let opened = f
+            .book
+            .start_close_run(
+                executor(),
+                RUN,
+                FEBRUARY,
+                vec![recurring_task(source)],
+                "February close",
+            )
+            .unwrap();
+        if !can_execute {
+            let refusal = opened.unwrap_err();
+            assert_eq!(refusal.code, fa_journal::refusal::code::PLAN_INVALIDATED);
+            assert!(refusal.message.contains("expires before"));
+            assert_eq!(f.book.head().unwrap(), source);
+            assert!(
+                f.book
+                    .close_run_status(RUN, &executor())
+                    .unwrap()
+                    .unwrap()
+                    .is_none()
+            );
+            continue;
+        }
+
+        assert_eq!(opened.unwrap().opened_at, CommitSeq(source.0 + 1));
+        let reviewed = retain_run_review(&mut f.book);
+        assert_eq!(f.book.head().unwrap(), CommitSeq(expiry.0 - 1));
+        let system = recurring_executor(&f.book);
+        let posted = f
+            .book
+            .execute_reviewed_close_task(
+                RUN,
+                "recurring",
+                system,
+                "February lease catch-up",
+                &reviewed.certificate,
+                None,
+                vec![],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(posted.receipt.recorded_at, expiry);
+        assert_eq!(f.book.head().unwrap(), expiry);
+        assert_eq!(
+            f.book.recurring_schedules(&producer()).unwrap().unwrap()[0].next_index,
+            2
+        );
+        let retry = f
+            .book
+            .start_close_run(
+                executor(),
+                RUN,
+                FEBRUARY,
+                vec![recurring_task(source)],
+                "February close",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry.tasks[0].completion, Some(posted.receipt));
+        assert_eq!(f.book.head().unwrap(), expiry);
+    }
+}
+
+#[test]
+fn close_preflight_counts_only_unretained_draft_reviews_before_open() {
+    for has_time_to_retain in [false, true] {
+        let mut f = Fixture::with_time_zone(None, Some(TimeZonePolicy::Utc));
+        f.book
+            .open_draft(planner(), FIRST, day(), "January fees")
+            .unwrap()
+            .unwrap();
+        f.plan(FIRST, 25, b"fees-with-pending-close-review");
+
+        // Schedule approval, creation and TimeEvidence precede the preflight.
+        let source = CommitSeq(f.book.head().unwrap().0 + 3);
+        let expiry = CommitSeq(source.0 + 3 + u64::from(has_time_to_retain));
+        let authority = cap(ADMIN, &["read", "post"]).expiring_at(expiry);
+        create_recurring_lease(&mut f, "lease", &authority, day());
+        close_tick(&mut f.book, "2026-01-31");
+        let review = f
+            .book
+            .certify_draft_diff(REVIEWER, &producer(), FIRST, PERIOD)
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.book.head().unwrap(), source);
+        let tasks = vec![
+            recurring_task(source),
+            ReviewedCloseTask {
+                id: "fees".into(),
+                depends_on: vec!["recurring".into()],
+                action: ReviewedCloseAction::DraftCertificate(*review.certificate.digest()),
+            },
+        ];
+        let reviews = [review.certificate];
+        let preflight = |book: &mut Book, controller: &Capability| {
+            book.preflight_close_run(
+                controller,
+                RUN,
+                PERIOD,
+                tasks.clone(),
+                "January close",
+                &reviews,
+            )
+            .unwrap()
+        };
+        if has_time_to_retain {
+            let expiring = executor().expiring_at(CommitSeq(source.0 + 1));
+            let refusal = preflight(&mut f.book, &expiring).unwrap_err();
+            assert_eq!(refusal.code, fa_policy::denial::code::EXPIRED);
+            assert_eq!(f.book.head().unwrap(), source);
+        }
+        let controller = executor().expiring_at(CommitSeq(source.0 + 2));
+        let result = preflight(&mut f.book, &controller);
+        assert_eq!(f.book.head().unwrap(), source);
+        if !has_time_to_retain {
+            let refusal = result.unwrap_err();
+            assert_eq!(refusal.code, fa_journal::refusal::code::PLAN_INVALIDATED);
+            assert!(refusal.message.contains("expires before"));
+            continue;
+        }
+        result.unwrap();
+        f.book
+            .retain_draft_diff(REVIEWER, &producer(), &reviews[0])
+            .unwrap()
+            .unwrap();
+        let retained_at = CommitSeq(source.0 + 1);
+        preflight(&mut f.book, &controller).unwrap();
+        assert_eq!(f.book.head().unwrap(), retained_at);
+        let opened = f
+            .book
+            .start_close_run(controller, RUN, PERIOD, tasks, "January close")
+            .unwrap()
+            .unwrap();
+        assert_eq!(opened.opened_at, CommitSeq(retained_at.0 + 1));
+    }
+}
+
+#[test]
 fn close_run_replays_recurring_batch_at_one_capability_basis() {
     let mut f = Fixture::with_time_zone(None, Some(TimeZonePolicy::Utc));
     for month in 2..=8 {
@@ -544,6 +708,69 @@ fn close_run_refuses_changed_recurring_inputs_before_publication() {
             None
         );
     }
+}
+
+#[test]
+fn recurring_close_open_rechecks_posting_law_after_the_reviewed_prefix() {
+    let mut f = Fixture::with_time_zone(None, Some(TimeZonePolicy::Utc));
+    open_month(&mut f.book, FEBRUARY);
+    recurring_lease(&mut f, "lease");
+    close_tick(&mut f.book, "2026-02-28");
+    let source = f.book.head().unwrap();
+    let controller = executor();
+    let tasks = vec![recurring_task(source)];
+    let preflight = |book: &mut Book| {
+        book.preflight_close_run(
+            &controller,
+            RUN,
+            FEBRUARY,
+            tasks.clone(),
+            "February close",
+            &[],
+        )
+        .unwrap()
+    };
+    preflight(&mut f.book).unwrap();
+    assert_eq!(f.book.head().unwrap(), source);
+
+    // January remains open. February's refusal must discard even the first
+    // occurrence that can still be staged from the same reviewed inventory.
+    f.book
+        .transition_period(
+            FEBRUARY,
+            PeriodTransition::Close,
+            ADMIN,
+            1,
+            b"february-closed-after-review",
+            &cap(ADMIN, &["close"]),
+        )
+        .unwrap()
+        .unwrap();
+    let closed_at = f.book.head().unwrap();
+    let refused_preflight = preflight(&mut f.book).unwrap_err();
+    let refused_open = f
+        .book
+        .start_close_run(controller, RUN, FEBRUARY, tasks, "February close")
+        .unwrap()
+        .unwrap_err();
+    for refusal in [refused_preflight, refused_open] {
+        assert_eq!(refusal.code, fa_journal::refusal::code::PERIOD_LAW);
+        let loci = refusal.detail.unwrap().at;
+        assert!(loci.contains(&("period", FEBRUARY.into())));
+        assert!(loci.contains(&("occurrence_index", 1u64.into())));
+    }
+    assert_eq!(f.book.head().unwrap(), closed_at);
+    assert!(
+        f.book
+            .close_run_status(RUN, &executor())
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        f.book.recurring_schedules(&producer()).unwrap().unwrap()[0].next_index,
+        0
+    );
 }
 
 #[test]

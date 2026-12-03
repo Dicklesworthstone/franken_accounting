@@ -283,6 +283,7 @@ fn new_bank_registration_invalidates_current_review_but_preserves_original_repla
     register_bank(&mut f, "OPERATING", "1000");
     let a = statement(&mut f, "1000");
     reconcile(&mut f, a);
+    let original_at = f.book.head().unwrap();
     start(&mut f, "inventory-drift", coverage_tasks(vec![a]));
     let producer = bank_producer();
     let original = f
@@ -296,6 +297,23 @@ fn new_bank_registration_invalidates_current_review_but_preserves_original_repla
         .unwrap();
     register_bank(&mut f, "PAYROLL", "1001");
     let before = f.book.head().unwrap();
+    let auditor = cap(CLOSER, &["read", "reconcile"]).known_at_most(original_at);
+    let historical = f
+        .book
+        .verify_bank_instrument_coverage_checkpoint(&[a], PERIOD, Some(original_at), &auditor)
+        .unwrap()
+        .unwrap();
+    assert_eq!(historical.known_at(), original_at);
+    assert_eq!(historical.manifest_oids(), &[a]);
+    assert_eq!(historical.instruments().len(), 1);
+    for selection in [None, Some(before)] {
+        let refusal = f
+            .book
+            .verify_bank_instrument_coverage_checkpoint(&[a], PERIOD, selection, &auditor)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refusal.code, fa_journal::refusal::code::CAPABILITY);
+    }
     assert_eq!(
         f.book
             .execute_reviewed_close_run(

@@ -360,6 +360,68 @@ fn recurring_close_inputs_match_native_mint_and_retain_the_pre_progress_prefix()
 }
 
 #[test]
+fn recurring_close_open_requires_the_exact_entry_digests() {
+    let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+    let schedule = spec(&h, "close-rent", "2026-03-31", "2026-03-31");
+    let planner = capability();
+    approved(&mut h, schedule, &planner);
+    tick_on(&mut h, "2026-03-31");
+    let at = h.db.frontier().unwrap();
+    let period = h.march.clone();
+    let (_, rehearsal) = rehearse_close(&mut h, &period, at).unwrap();
+    let [entry] = rehearsal.entries.as_slice() else {
+        panic!("one due occurrence");
+    };
+    let mut changed = *entry;
+    changed.entry_digest[0] ^= 1;
+    let cap = Capability::embedded(PRINCIPAL, &["read", "close"]).unwrap();
+    let description = h.statement("Close with the reviewed rent", 131);
+    let ctx = h.ctx();
+    let start = |h: &mut Harness, name: &str, expected_entry| {
+        let definition = CloseRunDefinition {
+            name: name.into(),
+            period: period.clone(),
+            tasks: vec![CloseTaskDefinition {
+                id: "rent".into(),
+                depends_on: Vec::new(),
+                action: CloseTaskAction::PostRecurring {
+                    source_known_at: at,
+                    expected_entries: vec![expected_entry],
+                },
+            }],
+        };
+        let result = h
+            .runtime
+            .block_on(create_close_run(
+                &mut h.db,
+                &ctx,
+                &h.book,
+                &definition,
+                &cap,
+                description.clone(),
+            ))
+            .unwrap();
+        (result, h.db.frontier().unwrap())
+    };
+    let (refused, frontier) = start(&mut h, "rent-close", changed);
+    assert_eq!(refused.unwrap_err().code, code::PLAN_INVALIDATED);
+    assert_eq!(frontier, at);
+    let (opened, frontier) = start(&mut h, "rent-close", *entry);
+    let opened = opened.unwrap();
+    assert_eq!(opened.opened_at, CommitSeq(at.0 + 1));
+    assert_eq!(frontier, CommitSeq(at.0 + 1));
+
+    h.revoke(&planner, 98);
+    let after_revocation = h.db.frontier().unwrap();
+    let (refused, frontier) = start(&mut h, "revoked-rent-close", *entry);
+    assert_eq!(refused.unwrap_err().code, fa_policy::denial::code::REVOKED);
+    assert_eq!(frontier, after_revocation);
+    let (recovered, frontier) = start(&mut h, "rent-close", *entry);
+    assert_eq!(recovered.unwrap(), opened);
+    assert_eq!(frontier, after_revocation);
+}
+
+#[test]
 fn recurring_close_rehearsal_refuses_an_inadmissible_member_without_publishing_any_source_effect() {
     let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
     let cap = capability();

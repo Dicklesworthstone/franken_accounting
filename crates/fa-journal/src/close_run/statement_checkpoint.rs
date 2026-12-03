@@ -105,7 +105,7 @@ pub fn verify_statement_issuance_checkpoint<V: Vfs + Clone>(
     ordinal: u32,
     known_at: Option<CommitSeq>,
 ) -> Outcome<StatementIssuanceCheckpoint> {
-    if let Err(refusal) = super::admit(db, book, capability, None)? {
+    if let Err(refusal) = super::admit_at(db, book, capability, None, known_at)? {
         return Ok(Err(refusal));
     }
     statement_issuance_checkpoint_at(
@@ -130,7 +130,7 @@ pub fn statement_issuance_source_checkpoint<V: Vfs + Clone>(
     ordinal: u32,
     known_at: CommitSeq,
 ) -> Outcome<StatementIssuanceCheckpoint> {
-    if let Err(refusal) = super::admit(db, book, capability, None)? {
+    if let Err(refusal) = super::admit_at(db, book, capability, None, Some(known_at))? {
         return Ok(Err(refusal));
     }
     source_checkpoint_at(db, cx, book, period, ordinal, known_at)

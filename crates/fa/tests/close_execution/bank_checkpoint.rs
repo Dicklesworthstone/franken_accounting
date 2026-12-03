@@ -369,6 +369,7 @@ fn bank_checkpoint_review_binds_the_exact_attestation_even_when_cash_is_unchange
     let mut f = Fixture::new(225);
     let manifest_oid = empty_statement(&mut f, "260131");
     let first = reconcile(&mut f, manifest_oid);
+    let original_at = f.book.head().unwrap();
     start(&mut f, "replacement-check", tasks(manifest_oid));
     let producer = bank_producer();
     let original = f
@@ -389,6 +390,36 @@ fn bank_checkpoint_review_binds_the_exact_attestation_even_when_cash_is_unchange
         .unwrap();
     assert_eq!(checked.attestation().vid, replacement.attestation_vid);
     let before = f.book.head().unwrap();
+    let auditor = cap(CLOSER, &["read", "reconcile"]).known_at_most(original_at);
+    let historical = f
+        .book
+        .verify_bank_reconciliation_checkpoint(manifest_oid, PERIOD, Some(original_at), &auditor)
+        .unwrap()
+        .unwrap();
+    assert_eq!(historical.known_at(), original_at);
+    assert_eq!(historical.attestation().vid, first.attestation_vid);
+    for selection in [None, Some(before)] {
+        let refusal = f
+            .book
+            .verify_bank_reconciliation_checkpoint(manifest_oid, PERIOD, selection, &auditor)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refusal.code, fa_journal::refusal::code::CAPABILITY);
+    }
+    let expired_auditor = auditor.expiring_at(before);
+    assert_eq!(
+        f.book
+            .verify_bank_reconciliation_checkpoint(
+                manifest_oid,
+                PERIOD,
+                Some(original_at),
+                &expired_auditor,
+            )
+            .unwrap()
+            .unwrap_err()
+            .code,
+        fa_policy::denial::code::EXPIRED,
+    );
     assert_eq!(
         f.book
             .execute_reviewed_close_run(

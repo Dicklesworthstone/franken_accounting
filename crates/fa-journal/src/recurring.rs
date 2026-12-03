@@ -1763,14 +1763,54 @@ fn reviewed_close_plan_at<V: Vfs + Clone>(
 }
 
 pub(crate) fn validate_close_selection<V: Vfs + Clone>(
-    db: &Database<V>,
+    db: &mut Database<V>,
     ctx: &PurposeContexts,
     book: &BookContext,
     period: &str,
     selection: &RecurringCloseSelection,
     at: CommitSeq,
+    earliest_execution_basis: CommitSeq,
 ) -> Outcome<()> {
-    Ok(reviewed_close_plan_at(db, ctx, book, period, selection, at)?.map(|_| ()))
+    let plan = match reviewed_close_plan_at(db, ctx, book, period, selection, at)? {
+        Ok(plan) => plan,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    // Identical schedules and effects can still be inadmissible now. Run the
+    // posting pipeline over the current basis, including the combined effects
+    // of earlier occurrences, and discard its staged writes before Open.
+    let StagedRecurringClose {
+        txn,
+        entries,
+        planners,
+        ..
+    } = match stage_close_occurrences(db, ctx, book, &plan)? {
+        Ok(staged) => staged,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let basis = txn.basis();
+    txn.abort();
+    if let Err(refusal) = crate::post::check_aggregate_basis(at, basis) {
+        return Ok(Err(refusal));
+    }
+    if close_task_entries_digest(&entries)? != selection.entries_digest {
+        return Ok(Err(close_selection_changed(
+            "the reviewed entry digests differ from the selected recurring effects",
+        )));
+    }
+    for (schedule, capability) in planners {
+        if fa_policy::current(&capability, earliest_execution_basis).is_err() {
+            let record = plan
+                .records
+                .get(&schedule)
+                .ok_or_else(|| corrupt("reviewed close schedule is missing"))?;
+            return Ok(Err(close_selection_changed(
+                "the recurring planner's capability expires before the new run can execute",
+            )
+            .at("schedule", record.plan.spec.name.as_str())
+            .at("earliest_execution_basis", earliest_execution_basis.0)));
+        }
+    }
+    Ok(Ok(()))
 }
 
 /// Stage the complete reviewed set through the same native posting and
