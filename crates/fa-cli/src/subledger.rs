@@ -179,7 +179,7 @@ fn list_or_show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let cap = ctx.capability(args, &["read"])?;
     let mut requested_at = None;
     let out = &ctx.out;
-    let book = ctx.books.open_admitted(args, |book| {
+    let book = ctx.books.open_admitted_unstamped(args, |book| {
         let (known_at, _) = known_at_read_flag(args, book, out, &cap)?;
         fa_policy::reach(
             &cap,
@@ -190,16 +190,28 @@ fn list_or_show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             None,
         )
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-        book.read_scope(who, &cap)??.admit_whole_book(known_at)??;
+        let seq = book.read_scope(who, &cap)??.admit_whole_book(known_at)??;
+        if known_at.is_some() {
+            let head = book.head()?;
+            if seq > head {
+                return Err(Fail::Refusal(fa_journal::Refusal::new(
+                    fa_journal::refusal::code::STRUCTURE,
+                    fa_journal::exit::USAGE,
+                    format!("known-at {} is beyond the book head {}", seq.0, head.0),
+                    "plan §7.5 (recorded/effective report coordinates)",
+                    "select a retained known-at frontier at or before the book head",
+                )));
+            }
+        }
         requested_at = known_at;
         Ok(())
     })?;
     if let Some(seq) = requested_at {
-        ctx.out.known_at(seq);
+        ctx.out.at_prefix(&book, seq);
     }
     let subledgers = book.native_subledgers(requested_at, &cap)??;
     let known_at = requested_at.unwrap_or(book.head()?);
-    ctx.out.known_at(known_at);
+    ctx.out.at_prefix(&book, known_at);
     let accounts = book.accounts_at(known_at, &cap)??;
     let selected_rows: Vec<_> = subledgers
         .iter()
@@ -239,7 +251,7 @@ fn list_or_show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    ctx.out.known_at(known_at);
+    ctx.out.at_prefix(&book, known_at);
     ctx.out.event(
         "subledgers",
         vec![
@@ -301,7 +313,7 @@ fn verify(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     )?;
     let mut requested_at = None;
     let out = &ctx.out;
-    let mut book = ctx.books.open_admitted(args, |book| {
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         if certify {
             fa_policy::admit_direct_write(&cap)
                 .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
@@ -322,16 +334,28 @@ fn verify(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             None,
         )
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-        book.read_scope(who, &cap)??.admit_whole_book(known_at)??;
+        let seq = book.read_scope(who, &cap)??.admit_whole_book(known_at)??;
+        if known_at.is_some() {
+            let head = book.head()?;
+            if seq > head {
+                return Err(Fail::Refusal(fa_journal::Refusal::new(
+                    fa_journal::refusal::code::STRUCTURE,
+                    fa_journal::exit::USAGE,
+                    format!("known-at {} is beyond the book head {}", seq.0, head.0),
+                    "plan §7.5 (recorded/effective report coordinates)",
+                    "select a retained known-at frontier at or before the book head",
+                )));
+            }
+        }
         book.prepare_report_history(who, &cap, known_at)??;
         requested_at = known_at;
         Ok(())
     })?;
     if let Some(seq) = requested_at {
-        ctx.out.known_at(seq);
+        ctx.out.at_prefix(&book, seq);
     }
     let at = requested_at.unwrap_or(book.head()?);
-    ctx.out.known_at(at);
+    ctx.out.at_prefix(&book, at);
     let (report, certificate) = if certify {
         let definitions = book.native_subledgers(Some(at), &cap)??;
         let definition = definitions
@@ -505,7 +529,7 @@ pub(crate) fn render_native(
             ]))
         })
         .collect::<Result<Vec<_>, Fail>>()?;
-    out.known_at(report.known_at);
+    out.at_prefix(book, report.known_at);
     out.effective(format!("through:{as_of}"));
     human.push(format!(
         "{}: party detail {} control-account posted and pending amounts at sequence {} through {as_of}",

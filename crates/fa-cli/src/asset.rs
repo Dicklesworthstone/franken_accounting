@@ -283,7 +283,7 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let capability = ctx.capability(args, &["read"])?;
     let mut requested_at = None;
     let out = &ctx.out;
-    let mut book = ctx.books.open_admitted(args, |book| {
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         fa_policy::admit_read(&capability, capability.holder(), book.context().book_id)
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         let (requested, _) = known_at_read_flag(args, book, out, &capability)?;
@@ -296,14 +296,27 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             None,
         )
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-        book.read_scope(capability.holder(), &capability)??
+        let seq = book
+            .read_scope(capability.holder(), &capability)??
             .admit_whole_book(requested)??;
+        if requested.is_some() {
+            let head = book.head()?;
+            if seq > head {
+                return Err(Fail::Refusal(fa_journal::Refusal::new(
+                    fa_journal::refusal::code::STRUCTURE,
+                    fa_journal::exit::USAGE,
+                    format!("known-at {} is beyond the book head {}", seq.0, head.0),
+                    "plan §7.5 (recorded/effective report coordinates)",
+                    "select a retained known-at frontier at or before the book head",
+                )));
+            }
+        }
         requested_at = requested;
         Ok(())
     })?;
     let at = match requested_at {
         Some(seq) => {
-            ctx.out.known_at(seq);
+            ctx.out.at_prefix(&book, seq);
             seq
         }
         None => book
@@ -329,7 +342,7 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if human.is_empty() {
         human.push("No matching asset schedules at this recorded prefix.".into());
     }
-    ctx.out.known_at(at);
+    ctx.out.at_prefix(&book, at);
     ctx.out.event(
         "asset_schedules",
         vec![
@@ -349,7 +362,7 @@ fn register(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let capability = ctx.capability(args, &["read"])?;
     let mut requested_at = None;
     let out = &ctx.out;
-    let mut book = ctx.books.open_admitted(args, |book| {
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         fa_policy::admit_read(&capability, capability.holder(), book.context().book_id)
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         let (requested, _) = known_at_read_flag(args, book, out, &capability)?;
@@ -362,14 +375,27 @@ fn register(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             None,
         )
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-        book.read_scope(capability.holder(), &capability)??
+        let seq = book
+            .read_scope(capability.holder(), &capability)??
             .admit_whole_book(requested)??;
+        if requested.is_some() {
+            let head = book.head()?;
+            if seq > head {
+                return Err(Fail::Refusal(fa_journal::Refusal::new(
+                    fa_journal::refusal::code::STRUCTURE,
+                    fa_journal::exit::USAGE,
+                    format!("known-at {} is beyond the book head {}", seq.0, head.0),
+                    "plan §7.5 (recorded/effective report coordinates)",
+                    "select a retained known-at frontier at or before the book head",
+                )));
+            }
+        }
         requested_at = requested;
         Ok(())
     })?;
     let at = match requested_at {
         Some(seq) => {
-            ctx.out.known_at(seq);
+            ctx.out.at_prefix(&book, seq);
             seq
         }
         None => book
@@ -414,7 +440,7 @@ fn register(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if register.rows.is_empty() {
         human.push("No asset schedules at this recorded prefix.".into());
     }
-    ctx.out.known_at(register.known_at);
+    ctx.out.at_prefix(&book, register.known_at);
     ctx.out.event(
         "asset_register",
         vec![
