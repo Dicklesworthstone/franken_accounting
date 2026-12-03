@@ -196,6 +196,16 @@ fn bank_checkpoint_review_survives_retention_and_finishes_the_native_close() {
     let Some(CloseRunStop::TransitionReview { plan, .. }) = execution.stop else {
         panic!("the terminal transition still needs separate native review");
     };
+    let reader = cap(CLOSER, &["read"]);
+    assert_eq!(
+        f.book
+            .close_run_rehearsal(CLOSER, &reader, "bank-close")
+            .unwrap()
+            .unwrap_err()
+            .code,
+        fa_journal::refusal::code::CAPABILITY,
+        "the pending terminal transition still evaluates the bank checkpoint",
+    );
     let completion = f
         .book
         .certify_close_run_rehearsal(CLOSER, &producer, "bank-close")
@@ -223,6 +233,29 @@ fn bank_checkpoint_review_survives_retention_and_finishes_the_native_close() {
     assert!(finished.run.complete);
     assert_eq!(finished.completed.len(), 1);
     let after = f.book.head().unwrap();
+    let preview = f
+        .book
+        .close_run_rehearsal(CLOSER, &reader, "bank-close")
+        .unwrap()
+        .unwrap();
+    assert!(preview.complete_on_trunk);
+    assert_eq!(preview.tasks.len(), finished.run.tasks.len());
+    for task in &finished.run.tasks {
+        let receipt = task.completion.as_ref().unwrap();
+        assert!(preview.tasks.iter().any(|shown| {
+            shown.id == task.id
+                && matches!(&shown.outcome, CloseTaskRehearsalOutcome::AlreadyCompleted(actual) if actual == receipt)
+        }));
+    }
+    assert_eq!(
+        f.book
+            .replay_close_run_rehearsal(CLOSER, &reader, &original.certificate)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        fa_journal::refusal::code::CAPABILITY,
+        "replaying the original pending bank check still needs Reconcile",
+    );
     let retry = f
         .book
         .execute_close_run("bank-close", bank_closer(), "Exact completed retry", None)

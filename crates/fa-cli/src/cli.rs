@@ -13041,6 +13041,8 @@ fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let who = ctx.principal(args);
     let capability = ctx.capability(args, &["read", "post"])?;
     let out = &ctx.out;
+    let dry_run = args.switch("--dry-run");
+    let review_mode = args.flag("--review-out").is_some() || args.switch("--review-only");
 
     if let Some(review_arg) = args.flag("--review") {
         if args.flag("--intent").is_some()
@@ -13054,6 +13056,20 @@ fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         let digest_text = args.require("--digest", "<64-hex review_digest>")?;
         let digest = parse_digest(digest_text, "--digest")?;
+        for op in [fa_policy::Op::Read, fa_policy::Op::Post] {
+            fa_policy::require(&capability, op, "restoring an allocation review")
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        }
+        if !dry_run {
+            if capability.profile() == fa_policy::Profile::Agent {
+                return Err(Fail::Refusal(fa_journal::policy::refusal(
+                    &fa_policy::Denial::AgentOnTrunk,
+                )));
+            }
+            fa_policy::admit_direct_write(&capability)
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        }
+        ctx.books.admit_current_before_input(args, &capability)?;
         let bytes = read_review_bytes(&ctx.files, review_arg, out.is_bound())?;
         // Current authority (holder, book, expiry, revocation) is admitted
         // before the book is observed or the basis document is written.
@@ -13125,7 +13141,27 @@ fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         return emit_posted(out, posted, "Allocation", false, None, None);
     }
 
+    if review_mode && dry_run {
+        return Err(usage(
+            "cannot combine --review-out/--review-only with --dry-run",
+            "export the review first, or omit --review-out/--review-only to rehearse a PostPlan with --dry-run",
+        ));
+    }
     let path = args.require("--intent", "allocation.json (or - for stdin)")?;
+    for op in [fa_policy::Op::Read, fa_policy::Op::Post] {
+        fa_policy::require(&capability, op, "posting an allocation")
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    }
+    if !review_mode && !dry_run {
+        if capability.profile() == fa_policy::Profile::Agent {
+            return Err(Fail::Refusal(fa_journal::policy::refusal(
+                &fa_policy::Denial::AgentOnTrunk,
+            )));
+        }
+        fa_policy::admit_direct_write(&capability)
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    }
+    ctx.books.admit_current_before_input(args, &capability)?;
     let text = ctx.files.read_text(path)?;
     let doc = parse_json(path, &text)?;
     let mut book = ctx
@@ -13152,13 +13188,6 @@ fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let description = doc.get("description").and_then(Json::as_str).unwrap_or("");
     let method = parse_allocation_method(&doc, book_ctx.book_id)?;
     let dimensions = parse_allocation_dimensions(&doc, "allocation intent", book_ctx.book_id)?;
-    let review_mode = args.flag("--review-out").is_some() || args.switch("--review-only");
-    if review_mode && args.switch("--dry-run") {
-        return Err(usage(
-            "cannot combine --review-out/--review-only with --dry-run",
-            "export the review first, or omit --review-out/--review-only to rehearse a PostPlan with --dry-run",
-        ));
-    }
 
     let source_period = doc
         .get("source_period")
@@ -13552,6 +13581,8 @@ fn settle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let who = ctx.principal(args);
     let capability = ctx.capability(args, &["read", "post"])?;
     let out = &ctx.out;
+    let dry_run = args.switch("--dry-run");
+    let review_mode = args.flag("--review-out").is_some() || args.switch("--review-only");
 
     if let Some(review_arg) = args.flag("--review") {
         if args.flag("--intent").is_some()
@@ -13567,8 +13598,25 @@ fn settle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .flag("--digest")
             .map(|t| parse_digest(t, "--digest"))
             .transpose()?;
+        for op in [fa_policy::Op::Read, fa_policy::Op::Post] {
+            fa_policy::require(&capability, op, "restoring a settlement review")
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        }
+        if !dry_run {
+            if capability.profile() == fa_policy::Profile::Agent {
+                return Err(Fail::Refusal(fa_journal::policy::refusal(
+                    &fa_policy::Denial::AgentOnTrunk,
+                )));
+            }
+            fa_policy::admit_direct_write(&capability)
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        }
+        ctx.books.admit_current_before_input(args, &capability)?;
         let bytes = read_review_bytes(&ctx.files, review_arg, out.is_bound())?;
-        let mut book = ctx.books.open(args)?;
+        let mut book = ctx.books.open_admitted(args, |book| {
+            book.read_scope(who, &capability)??;
+            Ok(())
+        })?;
         let (plan, class_name) = if bytes.starts_with(b"FA-SETTLEMENT-GROUP-REVIEW\0") {
             let review = SettlementGroupReview::decode(&bytes).map_err(|e| {
                 usage(
@@ -13677,7 +13725,27 @@ fn settle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         return emit_posted(out, posted, &class_name, false, None, None);
     }
 
+    if review_mode && dry_run {
+        return Err(usage(
+            "cannot combine --review-out/--review-only with --dry-run",
+            "export the review first, or omit --review-out/--review-only to rehearse a PostPlan with --dry-run",
+        ));
+    }
     let path = args.require("--intent", "settlement.json (or - for stdin)")?;
+    for op in [fa_policy::Op::Read, fa_policy::Op::Post] {
+        fa_policy::require(&capability, op, "posting a settlement")
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    }
+    if !review_mode && !dry_run {
+        if capability.profile() == fa_policy::Profile::Agent {
+            return Err(Fail::Refusal(fa_journal::policy::refusal(
+                &fa_policy::Denial::AgentOnTrunk,
+            )));
+        }
+        fa_policy::admit_direct_write(&capability)
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    }
+    ctx.books.admit_current_before_input(args, &capability)?;
     let text = ctx.files.read_text(path)?;
     let doc = parse_json(path, &text)?;
     let Json::Obj(fields) = &doc else {
@@ -13686,13 +13754,6 @@ fn settle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "fa settle --help",
         ));
     };
-    let review_mode = args.flag("--review-out").is_some() || args.switch("--review-only");
-    if review_mode && args.switch("--dry-run") {
-        return Err(usage(
-            "cannot combine --review-out/--review-only with --dry-run",
-            "export the review first, or omit --review-out/--review-only to rehearse a PostPlan with --dry-run",
-        ));
-    }
 
     let carrying_group = crate::fx::is_carrying_group(&doc);
     let base_fields: Vec<(String, Json)> = fields
@@ -13707,10 +13768,14 @@ fn settle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .collect();
     let base_doc = Json::Obj(base_fields);
 
-    let mut book = ctx.books.open(args)?;
-    if carrying_group {
-        crate::fx::admit_intent_sources(&book, &capability, &doc)?;
-    }
+    let mut book = ctx.books.open_admitted(args, |book| {
+        if carrying_group {
+            crate::fx::admit_intent_sources(book, &capability, &doc)?;
+        } else {
+            book.read_scope(who, &capability)??;
+        }
+        Ok(())
+    })?;
     let proposal =
         build_proposal_from_intent(out, &mut book, args, &base_doc, who, capability.clone())?;
     let class_name = proposal.class.name().unwrap_or("Original").to_string();
@@ -26692,57 +26757,44 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             } else {
                 None
             };
+            let read_cap = match &protected_cap {
+                Some(cap) => cap.clone(),
+                None => ctx.capability(args, &["read"])?,
+            };
             let mut resolved_known_at = None;
-            let mut book = if let Some(cap) = &protected_cap {
-                ctx.books.open_admitted_unstamped(args, |book| {
-                    book.read_scope(who, cap)??;
-                    let (at, requested_utc_ns) = known_at_flag(args, book, out)?;
-                    if requested_utc_ns.is_some() {
-                        return Err(usage(
-                            "procedures run at a recorded sequence, not at an instant",
-                            "--known-at HEAD or --known-at <commit sequence>",
-                        ));
+            let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+                let scope = book.read_scope(who, &read_cap)??;
+                let (at, requested_utc_ns) = known_at_read_flag(args, book, out, &read_cap)?;
+                if requested_utc_ns.is_some() {
+                    return Err(usage(
+                        "procedures run at a recorded sequence, not at an instant",
+                        "--known-at HEAD or --known-at <commit sequence>",
+                    ));
+                }
+                let _ = scope.admit_whole_book(at)??;
+                if let Some(seq) = at {
+                    let head = book.head()?;
+                    if seq > head {
+                        return Err(Fail::Refusal(fa_journal::Refusal::new(
+                            fa_journal::refusal::code::STRUCTURE,
+                            fa_journal::exit::USAGE,
+                            format!(
+                                "report prefix {} exceeds the current head {}",
+                                seq.0, head.0
+                            ),
+                            "plan §7.1 / §13.6 (reports select one retained prefix)",
+                            format!("select a recorded sequence at or before {}", head.0),
+                        )));
                     }
-                    if let Some(seq) = at {
-                        let head = book.head()?;
-                        if seq > head {
-                            return Err(Fail::Refusal(fa_journal::Refusal::new(
-                                fa_journal::refusal::code::STRUCTURE,
-                                fa_journal::exit::USAGE,
-                                format!(
-                                    "report prefix {} exceeds the current head {}",
-                                    seq.0, head.0
-                                ),
-                                "plan §7.1 / §13.6 (reports select one retained prefix)",
-                                format!("select a recorded sequence at or before {}", head.0),
-                            )));
-                        }
-                    }
-                    resolved_known_at = Some(at);
-                    Ok(())
-                })?
+                }
+                resolved_known_at = Some(at);
+                Ok(())
+            })?;
+            let known_at = resolved_known_at.flatten();
+            if let Some(seq) = known_at {
+                out.at_prefix(&book, seq);
             } else {
-                ctx.books.open(args)?
-            };
-            let known_at = match resolved_known_at {
-                Some(at) => at,
-                None => {
-                    let (at, requested_utc_ns) = known_at_flag(args, &book, out)?;
-                    if requested_utc_ns.is_some() {
-                        return Err(usage(
-                            "procedures run at a recorded sequence, not at an instant",
-                            "--known-at HEAD or --known-at <commit sequence>",
-                        ));
-                    }
-                    at
-                }
-            };
-            if protected_cap.is_some() {
-                if let Some(seq) = known_at {
-                    out.at_prefix(&book, seq);
-                } else {
-                    out.at_book(&book)?;
-                }
+                out.at_book(&book)?;
             }
             let inputs = fa_lantern::catalog::Inputs {
                 account: args
@@ -28552,7 +28604,18 @@ fn event_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 None => occurred_on,
             };
             let capability = ctx.capability(args, &["post"])?;
-            let mut book = ctx.books.open(args)?;
+            let mut book = ctx.books.open_admitted(args, |book| {
+                if capability.profile() == fa_policy::Profile::Agent {
+                    return Err(Fail::Refusal(fa_journal::policy::refusal(
+                        &fa_policy::Denial::AgentOnTrunk,
+                    )));
+                }
+                fa_policy::require(&capability, fa_policy::Op::Post, "recording an REA event")
+                    .and_then(|()| fa_policy::admit_direct_write(&capability))
+                    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+                book.admit_current(&capability)??;
+                Ok(())
+            })?;
             let book_id = book.context().book_id;
             let rea = book.rea_snapshot(None)?;
             let mut participants = Vec::new();

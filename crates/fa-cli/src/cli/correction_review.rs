@@ -82,6 +82,32 @@ pub(super) fn restore(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         "review digest",
     )?;
     let path = args.require("--review", "<file|hex|->")?;
+    let capability = ctx.capability(args, &["post"])?;
+    let direct_publish = !args.switch("--dry-run")
+        && !args.switch("--review-only")
+        && args.flag("--review-out").is_none()
+        && args.flag("--draft").is_none()
+        && !ctx.out.is_bound_agent();
+    fa_policy::require(
+        &capability,
+        fa_policy::Op::Post,
+        "restoring a correction review",
+    )
+    .and_then(|()| fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None))
+    .and_then(|()| {
+        if direct_publish {
+            fa_policy::admit_direct_write(&capability)
+        } else {
+            Ok(())
+        }
+    })
+    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    if direct_publish && capability.profile() == fa_policy::Profile::Agent {
+        return Err(Fail::Refusal(fa_journal::policy::refusal(
+            &fa_policy::Denial::AgentOnTrunk,
+        )));
+    }
+    ctx.books.admit_current_before_input(args, &capability)?;
     let bytes = read_review_bytes(&ctx.files, path, ctx.out.is_bound())?;
     let review = ReplacementReview::decode(&bytes)
         .map_err(|error| usage(format!("invalid correction review: {error}"), EXAMPLE))?;
@@ -124,7 +150,6 @@ pub(super) fn restore(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 EXAMPLE,
             )
         })?;
-    let capability = ctx.capability(args, &["post"])?;
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| {
         // The artifact supplies no identity or authority. Current issuance,
@@ -137,6 +162,13 @@ pub(super) fn restore(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "restoring a correction review",
         )
         .and_then(|()| fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None))
+        .and_then(|()| {
+            if direct_publish {
+                fa_policy::admit_direct_write(&capability)
+            } else {
+                Ok(())
+            }
+        })
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         Ok(())
     })?;

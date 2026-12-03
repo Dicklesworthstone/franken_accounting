@@ -2415,7 +2415,9 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         capability: &fa_journal::Capability,
         replay_at: Option<CommitSeq>,
     ) -> Outcome<()> {
-        if let Err(refusal) = self.admit_close_run_bank_sources(cx, name, None, None, capability)? {
+        if let Err(refusal) =
+            self.admit_close_run_bank_sources(cx, name, None, replay_at, capability)?
+        {
             return Ok(Err(refusal));
         }
         if let Err(refusal) = self.prepare_close_history(cx, capability, false).await? {

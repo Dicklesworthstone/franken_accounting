@@ -2179,7 +2179,9 @@ pub fn verify_close_run_checkpoints<V: Vfs + Clone>(
     }
     let frontier = db.frontier()?;
     let at = replay_at.unwrap_or(frontier);
-    if let Err(refusal) = admit_pending_bank_task(db, book, capability, name, None, Some(at))? {
+    // Preserve the caller's selection. Resolving HEAD to a sequence does not
+    // turn a live view of completed receipts into historical bank evaluation.
+    if let Err(refusal) = admit_pending_bank_task(db, book, capability, name, None, replay_at)? {
         return Ok(Err(refusal));
     }
     let Some(view) = read_view(db, cx, book, name)? else {
@@ -2200,7 +2202,7 @@ pub fn verify_close_run_checkpoints<V: Vfs + Clone>(
                 .is_none_or(|receipt| receipt.recorded_at > at)
     });
     if let Some(terminal) = pending_terminal {
-        if let Err(refusal) = admit_bank_checkpoints(db, book, capability, &view.body, Some(at))? {
+        if let Err(refusal) = admit_bank_checkpoints(db, book, capability, &view.body, replay_at)? {
             return Ok(Err(refusal));
         }
         if replay_at.is_some() {

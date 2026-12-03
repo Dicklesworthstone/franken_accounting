@@ -275,9 +275,16 @@ fn set_routes(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let principal = ctx.principal(args);
     let capability = ctx.capability(args, &["read", "schema_change"])?;
     require_ops(&capability, &[fa::Op::Read, fa::Op::SchemaChange])?;
-    let mut book = ctx
-        .books
-        .open_admitted(args, |book| admit_history(book, &capability))?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        if capability.profile() == fa_policy::Profile::Agent {
+            return Err(Fail::Refusal(fa_journal::policy::refusal(
+                &fa_policy::Denial::AgentOnTrunk,
+            )));
+        }
+        fa_policy::admit_direct_write(&capability)
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        admit_history(book, &capability)
+    })?;
     let mut routes = BTreeMap::new();
     for pair in pairs {
         let Some((source, equity)) = pair.split_once(':').filter(|(source, equity)| {
@@ -662,6 +669,15 @@ fn year_end(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ));
         }
         let expected = parse_digest(required(args, "--digest")?, "review digest")?;
+        if draft.is_none() && scenario.is_none() && !args.switch("--dry-run") {
+            if capability.profile() == fa_policy::Profile::Agent {
+                return Err(Fail::Refusal(fa_journal::policy::refusal(
+                    &fa_policy::Denial::AgentOnTrunk,
+                )));
+            }
+            fa_policy::admit_direct_write(&capability)
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        }
         let mut book = ctx
             .books
             .open_admitted(args, |book| admit_history(book, &capability))?;
@@ -710,6 +726,15 @@ fn year_end(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         closing_period: required(args, "--period")?.to_string(),
     };
     let _ = required(args, "--key")?;
+    if !review_only && !args.switch("--dry-run") {
+        if capability.profile() == fa_policy::Profile::Agent {
+            return Err(Fail::Refusal(fa_journal::policy::refusal(
+                &fa_policy::Denial::AgentOnTrunk,
+            )));
+        }
+        fa_policy::admit_direct_write(&capability)
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    }
     let mut preparation = None;
     let mut book = ctx.books.open_admitted(args, |book| {
         preparation = Some(if case_review {
