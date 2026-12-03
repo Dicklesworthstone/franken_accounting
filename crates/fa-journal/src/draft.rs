@@ -55,6 +55,7 @@ use fgdb::{Database, VertexRow, WriteBatch, WriteMismatchPolicy, WriteTxn, Write
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CanonicalScalar, CommitSeq, QueryCx, VId};
 
+use crate::allocation::{BalanceSource, validate_balance_source};
 use crate::batch::{BatchStage, commit_batch, read_outcome, stage_draft_batch};
 use crate::genesis::BookContext;
 use crate::policy::{capability_witness, refusal as denial, steward};
@@ -483,6 +484,8 @@ pub struct PlannedIntent {
     /// Exact reviewed Entry retained by v3 for dependencies after discard or
     /// availability drift; never authority to bypass new append validation.
     pub resolved_entry: Option<Entry>,
+    /// Source expectation carried by a journal-derived allocation Plan.
+    pub balance_source: Option<BalanceSource>,
 }
 
 fn intent_bytes(
@@ -1571,6 +1574,33 @@ fn check_resolved_members(
     Ok(())
 }
 
+fn revalidate_balance_sources<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    query: &QueryCx,
+    book: &BookContext,
+    at: CommitSeq,
+    view: &DraftView,
+) -> Outcome<bool> {
+    let mut has_source = false;
+    for (index, planned) in view.intents.iter().enumerate() {
+        if let Some(source) = &planned.balance_source {
+            if let Err(refusal) = validate_balance_source(
+                db,
+                query,
+                book,
+                &planned.capability,
+                at,
+                planned.intent.proposal(),
+                source,
+            )? {
+                return Ok(Err(refusal.at("member", index)));
+            }
+            has_source = true;
+        }
+    }
+    Ok(Ok(has_source))
+}
+
 async fn preview_ordered<V: asupersync::fs::Vfs + Clone>(
     db: &mut Database<V>,
     ctx: &PurposeContexts,
@@ -1578,6 +1608,7 @@ async fn preview_ordered<V: asupersync::fs::Vfs + Clone>(
     view: &DraftView,
     candidates: &[(PostIntent, &Capability)],
     incoming_group: Option<AutomaticDraftGroup>,
+    incoming_source: Option<&BalanceSource>,
 ) -> Outcome<DraftPreview> {
     if correction::is_correction(view) {
         if !candidates.is_empty() {
@@ -1666,6 +1697,25 @@ async fn preview_ordered<V: asupersync::fs::Vfs + Clone>(
         }
         Ok(BatchStage::Staged(staged)) => staged,
     };
+    let query = ctx.query();
+    let at = staged.txn.basis();
+    if let Err(refusal) = revalidate_balance_sources(db, &query, book, at, view)? {
+        staged.txn.abort();
+        return Ok(Err(refusal));
+    }
+    if let Some(source) = incoming_source {
+        let [(intent, capability)] = candidates else {
+            return Err(KernelError::Corrupt(
+                "a balance source requires one draft candidate".into(),
+            ));
+        };
+        if let Err(refusal) =
+            validate_balance_source(db, &query, book, capability, at, intent.proposal(), source)?
+        {
+            staged.txn.abort();
+            return Ok(Err(refusal));
+        }
+    }
     if let Err(refusal) = check_resolved_members(
         &view.body.name,
         &view.intents,
@@ -1758,7 +1808,7 @@ pub async fn preview_draft<V: asupersync::fs::Vfs + Clone>(
     if view.intents.is_empty() {
         return Ok(Ok(None));
     }
-    Ok(preview_ordered(db, ctx, book, &view, &[], None)
+    Ok(preview_ordered(db, ctx, book, &view, &[], None, None)
         .await?
         .map(Some))
 }
@@ -1794,7 +1844,7 @@ pub async fn draft_entries<V: asupersync::fs::Vfs + Clone>(
     if view.state != DraftState::Open {
         return Ok(Err(not_open(&view.body, view.state, Some(capability))));
     }
-    Ok(preview_ordered(db, ctx, book, &view, &[], None)
+    Ok(preview_ordered(db, ctx, book, &view, &[], None, None)
         .await?
         .map(|preview| {
             preview
@@ -1817,6 +1867,32 @@ pub async fn plan_into_draft<V: asupersync::fs::Vfs + Clone>(
     intent: PostIntent,
     req: DraftRequest,
 ) -> Outcome<DraftPlanned> {
+    plan_into_draft_with_source(db, ctx, book, name, intent, req, None).await
+}
+
+/// Retain an allocation and the source witness independently of its sealed
+/// proposal. The witness must match the preview and every later execution.
+pub async fn plan_balance_allocation_into_draft<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    name: &str,
+    intent: PostIntent,
+    req: DraftRequest,
+    source: BalanceSource,
+) -> Outcome<DraftPlanned> {
+    plan_into_draft_with_source(db, ctx, book, name, intent, req, Some(source)).await
+}
+
+async fn plan_into_draft_with_source<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    name: &str,
+    intent: PostIntent,
+    req: DraftRequest,
+    balance_source: Option<BalanceSource>,
+) -> Outcome<DraftPlanned> {
     if let Err(r) = check_name(name) {
         return Ok(Err(r));
     }
@@ -1824,6 +1900,12 @@ pub async fn plan_into_draft<V: asupersync::fs::Vfs + Clone>(
         return Ok(Err(r));
     }
     let p = intent.proposal();
+    if balance_source.is_some() && p.class != EntryClass::ALLOCATION {
+        return Ok(Err(usage(
+            "a balance source belongs to an Allocation intent",
+            "restore the original balance allocation review",
+        )));
+    }
     if p.principal_ref != req.capability.holder() {
         return Ok(Err(denial(&Denial::NotHolder {
             holder: req.capability.holder(),
@@ -1924,6 +2006,7 @@ pub async fn plan_into_draft<V: asupersync::fs::Vfs + Clone>(
     // salts.
     if let Some(planned) = view.intents.iter().find(|i| i.record == evid) {
         let same = planned.capability == req.capability
+            && planned.balance_source == balance_source
             && planned.intent.approvals() == intent.approvals()
             && match (
                 planned.intent.proposal().semantic_digest(&book.seal_key),
@@ -1989,6 +2072,7 @@ pub async fn plan_into_draft<V: asupersync::fs::Vfs + Clone>(
         &view,
         &[(intent.clone(), &req.capability)],
         None,
+        balance_source.as_ref(),
     )
     .await?
     {
@@ -2000,15 +2084,17 @@ pub async fn plan_into_draft<V: asupersync::fs::Vfs + Clone>(
         .last()
         .ok_or_else(|| KernelError::Corrupt("a draft preview has no candidate".into()))?
         .entry;
-    proposal.extensions = vec![(
-        fa_model::entry::DRAFT_INTENT_EXTENSION,
-        intent_bytes(
-            &intent,
-            &req.capability,
-            Some(resolved_entry.entry_digest),
-            Some(resolved_entry),
-        )?,
-    )];
+    let reviewed = intent_bytes(
+        &intent,
+        &req.capability,
+        Some(resolved_entry.entry_digest),
+        Some(resolved_entry),
+    )?;
+    let record = match &balance_source {
+        Some(source) => batch::balance_plan_bytes(&reviewed, source)?,
+        None => reviewed,
+    };
+    proposal.extensions = vec![(fa_model::entry::DRAFT_INTENT_EXTENSION, record)];
     if proposal.validate().is_err() {
         return Ok(Err(usage(
             "the reviewed Plan record is not a valid DraftControl entry",
@@ -2034,6 +2120,12 @@ pub async fn plan_into_draft<V: asupersync::fs::Vfs + Clone>(
         return Ok(Err(refusal));
     }
     let entry = proposal.clone().seal(Vec::new(), None)?;
+    if balance_source.is_some()
+        && let Err(refusal) = crate::post::check_aggregate_basis(plan.snapshot_seq, db.frontier()?)
+    {
+        txn.abort();
+        return Ok(Err(refusal));
+    }
     let mut in_case = WriteBatch::new(relation::IN_CASE);
     in_case.create_vertex(evid, vec![label::ENTRY], entry_mirrors(&entry)?);
     crate::outcome::stage_control(&mut in_case, &entry, evid)?;
@@ -2694,9 +2786,8 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
                         src_vid.0
                     )));
                 };
-                for (intent, capability, resolved_entry_digest, resolved_entry) in
-                    decode_plan_record(ext)?.members
-                {
+                let decoded = decode_plan_record(ext)?;
+                for (intent, capability, resolved_entry_digest, resolved_entry) in decoded.members {
                     intents.push(PlannedIntent {
                         record: src_vid,
                         recorded_at,
@@ -2704,6 +2795,7 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
                         capability,
                         resolved_entry_digest,
                         resolved_entry,
+                        balance_source: decoded.balance_source.clone(),
                     });
                 }
             }

@@ -7,12 +7,28 @@ const BATCH_VERSION: u16 = 4;
 // V5 is the dedicated correction-pair record. Automatic event selections
 // need their own framing: V4 makes no complete-catalog claim.
 const AUTOMATIC_BATCH_VERSION: u16 = 6;
+// Wrap the original canonical single Plan without changing the reviewed
+// proposal, approvals or the encoding of earlier draft records.
+const BALANCE_PLAN_VERSION: u16 = 7;
 
 pub(super) struct DecodedPlanRecord {
     pub(super) kind: Kind,
     pub(super) discriminator: Vec<u8>,
     pub(super) members: Vec<DecodedIntent>,
     pub(super) automatic_event: Option<VId>,
+    pub(super) balance_source: Option<crate::allocation::BalanceSource>,
+}
+
+pub(super) fn balance_plan_bytes(
+    intent: &[u8],
+    source: &crate::allocation::BalanceSource,
+) -> Result<Vec<u8>, KernelError> {
+    let mut w = Writer::new();
+    w.u16(BALANCE_PLAN_VERSION)
+        .bytes(intent)
+        .str(&source.period)
+        .fixed(&source.digest);
+    Ok(w.finish()?)
 }
 
 fn batch_bytes(key: &[u8], members: &[Vec<u8>]) -> Result<Vec<u8>, KernelError> {
@@ -41,11 +57,52 @@ fn automatic_batch_bytes(
 /// V1--V3 retain their original single-intent interpretation. V4 contains a
 /// batch key and an ordered list of complete V3 intents, including the exact
 /// reviewed entries. V6 additionally retains the automatic event selection;
-/// decoding rechecks its original AutomaticRules profile. The outer record
-/// is the publication/identity boundary in both versions.
+/// decoding rechecks its original AutomaticRules profile. V7 retains the
+/// source witness alongside a complete V3 allocation. The outer record is
+/// the publication/identity boundary for wrapped intents.
 pub(super) fn decode_plan_record(bytes: &[u8]) -> Result<DecodedPlanRecord, KernelError> {
+    if bytes.len() > fa_model::limits::MAX_EXTENSION_BYTES {
+        return Err(KernelError::Corrupt(
+            "oversized draft Plan extension".into(),
+        ));
+    }
     if bytes.get(..2) == Some(correction::CORRECTION_VERSION.to_le_bytes().as_slice()) {
         return correction::decode_record(bytes);
+    }
+    if bytes.get(..2) == Some(BALANCE_PLAN_VERSION.to_le_bytes().as_slice()) {
+        let mut r = Reader::new(bytes);
+        r.u16("balance_plan.version").map_err(decode)?;
+        let inner = r
+            .bytes(fa_model::limits::MAX_EXTENSION_BYTES, "balance_plan.intent")
+            .map_err(decode)?;
+        let source = crate::allocation::BalanceSource {
+            period: r
+                .str(
+                    crate::allocation::MAX_SOURCE_PERIOD_BYTES,
+                    "balance_plan.period",
+                )
+                .map_err(decode)?
+                .to_string(),
+            digest: r.fixed("balance_plan.source_digest").map_err(decode)?,
+        };
+        r.finish().map_err(decode)?;
+        let member = decode_intent(inner)?;
+        if source.period.is_empty()
+            || member.0.proposal().class != EntryClass::ALLOCATION
+            || member.3.is_none()
+            || intent_bytes(&member.0, &member.1, member.2, member.3.as_ref())? != inner
+        {
+            return Err(KernelError::Corrupt(
+                "invalid balance allocation Plan record".into(),
+            ));
+        }
+        return Ok(DecodedPlanRecord {
+            kind: Kind::Plan,
+            discriminator: member.0.proposal().idempotency_key.clone(),
+            members: vec![member],
+            automatic_event: None,
+            balance_source: Some(source),
+        });
     }
     let automatic = bytes.get(..2) == Some(AUTOMATIC_BATCH_VERSION.to_le_bytes().as_slice());
     if !automatic && bytes.get(..2) != Some(BATCH_VERSION.to_le_bytes().as_slice()) {
@@ -63,12 +120,8 @@ pub(super) fn decode_plan_record(bytes: &[u8]) -> Result<DecodedPlanRecord, Kern
             discriminator: member.0.proposal().idempotency_key.clone(),
             members: vec![member],
             automatic_event: None,
+            balance_source: None,
         });
-    }
-    if bytes.len() > fa_model::limits::MAX_EXTENSION_BYTES {
-        return Err(KernelError::Corrupt(
-            "oversized draft batch extension".into(),
-        ));
     }
     let mut r = Reader::new(bytes);
     r.u16("draft_batch.version").map_err(decode)?;
@@ -137,6 +190,7 @@ pub(super) fn decode_plan_record(bytes: &[u8]) -> Result<DecodedPlanRecord, Kern
         discriminator: key,
         members,
         automatic_event,
+        balance_source: None,
     })
 }
 
@@ -490,7 +544,7 @@ pub async fn plan_batch_into_draft<V: asupersync::fs::Vfs + Clone>(
         .map(|intent| (intent.clone(), &req.capability))
         .collect();
     let group = AutomaticDraftGroup::incoming(view.intents.len(), &batch, &req.capability);
-    let preview = match preview_ordered(db, ctx, book, &view, &candidates, group).await? {
+    let preview = match preview_ordered(db, ctx, book, &view, &candidates, group, None).await? {
         Ok(preview) => preview,
         Err(refusal) => return Ok(Err(refusal)),
     };

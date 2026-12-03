@@ -1654,6 +1654,7 @@ fn view_from_memberships<'a, V: asupersync::fs::Vfs + Clone>(
                     capability,
                     resolved_entry_digest: None,
                     resolved_entry: None,
+                    balance_source: None,
                 });
             }
             (f, t) if f == open && t == ScenarioState::Discarded.tag() => {

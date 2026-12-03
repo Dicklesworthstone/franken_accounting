@@ -4917,7 +4917,7 @@ stdin_kind = "object"
 stdin_via = "--intent"
 required = []
 dont = ["Don't invent a residual plug: when an allocation law produces a non-zero remainder (`LargestRemainder` or `SequentialWaterfall`), `residual_account` must name a distinct posting leaf.", "Don't pass host filesystem paths in intent_file, plan_out or review_out: pass `intent` inline, use `review_only: true` to receive canonical review bytes inline, and pass `review` as complete hex bytes."]
-mistakes = ["Supplying both `total` and `source_period` in the same allocation intent.", "Passing `ExactProRata` when exact division leaves a remainder without switching to `LargestRemainder` or `SequentialWaterfall`.", "For draft staging, supply the unchanged explicit-total review bytes and digest and name an otherwise empty owned draft. The driver Workpaper must already be retained."]
+mistakes = ["Supplying both `total` and `source_period` in the same allocation intent.", "Passing `ExactProRata` when exact division leaves a remainder without switching to `LargestRemainder` or `SequentialWaterfall`.", "For draft staging, supply the unchanged review bytes and digest and an otherwise empty owned draft. Retain the driver Workpaper first. A balance-derived review requires current authority to read the complete source."]
 
 [[mcp.tool]]
 cluster = "fa.post"

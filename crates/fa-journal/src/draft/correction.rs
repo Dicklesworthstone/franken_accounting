@@ -95,6 +95,7 @@ pub(super) fn decode_record(bytes: &[u8]) -> Result<batch::DecodedPlanRecord, Ke
         discriminator: members[0].0.proposal().idempotency_key.clone(),
         members,
         automatic_event: None,
+        balance_source: None,
     })
 }
 
@@ -244,13 +245,24 @@ pub(super) fn stage<V: asupersync::fs::Vfs + Clone>(
             Ok(BatchStage::Recorded(_)) => Err(KernelError::Corrupt(
                 "an open draft already has its promotion outcome".into(),
             )),
-            Ok(BatchStage::Staged(staged)) => Ok(Ok(StagedDraft {
-                outcome: staged.outcome,
-                entries: staged.entries.clone(),
-                periods: staged.periods.clone(),
-                prepared: staged.prepared_entries().to_vec(),
-                execution: Execution::Batch(staged),
-            })),
+            Ok(BatchStage::Staged(mut staged)) => {
+                match revalidate_balance_sources(db, &ctx.query(), book, staged.txn.basis(), view)?
+                {
+                    Ok(true) => staged.require_aggregate_basis(),
+                    Ok(false) => {}
+                    Err(refusal) => {
+                        staged.txn.abort();
+                        return Ok(Err(refusal));
+                    }
+                }
+                Ok(Ok(StagedDraft {
+                    outcome: staged.outcome,
+                    entries: staged.entries.clone(),
+                    periods: staged.periods.clone(),
+                    prepared: staged.prepared_entries().to_vec(),
+                    execution: Execution::Batch(staged),
+                }))
+            }
         };
     }
     stage_pair(db, ctx, book, capabilities, batch, admission)

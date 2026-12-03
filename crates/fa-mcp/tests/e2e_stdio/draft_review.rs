@@ -261,6 +261,102 @@ fn allocate_stage_review_uses_owned_draft_over_stdio() {
 }
 
 #[test]
+fn balance_allocation_review_stages_and_rehearses_over_stdio() {
+    let fixture = Fixture::with_chart(
+        r#"{"accounts":[
+            {"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
+            {"code":"6000","name":"Rent","type":"Expense","unit":"USD"},
+            {"code":"6100","name":"Operations Rent","type":"Expense","unit":"USD"}
+        ]}"#,
+    );
+    let run = |args: &[&str]| {
+        let mut argv = args.to_vec();
+        argv.extend(["--book", &fixture.book_arg, "--json"]);
+        wire(&cli_data(&argv))
+    };
+    let rent = fixture.dir.join("original-rent.json");
+    std::fs::write(
+        &rent,
+        intent("original-shared-rent", "25.00 USD").to_string(),
+    )
+    .unwrap();
+    run(&[
+        "post",
+        "--intent",
+        rent.to_str().unwrap(),
+        "--evidence",
+        &fixture.evidence,
+    ]);
+    let allocation = fixture.dir.join("balance-review.json");
+    std::fs::write(
+        &allocation,
+        r#"{"source":"6000","source_period":"FY2026-P03","unit":"USD","effective_date":"2026-03-20","idempotency_key":"mcp-balance-allocation","targets":[{"account":"6100","weight":1}]}"#,
+    ).unwrap();
+    let principal = "balance-allocation-preparer";
+    let review = run(&[
+        "allocate",
+        "--intent",
+        allocation.to_str().unwrap(),
+        "--review-only",
+        "--as",
+        principal,
+    ]);
+    let bytes = review["bytes"].as_str().unwrap();
+    let digest = review["review_digest"].as_str().unwrap();
+    run(&[
+        "allocate",
+        "--review",
+        bytes,
+        "--digest",
+        digest,
+        "--dry-run",
+        "--as",
+        principal,
+    ]);
+    let draft = "rent-balance";
+    run(&["draft", "new", draft, "--as", principal]);
+
+    let mut mcp = Mcp::start_with(
+        &fixture.book,
+        &[
+            "--cluster",
+            "fa.close",
+            "--principal",
+            principal,
+            "--grant",
+            "read",
+            "--grant",
+            "post",
+        ],
+    );
+    mcp.discover();
+    let (error, body, result) = call_tool(
+        &mut mcp,
+        "fa_post_allocate",
+        json!({"review":bytes, "digest":digest, "draft":draft}),
+    );
+    assert!(!error, "{body}");
+    let staged = wire(&body);
+    assert_eq!(staged["proposal_digest"], review["proposal_digest"]);
+    let at = envelope(&result)["coordinate"]["known_at"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let (error, body, _) = call_tool(
+        &mut mcp,
+        "fa_close_dry_run",
+        json!({"period": PERIOD, "as_known_at": at, "include_recurring":true, "staged_draft":[draft]}),
+    );
+    assert!(!error, "{body}");
+    assert_eq!(
+        wire(&body)["drafts"][0]["effects"][0]["entry"],
+        staged["entry"]
+    );
+    assert_eq!(mcp.finish(), 0);
+    fixture.assert_unposted(staged["entry"].as_str().unwrap());
+}
+
+#[test]
 fn period_only_close_discovery_preserves_read_only_stdio_authority() {
     let fixture = Fixture::new();
     let before = head(&fixture.book_arg);

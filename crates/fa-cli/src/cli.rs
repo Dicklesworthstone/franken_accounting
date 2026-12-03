@@ -7479,6 +7479,16 @@ pub(crate) fn plan_intent_into_draft(
 ) -> Result<(), Fail> {
     let entry = batch_plan::proposal_vid(intent.proposal())?;
     let planned = book.plan_into_draft(capability, name, intent)??;
+    emit_draft_intent_planned(out, book, name, entry, &planned)
+}
+
+fn emit_draft_intent_planned(
+    out: &Out,
+    book: &Book,
+    name: &str,
+    entry: VId,
+    planned: &fa_journal::DraftPlanned,
+) -> Result<(), Fail> {
     out.at_book(book)?;
     let (plan_digest, proposal_digest, balancing) = match &planned.plan {
         Some(preview) => {
@@ -12873,21 +12883,35 @@ fn stage_allocation_review(ctx: &mut Ctx<'_>, args: &Args, draft: &str) -> Resul
         "--digest",
     )?;
     let bytes = read_review_bytes(&ctx.files, review_arg, ctx.out.is_bound())?;
-    if bytes.starts_with(b"FA-BAL-REVIEW\0") {
-        return Err(usage(
-            "an owned draft accepts explicit-total allocation reviews; this balance review requires source revalidation",
-            "restore the balance review without --draft under its original authority",
-        ));
-    }
-    let review = AllocationReview::decode(&bytes).map_err(|e| {
-        usage(
-            format!("invalid allocation review: {e}"),
-            "supply the unchanged explicit-total review exported by fa allocate --review-out",
+    let (review, source) = if bytes.starts_with(b"FA-BAL-REVIEW\0") {
+        let balance = BalanceAllocationReview::decode(&bytes).map_err(|e| {
+            usage(
+                format!("invalid balance allocation review: {e}"),
+                "supply the unchanged review exported by fa allocate --review-out",
+            )
+        })?;
+        balance
+            .verify_for(&digest)
+            .map_err(allocation_review_refusal)?;
+        (
+            balance.review().clone(),
+            Some(fa_journal::allocation::BalanceSource {
+                period: balance.source_period().to_string(),
+                digest: balance.source_digest(),
+            }),
         )
-    })?;
-    review
-        .verify_for(&digest)
-        .map_err(allocation_review_refusal)?;
+    } else {
+        let review = AllocationReview::decode(&bytes).map_err(|e| {
+            usage(
+                format!("invalid allocation review: {e}"),
+                "supply the unchanged review exported by fa allocate --review-out",
+            )
+        })?;
+        review
+            .verify_for(&digest)
+            .map_err(allocation_review_refusal)?;
+        (review, None)
+    };
     let proposal_digest = review
         .proposal_digest()
         .map_err(allocation_review_refusal)?;
@@ -12909,7 +12933,14 @@ fn stage_allocation_review(ctx: &mut Ctx<'_>, args: &Args, draft: &str) -> Resul
     })?;
     // Native Plan admission checks ownership, the retained driver, the
     // exact reviewed legs and the current posting laws in one rehearsal.
-    plan_intent_into_draft(&ctx.out, &mut book, capability, draft, intent)
+    if let Some(source) = source {
+        let entry = batch_plan::proposal_vid(intent.proposal())?;
+        let planned =
+            book.plan_balance_allocation_into_draft(capability, draft, intent, source)??;
+        emit_draft_intent_planned(&ctx.out, &book, draft, entry, &planned)
+    } else {
+        plan_intent_into_draft(&ctx.out, &mut book, capability, draft, intent)
+    }
 }
 
 fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {

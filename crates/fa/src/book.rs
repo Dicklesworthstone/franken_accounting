@@ -2497,6 +2497,20 @@ impl Book {
         )))
     }
 
+    /// Stage an allocation whose source balance must remain as reviewed.
+    pub fn plan_balance_allocation_into_draft(
+        &mut self,
+        capability: fa_journal::Capability,
+        name: &str,
+        intent: fa_journal::PostIntent,
+        source: fa_journal::allocation::BalanceSource,
+    ) -> Outcome<fa_journal::DraftPlanned> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.plan_balance_allocation_into_draft(
+            &purposes, capability, name, intent, source,
+        )))
+    }
+
     /// Append an ordered PostBatch to a draft atomically, without posting its
     /// members to trunk. Current authority and every posting law still apply.
     pub fn plan_batch_into_draft(

@@ -774,6 +774,178 @@ fn dimensional_allocation_review_approval_plan_and_exact_retry_preserve_destinat
 }
 
 #[test]
+fn staged_balance_allocation_review_refuses_changed_source() {
+    let f = Fixture::new();
+    let intent = f.allocation(
+        "balance-draft-rent",
+        r#""source_period":"FY2026-P03","unit":"USD""#,
+        r#""method":"largest_remainder""#,
+        TARGETS,
+    );
+    let (review, path) = f.review("balance-draft", &intent);
+    assert_eq!(text(&review, "total"), "100.00 USD");
+    let restore = [
+        "allocate",
+        "--review",
+        &path,
+        "--digest",
+        text(&review, "review_digest"),
+    ];
+    ok(&f.book, &[restore.as_slice(), &["--dry-run"]].concat());
+    let draft = "balance-allocation";
+    ok(&f.book, &["draft", "new", draft]);
+    let stage = [restore.as_slice(), &["--draft", draft]].concat();
+    let staged = ok(&f.book, &stage);
+    assert_eq!(
+        text(&staged, "proposal_digest"),
+        text(&review, "proposal_digest")
+    );
+    let staged_head = f.head();
+    let retry = ok(&f.book, &stage);
+    assert_eq!(get(&retry, "already_recorded"), &Json::Bool(true));
+    assert_eq!(
+        text(&retry, "control_entry"),
+        text(&staged, "control_entry")
+    );
+    assert_eq!(f.head(), staged_head);
+
+    let evidence_file = write(&f.dir, "adjustments.txt", "March rent movements");
+    let evidence = ok(
+        &f.book,
+        &[
+            "document",
+            "add",
+            &evidence_file,
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let evidence = text(&evidence, "oid");
+    let movement = |key, dimension, source_side, cash_side| {
+        write(
+            &f.dir,
+            &format!("{key}.json"),
+            format!(
+                r#"{{"effective_date":"2026-03-16","idempotency_key":"{key}","legs":[{{"side":"{source_side}","account":"6100","amount":"1.00 USD","dimensions":{{"cost_center":"{dimension}"}}}},{{"side":"{cash_side}","account":"1000","amount":"1.00 USD"}}]}}"#
+            ),
+        )
+    };
+    let unrelated = movement("other-cost-cell", "ENG", "debit", "credit");
+    ok(
+        &f.book,
+        &["post", "--intent", &unrelated, "--evidence", evidence],
+    );
+    let debit = movement("same-net-in", "SHARED", "debit", "credit");
+    let credit = movement("same-net-out", "SHARED", "credit", "debit");
+    let earlier = "move-rent-first";
+    ok(&f.book, &["draft", "new", earlier]);
+    ok(
+        &f.book,
+        &[
+            "post",
+            "--intent",
+            &debit,
+            "--evidence",
+            evidence,
+            "--draft",
+            earlier,
+        ],
+    );
+
+    let forecast = |selection: &[&str]| {
+        let at = f.head().to_string();
+        run(
+            &f.book,
+            &[
+                &[
+                    "close",
+                    "dry-run",
+                    "--period",
+                    "FY2026-P03",
+                    "--include-recurring",
+                    "--as-known-at",
+                    &at,
+                ],
+                selection,
+            ]
+            .concat(),
+        )
+    };
+    let before_scratch = f.head();
+    let (exit, forecast_ok) = forecast(&["--staged-draft", draft]);
+    assert_eq!(exit, 0, "{}", forecast_ok.render());
+    let drafts = get(&forecast_ok, "drafts").as_arr().unwrap();
+    assert_eq!(
+        text(&get(&drafts[0], "effects").as_arr().unwrap()[0], "entry"),
+        text(&staged, "entry")
+    );
+    let (exit, scratch_drift) = forecast(&["--staged-draft", earlier, "--staged-draft", draft]);
+    assert_eq!(exit, 6, "{}", scratch_drift.render());
+    assert!(
+        scratch_drift
+            .render()
+            .contains("allocation source or reviewed instruction has changed")
+    );
+    assert_eq!(f.head(), before_scratch);
+    f.assert_cell("SHARED", "100.00 USD", "0.00 USD");
+
+    for posting in [&debit, &credit] {
+        ok(
+            &f.book,
+            &["post", "--intent", posting, "--evidence", evidence],
+        );
+    }
+    f.assert_cell("SHARED", "101.00 USD", "1.00 USD");
+    let stale = "stale-allocation";
+    ok(&f.book, &["draft", "new", stale]);
+    let before_refusals = f.head();
+    for (exit, refusal) in [
+        forecast(&["--staged-draft", draft]),
+        run(
+            &f.book,
+            &["draft", "promote", draft, "--as", "controller", "--yes"],
+        ),
+        run(&f.book, &[restore.as_slice(), &["--draft", stale]].concat()),
+    ] {
+        assert_eq!(exit, 6, "{}", refusal.render());
+        assert!(
+            refusal
+                .render()
+                .contains("allocation source or reviewed instruction has changed")
+        );
+        assert_eq!(f.head(), before_refusals);
+    }
+
+    let (fresh, fresh_path) = f.review("refreshed-balance", &intent);
+    assert_eq!(text(&fresh, "total"), "100.00 USD");
+    assert_ne!(
+        text(&fresh, "source_digest"),
+        text(&review, "source_digest")
+    );
+    ok(
+        &f.book,
+        &[
+            "allocate",
+            "--review",
+            &fresh_path,
+            "--digest",
+            text(&fresh, "review_digest"),
+            "--draft",
+            stale,
+        ],
+    );
+    ok(
+        &f.book,
+        &["draft", "promote", stale, "--as", "controller", "--yes"],
+    );
+    f.assert_cell("SHARED", "101.00 USD", "101.00 USD");
+    f.assert_cell("ENG", "61.00 USD", "0.00 USD");
+    f.assert_cell("SALES", "40.00 USD", "0.00 USD");
+}
+
+#[test]
 fn balance_derived_allocation_keeps_source_and_target_dimension_cells_separate() {
     let f = Fixture::new();
     let intent = f.allocation(

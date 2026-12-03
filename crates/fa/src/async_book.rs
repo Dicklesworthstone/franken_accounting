@@ -2699,6 +2699,30 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         Ok(fa_journal::plan_into_draft(&mut self.db, cx, &self.context, name, intent, req).await?)
     }
 
+    /// Retain a reviewed allocation and its independent balance witness.
+    pub async fn plan_balance_allocation_into_draft(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: fa_journal::Capability,
+        name: &str,
+        intent: fa_journal::PostIntent,
+        source: fa_journal::allocation::BalanceSource,
+    ) -> Outcome<fa_journal::DraftPlanned> {
+        let date = intent.proposal().effective_date;
+        let description = format!("plan into draft {name}");
+        let req = self.draft_request(cx, capability, date, &description)?;
+        Ok(fa_journal::draft::plan_balance_allocation_into_draft(
+            &mut self.db,
+            cx,
+            &self.context,
+            name,
+            intent,
+            req,
+            source,
+        )
+        .await?)
+    }
+
     /// Append a complete ordered batch as one draft Plan record. A refusal
     /// records none of its members; promotion preserves all reviewed effects.
     pub async fn plan_batch_into_draft(

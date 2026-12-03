@@ -17,17 +17,23 @@
 //! The native posting pipeline checks the computed legs before staging and
 //! resolves the exact driver citation in its ordinary evidence transaction.
 
+use std::collections::BTreeMap;
+
+use asupersync::fs::Vfs;
 use fa_model::limits::{MAX_DIMENSIONS_PER_LEG, MAX_EXTENSION_BYTES};
+use fa_model::symbols::label;
 use fa_model::{
-    EntryClass, EntryOrigin, EntryPayload, EvidenceRef, Id128, LegPayload, Reader, Writer,
-    domain_digest,
+    ControlPayload, EntryClass, EntryOrigin, EntryPayload, EvidenceRef, Id128, LegPayload, Reader,
+    Writer, domain_digest, period_vid,
 };
 use fa_money::allocation::{
     AllocationCatalog, AllocationOutcome, AllocationRequest, MAX_ALLOCATION_REQUEST_BYTES,
 };
-use fa_money::{Amount, Side};
+use fa_money::{Amount, Side, UnitId};
+use fa_policy::{Capability, Reach};
 use fgdb::{Database, WriteTxn};
-use fgdb_types::VId;
+use fgdb_types::context::QueryCx;
+use fgdb_types::{CommitSeq, VId};
 
 use crate::evidence::{doc_commit, document_oid};
 use crate::genesis::BookContext;
@@ -39,8 +45,324 @@ pub const ALLOCATION_DOCUMENT_KIND: u8 = 21; // Workpaper
 pub const ALLOCATION_EVIDENCE_ROLE: u8 = 1; // Source
 /// This posting format also has to fit the existing 64 KiB extension bound.
 pub const MAX_POSTING_TARGETS: usize = 1024;
+/// Bound candidate posted contributions before filtering exact dimensions.
+pub const MAX_BALANCE_ALLOCATION_CONTRIBUTIONS: usize = 65_536;
+pub(crate) const MAX_SOURCE_PERIOD_BYTES: usize = 256;
 const BASIS_MAGIC: &[u8; 15] = b"FA-ALLOC-BASIS\0";
 const RECORD_MAGIC: &[u8; 14] = b"FA-ALLOC-POST\0";
+
+/// The source selector for a journal-derived allocation.
+pub struct BalanceSourceSelector<'a> {
+    pub account: VId,
+    pub period: &'a str,
+    pub unit: UnitId,
+    pub dimensions: &'a [(u32, VId)],
+}
+
+/// Independently retained source expectation. The exact reviewed proposal
+/// supplies the account, unit, dimensions, side and amount.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BalanceSource {
+    pub period: String,
+    pub digest: [u8; 32],
+}
+
+pub struct BalanceSourceObservation {
+    pub digest: [u8; 32],
+    pub debits: i128,
+    pub credits: i128,
+    pub contributions: usize,
+}
+
+struct SourceLeg {
+    entry: VId,
+    entry_digest: [u8; 32],
+    ordinal: u16,
+    recorded_at: CommitSeq,
+    migration: Option<VId>,
+    side: Side,
+    mantissa: i128,
+    selected: bool,
+}
+
+impl BalanceSourceObservation {
+    pub fn net(&self) -> Result<i128, KernelError> {
+        self.debits
+            .checked_sub(self.credits)
+            .ok_or_else(balance_overflow)
+    }
+}
+
+fn balance_overflow() -> KernelError {
+    KernelError::Corrupt("allocation source balance exceeds i128".into())
+}
+
+fn source_witness_error(error: fa_model::EncodeError) -> KernelError {
+    KernelError::Corrupt(format!(
+        "allocation source witness encoding failed: {error}"
+    ))
+}
+
+/// Fold the posted source from the authoritative journal at a fixed prefix.
+/// Drafts and standalone reviews use the same witness format. The historical
+/// sequence of a migrated leg's contribution is its run's finalization.
+pub fn observe_balance_source<V: Vfs + Clone>(
+    db: &Database<V>,
+    query: &QueryCx,
+    book: &BookContext,
+    capability: &Capability,
+    at: CommitSeq,
+    source: BalanceSourceSelector<'_>,
+) -> Outcome<BalanceSourceObservation> {
+    query
+        .checkpoint()
+        .map_err(fgdb::WriteTxnError::Interrupted)?;
+    query.with_restriction(|| {
+        if let Err(denial) = fa_policy::admit_read(capability, capability.holder(), book.book_id)
+            .and_then(|()| fa_policy::reach(capability, &Reach::whole_book(true), None))
+        {
+            return Ok(Err(crate::policy::refusal(&denial)));
+        }
+        if let Err(refusal) = crate::policy::current_at(db, book, capability)? {
+            return Ok(Err(refusal));
+        }
+        if source.period.is_empty()
+            || source.period.len() > MAX_SOURCE_PERIOD_BYTES
+            || book.units.get(source.unit).is_none()
+        {
+            return Ok(Err(structure("invalid allocation source period or unit")));
+        }
+        if let Err(refusal) = validate_dimensions(source.dimensions) {
+            return Ok(Err(refusal));
+        }
+        let Some(period) = db
+            .vertex_at(period_vid(&book.calendar.id, source.period), at)?
+            .filter(|row| row.labels.contains(&label::PERIOD))
+        else {
+            return Ok(Err(structure(
+                "the allocation source period does not exist at this prefix",
+            )));
+        };
+        crate::rows::PeriodRow::decode(&period)?;
+        let Some(account) = db
+            .vertex_at(source.account, at)?
+            .filter(|row| row.labels.contains(&label::ACCOUNT))
+        else {
+            return Ok(Err(structure(
+                "the allocation source account does not exist at this prefix",
+            )));
+        };
+        if !crate::rows::AccountRow::decode(&account)?.is_leaf {
+            return Ok(Err(structure(
+                "the allocation source must be a leaf account",
+            )));
+        }
+
+        let mut legs = Vec::new();
+        let mut runs = BTreeMap::new();
+        let mut activations = BTreeMap::new();
+        for row in crate::op_witness::vertices_at(db, at)? {
+            query
+                .checkpoint()
+                .map_err(fgdb::WriteTxnError::Interrupted)?;
+            if !row.labels.contains(&label::ENTRY) {
+                continue;
+            }
+            let entry = crate::entry_storage::decode_at(db, &row, at)?;
+            if entry.proposal.book_id != book.book_id || entry.proposal.branch_id != Id128::TRUNK {
+                return Err(KernelError::Corrupt(
+                    "allocation source entry has a foreign coordinate".into(),
+                ));
+            }
+            if !crate::migration::visible_at(db, &entry, at, &mut runs)? {
+                continue;
+            }
+            if let Some(ControlPayload::MigrationControl {
+                run_ref,
+                kind: crate::migration::kind::FINALIZE,
+                ..
+            }) = &entry.proposal.control
+                && activations.insert(*run_ref, row.created_at).is_some()
+            {
+                return Err(KernelError::Corrupt(
+                    "duplicate migration finalization".into(),
+                ));
+            }
+            if entry.proposal.class == EntryClass::PENDING
+                || !entry
+                    .proposal
+                    .legs
+                    .iter()
+                    .any(|leg| leg.account_ref == source.account && leg.amount.unit == source.unit)
+            {
+                continue;
+            }
+            let period = crate::policy::resolved_period(
+                book,
+                entry.proposal.effective_date,
+                entry
+                    .proposal
+                    .effective_period
+                    .as_ref()
+                    .map(|p| p.code.as_str()),
+            )
+            .ok_or_else(|| {
+                KernelError::Corrupt("allocation source entry has an invalid period".into())
+            })?;
+            if period != source.period {
+                continue;
+            }
+            let migration = match &entry.proposal.origin {
+                EntryOrigin::Migration { run_ref, .. } => Some(*run_ref),
+                _ => None,
+            };
+            // The contribution bound limits retained witness data even when an
+            // entry has large unrelated legs, evidence or extensions.
+            for (ordinal, leg) in entry.proposal.legs.iter().enumerate() {
+                query
+                    .checkpoint()
+                    .map_err(fgdb::WriteTxnError::Interrupted)?;
+                if leg.account_ref != source.account || leg.amount.unit != source.unit {
+                    continue;
+                }
+                if legs.len() == MAX_BALANCE_ALLOCATION_CONTRIBUTIONS {
+                    return Ok(Err(structure(
+                        "source exceeds the contribution bound; select a smaller source period",
+                    )));
+                }
+                legs.push(SourceLeg {
+                    entry: row.vid,
+                    entry_digest: entry.entry_digest,
+                    ordinal: u16::try_from(ordinal).map_err(|_| {
+                        KernelError::Corrupt("allocation source leg ordinal exceeds u16".into())
+                    })?,
+                    recorded_at: row.created_at,
+                    migration,
+                    side: leg.side,
+                    mantissa: leg.amount.mantissa,
+                    selected: leg.dimension_set == source.dimensions,
+                });
+            }
+        }
+        legs.sort_unstable_by_key(|leg| (leg.recorded_at, leg.entry, leg.ordinal));
+        let mut witnesses = Writer::new();
+        witnesses
+            .fixed(&book.book_id.0)
+            .u128(source.account.0)
+            .str(source.period)
+            .u32(source.unit.0)
+            .list(source.dimensions, |w, (dimension, value)| {
+                w.u32(*dimension).u128(value.0);
+            });
+        let (mut debits, mut credits) = (0_i128, 0_i128);
+        let mut contributions = 0_usize;
+        for leg in legs {
+            query
+                .checkpoint()
+                .map_err(fgdb::WriteTxnError::Interrupted)?;
+            let visible_at = match leg.migration {
+                Some(run_ref) => activations
+                    .get(&run_ref)
+                    .copied()
+                    .filter(|seq| *seq > leg.recorded_at)
+                    .ok_or_else(|| {
+                        KernelError::Corrupt(
+                            "visible migration chunk lacks a later finalization".into(),
+                        )
+                    })?,
+                None => leg.recorded_at,
+            };
+            if leg.mantissa <= 0 {
+                return Err(KernelError::Corrupt(
+                    "allocation source has a nonpositive leg".into(),
+                ));
+            }
+            if !leg.selected {
+                continue;
+            }
+            contributions += 1;
+            let sum = match leg.side {
+                Side::Debit => &mut debits,
+                Side::Credit => &mut credits,
+            };
+            *sum = sum.checked_add(leg.mantissa).ok_or_else(balance_overflow)?;
+            witnesses
+                .u128(leg.entry.0)
+                .fixed(&leg.entry_digest)
+                .u16(leg.ordinal)
+                .u64(leg.recorded_at.0)
+                .u64(visible_at.0)
+                .u8(side_tag(leg.side))
+                .i128(leg.mantissa);
+        }
+        witnesses
+            .u64(contributions as u64)
+            .i128(debits)
+            .i128(credits);
+        let bytes = witnesses.finish().map_err(source_witness_error)?;
+        Ok(Ok(BalanceSourceObservation {
+            digest: domain_digest(b"fa:balance-allocation-source:v1", &[&bytes]),
+            debits,
+            credits,
+            contributions,
+        }))
+    })
+}
+
+pub(crate) fn validate_balance_source<V: Vfs + Clone>(
+    db: &Database<V>,
+    query: &QueryCx,
+    book: &BookContext,
+    capability: &Capability,
+    at: CommitSeq,
+    proposal: &EntryPayload,
+    source: &BalanceSource,
+) -> Outcome<()> {
+    let basis = match admit(proposal) {
+        Ok(Some(basis)) => basis,
+        Ok(None) => {
+            return Err(KernelError::Corrupt(
+                "balance source on a non-allocation draft member".into(),
+            ));
+        }
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let observed = match observe_balance_source(
+        db,
+        query,
+        book,
+        capability,
+        at,
+        BalanceSourceSelector {
+            account: basis.source,
+            period: &source.period,
+            unit: basis.request.total.unit,
+            dimensions: &basis.dimensions,
+        },
+    )? {
+        Ok(observed) => observed,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let reviewed_net = match basis.source_side {
+        Side::Debit => basis
+            .request
+            .total
+            .mantissa
+            .checked_neg()
+            .ok_or_else(balance_overflow)?,
+        Side::Credit => basis.request.total.mantissa,
+    };
+    if observed.digest != source.digest || observed.net()? != reviewed_net {
+        return Ok(Err(Refusal::new(
+            code::PLAN_INVALIDATED,
+            exit::CONFLICT,
+            "the allocation source or reviewed instruction has changed",
+            "plan §5.3 / §6.3 / §10.4 (exact source observations and reviewed proposal)",
+            "prepare and review the allocation again, then stage it in a new draft",
+        )));
+    }
+    Ok(Ok(()))
+}
 
 /// One exact destination cell. Its identity is stable across allocation
 /// amounts and laws, but changes with either its account or its dimensions.
@@ -568,3 +890,16 @@ fn structure(error: impl core::fmt::Display) -> Refusal {
 mod cell_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn source_witness_encoding_failure_is_corruption_not_a_refusal() {
+    let error = source_witness_error(fa_model::EncodeError::LengthOverflow);
+    match error {
+        KernelError::Corrupt(message) => assert_eq!(
+            message,
+            "allocation source witness encoding failed: a length does not fit the u32 prefix"
+        ),
+        other => panic!("unexpected source witness error: {other:?}"),
+    }
+}

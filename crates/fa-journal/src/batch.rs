@@ -2051,6 +2051,10 @@ impl StagedBatch {
     pub(crate) fn prepared_entries(&self) -> &[Entry] {
         &self.prepared
     }
+
+    pub(crate) fn require_aggregate_basis(&mut self) {
+        self.aggregate = true;
+    }
 }
 
 pub(crate) enum BatchStage {

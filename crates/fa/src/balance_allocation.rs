@@ -15,26 +15,23 @@
 //! Unrelated publications and approvals may advance HEAD. After attempting
 //! publication, retry the original native PostPlan, NEVER this preparation.
 
-use std::collections::BTreeMap;
-
 use asupersync::fs::Vfs;
+use fa_journal::allocation::{BalanceSourceSelector, observe_balance_source};
 use fa_journal::{AllocationPosting, AllocationTargetCell, KernelError, Refusal, exit};
 use fa_model::limits::MAX_DIMENSIONS_PER_LEG;
-use fa_model::symbols::label;
-use fa_model::{ApprovalRef, EntryPayload, Id128, Writer, domain_digest};
+use fa_model::{ApprovalRef, EntryPayload, Id128};
 use fa_money::allocation::{AllocationMethod, AllocationRequest, AllocationTarget};
 use fa_money::{Amount, Side, UnitId};
 use fa_policy::{Capability, Op};
-use fa_registers::explain::Column;
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CommitSeq, VId};
 
 use crate::{AllocationReview, AllocationReviewError, AsyncBook, BookError, Outcome, PostPlan};
 
 /// Bound candidate posted source/unit contributions, before dimension filtering.
-/// An oversized source refuses, never truncates its total. This does not bound
-/// the existing register fold's scan or its own allocations.
-pub const MAX_BALANCE_ALLOCATION_CONTRIBUTIONS: usize = 65_536;
+/// An oversized source refuses, never truncates its total. The bound applies
+/// to candidate legs, while the journal scan still reads the full prefix.
+pub use fa_journal::allocation::MAX_BALANCE_ALLOCATION_CONTRIBUTIONS;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BalanceAllocationRequest {
@@ -156,16 +153,6 @@ fn changed() -> Refusal {
         "plan §5.3 / §6.3 / §10.4 (exact source observations and reviewed proposal)",
         "prepare and review the changed allocation again; after an attempted commit retry its original PostPlan instead",
     )
-}
-
-fn corrupt(message: &str) -> BookError {
-    KernelError::Corrupt(message.into()).into()
-}
-
-fn source_witness_error(error: fa_model::EncodeError) -> BookError {
-    corrupt(&format!(
-        "allocation source witness encoding failed: {error}"
-    ))
 }
 
 fn admit(
@@ -321,118 +308,30 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         revalidating: bool,
     ) -> Outcome<PreparedBalanceAllocation> {
         let book = self.context();
-        if let Err(denial) = fa_policy::admit_read(capability, capability.holder(), book.book_id) {
-            return Ok(Err(fa_journal::policy::refusal(&denial)));
-        }
         if let Err(refusal) = request.validate() {
             return Ok(Err(refusal));
-        }
-        if book.units.get(request.unit).is_none() {
-            return Ok(Err(structure("unknown native unit")));
         }
         let query = cx.query();
         query.checkpoint().map_err(BookError::Context)?;
         query.with_restriction(|| -> Outcome<PreparedBalanceAllocation> {
             let at = self.db.frontier().map_err(KernelError::from)?;
-            if let Err(denial) = fa_policy::current(capability, at) {
-                return Ok(Err(fa_journal::policy::refusal(&denial)));
-            }
-            if let Err(refusal) =
-                fa_journal::policy::capability_admitted(&self.db, book, capability)?
-            {
-                return Ok(Err(refusal));
-            }
-            let report = fa_registers::explain_balance(
+            let observed = match observe_balance_source(
                 &self.db,
+                &query,
                 book,
-                request.source,
-                &request.period,
-                Some(at),
-            )?;
-            let mut entries = BTreeMap::new();
-            let mut witnesses = Writer::new();
-            witnesses
-                .fixed(&book.book_id.0)
-                .u128(request.source.0)
-                .str(&request.period)
-                .u32(request.unit.0)
-                .list(&request.dimensions, |w, (dimension, value)| {
-                    w.u32(*dimension).u128(value.0);
-                });
-            let mut debits = 0_i128;
-            let mut credits = 0_i128;
-            let mut count = 0_usize;
-            let mut candidates = 0_usize;
-            for contribution in &report.contributions {
-                query.checkpoint().map_err(BookError::Context)?;
-                if contribution.column != Column::Posted || contribution.unit_id != request.unit.0 {
-                    continue;
-                }
-                if candidates == MAX_BALANCE_ALLOCATION_CONTRIBUTIONS {
-                    return Ok(Err(structure(
-                        "source exceeds the contribution bound; select a smaller source period",
-                    )));
-                }
-                candidates += 1;
-                if let std::collections::btree_map::Entry::Vacant(slot) =
-                    entries.entry(contribution.entry)
-                {
-                    let row = self
-                        .db
-                        .vertex_at(contribution.entry, at)
-                        .map_err(KernelError::from)?
-                        .filter(|row| row.labels.contains(&label::ENTRY))
-                        .ok_or_else(|| corrupt("allocation source entry is missing"))?;
-                    let entry = fa_journal::entry_storage::decode_at(&self.db, &row, at)?;
-                    slot.insert(entry);
-                }
-                let entry = entries
-                    .get(&contribution.entry)
-                    .ok_or_else(|| corrupt("resolved allocation source is missing"))?;
-                let leg = entry
-                    .proposal
-                    .legs
-                    .get(usize::from(contribution.ordinal))
-                    .ok_or_else(|| corrupt("allocation source ordinal is missing"))?;
-                if entry.entry_digest != contribution.entry_digest
-                    || entry.proposal.book_id != book.book_id
-                    || entry.proposal.branch_id != Id128::TRUNK
-                    || leg.account_ref != request.source
-                    || leg.amount.unit != request.unit
-                    || leg.side != contribution.side
-                    || leg.amount.mantissa != contribution.mantissa
-                    || contribution.mantissa <= 0
-                {
-                    return Err(corrupt(
-                        "allocation source contribution disagrees with its payload",
-                    ));
-                }
-                if leg.dimension_set != request.dimensions {
-                    continue;
-                }
-                count += 1;
-                let sum = match leg.side {
-                    Side::Debit => &mut debits,
-                    Side::Credit => &mut credits,
-                };
-                *sum = sum
-                    .checked_add(leg.amount.mantissa)
-                    .ok_or(fa_registers::RegisterError::Overflow)?;
-                witnesses
-                    .u128(contribution.entry.0)
-                    .fixed(&contribution.entry_digest)
-                    .u16(contribution.ordinal)
-                    .u64(contribution.recorded_at.0)
-                    .u64(contribution.visible_at.0)
-                    .u8(match leg.side {
-                        Side::Debit => 0,
-                        Side::Credit => 1,
-                    })
-                    .i128(leg.amount.mantissa);
-            }
-            let net = debits
-                .checked_sub(credits)
-                .ok_or(fa_registers::RegisterError::Overflow)?;
+                capability,
+                at,
+                BalanceSourceSelector {
+                    account: request.source,
+                    period: &request.period,
+                    unit: request.unit,
+                    dimensions: &request.dimensions,
+                },
+            )? {
+                Ok(observed) => observed,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let net = observed.net()?;
             if net == 0 {
                 return Ok(Err(if revalidating {
                     changed()
@@ -444,10 +343,6 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 .checked_abs()
                 .ok_or(fa_registers::RegisterError::Overflow)?;
             let source_side = if net > 0 { Side::Credit } else { Side::Debit };
-            witnesses.u64(count as u64).i128(debits).i128(credits);
-            let witness_bytes = witnesses.finish().map_err(source_witness_error)?;
-            let source_digest =
-                domain_digest(b"fa:balance-allocation-source:v1", &[&witness_bytes]);
             let posting = request.posting(total, source_side);
             if let Err(refusal) = posting.basis_bytes() {
                 return Ok(Err(refusal));
@@ -456,10 +351,10 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(Ok(PreparedBalanceAllocation {
                 request: request.clone(),
                 known_at: at,
-                source_digest,
-                debits,
-                credits,
-                contributions: count,
+                source_digest: observed.digest,
+                debits: observed.debits,
+                credits: observed.credits,
+                contributions: observed.contributions,
                 posting,
             }))
         })
@@ -541,22 +436,5 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         // same capability is supplied, with no synthesized Read or Post grant.
         self.approve_allocation_review(cx, review, expected_review_digest, capability)
             .await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn source_witness_encoding_failure_is_corruption_not_a_refusal() {
-        let error = source_witness_error(fa_model::EncodeError::LengthOverflow);
-        match error {
-            BookError::Kernel(KernelError::Corrupt(message)) => assert_eq!(
-                message,
-                "allocation source witness encoding failed: a length does not fit the u32 prefix"
-            ),
-            other => panic!("unexpected source witness error: {other:?}"),
-        }
     }
 }

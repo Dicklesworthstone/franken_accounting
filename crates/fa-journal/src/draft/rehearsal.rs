@@ -538,6 +538,7 @@ pub(super) fn capture<V: Vfs + Clone>(
                         capability,
                         resolved_entry_digest,
                         resolved_entry,
+                        balance_source: decoded.balance_source.clone(),
                     });
                 }
                 plans.push(record.reference.clone());
