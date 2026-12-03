@@ -1846,17 +1846,20 @@ pub async fn plan_into_draft<V: asupersync::fs::Vfs + Clone>(
     {
         return Ok(Err(refusal));
     }
-    // Closing and Revaluation enter only their dedicated singleton drafts. The
-    // complete ordered preview proves that exception before any Plan record.
+    // The complete ordered preview proves the class-specific draft
+    // admission of Closing, Revaluation and Allocation before journaling.
     if !crate::batch::batchable(p.class)
-        && !matches!(p.class, EntryClass::CLOSING | EntryClass::REVALUATION)
+        && !matches!(
+            p.class,
+            EntryClass::CLOSING | EntryClass::REVALUATION | EntryClass::ALLOCATION
+        )
     {
         return Ok(Err(usage(
             format!(
                 "a {} entry cannot join a draft: its promotion is one batch of PostEntry intents",
                 p.class.name().unwrap_or("?")
             ),
-            "plan Original, Adjusting, Reversal, Pending or Resolution entries; post allocations and migration chunks through their own verbs",
+            "plan compatible posting intents; load migration chunks through their migration run",
         )));
     }
     // Enforce proposal payload reach (accounts, periods, effective dates,
@@ -2248,6 +2251,23 @@ async fn promote_draft_in<V: asupersync::fs::Vfs + Clone>(
                 )
             }) {
                 return Ok(Err(denial(&d).at("member", index)));
+            }
+            if prop.class == EntryClass::ALLOCATION {
+                let basis = match crate::allocation::admit(prop) {
+                    Ok(Some(basis)) => basis,
+                    Ok(None) => return Err(KernelError::Corrupt("allocation has no basis".into())),
+                    Err(refusal) => return Ok(Err(refusal.at("member", index))),
+                };
+                if let Err(refusal) = crate::allocation::admit_target_scope(
+                    book,
+                    &basis,
+                    prop,
+                    &req.capability,
+                    promoter_scope.as_ref(),
+                    Id128::TRUNK,
+                ) {
+                    return Ok(Err(refusal.at("member", index)));
+                }
             }
         }
     }

@@ -464,9 +464,9 @@ name = "allocate"
 summary = "Allocate an explicit total or a journal-derived period balance across account and dimension cells under a registered allocation law, with review artifacts, independent approvals, and dry-run plans."
 writes = true
 subcommands = []
-flags = ["--intent", "--review", "--review-out", "--digest", "--period", "--evidence", "--approval", "--plan-out", "--grant", "--sign-key"]
+flags = ["--intent", "--review", "--review-out", "--digest", "--period", "--evidence", "--approval", "--plan-out", "--grant", "--sign-key", "--draft"]
 switches = ["--dry-run", "--review-only", "--approve"]
-events = ["posted", "recorded", "plan", "allocation_reviewed", "approved"]
+events = ["posted", "recorded", "plan", "allocation_reviewed", "approved", "draft_planned"]
 exits = [0, 2, 3, 4, 5, 6, 7]
 usage = ["allocate --intent <alloc.json|-> [--period <code>] [--evidence <oid>]... [--approval <vid>]... [--dry-run [--plan-out <new-file>]] [--review-only | --review-out <new-file>]", "allocate approve --review <file|-|hex> --digest <review_digest> [--sign-key <key file>] [--as <principal>] [--grant <op>]...", "allocate --review <file|-|hex> --digest <review_digest> [--approval <vid>]... [--dry-run [--plan-out <new-file>]]", "An allocation intent names source (account code) and supplies either total + source_side (debit|credit), or source_period/--period to fold that source cell's net period balance. Top-level dimensions identify the source and provide the default for targets. Each target may supply dimensions: {cost_center: ENG, project: P7} or the numeric dimension/value array. Omitted target dimensions inherit the source; an explicit empty set clears them. Distinct cells may use the same account; duplicate target cells and the exact source cell refuse. A pro-rata recipient may name an unambiguous target account or {account: 6100, dimensions: {cost_center: SALES}}. The canonical driver binds every destination and is auto-imported when preparing a native plan.", "method: by_units_then_value (ByUnitsThenValue, law 6) requires every target's explicit basis quantity and secondary value as non-negative integers or unsigned decimal strings through u128::MAX. Hamilton floors and fractional remainders use only the quantities. Residual units follow descending remainder, then descending value, then declared target order; value never reprices a share or gives a zero-quantity target a share. At least one quantity must be positive. Review output exposes the complete two_key_basis, and canonical review/driver bytes retain both keys. Other methods reject a target value instead of silently ignoring it."]
 example = "fa allocate --intent alloc.json --book ./books/myco --json"
@@ -4910,14 +4910,14 @@ name = "allocate"
 verb = "allocate"
 subcommands = []
 positionals = []
-flags = ["--intent", "--review", "--digest", "--period", "--evidence", "--approval"]
+flags = ["--intent", "--review", "--digest", "--period", "--evidence", "--approval", "--draft"]
 switches = ["--dry-run", "--review-only", "--approve"]
 stdin_property = "intent"
 stdin_kind = "object"
 stdin_via = "--intent"
 required = []
 dont = ["Don't invent a residual plug: when an allocation law produces a non-zero remainder (`LargestRemainder` or `SequentialWaterfall`), `residual_account` must name a distinct posting leaf.", "Don't pass host filesystem paths in intent_file, plan_out or review_out: pass `intent` inline, use `review_only: true` to receive canonical review bytes inline, and pass `review` as complete hex bytes."]
-mistakes = ["Supplying both `total` and `source_period` in the same allocation intent.", "Passing `ExactProRata` when exact division leaves a remainder without switching to `LargestRemainder` or `SequentialWaterfall`."]
+mistakes = ["Supplying both `total` and `source_period` in the same allocation intent.", "Passing `ExactProRata` when exact division leaves a remainder without switching to `LargestRemainder` or `SequentialWaterfall`.", "For draft staging, supply the unchanged explicit-total review bytes and digest and name an otherwise empty owned draft. The driver Workpaper must already be retained."]
 
 [[mcp.tool]]
 cluster = "fa.post"
@@ -6988,6 +6988,12 @@ ops = ["read", "approve"]
 verbs = ["allocate", "settle"]
 when_any = ["--approve"]
 ops = ["read", "approve"]
+
+[[bound]]
+verbs = ["allocate"]
+when_all = ["--review", "--digest", "--draft"]
+ops = ["read", "post"]
+reach = "judged"
 
 [[bound]]
 verbs = ["allocate", "settle"]

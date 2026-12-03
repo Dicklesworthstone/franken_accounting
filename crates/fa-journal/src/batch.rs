@@ -2248,6 +2248,13 @@ fn stage_batch_with<V: Vfs + Clone>(
     {
         return Ok(Err(refusal));
     }
+    // A one-entry allocation draft replays the native point witnesses.
+    // Ordinary and mixed batches still use their original class admission.
+    let singleton_allocation = batch.members().len() == 1
+        && matches!(
+            admission,
+            Admission::PlanDraft(_) | Admission::Promote(_) | Admission::ScratchDraft(_)
+        );
     if let Some((i, member)) = batch.members().iter().enumerate().find(|(_, m)| {
         // A restatement case's own Post batches its case-bound entries
         // (plan §8.3); the posting law checks each is the case's.
@@ -2255,6 +2262,7 @@ fn stage_batch_with<V: Vfs + Clone>(
             && !(m.proposal().class == EntryClass::CLOSING
                 && (closing.is_some() || case_closing.is_some()))
             && !(m.proposal().class == EntryClass::REVALUATION && revaluation.is_some())
+            && !(m.proposal().class == EntryClass::ALLOCATION && singleton_allocation)
             && !(matches!(admission, Admission::Case(_))
                 && crate::case::case_bound(m.proposal().class))
     }) {
@@ -2266,7 +2274,7 @@ fn stage_batch_with<V: Vfs + Clone>(
                 member.proposal().class.name().unwrap_or("?")
             ),
             "plan §5.8 (batches of PostEntry intents; allocations and migration chunks have their own runs)",
-            "post the allocation or migration chunk through its own verb, and batch only Original, Adjusting, Reversal, Pending and Resolution entries",
+            "use an otherwise empty draft for an explicit allocation or post it through its own verb; load migration chunks through their migration run",
         )));
     }
     if batch

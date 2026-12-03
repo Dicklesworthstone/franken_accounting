@@ -2719,6 +2719,16 @@ fn revaluation_draft_only(verb: &str, args: &Args) -> bool {
         && args.flag("--digest").is_some()
 }
 
+/// Restoring an allocation with a draft target appends only a Plan control.
+fn allocation_draft_only(verb: &str, args: &Args) -> bool {
+    verb == "allocate"
+        && args.positional.len() == 1
+        && !args.switch("--approve")
+        && args.flag("--draft").is_some()
+        && args.flag("--review").is_some()
+        && args.flag("--digest").is_some()
+}
+
 /// `fa recover <target> --dry-run` derives and releases its prepared changes
 /// without publishing; only publication needs confirmation.
 fn recovery_preview_only(verb: &str, args: &Args) -> bool {
@@ -2943,6 +2953,7 @@ pub fn bound_command_admissible(
         && !correction_draft_only(verb, args)
         && !closing_draft_only(verb, args)
         && !revaluation_draft_only(verb, args)
+        && !allocation_draft_only(verb, args)
         && !recovery_preview_only(verb, args)
         && !(authority.can_confirm() && confirmed(args))
     {
@@ -3060,6 +3071,7 @@ pub fn bound_command_admissible(
     if authority.profile() == crate::authority::LaunchProfile::Agent
         && is_monetary_trunk_post
         && !agent_rehearsal
+        && !allocation_draft_only(verb, args)
         && !agent_correction_review
         && !agent_disposal_review
     {
@@ -3542,6 +3554,7 @@ fn gate_from_argv(
         || correction_draft_only(&verb.name, args)
         || closing_draft_only(&verb.name, args)
         || revaluation_draft_only(&verb.name, args)
+        || allocation_draft_only(&verb.name, args)
         || recovery_preview_only(&verb.name, args)
     {
         return Ok(());
@@ -12135,15 +12148,17 @@ fn admit_allocation_restore(
             "restore the original review in its source book",
         ));
     }
-    verify().map_err(|error| {
-        Fail::Refusal(fa_journal::Refusal::new(
-            fa_journal::refusal::code::PLAN_INVALIDATED,
-            fa_journal::refusal::exit::CONFLICT,
-            error.to_string(),
-            "plan §6.3 / §10.4 (exact allocation review)",
-            "use the unchanged saved review and its independently retained digest",
-        ))
-    })
+    verify().map_err(allocation_review_refusal)
+}
+
+fn allocation_review_refusal(error: fa::AllocationReviewError) -> Fail {
+    Fail::Refusal(fa_journal::Refusal::new(
+        fa_journal::refusal::code::PLAN_INVALIDATED,
+        fa_journal::refusal::exit::CONFLICT,
+        error.to_string(),
+        "plan §6.3 / §10.4 (exact allocation review)",
+        "use the unchanged saved review and its independently retained digest",
+    ))
 }
 
 /// Adds the allocation's driver evidence to the caller's, keeping the list
@@ -12822,8 +12837,80 @@ fn emit_allocation_reviewed(
     Ok(())
 }
 
+fn stage_allocation_review(ctx: &mut Ctx<'_>, args: &Args, draft: &str) -> Result<(), Fail> {
+    const EXAMPLE: &str = "fa allocate --review <file|-|hex> --digest <review_digest> --draft <name> [--approval <vid>]...";
+    if args.positional.len() != 1
+        || args.flag_all("--draft").len() != 1
+        || args.flag_all("--review").len() != 1
+        || args.flag_all("--digest").len() != 1
+        || args.flag("--intent").is_some()
+        || args.flag("--period").is_some()
+        || args.flag("--evidence").is_some()
+        || args.flag("--review-out").is_some()
+        || args.flag("--plan-out").is_some()
+        || args.switch("--approve")
+        || args.switch("--dry-run")
+        || args.switch("--review-only")
+        || args
+            .flag("--branch")
+            .is_some_and(|branch| branch != "trunk")
+    {
+        return Err(usage(
+            "an allocation draft requires one unchanged review and digest, with no request or mode overrides",
+            EXAMPLE,
+        ));
+    }
+    let capability = ctx.capability(args, &["read", "post"])?;
+    let review_arg = args.require("--review", "<file|-|hex>")?;
+    let digest = parse_digest(
+        args.require("--digest", "<64-hex review_digest>")?,
+        "--digest",
+    )?;
+    let bytes = read_review_bytes(&ctx.files, review_arg, ctx.out.is_bound())?;
+    if bytes.starts_with(b"FA-BAL-REVIEW\0") {
+        return Err(usage(
+            "an owned draft accepts explicit-total allocation reviews; this balance review requires source revalidation",
+            "restore the balance review without --draft under its original authority",
+        ));
+    }
+    let review = AllocationReview::decode(&bytes).map_err(|e| {
+        usage(
+            format!("invalid allocation review: {e}"),
+            "supply the unchanged explicit-total review exported by fa allocate --review-out",
+        )
+    })?;
+    review
+        .verify_for(&digest)
+        .map_err(allocation_review_refusal)?;
+    let proposal_digest = review
+        .proposal_digest()
+        .map_err(allocation_review_refusal)?;
+    let approvals = args
+        .flag_all("--approval")
+        .into_iter()
+        .map(|value| {
+            Ok(fa_model::ApprovalRef {
+                approval_vid: parse_vid(value, "--approval")?,
+                approved_digest: proposal_digest,
+            })
+        })
+        .collect::<Result<Vec<_>, Fail>>()?;
+    let intent = PostIntent::new(review.proposal().clone(), approvals)
+        .map_err(|e| usage(format!("invalid reviewed allocation intent: {e}"), EXAMPLE))?;
+    let who = ctx.principal(args);
+    let mut book = ctx
+        .books
+        .open_admitted_unstamped(args, |book| admit_allocation(book, who, &capability))?;
+    // Native Plan admission checks ownership, the retained driver, the
+    // exact reviewed legs and the current posting laws in one rehearsal.
+    plan_intent_into_draft(&ctx.out, &mut book, capability, draft, intent)
+}
+
 fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     check_post_planning_options(args)?;
+    if let Some(draft) = args.flag("--draft") {
+        return stage_allocation_review(ctx, args, draft);
+    }
     let sub = args.positional.get(1).map(String::as_str);
     if let Some(other) = sub.filter(|s| *s != "approve") {
         return Err(usage(
