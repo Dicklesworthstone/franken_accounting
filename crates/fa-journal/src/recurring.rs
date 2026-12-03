@@ -1593,7 +1593,7 @@ fn authenticate_close_tick<V: Vfs + Clone>(
     Ok(Ok((tick, entry.entry_ref(row.vid))))
 }
 
-fn close_selection_changed(message: &str) -> Refusal {
+pub(crate) fn close_selection_changed(message: &str) -> Refusal {
     Refusal::new(
         code::PLAN_INVALIDATED,
         exit::CONFLICT,

@@ -1097,6 +1097,28 @@ before publishing a task. A retention or approval commit alone is allowed;
 later contributing entries invalidate the review even when offsetting entries
 restore the same net balances.
 
+To post recurring entries as part of a durable close, use the recorded sequence
+returned by `close dry-run --include-recurring --period FY2026-P03` in a task
+such as `{"id":"recurring","post_recurring":123}` when there are due occurrences.
+Make the other tasks depend on it, directly or through their prerequisites.
+The combined review binds the complete set due through period end, including
+overdue occurrences, to that prefix's approved schedules and corroborated
+TimeEvidence.
+
+After retaining the combined review, the embedded owner can run the recurring
+task under the book's System authority:
+
+```bash
+fa close step --run march --task recurring --rehearsal C:<combined-review-digest> \
+  --via direct --as system --yes --json
+```
+
+The occurrences, their schedule progress, and the task's completion publish
+together. Retry the same step and review to recover that receipt. A changed
+schedule inventory requires a new run from a current discovery. Rehearse the
+remaining graph before continuing with its controller. `fa_close_dry_run`
+previews the same ordered effects for an existing run.
+
 The selected digest is returned in the `rehearsal` field of
 `close_run_progress`. After any partial or completed execution, this strict
 mode needs a new combined review of the remaining state, as shown before the

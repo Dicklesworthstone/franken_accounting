@@ -11,7 +11,8 @@ use fa::{
 };
 use fa_intents::PostIntent;
 use fa_journal::{
-    AccountSpec, BalanceLimit, BookSpec, Document, DraftState, LimitScope, UnitPolicy,
+    AccountSpec, BalanceLimit, BookSpec, Document, DraftState, LimitScope, TimeZonePolicy,
+    UnitPolicy,
 };
 use fa_model::{
     AccountType, CloseRunBody, EntryClass, EntryOrigin, EntryPayload, EvidenceRef, Id128,
@@ -19,7 +20,7 @@ use fa_model::{
 };
 use fa_money::{Amount, Side, UnitId, UnitRegistry};
 use fa_policy::{Capability, Op, Profile, possession_digest};
-use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
+use fa_time::{DateDay, FiscalCalendar, MonthEndPolicy, PeriodTransition};
 use fgdb_types::{CommitSeq, VId};
 
 const ADMIN: VId = VId(211);
@@ -29,6 +30,7 @@ const PERIOD: &str = "FY2026-P01";
 const RUN: &str = "january-close";
 const FIRST: &str = "january-rent";
 const SECOND: &str = "january-fees";
+const FEBRUARY: &str = "FY2026-P02";
 
 #[test]
 fn recurring_close_rehearsal_reports_the_draft_effects_without_a_due_schedule() {
@@ -80,6 +82,498 @@ fn executor() -> Capability {
     cap(REVIEWER, &["read", "close", "approve"])
 }
 
+fn recurring_executor(book: &Book) -> Capability {
+    let system = fa_journal::rows::system_principal(book.context().book_id);
+    Capability::new(
+        system,
+        Profile::System,
+        &[Op::Read, Op::Close, Op::Post],
+        system,
+    )
+    .unwrap()
+}
+
+fn open_month(book: &mut Book, period: &str) {
+    book.transition_period(
+        period,
+        PeriodTransition::Open,
+        ADMIN,
+        1,
+        period.as_bytes(),
+        &cap(ADMIN, &["close"]),
+    )
+    .unwrap()
+    .unwrap();
+}
+
+fn close_tick(book: &mut Book, date: &str) {
+    let runtime = asupersync::runtime::RuntimeBuilder::new().build().unwrap();
+    let root = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+    let days = u64::try_from(DateDay::parse(date).unwrap().0).unwrap();
+    runtime
+        .block_on(book.record_tick(
+            &root,
+            days.checked_mul(86_400_000_000_000).unwrap(),
+            true,
+            &cap(ADMIN, &["witness"]),
+        ))
+        .unwrap()
+        .unwrap();
+}
+
+fn recurring_lease(fixture: &mut Fixture, name: &str) {
+    let authority = cap(ADMIN, &["read", "post"]);
+    let spec = fa::RecurringSpec {
+        name: name.into(),
+        template: fixture.expense(day(), ADMIN, 100, b"reviewed-lease-template"),
+        every_months: 1,
+        month_end: MonthEndPolicy::ClampToMonthEnd,
+        end: Some(DateDay::parse("2026-02-15").unwrap()),
+    };
+    let plan = fixture
+        .book
+        .plan_recurring(&authority, spec)
+        .unwrap()
+        .unwrap();
+    let approved = fixture
+        .book
+        .approve(cap(REVIEWER, &["approve"]), plan.proposal_digest().unwrap())
+        .unwrap()
+        .unwrap()
+        .approval();
+    fixture
+        .book
+        .create_recurring(&authority, plan, vec![approved])
+        .unwrap()
+        .unwrap();
+}
+
+fn recurring_task(source_known_at: CommitSeq) -> ReviewedCloseTask {
+    ReviewedCloseTask {
+        id: "recurring".into(),
+        depends_on: Vec::new(),
+        action: ReviewedCloseAction::PostRecurring { source_known_at },
+    }
+}
+
+fn retain_run_review(book: &mut Book) -> fa::CertifiedCloseRunRehearsal {
+    let review = book
+        .certify_close_run_rehearsal(REVIEWER, &producer(), RUN)
+        .unwrap()
+        .unwrap();
+    book.retain_close_run_rehearsal(REVIEWER, &producer(), &review.certificate)
+        .unwrap()
+        .unwrap();
+    review
+}
+
+#[test]
+fn close_run_executes_exact_reviewed_recurring_occurrences_and_resumes_without_duplicates() {
+    let mut f = Fixture::with_time_zone(None, Some(TimeZonePolicy::Utc));
+    open_month(&mut f.book, FEBRUARY);
+    recurring_lease(&mut f, "lease");
+    close_tick(&mut f.book, "2026-02-28");
+    let source = f.book.head().unwrap();
+    let original = f
+        .book
+        .rehearse_recurring_close(&producer(), FEBRUARY, source)
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.entries.len(), 2);
+
+    let february = DateDay::parse("2026-02-20").unwrap();
+    f.book
+        .open_draft(planner(), "fees", february, "February fees")
+        .unwrap()
+        .unwrap();
+    let proposal = f.expense(february, PLANNER, 25, b"february-close-fee");
+    f.book
+        .plan_into_draft(
+            planner(),
+            "fees",
+            PostIntent::new(proposal, vec![]).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    let fees = f
+        .book
+        .certify_draft_diff(REVIEWER, &producer(), "fees", FEBRUARY)
+        .unwrap()
+        .unwrap();
+    f.book
+        .retain_draft_diff(REVIEWER, &producer(), &fees.certificate)
+        .unwrap()
+        .unwrap();
+    f.book
+        .start_close_run(
+            executor(),
+            RUN,
+            FEBRUARY,
+            vec![
+                ReviewedCloseTask {
+                    id: "fees".into(),
+                    depends_on: vec!["recurring".into()],
+                    action: ReviewedCloseAction::DraftCertificate(*fees.certificate.digest()),
+                },
+                recurring_task(source),
+            ],
+            "February close",
+        )
+        .unwrap()
+        .unwrap();
+
+    let reviewed = retain_run_review(&mut f.book);
+    let [recurring, draft] = reviewed.report.tasks.as_slice() else {
+        panic!("two native monetary tasks")
+    };
+    assert_eq!((&*recurring.id, &*draft.id), ("recurring", "fees"));
+    let CloseTaskRehearsalOutcome::Rehearsed {
+        batch_outcome,
+        recorded_at,
+        entries,
+    } = &recurring.outcome
+    else {
+        panic!("native recurring batch")
+    };
+    assert_eq!(
+        *recorded_at,
+        CommitSeq(reviewed.report.source_known_at.0 + 1)
+    );
+    assert_eq!(*entries, original.entries);
+    assert!(
+        matches!(draft.outcome, CloseTaskRehearsalOutcome::Rehearsed { recorded_at: draft_at, .. }
+        if draft_at == CommitSeq(recorded_at.0 + 1))
+    );
+
+    close_tick(&mut f.book, "2026-03-01");
+    let system = recurring_executor(&f.book);
+    let head = f.book.head().unwrap();
+    let denied = f
+        .book
+        .execute_reviewed_close_task(
+            RUN,
+            "recurring",
+            executor(),
+            "February lease",
+            &reviewed.certificate,
+            None,
+            vec![],
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(denied.code, fa_journal::refusal::code::CAPABILITY);
+    assert_eq!(f.book.head().unwrap(), head);
+
+    let first = f
+        .book
+        .execute_reviewed_close_task(
+            RUN,
+            "recurring",
+            system.clone(),
+            "February lease",
+            &reviewed.certificate,
+            None,
+            vec![],
+        )
+        .unwrap()
+        .unwrap();
+    assert!(!first.already_recorded);
+    assert_eq!(first.receipt.effect, *batch_outcome);
+    assert_eq!(first.receipt.principal, system.holder());
+    assert_eq!(first.receipt.recorded_at, CommitSeq(head.0 + 1));
+    let recovered = f
+        .book
+        .close_run_status(RUN, &executor())
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        recovered
+            .tasks
+            .iter()
+            .find(|task| task.id == "recurring")
+            .unwrap()
+            .completion,
+        Some(first.receipt.clone())
+    );
+    assert!(
+        recovered
+            .tasks
+            .iter()
+            .any(|task| task.id == "fees" && task.ready)
+    );
+    let retry = f
+        .book
+        .execute_reviewed_close_task(
+            RUN,
+            "recurring",
+            system,
+            "February lease",
+            &reviewed.certificate,
+            None,
+            vec![],
+        )
+        .unwrap()
+        .unwrap();
+    assert!(retry.already_recorded);
+    assert_eq!(retry.receipt, first.receipt);
+    assert_eq!(f.book.head().unwrap(), first.receipt.recorded_at);
+    assert_eq!(
+        f.book.recurring_schedules(&producer()).unwrap().unwrap()[0].next_index,
+        2
+    );
+
+    let remaining = retain_run_review(&mut f.book);
+    let completed = f
+        .book
+        .execute_reviewed_close_run(
+            RUN,
+            executor(),
+            "February fees",
+            &remaining.certificate,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(completed.run.complete);
+    assert_eq!(completed.completed.len(), 1);
+    assert_eq!(completed.completed[0].task, "fees");
+    assert_eq!(
+        f.book
+            .trial_balance(&producer(), &[FEBRUARY.into()])
+            .unwrap()
+            .unwrap()
+            .unit_totals
+            .get(&f.usd.0),
+        Some(&(225, 225))
+    );
+}
+
+#[test]
+fn close_run_refuses_changed_recurring_inputs_before_publication() {
+    for cancel in [false, true] {
+        let mut f = Fixture::with_time_zone(None, Some(TimeZonePolicy::Utc));
+        open_month(&mut f.book, FEBRUARY);
+        recurring_lease(&mut f, "lease");
+        close_tick(&mut f.book, "2026-02-28");
+        let source = f.book.head().unwrap();
+        f.book
+            .start_close_run(
+                executor(),
+                RUN,
+                FEBRUARY,
+                vec![recurring_task(source)],
+                "February close",
+            )
+            .unwrap()
+            .unwrap();
+        let reviewed = retain_run_review(&mut f.book);
+        if cancel {
+            f.book
+                .cancel_recurring(
+                    &cap(ADMIN, &["read", "post"]),
+                    "lease",
+                    "Lease ended before posting",
+                )
+                .unwrap()
+                .unwrap();
+        } else {
+            recurring_lease(&mut f, "another-lease");
+        }
+        let head = f.book.head().unwrap();
+        let system = recurring_executor(&f.book);
+        let refusal = f
+            .book
+            .execute_reviewed_close_task(
+                RUN,
+                "recurring",
+                system,
+                "February lease",
+                &reviewed.certificate,
+                None,
+                vec![],
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refusal.code, fa_journal::refusal::code::PLAN_INVALIDATED);
+        assert_eq!(f.book.head().unwrap(), head);
+        let run = f
+            .book
+            .close_run_status(RUN, &executor())
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(run.reviews.is_empty());
+        assert!(run.tasks[0].ready && run.tasks[0].completion.is_none());
+        assert!(
+            f.book
+                .recurring_schedules(&producer())
+                .unwrap()
+                .unwrap()
+                .iter()
+                .all(|schedule| schedule.next_index == 0)
+        );
+        assert_eq!(
+            f.book
+                .trial_balance(&producer(), &[FEBRUARY.into()])
+                .unwrap()
+                .unwrap()
+                .unit_totals
+                .get(&f.usd.0),
+            None
+        );
+    }
+}
+
+#[test]
+fn a_later_recurring_member_can_refuse_without_publishing_earlier_members() {
+    let mut f = Fixture::with_time_zone(Some(-250), Some(TimeZonePolicy::Utc));
+    open_month(&mut f.book, FEBRUARY);
+    open_month(&mut f.book, "FY2026-P03");
+    recurring_lease(&mut f, "lease");
+    close_tick(&mut f.book, "2026-02-28");
+    let source = f.book.head().unwrap();
+    f.book
+        .start_close_run(
+            executor(),
+            RUN,
+            FEBRUARY,
+            vec![recurring_task(source)],
+            "February close",
+        )
+        .unwrap()
+        .unwrap();
+    let reviewed = retain_run_review(&mut f.book);
+
+    // March contributes nothing to the February stock baseline. Its posting
+    // does consume lifetime capacity that the second staged member needs.
+    let proposal = f.expense(
+        DateDay::parse("2026-03-03").unwrap(),
+        ADMIN,
+        100,
+        b"other-month-post",
+    );
+    f.book
+        .post(fa_journal::PostRequest {
+            proposal,
+            approvals: Vec::new(),
+            capability: cap(ADMIN, &["post"]),
+            plan_certificate: None,
+        })
+        .unwrap()
+        .unwrap();
+    let head = f.book.head().unwrap();
+    let refusal = f
+        .book
+        .close_run_rehearsal(REVIEWER, &producer(), RUN)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refusal.code, fa_journal::refusal::code::AVAILABILITY_LOWER);
+    assert!(
+        refusal
+            .detail
+            .unwrap()
+            .at
+            .contains(&("occurrence_index", fa_journal::refusal::Locus::Index(1),))
+    );
+    let system = recurring_executor(&f.book);
+    assert!(
+        f.book
+            .execute_reviewed_close_task(
+                RUN,
+                "recurring",
+                system,
+                "February lease",
+                &reviewed.certificate,
+                None,
+                vec![]
+            )
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(
+        f.book.recurring_schedules(&producer()).unwrap().unwrap()[0].next_index,
+        0
+    );
+    assert!(
+        f.book
+            .close_run_status(RUN, &executor())
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .tasks[0]
+            .completion
+            .is_none()
+    );
+}
+
+#[test]
+fn terminal_close_refuses_new_due_occurrences_after_recurring_completion() {
+    let mut f = Fixture::with_time_zone(None, Some(TimeZonePolicy::Utc));
+    open_month(&mut f.book, FEBRUARY);
+    recurring_lease(&mut f, "lease");
+    close_tick(&mut f.book, "2026-02-28");
+    let source = f.book.head().unwrap();
+    f.book
+        .start_close_run(
+            executor(),
+            RUN,
+            FEBRUARY,
+            vec![
+                recurring_task(source),
+                ReviewedCloseTask {
+                    id: "period".into(),
+                    depends_on: vec!["recurring".into()],
+                    action: ReviewedCloseAction::PeriodTransition(PeriodTransition::SoftClose),
+                },
+            ],
+            "February close",
+        )
+        .unwrap()
+        .unwrap();
+    let reviewed = retain_run_review(&mut f.book);
+    let system = recurring_executor(&f.book);
+    f.book
+        .execute_reviewed_close_task(
+            RUN,
+            "recurring",
+            system,
+            "February lease",
+            &reviewed.certificate,
+            None,
+            vec![],
+        )
+        .unwrap()
+        .unwrap();
+    let remaining = f
+        .book
+        .close_run_rehearsal(REVIEWER, &producer(), RUN)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        remaining.tasks[1].outcome,
+        CloseTaskRehearsalOutcome::AwaitingNativeTransitionReview { .. }
+    ));
+
+    recurring_lease(&mut f, "new-due-lease");
+    let head = f.book.head().unwrap();
+    let refusal = f
+        .book
+        .close_run_rehearsal(REVIEWER, &producer(), RUN)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refusal.code, fa_journal::refusal::code::PLAN_INVALIDATED);
+    assert!(refusal.message.contains("unminted recurring occurrences"));
+    assert_eq!(f.book.head().unwrap(), head);
+    assert!(
+        f.book
+            .replay_close_run_rehearsal(REVIEWER, &producer(), &reviewed.certificate)
+            .unwrap()
+            .is_ok()
+    );
+}
+
 struct Fixture {
     book: Book,
     usd: UnitId,
@@ -88,6 +582,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(limit: Option<i128>) -> Self {
+        Self::with_time_zone(limit, None)
+    }
+
+    fn with_time_zone(limit: Option<i128>, time_zone_policy: Option<TimeZonePolicy>) -> Self {
         let usd = UnitRegistry::embedded().unwrap().lookup("USD").unwrap();
         let book_id = Id128([211; 16]);
         let mut book = Book::create_memory(
@@ -97,7 +595,7 @@ impl Fixture {
                 name: "Combined close rehearsal".into(),
                 base_unit: usd,
                 calendar: FiscalCalendar::monthly("combined-close", 1, 1).unwrap(),
-                time_zone_policy: None,
+                time_zone_policy,
                 entities: Vec::new(),
                 opening_date: None,
             },
@@ -162,6 +660,18 @@ impl Fixture {
     }
 
     fn plan(&mut self, name: &str, amount: i128, key: &[u8]) {
+        let proposal = self.expense(day(), PLANNER, amount, key);
+        self.book
+            .plan_into_draft(
+                planner(),
+                name,
+                PostIntent::new(proposal, Vec::new()).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+    }
+
+    fn expense(&self, date: DateDay, principal: VId, amount: i128, key: &[u8]) -> EntryPayload {
         let book_id = self.book.context().book_id;
         let legs = vec![
             LegPayload::simple(
@@ -175,12 +685,12 @@ impl Fixture {
                 Amount::new(self.usd, amount),
             ),
         ];
-        let proposal = EntryPayload {
+        EntryPayload {
             schema_minor: 0,
             book_id,
             branch_id: Id128::TRUNK,
             class: EntryClass::ORIGINAL,
-            effective_date: day(),
+            effective_date: date,
             document_date: None,
             description: self.book.seal_text("Reviewed close expense").unwrap(),
             effective_period: None,
@@ -193,7 +703,7 @@ impl Fixture {
                 intent_oid: Oid([211; 32]),
                 intent_kind: 1,
             },
-            principal_ref: PLANNER,
+            principal_ref: principal,
             session_ref: None,
             evidence: vec![self.evidence],
             supersession: Vec::new(),
@@ -201,15 +711,7 @@ impl Fixture {
             external_ids: Vec::new(),
             extensions: Vec::new(),
             tags: Vec::new(),
-        };
-        self.book
-            .plan_into_draft(
-                planner(),
-                name,
-                PostIntent::new(proposal, Vec::new()).unwrap(),
-            )
-            .unwrap()
-            .unwrap();
+        }
     }
 
     fn review(&mut self, name: &str, amount: i128, key: &[u8]) -> [u8; 32] {

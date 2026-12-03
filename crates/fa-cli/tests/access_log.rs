@@ -1449,4 +1449,104 @@ fn instant_reads_preserve_time_evidence_and_refuse_future_prefix_on_asset_subled
             "{label} must not log AccessEvent on future seq"
         );
     }
+
+    // 4. Explicit head + 1 on whole-book prefix reads (`event list`, `rule list`,
+    //    `chart roles`, `dimension list`, `dimension constraints`, and
+    //    `finding runs`) must refuse before committing an AccessEvent.
+    let before = f.head();
+    let future = (before + 1).to_string();
+    for (label, expected_exit, args) in [
+        (
+            "event list --as-known-at",
+            2,
+            vec![
+                "--token",
+                reader.as_str(),
+                "event",
+                "list",
+                "--as-known-at",
+                future.as_str(),
+            ],
+        ),
+        (
+            "rule list --as-known-at",
+            2,
+            vec![
+                "--token",
+                reader.as_str(),
+                "rule",
+                "list",
+                "--as-known-at",
+                future.as_str(),
+            ],
+        ),
+        (
+            "chart roles --as-known-at",
+            2,
+            vec![
+                "--token",
+                reader.as_str(),
+                "chart",
+                "roles",
+                "--as-known-at",
+                future.as_str(),
+            ],
+        ),
+        (
+            "dimension list --as-known-at",
+            2,
+            vec![
+                "--token",
+                reader.as_str(),
+                "dimension",
+                "list",
+                "--as-known-at",
+                future.as_str(),
+            ],
+        ),
+        (
+            "dimension constraints --as-known-at",
+            2,
+            vec![
+                "--token",
+                reader.as_str(),
+                "dimension",
+                "constraints",
+                "--as-known-at",
+                future.as_str(),
+            ],
+        ),
+        (
+            "finding runs --known-at",
+            8,
+            vec![
+                "--token",
+                reader.as_str(),
+                "finding",
+                "runs",
+                "--known-at",
+                future.as_str(),
+            ],
+        ),
+    ] {
+        let (exit, refused) = f.run(&args);
+        assert_eq!(exit, expected_exit, "{label}: {}", refused.render());
+        assert_eq!(
+            refused.get("coordinate"),
+            Some(&Json::Null),
+            "{label}: {}",
+            refused.render()
+        );
+        assert_eq!(
+            refused.get("book"),
+            Some(&Json::Null),
+            "{label}: {}",
+            refused.render()
+        );
+        assert_eq!(
+            f.head(),
+            before,
+            "{label} must not log AccessEvent on future seq"
+        );
+    }
 }

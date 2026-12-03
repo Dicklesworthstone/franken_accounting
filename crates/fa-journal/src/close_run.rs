@@ -1981,7 +1981,7 @@ fn check_accounting_checkpoints<V: Vfs + Clone>(
         };
         if matches!(body.action, CloseTaskBodyAction::PostRecurring(_)) {
             if !crate::recurring::close_cutoff_is_clear(db, cx, book, &view.body.period, at)? {
-                return Ok(Err(review_invalidated(
+                return Ok(Err(crate::recurring::close_selection_changed(
                     "new unminted recurring occurrences invalidate the terminal close",
                 )
                 .at("task", body.id.as_str())));

@@ -108,8 +108,23 @@ pub(crate) fn match_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None)
         .map_err(|denied| Fail::Refusal(fa_journal::policy::refusal(&denied)))?;
-    let mut book = ctx.books.open_admitted(args, |book| {
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         book.read_scope(capability.holder(), &capability)??;
+        if let Some(at) = known_at {
+            let head = book.head()?;
+            if at > head {
+                return Err(Fail::Refusal(fa_journal::Refusal::new(
+                    fa_journal::refusal::code::STRUCTURE,
+                    fa_journal::exit::USAGE,
+                    format!(
+                        "known-at {} exceeds the current recorded head {}",
+                        at.0, head.0
+                    ),
+                    "plan §9.5 / §10.4 (advisory three-way matching over retained purchase evidence)",
+                    "select HEAD or an existing recorded sequence",
+                )));
+            }
+        }
         Ok(())
     })?;
     if all_items {
@@ -250,8 +265,7 @@ pub(crate) fn match_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ("result_digest", s(result_digest)),
         ("replay_argv", Json::Arr(replay_argv)),
     ];
-    ctx.out.at_book(&book)?;
-    ctx.out.known_at(report.known_at);
+    ctx.out.at_prefix(&book, report.known_at);
     ctx.out.event("three_way_match", fields, &format!(
         "three-way match for {:?} at sequence {}: {verdict}; advisory comparison of retained sources, not a payment approval",
         report.item_code, report.known_at.0,
@@ -453,8 +467,7 @@ fn render_documents(
         ("result_digest", s(digest)),
         ("replay_argv", Json::Arr(replay_argv)),
     ];
-    out.at_book(book)?;
-    out.known_at(report.known_at);
+    out.at_prefix(book, report.known_at);
     out.event("three_way_document_match", fields, &format!(
         "complete three-way match at sequence {}: {matched_count} of {} items matched; {missing_count} items have missing source lines; advisory comparison of retained documents",
         report.known_at.0, report.items.len(),

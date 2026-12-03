@@ -263,6 +263,16 @@ pub fn compute_fwc_payload_document_oid(raw_payload: &[u8]) -> Oid {
     Oid(domain_digest(b"fa:docket:fwc-payload:v1", &[raw_payload]))
 }
 
+/// Compute the domain-separated `report_digest` bound in a [`WarehouseExportReceipt`]
+/// over the exported certified report bytes or NDJSON GL stream bytes.
+#[must_use]
+pub fn compute_warehouse_report_digest(report_bytes: &[u8]) -> [u8; 32] {
+    let mut report_hasher = Hasher::new();
+    report_hasher.update(b"fa:formats:certified-report:v1");
+    report_hasher.update(report_bytes);
+    report_hasher.finalize().0
+}
+
 fn parse_json_document(text: &str, format: &'static str) -> Result<Json, FormatError> {
     parse(text).map_err(|error| {
         // The shared integer-only decoder rejects these tokens before it can
@@ -686,10 +696,7 @@ pub fn build_warehouse_export_receipt(
     let receipt_hex = json_string_field(&response, "receipt_hash", FMT)?;
     let fwc_receipt_hash = parse_32_byte_hex(receipt_hex, "receipt_hash", FMT)?;
 
-    let mut report_hasher = Hasher::new();
-    report_hasher.update(b"fa:formats:certified-report:v1");
-    report_hasher.update(report_bytes);
-    let report_digest = report_hasher.finalize().0;
+    let report_digest = compute_warehouse_report_digest(report_bytes);
 
     let payload_document_oid = compute_fwc_payload_document_oid(fwc_response_json.as_bytes());
 

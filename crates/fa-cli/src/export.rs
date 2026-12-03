@@ -1769,7 +1769,13 @@ fn verify_warehouse_export(ctx: &mut Ctx<'_>, args: &Args, path: &str) -> Result
         &book,
         fgdb_types::CommitSeq(journal.coordinate.known_at_seq),
     );
-    if receipt.report_certificate_digest != journal.coordinate.certificate_digest {
+    let expected_report_digest = if receipt.report_certificate_digest
+        == journal.coordinate.certificate_digest
+    {
+        let stream = fa_formats::csv_gl::write_ndjson_gl_stream(&journal)
+            .map_err(|e| Fail::Internal(format!("warehouse ndjson writer: {e}")))?;
+        fa_formats::fwc::compute_warehouse_report_digest(stream.as_bytes())
+    } else {
         let cert_bytes = book
             .read_report_artifact(
                 capability.holder(),
@@ -1793,6 +1799,12 @@ fn verify_warehouse_export(ctx: &mut Ctx<'_>, args: &Args, path: &str) -> Result
                 expected_through.render(),
             )));
         }
+        fa_formats::fwc::compute_warehouse_report_digest(&cert_bytes)
+    };
+    if receipt.report_digest != expected_report_digest {
+        return Err(failed(
+            "warehouse receipt report_digest does not match the replayed report bytes".into(),
+        ));
     }
     let expected = render_warehouse_receipt_file(
         &receipt,

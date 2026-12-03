@@ -473,4 +473,115 @@ fn a_saved_recurring_plan_requires_independent_approval_then_lists_and_cancels_a
         2
     );
     assert_eq!(head(&book), before_reads, "direct reads publish nothing");
+
+    // Keep the standalone sweep coverage above, then exercise the same
+    // posting laws through a reviewed durable close and separate processes.
+    let extra = ok(
+        &book,
+        &[
+            "schedule",
+            "recurring",
+            "create",
+            "reviewed-rent",
+            "--template",
+            &template,
+            "--every-months",
+            "1",
+            "--month-end",
+            "ClampToMonthEnd",
+            "--end",
+            "2026-01-31",
+            "--dry-run",
+        ],
+    );
+    let extra_approval = ok(
+        &book,
+        &[
+            "approve",
+            "--proposal",
+            text(&extra, "proposal_digest"),
+            "--as",
+            "controller",
+        ],
+    );
+    ok(
+        &book,
+        &[
+            "schedule",
+            "recurring",
+            "create",
+            "reviewed-rent",
+            "--plan",
+            text(&extra, "bytes"),
+            "--approval",
+            text(&extra_approval, "approval_vid"),
+        ],
+    );
+    let prefix = head(&book);
+    let tasks = format!(r#"[{{"id":"recurring","post_recurring":{prefix}}}]"#);
+    let started = ok(
+        &book,
+        &[
+            "close",
+            "start",
+            "--run",
+            "january",
+            "--period",
+            "FY2026-P01",
+            "--tasks",
+            &tasks,
+        ],
+    );
+    assert_eq!(
+        text(
+            &get(get(&started, "run"), "tasks").as_arr().unwrap()[0],
+            "kind"
+        ),
+        "post-recurring"
+    );
+    let digest = {
+        let mut book = open();
+        let reviewer =
+            fa_policy::Capability::embedded(fgdb_types::VId(7), &["read", "produce"]).unwrap();
+        let principal = reviewer.holder();
+        let reviewed = book
+            .certify_close_run_rehearsal(principal, &reviewer, "january")
+            .unwrap()
+            .unwrap();
+        book.retain_close_run_rehearsal(principal, &reviewer, &reviewed.certificate)
+            .unwrap()
+            .unwrap();
+        let hex = reviewed
+            .certificate
+            .digest()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        format!("C:{hex}")
+    };
+    let before_step = head(&book);
+    let step = [
+        "close",
+        "step",
+        "--run",
+        "january",
+        "--task",
+        "recurring",
+        "--rehearsal",
+        &digest,
+        "--as",
+        "system",
+        "--yes",
+    ];
+    let posted = ok(&book, &step);
+    assert_eq!(text(&posted, "event"), "close_task_recorded");
+    assert_eq!(get(&posted, "already_recorded"), &Json::Bool(false));
+    assert_eq!(
+        integer(get(&posted, "receipt"), "recorded_at"),
+        before_step + 1
+    );
+    let recovered = ok(&book, &step);
+    assert_eq!(get(&recovered, "already_recorded"), &Json::Bool(true));
+    assert_eq!(get(&recovered, "receipt"), get(&posted, "receipt"));
+    assert_eq!(head(&book), before_step + 1);
 }

@@ -761,6 +761,7 @@ fn functional_selected(
         let scope = book.read_scope(capability.holder(), &capability)??;
         let resolved = known_at_read_flag(args, book, out, &capability)?;
         scope.admit_whole_book(if certify { None } else { resolved.0 })??;
+        crate::cli::reject_future_functional_prefix(book, resolved.0)?;
         requested = Some(resolved);
         Ok(())
     })?;

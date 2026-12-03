@@ -507,6 +507,7 @@ fn constraints(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let scope = book.read_scope(who, &cap)??;
         let (known_at, _) = known_at_read_flag(args, book, out, &cap)?;
         let at = scope.admit_whole_book(known_at)??;
+        crate::cli::reject_future_whole_book_prefix(book, known_at)?;
         resolved = Some((known_at, at));
         Ok(())
     })?;
@@ -576,6 +577,7 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let scope = book.read_scope(who, &cap)??;
         let (known_at, _) = known_at_read_flag(args, book, out, &cap)?;
         let at = scope.admit_whole_book(known_at)??;
+        crate::cli::reject_future_whole_book_prefix(book, known_at)?;
         resolved = Some((known_at, at));
         Ok(())
     })?;
@@ -735,6 +737,7 @@ pub(crate) fn tb(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let scope = book.read_scope(who, &cap)??;
         let resolved = known_at_read_flag(args, book, out, &cap)?;
         scope.admit_whole_book(if certify { None } else { resolved.0 })??;
+        crate::cli::reject_future_whole_book_prefix(book, resolved.0)?;
         requested = Some(resolved);
         Ok(())
     })?;

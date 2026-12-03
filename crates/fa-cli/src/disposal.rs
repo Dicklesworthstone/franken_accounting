@@ -308,6 +308,7 @@ fn policy_show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let scope = book.read_scope(capability.holder(), &capability)??;
         let (requested, _) = known_at_read_flag(args, book, out, &capability)?;
         scope.admit_whole_book(requested)??;
+        book.prepare_report_history(capability.holder(), &capability, requested)??;
         requested_at = requested;
         Ok(())
     })?;

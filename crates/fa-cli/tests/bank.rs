@@ -4719,6 +4719,124 @@ fn warehouse_export_runs_the_hosts_fwc_and_verifies_its_receipt() {
         "{}",
         fd_out.render()
     );
+
+    // Forging `report_digest` inside canonical bytes (even with recomputed
+    // `canonical_hex` and `control_record_oid`) must fail verification (exit 8)
+    // on both `--report` receipts and `--period` journal-stream receipts.
+    let forge_report_digest = |receipt_toml: &str| -> String {
+        let mut orig_report_hex = String::new();
+        let mut orig_control_hex = String::new();
+        let mut orig_canon_hex = String::new();
+        for line in receipt_toml.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                let val = v.trim().trim_matches('"');
+                match k.trim() {
+                    "report_digest" => orig_report_hex = val.to_string(),
+                    "control_record_oid" => orig_control_hex = val.to_string(),
+                    "canonical_hex" => orig_canon_hex = val.to_string(),
+                    _ => {}
+                }
+            }
+        }
+        let canon_bytes: Vec<u8> = (0..orig_canon_hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&orig_canon_hex[i..i + 2], 16).unwrap())
+            .collect();
+        let mut forged =
+            fa_formats::fwc::WarehouseExportReceipt::decode_canonical(&canon_bytes).unwrap();
+        forged.report_digest[0] ^= 0xff;
+        let new_canon = forged.canonical_bytes().unwrap();
+        let new_control = forged.control_record_digest().unwrap();
+        let to_hex =
+            |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+        receipt_toml
+            .replacen(
+                &format!("report_digest = \"{orig_report_hex}\""),
+                &format!("report_digest = \"{}\"", to_hex(&forged.report_digest)),
+                1,
+            )
+            .replacen(
+                &format!("control_record_oid = \"{orig_control_hex}\""),
+                &format!("control_record_oid = \"{}\"", to_hex(&new_control.0)),
+                1,
+            )
+            .replacen(
+                &format!("canonical_hex = \"{orig_canon_hex}\""),
+                &format!("canonical_hex = \"{}\"", to_hex(&new_canon)),
+                1,
+            )
+    };
+    let forged_report_path = f.dir.join("warehouse-receipt-forged-report-digest.toml");
+    std::fs::write(&forged_report_path, forge_report_digest(&orig_receipt)).unwrap();
+    let (fr_code, fr_out) = run_wh(
+        &bin,
+        &[
+            "verify",
+            "export",
+            "warehouse",
+            forged_report_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(fr_code, 8, "{}", fr_out.render());
+    assert!(
+        text(data(&fr_out), "message").contains("report_digest"),
+        "{}",
+        fr_out.render()
+    );
+
+    let period_bin = f.dir.join("wh-period");
+    std::fs::create_dir(&period_bin).unwrap();
+    fake(
+        &period_bin,
+        &format!(
+            "#!/bin/sh\nprintf '{{\"robot_schema_version\":\"fwc.robot.v1\",\"connector\":\"snowflake\",\"receipt_hash\":\"{receipt_hash}\"}}\\n'\n"
+        ),
+    );
+    let period_receipt_path = f.dir.join("warehouse-period-receipt.toml");
+    let (p_code, p_exported) = run_wh(
+        &period_bin,
+        &[
+            "export",
+            "warehouse",
+            "--connector",
+            "snowflake",
+            "--destination",
+            "analytics.gl.period",
+            "--period",
+            "FY2026-P03",
+            "--out",
+            period_receipt_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(p_code, 0, "{}", p_exported.render());
+    let (pv_code, pv_out) = run_wh(
+        &period_bin,
+        &[
+            "verify",
+            "export",
+            "warehouse",
+            period_receipt_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(pv_code, 0, "{}", pv_out.render());
+    let period_toml = std::fs::read_to_string(&period_receipt_path).unwrap();
+    let forged_period_path = f.dir.join("warehouse-period-forged-report-digest.toml");
+    std::fs::write(&forged_period_path, forge_report_digest(&period_toml)).unwrap();
+    let (fp_code, fp_out) = run_wh(
+        &period_bin,
+        &[
+            "verify",
+            "export",
+            "warehouse",
+            forged_period_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(fp_code, 8, "{}", fp_out.render());
+    assert!(
+        text(data(&fp_out), "message").contains("report_digest"),
+        "{}",
+        fp_out.render()
+    );
     let digest = text(data(&recorded), "certificate");
     let kiting_bin = f.dir.join("wh-kiting");
     std::fs::create_dir(&kiting_bin).unwrap();

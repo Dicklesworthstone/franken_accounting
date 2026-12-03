@@ -215,6 +215,21 @@ fn admit_book(book: &Book, who: VId, cap: &Capability) -> Result<(), Fail> {
     Ok(())
 }
 
+fn reject_future_review_cutoff(book: &Book, at: Option<CommitSeq>) -> Result<(), Fail> {
+    if let Some(seq) = at
+        && seq > book.head()?
+    {
+        return Err(Fail::Refusal(fa_journal::Refusal::new(
+            fa_journal::refusal::code::STRUCTURE,
+            fa_journal::exit::USAGE,
+            "review selector must lie between finding publication and the current frontier",
+            "plan §11.8; registries/finding_storage.toml [review]",
+            "supply a nonempty explanation, the exact previous review, and sorted retained evidence for a dismissal",
+        )));
+    }
+    Ok(())
+}
+
 /// Mirror `fa::findings::review::authorize_reviewer` before `open_admitted`
 /// stamps the book coordinate, records an `AccessEvent`, or reads `--file`.
 fn admit_reviewer(book: &Book, who: VId, cap: &Capability) -> Result<(), Fail> {
@@ -297,29 +312,47 @@ fn runs(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let who = ctx.principal(args);
     let cap = capability(ctx, args, &["read"])?;
-    let mut book = ctx
-        .books
-        .open_admitted(args, |book| admit_book(book, who, &cap))?;
-    // Neither a historical selector nor a public continuation revives expired
-    // authority. Decode these only after native current-policy admission.
-    let mut request = FindingRunPageRequest {
-        known_at: cutoff(args)?,
-        ..Default::default()
-    };
-    if let Some(value) = args.flag("--page-size") {
-        request.limit = value
-            .parse::<usize>()
-            .ok()
-            .filter(|limit| (1..=MAX_FINDING_RUN_PAGE).contains(limit))
-            .ok_or_else(|| usage("--page-size needs an integer in 1..32", RUNS_EXAMPLE))?;
-    }
-    request.after = args
-        .flag("--cursor")
-        .map(|text| -> Result<_, Fail> {
-            let bytes = fixed_hex::<RUN_CURSOR_BYTES>(text, "--cursor")?;
-            Ok(FindingRunCursor::decode(&bytes)?)
-        })
-        .transpose()?;
+    let mut admitted_request = None;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        admit_book(book, who, &cap)?;
+        // Neither a historical selector nor a public continuation revives expired
+        // authority. Decode these only after native current-policy admission,
+        // and refuse a future cutoff before a bound AccessEvent advances HEAD.
+        let mut request = FindingRunPageRequest {
+            known_at: cutoff(args)?,
+            ..Default::default()
+        };
+        if let Some(value) = args.flag("--page-size") {
+            request.limit = value
+                .parse::<usize>()
+                .ok()
+                .filter(|limit| (1..=MAX_FINDING_RUN_PAGE).contains(limit))
+                .ok_or_else(|| usage("--page-size needs an integer in 1..32", RUNS_EXAMPLE))?;
+        }
+        request.after = args
+            .flag("--cursor")
+            .map(|text| -> Result<_, Fail> {
+                let bytes = fixed_hex::<RUN_CURSOR_BYTES>(text, "--cursor")?;
+                Ok(FindingRunCursor::decode(&bytes)?)
+            })
+            .transpose()?;
+        let selected = request
+            .after
+            .as_ref()
+            .map(FindingRunCursor::known_at)
+            .or(request.known_at);
+        if let Some(at) = selected
+            && at > book.head()?
+        {
+            return Err(invalid(
+                "finding inventory cutoff exceeds the native frontier",
+            ));
+        }
+        admitted_request = Some(request);
+        Ok(())
+    })?;
+    let request =
+        admitted_request.ok_or_else(|| Fail::Internal("finding runs request is missing".into()))?;
     let page = book.finding_runs(who, &cap, &request)??;
     let next_cursor = page
         .next_cursor
@@ -395,7 +428,7 @@ fn runs(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     } else {
         human.push_str("\nEnd of this recorded-run inventory. Review decisions are available with fa finding list --certificate C:<digest>.");
     }
-    ctx.out.known_at(page.known_at);
+    ctx.out.at_prefix(&book, page.known_at);
     ctx.out.event("finding_runs", fields, &human);
     Ok(())
 }
@@ -491,10 +524,14 @@ fn record(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
     }
-    let mut book = ctx.books.open_admitted(args, |book| {
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         fa_policy::admit_direct_write(&cap)
             .map_err(|d| Fail::Refusal(fa_journal::policy::refusal(&d)))?;
-        admit_book(book, who, &cap)
+        admit_book(book, who, &cap)?;
+        if source.is_none() && at.is_some() {
+            book.prepare_report_history(who, &cap, at)??;
+        }
+        Ok(())
     })?;
     let before = book.head()?;
     let digest = if let Some(digest) = source {
@@ -697,9 +734,10 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let at = cutoff(args)?;
     let who = ctx.principal(args);
     let cap = capability(ctx, args, &["read"])?;
-    let mut book = ctx
-        .books
-        .open_admitted(args, |book| admit_book(book, who, &cap))?;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        admit_book(book, who, &cap)?;
+        reject_future_review_cutoff(book, at)
+    })?;
     let history = book.finding_run_review_history(who, &cap, &digest, at)??;
     let fields = vec![
         ("certificate", s(hex(&digest))),
@@ -742,7 +780,7 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             item.finding.finding.narrative
         ));
     }
-    ctx.out.known_at(history.known_at);
+    ctx.out.at_prefix(&book, history.known_at);
     ctx.out
         .event_with_certificate("finding_list", fields, &human, Some(&hex(&digest)));
     Ok(())
@@ -756,9 +794,10 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let at = cutoff(args)?;
     let who = ctx.principal(args);
     let cap = capability(ctx, args, &["read"])?;
-    let mut book = ctx
-        .books
-        .open_admitted(args, |book| admit_book(book, who, &cap))?;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        admit_book(book, who, &cap)?;
+        reject_future_review_cutoff(book, at)
+    })?;
     let history = book.finding_review_history(who, &cap, selected, at)??;
     let fields = vec![
         ("certificate", s(hex(&history.finding.certificate_digest))),
@@ -787,7 +826,7 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             decision.request.note
         ));
     }
-    ctx.out.known_at(history.known_at);
+    ctx.out.at_prefix(&book, history.known_at);
     ctx.out.event_with_certificate(
         "finding_shown",
         fields,
@@ -1204,9 +1243,13 @@ fn export(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let who = ctx.principal(args);
     let cap = capability(ctx, args, &["read", "produce"])?;
-    let mut book = ctx
-        .books
-        .open_admitted(args, |book| admit_book(book, who, &cap))?;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        admit_book(book, who, &cap)?;
+        if reviews {
+            reject_future_review_cutoff(book, at)?;
+        }
+        Ok(())
+    })?;
     let (id, package_digest, original, review_at, bytes) = if reviews {
         let paper = book.finding_review_workpaper(who, &cap, &digest, at)??;
         let original = paper.observation_workpaper().clone();
@@ -1282,7 +1325,8 @@ fn export(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if let Some(path) = output {
         write_new_output_file(&ctx.files, path, &bytes, "finding workpaper", "--out")?;
     }
-    ctx.out.known_at(review_at.unwrap_or(source.known_at()));
+    ctx.out
+        .at_prefix(&book, review_at.unwrap_or(source.known_at()));
     let human = if let Some(path) = output {
         format!("{id}: {} bytes written to {path}", bytes.len())
     } else if format == "canonical" {

@@ -13957,6 +13957,54 @@ pub(crate) fn known_at_read_flag(
     known_at_flag(args, book, out)
 }
 
+/// Refuse an explicit `known_at` beyond the pre-`AccessEvent` book head,
+/// matching `fa::subledger::admitted_at`'s `STRUCTURE` refusal (`exit 2`).
+/// Call only after capability admission so an unauthorized caller never
+/// observes `book.head()`.
+pub(crate) fn reject_future_whole_book_prefix(
+    book: &Book,
+    known_at: Option<CommitSeq>,
+) -> Result<(), Fail> {
+    if let Some(seq) = known_at {
+        let head = book.head()?;
+        if seq > head {
+            return Err(Fail::Refusal(fa_journal::Refusal::new(
+                fa_journal::refusal::code::STRUCTURE,
+                fa_journal::exit::USAGE,
+                format!("known-at {} is beyond the book head {}", seq.0, head.0),
+                "plan §7.5 (recorded/effective report coordinates)",
+                "select a retained known-at frontier at or before the book head",
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse an explicit `known_at` beyond the pre-`AccessEvent` book head for
+/// functional-currency reports and register verification, matching
+/// `prepare_functional_report`'s `STATEMENT_INVALID` refusal (`exit 3`).
+pub(crate) fn reject_future_functional_prefix(
+    book: &Book,
+    known_at: Option<CommitSeq>,
+) -> Result<(), Fail> {
+    if let Some(seq) = known_at {
+        let head = book.head()?;
+        if seq > head {
+            return Err(Fail::Refusal(fa_journal::Refusal::new(
+                fa::statements::STATEMENT_INVALID,
+                fa_journal::exit::REFUSAL,
+                format!(
+                    "functional report known-at {} is beyond book head {}",
+                    seq.0, head.0
+                ),
+                "plan §12.1 / FA-INV-04 mapping-partition (exact statement over the journal)",
+                "select balance-sheet or income-statement with an existing period; correct the named mapping or input and recompute from the journal without adding a balancing entry",
+            )));
+        }
+    }
+    Ok(())
+}
+
 const TB_VIEW_EXAMPLE: &str = "fa tb --period FY2026-P03 --as-originally-reported | --as-issued-to <audience> | --as-reported-in C:<oid>";
 
 pub(crate) fn selected_periods(args: &Args, book: &Book) -> Result<Vec<String>, Fail> {
@@ -25039,6 +25087,7 @@ fn verify_functional_registers_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(),
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         let (selected, _) = known_at_read_flag(args, book, out, &capability)?;
         let at = scope.admit_whole_book(selected)??;
+        reject_future_functional_prefix(book, selected)?;
         resolved = Some((selected, at));
         Ok(())
     })?;
@@ -28392,7 +28441,9 @@ fn event_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let book = ctx.books.open_admitted_unstamped(args, |book| {
                 let scope = book.read_scope(who, &capability)??;
                 let (known_at, _) = known_at_read_flag(args, book, &ctx.out, &capability)?;
-                admitted_seq = Some(scope.admit_whole_book(known_at)??);
+                let seq = scope.admit_whole_book(known_at)??;
+                reject_future_whole_book_prefix(book, known_at)?;
+                admitted_seq = Some(seq);
                 Ok(())
             })?;
             let seq = admitted_seq
@@ -28432,7 +28483,9 @@ fn event_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let book = ctx.books.open_admitted_unstamped(args, |book| {
                 let scope = book.read_scope(who, &capability)??;
                 let (known_at, _) = known_at_read_flag(args, book, &ctx.out, &capability)?;
-                admitted_seq = Some(scope.admit_whole_book(known_at)??);
+                let seq = scope.admit_whole_book(known_at)??;
+                reject_future_whole_book_prefix(book, known_at)?;
+                admitted_seq = Some(seq);
                 Ok(())
             })?;
             let seq = admitted_seq
