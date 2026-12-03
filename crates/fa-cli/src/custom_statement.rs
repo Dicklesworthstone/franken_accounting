@@ -467,7 +467,7 @@ fn report(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let who = ctx.principal(args);
     let mut parsed_known_at = None;
     let out = &ctx.out;
-    let mut book = ctx.books.open_admitted(args, |book| {
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         if certify {
             fa_policy::admit_direct_write(&cap)
                 .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
@@ -508,7 +508,7 @@ fn report(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     })?;
     let mut known_at = parsed_known_at;
     if let Some(seq) = known_at {
-        ctx.out.known_at(seq);
+        ctx.out.at_prefix(&book, seq);
     }
     // Issuance views select the complete saved question, not just its
     // frontier. A later layout can already have been active at that same
@@ -540,7 +540,7 @@ fn report(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         crate::cli::prepare_native_certificate_history(&mut book, &cap, known_at)?;
     }
     let at = known_at.unwrap_or(book.head()?);
-    ctx.out.known_at(at);
+    ctx.out.at_prefix(&book, at);
     book.read_scope(who, &cap)??.admit_whole_book(Some(at))??;
     let selection = if let Some(source) = &source {
         let fa::ReportSelection::CustomStatement(selection) = &source.selection else {
@@ -567,7 +567,7 @@ fn report(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         active_selection(&book, who, &cap, args, at, rounding_spec)?
     };
     let functional = selection.functional;
-    ctx.out.known_at(at);
+    ctx.out.at_prefix(&book, at);
     ctx.out.effective(format!("period:{period}"));
     let (report, certificate) = if let Some(source) = source {
         let bytes = source

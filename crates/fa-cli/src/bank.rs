@@ -542,14 +542,14 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     // metadata or time evidence.
     let mut known_at = None;
     let out = &ctx.out;
-    let mut book = ctx.books.open_admitted(args, |book| {
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         book.read_scope(capability.holder(), &capability)??;
         known_at = Some(known_at_read_flag(args, book, out, &capability)?.0);
         Ok(())
     })?;
     let known_at = known_at.flatten();
     if let Some(seq) = known_at {
-        ctx.out.known_at(seq);
+        ctx.out.at_prefix(&book, seq);
     }
     let report = book.match_bank_statement(
         &capability,
@@ -898,7 +898,7 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "narrow --date-window or request a smaller statement from the bank",
         ));
     }
-    ctx.out.known_at(report.known_at);
+    ctx.out.at_prefix(&book, report.known_at);
     ctx.out.effective(format!(
         "through:{}",
         report.manifest.statement_date.render()
@@ -1092,14 +1092,14 @@ fn confirmation_status(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     admit(&capability, false)?;
     let mut known_at = None;
     let out = &ctx.out;
-    let mut book = ctx.books.open_admitted(args, |book| {
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         book.read_scope(capability.holder(), &capability)??;
         known_at = Some(known_at_read_flag(args, book, out, &capability)?.0);
         Ok(())
     })?;
     let known_at = known_at.flatten();
     if let Some(seq) = known_at {
-        ctx.out.known_at(seq);
+        ctx.out.at_prefix(&book, seq);
     }
     let status = book.bank_confirmation_status(
         &capability,
@@ -1181,7 +1181,7 @@ fn confirmation_status(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "select a smaller retained statement",
         ));
     }
-    ctx.out.known_at(status.known_at);
+    ctx.out.at_prefix(&book, status.known_at);
     ctx.out.event("bank_confirmation_status", fields, &format!(
         "{confirmed} of {line_count} bank lines have recorded confirmations at {}; {} have never been confirmed; {} immutable statement closes, {drifted} with cash or match drift; reconciliation cutoff {}",
         status.known_at.0, line_count - confirmed, reconciliation.reconciliations.len(),

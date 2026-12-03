@@ -1282,3 +1282,117 @@ fn export_and_verify_export_commit_access_before_observation_and_preserve_time_e
         failed_verify.render()
     );
 }
+
+#[test]
+fn instant_reads_preserve_time_evidence_and_refuse_future_prefix_on_asset_subledger_and_sample() {
+    use asupersync::Budget;
+    use asupersync::runtime::RuntimeBuilder;
+
+    const LOWER_NS: u64 = 1_773_576_000_000_000_000;
+    const UPPER_NS: u64 = 1_773_576_010_000_000_000;
+    const INSTANT: &str = "2026-03-15T12:00:05Z";
+
+    let f = Fixture::new();
+    let book_dir = f.dir.join("book");
+    let (lower_seq, upper_seq) = {
+        let keys = fa::BookKeys::load(&book_dir.join("book.keys")).unwrap();
+        let mut book = fa::Book::open_dir(&book_dir, keys, fa::Entropy::deterministic(88)).unwrap();
+        let runtime = RuntimeBuilder::new().build().unwrap();
+        let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+        let witness =
+            fa::Capability::embedded(fa_model::principal_vid("batch2b-witness"), &["witness"])
+                .unwrap();
+        let lower = runtime
+            .block_on(book.record_tick(&cx, LOWER_NS, true, &witness))
+            .unwrap()
+            .unwrap();
+        let upper = runtime
+            .block_on(book.record_tick(&cx, UPPER_NS, true, &witness))
+            .unwrap()
+            .unwrap();
+        (
+            i128::from(lower.recorded_at.0),
+            i128::from(upper.recorded_at.0),
+        )
+    };
+
+    let (reader, _) = f.issue("batch2b-reader", &["read"]);
+
+    let commands: &[(&str, Vec<&str>)] = &[
+        ("schedule asset list", vec!["schedule", "asset", "list"]),
+        (
+            "schedule asset register",
+            vec!["schedule", "asset", "register"],
+        ),
+        ("subledger list", vec!["subledger", "list"]),
+        (
+            "sample uniform",
+            vec![
+                "sample",
+                "uniform",
+                "--account",
+                "1000",
+                "--size",
+                "1",
+                "--seed",
+                "1",
+            ],
+        ),
+    ];
+
+    // 1. Instant --as-known-at preserves `coordinate.time_evidence` across all four commands.
+    for (label, base) in commands {
+        let mut args = base.clone();
+        args.extend(["--as-known-at", INSTANT]);
+        let res = f.ok(&args);
+        let coord = res.get("coordinate").unwrap();
+        assert_eq!(
+            number(coord, "known_at"),
+            lower_seq,
+            "{label}: {}",
+            res.render()
+        );
+        let time = coord.get("time_evidence").unwrap();
+        assert_eq!(
+            time.get("lower").and_then(|t| t.get("recorded_at")),
+            Some(&Json::Int(lower_seq)),
+            "{label}: {}",
+            res.render()
+        );
+        assert_eq!(
+            time.get("upper").and_then(|t| t.get("recorded_at")),
+            Some(&Json::Int(upper_seq)),
+            "{label}: {}",
+            res.render()
+        );
+    }
+
+    // 2. Explicit head + 1 under an unrestricted bound token refuses exit 2
+    //    with null coordinate/book and zero AccessEvents.
+    for (label, base) in commands {
+        let before = f.head();
+        let future = (before + 1).to_string();
+        let mut args = vec!["--token", &reader];
+        args.extend(base.iter().copied());
+        args.extend(["--as-known-at", &future]);
+        let (exit, refused) = f.run(&args);
+        assert_eq!(exit, 2, "{label}: {}", refused.render());
+        assert_eq!(
+            refused.get("coordinate"),
+            Some(&Json::Null),
+            "{label}: {}",
+            refused.render()
+        );
+        assert_eq!(
+            refused.get("book"),
+            Some(&Json::Null),
+            "{label}: {}",
+            refused.render()
+        );
+        assert_eq!(
+            f.head(),
+            before,
+            "{label} must not log AccessEvent on future seq"
+        );
+    }
+}

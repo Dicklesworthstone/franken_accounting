@@ -57,7 +57,7 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
     )?;
     let mut known_at = None;
     let out = &ctx.out;
-    let mut book = ctx.books.open_admitted(args, |book| {
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         if certify {
             fa_policy::admit_direct_write(&capability)
                 .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
@@ -87,7 +87,7 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
     })?;
     let known_at = known_at.flatten();
     if let Some(seq) = known_at {
-        ctx.out.known_at(seq);
+        ctx.out.at_prefix(&book, seq);
     }
     let (group, functional_unit, certificate) = if certify {
         let certified = if functional {
@@ -183,7 +183,7 @@ fn render_consolidation_basis(
     certificate: Option<&str>,
     functional_unit: Option<UnitId>,
 ) -> Result<(), Fail> {
-    out.known_at(group.known_at);
+    out.at_prefix(book, group.known_at);
     let units = &book.context().units;
     let money =
         |unit: u32, mantissa: i128| render_amount(Amount::new(UnitId(unit), mantissa), units);
@@ -1007,7 +1007,7 @@ fn recon_book_to_book(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut parent_mode = None;
     let mut known_at = None;
     let out = &ctx.out;
-    let mut book = ctx.books.open_admitted(args, |book| {
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         admit_whole_book_read(
             book,
             &capability,
@@ -1080,7 +1080,7 @@ fn recon_book_to_book(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .ok_or_else(|| Fail::Internal("parent source mode missing after admission".into()))?;
     let known_at = known_at.flatten();
     if let Some(seq) = known_at {
-        ctx.out.known_at(seq);
+        ctx.out.at_prefix(&book, seq);
     }
     book.prepare_report_history(capability.holder(), &capability, known_at)??;
     let source = match parent_mode {
@@ -1224,7 +1224,7 @@ fn recon_book_to_book(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 
     let bridge = &recon.bridge;
     ctx.out
-        .known_at(fgdb_types::CommitSeq(bridge.layered_known_at));
+        .at_prefix(&book, fgdb_types::CommitSeq(bridge.layered_known_at));
     let units = &book.context().units;
     let money =
         |unit: u32, mantissa: i128| render_amount(Amount::new(UnitId(unit), mantissa), units);
