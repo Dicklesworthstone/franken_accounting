@@ -2408,12 +2408,12 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
-    pub(crate) async fn verify_close_run_checkpoints_at(
+    pub(crate) async fn verify_close_run_checkpoints(
         &mut self,
         cx: &PurposeContexts,
         name: &str,
         capability: &fa_journal::Capability,
-        at: CommitSeq,
+        replay_at: Option<CommitSeq>,
     ) -> Outcome<()> {
         if let Err(refusal) = self.admit_close_run_bank_sources(cx, name, None, None, capability)? {
             return Ok(Err(refusal));
@@ -2423,7 +2423,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         }
         self.query(cx, |db, book| {
             Ok(fa_journal::close_run::verify_close_run_checkpoints(
-                db, cx, book, name, capability, at,
+                db, cx, book, name, capability, replay_at,
             )?)
         })
     }

@@ -920,6 +920,13 @@ impl CloseRunRehearsalCertificate {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RehearsalPurpose {
+    Preview,
+    CheckFreshness,
+    Replay,
+}
+
 fn check_combined_batch(
     task: &CloseTaskBody,
     certificate: &DraftDiffCertificate,
@@ -1050,7 +1057,7 @@ impl Book {
         view: &CloseRunView,
         trunk: &TrialBalance,
         reviews: &[(DraftDiffCertificate, DraftDiff)],
-        checking_freshness: bool,
+        purpose: RehearsalPurpose,
         selections: &[StatementSelection],
     ) -> Outcome<CloseRunRehearsal> {
         let source_at = trunk.known_at;
@@ -1063,8 +1070,9 @@ impl Book {
                 "the close graph did not exist at the selected source prefix",
             )));
         }
+        let replay_at = (purpose == RehearsalPurpose::Replay).then_some(source_at);
         if let Err(refusal) =
-            self.verify_close_run_checkpoints_at(&view.body.name, capability, source_at)?
+            self.verify_close_run_checkpoints(&view.body.name, capability, replay_at)?
         {
             return Ok(Err(refusal));
         }
@@ -1366,7 +1374,7 @@ impl Book {
                         expected,
                         &rehearsal,
                         rehearsal_at,
-                        checking_freshness,
+                        purpose == RehearsalPurpose::CheckFreshness,
                     ) {
                         return Ok(Err(refusal));
                     }
@@ -1451,7 +1459,7 @@ impl Book {
         capability: &Capability,
         name: &str,
     ) -> Outcome<CloseRunRehearsal> {
-        self.close_run_rehearsal_at_head(principal, capability, name, false, &[])
+        self.close_run_rehearsal_at_head(principal, capability, name, &[])
     }
 
     /// Include native financial statements over the captured trunk and the
@@ -1464,7 +1472,7 @@ impl Book {
         name: &str,
         selections: Vec<StatementSelection>,
     ) -> Outcome<CloseRunRehearsal> {
-        self.close_run_rehearsal_at_head(principal, capability, name, false, &selections)
+        self.close_run_rehearsal_at_head(principal, capability, name, &selections)
     }
 
     fn close_run_rehearsal_at_head(
@@ -1472,14 +1480,13 @@ impl Book {
         principal: VId,
         capability: &Capability,
         name: &str,
-        checking_freshness: bool,
         selections: &[StatementSelection],
     ) -> Outcome<CloseRunRehearsal> {
         self.close_run_rehearsal_at_head_with_reviews(
             principal,
             capability,
             name,
-            checking_freshness,
+            RehearsalPurpose::Preview,
             selections,
             None,
         )
@@ -1490,7 +1497,7 @@ impl Book {
         principal: VId,
         capability: &Capability,
         name: &str,
-        checking_freshness: bool,
+        purpose: RehearsalPurpose,
         selections: &[StatementSelection],
         preverified_reviews: Option<(&CloseRunBody, &[(DraftDiffCertificate, DraftDiff)])>,
     ) -> Outcome<CloseRunRehearsal> {
@@ -1517,13 +1524,7 @@ impl Book {
         let trunk = self
             .trial_balance_at_internal(std::slice::from_ref(&view.body.period), Some(known_at))?;
         self.rehearse_close_view(
-            principal,
-            capability,
-            &view,
-            &trunk,
-            reviews,
-            checking_freshness,
-            selections,
+            principal, capability, &view, &trunk, reviews, purpose, selections,
         )
     }
 
@@ -1577,7 +1578,7 @@ impl Book {
             &view,
             &trunk,
             &reviews,
-            false,
+            RehearsalPurpose::Preview,
             &selections,
         )? {
             Ok(report) => report,
@@ -1701,7 +1702,7 @@ impl Book {
             &view,
             &trunk,
             &reviews,
-            false,
+            RehearsalPurpose::Replay,
             &selections,
         )? {
             Ok(report) => report,
@@ -1807,7 +1808,7 @@ impl Book {
             principal,
             capability,
             certificate.name(),
-            true,
+            RehearsalPurpose::CheckFreshness,
             &selections,
             replayed_reviews.map(|reviews| (&certificate.body, reviews)),
         )? {

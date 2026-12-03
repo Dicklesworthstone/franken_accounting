@@ -2326,15 +2326,15 @@ impl Book {
         ))
     }
 
-    pub(crate) fn verify_close_run_checkpoints_at(
+    pub(crate) fn verify_close_run_checkpoints(
         &mut self,
         name: &str,
         capability: &fa_journal::Capability,
-        at: CommitSeq,
+        replay_at: Option<CommitSeq>,
     ) -> Outcome<()> {
         let purposes = self.purposes();
         with_store!(&mut self.store, core => self.runtime.block_on(
-            core.verify_close_run_checkpoints_at(&purposes, name, capability, at)))
+            core.verify_close_run_checkpoints(&purposes, name, capability, replay_at)))
     }
 
     /// Authenticate an issued statement, fully replay its retained report and

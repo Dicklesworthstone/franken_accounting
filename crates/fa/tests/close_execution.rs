@@ -66,6 +66,14 @@ impl Fixture {
     }
 
     fn at(seed: u8, directory: Option<&Path>) -> Self {
+        Self::with_time_zone(seed, directory, None)
+    }
+
+    fn with_time_zone(
+        seed: u8,
+        directory: Option<&Path>,
+        time_zone_policy: Option<fa_journal::TimeZonePolicy>,
+    ) -> Self {
         let usd = UnitRegistry::embedded().unwrap().lookup("USD").unwrap();
         let book_id = Id128([seed; 16]);
         let spec = BookSpec {
@@ -73,7 +81,7 @@ impl Fixture {
             name: "Resumable close".into(),
             base_unit: usd,
             calendar: FiscalCalendar::monthly("close-execution", 1, 1).unwrap(),
-            time_zone_policy: None,
+            time_zone_policy,
             entities: Vec::new(),
             opening_date: None,
         };

@@ -297,7 +297,7 @@ fn match_correction_preserves_receipt_but_blocks_even_a_prepared_terminal_plan()
             &h.book,
             "bank-close",
             &closer(),
-            after_correction,
+            Some(after_correction),
         )
         .unwrap()
         .unwrap_err()

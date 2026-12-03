@@ -12,7 +12,13 @@ use fa_journal::issuance::IssuanceRecord;
 use fa_journal::refusal::code;
 use fa_journal::{IssuedTo, PostRequest};
 
-fn post(f: &mut Fixture, key: &[u8], debit: &str, credit: &str, amount: i128) {
+fn source_proposal(
+    f: &mut Fixture,
+    key: &[u8],
+    debit: &str,
+    credit: &str,
+    amount: i128,
+) -> EntryPayload {
     let book_id = f.book.context().book_id;
     let legs = vec![
         LegPayload::simple(
@@ -26,7 +32,7 @@ fn post(f: &mut Fixture, key: &[u8], debit: &str, credit: &str, amount: i128) {
             Amount::new(f.usd, amount),
         ),
     ];
-    let proposal = EntryPayload {
+    EntryPayload {
         schema_minor: 0,
         book_id,
         branch_id: Id128::TRUNK,
@@ -55,7 +61,11 @@ fn post(f: &mut Fixture, key: &[u8], debit: &str, credit: &str, amount: i128) {
         external_ids: Vec::new(),
         extensions: Vec::new(),
         tags: Vec::new(),
-    };
+    }
+}
+
+fn post(f: &mut Fixture, key: &[u8], debit: &str, credit: &str, amount: i128) {
+    let proposal = source_proposal(f, key, debit, credit, amount);
     f.book
         .post(PostRequest {
             proposal,
@@ -794,6 +804,86 @@ fn issued_statement_close_stays_current_after_approver_key_rotation() {
     let rehearsal = f
         .book
         .close_run_rehearsal(CLOSER, &closer(), "approver-key-rotation")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        &rehearsal.tasks[0].outcome,
+        CloseTaskRehearsalOutcome::CurrentStatementIssuance {
+            issuance: vid,
+            source_digest,
+            ..
+        } if *vid == issuance.vid && source_digest == original.source_digest()
+    ));
+    assert_eq!(f.book.head().unwrap(), opened_at);
+}
+
+#[test]
+fn unposted_recurring_lifecycle_keeps_an_issued_close_statement_current() {
+    let mut f = Fixture::with_time_zone(239, None, Some(fa_journal::TimeZonePolicy::Utc));
+    post(&mut f, b"january-expense", "6000", "1000", 1_000);
+    let (issuance, _, _) = issue(&mut f);
+    let original = f
+        .book
+        .verify_statement_issuance_checkpoint(PERIOD, 1, None, &closer())
+        .unwrap()
+        .unwrap();
+    let cash = cash_net(&f.book);
+
+    let mut template = source_proposal(&mut f, b"future-rent-template", "6000", "1000", 500);
+    template.effective_date = DateDay::from_ymd(2026, 2, 15).unwrap();
+    let scheduler = cap(ADMIN, &["read", "post"]);
+    let plan = f
+        .book
+        .plan_recurring(
+            &scheduler,
+            fa::RecurringSpec {
+                name: "future-rent".into(),
+                template,
+                every_months: 1,
+                month_end: fa_time::MonthEndPolicy::ClampToMonthEnd,
+                end: Some(DateDay::from_ymd(2026, 3, 15).unwrap()),
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let approval = f
+        .book
+        .approve(cap(CLOSER, &["approve"]), plan.proposal_digest().unwrap())
+        .unwrap()
+        .unwrap()
+        .approval();
+    let created = f
+        .book
+        .create_recurring(&scheduler, plan, vec![approval])
+        .unwrap()
+        .unwrap();
+    let cancelled = f
+        .book
+        .cancel_recurring(&scheduler, "future-rent", "Future lease no longer needed")
+        .unwrap()
+        .unwrap();
+    assert_eq!(created.schedule, cancelled.schedule);
+    assert!(created.recorded_at < cancelled.recorded_at);
+    for (selector, expected) in [
+        (Some(created.recorded_at), created.recorded_at),
+        (None, cancelled.recorded_at),
+    ] {
+        let checkpoint = f
+            .book
+            .verify_statement_issuance_checkpoint(PERIOD, 1, selector, &closer())
+            .unwrap()
+            .unwrap();
+        assert_eq!(checkpoint.known_at(), expected);
+        assert_eq!(checkpoint.issuance(), &issuance);
+        assert_eq!(checkpoint.source_digest(), original.source_digest());
+    }
+    assert_eq!(cash_net(&f.book), cash);
+
+    f.start("future-rent-cancelled", tasks(false));
+    let opened_at = f.book.head().unwrap();
+    let rehearsal = f
+        .book
+        .close_run_rehearsal(CLOSER, &closer(), "future-rent-cancelled")
         .unwrap()
         .unwrap();
     assert!(matches!(

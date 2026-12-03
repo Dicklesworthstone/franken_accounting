@@ -326,6 +326,7 @@ fn source_checkpoint_at<V: Vfs + Clone>(
         {
             let entry = crate::entry_storage::decode_at(db, row, seq)?;
             if row.created_at != seq
+                || row.labels.as_slice() != [label::ENTRY]
                 || entry.proposal.book_id != book.book_id
                 || entry.proposal.branch_id != Id128::TRUNK
                 || !crate::entry_storage::mirrors_match(row, &entry)?
@@ -334,22 +335,28 @@ fn source_checkpoint_at<V: Vfs + Clone>(
                     "statement source contains an inauthentic journal entry",
                 ));
             }
-            // Capability and signing-key events govern current authority.
-            // The retained report still uses its original accounting basis.
-            let metadata_only = match entry.proposal.class {
-                EntryClass::CLOSE_CONTROL
-                | EntryClass::PERIOD_CONTROL
-                | EntryClass::ISSUANCE_CONTROL
-                | EntryClass::DRAFT_CONTROL
-                | EntryClass::SCENARIO_CONTROL
-                | EntryClass::TIME_CONTROL => true,
-                EntryClass::POLICY_CONTROL => {
-                    crate::outcome::verify_capability_recorded_at(db, row, &entry, at)?
-                        || crate::outcome::verify_principal_key_recorded_at(db, row, &entry, at)?
-                }
-                _ => false,
-            };
-            if !entry.proposal.legs.is_empty() || !metadata_only {
+            // The report folds posted effects. Recurring close tasks check
+            // schedule changes independently against their reviewed inputs.
+            let metadata_only = entry.proposal.legs.is_empty()
+                && match entry.proposal.class {
+                    EntryClass::CLOSE_CONTROL
+                    | EntryClass::PERIOD_CONTROL
+                    | EntryClass::ISSUANCE_CONTROL
+                    | EntryClass::DRAFT_CONTROL
+                    | EntryClass::SCENARIO_CONTROL
+                    | EntryClass::TIME_CONTROL => true,
+                    EntryClass::POLICY_CONTROL => {
+                        crate::outcome::verify_capability_recorded_at(db, row, &entry, at)?
+                            || crate::outcome::verify_principal_key_recorded_at(
+                                db, row, &entry, at,
+                            )?
+                    }
+                    EntryClass::SCHEDULE_CONTROL => {
+                        crate::outcome::verify_recurring_recorded_at(db, row, &entry, at)?
+                    }
+                    _ => false,
+                };
+            if !metadata_only {
                 return Ok(Err(unavailable(
                     "accounting source changed after the issued statement was certified",
                 )));

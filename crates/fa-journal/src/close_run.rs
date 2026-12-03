@@ -19,7 +19,7 @@ use fa_model::{
     report_certificate_vid,
 };
 use fa_policy::{Capability, Intent, Op};
-use fa_time::{DateDay, PeriodTransition};
+use fa_time::{DateDay, PeriodKind, PeriodTransition};
 use fgdb::{Database, VertexRow, WriteBatch, WriteMismatchPolicy, WriteTxn, WriteTxnError};
 use fgdb_delta_types::{DeltaRow, ElementId};
 use fgdb_types::context::PurposeContexts;
@@ -2119,32 +2119,78 @@ fn check_accounting_checkpoints<V: Vfs + Clone>(
     Ok(Ok(()))
 }
 
-/// Rehearsal admission for completed accounting checks whose terminal task is
-/// still pending at the selected prefix. Completed runs remain historical
-/// facts; later activity never rewrites their successful original completion.
+fn check_pending_terminal_checkpoints<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    view: &CloseRunView,
+    terminal: &CloseTaskBody,
+    capability: &Capability,
+    at: CommitSeq,
+) -> Outcome<()> {
+    let CloseTaskBodyAction::PeriodTransition { to } = terminal.action else {
+        return Err(corrupt("terminal checkpoint requires a period transition"));
+    };
+    // Close and Lock cut off ordinary postings. If the run omitted recurring
+    // work, prove its inventory is still empty through this period. A listed
+    // recurring task is checked from its original completion below, or is
+    // still available for the rehearsal to execute on scratch.
+    if matches!(
+        transition(to)?,
+        PeriodTransition::Close | PeriodTransition::Lock
+    ) && !view
+        .body
+        .tasks
+        .iter()
+        .any(|task| matches!(task.action, CloseTaskBodyAction::PostRecurring(_)))
+    {
+        let period = crate::period_creation::canonical_period_at(db, book, &view.body.period, at)?
+            .ok_or_else(|| corrupt("terminal close period is missing"))?;
+        if period.kind == PeriodKind::Normal {
+            if let Err(denial) =
+                fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None)
+            {
+                return Ok(Err(policy::refusal(&denial)));
+            }
+            if !crate::recurring::close_cutoff_is_clear(db, cx, book, &period.code, at)? {
+                return Ok(Err(crate::recurring::close_selection_changed(
+                    "unminted recurring occurrences through the cutoff require a reviewed recurring task before the terminal close",
+                )
+                .at("task", terminal.id.as_str())));
+            }
+        }
+    }
+    check_accounting_checkpoints(db, cx, book, view, at)
+}
+
+/// Verify a pending terminal task's accounting checkpoints. `None` checks
+/// current execution eligibility. An explicit prefix replays the original
+/// checkpoints for a historical rehearsal.
 pub fn verify_close_run_checkpoints<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &PurposeContexts,
     book: &BookContext,
     name: &str,
     capability: &Capability,
-    at: CommitSeq,
+    replay_at: Option<CommitSeq>,
 ) -> Outcome<()> {
     if let Err(refusal) = admit(db, book, capability, None)? {
         return Ok(Err(refusal));
     }
+    let frontier = db.frontier()?;
+    let at = replay_at.unwrap_or(frontier);
     if let Err(refusal) = admit_pending_bank_task(db, book, capability, name, None, Some(at))? {
         return Ok(Err(refusal));
     }
     let Some(view) = read_view(db, cx, book, name)? else {
         return Ok(Err(invalid("the close run does not exist")));
     };
-    if at < view.opened_at || at > db.frontier()? {
+    if at < view.opened_at || at > frontier {
         return Ok(Err(invalid(
             "close verification selects an unavailable prefix",
         )));
     }
-    let pending_terminal = view.body.tasks.iter().any(|body| {
+    let pending_terminal = view.body.tasks.iter().find(|body| {
         matches!(body.action, CloseTaskBodyAction::PeriodTransition { .. })
             && view
                 .tasks
@@ -2153,11 +2199,15 @@ pub fn verify_close_run_checkpoints<V: Vfs + Clone>(
                 .and_then(|task| task.completion.as_ref())
                 .is_none_or(|receipt| receipt.recorded_at > at)
     });
-    if pending_terminal {
+    if let Some(terminal) = pending_terminal {
         if let Err(refusal) = admit_bank_checkpoints(db, book, capability, &view.body, Some(at))? {
             return Ok(Err(refusal));
         }
-        check_accounting_checkpoints(db, cx, book, &view, at)
+        if replay_at.is_some() {
+            check_accounting_checkpoints(db, cx, book, &view, at)
+        } else {
+            check_pending_terminal_checkpoints(db, cx, book, &view, terminal, capability, at)
+        }
     } else {
         Ok(Ok(()))
     }
@@ -2297,7 +2347,9 @@ pub fn plan_close_task_transition<V: Vfs + Clone>(
     if let Err(refusal) = admit_bank_checkpoints(db, book, capability, &view.body, None)? {
         return Ok(Err(refusal));
     }
-    if let Err(refusal) = check_accounting_checkpoints(db, cx, book, &view, db.frontier()?)? {
+    if let Err(refusal) =
+        check_pending_terminal_checkpoints(db, cx, book, &view, body, capability, db.frontier()?)?
+    {
         return Ok(Err(refusal));
     }
     crate::period::plan_transition(
@@ -2438,9 +2490,15 @@ impl TaskCompletion {
             {
                 return Ok(Err(refusal));
             }
-            if let Err(refusal) =
-                check_accounting_checkpoints(db, cx, book, &self.view, db.frontier()?)?
-            {
+            if let Err(refusal) = check_pending_terminal_checkpoints(
+                db,
+                cx,
+                book,
+                &self.view,
+                body,
+                &self.capability,
+                db.frontier()?,
+            )? {
                 return Ok(Err(refusal));
             }
         }

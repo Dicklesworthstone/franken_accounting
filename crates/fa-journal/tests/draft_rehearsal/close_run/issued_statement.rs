@@ -522,7 +522,7 @@ fn statement_close_requires_review_and_retains_original_receipts_after_retention
     assert_eq!(completed.receipt.recorded_at, h.head());
     assert!(!completed.run.complete);
     assert_eq!(completed.run.reviews.len(), 1);
-    verify_close_run_checkpoints(&h.db, &h.ctx(), &h.book, RUN, &reader(), h.head())
+    verify_close_run_checkpoints(&h.db, &h.ctx(), &h.book, RUN, &reader(), Some(h.head()))
         .unwrap()
         .unwrap();
     let reviewed = plan(&h, RUN, "final", b"close-after-issued-statement").unwrap();
@@ -553,7 +553,7 @@ fn statement_close_requires_review_and_retains_original_receipts_after_retention
     let retry = statement_step(&mut h, None).unwrap().unwrap();
     assert!(retry.already_recorded);
     assert_eq!(retry.receipt, completed.receipt);
-    verify_close_run_checkpoints(&h.db, &h.ctx(), &h.book, RUN, &reader(), head)
+    verify_close_run_checkpoints(&h.db, &h.ctx(), &h.book, RUN, &reader(), Some(head))
         .unwrap()
         .unwrap();
     assert_eq!(h.head(), head);
@@ -597,7 +597,7 @@ fn zero_net_post_invalidates_statement_source_and_an_already_prepared_terminal_p
         &h.book,
         RUN,
         &reader(),
-        head,
+        Some(head),
     ));
     assert!(plan(&h, RUN, "final", b"new-plan-after-zero-net-post").is_err());
     let mut req = request(&h, closer());
