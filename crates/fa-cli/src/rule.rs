@@ -685,14 +685,15 @@ fn derive_selected(
         };
         return plan_intent_into_draft(&ctx.out, &mut book, cap, name, intent);
     }
-    let mut selected = None;
+    let mut admitted_seq = None;
     let mut book = ctx.books.open_admitted(args, |book| {
         let scope = book.read_scope(who, &cap)??;
-        let seq = scope.admit_whole_book(None)??;
-        selected = Some(book.rea_snapshot(Some(seq))?);
+        admitted_seq = Some(scope.admit_whole_book(None)??);
         Ok(())
     })?;
-    let rea = selected.ok_or_else(|| Fail::Internal("event snapshot is missing".into()))?;
+    let seq =
+        admitted_seq.ok_or_else(|| Fail::Internal("event snapshot prefix is missing".into()))?;
+    let rea = book.rea_snapshot(Some(seq))?;
     let event = find_event(&rea, book.context().book_id, target).ok_or_else(|| {
         usage(
             format!("no event `{target}` in this book at {}", rea.known_at.0),
@@ -789,14 +790,15 @@ fn derive_all(ctx: &mut Ctx<'_>, args: &Args, target: &str) -> Result<(), Fail> 
         let batch = book.prepare_rule_batch_in_draft(&cap, name, event)??;
         return plan_batch_into_draft(&ctx.out, &mut book, cap, name, batch);
     }
-    let mut selected = None;
+    let mut admitted_seq = None;
     let mut book = ctx.books.open_admitted(args, |book| {
         let scope = book.read_scope(who, &cap)??;
-        let seq = scope.admit_whole_book(None)??;
-        selected = Some(book.rea_snapshot(Some(seq))?);
+        admitted_seq = Some(scope.admit_whole_book(None)??);
         Ok(())
     })?;
-    let rea = selected.ok_or_else(|| Fail::Internal("event snapshot is missing".into()))?;
+    let seq =
+        admitted_seq.ok_or_else(|| Fail::Internal("event snapshot prefix is missing".into()))?;
+    let rea = book.rea_snapshot(Some(seq))?;
     let event = find_event(&rea, book.context().book_id, target).ok_or_else(|| {
         usage(
             format!("no event `{target}` in this book at {}", rea.known_at.0),
@@ -1099,19 +1101,20 @@ fn eval(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read"])?;
-    let mut selected = None;
+    let mut admitted_seq = None;
     let book = ctx.books.open_admitted_unstamped(args, |book| {
         let scope = book.read_scope(who, &cap)??;
         let (known_at, _) = known_at_read_flag(args, book, &ctx.out, &cap)?;
-        let seq = scope.admit_whole_book(known_at)??;
-        selected = Some(book.rea_snapshot(Some(seq))?);
+        admitted_seq = Some(scope.admit_whole_book(known_at)??);
         Ok(())
     })?;
+    let seq =
+        admitted_seq.ok_or_else(|| Fail::Internal("event snapshot prefix is missing".into()))?;
     let text = match rule_path {
         Some(path) => Some(ctx.files.read_text(path)?),
         None => None,
     };
-    let rea = selected.ok_or_else(|| Fail::Internal("event snapshot is missing".into()))?;
+    let rea = book.rea_snapshot(Some(seq))?;
     ctx.out.at_prefix(&book, rea.known_at);
     let rule = match (&text, from_journal) {
         (Some(text), _) => compile_rule(book.context(), text).map_err(Fail::Refusal)?,
@@ -1242,19 +1245,20 @@ fn backtest(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read"])?;
-    let mut selected = None;
+    let mut admitted_seq = None;
     let book = ctx.books.open_admitted_unstamped(args, |book| {
         let scope = book.read_scope(who, &cap)??;
         let (known_at, _) = known_at_read_flag(args, book, &ctx.out, &cap)?;
-        let seq = scope.admit_whole_book(known_at)??;
-        selected = Some(book.rea_snapshot(Some(seq))?);
+        admitted_seq = Some(scope.admit_whole_book(known_at)??);
         Ok(())
     })?;
+    let seq =
+        admitted_seq.ok_or_else(|| Fail::Internal("event snapshot prefix is missing".into()))?;
     let text = match rule_path {
         Some(path) => Some(ctx.files.read_text(path)?),
         None => None,
     };
-    let rea = selected.ok_or_else(|| Fail::Internal("event snapshot is missing".into()))?;
+    let rea = book.rea_snapshot(Some(seq))?;
     ctx.out.at_prefix(&book, rea.known_at);
     let held = |digest: &[u8; 32]| -> Result<CompiledRule, Fail> {
         let (_, version) = book.rule_version(digest, Some(rea.known_at), &cap)??;

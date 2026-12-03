@@ -2539,6 +2539,96 @@ fn period_plan_refuses_tamper_foreign_book_and_stale_state_after_process_reopen(
 }
 
 #[test]
+fn period_dry_run_refuses_contradictory_plan_approval_and_plan_out_flags() {
+    let f = Fixture::new();
+    let before = head(&f.book);
+    let planned = ok(
+        &f.book,
+        &[
+            "period",
+            "close",
+            "FY2026-P03",
+            "--reason",
+            "Scheduled",
+            "--dry-run",
+        ],
+    );
+    assert_eq!(text(&planned, "event"), "period_plan");
+    assert_eq!(head(&f.book), before);
+    let encoded = text(&planned, "bytes");
+
+    // Combining --dry-run with --plan must be a usage refusal (exit 2), never
+    // an internal error (exit 5) from missing --reason.
+    let (code, err_plan) = run(
+        &f.book,
+        &["period", "close", "FY2026-P03", "--plan", "-", "--dry-run"],
+        Some(encoded.as_bytes()),
+    );
+    assert_eq!(code, 2, "{}", err_plan.render());
+    assert!(
+        err_plan.render().contains("commits nothing"),
+        "{}",
+        err_plan.render()
+    );
+    assert_eq!(head(&f.book), before);
+
+    // Combining --dry-run with --approval must refuse rather than silently
+    // ignoring the supplied approval.
+    let (code, err_approval) = run(
+        &f.book,
+        &[
+            "period",
+            "close",
+            "FY2026-P03",
+            "--reason",
+            "Scheduled",
+            "--dry-run",
+            "--approval",
+            "00000000000000000000000000000001",
+        ],
+        None,
+    );
+    assert_eq!(code, 2, "{}", err_approval.render());
+    assert!(
+        err_approval.render().contains("commits nothing"),
+        "{}",
+        err_approval.render()
+    );
+    assert_eq!(head(&f.book), before);
+
+    // Combining --dry-run with --plan-out must refuse rather than silently
+    // skipping creation of the requested output file.
+    let plan_file = f.dir.join("never-written.period-plan");
+    let plan_path = plan_file.to_str().unwrap();
+    let (code, err_plan_out) = run(
+        &f.book,
+        &[
+            "period",
+            "close",
+            "FY2026-P03",
+            "--reason",
+            "Scheduled",
+            "--dry-run",
+            "--plan-out",
+            plan_path,
+        ],
+        None,
+    );
+    assert_eq!(code, 2, "{}", err_plan_out.render());
+    assert!(
+        err_plan_out.render().contains("writes no file"),
+        "{}",
+        err_plan_out.render()
+    );
+    assert!(
+        !plan_file.exists(),
+        "--dry-run --plan-out must not create {}",
+        plan_file.display()
+    );
+    assert_eq!(head(&f.book), before);
+}
+
+#[test]
 fn certification_preserves_plans_and_requires_read_and_produce() {
     let f = Fixture::new();
     let intent_a = f.intent("plan-across-certify", "15.00");

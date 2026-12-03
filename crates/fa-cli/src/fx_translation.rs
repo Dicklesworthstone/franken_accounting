@@ -188,11 +188,27 @@ fn require_read(capability: &Capability) -> Result<(), Fail> {
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))
 }
 
-fn admit_whole_book_read(book: &fa::Book, capability: &Capability) -> Result<(), Fail> {
-    fa_policy::admit_read(capability, capability.holder(), book.context().book_id)
-        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-    book.read_scope(capability.holder(), capability)??;
-    Ok(())
+fn admit_fx_prefix(
+    args: &Args,
+    book: &fa::Book,
+    out: &crate::cli::Out,
+    capability: &Capability,
+    operation: &'static str,
+) -> Result<fgdb_types::CommitSeq, Fail> {
+    let (requested_at, _) = known_at_read_flag(args, book, out, capability)?;
+    let at = book
+        .read_scope(capability.holder(), capability)??
+        .admit_whole_book(requested_at)??;
+    if requested_at.is_some() && at > book.head()? {
+        return Err(Fail::Refusal(fa_journal::Refusal::new(
+            fa_journal::refusal::code::STRUCTURE,
+            fa_journal::exit::USAGE,
+            format!("{operation} cannot select a future recorded sequence"),
+            "plan §12.4, registries/fx_laws.toml",
+            "select HEAD or an existing recorded sequence",
+        )));
+    }
+    Ok(at)
 }
 
 fn side_str(side: Side) -> &'static str {
@@ -520,88 +536,93 @@ pub(crate) fn translate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     require_read(&capability)?;
 
     let out = &ctx.out;
-    let mut captured = None;
-    ctx.books.open_admitted(args, |book| {
-        admit_whole_book_read(book, &capability)?;
-        let (requested_at, _) = known_at_read_flag(args, book, out, &capability)?;
-        let at = book
-            .read_scope(capability.holder(), &capability)??
-            .admit_whole_book(requested_at)??;
-
-        let units = book.context().units.clone();
-        let functional_unit = book.spec()?.base_unit;
-        let reporting_unit = parse_unit(
-            reporting_unit_code,
-            &units,
-            "--reporting-unit",
-            TRANSLATE_USAGE,
-        )?;
-        let prior_re_func = parse_signed_carryover(
+    let mut admitted_at = None;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        admitted_at = Some(admit_fx_prefix(
             args,
-            "--prior-re-source",
-            functional_unit,
-            &units,
-            TRANSLATE_USAGE,
-        )?;
-        let prior_re_rep = parse_signed_carryover(
-            args,
-            "--prior-re-target",
-            reporting_unit,
-            &units,
-            TRANSLATE_USAGE,
-        )?;
-        let prior_cta = parse_signed_carryover(
-            args,
-            "--prior-cumulative",
-            reporting_unit,
-            &units,
-            TRANSLATE_USAGE,
-        )?;
+            book,
+            out,
+            &capability,
+            "FX translation",
+        )?);
+        Ok(())
+    })?;
+    let at =
+        admitted_at.ok_or_else(|| Fail::Internal("FX translation prefix is missing".into()))?;
 
-        let accounts = book.accounts_at(at, &capability)??;
-        let by_code: BTreeMap<String, VId> = accounts
-            .iter()
-            .map(|row| (row.code.clone(), row.vid))
-            .collect();
-        let by_vid: BTreeMap<VId, String> = accounts
-            .into_iter()
-            .map(|row| (row.vid, row.code))
-            .collect();
+    let units = book.context().units.clone();
+    let functional_unit = book.spec()?.base_unit;
+    let reporting_unit = parse_unit(
+        reporting_unit_code,
+        &units,
+        "--reporting-unit",
+        TRANSLATE_USAGE,
+    )?;
+    let prior_re_func = parse_signed_carryover(
+        args,
+        "--prior-re-source",
+        functional_unit,
+        &units,
+        TRANSLATE_USAGE,
+    )?;
+    let prior_re_rep = parse_signed_carryover(
+        args,
+        "--prior-re-target",
+        reporting_unit,
+        &units,
+        TRANSLATE_USAGE,
+    )?;
+    let prior_cta = parse_signed_carryover(
+        args,
+        "--prior-cumulative",
+        reporting_unit,
+        &units,
+        TRANSLATE_USAGE,
+    )?;
 
-        let mut retained_earnings_accounts = BTreeSet::new();
-        for code in &retained_codes {
-            let vid = resolve_account(&by_code, code, "--retained-earnings", TRANSLATE_USAGE)?;
-            if !retained_earnings_accounts.insert(vid) {
-                return Err(usage(
-                    format!("duplicate --retained-earnings account `{code}`"),
-                    TRANSLATE_USAGE,
-                ));
-            }
-        }
-        let mut equity_dates = BTreeMap::new();
-        for (code, spec) in &equity_specs {
-            let vid = resolve_account(&by_code, code, "--equity-date", TRANSLATE_USAGE)?;
-            if equity_dates.insert(vid, *spec).is_some() {
-                return Err(usage(
-                    format!("duplicate --equity-date for account `{code}`"),
-                    TRANSLATE_USAGE,
-                ));
-            }
-        }
-        let mut dividend_dates = BTreeMap::new();
-        for (code, day) in &dividend_specs {
-            let vid = resolve_account(&by_code, code, "--dividend-account", TRANSLATE_USAGE)?;
-            if dividend_dates.insert(vid, *day).is_some() {
-                return Err(usage(
-                    format!("duplicate --dividend-account `{code}`"),
-                    TRANSLATE_USAGE,
-                ));
-            }
-        }
+    let accounts = book.accounts_at(at, &capability)??;
+    let by_code: BTreeMap<String, VId> = accounts
+        .iter()
+        .map(|row| (row.code.clone(), row.vid))
+        .collect();
+    let by_vid: BTreeMap<VId, String> = accounts
+        .into_iter()
+        .map(|row| (row.vid, row.code))
+        .collect();
 
-        let recycle_cta = if let Some((cta_code, disposal_code, key, description)) =
-            recycle_args.as_ref()
-        {
+    let mut retained_earnings_accounts = BTreeSet::new();
+    for code in &retained_codes {
+        let vid = resolve_account(&by_code, code, "--retained-earnings", TRANSLATE_USAGE)?;
+        if !retained_earnings_accounts.insert(vid) {
+            return Err(usage(
+                format!("duplicate --retained-earnings account `{code}`"),
+                TRANSLATE_USAGE,
+            ));
+        }
+    }
+    let mut equity_dates = BTreeMap::new();
+    for (code, spec) in &equity_specs {
+        let vid = resolve_account(&by_code, code, "--equity-date", TRANSLATE_USAGE)?;
+        if equity_dates.insert(vid, *spec).is_some() {
+            return Err(usage(
+                format!("duplicate --equity-date for account `{code}`"),
+                TRANSLATE_USAGE,
+            ));
+        }
+    }
+    let mut dividend_dates = BTreeMap::new();
+    for (code, day) in &dividend_specs {
+        let vid = resolve_account(&by_code, code, "--dividend-account", TRANSLATE_USAGE)?;
+        if dividend_dates.insert(vid, *day).is_some() {
+            return Err(usage(
+                format!("duplicate --dividend-account `{code}`"),
+                TRANSLATE_USAGE,
+            ));
+        }
+    }
+
+    let recycle_cta =
+        if let Some((cta_code, disposal_code, key, description)) = recycle_args.as_ref() {
             Some(CtaRecyclingPlanSpec {
                 cta_account: resolve_account(&by_code, cta_code, "--cta-account", TRANSLATE_USAGE)?,
                 disposal_gain_loss_account: resolve_account(
@@ -617,29 +638,23 @@ pub(crate) fn translate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             None
         };
 
-        let request = FxTranslationRequest {
-            period: period.clone(),
-            reporting_unit,
-            closing_rate_document: closing_oid,
-            average_rate_document: average_oid,
-            historical_rate_documents: historical_oids.clone(),
-            entity: args.flag("--entity").map(str::to_string),
-            known_at: Some(at),
-            prior_retained_earnings_functional: prior_re_func,
-            prior_retained_earnings_reporting: prior_re_rep,
-            prior_cumulative_cta_credit: prior_cta,
-            retained_earnings_accounts,
-            equity_dates,
-            dividend_dates,
-            recycle_cta,
-        };
-        let outcome = book.translate_fx_period(&request, &capability)??;
-        captured = Some((outcome, by_vid, units));
-        Ok(())
-    })?;
-
-    let (outcome, by_vid, units) =
-        captured.ok_or_else(|| Fail::Internal("FX translation outcome is missing".into()))?;
+    let request = FxTranslationRequest {
+        period: period.clone(),
+        reporting_unit,
+        closing_rate_document: closing_oid,
+        average_rate_document: average_oid,
+        historical_rate_documents: historical_oids.clone(),
+        entity: args.flag("--entity").map(str::to_string),
+        known_at: Some(at),
+        prior_retained_earnings_functional: prior_re_func,
+        prior_retained_earnings_reporting: prior_re_rep,
+        prior_cumulative_cta_credit: prior_cta,
+        retained_earnings_accounts,
+        equity_dates,
+        dividend_dates,
+        recycle_cta,
+    };
+    let outcome = book.translate_fx_period(&request, &capability)??;
     let stmt = &outcome.statement;
     let func_code = registered_unit_code(stmt.functional_unit, &units)?;
     let rep_code = registered_unit_code(stmt.reporting_unit, &units)?;
@@ -690,7 +705,7 @@ pub(crate) fn translate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ));
     }
 
-    ctx.out.known_at(outcome.known_at);
+    ctx.out.at_prefix(&book, outcome.known_at);
     ctx.out.effective(format!("period:{}", stmt.period));
     ctx.out.event(
         "fx_translation_computed",
@@ -925,124 +940,124 @@ pub(crate) fn remeasure(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     require_read(&capability)?;
 
     let out = &ctx.out;
-    let mut captured = None;
-    ctx.books.open_admitted(args, |book| {
-        admit_whole_book_read(book, &capability)?;
-        let (requested_at, _) = known_at_read_flag(args, book, out, &capability)?;
-        let at = book
-            .read_scope(capability.holder(), &capability)??
-            .admit_whole_book(requested_at)??;
-
-        let units = book.context().units.clone();
-        let functional_unit = book.spec()?.base_unit;
-        let record_unit = parse_unit(record_unit_code, &units, "--record-unit", REMEASURE_USAGE)?;
-        let prior_re_rec = parse_signed_carryover(
+    let mut admitted_at = None;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        admitted_at = Some(admit_fx_prefix(
             args,
-            "--prior-re-source",
-            record_unit,
-            &units,
-            REMEASURE_USAGE,
-        )?;
-        let prior_re_func = parse_signed_carryover(
-            args,
-            "--prior-re-target",
-            functional_unit,
-            &units,
-            REMEASURE_USAGE,
-        )?;
-        let prior_cum_gain = parse_signed_carryover(
-            args,
-            "--prior-cumulative",
-            functional_unit,
-            &units,
-            REMEASURE_USAGE,
-        )?;
-
-        let accounts = book.accounts_at(at, &capability)??;
-        let by_code: BTreeMap<String, VId> = accounts
-            .iter()
-            .map(|row| (row.code.clone(), row.vid))
-            .collect();
-        let by_vid: BTreeMap<VId, String> = accounts
-            .into_iter()
-            .map(|row| (row.vid, row.code))
-            .collect();
-
-        let mut retained_earnings_accounts = BTreeSet::new();
-        for code in &retained_codes {
-            let vid = resolve_account(&by_code, code, "--retained-earnings", REMEASURE_USAGE)?;
-            if !retained_earnings_accounts.insert(vid) {
-                return Err(usage(
-                    format!("duplicate --retained-earnings account `{code}`"),
-                    REMEASURE_USAGE,
-                ));
-            }
-        }
-        let mut non_monetary_dates = BTreeMap::new();
-        for (code, day) in &non_monetary_specs {
-            let vid = resolve_account(&by_code, code, "--non-monetary", REMEASURE_USAGE)?;
-            if non_monetary_dates.insert(vid, *day).is_some() {
-                return Err(usage(
-                    format!("duplicate --non-monetary account `{code}`"),
-                    REMEASURE_USAGE,
-                ));
-            }
-        }
-        let mut historical_cost_dates = BTreeMap::new();
-        for (code, day) in &historical_cost_specs {
-            let vid = resolve_account(&by_code, code, "--historical-cost", REMEASURE_USAGE)?;
-            if historical_cost_dates.insert(vid, *day).is_some() {
-                return Err(usage(
-                    format!("duplicate --historical-cost account `{code}`"),
-                    REMEASURE_USAGE,
-                ));
-            }
-        }
-
-        let plan_entry = if let Some((adj_code, pnl_code, key, description)) = plan_args.as_ref() {
-            Some(RemeasurementEntryPlanSpec {
-                adjustment_account: resolve_account(
-                    &by_code,
-                    adj_code,
-                    "--adjustment-account",
-                    REMEASURE_USAGE,
-                )?,
-                gain_loss_account: resolve_account(
-                    &by_code,
-                    pnl_code,
-                    "--gain-loss-account",
-                    REMEASURE_USAGE,
-                )?,
-                idempotency_key: key.clone(),
-                description: description.clone(),
-            })
-        } else {
-            None
-        };
-
-        let request = FxRemeasurementRequest {
-            period: period.clone(),
-            record_unit,
-            closing_rate_document: closing_oid,
-            average_rate_document: average_oid,
-            historical_rate_documents: historical_oids.clone(),
-            entity: args.flag("--entity").map(str::to_string),
-            known_at: Some(at),
-            prior_retained_earnings_record: prior_re_rec,
-            prior_retained_earnings_functional: prior_re_func,
-            prior_cumulative_remeasurement_gain_credit: prior_cum_gain,
-            retained_earnings_accounts,
-            non_monetary_dates,
-            historical_cost_dates,
-            plan_entry,
-        };
-        let outcome = book.remeasure_fx_period(&request, &capability)??;
-        captured = Some((outcome, by_vid, units));
+            book,
+            out,
+            &capability,
+            "FX remeasurement",
+        )?);
         Ok(())
     })?;
+    let at =
+        admitted_at.ok_or_else(|| Fail::Internal("FX remeasurement prefix is missing".into()))?;
 
-    let (outcome, by_vid, units) =
-        captured.ok_or_else(|| Fail::Internal("FX remeasurement outcome is missing".into()))?;
+    let units = book.context().units.clone();
+    let functional_unit = book.spec()?.base_unit;
+    let record_unit = parse_unit(record_unit_code, &units, "--record-unit", REMEASURE_USAGE)?;
+    let prior_re_rec = parse_signed_carryover(
+        args,
+        "--prior-re-source",
+        record_unit,
+        &units,
+        REMEASURE_USAGE,
+    )?;
+    let prior_re_func = parse_signed_carryover(
+        args,
+        "--prior-re-target",
+        functional_unit,
+        &units,
+        REMEASURE_USAGE,
+    )?;
+    let prior_cum_gain = parse_signed_carryover(
+        args,
+        "--prior-cumulative",
+        functional_unit,
+        &units,
+        REMEASURE_USAGE,
+    )?;
+
+    let accounts = book.accounts_at(at, &capability)??;
+    let by_code: BTreeMap<String, VId> = accounts
+        .iter()
+        .map(|row| (row.code.clone(), row.vid))
+        .collect();
+    let by_vid: BTreeMap<VId, String> = accounts
+        .into_iter()
+        .map(|row| (row.vid, row.code))
+        .collect();
+
+    let mut retained_earnings_accounts = BTreeSet::new();
+    for code in &retained_codes {
+        let vid = resolve_account(&by_code, code, "--retained-earnings", REMEASURE_USAGE)?;
+        if !retained_earnings_accounts.insert(vid) {
+            return Err(usage(
+                format!("duplicate --retained-earnings account `{code}`"),
+                REMEASURE_USAGE,
+            ));
+        }
+    }
+    let mut non_monetary_dates = BTreeMap::new();
+    for (code, day) in &non_monetary_specs {
+        let vid = resolve_account(&by_code, code, "--non-monetary", REMEASURE_USAGE)?;
+        if non_monetary_dates.insert(vid, *day).is_some() {
+            return Err(usage(
+                format!("duplicate --non-monetary account `{code}`"),
+                REMEASURE_USAGE,
+            ));
+        }
+    }
+    let mut historical_cost_dates = BTreeMap::new();
+    for (code, day) in &historical_cost_specs {
+        let vid = resolve_account(&by_code, code, "--historical-cost", REMEASURE_USAGE)?;
+        if historical_cost_dates.insert(vid, *day).is_some() {
+            return Err(usage(
+                format!("duplicate --historical-cost account `{code}`"),
+                REMEASURE_USAGE,
+            ));
+        }
+    }
+
+    let plan_entry = if let Some((adj_code, pnl_code, key, description)) = plan_args.as_ref() {
+        Some(RemeasurementEntryPlanSpec {
+            adjustment_account: resolve_account(
+                &by_code,
+                adj_code,
+                "--adjustment-account",
+                REMEASURE_USAGE,
+            )?,
+            gain_loss_account: resolve_account(
+                &by_code,
+                pnl_code,
+                "--gain-loss-account",
+                REMEASURE_USAGE,
+            )?,
+            idempotency_key: key.clone(),
+            description: description.clone(),
+        })
+    } else {
+        None
+    };
+
+    let request = FxRemeasurementRequest {
+        period: period.clone(),
+        record_unit,
+        closing_rate_document: closing_oid,
+        average_rate_document: average_oid,
+        historical_rate_documents: historical_oids.clone(),
+        entity: args.flag("--entity").map(str::to_string),
+        known_at: Some(at),
+        prior_retained_earnings_record: prior_re_rec,
+        prior_retained_earnings_functional: prior_re_func,
+        prior_cumulative_remeasurement_gain_credit: prior_cum_gain,
+        retained_earnings_accounts,
+        non_monetary_dates,
+        historical_cost_dates,
+        plan_entry,
+    };
+    let outcome = book.remeasure_fx_period(&request, &capability)??;
     let run = &outcome.run;
     let rec_code = registered_unit_code(run.record_unit, &units)?;
     let func_code = registered_unit_code(run.functional_unit, &units)?;
@@ -1084,7 +1099,7 @@ pub(crate) fn remeasure(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ));
     }
 
-    ctx.out.known_at(outcome.known_at);
+    ctx.out.at_prefix(&book, outcome.known_at);
     ctx.out.effective(format!("period:{}", run.period));
     ctx.out.event(
         "fx_remeasurement_computed",

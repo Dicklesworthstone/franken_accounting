@@ -5960,6 +5960,22 @@ fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             // resolve against the caller's working directory, as every file
             // argument does (a daemon writes and reads the client's).
             if args.switch("--dry-run") {
+                if args.flag("--plan").is_some() || !approval_flags.is_empty() {
+                    return Err(usage(
+                        "--dry-run plans a transition and commits nothing",
+                        format!(
+                            "commit it with `fa period {t} {code} --plan <file> [--approval <vid>]...`"
+                        ),
+                    ));
+                }
+                if args.flag("--plan-out").is_some() {
+                    return Err(usage(
+                        "--dry-run writes no file; do not combine it with --plan-out",
+                        format!(
+                            "use `fa period {t} {code} --plan-out <file>` to write a plan file, or `--dry-run` for canonical hex on stdout"
+                        ),
+                    ));
+                }
                 let key = transition_key(&book)?;
                 // Read-only sessions may inspect the state-machine proposal.
                 // Select that limited scope before execution; never turn an
@@ -27376,6 +27392,12 @@ fn migrate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 .proposal_digest()
                 .map_err(|e| Fail::Internal(format!("proposal digest: {e}")))?;
             if args.switch("--dry-run") || args.flag("--plan-out").is_some() {
+                if !approval_flags.is_empty() {
+                    return Err(usage(
+                        "--dry-run / --plan-out prepares a migration stage plan and commits nothing",
+                        "commit it with `fa migrate stage --plan <file> --approval <vid> --approval <vid>`",
+                    ));
+                }
                 let bytes = encode_migrate_plan(0, run_vid, &proposal)?;
                 let plan_out = args.flag("--plan-out");
                 if let Some(out_path) = plan_out {
@@ -27503,6 +27525,14 @@ fn migrate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 None => 0,
             };
             if args.switch("--dry-run") || args.flag("--plan-out").is_some() {
+                if !approval_flags.is_empty() {
+                    return Err(usage(
+                        format!(
+                            "--dry-run / --plan-out prepares a migration {sub} plan and commits nothing"
+                        ),
+                        format!("commit it with `fa migrate {sub} --plan <file>`"),
+                    ));
+                }
                 let bytes = encode_migrate_plan(plan_tag, run_vid, &proposal)?;
                 let plan_out = args.flag("--plan-out");
                 if let Some(out_path) = plan_out {
@@ -28250,15 +28280,16 @@ fn event_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 ));
             }
             let capability = ctx.capability(args, &["read"])?;
-            let mut selected = None;
+            let mut admitted_seq = None;
             let book = ctx.books.open_admitted_unstamped(args, |book| {
                 let scope = book.read_scope(who, &capability)??;
                 let (known_at, _) = known_at_read_flag(args, book, &ctx.out, &capability)?;
-                let seq = scope.admit_whole_book(known_at)??;
-                selected = Some(book.rea_snapshot(Some(seq))?);
+                admitted_seq = Some(scope.admit_whole_book(known_at)??);
                 Ok(())
             })?;
-            let rea = selected.ok_or_else(|| Fail::Internal("event snapshot is missing".into()))?;
+            let seq = admitted_seq
+                .ok_or_else(|| Fail::Internal("event snapshot prefix is missing".into()))?;
+            let rea = book.rea_snapshot(Some(seq))?;
             ctx.out.at_prefix(&book, rea.known_at);
             let ev_row = find_event(&rea, book.context().book_id, target).ok_or_else(|| {
                 usage(
@@ -28289,15 +28320,16 @@ fn event_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 ));
             }
             let capability = ctx.capability(args, &["read"])?;
-            let mut selected = None;
+            let mut admitted_seq = None;
             let book = ctx.books.open_admitted_unstamped(args, |book| {
                 let scope = book.read_scope(who, &capability)??;
                 let (known_at, _) = known_at_read_flag(args, book, &ctx.out, &capability)?;
-                let seq = scope.admit_whole_book(known_at)??;
-                selected = Some(book.rea_snapshot(Some(seq))?);
+                admitted_seq = Some(scope.admit_whole_book(known_at)??);
                 Ok(())
             })?;
-            let rea = selected.ok_or_else(|| Fail::Internal("event snapshot is missing".into()))?;
+            let seq = admitted_seq
+                .ok_or_else(|| Fail::Internal("event snapshot prefix is missing".into()))?;
+            let rea = book.rea_snapshot(Some(seq))?;
             ctx.out.at_prefix(&book, rea.known_at);
             let mut rows: Vec<&fa_journal::EventRow> = rea.events.values().collect();
             rows.sort_by(|a, b| {

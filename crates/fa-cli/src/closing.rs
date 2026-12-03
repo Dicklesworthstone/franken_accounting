@@ -336,19 +336,27 @@ fn show_routes(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let effective = day(args, "--as-of")?;
     let requested_at = known_at(args)?;
     let capability = ctx.capability(args, &["read"])?;
-    let mut selected = None;
-    ctx.books.open_admitted(args, |book| {
-        let routes = book.closing_routes_at(effective, requested_at, &capability)??;
-        let at = match requested_at {
-            Some(at) => at,
-            None => book.head()?,
-        };
-        let accounts = book.accounts_at(at, &capability)??;
-        selected = Some((at, routes, accounts));
+    let mut admitted_at = None;
+    let book = ctx.books.open_admitted_unstamped(args, |book| {
+        let at = book
+            .read_scope(capability.holder(), &capability)??
+            .admit_whole_book(requested_at)??;
+        if requested_at.is_some() && at > book.head()? {
+            return Err(Fail::Refusal(fa_journal::Refusal::new(
+                fa_journal::refusal::code::STRUCTURE,
+                fa_journal::exit::USAGE,
+                "closing routing history cannot select a future recorded sequence",
+                "plan §7.5 (journaled closing routes)",
+                "select HEAD or an existing recorded sequence",
+            )));
+        }
+        admitted_at = Some(at);
         Ok(())
     })?;
-    let (at, routes, accounts) =
-        selected.ok_or_else(|| Fail::Internal("closing routing history is missing".into()))?;
+    let at =
+        admitted_at.ok_or_else(|| Fail::Internal("closing routing history is missing".into()))?;
+    let routes = book.closing_routes_at(effective, Some(at), &capability)??;
+    let accounts = book.accounts_at(at, &capability)??;
     let accounts: BTreeMap<_, _> = accounts
         .into_iter()
         .map(|row| (row.vid, row.code))
@@ -375,7 +383,7 @@ fn show_routes(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 .collect()
         })
         .unwrap_or_default();
-    ctx.out.known_at(at);
+    ctx.out.at_prefix(&book, at);
     ctx.out.effective(format!("as-of:{effective}"));
     ctx.out.event(
         "closing_routes",

@@ -3176,6 +3176,219 @@ fn fx_translate_computes_verified_current_rate_translation_cta_and_recycling_pla
         "{}",
         err_bt.render()
     );
+
+    // Bound historical-only reader: stamps the admitted --as-known-at prefix
+    // (never a later HEAD), commits an AccessEvent before observing accounts
+    // or rates (including when a post-read refusal fires), refuses HEAD
+    // without logging access or leaking HEAD, and refuses head+1 rather than
+    // accepting the AccessEvent's own sequence.
+    let pinned_seq = fgdb_types::CommitSeq(head_before as u64);
+    let pinned_str = head_before.to_string();
+    let (pinned_authority, open_authority, read_cap) = {
+        use fa_policy::{Capability, CapabilityToken, Op, Profile, possession_digest};
+        let keys = BookKeys::load(&book.join("book.keys")).unwrap();
+        let mut handle = Book::open_dir(&book, keys, Entropy::production()).unwrap();
+        let issuer = Capability::embedded(
+            fa_model::principal_vid("fx-issuer"),
+            &["issue_capability", "read"],
+        )
+        .unwrap();
+        let day = fa_time::DateDay::from_ymd(2026, 1, 31).unwrap();
+        let secret_pinned = [0x41; 32];
+        let pinned_cap = Capability::new(
+            fa_model::principal_vid("fx-pinned-reader"),
+            Profile::Human,
+            &[Op::Read],
+            issuer.holder(),
+        )
+        .unwrap()
+        .known_at_most(pinned_seq)
+        .holder_bound(possession_digest(&secret_pinned));
+        handle
+            .issue_capability(
+                issuer.clone(),
+                pinned_cap.clone(),
+                day,
+                b"issue-fx-pinned-reader",
+                "Historical-only FX translation reader",
+            )
+            .unwrap()
+            .unwrap();
+        let pinned_token =
+            CapabilityToken::new("fx-pinned-reader", pinned_cap, secret_pinned).unwrap();
+
+        let secret_open = [0x42; 32];
+        let open_cap = Capability::new(
+            fa_model::principal_vid("fx-open-reader"),
+            Profile::Human,
+            &[Op::Read],
+            issuer.holder(),
+        )
+        .unwrap()
+        .holder_bound(possession_digest(&secret_open));
+        handle
+            .issue_capability(
+                issuer.clone(),
+                open_cap.clone(),
+                day,
+                b"issue-fx-open-reader",
+                "Unrestricted FX translation reader",
+            )
+            .unwrap()
+            .unwrap();
+        let open_token = CapabilityToken::new("fx-open-reader", open_cap, secret_open).unwrap();
+        (
+            LaunchAuthority::from_token(book.clone(), None, &pinned_token).unwrap(),
+            LaunchAuthority::from_token(book.clone(), None, &open_token).unwrap(),
+            issuer,
+        )
+    };
+    let after_issue = head(&book);
+    assert!(
+        after_issue > head_before,
+        "issuing capabilities must advance HEAD past pinned_seq"
+    );
+
+    // 1. Authorized historical read stamps pinned_seq (not HEAD) and records AccessEvent.
+    let (status, bound_ok) = bound(
+        &pinned_authority,
+        &[
+            "fx",
+            "translate",
+            "--period",
+            "FY2026-P01",
+            "--reporting-unit",
+            "USD",
+            "--closing-rate",
+            &close_rate,
+            "--average-rate",
+            &avg_rate,
+            "--historical-rate",
+            &hist_rate,
+            "--equity-date",
+            "3000=2026-01-01:current",
+            "--as-known-at",
+            &pinned_str,
+        ],
+        None,
+    );
+    assert_eq!(status, 0, "{}", bound_ok.render());
+    assert_eq!(
+        integer(bound_ok.get("coordinate").expect("coordinate"), "known_at"),
+        head_before,
+        "historical-only FX translation must stamp admitted prefix, never HEAD"
+    );
+    assert_eq!(head(&book), after_issue + 1);
+
+    // 2. Post-admission refusal (missing --equity-date) still records AccessEvent
+    //    because admission precedes observation and access logging precedes reads.
+    let before_post_read_err = head(&book);
+    let (status, bound_err) = bound(
+        &pinned_authority,
+        &[
+            "fx",
+            "translate",
+            "--period",
+            "FY2026-P01",
+            "--reporting-unit",
+            "USD",
+            "--closing-rate",
+            &close_rate,
+            "--average-rate",
+            &avg_rate,
+            "--historical-rate",
+            &hist_rate,
+            "--as-known-at",
+            &pinned_str,
+        ],
+        None,
+    );
+    assert_ne!(status, 0, "{}", bound_err.render());
+    assert!(bound_err.render().contains("--equity-date"));
+    assert_eq!(
+        head(&book),
+        before_post_read_err + 1,
+        "AccessEvent must commit before translate_fx_period observes ledger balances"
+    );
+    {
+        let keys = BookKeys::load(&book.join("book.keys")).unwrap();
+        let handle = Book::open_dir(&book, keys, Entropy::production()).unwrap();
+        let events = handle
+            .access_log(&read_cap, fgdb_types::CommitSeq(after_issue as u64))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            events.len(),
+            2,
+            "both admitted fx translate calls must record AccessEvents"
+        );
+    }
+
+    // 3. Omitting --as-known-at (HEAD) refuses historical-only capability with
+    //    no AccessEvent and no leaked HEAD coordinate.
+    let before_denied = head(&book);
+    let (status, denied_head) = bound(
+        &pinned_authority,
+        &[
+            "fx",
+            "translate",
+            "--period",
+            "FY2026-P01",
+            "--reporting-unit",
+            "USD",
+            "--closing-rate",
+            &close_rate,
+            "--average-rate",
+            &avg_rate,
+            "--historical-rate",
+            &hist_rate,
+            "--equity-date",
+            "3000=2026-01-01:current",
+        ],
+        None,
+    );
+    assert_eq!(status, 7, "{}", denied_head.render());
+    assert!(
+        denied_head.get("coordinate").is_none(),
+        "denied read must not stamp book coordinate: {}",
+        denied_head.render()
+    );
+    assert_eq!(head(&book), before_denied);
+
+    // 4. Future sequence (head + 1) under an unrestricted bound reader refuses
+    //    before recording AccessEvent rather than accepting the AccessEvent's seq.
+    let future_seq = (before_denied + 1).to_string();
+    let (status, denied_future) = bound(
+        &open_authority,
+        &[
+            "fx",
+            "translate",
+            "--period",
+            "FY2026-P01",
+            "--reporting-unit",
+            "USD",
+            "--closing-rate",
+            &close_rate,
+            "--average-rate",
+            &avg_rate,
+            "--historical-rate",
+            &hist_rate,
+            "--equity-date",
+            "3000=2026-01-01:current",
+            "--as-known-at",
+            &future_seq,
+        ],
+        None,
+    );
+    assert_eq!(status, 2, "{}", denied_future.render());
+    assert!(
+        denied_future
+            .render()
+            .contains("cannot select a future recorded sequence"),
+        "{}",
+        denied_future.render()
+    );
+    assert_eq!(head(&book), before_denied);
 }
 
 /// fa-q3cx (plan §12.4, ASC 830-10-45-17 / IAS 21.23): `fa fx remeasure`
