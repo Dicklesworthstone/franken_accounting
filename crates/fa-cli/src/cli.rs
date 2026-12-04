@@ -1579,8 +1579,8 @@ pub fn preflight_for_daemon(
         true,
         |ctx, reg, args| {
             dispatch_with(ctx, reg, args, |ctx, verb, args, _handler| {
-                if verb.name == "close" && args.positional.get(1).is_some_and(|sub| sub == "step") {
-                    crate::closing::close_step_arguments(args)?;
+                if verb.name == "close" {
+                    crate::closing::validate_timed_close_arguments(args)?;
                 }
                 if !needs_command_time_evidence(&verb.name, args) {
                     return Ok(());

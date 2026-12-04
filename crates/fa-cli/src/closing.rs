@@ -11,7 +11,6 @@ mod rehearsal;
 mod run;
 pub(crate) use draft_review::render_draft_diff;
 pub(crate) use rehearsal::render as render_close_run_rehearsal;
-pub(crate) use run::close_step_arguments;
 
 use std::collections::BTreeMap;
 
@@ -90,6 +89,14 @@ fn close_subcommand(args: &Args) -> Result<&str, Fail> {
         ));
     }
     Ok(subcommand)
+}
+
+pub(crate) fn validate_timed_close_arguments(args: &Args) -> Result<(), Fail> {
+    match args.positional.get(1).map(String::as_str) {
+        Some("step") => run::close_step_arguments(args).map(drop),
+        Some("run") => run::close_run_arguments(args).map(drop),
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn close_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {

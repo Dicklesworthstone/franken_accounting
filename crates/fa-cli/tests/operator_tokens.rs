@@ -352,6 +352,34 @@ fn a_requires_dry_run_controller_can_prepare_but_cannot_publish_a_close_task() {
     assert_eq!(f.book.head().unwrap(), after);
 }
 
+fn assert_malformed_close_refusals(
+    f: &mut Fixture,
+    controller: &LaunchAuthority,
+    base: &[&str],
+    cases: &[(&[&str], &str)],
+) {
+    let before = f.book.head().unwrap();
+    for &(flags, message) in cases {
+        let words = [base, flags].concat();
+        let (exit, captured) = preflight_for_daemon(
+            &args(&words),
+            &mut f.book,
+            f.dir.join("book"),
+            Some(f.dir.clone()),
+            None,
+            Some(controller),
+        )
+        .expect_err("malformed close must fail before the daemon can request a tick");
+        let preflight = event(&captured);
+        assert_eq!(exit, 2, "{}", preflight.render());
+        assert!(text(&preflight, "message").contains(message));
+        let (direct_exit, direct) = f.run(controller, &words, None);
+        assert_eq!(direct_exit, exit, "{}", direct.render());
+        assert_eq!(text(&direct, "message"), text(&preflight, "message"));
+        assert_eq!(f.book.head().unwrap(), before);
+    }
+}
+
 #[test]
 fn malformed_close_step_refuses_before_a_daemon_tick() {
     let mut f = Fixture::new(0xcb);
@@ -360,7 +388,6 @@ fn malformed_close_step_refuses_before_a_daemon_tick() {
         &[Op::Read, Op::Close, Op::Approve],
         43,
     ));
-    let before = f.book.head().unwrap();
     let base = [
         "close",
         "step",
@@ -370,7 +397,7 @@ fn malformed_close_step_refuses_before_a_daemon_tick() {
         "finish",
         "--yes",
     ];
-    for (flags, message) in [
+    let cases = [
         (
             &["--dry-run", "--plan", "-"][..],
             "preview cannot consume a plan",
@@ -396,25 +423,45 @@ fn malformed_close_step_refuses_before_a_daemon_tick() {
             "is not a 32-hex vid",
         ),
         (&["--rehearsal", "C:invalid"][..], "is not a 64-hex digest"),
-    ] {
-        let words = [base.as_slice(), flags].concat();
-        let (exit, captured) = preflight_for_daemon(
-            &args(&words),
-            &mut f.book,
-            f.dir.join("book"),
-            Some(f.dir.clone()),
-            None,
-            Some(&controller),
-        )
-        .expect_err("malformed close must fail before the daemon can request a tick");
-        let preflight = event(&captured);
-        assert_eq!(exit, 2, "{}", preflight.render());
-        assert!(text(&preflight, "message").contains(message));
-        let (direct_exit, direct) = f.run(&controller, &words, None);
-        assert_eq!(direct_exit, exit, "{}", direct.render());
-        assert_eq!(text(&direct, "message"), text(&preflight, "message"));
-        assert_eq!(f.book.head().unwrap(), before);
-    }
+    ];
+    assert_malformed_close_refusals(&mut f, &controller, &base, &cases);
+}
+
+#[test]
+fn malformed_close_run_refuses_before_a_daemon_tick() {
+    let mut f = Fixture::new(0xcc);
+    let controller = f.issue(&token(
+        "close-run-argument-controller",
+        &[Op::Read, Op::Close, Op::Approve],
+        44,
+    ));
+    let base = ["close", "run", "--run", "review-close", "--yes"];
+    let cases = [
+        (
+            &["unexpected"][..],
+            "close needs one subcommand and named options",
+        ),
+        (
+            &["--task", "finish"][..],
+            "a period task selection needs --key and --reason, or --plan",
+        ),
+        (
+            &["--task", "finish", "--key", "close-finish"][..],
+            "--reason is required",
+        ),
+        (
+            &["--task", "finish", "--plan", "-", "--approval", "invalid"][..],
+            "is not a 32-hex vid",
+        ),
+        (&["--rehearsal", "C:invalid"][..], "is not a 64-hex digest"),
+    ];
+    assert_malformed_close_refusals(
+        &mut f,
+        &controller,
+        &["close", "run", "--yes"],
+        &[(&[], "--run is required")],
+    );
+    assert_malformed_close_refusals(&mut f, &controller, &base, &cases);
 }
 
 #[test]

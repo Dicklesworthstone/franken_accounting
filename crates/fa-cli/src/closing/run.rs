@@ -675,11 +675,35 @@ pub(super) fn status(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Execute the ready graph, retaining every successful native task receipt.
-/// A requested period plan is prepared only after its dependencies finish;
-/// --plan-out therefore does not turn this command into a read-only preview.
-pub(super) fn execute(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    const RUN_EXAMPLE: &str = "fa close run --run december --as controller --yes";
+const RUN_EXAMPLE: &str = "fa close run --run december --as controller --yes";
+
+enum CloseRunTransitionInput<'a> {
+    Prepare {
+        task: &'a str,
+        key: &'a str,
+        reason: &'a str,
+    },
+    Apply {
+        task: &'a str,
+        path: &'a str,
+        approvals: Vec<fgdb_types::VId>,
+    },
+}
+
+pub(super) struct CloseRunArguments<'a> {
+    name: &'a str,
+    transition: Option<CloseRunTransitionInput<'a>>,
+    rehearsal: Option<[u8; 32]>,
+}
+
+fn close_rehearsal_reference(value: Option<&str>) -> Result<Option<[u8; 32]>, Fail> {
+    value
+        .map(|value| parse_digest(value.strip_prefix("C:").unwrap_or(value), "--rehearsal"))
+        .transpose()
+}
+
+pub(super) fn close_run_arguments(args: &Args) -> Result<CloseRunArguments<'_>, Fail> {
+    super::close_subcommand(args)?;
     options(
         args,
         &[
@@ -697,7 +721,9 @@ pub(super) fn execute(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     )?;
     let name = required(args, "--run")?;
     let reviewing = args.flag("--key").is_some() || args.flag("--reason").is_some();
-    let consuming = args.flag("--plan").is_some();
+    let plan = args.flag("--plan");
+    let approvals = args.flag_all("--approval");
+    let consuming = plan.is_some();
     if args
         .flag("--plan-out")
         .is_some_and(|path| path.is_empty() || path == "-")
@@ -715,7 +741,7 @@ pub(super) fn execute(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "use --task <period-task> --plan <file> [--approval <vid>]... --yes",
         ));
     }
-    if !consuming && !args.flag_all("--approval").is_empty() {
+    if !consuming && !approvals.is_empty() {
         return Err(usage(
             "--approval requires the reviewed --plan",
             RUN_EXAMPLE,
@@ -730,14 +756,40 @@ pub(super) fn execute(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             RUN_EXAMPLE,
         ));
     }
-    if reviewing {
-        required(args, "--task")?;
-        required(args, "--key")?;
-        required(args, "--reason")?;
-    }
-    if consuming {
-        required(args, "--task")?;
-    }
+    let transition = if let Some(path) = plan {
+        Some(CloseRunTransitionInput::Apply {
+            task: required(args, "--task")?,
+            path,
+            approvals: approvals
+                .iter()
+                .map(|value| parse_vid(value, "--approval"))
+                .collect::<Result<_, _>>()?,
+        })
+    } else if reviewing {
+        Some(CloseRunTransitionInput::Prepare {
+            task: required(args, "--task")?,
+            key: required(args, "--key")?,
+            reason: required(args, "--reason")?,
+        })
+    } else {
+        None
+    };
+    Ok(CloseRunArguments {
+        name,
+        transition,
+        rehearsal: close_rehearsal_reference(args.flag("--rehearsal"))?,
+    })
+}
+
+/// Execute the ready graph, retaining every successful native task receipt.
+/// A requested period plan is prepared only after its dependencies finish;
+/// --plan-out therefore does not turn this command into a read-only preview.
+pub(super) fn execute(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    let CloseRunArguments {
+        name,
+        transition,
+        rehearsal,
+    } = close_run_arguments(args)?;
     let principal = ctx.principal(args);
     let capability = ctx.capability(args, &["read", "close", "approve"])?;
     let mut book = ctx.books.open_admitted(args, |book| {
@@ -746,49 +798,48 @@ pub(super) fn execute(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let description = args
         .flag("--description")
         .unwrap_or("execute reviewed close run");
-    let transition = if let Some(path) = args.flag("--plan") {
-        let bytes = read_plan_bytes(&ctx.files, path, b"fa:period-plan", "close period task")?;
-        let plan = fa_journal::TransitionPlan::decode(&bytes).map_err(|error| {
-            usage(
-                format!("invalid period plan: {error}"),
-                "prepare the ready period task with close step --dry-run",
-            )
-        })?;
-        let digest = book.plan_digest(&plan)??;
-        let approvals = args
-            .flag_all("--approval")
-            .iter()
-            .map(|value| {
-                Ok(ApprovalRef {
-                    approval_vid: parse_vid(value, "--approval")?,
+    let transition = match transition {
+        Some(CloseRunTransitionInput::Apply {
+            task,
+            path,
+            approvals,
+        }) => {
+            let bytes = read_plan_bytes(&ctx.files, path, b"fa:period-plan", "close period task")?;
+            let plan = fa_journal::TransitionPlan::decode(&bytes).map_err(|error| {
+                usage(
+                    format!("invalid period plan: {error}"),
+                    "prepare the ready period task with close step --dry-run",
+                )
+            })?;
+            let digest = book.plan_digest(&plan)??;
+            let approvals = approvals
+                .into_iter()
+                .map(|approval_vid| ApprovalRef {
+                    approval_vid,
                     approved_digest: digest,
                 })
+                .collect();
+            Some(CloseRunTransition::Reviewed {
+                task: task.into(),
+                plan: Box::new(plan),
+                approvals,
             })
-            .collect::<Result<Vec<_>, Fail>>()?;
-        Some(CloseRunTransition::Reviewed {
-            task: required(args, "--task")?.into(),
-            plan: Box::new(plan),
-            approvals,
-        })
-    } else if reviewing {
-        let task = required(args, "--task")?;
-        let view = book
-            .close_run_status(name, &capability)??
-            .ok_or_else(|| usage(format!("close run {name} does not exist"), RUN_EXAMPLE))?;
-        let to = transition_for_task(&view, task)?;
-        Some(CloseRunTransition::Review {
-            task: task.into(),
-            reason_code: transition_reason(required(args, "--reason")?, to)?,
-            idempotency_key: required(args, "--key")?.as_bytes().to_vec(),
-        })
-    } else {
-        None
+        }
+        Some(CloseRunTransitionInput::Prepare { task, key, reason }) => {
+            let view = book
+                .close_run_status(name, &capability)??
+                .ok_or_else(|| usage(format!("close run {name} does not exist"), RUN_EXAMPLE))?;
+            let to = transition_for_task(&view, task)?;
+            Some(CloseRunTransition::Review {
+                task: task.into(),
+                reason_code: transition_reason(reason, to)?,
+                idempotency_key: key.as_bytes().to_vec(),
+            })
+        }
+        None => None,
     };
-    let rehearsal = args
-        .flag("--rehearsal")
-        .map(|value| {
-            let digits = value.strip_prefix("C:").unwrap_or(value);
-            let digest = parse_digest(digits, "--rehearsal")?;
+    let rehearsal = rehearsal
+        .map(|digest| {
             let artifact = book.read_report_artifact(principal, &capability, &digest)??;
             fa::CloseRunRehearsalCertificate::decode(&artifact.canonical_bytes()?)
                 .map_err(Fail::Refusal)
@@ -913,7 +964,7 @@ fn transition_reason(text: &str, transition: PeriodTransition) -> Result<u16, Fa
         })
 }
 
-pub(crate) struct CloseStepArguments<'a> {
+pub(super) struct CloseStepArguments<'a> {
     name: &'a str,
     task: &'a str,
     preview: Option<(&'a str, &'a str)>,
@@ -923,7 +974,7 @@ pub(crate) struct CloseStepArguments<'a> {
 }
 
 /// Parse the arguments before the daemon can publish TimeEvidence.
-pub(crate) fn close_step_arguments(args: &Args) -> Result<CloseStepArguments<'_>, Fail> {
+pub(super) fn close_step_arguments(args: &Args) -> Result<CloseStepArguments<'_>, Fail> {
     super::close_subcommand(args)?;
     options(
         args,
@@ -985,9 +1036,7 @@ pub(crate) fn close_step_arguments(args: &Args) -> Result<CloseStepArguments<'_>
         .iter()
         .map(|value| parse_vid(value, "--approval"))
         .collect::<Result<_, _>>()?;
-    let rehearsal = rehearsal
-        .map(|value| parse_digest(value.strip_prefix("C:").unwrap_or(value), "--rehearsal"))
-        .transpose()?;
+    let rehearsal = close_rehearsal_reference(rehearsal)?;
     Ok(CloseStepArguments {
         name,
         task,
