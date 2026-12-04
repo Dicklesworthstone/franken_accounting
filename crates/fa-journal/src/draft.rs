@@ -69,7 +69,7 @@ mod rehearsal;
 mod reversal_source;
 pub(crate) use batch::AutomaticDraftGroup;
 use batch::decode_plan_record;
-pub use batch::plan_batch_into_draft;
+pub use batch::{plan_batch_into_draft, plan_fx_close_batch_into_draft};
 pub use correction::plan_correction_into_draft;
 pub(crate) use rehearsal::Rehearsing;
 pub use rehearsal::{

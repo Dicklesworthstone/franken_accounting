@@ -1411,6 +1411,111 @@ fn entity_revaluations_share_one_account_batch_and_replay_offline() {
 }
 
 #[test]
+fn mixed_fx_close_inventory_rechecks_omitted_and_new_scopes_before_staging() {
+    let f = Fixture::with_entities(&["A:Alpha", "B:Beta", "C:Gamma"]);
+    f.post_source_for("mixed-a", false, "100.00", Some("A"));
+    f.post_source_for("mixed-b", false, "100.00", Some("B"));
+    let adjustment_rate = f.closing_rate(12);
+    let noop_rate = f.closing_rate(11);
+    for draft in ["original-fx", "refresh-fx", "expanded-fx"] {
+        agent_ok(&f, &["draft", "new", draft]);
+    }
+    let book_id = {
+        let keys = BookKeys::load(&f.book.join("book.keys")).unwrap();
+        let book = Book::open_dir(&f.book, keys, Entropy::production()).unwrap();
+        book.context().book_id
+    };
+    let at = head(&f.book).to_string();
+    let inventory = ok(
+        &f.book,
+        &[
+            "close",
+            "fx-rates",
+            "--period",
+            PERIOD,
+            "--as-known-at",
+            &at,
+        ],
+    );
+    let scopes = rows(data(&inventory), "scopes");
+    assert_eq!(scopes.len(), 2);
+    let bindings = [("A", &adjustment_rate), ("B", &noop_rate)].map(|(entity, rate)| {
+        let vid = fa_model::entity_value_vid(book_id, entity);
+        let scope = scopes
+            .iter()
+            .find(|scope| text(scope, "entity") == format!("{:032x}", vid.0))
+            .unwrap();
+        format!(
+            "{}/{:032x}=D:{}",
+            text(scope, "account_vid"),
+            vid.0,
+            text(data(rate), "oid")
+        )
+    });
+    let stage = |at: &str, draft: &str| {
+        fx_agent(
+            &f,
+            &["read", "post"],
+            &[
+                "close",
+                "stage-fx",
+                "--period",
+                PERIOD,
+                "--as-known-at",
+                at,
+                "--key",
+                "mixed-fx-close",
+                "--draft",
+                draft,
+                "--rate-binding",
+                &bindings[0],
+                "--rate-binding",
+                &bindings[1],
+            ],
+        )
+    };
+    let (status, original) = stage(&at, "original-fx");
+    assert_eq!(status, 0, "{}", original.render());
+    assert_eq!(text(&original, "event"), "draft_planned");
+
+    f.post_source_for("changed-omitted-b", false, "50.00", Some("B"));
+    let changed = head(&f.book);
+    let (status, refused) = stage(&at, "refresh-fx");
+    assert_eq!(status, 6, "{}", refused.render());
+    assert_eq!(text(data(&refused), "refusal_id"), code::PLAN_INVALIDATED);
+    assert!(refused.render().contains("omitted FX scope"));
+    let draft = ok(&f.book, &["draft", "show", "refresh-fx"]);
+    assert!(rows(data(&draft), "intents").is_empty());
+    assert_eq!(head(&f.book), changed);
+
+    let (status, retry) = stage(&at, "original-fx");
+    assert_eq!(status, 0, "{}", retry.render());
+    assert_eq!(
+        text(data(&retry), "control_entry"),
+        text(data(&original), "control_entry")
+    );
+    assert_eq!(
+        data(&retry).get("already_recorded"),
+        Some(&Json::Bool(true))
+    );
+    assert_eq!(head(&f.book), changed);
+
+    let refreshed = changed.to_string();
+    let (status, planned) = stage(&refreshed, "refresh-fx");
+    assert_eq!(status, 0, "{}", planned.render());
+    assert_eq!(text(&planned, "event"), "draft_planned");
+    f.post_source_for("new-scope-c", false, "25.00", Some("C"));
+    let expanded = head(&f.book);
+    let (status, refused) = stage(&refreshed, "expanded-fx");
+    assert_eq!(status, 6, "{}", refused.render());
+    assert_eq!(text(data(&refused), "refusal_id"), code::PLAN_INVALIDATED);
+    assert!(refused.render().contains("FX closing inventory changed"));
+    let draft = ok(&f.book, &["draft", "show", "expanded-fx"]);
+    assert!(rows(data(&draft), "intents").is_empty());
+    assert_eq!(head(&f.book), expanded);
+}
+
+#[test]
 fn revaluation_draft_restoration_refuses_mode_changes_and_stale_source_publication() {
     const DRAFT: &str = "reviewed-fx-source";
     let f = Fixture::new();

@@ -431,6 +431,76 @@ pub fn prepare_fx_revaluation_at<V: Vfs + Clone>(
     })
 }
 
+/// Recheck the selected scopes that the batch cannot validate as postings.
+/// A no-op still represents a reviewed source and cannot silently go stale.
+pub(crate) fn validate_close_draft_inventory<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    selected: &[PreparedFxRevaluation],
+    members: &[fa_intents::PostIntent],
+) -> Outcome<()> {
+    let Some(first) = selected.first() else {
+        return Ok(Err(invalid("the reviewed FX closing inventory is empty")));
+    };
+    let adjustments = selected.iter().filter(|item| !item.is_noop());
+    if selected.iter().any(|item| {
+        item.known_at() != first.known_at() || item.request().period != first.request().period
+    }) || members.len() != adjustments.clone().count()
+        || !members.iter().zip(adjustments).all(|(member, item)| {
+            matches!(admit(member.proposal()), Ok(Some(basis)) if &basis == item.basis())
+        })
+    {
+        return Ok(Err(invalid("the draft batch must contain every adjustment from one reviewed FX inventory in its original order")));
+    }
+    let at = db.frontier()?;
+    let inventory =
+        match fx_close_inventory_at(db, cx, book, capability, &first.request().period, at)? {
+            Ok(inventory) => inventory,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+    let reviewed = selected.iter().map(|item| {
+        let request = item.request();
+        (
+            FxCloseScope {
+                source_account: request.source_account,
+                entity: request.entity,
+            },
+            item.native_unit(),
+        )
+    });
+    if inventory.closing_date != first.closing_date()
+        || inventory.base_unit != first.base_unit()
+        || !inventory.scopes.into_iter().eq(reviewed)
+    {
+        return Ok(Err(changed(
+            "the FX closing inventory changed since the selected review",
+        )));
+    }
+
+    cx.query().with_restriction(|| {
+        let current = asupersync::Cx::current().ok_or_else(|| {
+            KernelError::Corrupt("FX close validation requires the installed caller context".into())
+        })?;
+        let arithmetic = current.restrict::<asupersync::cx::cap::None>();
+        let mut budget =
+            ArithmeticBudget::new(&arithmetic, BudgetLimits::uniform(1_000_000, 0), 4096);
+        for old in selected.iter().filter(|item| item.is_noop()) {
+            let now = match observe_verified(db, cx, book, old.request(), at, &mut budget)? {
+                Ok(now) => now,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            if !now.is_noop() || !now.reproduces_basis(old.basis()) {
+                return Ok(Err(changed(
+                    "an omitted FX scope no longer reproduces its zero adjustment and source basis",
+                )));
+            }
+        }
+        Ok(Ok(()))
+    })
+}
+
 fn selected_period<V: Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,

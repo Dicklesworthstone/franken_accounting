@@ -411,6 +411,32 @@ pub async fn plan_batch_into_draft<V: asupersync::fs::Vfs + Clone>(
     batch: PostBatch,
     req: DraftRequest,
 ) -> Outcome<DraftPlanned> {
+    plan_batch(db, ctx, book, name, batch, req, None).await
+}
+
+/// Stage the posting members of a reviewed FX close inventory. The complete
+/// reviewed selection may also contain scopes that require no posting.
+pub async fn plan_fx_close_batch_into_draft<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    name: &str,
+    batch: PostBatch,
+    req: DraftRequest,
+    selected: &[crate::revaluation::PreparedFxRevaluation],
+) -> Outcome<DraftPlanned> {
+    plan_batch(db, ctx, book, name, batch, req, Some(selected)).await
+}
+
+async fn plan_batch<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    name: &str,
+    batch: PostBatch,
+    req: DraftRequest,
+    fx_close: Option<&[crate::revaluation::PreparedFxRevaluation]>,
+) -> Outcome<DraftPlanned> {
     if batch.principal() != req.capability.holder() {
         return Ok(Err(denial(&Denial::NotHolder {
             holder: req.capability.holder(),
@@ -537,6 +563,20 @@ pub async fn plan_batch_into_draft<V: asupersync::fs::Vfs + Clone>(
             "the complete draft would exceed max_batch_entries; nothing was appended",
             "promote this draft before planning another batch into a new draft",
         )));
+    }
+    // Check the whole inventory only for a fresh append. The retained batch
+    // above is still the receipt for an exact retry after the book changes.
+    if let Some(selected) = fx_close
+        && let Err(refusal) = crate::revaluation::validate_close_draft_inventory(
+            db,
+            ctx,
+            book,
+            &req.capability,
+            selected,
+            batch.members(),
+        )?
+    {
+        return Ok(Err(refusal));
     }
     let candidates: Vec<_> = batch
         .members()
