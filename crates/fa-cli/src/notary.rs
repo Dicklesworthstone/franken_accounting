@@ -1180,6 +1180,7 @@ pub(crate) fn replay_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     // Saved provenance grants no current authority. Admission precedes
     // stamping book metadata, fetching retained bytes or reading a file.
+    let files = &ctx.files;
     let mut book = ctx.books.open_admitted(args, |book| {
         fa_policy::admit_read(&capability, principal, book.context().book_id)
             .and_then(|()| fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None))
@@ -1197,38 +1198,38 @@ pub(crate) fn replay_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         book.read_scope(principal, &capability)??;
         book.prepare_report_history(principal, &capability, None)??;
+        if let Some(path) = workpaper_out {
+            let target = files.resolve(path);
+            if std::fs::symlink_metadata(&target).is_ok() {
+                return Err(usage(
+                    format!("workpaper output {path} already exists"),
+                    "choose a new --workpaper-out path; an existing file is never overwritten",
+                ));
+            }
+            // The report is written before the workpaper, so a workpaper target
+            // that cannot be created is refused now: a failed export never
+            // leaves the report file behind.
+            if args
+                .flag("--output")
+                .is_some_and(|output| files.resolve(output) == target)
+            {
+                return Err(usage(
+                    format!("--output and --workpaper-out both name {path}"),
+                    "write the replayed report and its workpaper to two new paths",
+                ));
+            }
+            if !target
+                .parent()
+                .is_some_and(|dir| dir.as_os_str().is_empty() || dir.is_dir())
+            {
+                return Err(usage(
+                    format!("the directory of workpaper output {path} does not exist"),
+                    "create the directory first, or choose a --workpaper-out path in an existing one",
+                ));
+            }
+        }
         Ok(())
     })?;
-    if let Some(path) = workpaper_out {
-        let target = ctx.files.resolve(path);
-        if std::fs::symlink_metadata(&target).is_ok() {
-            return Err(usage(
-                format!("workpaper output {path} already exists"),
-                "choose a new --workpaper-out path; an existing file is never overwritten",
-            ));
-        }
-        // The report is written before the workpaper, so a workpaper target
-        // that cannot be created is refused now: a failed export never
-        // leaves the report file behind.
-        if args
-            .flag("--output")
-            .is_some_and(|output| ctx.files.resolve(output) == target)
-        {
-            return Err(usage(
-                format!("--output and --workpaper-out both name {path}"),
-                "write the replayed report and its workpaper to two new paths",
-            ));
-        }
-        if !target
-            .parent()
-            .is_some_and(|dir| dir.as_os_str().is_empty() || dir.is_dir())
-        {
-            return Err(usage(
-                format!("the directory of workpaper output {path} does not exist"),
-                "create the directory first, or choose a --workpaper-out path in an existing one",
-            ));
-        }
-    }
     let expected = expectations::parse(args, &book, principal, &capability)?;
     let view_request = match view {
         Some(view) => Some(crate::cli::parse_gl_scope(

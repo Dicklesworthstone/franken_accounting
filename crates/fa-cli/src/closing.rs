@@ -678,29 +678,34 @@ fn year_end(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             fa_policy::admit_direct_write(&capability)
                 .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         }
-        let mut book = ctx
-            .books
-            .open_admitted(args, |book| admit_history(book, &capability))?;
-        let bytes = read_review_bytes(&ctx.files, path, bound)?;
-        let review = PostIntent::decode(&bytes).map_err(|error| {
-            usage(
-                format!("invalid closing review: {error}"),
-                "use the unchanged close review bytes",
-            )
+        let files = &ctx.files;
+        let mut restored = None;
+        let mut book = ctx.books.open_admitted(args, |book| {
+            admit_history(book, &capability)?;
+            let bytes = read_review_bytes(files, path, bound)?;
+            let review = PostIntent::decode(&bytes).map_err(|error| {
+                usage(
+                    format!("invalid closing review: {error}"),
+                    "use the unchanged close review bytes",
+                )
+            })?;
+            if review
+                .digest()
+                .map_err(|error| Fail::Internal(error.to_string()))?
+                != expected
+                || review.proposal().class != EntryClass::CLOSING
+                || !review.approvals().is_empty()
+            {
+                return Err(usage(
+                    "closing review digest or type does not match",
+                    "use its independently retained review_digest",
+                ));
+            }
+            restored = Some(with_approvals(review, args)?);
+            Ok(())
         })?;
-        if review
-            .digest()
-            .map_err(|error| Fail::Internal(error.to_string()))?
-            != expected
-            || review.proposal().class != EntryClass::CLOSING
-            || !review.approvals().is_empty()
-        {
-            return Err(usage(
-                "closing review digest or type does not match",
-                "use its independently retained review_digest",
-            ));
-        }
-        let intent = with_approvals(review, args)?;
+        let intent =
+            restored.ok_or_else(|| Fail::Internal("closing review proposal is missing".into()))?;
         if let Some(name) = draft {
             return plan_review_into_draft(&ctx.out, &mut book, capability, name, intent);
         }
@@ -981,6 +986,7 @@ pub(crate) fn verify_close(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     )?;
     let requested_at = known_at(args)?;
     let capability = ctx.capability(args, &["read", "verify"])?;
+    require_ops(&capability, &[fa::Op::Read, fa::Op::Verify])?;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         let at = book
             .read_scope(capability.holder(), &capability)??

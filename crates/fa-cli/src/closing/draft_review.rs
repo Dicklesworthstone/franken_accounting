@@ -242,6 +242,27 @@ pub(super) fn stage_assets(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             STAGE_EXAMPLE,
         )
     })?;
+    let mut bindings = BTreeMap::new();
+    for binding in args.flag_all("--evidence") {
+        let (schedule, document) = binding.split_once("=D:").ok_or_else(|| {
+            usage(
+                "--evidence must bind <schedule-entry>=D:<oid>",
+                STAGE_EXAMPLE,
+            )
+        })?;
+        let schedule = parse_vid(schedule, "asset schedule entry")?;
+        let document = Oid(parse_digest(document, "asset evidence document oid")?);
+        if !bindings
+            .entry(schedule)
+            .or_insert_with(BTreeSet::new)
+            .insert(document)
+        {
+            return Err(usage(
+                "duplicate evidence binding for an asset schedule",
+                STAGE_EXAMPLE,
+            ));
+        }
+    }
     let principal = ctx.principal(args);
     let capability = ctx.capability(args, &["read", "post"])?;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
@@ -264,27 +285,6 @@ pub(super) fn stage_assets(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "schedule {:032x} has no due charge at that prefix",
                     schedule.0
                 ),
-                STAGE_EXAMPLE,
-            ));
-        }
-    }
-    let mut bindings = BTreeMap::new();
-    for binding in args.flag_all("--evidence") {
-        let (schedule, document) = binding.split_once("=D:").ok_or_else(|| {
-            usage(
-                "--evidence must bind <schedule-entry>=D:<oid>",
-                STAGE_EXAMPLE,
-            )
-        })?;
-        let schedule = parse_vid(schedule, "asset schedule entry")?;
-        let document = Oid(parse_digest(document, "asset evidence document oid")?);
-        if !bindings
-            .entry(schedule)
-            .or_insert_with(BTreeSet::new)
-            .insert(document)
-        {
-            return Err(usage(
-                "duplicate evidence binding for an asset schedule",
                 STAGE_EXAMPLE,
             ));
         }
@@ -433,6 +433,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         &["read"]
     };
     let capability = ctx.capability(args, ops)?;
+    let files = &ctx.files;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         let scope = book.read_scope(principal, &capability)??;
         if certify {
@@ -448,6 +449,16 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         if known_at.is_some() {
             require_recorded_prefix(book, seq, EXAMPLE)?;
         }
+        if let Some(path) = args.flag("--certificate-out")
+            && files.resolve(path).exists()
+        {
+            return Err(usage(
+                format!(
+                    "certificate file {path} already exists; an existing path is never overwritten"
+                ),
+                "choose a new --certificate-out path",
+            ));
+        }
         Ok(())
     })?;
     if let Some(seq) = known_at {
@@ -459,16 +470,6 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let diff = book.draft_diff_at(principal, &capability, name, period, known_at)??;
         ctx.out.at_prefix(&book, diff.source_known_at);
         return render_draft_diff(&ctx.out, &book, &diff, None);
-    }
-    if let Some(path) = args.flag("--certificate-out")
-        && ctx.files.resolve(path).exists()
-    {
-        return Err(usage(
-            format!(
-                "certificate file {path} already exists; an existing path is never overwritten"
-            ),
-            "choose a new --certificate-out path",
-        ));
     }
     let certified =
         book.certify_draft_diff_at(principal, &capability, name, period, known_at)??;

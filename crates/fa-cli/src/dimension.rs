@@ -714,6 +714,23 @@ pub(crate) fn tb(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ));
     };
     registered(dimension, TB)?;
+    let as_of = if let Some(date) = args.flag("--as-of") {
+        if args.flag("--period").is_some()
+            || args.flag("--fiscal-year").is_some()
+            || args.switch("--activity")
+        {
+            return Err(usage(
+                "--as-of cannot be combined with --period, --fiscal-year or --activity",
+                TB,
+            ));
+        }
+        Some(
+            DateDay::parse(date)
+                .map_err(|e| usage(format!("--as-of `{date}`: {e:?}"), "--as-of YYYY-MM-DD"))?,
+        )
+    } else {
+        None
+    };
     let who = ctx.principal(args);
     let certify = args.switch("--certify") || args.flag("--certificate-out").is_some();
     let cap = ctx.capability(
@@ -746,20 +763,8 @@ pub(crate) fn tb(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if let Some(seq) = known_at {
         ctx.out.at_prefix(&book, seq);
     }
-    let selection = if let Some(date) = args.flag("--as-of") {
-        if args.flag("--period").is_some()
-            || args.flag("--fiscal-year").is_some()
-            || args.switch("--activity")
-        {
-            return Err(usage(
-                "--as-of cannot be combined with --period, --fiscal-year or --activity",
-                TB,
-            ));
-        }
-        TrialBalanceSelection::AsOf(
-            DateDay::parse(date)
-                .map_err(|e| usage(format!("--as-of `{date}`: {e:?}"), "--as-of YYYY-MM-DD"))?,
-        )
+    let selection = if let Some(day) = as_of {
+        TrialBalanceSelection::AsOf(day)
     } else {
         let periods = selected_periods_at(args, &mut book, who, &cap, known_at)?;
         if args.switch("--activity") {

@@ -61,18 +61,18 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
         if certify {
             fa_policy::admit_direct_write(&capability)
                 .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            admit_whole_book_read(
+                book,
+                &capability,
+                &[fa_policy::Op::Produce],
+                "consolidating the group",
+            )?;
         }
-        admit_whole_book_read(
-            book,
-            &capability,
-            if certify {
-                &[fa_policy::Op::Produce]
-            } else {
-                &[]
-            },
-            "consolidating the group",
-        )?;
+        let scope = book.read_scope(who, &capability)??;
         let (seq, requested_utc_ns) = known_at_read_flag(args, book, out, &capability)?;
+        if !certify {
+            scope.admit_whole_book(seq)??;
+        }
         if certify && requested_utc_ns.is_some() {
             return Err(usage(
                 "a consolidation certificate binds a recorded sequence; an instant's TimeEvidence is not part of its format",

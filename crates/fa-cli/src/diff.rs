@@ -80,12 +80,7 @@ pub(crate) fn diff_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .filter(|n| (1..=MAX_LIMIT).contains(n))
             .ok_or_else(|| usage(format!("--limit `{raw}` is not 1..={MAX_LIMIT}"), EXAMPLE))?,
     };
-    let capability = ctx.capability(args, &["read"])?;
-    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
-        admit_whole_book_read(book, &capability, &[], "diffing the ledger")
-    })?;
-    let (to, to_time) = frontier(args, "--to", &book)?;
-    let selection = if let Some(date) = args.flag("--as-of") {
+    let as_of = if let Some(date) = args.flag("--as-of") {
         if args.flag("--period").is_some()
             || args.flag("--fiscal-year").is_some()
             || args.switch("--activity")
@@ -95,12 +90,48 @@ pub(crate) fn diff_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 EXAMPLE,
             ));
         }
-        let day = DateDay::parse(date).map_err(|e| {
+        Some(DateDay::parse(date).map_err(|e| {
             usage(
                 format!("{e}; --as-of requires a civil date"),
                 "--as-of YYYY-MM-DD",
             )
-        })?;
+        })?)
+    } else {
+        None
+    };
+    let capability = ctx.capability(args, &["read"])?;
+    let mut resolved = None;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        admit_whole_book_read(book, &capability, &[], "diffing the ledger")?;
+        let (to, to_time) = frontier(args, "--to", book)?;
+        let (from_opt, _) = frontier(args, "--from", book)?;
+        let head = book.head()?;
+        for seq in [from_opt, to].into_iter().flatten() {
+            if seq > head {
+                return Err(Fail::Book(fa::BookError::Registers(
+                    fa_registers::RegisterError::InvalidSelection(format!(
+                        "known-at sequence {} is beyond book head {}",
+                        seq.0, head.0
+                    )),
+                )));
+            }
+        }
+        let from_cmp = from_opt.unwrap_or(head);
+        let to_cmp = to.unwrap_or(head);
+        if from_cmp > to_cmp {
+            return Err(Fail::Book(fa::BookError::Registers(
+                fa_registers::RegisterError::InvalidSelection(format!(
+                    "--from {} is after --to {}: a diff runs forward in recorded time",
+                    from_cmp.0, to_cmp.0
+                )),
+            )));
+        }
+        resolved = Some((from_opt, to, to_time));
+        Ok(())
+    })?;
+    let (from_opt, to, to_time) =
+        resolved.ok_or_else(|| Fail::Internal("diff frontier selection is missing".into()))?;
+    let selection = if let Some(day) = as_of {
         TrialBalanceSelection::AsOf(day)
     } else {
         let periods = selected_periods_at(args, &mut book, capability.holder(), &capability, to)?;
@@ -110,7 +141,7 @@ pub(crate) fn diff_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             TrialBalanceSelection::Periods(periods)
         }
     };
-    let from = match frontier(args, "--from", &book)?.0 {
+    let from = match from_opt {
         Some(seq) => seq,
         None => book.head()?,
     };

@@ -3147,12 +3147,8 @@ fn admit_bound_command(ctx: &Ctx<'_>, verb: &Verb, args: &Args) -> Result<(), Fa
         || admission_args.flag("--scenario").is_some();
     let direct_trunk_review_or_write = !preview_or_branch
         && ((verb.name == "post" && admission_args.flag("--review").is_some())
-            || (verb.name == "close"
-                && (sub == Some("map")
-                    || (sub == Some("year-end") && admission_args.switch("--yes"))))
-            || (matches!(verb.name.as_str(), "allocate" | "settle")
-                && sub != Some("approve")
-                && !admission_args.switch("--approve"))
+            || (verb.name == "close" && matches!(sub, Some("map" | "year-end")))
+            || matches!(verb.name.as_str(), "allocate" | "settle" | "approve")
             || (matches!(verb.name.as_str(), "reverse" | "replace")
                 && admission_args.flag("--review").is_some())
             || (verb.name == "event" && sub == Some("record")));
@@ -3166,6 +3162,11 @@ fn admit_bound_command(ctx: &Ctx<'_>, verb: &Verb, args: &Args) -> Result<(), Fa
                 &fa_policy::Denial::AgentOnTrunk,
             )));
         }
+    }
+    if verb.name == "commit" && authority.capability().profile() == fa_policy::Profile::Agent {
+        return Err(Fail::Refusal(fa_journal::policy::refusal(
+            &fa_policy::Denial::AgentOnTrunk,
+        )));
     }
     bound_scope_refusal(
         authority.capability(),
@@ -5618,7 +5619,15 @@ fn chart_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 _ => return Err(usage("chart show needs exactly one account code", EXAMPLE)),
             };
             let capability = ctx.capability(args, &["read"])?;
-            let book = ctx.books.open(args)?;
+            let book = ctx.books.open_admitted(args, |book| {
+                fa_policy::admit_read(&capability, capability.holder(), book.context().book_id)
+                    .and_then(|()| {
+                        fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None)
+                    })
+                    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+                book.admit_current(&capability)??;
+                Ok(())
+            })?;
             let chart = book.chart_at(book.head()?, &capability)??;
             let units = &book.context().units;
             let accounts = chart.accounts();
@@ -6273,11 +6282,31 @@ fn approve_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         let capability = ctx.capability(args, &["approve"])?;
         let routed_through_daemon = ctx.routed_through_daemon();
-        let mut book = ctx.books.open(args)?;
-        // Admit current launch authority before observing group input or the
-        // client key. Validate the complete selection before loading that key
-        // or publishing the first native approval.
-        let digests = read_approval_group(&ctx.files, input)?;
+        let files = &ctx.files;
+        let mut parsed_digests = None;
+        let mut book = ctx.books.open_admitted(args, |book| {
+            fa_policy::admit_base(
+                &capability,
+                &fa_policy::Intent {
+                    principal: capability.holder(),
+                    trunk: true,
+                    op: fa_policy::Op::Approve,
+                    book: book.context().book_id,
+                    legs: &[],
+                },
+            )
+            .and_then(|()| fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None))
+            .and_then(|()| fa_policy::require_class(&capability, None))
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            book.admit_current(&capability)??;
+            // Admit current launch authority before observing group input or the
+            // client key. Validate the complete selection before stamping HEAD,
+            // loading that key, or publishing the first native approval.
+            parsed_digests = Some(read_approval_group(files, input)?);
+            Ok(())
+        })?;
+        let digests = parsed_digests
+            .ok_or_else(|| Fail::Internal("approval group digests are missing".into()))?;
         let key = crate::principal::load_principal_key_from_files(
             &ctx.files,
             routed_through_daemon,
@@ -6304,6 +6333,19 @@ fn approve_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         let digest_text = args.require("--digest", "<64-hex review_digest>")?;
         let digest = parse_digest(digest_text, "--digest")?;
+        let preflight_cap = ctx.capability(args, &["read", "approve"])?;
+        for op in [fa_policy::Op::Read, fa_policy::Op::Approve] {
+            fa_policy::require(&preflight_cap, op, "approving a saved review")
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        }
+        if preflight_cap.profile() == fa_policy::Profile::Agent {
+            return Err(Fail::Refusal(fa_journal::policy::refusal(
+                &fa_policy::Denial::AgentOnTrunk,
+            )));
+        }
+        fa_policy::admit_direct_write(&preflight_cap)
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        ctx.books.admit_current_before_input(args, &preflight_cap)?;
         let bytes = read_review_bytes(&ctx.files, review_arg, ctx.out.is_bound())?;
         return approve_any_review_bytes(ctx, args, &bytes, digest);
     }
@@ -6320,9 +6362,31 @@ fn approve_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )
     })?;
     let digest = parse_digest(text, "--proposal")?;
-    let key = crate::principal::load_principal_key(ctx, args, "--sign-key")?;
     let capability = ctx.capability(args, &["approve"])?;
-    let mut book = ctx.books.open(args)?;
+    let routed_through_daemon = ctx.routed_through_daemon();
+    let mut book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit_base(
+            &capability,
+            &fa_policy::Intent {
+                principal: capability.holder(),
+                trunk: true,
+                op: fa_policy::Op::Approve,
+                book: book.context().book_id,
+                legs: &[],
+            },
+        )
+        .and_then(|()| fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None))
+        .and_then(|()| fa_policy::require_class(&capability, None))
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.admit_current(&capability)??;
+        Ok(())
+    })?;
+    let key = crate::principal::load_principal_key_from_files(
+        &ctx.files,
+        routed_through_daemon,
+        args,
+        "--sign-key",
+    )?;
     let approved = match &key {
         Some(key) => book.approve_signed(capability, digest, key)??,
         None => book.approve(capability, digest)??,
@@ -11486,7 +11550,21 @@ fn commit_replacement_cmd(
     let plan_digest = hex(&plan.digest().map_err(encode)?);
     let certificate_digest = hex(&plan.certificate_digest().map_err(encode)?);
     let capability = ctx.capability(args, &["post"])?;
-    let mut book = ctx.books.open(args)?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit_for_post(
+            &capability,
+            &fa_policy::Intent {
+                principal: capability.holder(),
+                trunk: true,
+                op: fa_policy::Op::Post,
+                book: book.context().book_id,
+                legs: &[],
+            },
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.admit_current(&capability)??;
+        Ok(())
+    })?;
     let (reversal, replacement) = match book.commit_replacement_plan(plan.clone(), &capability)? {
         Ok(pair) => pair,
         Err(refusal) if refusal.code == fa_journal::refusal::code::PLAN_INVALIDATED => {
@@ -11528,6 +11606,15 @@ fn commit_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ));
     }
     let path = args.require("--plan", "the exact reviewed plan file, or - for stdin")?;
+    let preflight_cap = ctx.capability(args, &["post"])?;
+    fa_policy::require(&preflight_cap, fa_policy::Op::Post, "committing a plan")
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    if preflight_cap.profile() == fa_policy::Profile::Agent {
+        return Err(Fail::Refusal(fa_journal::policy::refusal(
+            &fa_policy::Denial::AgentOnTrunk,
+        )));
+    }
+    ctx.books.admit_current_before_input(args, &preflight_cap)?;
     let plan = match read_post_plan(&ctx.files, path)? {
         CommitPlan::Post(plan) => *plan,
         CommitPlan::Replacement(plan) => return commit_replacement_cmd(ctx, args, *plan),
@@ -11571,7 +11658,21 @@ fn commit_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )?;
     }
     let capability = ctx.capability(args, &["post"])?;
-    let mut book = ctx.books.open(args)?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit_for_post(
+            &capability,
+            &fa_policy::Intent {
+                principal: capability.holder(),
+                trunk: true,
+                op: fa_policy::Op::Post,
+                book: book.context().book_id,
+                legs: &[],
+            },
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.admit_current(&capability)??;
+        Ok(())
+    })?;
     let posted = match book.commit_plan(plan.clone(), &capability)? {
         Ok(posted) => posted,
         Err(refusal) if refusal.code == fa_journal::refusal::code::PLAN_INVALIDATED => {
@@ -12165,28 +12266,74 @@ fn approve_allocation_review_bytes(
     bytes: &[u8],
     digest: [u8; 32],
 ) -> Result<(), Fail> {
-    let key = crate::principal::load_principal_key(ctx, args, "--sign-key")?;
     let capability = ctx.capability(args, &["read", "approve"])?;
-    let mut book = ctx.books.open(args)?;
+    let routed_through_daemon = ctx.routed_through_daemon();
+    enum DecodedAllocationReview {
+        Balance(Box<BalanceAllocationReview>),
+        Explicit(Box<AllocationReview>),
+    }
+    let mut decoded = None;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit_base(
+            &capability,
+            &fa_policy::Intent {
+                principal: capability.holder(),
+                trunk: true,
+                op: fa_policy::Op::Approve,
+                book: book.context().book_id,
+                legs: &[],
+            },
+        )
+        .and_then(|()| {
+            fa_policy::require(
+                &capability,
+                fa_policy::Op::Read,
+                "approving an allocation review",
+            )
+        })
+        .and_then(|()| fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None))
+        .and_then(|()| fa_policy::require_class(&capability, None))
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.admit_current(&capability)??;
+        decoded = Some(if bytes.starts_with(b"FA-BAL-REVIEW\0") {
+            DecodedAllocationReview::Balance(Box::new(
+                BalanceAllocationReview::decode(bytes).map_err(|e| {
+                    usage(
+                        format!("invalid balance allocation review: {e}"),
+                        "supply the unchanged review exported by `fa allocate --review-out`",
+                    )
+                })?,
+            ))
+        } else {
+            DecodedAllocationReview::Explicit(Box::new(AllocationReview::decode(bytes).map_err(
+                |e| {
+                    usage(
+                        format!("invalid allocation review: {e}"),
+                        "supply the unchanged review exported by `fa allocate --review-out`",
+                    )
+                },
+            )?))
+        });
+        Ok(())
+    })?;
+    let decoded =
+        decoded.ok_or_else(|| Fail::Internal("decoded allocation review is missing".into()))?;
+    let key = crate::principal::load_principal_key_from_files(
+        &ctx.files,
+        routed_through_daemon,
+        args,
+        "--sign-key",
+    )?;
     if let Some(key) = key {
         book.sign_with_principal_key(key);
     }
-    let approved = if bytes.starts_with(b"FA-BAL-REVIEW\0") {
-        let review = BalanceAllocationReview::decode(bytes).map_err(|e| {
-            usage(
-                format!("invalid balance allocation review: {e}"),
-                "supply the unchanged review exported by `fa allocate --review-out`",
-            )
-        })?;
-        book.approve_balance_allocation(&review, digest, &capability)??
-    } else {
-        let review = AllocationReview::decode(bytes).map_err(|e| {
-            usage(
-                format!("invalid allocation review: {e}"),
-                "supply the unchanged review exported by `fa allocate --review-out`",
-            )
-        })?;
-        book.approve_allocation_review(&review, digest, &capability)??
+    let approved = match decoded {
+        DecodedAllocationReview::Balance(review) => {
+            book.approve_balance_allocation(&review, digest, &capability)??
+        }
+        DecodedAllocationReview::Explicit(review) => {
+            book.approve_allocation_review(&review, digest, &capability)??
+        }
     };
     emit_approved(&ctx.out, &book, approved)
 }
@@ -12197,28 +12344,74 @@ fn approve_settlement_review_bytes(
     bytes: &[u8],
     digest: [u8; 32],
 ) -> Result<(), Fail> {
-    let key = crate::principal::load_principal_key(ctx, args, "--sign-key")?;
     let capability = ctx.capability(args, &["read", "approve"])?;
-    let mut book = ctx.books.open(args)?;
+    let routed_through_daemon = ctx.routed_through_daemon();
+    enum DecodedSettlementReview {
+        Group(Box<SettlementGroupReview>),
+        Single(Box<SettlementReview>),
+    }
+    let mut decoded = None;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit_base(
+            &capability,
+            &fa_policy::Intent {
+                principal: capability.holder(),
+                trunk: true,
+                op: fa_policy::Op::Approve,
+                book: book.context().book_id,
+                legs: &[],
+            },
+        )
+        .and_then(|()| {
+            fa_policy::require(
+                &capability,
+                fa_policy::Op::Read,
+                "approving a settlement review",
+            )
+        })
+        .and_then(|()| fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None))
+        .and_then(|()| fa_policy::require_class(&capability, None))
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.admit_current(&capability)??;
+        decoded = Some(if bytes.starts_with(b"FA-SETTLEMENT-GROUP-REVIEW\0") {
+            DecodedSettlementReview::Group(Box::new(SettlementGroupReview::decode(bytes).map_err(
+                |e| {
+                    usage(
+                        format!("invalid settlement group review: {e}"),
+                        "supply the unchanged review exported by `fa settle --review-out`",
+                    )
+                },
+            )?))
+        } else {
+            DecodedSettlementReview::Single(Box::new(SettlementReview::decode(bytes).map_err(
+                |e| {
+                    usage(
+                        format!("invalid settlement review: {e}"),
+                        "supply the unchanged review exported by `fa settle --review-out`",
+                    )
+                },
+            )?))
+        });
+        Ok(())
+    })?;
+    let decoded =
+        decoded.ok_or_else(|| Fail::Internal("decoded settlement review is missing".into()))?;
+    let key = crate::principal::load_principal_key_from_files(
+        &ctx.files,
+        routed_through_daemon,
+        args,
+        "--sign-key",
+    )?;
     if let Some(key) = key {
         book.sign_with_principal_key(key);
     }
-    let approved = if bytes.starts_with(b"FA-SETTLEMENT-GROUP-REVIEW\0") {
-        let review = SettlementGroupReview::decode(bytes).map_err(|e| {
-            usage(
-                format!("invalid settlement group review: {e}"),
-                "supply the unchanged review exported by `fa settle --review-out`",
-            )
-        })?;
-        book.approve_settlement_group_review(&review, digest, &capability)??
-    } else {
-        let review = SettlementReview::decode(bytes).map_err(|e| {
-            usage(
-                format!("invalid settlement review: {e}"),
-                "supply the unchanged review exported by `fa settle --review-out`",
-            )
-        })?;
-        book.approve_settlement_review(&review, digest, &capability)??
+    let approved = match decoded {
+        DecodedSettlementReview::Group(review) => {
+            book.approve_settlement_group_review(&review, digest, &capability)??
+        }
+        DecodedSettlementReview::Single(review) => {
+            book.approve_settlement_review(&review, digest, &capability)??
+        }
     };
     emit_approved(&ctx.out, &book, approved)
 }
@@ -13048,6 +13241,19 @@ fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let review_arg = args.require("--review", "<file|-|hex>")?;
         let digest_text = args.require("--digest", "<64-hex review_digest>")?;
         let digest = parse_digest(digest_text, "--digest")?;
+        let preflight_cap = ctx.capability(args, &["read", "approve"])?;
+        for op in [fa_policy::Op::Read, fa_policy::Op::Approve] {
+            fa_policy::require(&preflight_cap, op, "approving an allocation review")
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        }
+        if preflight_cap.profile() == fa_policy::Profile::Agent {
+            return Err(Fail::Refusal(fa_journal::policy::refusal(
+                &fa_policy::Denial::AgentOnTrunk,
+            )));
+        }
+        fa_policy::admit_direct_write(&preflight_cap)
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        ctx.books.admit_current_before_input(args, &preflight_cap)?;
         let bytes = read_review_bytes(&ctx.files, review_arg, ctx.out.is_bound())?;
         return approve_allocation_review_bytes(ctx, args, &bytes, digest);
     }
@@ -13085,65 +13291,81 @@ fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         ctx.books.admit_current_before_input(args, &capability)?;
         let bytes = read_review_bytes(&ctx.files, review_arg, out.is_bound())?;
-        // Current authority (holder, book, expiry, revocation) is admitted
-        // before the book is observed or the basis document is written.
-        let mut book = ctx
-            .books
-            .open_admitted(args, |book| admit_allocation(book, who, &capability))?;
-        let plan = if bytes.starts_with(b"FA-BAL-REVIEW\0") {
-            let review = BalanceAllocationReview::decode(&bytes).map_err(|e| {
-                usage(
-                    format!("invalid balance allocation review: {e}"),
-                    "supply the unchanged review exported by `fa allocate --review-out`",
-                )
-            })?;
-            admit_allocation_restore(&book, &capability, review.review().proposal(), || {
-                review.verify_for(&digest)
-            })?;
-            let prop_digest = review.review().proposal_digest().map_err(|e| {
-                usage(
-                    format!("invalid allocation review proposal: {e}"),
-                    "supply an unchanged review",
-                )
-            })?;
-            let approvals = args
-                .flag_all("--approval")
-                .iter()
-                .map(|v| {
-                    Ok(fa_model::ApprovalRef {
-                        approval_vid: parse_vid(v, "--approval")?,
-                        approved_digest: prop_digest,
+        enum RestoredAllocation {
+            Balance(Box<BalanceAllocationReview>, Vec<fa_model::ApprovalRef>),
+            Explicit(Box<AllocationReview>, Vec<fa_model::ApprovalRef>),
+        }
+        let mut restored = None;
+        // Current authority (holder, book, expiry, revocation) and review
+        // integrity are admitted before the book is observed or logged.
+        let mut book = ctx.books.open_admitted(args, |book| {
+            admit_allocation(book, who, &capability)?;
+            restored = Some(if bytes.starts_with(b"FA-BAL-REVIEW\0") {
+                let review = BalanceAllocationReview::decode(&bytes).map_err(|e| {
+                    usage(
+                        format!("invalid balance allocation review: {e}"),
+                        "supply the unchanged review exported by `fa allocate --review-out`",
+                    )
+                })?;
+                admit_allocation_restore(book, &capability, review.review().proposal(), || {
+                    review.verify_for(&digest)
+                })?;
+                let prop_digest = review.review().proposal_digest().map_err(|e| {
+                    usage(
+                        format!("invalid allocation review proposal: {e}"),
+                        "supply an unchanged review",
+                    )
+                })?;
+                let approvals = args
+                    .flag_all("--approval")
+                    .iter()
+                    .map(|v| {
+                        Ok(fa_model::ApprovalRef {
+                            approval_vid: parse_vid(v, "--approval")?,
+                            approved_digest: prop_digest,
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>, Fail>>()?;
-            book.plan_balance_allocation_with_driver(&review, digest, approvals, &capability)??
-        } else {
-            let review = AllocationReview::decode(&bytes).map_err(|e| {
-                usage(
-                    format!("invalid allocation review: {e}"),
-                    "supply the unchanged review exported by `fa allocate --review-out`",
-                )
-            })?;
-            admit_allocation_restore(&book, &capability, review.proposal(), || {
-                review.verify_for(&digest)
-            })?;
-            let prop_digest = review.proposal_digest().map_err(|e| {
-                usage(
-                    format!("invalid allocation review proposal: {e}"),
-                    "supply an unchanged review",
-                )
-            })?;
-            let approvals = args
-                .flag_all("--approval")
-                .iter()
-                .map(|v| {
-                    Ok(fa_model::ApprovalRef {
-                        approval_vid: parse_vid(v, "--approval")?,
-                        approved_digest: prop_digest,
+                    .collect::<Result<Vec<_>, Fail>>()?;
+                RestoredAllocation::Balance(Box::new(review), approvals)
+            } else {
+                let review = AllocationReview::decode(&bytes).map_err(|e| {
+                    usage(
+                        format!("invalid allocation review: {e}"),
+                        "supply the unchanged review exported by `fa allocate --review-out`",
+                    )
+                })?;
+                admit_allocation_restore(book, &capability, review.proposal(), || {
+                    review.verify_for(&digest)
+                })?;
+                let prop_digest = review.proposal_digest().map_err(|e| {
+                    usage(
+                        format!("invalid allocation review proposal: {e}"),
+                        "supply an unchanged review",
+                    )
+                })?;
+                let approvals = args
+                    .flag_all("--approval")
+                    .iter()
+                    .map(|v| {
+                        Ok(fa_model::ApprovalRef {
+                            approval_vid: parse_vid(v, "--approval")?,
+                            approved_digest: prop_digest,
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>, Fail>>()?;
-            book.plan_allocation_with_driver(&review, digest, approvals, &capability)??
+                    .collect::<Result<Vec<_>, Fail>>()?;
+                RestoredAllocation::Explicit(Box::new(review), approvals)
+            });
+            Ok(())
+        })?;
+        let restored = restored
+            .ok_or_else(|| Fail::Internal("restored allocation review is missing".into()))?;
+        let plan = match restored {
+            RestoredAllocation::Balance(review, approvals) => {
+                book.plan_balance_allocation_with_driver(&review, digest, approvals, &capability)??
+            }
+            RestoredAllocation::Explicit(review, approvals) => {
+                book.plan_allocation_with_driver(&review, digest, approvals, &capability)??
+            }
         };
         if args.switch("--dry-run") {
             return emit_post_plan(out, &book, &ctx.files, args, &plan, &capability);
@@ -13582,6 +13804,19 @@ fn settle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let review_arg = args.require("--review", "<file|-|hex>")?;
         let digest_text = args.require("--digest", "<64-hex review_digest>")?;
         let digest = parse_digest(digest_text, "--digest")?;
+        let preflight_cap = ctx.capability(args, &["read", "approve"])?;
+        for op in [fa_policy::Op::Read, fa_policy::Op::Approve] {
+            fa_policy::require(&preflight_cap, op, "approving a settlement review")
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        }
+        if preflight_cap.profile() == fa_policy::Profile::Agent {
+            return Err(Fail::Refusal(fa_journal::policy::refusal(
+                &fa_policy::Denial::AgentOnTrunk,
+            )));
+        }
+        fa_policy::admit_direct_write(&preflight_cap)
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        ctx.books.admit_current_before_input(args, &preflight_cap)?;
         let bytes = read_review_bytes(&ctx.files, review_arg, ctx.out.is_bound())?;
         return approve_settlement_review_bytes(ctx, args, &bytes, digest);
     }
@@ -13621,109 +13856,129 @@ fn settle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         ctx.books.admit_current_before_input(args, &capability)?;
         let bytes = read_review_bytes(&ctx.files, review_arg, out.is_bound())?;
+        enum RestoredSettlement {
+            Group(
+                Box<SettlementGroupReview>,
+                Vec<fa_model::ApprovalRef>,
+                String,
+            ),
+            Single(Box<SettlementReview>, Vec<fa_model::ApprovalRef>, String),
+        }
+        let mut restored = None;
         let mut book = ctx.books.open_admitted(args, |book| {
             book.read_scope(who, &capability)??;
-            Ok(())
-        })?;
-        let (plan, class_name) = if bytes.starts_with(b"FA-SETTLEMENT-GROUP-REVIEW\0") {
-            let review = SettlementGroupReview::decode(&bytes).map_err(|e| {
-                usage(
-                    format!("invalid settlement group review: {e}"),
-                    "supply the unchanged review exported by `fa settle --review-out`",
-                )
-            })?;
-            if let Some(expected) = expected_digest {
-                let actual = review.digest().map_err(|e| {
+            restored = Some(if bytes.starts_with(b"FA-SETTLEMENT-GROUP-REVIEW\0") {
+                let review = SettlementGroupReview::decode(&bytes).map_err(|e| {
                     usage(
                         format!("invalid settlement group review: {e}"),
+                        "supply the unchanged review exported by `fa settle --review-out`",
+                    )
+                })?;
+                if let Some(expected) = expected_digest {
+                    let actual = review.digest().map_err(|e| {
+                        usage(
+                            format!("invalid settlement group review: {e}"),
+                            "supply an unchanged review",
+                        )
+                    })?;
+                    if actual != expected {
+                        return Err(Refusal::new(
+                            fa_journal::refusal::code::PLAN_INVALIDATED,
+                            exit::CONFLICT,
+                            "settlement group review digest does not match --digest",
+                            "fa:settlement-group-review:v1; plan §5.7 / §10.4",
+                            "supply the unchanged review and its matching --digest",
+                        )
+                        .into());
+                    }
+                }
+                let prop_digest = review.proposal().proposal_digest().map_err(|e| {
+                    usage(
+                        format!("invalid settlement proposal: {e}"),
                         "supply an unchanged review",
                     )
                 })?;
-                if actual != expected {
-                    return Err(Refusal::new(
-                        fa_journal::refusal::code::PLAN_INVALIDATED,
-                        exit::CONFLICT,
-                        "settlement group review digest does not match --digest",
-                        "fa:settlement-group-review:v1; plan §5.7 / §10.4",
-                        "supply the unchanged review and its matching --digest",
-                    )
-                    .into());
-                }
-            }
-            let prop_digest = review.proposal().proposal_digest().map_err(|e| {
-                usage(
-                    format!("invalid settlement proposal: {e}"),
-                    "supply an unchanged review",
-                )
-            })?;
-            let approvals = args
-                .flag_all("--approval")
-                .iter()
-                .map(|v| {
-                    Ok(fa_model::ApprovalRef {
-                        approval_vid: parse_vid(v, "--approval")?,
-                        approved_digest: prop_digest,
+                let approvals = args
+                    .flag_all("--approval")
+                    .iter()
+                    .map(|v| {
+                        Ok(fa_model::ApprovalRef {
+                            approval_vid: parse_vid(v, "--approval")?,
+                            approved_digest: prop_digest,
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>, Fail>>()?;
-            let class_name = review
-                .proposal()
-                .class
-                .name()
-                .unwrap_or("Original")
-                .to_string();
-            let group_plan =
-                book.plan_settlement_group_review(&review, approvals, &capability)??;
-            (group_plan.into_post_plan(), class_name)
-        } else {
-            let review = SettlementReview::decode(&bytes).map_err(|e| {
-                usage(
-                    format!("invalid settlement review: {e}"),
-                    "supply the unchanged review exported by `fa settle --review-out`",
-                )
-            })?;
-            if let Some(expected) = expected_digest {
-                let actual = review.digest().map_err(|e| {
+                    .collect::<Result<Vec<_>, Fail>>()?;
+                let class_name = review
+                    .proposal()
+                    .class
+                    .name()
+                    .unwrap_or("Original")
+                    .to_string();
+                RestoredSettlement::Group(Box::new(review), approvals, class_name)
+            } else {
+                let review = SettlementReview::decode(&bytes).map_err(|e| {
                     usage(
                         format!("invalid settlement review: {e}"),
+                        "supply the unchanged review exported by `fa settle --review-out`",
+                    )
+                })?;
+                if let Some(expected) = expected_digest {
+                    let actual = review.digest().map_err(|e| {
+                        usage(
+                            format!("invalid settlement review: {e}"),
+                            "supply an unchanged review",
+                        )
+                    })?;
+                    if actual != expected {
+                        return Err(Refusal::new(
+                            fa_journal::refusal::code::PLAN_INVALIDATED,
+                            exit::CONFLICT,
+                            "settlement review digest does not match --digest",
+                            "fa:settlement-review:v1; plan §5.7 / §10.4",
+                            "supply the unchanged review and its matching --digest",
+                        )
+                        .into());
+                    }
+                }
+                let prop_digest = review.proposal().proposal_digest().map_err(|e| {
+                    usage(
+                        format!("invalid settlement proposal: {e}"),
                         "supply an unchanged review",
                     )
                 })?;
-                if actual != expected {
-                    return Err(Refusal::new(
-                        fa_journal::refusal::code::PLAN_INVALIDATED,
-                        exit::CONFLICT,
-                        "settlement review digest does not match --digest",
-                        "fa:settlement-review:v1; plan §5.7 / §10.4",
-                        "supply the unchanged review and its matching --digest",
-                    )
-                    .into());
-                }
-            }
-            let prop_digest = review.proposal().proposal_digest().map_err(|e| {
-                usage(
-                    format!("invalid settlement proposal: {e}"),
-                    "supply an unchanged review",
-                )
-            })?;
-            let approvals = args
-                .flag_all("--approval")
-                .iter()
-                .map(|v| {
-                    Ok(fa_model::ApprovalRef {
-                        approval_vid: parse_vid(v, "--approval")?,
-                        approved_digest: prop_digest,
+                let approvals = args
+                    .flag_all("--approval")
+                    .iter()
+                    .map(|v| {
+                        Ok(fa_model::ApprovalRef {
+                            approval_vid: parse_vid(v, "--approval")?,
+                            approved_digest: prop_digest,
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>, Fail>>()?;
-            let class_name = review
-                .proposal()
-                .class
-                .name()
-                .unwrap_or("Original")
-                .to_string();
-            let single_plan = book.plan_settlement_review(&review, approvals, &capability)??;
-            (single_plan.into_post_plan(), class_name)
+                    .collect::<Result<Vec<_>, Fail>>()?;
+                let class_name = review
+                    .proposal()
+                    .class
+                    .name()
+                    .unwrap_or("Original")
+                    .to_string();
+                RestoredSettlement::Single(Box::new(review), approvals, class_name)
+            });
+            Ok(())
+        })?;
+        let restored = restored
+            .ok_or_else(|| Fail::Internal("restored settlement review is missing".into()))?;
+        let (plan, class_name) = match restored {
+            RestoredSettlement::Group(review, approvals, class_name) => {
+                let group_plan =
+                    book.plan_settlement_group_review(&review, approvals, &capability)??;
+                (group_plan.into_post_plan(), class_name)
+            }
+            RestoredSettlement::Single(review, approvals, class_name) => {
+                let single_plan =
+                    book.plan_settlement_review(&review, approvals, &capability)??;
+                (single_plan.into_post_plan(), class_name)
+            }
         };
         if args.switch("--dry-run") {
             return emit_post_plan(out, &book, &ctx.files, args, &plan, &capability);
@@ -18150,7 +18405,15 @@ fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "fa verify projections --book <dir> [--json]",
                 ));
             }
-            let book = ctx.books.open(args)?;
+            let capability = ctx.capability(args, &["read", "verify"])?;
+            let book = ctx.books.open_admitted(args, |book| {
+                admit_whole_book_read(
+                    book,
+                    &capability,
+                    &[fa_policy::Op::Verify],
+                    "verifying leg projections",
+                )
+            })?;
             let v = book.verify_projections(None)?;
             out.known_at(v.known_at);
             let fields = vec![
@@ -18185,7 +18448,15 @@ fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             }
         }
         Some("availability") => {
-            let book = ctx.books.open(args)?;
+            let capability = ctx.capability(args, &["read", "verify"])?;
+            let book = ctx.books.open_admitted(args, |book| {
+                admit_whole_book_read(
+                    book,
+                    &capability,
+                    &[fa_policy::Op::Verify],
+                    "verifying availability",
+                )
+            })?;
             let v = book.verify_availability()?;
             let units = &book.context().units;
             let unit_of: std::collections::BTreeMap<String, fa_money::UnitId> = book
@@ -18226,7 +18497,15 @@ fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             }
         }
         Some("open-items") => {
-            let book = ctx.books.open(args)?;
+            let capability = ctx.capability(args, &["read", "verify"])?;
+            let book = ctx.books.open_admitted(args, |book| {
+                admit_whole_book_read(
+                    book,
+                    &capability,
+                    &[fa_policy::Op::Verify],
+                    "verifying open items",
+                )
+            })?;
             let v = book.verify_open_items()?;
             let drift: Vec<Json> = v
                 .drift

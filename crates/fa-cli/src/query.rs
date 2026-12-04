@@ -196,6 +196,18 @@ pub(crate) fn query_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             CERTIFY_EXAMPLE,
         ));
     }
+    let parsed_instant = match &profiled.known_at {
+        QueryKnownAt::Instant(raw) => Some((
+            raw.as_str(),
+            fa_time::UtcInstant::parse(raw).map_err(|error| {
+                usage(
+                    format!("AS KNOWN AT '{raw}': {error}"),
+                    "AS KNOWN AT HEAD | <commit sequence> | '2026-03-15T00:00:00Z'",
+                )
+            })?,
+        )),
+        _ => None,
+    };
     let capability = ctx.capability(
         args,
         if certify {
@@ -205,6 +217,7 @@ pub(crate) fn query_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         },
     )?;
     let is_trunk = args.flag("--branch").is_none_or(|branch| branch == "trunk");
+    let mut resolved_selector: Option<(CommitSeq, Option<fa::InstantSelection>)> = None;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         if certify {
             // CLI certification retains an artifact at HEAD. The library's
@@ -226,15 +239,56 @@ pub(crate) fn query_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
             book.read_scope(capability.holder(), &capability)??;
         }
-        if is_trunk && let QueryKnownAt::Seq(seq) = &profiled.known_at {
-            let head = book.head()?;
-            if *seq > head.0 {
-                return Err(Fail::Book(fa::BookError::Registers(
-                    fa_registers::RegisterError::InvalidSelection(format!(
-                        "known-at sequence {} is beyond book head {}",
-                        seq, head.0
-                    )),
-                )));
+        if is_trunk {
+            match &profiled.known_at {
+                QueryKnownAt::Seq(seq) => {
+                    let head = book.head()?;
+                    if *seq > head.0 {
+                        return Err(Fail::Book(fa::BookError::Registers(
+                            fa_registers::RegisterError::InvalidSelection(format!(
+                                "known-at sequence {} is beyond book head {}",
+                                seq, head.0
+                            )),
+                        )));
+                    }
+                    resolved_selector = Some((CommitSeq(*seq), None));
+                }
+                QueryKnownAt::Instant(_) => {
+                    let (raw, instant) = parsed_instant.ok_or_else(|| {
+                        Fail::Internal("parsed query instant is missing".into())
+                    })?;
+                    let time = book.resolve_known_at_instant(instant.unix_ns())??;
+                    if certify {
+                        return Err(usage(
+                            "a query certificate binds a recorded sequence; this statement selects an instant",
+                            format!(
+                                "replace AS KNOWN AT '{raw}' with AS KNOWN AT {} to certify the resolved query",
+                                time.resolution.resolved_seq
+                            ),
+                        ));
+                    }
+                    resolved_selector = Some((CommitSeq(time.resolution.resolved_seq), Some(time)));
+                }
+                QueryKnownAt::Reported(view) => {
+                    // The profile refuses a view without FOR PERIOD.
+                    let period = profiled.period.as_deref().ok_or_else(|| {
+                        Fail::Internal("a restatement view compiled without its period".into())
+                    })?;
+                    let view = crate::issuance::query_view(view)?;
+                    let seq =
+                        crate::issuance::reported_known_at(book, &capability, &view, period)?;
+                    if certify {
+                        return Err(usage(
+                            "a query certificate binds a recorded sequence; this statement selects a restatement view",
+                            format!(
+                                "replace the view with AS KNOWN AT {} to certify the period as it was reported",
+                                seq.0
+                            ),
+                        ));
+                    }
+                    resolved_selector = Some((seq, None));
+                }
+                QueryKnownAt::Head => {}
             }
         }
         Ok(())
@@ -245,47 +299,14 @@ pub(crate) fn query_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         // period or a native parse refusal) at that same authorized coordinate.
         ctx.out.at_prefix(&book, CommitSeq(*seq));
     }
-    let known_at = match &profiled.known_at {
-        QueryKnownAt::Head => book.head()?,
-        QueryKnownAt::Seq(seq) => CommitSeq(*seq),
-        QueryKnownAt::Instant(raw) => {
-            let instant = fa_time::UtcInstant::parse(raw).map_err(|error| {
-                usage(
-                    format!("AS KNOWN AT '{raw}': {error}"),
-                    "AS KNOWN AT HEAD | <commit sequence> | '2026-03-15T00:00:00Z'",
-                )
-            })?;
-            let time = book.resolve_known_at_instant(instant.unix_ns())??;
-            if certify {
-                return Err(usage(
-                    "a query certificate binds a recorded sequence; this statement selects an instant",
-                    format!(
-                        "replace AS KNOWN AT '{raw}' with AS KNOWN AT {} to certify the resolved query",
-                        time.resolution.resolved_seq
-                    ),
-                ));
-            }
-            ctx.out.time_selection(Some(&time));
-            CommitSeq(time.resolution.resolved_seq)
-        }
-        QueryKnownAt::Reported(view) => {
-            // The profile refuses a view without FOR PERIOD.
-            let period = profiled.period.as_deref().ok_or_else(|| {
-                Fail::Internal("a restatement view compiled without its period".into())
-            })?;
-            let view = crate::issuance::query_view(view)?;
-            let seq = crate::issuance::reported_known_at(&book, &capability, &view, period)?;
-            if certify {
-                return Err(usage(
-                    "a query certificate binds a recorded sequence; this statement selects a restatement view",
-                    format!(
-                        "replace the view with AS KNOWN AT {} to certify the period as it was reported",
-                        seq.0
-                    ),
-                ));
+    let known_at = match resolved_selector {
+        Some((seq, time)) => {
+            if let Some(time) = time {
+                ctx.out.time_selection(Some(&time));
             }
             seq
         }
+        None => book.head()?,
     };
     ctx.out.at_prefix(&book, known_at);
     if certify {

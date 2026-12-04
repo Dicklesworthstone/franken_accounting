@@ -1383,13 +1383,14 @@ fn reconciliation_status(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )?)),
     };
     let capability = ctx.capability(args, &["read", "reconcile"])?;
-    let mut book = ctx.books.open_admitted(args, |book| {
-        book.admit_bank_match_history(&capability, known_at)??;
+    let mut admitted_at = None;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        admitted_at = Some(book.admit_bank_match_history(&capability, known_at)??);
         Ok(())
     })?;
-    if let Some(seq) = known_at {
-        ctx.out.known_at(seq);
-    }
+    let at = admitted_at
+        .ok_or_else(|| Fail::Internal("admitted bank reconciliation prefix is absent".into()))?;
+    ctx.out.at_prefix(&book, at);
     let status = book.bank_reconciliation_status(
         &capability,
         BankStatusRequest {
@@ -1536,15 +1537,16 @@ fn match_history(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )?)),
     };
     let capability = ctx.capability(args, &["read", "reconcile"])?;
-    let mut book = ctx.books.open_admitted(args, |book| {
+    let mut admitted_at = None;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         // Native admission checks current revocation and the selected reach
         // before history hydration or response metadata is available.
-        book.admit_bank_match_history(&capability, known_at)??;
+        admitted_at = Some(book.admit_bank_match_history(&capability, known_at)??);
         Ok(())
     })?;
-    if let Some(seq) = known_at {
-        ctx.out.known_at(seq);
-    }
+    let at = admitted_at
+        .ok_or_else(|| Fail::Internal("admitted bank history prefix is absent".into()))?;
+    ctx.out.at_prefix(&book, at);
     let history = book.bank_match_history(&capability, known_at, None)??;
     let account = account_code.map(|code| account_vid(book.context().book_id, code));
     let in_scope = |recorded: &BankMatchRecorded| {

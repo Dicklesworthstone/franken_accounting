@@ -2304,3 +2304,470 @@ fn batch5_future_known_at_and_since_refuse_before_access_event() {
         );
     }
 }
+
+#[test]
+fn batch7_clean_surface_pre_access_and_scope_regressions() {
+    let f = Fixture::new();
+    let (reader, _) = f.issue("batch7-reader", &["read"]);
+    let (auditor, _) = f.issue("batch7-auditor", &["read", "produce", "verify"]);
+    let (controller, _) = f.issue("batch7-controller", &["read", "post", "close"]);
+    let march_token = "batch7-march.token";
+    f.ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "batch7-march",
+        "--profile",
+        "human",
+        "--op",
+        "read",
+        "--grant",
+        "read",
+        "--period",
+        "FY2026-P03",
+        "--out",
+        march_token,
+        "--grant",
+        "issue_capability",
+    ]);
+
+    let pin_seq = f.head();
+    let pin = pin_seq.to_string();
+    let (full_bank, _) = f.issue("batch7-bank", &["read", "reconcile"]);
+    let (dry_run_approver, _) = (
+        "batch7-dry-run-approver.token",
+        f.ok(&[
+            "capability",
+            "issue",
+            "--holder",
+            "batch7-dry-run-approver",
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--grant",
+            "read",
+            "--op",
+            "post",
+            "--grant",
+            "post",
+            "--op",
+            "close",
+            "--grant",
+            "close",
+            "--op",
+            "approve",
+            "--grant",
+            "approve",
+            "--requires-dry-run",
+            "--out",
+            "batch7-dry-run-approver.token",
+            "--grant",
+            "issue_capability",
+        ]),
+    );
+    let agent_token = "batch7-agent.token";
+    f.ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "batch7-agent",
+        "--profile",
+        "agent",
+        "--op",
+        "read",
+        "--grant",
+        "read",
+        "--op",
+        "post",
+        "--grant",
+        "post",
+        "--out",
+        agent_token,
+        "--grant",
+        "issue_capability",
+    ]);
+    let pinned_bank = "batch7-pinned-bank.token";
+    f.ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "batch7-pinned-bank",
+        "--profile",
+        "human",
+        "--op",
+        "read",
+        "--grant",
+        "read",
+        "--op",
+        "reconcile",
+        "--grant",
+        "reconcile",
+        "--known-at-most",
+        &pin,
+        "--out",
+        pinned_bank,
+        "--grant",
+        "issue_capability",
+    ]);
+    // Issuing later tokens advanced HEAD past `pin_seq`.
+    let before = f.head();
+    assert!(before > pin_seq, "expected HEAD {before} > pin {pin_seq}");
+    let future = (before + 1).to_string();
+    let zero_digest = "00".repeat(32);
+    std::fs::write(f.dir.join("corrupt.review"), b"not-a-valid-review").unwrap();
+
+    for (label, expected_exit, args) in [
+        (
+            "verify close without Op::Verify refuses future seq without leaking head or logging",
+            7,
+            vec![
+                "--token",
+                reader.as_str(),
+                "verify",
+                "close",
+                "FY2026",
+                "--as-known-at",
+                future.as_str(),
+            ],
+        ),
+        (
+            "verify close without Op::Verify refuses without logging AccessEvent",
+            7,
+            vec!["--token", reader.as_str(), "verify", "close", "FY2026"],
+        ),
+        (
+            "close year-end --review missing file on --dry-run does not log AccessEvent",
+            2,
+            vec![
+                "--token",
+                controller.as_str(),
+                "close",
+                "year-end",
+                "--review",
+                "missing-close.review",
+                "--digest",
+                zero_digest.as_str(),
+                "--dry-run",
+            ],
+        ),
+        (
+            "close step --dry-run missing --key/--reason does not log AccessEvent",
+            2,
+            vec![
+                "--token",
+                controller.as_str(),
+                "close",
+                "step",
+                "--run",
+                "missing-run",
+                "--task",
+                "close",
+                "--dry-run",
+            ],
+        ),
+        (
+            "diff --from head+1 refuses instead of self-satisfying via its own AccessEvent",
+            2,
+            vec![
+                "--token",
+                auditor.as_str(),
+                "diff",
+                "--from",
+                future.as_str(),
+                "--period",
+                "FY2026-P03",
+            ],
+        ),
+        (
+            "diff --from 1 --to head+1 refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                auditor.as_str(),
+                "diff",
+                "--from",
+                "1",
+                "--to",
+                future.as_str(),
+                "--period",
+                "FY2026-P03",
+            ],
+        ),
+        (
+            "diff inverted range --from head --to 1 refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                auditor.as_str(),
+                "diff",
+                "--from",
+                pin.as_str(),
+                "--to",
+                "1",
+                "--period",
+                "FY2026-P03",
+            ],
+        ),
+        (
+            "diff invalid --as-of refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                auditor.as_str(),
+                "diff",
+                "--from",
+                "1",
+                "--as-of",
+                "not-a-date",
+            ],
+        ),
+        (
+            "statement regulatory scoped token rejects future known-at before AccessEvent",
+            2,
+            vec![
+                "--token",
+                march_token,
+                "statement",
+                "regulatory",
+                "--form",
+                "041",
+                "--schedule",
+                "RC",
+                "--quarter",
+                "2026Q1",
+                "--for",
+                "FY2026-P03",
+                "--as-known-at",
+                future.as_str(),
+            ],
+        ),
+        (
+            "statement lint missing file refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                auditor.as_str(),
+                "statement",
+                "lint",
+                "--file",
+                "does-not-exist.toml",
+            ],
+        ),
+        (
+            "tb --dimension invalid --as-of refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                auditor.as_str(),
+                "tb",
+                "--dimension",
+                "entity=HQ",
+                "--as-of",
+                "not-a-date",
+            ],
+        ),
+        (
+            "query malformed AS KNOWN AT instant refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                auditor.as_str(),
+                "query",
+                "MATCH (e:Entry) RETURN e.vid AS KNOWN AT 'not-a-timestamp'",
+            ],
+        ),
+        (
+            "close year-end --review without --yes refuses requires_dry_run before file read",
+            7,
+            vec![
+                "--token",
+                dry_run_approver,
+                "close",
+                "year-end",
+                "--review",
+                "missing-close.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "approve --review refuses requires_dry_run before file read",
+            7,
+            vec![
+                "--token",
+                dry_run_approver,
+                "approve",
+                "--review",
+                "missing-approve.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "allocate approve refuses requires_dry_run before file read",
+            7,
+            vec![
+                "--token",
+                dry_run_approver,
+                "allocate",
+                "approve",
+                "--review",
+                "missing-alloc.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "settle approve refuses requires_dry_run before file read",
+            7,
+            vec![
+                "--token",
+                dry_run_approver,
+                "settle",
+                "approve",
+                "--review",
+                "missing-settle.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "commit --plan refuses Agent before file read",
+            7,
+            vec!["--token", agent_token, "commit", "--plan", "missing.plan"],
+        ),
+        (
+            "commit --plan refuses read-only token before file read",
+            7,
+            vec![
+                "--token",
+                reader.as_str(),
+                "commit",
+                "--plan",
+                "missing.plan",
+            ],
+        ),
+        (
+            "allocate --review corrupt bytes on --dry-run refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                controller.as_str(),
+                "allocate",
+                "--review",
+                "corrupt.review",
+                "--digest",
+                zero_digest.as_str(),
+                "--dry-run",
+            ],
+        ),
+        (
+            "settle --review corrupt bytes on --dry-run refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                controller.as_str(),
+                "settle",
+                "--review",
+                "corrupt.review",
+                "--digest",
+                zero_digest.as_str(),
+                "--dry-run",
+            ],
+        ),
+        (
+            "verify projections refuses token without Op::Verify before AccessEvent",
+            7,
+            vec!["--token", reader.as_str(), "verify", "projections"],
+        ),
+        (
+            "verify availability refuses token without Op::Verify before AccessEvent",
+            7,
+            vec!["--token", reader.as_str(), "verify", "availability"],
+        ),
+        (
+            "verify open-items refuses token without Op::Verify before AccessEvent",
+            7,
+            vec!["--token", reader.as_str(), "verify", "open-items"],
+        ),
+        (
+            "bank history refuses pinned token pre-stamp",
+            7,
+            vec![
+                "--token",
+                pinned_bank,
+                "bank",
+                "history",
+                "--as-known-at",
+                pin.as_str(),
+            ],
+        ),
+    ] {
+        let (exit, refused) = f.run(&args);
+        assert_eq!(exit, expected_exit, "{label}: {}", refused.render());
+        assert_eq!(
+            refused.get("book"),
+            Some(&Json::Null),
+            "{label} leaked book: {}",
+            refused.render()
+        );
+        assert_eq!(
+            refused.get("coordinate"),
+            Some(&Json::Null),
+            "{label} leaked coordinate: {}",
+            refused.render()
+        );
+        assert_eq!(
+            f.head(),
+            before,
+            "{label} must not log AccessEvent on refusal/usage error"
+        );
+    }
+
+    // Explicit `--as-known-at <pin>` on bank history stays at `pin`, never HEAD.
+    let (exit, ok_hist) = f.run(&[
+        "--token",
+        &full_bank,
+        "bank",
+        "history",
+        "--as-known-at",
+        &pin,
+    ]);
+    assert_eq!(exit, 0, "bank history at pin: {}", ok_hist.render());
+    let coord = ok_hist.get("coordinate").expect("bank history coordinate");
+    assert_eq!(
+        number(coord, "known_at"),
+        i128::from(pin_seq),
+        "bank history must stay at pin {pin_seq}: {}",
+        ok_hist.render()
+    );
+
+    // Bank reconciliation error at explicit `--as-known-at <pin>` stays at `pin`, never HEAD.
+    let (exit, bad_recon) = f.run(&[
+        "--token",
+        &full_bank,
+        "bank",
+        "reconciliation",
+        "--import",
+        &zero_digest,
+        "--as-known-at",
+        &pin,
+    ]);
+    assert_ne!(
+        exit,
+        0,
+        "missing bank manifest must fail: {}",
+        bad_recon.render()
+    );
+    if let Some(coord) = bad_recon.get("coordinate")
+        && *coord != Json::Null
+    {
+        assert_eq!(
+            number(coord, "known_at"),
+            i128::from(pin_seq),
+            "bank reconciliation error leaked HEAD instead of pin {pin_seq}: {}",
+            bad_recon.render()
+        );
+    }
+}

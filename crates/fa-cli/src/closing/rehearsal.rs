@@ -108,6 +108,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         &["read"]
     };
     let capability = ctx.capability(args, ops)?;
+    let files = &ctx.files;
     let mut book = ctx.books.open_admitted(args, |book| {
         if certify {
             crate::cli::admit_direct_certification(
@@ -116,7 +117,18 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 "certifying or retaining a close run rehearsal",
             )?;
         }
-        crate::rea::admit_read(book, principal, &capability)
+        crate::rea::admit_read(book, principal, &capability)?;
+        if let Some(path) = args.flag("--certificate-out")
+            && files.resolve(path).exists()
+        {
+            return Err(usage(
+                format!(
+                    "certificate file {path} already exists; an existing path is never overwritten"
+                ),
+                "choose a new --certificate-out path",
+            ));
+        }
+        Ok(())
     })?;
     let mut selections = Vec::new();
     if args.flag("--period").is_some() || !statement_names.is_empty() {
@@ -149,16 +161,6 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             book.close_run_rehearsal_with_statements(principal, &capability, name, selections)??;
         ctx.out.at_book(&book)?;
         return render(&ctx.out, &book, &report, None);
-    }
-    if let Some(path) = args.flag("--certificate-out")
-        && ctx.files.resolve(path).exists()
-    {
-        return Err(usage(
-            format!(
-                "certificate file {path} already exists; an existing path is never overwritten"
-            ),
-            "choose a new --certificate-out path",
-        ));
     }
     let certified = book.certify_close_run_rehearsal_with_statements(
         principal,
