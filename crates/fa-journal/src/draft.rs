@@ -570,6 +570,11 @@ fn decode_intent(bytes: &[u8]) -> Result<DecodedIntent, KernelError> {
             .map_err(decode)?,
     )
     .map_err(intent_error)?;
+    if intent.stages_allocation_driver() {
+        return Err(KernelError::Corrupt(
+            "a draft intent cannot stage an allocation driver intake".into(),
+        ));
+    }
     let capability = Capability::decode(
         r.bytes(64 * 1024, "draft_intent.capability")
             .map_err(decode)?,
@@ -1895,6 +1900,12 @@ async fn plan_into_draft_with_source<V: asupersync::fs::Vfs + Clone>(
 ) -> Outcome<DraftPlanned> {
     if let Err(r) = check_name(name) {
         return Ok(Err(r));
+    }
+    if intent.stages_allocation_driver() {
+        return Ok(Err(usage(
+            "a draft cannot stage an allocation driver intake",
+            "cite an existing Workpaper in the ordinary draft allocation intent",
+        )));
     }
     if let Err(r) = admit(db, book, &req.capability, Kind::Plan, name)? {
         return Ok(Err(r));

@@ -1646,7 +1646,7 @@ pub(crate) fn prepare_verified_plan<V: asupersync::fs::Vfs + Clone>(
         None,
         None,
         reconciliation,
-        verified.stages_allocation_driver(),
+        false,
     )
 }
 
@@ -2241,7 +2241,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
     member: Option<crate::batch::MemberPreparation>,
     carried_tracker: Option<crate::batch::TemplateByteTracker>,
     reconciliation: &mut Option<crate::bank::ReconciliationHistory>,
-    stage_allocation_driver: bool,
+    preview_allocation_driver: bool,
 ) -> Outcome<PostPreparation> {
     let (carried, proofs) = match member {
         Some(member) => (member.txn, member.proofs),
@@ -3939,6 +3939,11 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
     //     staged. Nothing posts without a why.
     let evidence_policy =
         EvidencePolicy::embedded().map_err(|e| KernelError::Corrupt(e.to_string()))?;
+    let stage_allocation_driver = match admission {
+        Admission::Plan => preview_allocation_driver,
+        Admission::VerifiedPlan(plan) => plan.stages_allocation_driver(),
+        _ => false,
+    };
     let driver_intake = if stage_allocation_driver {
         let basis = allocation.as_ref().ok_or_else(|| {
             KernelError::Corrupt("only an allocation plan may stage its driver".into())
