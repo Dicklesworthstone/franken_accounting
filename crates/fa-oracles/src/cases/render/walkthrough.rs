@@ -40,8 +40,8 @@ pub struct ToolCallRecord {
 const SECTION_ORDER: &[(&str, &str)] = &[
     ("audit_program", "Audit program"),
     ("certified_reads", "Certified reads and CLI parity"),
-    ("case_shaped_mistakes", "Case-shaped mistakes and detectors"),
     ("workflow_macros", "Workflow macros"),
+    ("case_shaped_mistakes", "Case-shaped mistakes and detectors"),
 ];
 
 fn section_heading(key: &str) -> &str {
@@ -150,6 +150,14 @@ mod tests {
             },
             ToolCallRecord {
                 step: 2,
+                section: "workflow_macros".into(),
+                tool: "fa_macro_investigate_account".into(),
+                arguments_redacted: r#"{"account":"1100","period":"FY2026-P01"}"#.into(),
+                outcome: "ok".into(),
+                projection: Some("macro=fa.macro.investigate_account".into()),
+            },
+            ToolCallRecord {
+                step: 3,
                 section: "case_shaped_mistakes".into(),
                 tool: "fa_post_post".into(),
                 arguments_redacted: r#"{"evidence":["$DOC_DOC-PH-P-1"],"intent":{"class":"Original","effective_date":"2026-04-15"}}"#.into(),
@@ -167,8 +175,12 @@ mod tests {
         let b = render_walkthrough(&case, &calls).expect("renders again");
         assert_eq!(a, b);
         assert!(a.starts_with(WALKTHROUGH_GENERATED));
-        assert!(a.contains("## Audit program"));
-        assert!(a.contains("## Case-shaped mistakes and detectors"));
+        let audit_pos = a.find("## Audit program").expect("audit section");
+        let macro_pos = a.find("## Workflow macros").expect("macro section");
+        let mistake_pos = a
+            .find("## Case-shaped mistakes and detectors")
+            .expect("mistakes section");
+        assert!(audit_pos < macro_pos && macro_pos < mistake_pos);
         assert!(a.contains("`fa_forensics_procedure`"));
         assert!(a.contains("`detector:redated_intent`"));
     }

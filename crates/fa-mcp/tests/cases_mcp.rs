@@ -26,11 +26,9 @@ use fastmcp_rust::json;
 
 use book::BuiltBook;
 use mcp::{Mcp, McpRecorder, cli_ok};
-use parity::{ParityReport, PerturbFn, run_parity};
+use parity::{ParityReport, run_parity};
 
-fn run_selftest_walkthrough(
-    perturb: Option<PerturbFn>,
-) -> (ParityReport, Vec<ToolCallRecord>, PathBuf) {
+fn run_selftest_walkthrough() -> (ParityReport, Vec<ToolCallRecord>, PathBuf) {
     let case = load(&SELFTEST.case_files()).expect("_selftest loads");
     let variant = case.books.get("native").expect("_selftest native variant");
     let built = BuiltBook::build(&case, variant, None);
@@ -45,7 +43,7 @@ fn run_selftest_walkthrough(
     mcp_proc.discover();
     let mut rec = McpRecorder::new(&case.header.id, &variant.stem, built.redactor.clone());
 
-    let report = run_parity(&case, variant, &built, &mut mcp_proc, &mut rec, perturb);
+    let report = run_parity(&case, variant, &built, &mut mcp_proc, &mut rec, None);
 
     // Exercise workflow macros on the built book before mutating period states.
     mistakes::exercise_macros(&mut mcp_proc, &mut rec, "1100", &q1_code);
@@ -163,6 +161,17 @@ fn run_worldcom_walkthrough() -> (ParityReport, Vec<ToolCallRecord>, PathBuf) {
         .unwrap_or(f4_doc);
     rec.redactor.bind(&f4_ev, "$DOC_W_F4");
 
+    // Agent trunk refusal -> draft plan on open 2001Q3.
+    mistakes::exercise_agent_trunk_and_draft(
+        &mid_built,
+        &mut mid_mcp,
+        &mut rec,
+        "2001-07-17",
+        "6100",
+        "1400",
+        &f4_ev,
+    );
+
     mistakes::exercise_redated_intent(
         &mid_built,
         &mut mid_mcp,
@@ -173,6 +182,9 @@ fn run_worldcom_walkthrough() -> (ParityReport, Vec<ToolCallRecord>, PathBuf) {
         &f4_ev,
         "worldcom-w-p-03-cf-01",
     );
+
+    // Self-approval detector on locking Closed 2001Q2.
+    mistakes::exercise_self_approval_on_lock(&mid_built, &mut mid_mcp, &mut rec, &q2_01_code);
 
     assert_eq!(mid_mcp.finish(), 0, "mid worldcom fa-mcp must exit cleanly");
     assert_eq!(mcp_proc.finish(), 0, "worldcom fa-mcp must exit cleanly");
@@ -186,7 +198,7 @@ fn run_worldcom_walkthrough() -> (ParityReport, Vec<ToolCallRecord>, PathBuf) {
 /// run-invariance lint.
 #[test]
 fn selftest_projections_over_mcp_equal_the_cli() {
-    let (report, calls, log_path) = run_selftest_walkthrough(None);
+    let (report, calls, log_path) = run_selftest_walkthrough();
     assert!(report.ok(), "parity failures:\n{}", report.text());
     assert!(log_path.exists(), "JSONL log must exist");
     let log = std::fs::read_to_string(&log_path).expect("read log");
@@ -243,7 +255,21 @@ fn divergent_projection_fails_parity() {
             }
         }
     }
-    let (report, _, _) = run_selftest_walkthrough(Some(perturb_mcp));
+    let case = load(&SELFTEST.case_files()).expect("_selftest loads");
+    let variant = case.books.get("native").expect("_selftest native variant");
+    let built = BuiltBook::build(&case, variant, None);
+    let mut mcp_proc = Mcp::start_with(&built.book_dir, Mcp::AGENT_WALKTHROUGH_LAUNCH);
+    mcp_proc.discover();
+    let mut rec = McpRecorder::new(&case.header.id, &variant.stem, built.redactor.clone());
+    let report = run_parity(
+        &case,
+        variant,
+        &built,
+        &mut mcp_proc,
+        &mut rec,
+        Some(perturb_mcp),
+    );
+    assert_eq!(mcp_proc.finish(), 0, "fa-mcp must exit cleanly");
     assert!(
         !report.ok(),
         "perturbed MCP projection must fail parity:\n{}",
@@ -319,10 +345,57 @@ fn self_approval_of_the_sessions_own_lock_is_refused_by_the_detector() {
 /// admits that re-dated intent.
 #[test]
 fn worldcom_redated_f4_is_refused_by_redated_intent() {
-    let (report, calls, _) = run_worldcom_walkthrough();
-    assert!(report.ok(), "worldcom parity failures:\n{}", report.text());
     let case = load(&WORLDCOM.case_files()).expect("worldcom loads");
-    let md = render_walkthrough(&case, &calls).expect("render worldcom walkthrough");
+    let variant = case.books.get("native").expect("worldcom native variant");
+    let close_2001q2_seq = variant
+        .steps
+        .iter()
+        .find(|s| s.kind == "period_close" && s.reference == "2001Q2")
+        .map(|s| s.seq)
+        .expect("worldcom 2001Q2 period_close step");
+    let mid_built = BuiltBook::build(&case, variant, Some(close_2001q2_seq + 1));
+    let mut mid_mcp = Mcp::start_with(&mid_built.book_dir, Mcp::AGENT_WALKTHROUGH_LAUNCH);
+    mid_mcp.discover();
+    let mut rec = McpRecorder::new(&case.header.id, &variant.stem, mid_built.redactor.clone());
+
+    let f4 = variant
+        .intents
+        .iter()
+        .find(|i| i.id == "F4")
+        .expect("worldcom F4 intent");
+    let mut f4_legs: Vec<_> = variant.legs.iter().filter(|l| l.intent == "F4").collect();
+    f4_legs.sort_by_key(|l| l.ordinal);
+    let legs_json: Vec<_> = f4_legs
+        .iter()
+        .map(|l| {
+            json!({
+                "side": if l.side == "Dr" { "debit" } else { "credit" },
+                "account": l.account,
+                "amount": format!("{} {}", l.amount_literal, l.unit),
+            })
+        })
+        .collect();
+    let f4_ev = f4
+        .evidence
+        .as_deref()
+        .and_then(|e| mid_built.documents.get(e))
+        .cloned()
+        .or_else(|| mid_built.documents.values().next().cloned())
+        .expect("worldcom F4 document");
+    rec.redactor.bind(&f4_ev, "$DOC_W_F4");
+
+    mistakes::exercise_redated_intent(
+        &mid_built,
+        &mut mid_mcp,
+        &mut rec,
+        &f4.effective_date,
+        "2001-07-17",
+        json!(legs_json),
+        &f4_ev,
+        "worldcom-w-p-03-cf-01",
+    );
+    assert_eq!(mid_mcp.finish(), 0, "mid worldcom fa-mcp must exit cleanly");
+    let md = render_walkthrough(&case, &rec.calls).expect("render worldcom F4 walkthrough");
     assert!(md.contains("`detector:redated_intent`"), "{md}");
     assert!(md.contains("2001-07-17"), "{md}");
 }
@@ -348,6 +421,19 @@ fn walkthrough_does_not_drift() {
     assert_eq!(
         rendered, rendered_again,
         "walkthrough rendering must be deterministic"
+    );
+
+    assert!(
+        rendered.contains("`refused:FA-REF-013`"),
+        "walkthrough must cover Agent trunk refusal:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("`detector:redated_intent`") && rendered.contains("2001-07-17"),
+        "walkthrough must cover WorldCom F4 redated_intent:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("`detector:self_approval`"),
+        "walkthrough must cover self_approval detector:\n{rendered}"
     );
 
     let committed = WORLDCOM

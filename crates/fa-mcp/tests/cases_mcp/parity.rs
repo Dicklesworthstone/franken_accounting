@@ -143,8 +143,13 @@ fn project_finding(
         .to_string();
     let stat_value = stat
         .and_then(|s| s.get("value"))
-        .and_then(JsonValue::as_i64)
-        .map_or_else(|| "-".to_string(), |v| v.to_string());
+        .and_then(|v| {
+            v.as_i64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+                .or_else(|| v.as_str().map(str::to_string))
+        })
+        .unwrap_or_else(|| "-".to_string());
     let stat_scale = stat
         .and_then(|s| s.get("scale"))
         .and_then(JsonValue::as_i64)
@@ -248,16 +253,28 @@ fn mcp_events_wire(text: &str, raw: &JsonValue, event: &str) -> Vec<JsonValue> {
             })
         })
         .unwrap_or_default();
-    match (events.as_slice(), data) {
-        ([single], obj) if single == event => vec![obj],
-        (evs, JsonValue::Array(items)) if evs.len() == items.len() => evs
-            .iter()
-            .zip(items)
-            .filter(|(ev, _)| ev.as_str() == event)
-            .map(|(_, item)| item)
-            .collect(),
-        (_, JsonValue::Array(items)) => items,
-        (_, obj) => vec![obj],
+    if !events.is_empty() {
+        match (events.as_slice(), data) {
+            ([single], obj) => {
+                if single == event {
+                    vec![obj]
+                } else {
+                    Vec::new()
+                }
+            }
+            (evs, JsonValue::Array(items)) if evs.len() == items.len() => evs
+                .iter()
+                .zip(items)
+                .filter(|(ev, _)| ev.as_str() == event)
+                .map(|(_, item)| item)
+                .collect(),
+            _ => Vec::new(),
+        }
+    } else {
+        match data {
+            JsonValue::Array(items) => items,
+            obj => vec![obj],
+        }
     }
 }
 

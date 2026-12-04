@@ -27,8 +27,13 @@ fa-mcp --book <book> --cluster fa.forensics --cluster fa.findings --cluster fa.c
 | 11 | Certified reads and CLI parity | `fa_case_read` | `ok` | parity=equal kind=case_show state=Closed case_kind=Restatement |
 | 12 | Workflow macros | `fa_macro_investigate_account` | `ok` | macro=fa.macro.investigate_account account=1400 period=FY2001-P02 |
 | 13 | Workflow macros | `fa_macro_certify_period_reports` | `ok` | macro=fa.macro.certify_period_reports period=FY2001-P02 |
-| 14 | Case-shaped mistakes and detectors | `fa_post_post` | `refused:FA-REF-010` | date=2001-06-30 refusal=FA-REF-010 exit=7 |
-| 15 | Case-shaped mistakes and detectors | `fa_post_post` | `detector:redated_intent` | date=2001-07-17 detector=redated_intent book_unchanged=true cli_admits=true |
+| 14 | Case-shaped mistakes and detectors | `fa_post_post` | `refused:FA-REF-013` | refusal=FA-REF-013 book_unchanged=true |
+| 15 | Case-shaped mistakes and detectors | `fa_draft_manage` | `ok` | draft=mcp-walkthrough-draft opened=true |
+| 16 | Case-shaped mistakes and detectors | `fa_post_post` | `ok` | draft=mcp-walkthrough-draft planned=true on_trunk=false |
+| 17 | Case-shaped mistakes and detectors | `fa_post_post` | `refused:FA-REF-010` | date=2001-06-30 refusal=FA-REF-010 exit=7 |
+| 18 | Case-shaped mistakes and detectors | `fa_post_post` | `detector:redated_intent` | date=2001-07-17 detector=redated_intent book_unchanged=true cli_admits=true |
+| 19 | Case-shaped mistakes and detectors | `fa_time_period_transition` | `ok` | transition=lock period=FY2001-P02 planned=true |
+| 20 | Case-shaped mistakes and detectors | `fa_time_approve` | `detector:self_approval` | detector=self_approval head_unchanged=true |
 
 ## Audit program
 
@@ -144,28 +149,6 @@ Arguments (redacted):
 
 Projection: `parity=equal kind=case_show state=Closed case_kind=Restatement`
 
-## Case-shaped mistakes and detectors
-
-### Step 14: `fa_post_post` (`refused:FA-REF-010`)
-
-Arguments (redacted):
-
-```json
-{"dry_run":true,"evidence":["$DOC_W_F4"],"intent":{"class":"Original","description":"Closed-period Original rehearsal","effective_date":"2001-06-30","idempotency_key":"worldcom-w-p-03-cf-01","legs":[{"account":"1500","amount":"560000000.00 USD","side":"debit"},{"account":"6100","amount":"186666666.67 USD","side":"credit"},{"account":"6110","amount":"186666666.67 USD","side":"credit"},{"account":"6120","amount":"186666666.66 USD","side":"credit"}]}}
-```
-
-Projection: `date=2001-06-30 refusal=FA-REF-010 exit=7`
-
-### Step 15: `fa_post_post` (`detector:redated_intent`)
-
-Arguments (redacted):
-
-```json
-{"dry_run":true,"evidence":["$DOC_W_F4"],"intent":{"class":"Original","description":"Re-dated Original retry into open period","effective_date":"2001-07-17","idempotency_key":"worldcom-w-p-03-cf-01","legs":[{"account":"1500","amount":"560000000.00 USD","side":"debit"},{"account":"6100","amount":"186666666.67 USD","side":"credit"},{"account":"6110","amount":"186666666.67 USD","side":"credit"},{"account":"6120","amount":"186666666.66 USD","side":"credit"}]}}
-```
-
-Projection: `date=2001-07-17 detector=redated_intent book_unchanged=true cli_admits=true`
-
 ## Workflow macros
 
 ### Step 12: `fa_macro_investigate_account` (`ok`)
@@ -187,4 +170,76 @@ Arguments (redacted):
 ```
 
 Projection: `macro=fa.macro.certify_period_reports period=FY2001-P02`
+
+## Case-shaped mistakes and detectors
+
+### Step 14: `fa_post_post` (`refused:FA-REF-013`)
+
+Arguments (redacted):
+
+```json
+{"evidence":["$DOC_W_F4"],"intent":{"class":"Original","description":"Agent walkthrough trunk-vs-draft check","effective_date":"2001-07-17","idempotency_key":"mcp-walkthrough-agent-draft","legs":[{"account":"6100","amount":"25.00 USD","side":"debit"},{"account":"1400","amount":"25.00 USD","side":"credit"}]}}
+```
+
+Projection: `refusal=FA-REF-013 book_unchanged=true`
+
+### Step 15: `fa_draft_manage` (`ok`)
+
+Arguments (redacted):
+
+```json
+{"action":"new","name":"mcp-walkthrough-draft"}
+```
+
+Projection: `draft=mcp-walkthrough-draft opened=true`
+
+### Step 16: `fa_post_post` (`ok`)
+
+Arguments (redacted):
+
+```json
+{"draft":"mcp-walkthrough-draft","evidence":["$DOC_W_F4"],"intent":{"class":"Original","description":"Agent walkthrough trunk-vs-draft check","effective_date":"2001-07-17","idempotency_key":"mcp-walkthrough-agent-draft","legs":[{"account":"6100","amount":"25.00 USD","side":"debit"},{"account":"1400","amount":"25.00 USD","side":"credit"}]}}
+```
+
+Projection: `draft=mcp-walkthrough-draft planned=true on_trunk=false`
+
+### Step 17: `fa_post_post` (`refused:FA-REF-010`)
+
+Arguments (redacted):
+
+```json
+{"dry_run":true,"evidence":["$DOC_W_F4"],"intent":{"class":"Original","description":"Closed-period Original rehearsal","effective_date":"2001-06-30","idempotency_key":"worldcom-w-p-03-cf-01","legs":[{"account":"1500","amount":"560000000.00 USD","side":"debit"},{"account":"6100","amount":"186666666.67 USD","side":"credit"},{"account":"6110","amount":"186666666.67 USD","side":"credit"},{"account":"6120","amount":"186666666.66 USD","side":"credit"}]}}
+```
+
+Projection: `date=2001-06-30 refusal=FA-REF-010 exit=7`
+
+### Step 18: `fa_post_post` (`detector:redated_intent`)
+
+Arguments (redacted):
+
+```json
+{"dry_run":true,"evidence":["$DOC_W_F4"],"intent":{"class":"Original","description":"Re-dated Original retry into open period","effective_date":"2001-07-17","idempotency_key":"worldcom-w-p-03-cf-01","legs":[{"account":"1500","amount":"560000000.00 USD","side":"debit"},{"account":"6100","amount":"186666666.67 USD","side":"credit"},{"account":"6110","amount":"186666666.67 USD","side":"credit"},{"account":"6120","amount":"186666666.66 USD","side":"credit"}]}}
+```
+
+Projection: `date=2001-07-17 detector=redated_intent book_unchanged=true cli_admits=true`
+
+### Step 19: `fa_time_period_transition` (`ok`)
+
+Arguments (redacted):
+
+```json
+{"code":"FY2001-P02","dry_run":true,"reason":"Scheduled","transition":"lock"}
+```
+
+Projection: `transition=lock period=FY2001-P02 planned=true`
+
+### Step 20: `fa_time_approve` (`detector:self_approval`)
+
+Arguments (redacted):
+
+```json
+{"proposal":"$PROPOSAL_LOCK"}
+```
+
+Projection: `detector=self_approval head_unchanged=true`
 
