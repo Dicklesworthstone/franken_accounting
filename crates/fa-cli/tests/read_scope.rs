@@ -2901,7 +2901,7 @@ fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_le
     // read-only Agent capabilities must refuse pre-stamp (exit 7, `book: null`,
     // `coordinate: null`, zero AccessEvents) and never write `--render --out`,
     // `--csv-out`, or `--certificate-out`.
-    let certify_cases: Vec<(&str, &str, Vec<&str>, Option<&str>, &str)> = vec![
+    let certify_cases = [
         (
             "tb --render --certify dry-run",
             &dry_run_producer,
@@ -3056,7 +3056,7 @@ fn native_certify_and_scoped_read_gates_refuse_pre_stamp_without_file_or_head_le
         ),
     ];
     for (label, token, cmd, out_file, expected_refusal) in &certify_cases {
-        let mut argv = vec!["--token", *token];
+        let mut argv: Vec<&str> = vec!["--token", token];
         argv.extend_from_slice(cmd);
         let (exit, event) = f.run(&argv);
         assert_eq!(exit, 7, "{label}: {event:?}");
