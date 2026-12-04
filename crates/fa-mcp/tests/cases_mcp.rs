@@ -151,7 +151,7 @@ fn run_worldcom_walkthrough() -> (ParityReport, Vec<ToolCallRecord>, PathBuf) {
             json!({
                 "side": if l.side == "Dr" { "debit" } else { "credit" },
                 "account": l.account,
-                "amount": format!("{} {}", l.amount_literal.as_deref().unwrap_or("0.00"), l.unit),
+                "amount": format!("{} {}", l.amount_literal, l.unit),
             })
         })
         .collect();

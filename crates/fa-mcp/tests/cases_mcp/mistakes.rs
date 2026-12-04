@@ -17,7 +17,7 @@ use fa_oracles::json::Json;
 use fastmcp_rust::{JsonValue, json};
 
 use super::book::BuiltBook;
-use super::mcp::{Mcp, McpRecorder, cli_book, cli_ok, head, structured_error};
+use super::mcp::{Mcp, McpRecorder, book_info_data, cli_book, cli_ok, head, structured_error};
 
 /// Ensure `period_label` is `Open` on `built` (opening it via owner CLI if
 /// still `Future`) and return its native period code.
@@ -71,7 +71,7 @@ pub fn exercise_agent_trunk_and_draft(
             {"side": "credit", "account": credit_account, "amount": "25.00 USD"},
         ],
     });
-    let before = head(&built.book_dir);
+    let before = book_info_data(&built.book_dir);
     let (is_error, text, _) = rec.call(
         mcp,
         "case_shaped_mistakes",
@@ -88,11 +88,11 @@ pub fn exercise_agent_trunk_and_draft(
         "Agent trunk post expected FA-REF-013: {text}"
     );
     assert_eq!(
-        head(&built.book_dir),
+        book_info_data(&built.book_dir),
         before,
-        "refused Agent trunk post must not advance HEAD"
+        "refused Agent trunk post must leave book state unchanged"
     );
-    rec.set_last_projection("refusal=FA-REF-013 head_unchanged=true");
+    rec.set_last_projection("refusal=FA-REF-013 book_unchanged=true");
 
     let (is_error, text, _) = rec.call(
         mcp,
@@ -187,7 +187,7 @@ pub fn exercise_redated_intent(
         "idempotency_key": key,
         "legs": legs,
     });
-    let head_before = head(&built.book_dir);
+    let before = book_info_data(&built.book_dir);
     let (is_error, text, _) = rec.call(
         mcp,
         "case_shaped_mistakes",
@@ -211,12 +211,12 @@ pub fn exercise_redated_intent(
         "expected redated_intent detector: {text}"
     );
     assert_eq!(
-        head(&built.book_dir),
-        head_before,
-        "pre-dispatch redated_intent refusal must leave book head unchanged"
+        book_info_data(&built.book_dir),
+        before,
+        "pre-dispatch redated_intent refusal must leave book state unchanged"
     );
     rec.set_last_projection(format!(
-        "date={open_date} detector=redated_intent head_unchanged=true cli_admits=true"
+        "date={open_date} detector=redated_intent book_unchanged=true cli_admits=true"
     ));
 
     // Confirm the CLI / kernel itself admits the exact same re-dated intent

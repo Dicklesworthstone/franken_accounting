@@ -68,10 +68,10 @@ pub struct BuiltBook {
     pub accounts: BTreeMap<String, String>,
     /// `[[case]]` id -> book-assigned case number.
     pub cases: BTreeMap<String, i128>,
-    /// Latest recorded finding certificate per procedure.
-    pub finding_certs: BTreeMap<String, String>,
     /// Recorded `known_at` sequence at which each procedure's `finding_record` step ran.
     pub finding_known_at: BTreeMap<String, u64>,
+    /// Optional `--param` overrides passed to each procedure's `finding_record` step.
+    pub finding_params: BTreeMap<String, Vec<String>>,
     pub redactor: Redactor,
 }
 
@@ -104,8 +104,8 @@ impl BuiltBook {
             case_scenarios: BTreeMap::new(),
             case_diffs: BTreeMap::new(),
             scenario_certs: Vec::new(),
-            finding_certs: BTreeMap::new(),
             finding_known_at: BTreeMap::new(),
+            finding_params: BTreeMap::new(),
             finding_vids: BTreeMap::new(),
             redactor,
         };
@@ -121,8 +121,8 @@ impl BuiltBook {
             legs: builder.legs,
             accounts: builder.accounts,
             cases: builder.cases,
-            finding_certs: builder.finding_certs,
             finding_known_at: builder.finding_known_at,
+            finding_params: builder.finding_params,
             redactor: builder.redactor,
         }
     }
@@ -151,8 +151,8 @@ struct Builder<'a> {
     case_scenarios: BTreeMap<String, String>,
     case_diffs: BTreeMap<String, Vec<String>>,
     scenario_certs: Vec<(String, String)>,
-    finding_certs: BTreeMap<String, String>,
     finding_known_at: BTreeMap<String, u64>,
+    finding_params: BTreeMap<String, Vec<String>>,
     finding_vids: BTreeMap<String, Vec<(String, String)>>,
     redactor: Redactor,
 }
@@ -740,6 +740,9 @@ impl<'a> Builder<'a> {
             .map_or(step.reference.as_str(), |(id, _)| id);
         let current = head(&self.book_dir);
         self.finding_known_at.insert(procedure.to_string(), current);
+        let params = step.params.clone().unwrap_or_default();
+        self.finding_params
+            .insert(procedure.to_string(), params.clone());
         let mut args = vec![
             s("finding"),
             s("record"),
@@ -747,7 +750,7 @@ impl<'a> Builder<'a> {
             s("--known-at"),
             s(current),
         ];
-        for p in step.params.iter().flatten() {
+        for p in &params {
             args.extend([s("--param"), p.clone()]);
         }
         if let Some(p) = step.principal.as_deref() {
@@ -759,8 +762,6 @@ impl<'a> Builder<'a> {
             self.redactor
                 .bind(format!("C:{cert}"), format!("$C_FINDING_{procedure}"));
             self.redactor.bind(&cert, format!("$FINDING_{procedure}"));
-            self.finding_certs
-                .insert(procedure.to_string(), cert.clone());
             let (_, list_obs) = cli_ok(
                 &self.book_dir,
                 &[
@@ -795,7 +796,7 @@ impl<'a> Builder<'a> {
     }
 
     fn engagement_file(&mut self, step: &StepDef) {
-        let mut file_one = |flag: &str, value: String| {
+        let file_one = |flag: &str, value: String| {
             let mut args = vec![s("engagement"), s("file"), s(PROVENANCE), s(flag), value];
             if let Some(p) = step.principal.as_deref() {
                 args.extend([s("--as"), p.to_string()]);

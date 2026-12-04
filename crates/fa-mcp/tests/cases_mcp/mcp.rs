@@ -67,6 +67,16 @@ pub fn head(book: &Path) -> u64 {
         .unwrap_or_else(|| panic!("book info known_at missing: {stdout}"))
 }
 
+/// Return the book's `book info` `data` object (entry/leg/account/period counts
+/// and state; unaffected by fa-7dw `AccessEvent` reads, matching `e2e_stdio.rs`).
+pub fn book_info_data(book: &Path) -> JsonValue {
+    let args = vec!["book".into(), "info".into(), "--json".into()];
+    let (stdout, _) = cli_ok(book, &args);
+    let line: JsonValue = fastmcp_rust::serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|e| panic!("book info line ({e}): {stdout}"));
+    line["data"].clone()
+}
+
 /// Replace run-variant 32+/64-hex VIds, OIDs, certificate IDs, and temp paths
 /// with deterministic placeholders so `AGENT_WALKTHROUGH.md` and JSONL steps
 /// are strictly run-invariant.

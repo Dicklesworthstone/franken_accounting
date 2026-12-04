@@ -7,15 +7,14 @@
 //! reads through the in-process CLI on the exact same book, and compares every
 //! D/T/R projection line by line.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fa_oracles::cases::Case;
 use fa_oracles::cases::amount::{format_amount, parse_amount};
 use fa_oracles::cases::book::BookVariant;
-use fa_oracles::cases::contrib::fold_periods;
-use fa_oracles::cases::expect::{Expectation, ExpectationType};
+use fa_oracles::cases::contrib::{fold_periods, is_stock};
+use fa_oracles::cases::expect::{Expectation, ExpectationType, Target};
 use fa_oracles::cases::verdict::{RowLine, RowVerdict};
-use fa_oracles::json::Json;
 use fastmcp_rust::{JsonValue, json};
 
 use super::book::BuiltBook;
@@ -214,15 +213,117 @@ fn explain_net_from_wire(data: &JsonValue, unit: &str, scale: u8) -> i128 {
     sum
 }
 
+fn cli_events_wire(stdout: &str, event: &str) -> Vec<JsonValue> {
+    stdout
+        .lines()
+        .filter_map(|line| fastmcp_rust::serde_json::from_str::<JsonValue>(line).ok())
+        .filter(|parsed| parsed.get("event").and_then(JsonValue::as_str) == Some(event))
+        .map(|parsed| parsed["data"].clone())
+        .collect()
+}
+
 fn cli_event_wire(stdout: &str, event: &str) -> JsonValue {
-    for line in stdout.lines() {
-        let parsed: JsonValue =
-            fastmcp_rust::serde_json::from_str(line).expect("CLI robot line JSON");
-        if parsed.get("event").and_then(JsonValue::as_str) == Some(event) {
-            return parsed["data"].clone();
+    cli_events_wire(stdout, event)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("event `{event}` not found in CLI stdout:\n{stdout}"))
+}
+
+/// Extract every `data` payload emitted under `event` from an `fa-mcp`
+/// `tools/call` reply by matching `content[1].events` against `content[0]`.
+fn mcp_events_wire(text: &str, raw: &JsonValue, event: &str) -> Vec<JsonValue> {
+    let data: JsonValue = fastmcp_rust::serde_json::from_str(text)
+        .unwrap_or_else(|e| panic!("MCP data JSON ({e}): {text}"));
+    let events: Vec<String> = raw["content"]
+        .as_array()
+        .and_then(|c| c.get(1))
+        .and_then(|b| b.get("text"))
+        .and_then(JsonValue::as_str)
+        .and_then(|s| fastmcp_rust::serde_json::from_str::<JsonValue>(s).ok())
+        .and_then(|env| {
+            env.get("events").and_then(JsonValue::as_array).map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    match (events.as_slice(), data) {
+        ([single], obj) if single == event => vec![obj],
+        (evs, JsonValue::Array(items)) if evs.len() == items.len() => evs
+            .iter()
+            .zip(items)
+            .filter(|(ev, _)| ev.as_str() == event)
+            .map(|(_, item)| item)
+            .collect(),
+        (_, JsonValue::Array(items)) => items,
+        (_, obj) => vec![obj],
+    }
+}
+
+fn mcp_event_wire(text: &str, raw: &JsonValue, event: &str) -> JsonValue {
+    mcp_events_wire(text, raw, event)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("event `{event}` not found in MCP reply:\n{text}\nraw={raw}"))
+}
+
+fn field_of<'a>(exp: &'a Expectation, target: Option<&'a Target>, key: &str) -> Option<&'a str> {
+    target
+        .and_then(|t| t.fields.str(key))
+        .or_else(|| exp.fields.str(key))
+}
+
+fn extract_case_diff_delta(
+    diffs: &[JsonValue],
+    period_code: &str,
+    line_code: &str,
+    unit: &str,
+    scale: u8,
+) -> String {
+    let mut matches = Vec::new();
+    for diff in diffs {
+        let periods: Vec<&str> = diff
+            .get("columns")
+            .and_then(JsonValue::as_array)
+            .and_then(|cols| cols.first())
+            .and_then(|c| c.get("periods"))
+            .and_then(JsonValue::as_array)
+            .map(|ps| ps.iter().filter_map(JsonValue::as_str).collect())
+            .unwrap_or_default();
+        if periods != [period_code] {
+            continue;
+        }
+        let line = diff
+            .get("lines")
+            .and_then(JsonValue::as_array)
+            .into_iter()
+            .flatten()
+            .find(|l| {
+                l.get("code").and_then(JsonValue::as_str) == Some(line_code)
+                    && l.get("unit").and_then(JsonValue::as_str) == Some(unit)
+            });
+        if let Some(delta_str) = line
+            .and_then(|l| l.get("delta"))
+            .and_then(JsonValue::as_array)
+            .and_then(|d| d.first())
+            .and_then(JsonValue::as_str)
+        {
+            matches.push(delta_str.to_string());
         }
     }
-    panic!("event `{event}` not found in CLI stdout:\n{stdout}");
+    assert_eq!(
+        matches.len(),
+        1,
+        "expected exactly one statement_diff line `{line_code}` ({unit}) for {period_code}, got {matches:?}"
+    );
+    let raw = &matches[0];
+    let num = raw
+        .strip_suffix(unit)
+        .map(str::trim_end)
+        .unwrap_or_else(|| panic!("delta `{raw}` missing unit `{unit}`"));
+    let minor = parse_amount(num, scale).unwrap_or_else(|e| panic!("delta `{raw}`: {e:?}"));
+    format_amount(minor, scale)
 }
 
 fn compare_row(
@@ -319,7 +420,7 @@ pub fn run_parity(
     let scale = scale_of(unit);
 
     // 1. Run `fa_forensics_jet` family check and verify identical procedure ids vs CLI `fa jet`.
-    let (err, jet_text, _) = rec.call(
+    let (err, jet_text, jet_raw) = rec.call(
         mcp,
         "audit_program",
         "jet",
@@ -328,24 +429,27 @@ pub fn run_parity(
         None,
     );
     assert!(!err, "fa_forensics_jet failed: {jet_text}");
-    let mcp_jet: JsonValue = fastmcp_rust::serde_json::from_str(&jet_text).expect("mcp jet json");
+    let mcp_jet_family = mcp_event_wire(&jet_text, &jet_raw, "procedure_family");
     let (cli_jet_out, _) = cli_ok(&built.book_dir, &["jet".into(), "--json".into()]);
     let cli_jet_family = cli_event_wire(&cli_jet_out, "procedure_family");
-    let mcp_jet_family = mcp_jet
+    let mcp_jet_ran = mcp_jet_family["ran"]
         .as_array()
-        .and_then(|arr| arr.last())
-        .cloned()
-        .unwrap_or(mcp_jet);
-    let mcp_jet_ran = mcp_jet_family["ran"].as_i64().unwrap_or(-1);
-    let cli_jet_ran = cli_jet_family["ran"].as_i64().unwrap_or(-2);
+        .unwrap_or_else(|| panic!("mcp jet ran array missing: {mcp_jet_family}"));
+    let cli_jet_ran = cli_jet_family["ran"]
+        .as_array()
+        .unwrap_or_else(|| panic!("cli jet ran array missing: {cli_jet_family}"));
     assert_eq!(
         mcp_jet_ran, cli_jet_ran,
-        "fa_forensics_jet ran count differs from CLI `fa jet`"
+        "fa_forensics_jet ran procedures differ from CLI `fa jet`"
     );
-    rec.set_last_projection(format!("parity=equal jet_ran={mcp_jet_ran}"));
+    assert_eq!(
+        mcp_jet_family["refused"], cli_jet_family["refused"],
+        "fa_forensics_jet refused procedures differ from CLI `fa jet`"
+    );
+    rec.set_last_projection(format!("parity=equal jet_ran={}", mcp_jet_ran.len()));
 
-    // 2. Replay every D expectation over `fa_forensics_procedure`, `fa_findings_record`,
-    //    and `fa_findings_list`, comparing against CLI `fa procedure run` on the same book.
+    // 2. Replay every D, T, and R expectation over MCP and compare against the CLI.
+    let mut case_diff_cache: BTreeMap<String, (Vec<JsonValue>, Vec<JsonValue>)> = BTreeMap::new();
     if let Some(set) = case.expectations.as_ref() {
         for exp in &set.expectations {
             if exp.fields.str("book_variant") != Some(variant.stem.as_str()) {
@@ -357,6 +461,7 @@ pub fn run_parity(
                 }
                 ExpectationType::T | ExpectationType::R => {
                     replay_t_or_r(
+                        case,
                         variant,
                         built,
                         exp,
@@ -365,6 +470,7 @@ pub fn run_parity(
                         mcp,
                         rec,
                         &mut report,
+                        &mut case_diff_cache,
                         perturb,
                     );
                 }
@@ -407,7 +513,7 @@ pub fn run_parity(
             first_period.code
         ));
 
-        let gql_stmt = format!("FOR PERIOD '{code}' MATCH (e:Entry) RETURN count(e) AS n");
+        let gql_stmt = format!("MATCH (e:Entry) FOR PERIOD '{code}' RETURN COUNT(*) AS entries");
         let (err, gql_text, _) = rec.call(
             mcp,
             "certified_reads",
@@ -422,7 +528,7 @@ pub fn run_parity(
             &built.book_dir,
             &["query".into(), gql_stmt, "--json".into()],
         );
-        let cli_gql = cli_event_wire(&cli_gql_out, "query_result");
+        let cli_gql = cli_event_wire(&cli_gql_out, "query_rows");
         assert_eq!(
             mcp_gql["rows"], cli_gql["rows"],
             "fa_query_gql rows diverged from CLI `fa query`"
@@ -502,6 +608,11 @@ fn replay_d(
     let version = exp.fields.int("version").unwrap_or(1);
     let selector = format!("{proc_id}@{version}");
     let known_at = built.finding_known_at.get(proc_id).copied();
+    let params = built
+        .finding_params
+        .get(proc_id)
+        .cloned()
+        .unwrap_or_default();
     let mut proc_args = json!({"action": "run", "id": selector});
     let mut rec_args = json!({"procedure": selector});
     let mut cli_args = vec!["procedure".into(), "run".into(), selector.clone()];
@@ -510,9 +621,16 @@ fn replay_d(
         rec_args["known_at"] = json!(seq.to_string());
         cli_args.extend(["--known-at".into(), seq.to_string()]);
     }
+    if !params.is_empty() {
+        proc_args["param"] = json!(params);
+        rec_args["param"] = json!(params);
+        for p in &params {
+            cli_args.extend(["--param".into(), p.clone()]);
+        }
+    }
     cli_args.push("--json".into());
 
-    let (err, proc_text, _) = rec.call(
+    let (err, proc_text, proc_raw) = rec.call(
         mcp,
         "audit_program",
         &exp.id,
@@ -521,12 +639,12 @@ fn replay_d(
         None,
     );
     assert!(!err, "fa_forensics_procedure {selector}: {proc_text}");
-    let mcp_data: JsonValue = fastmcp_rust::serde_json::from_str(&proc_text).expect("mcp proc");
+    let mcp_data = mcp_event_wire(&proc_text, &proc_raw, "procedure_run");
     let mcp_findings = mcp_data["findings"].as_array().cloned().unwrap_or_default();
 
     // Also exercise `fa_findings_record` + `fa_findings_list` for the procedure and confirm
     // the recorded list returns the exact same finding observations.
-    let (err, rec_text, _) = rec.call(
+    let (err, rec_text, rec_raw) = rec.call(
         mcp,
         "audit_program",
         &exp.id,
@@ -535,7 +653,7 @@ fn replay_d(
         None,
     );
     assert!(!err, "fa_findings_record {selector}: {rec_text}");
-    let rec_data: JsonValue = fastmcp_rust::serde_json::from_str(&rec_text).expect("mcp record");
+    let rec_data = mcp_event_wire(&rec_text, &rec_raw, "findings_recorded");
     let cert = rec_data["certificate"]
         .as_str()
         .expect("recorded finding certificate");
@@ -612,6 +730,7 @@ fn replay_d(
 
 #[allow(clippy::too_many_arguments)]
 fn replay_t_or_r(
+    case: &Case,
     variant: &BookVariant,
     built: &BuiltBook,
     exp: &Expectation,
@@ -620,166 +739,167 @@ fn replay_t_or_r(
     mcp: &mut Mcp,
     rec: &mut McpRecorder,
     report: &mut ParityReport,
+    case_diff_cache: &mut BTreeMap<String, (Vec<JsonValue>, Vec<JsonValue>)>,
     perturb: Option<PerturbFn>,
 ) {
-    let Some(read_verb) = exp.fields.str("read_verb") else {
-        return;
+    let targets: Vec<Option<&Target>> = case
+        .expectations
+        .as_ref()
+        .map(|s| s.targets_of(&exp.id).map(Some).collect())
+        .unwrap_or_default();
+    let targets = if targets.is_empty() {
+        vec![None]
+    } else {
+        targets
     };
-    let Some(read_target) = exp.fields.str("read_target") else {
-        return;
-    };
-    let Some(read_coord) = exp.fields.str("read_coordinate") else {
-        return;
-    };
-    let selector = exp.fields.str("read_selector");
-    if read_verb == "case-diff" {
-        if let Some(case_label) = selector.and_then(|s| s.strip_prefix("case:"))
-            && let Some(&number) = built.cases.get(case_label)
-        {
-            let target = number.to_string();
-            let (err, mcp_text, _) = rec.call(
-                mcp,
-                "certified_reads",
-                &exp.id,
-                "fa_case_read",
-                json!({"action": "diff", "target": target, "statements": true}),
-                None,
-            );
-            assert!(!err, "fa_case_read diff {}: {mcp_text}", exp.id);
-            let mcp_val: JsonValue =
-                fastmcp_rust::serde_json::from_str(&mcp_text).expect("mcp case diff");
-            let (cli_out, _) = cli_ok(
-                &built.book_dir,
-                &[
-                    "case".into(),
-                    "diff".into(),
-                    target,
-                    "--statements".into(),
-                    "--json".into(),
-                ],
-            );
-            let cli_items: Vec<JsonValue> = cli_out
-                .lines()
-                .filter_map(|line| fastmcp_rust::serde_json::from_str::<JsonValue>(line).ok())
-                .filter(|v| v.get("event").and_then(JsonValue::as_str) == Some("statement_diff"))
-                .map(|v| v["data"].clone())
-                .collect();
-            let mcp_items: Vec<JsonValue> = match mcp_val {
-                JsonValue::Array(arr) => arr,
-                other => vec![other],
+    for target in targets {
+        let Some(read_verb) = field_of(exp, target, "read_verb") else {
+            continue;
+        };
+        let Some(read_target) = field_of(exp, target, "read_target") else {
+            continue;
+        };
+        let Some(read_coord) = field_of(exp, target, "read_coordinate") else {
+            continue;
+        };
+        let selector = field_of(exp, target, "read_selector");
+        let target_fact = target.map(|t| t.fact.as_str());
+        if read_verb == "case-diff" {
+            let Some(case_label) = selector.and_then(|s| s.strip_prefix("case:")) else {
+                continue;
             };
-            let proj_from = |items: &[JsonValue]| -> Vec<(String, String)> {
-                let mut names: Vec<String> = items
-                    .iter()
-                    .filter_map(|d| {
-                        let name = d.get("name").and_then(JsonValue::as_str)?;
-                        let period = d.get("period").and_then(JsonValue::as_str).unwrap_or("-");
-                        let changed = d
-                            .get("lines")
-                            .and_then(JsonValue::as_array)
-                            .map_or(0, Vec::len);
-                        Some(format!("{name}@{period}:{changed}"))
-                    })
-                    .collect();
-                names.sort();
-                vec![
-                    ("read".into(), format!("case-diff,{case_label}")),
-                    ("statements".into(), names.join(",")),
-                ]
+            let Some(&number) = built.cases.get(case_label) else {
+                continue;
             };
+            let Some(period_code) = built.periods.get(read_coord) else {
+                continue;
+            };
+            let fetched_now = !case_diff_cache.contains_key(case_label);
+            if fetched_now {
+                let target_num = number.to_string();
+                let (err, mcp_text, mcp_raw) = rec.call(
+                    mcp,
+                    "certified_reads",
+                    &exp.id,
+                    "fa_case_read",
+                    json!({"action": "diff", "target": target_num, "statements": true}),
+                    None,
+                );
+                assert!(!err, "fa_case_read diff {}: {mcp_text}", exp.id);
+                let mcp_diffs = mcp_events_wire(&mcp_text, &mcp_raw, "statement_diff");
+                let (cli_out, _) = cli_ok(
+                    &built.book_dir,
+                    &[
+                        "case".into(),
+                        "diff".into(),
+                        target_num,
+                        "--statements".into(),
+                        "--json".into(),
+                    ],
+                );
+                let cli_diffs = cli_events_wire(&cli_out, "statement_diff");
+                case_diff_cache.insert(case_label.to_string(), (cli_diffs, mcp_diffs));
+            }
+            let (cli_diffs, mcp_diffs) = &case_diff_cache[case_label];
+            let cli_val = extract_case_diff_delta(cli_diffs, period_code, read_target, unit, scale);
+            let mcp_val = extract_case_diff_delta(mcp_diffs, period_code, read_target, unit, scale);
+            let read_tok = format!("case-diff,{read_target},{read_coord},case:{case_label}");
+            let cli_proj = vec![("read".into(), read_tok.clone()), ("value".into(), cli_val)];
+            let mcp_proj = vec![("read".into(), read_tok), ("value".into(), mcp_val)];
             let proj = compare_row(
                 report,
                 &exp.id,
                 exp.kind.as_str(),
                 &variant.stem,
-                None,
-                proj_from(&cli_items),
-                proj_from(&mcp_items),
+                target_fact,
+                cli_proj,
+                mcp_proj,
                 "fa_case_read",
                 perturb,
             );
-            rec.set_last_projection(proj);
+            if fetched_now {
+                rec.set_last_projection(proj);
+            }
+            continue;
         }
-        return;
-    }
-    if read_verb != "balance" {
-        return;
-    }
-    let periods = match fold_periods(variant, read_target, read_coord) {
-        Ok(ps) => ps,
-        Err(_) => return,
-    };
-    let mut mcp_total = 0_i128;
-    let mut cli_total = 0_i128;
-    for label in &periods {
-        let code = built.periods[label].clone();
-        let mut mcp_args = json!({
-            "account": read_target,
-            "period": code,
-        });
-        let mut cli_args = vec![
-            "explain".to_string(),
-            "balance".to_string(),
-            read_target.to_string(),
-            "--period".to_string(),
-            code,
+        if read_verb != "balance" {
+            continue;
+        }
+        let Some(periods) = fold_periods(variant, is_stock(variant, read_target), read_coord)
+        else {
+            continue;
+        };
+        let mut mcp_total = 0_i128;
+        let mut cli_total = 0_i128;
+        for label in &periods {
+            let code = built.periods[label].clone();
+            let mut mcp_args = json!({
+                "account": read_target,
+                "period": code,
+            });
+            let mut cli_args = vec![
+                "explain".to_string(),
+                "balance".to_string(),
+                read_target.to_string(),
+                "--period".to_string(),
+                code,
+            ];
+            match selector {
+                Some("originally_reported") => {
+                    mcp_args["as_originally_reported"] = json!(true);
+                    cli_args.push("--as-originally-reported".to_string());
+                }
+                Some("currently_stated") => {
+                    mcp_args["as_currently_stated"] = json!(true);
+                    cli_args.push("--as-currently-stated".to_string());
+                }
+                _ => {}
+            }
+            cli_args.push("--json".to_string());
+
+            let (err, mcp_text, mcp_raw) = rec.call(
+                mcp,
+                "certified_reads",
+                &exp.id,
+                "fa_read_explain_balance",
+                mcp_args,
+                None,
+            );
+            assert!(!err, "fa_read_explain_balance {}: {mcp_text}", exp.id);
+            let mcp_data = mcp_event_wire(&mcp_text, &mcp_raw, "balance_explained");
+            mcp_total += explain_net_from_wire(&mcp_data, unit, scale);
+
+            let (cli_out, _) = cli_ok(&built.book_dir, &cli_args);
+            let cli_data = cli_event_wire(&cli_out, "balance_explained");
+            cli_total += explain_net_from_wire(&cli_data, unit, scale);
+        }
+        let sign = natural_sign(variant, read_verb, read_target);
+        let read_tok = match selector {
+            Some(sel) => format!(
+                "{read_verb},{read_target},{read_coord},{}",
+                sel.replace('_', "-")
+            ),
+            None => format!("{read_verb},{read_target},{read_coord}"),
+        };
+        let cli_proj = vec![
+            ("read".into(), read_tok.clone()),
+            ("value".into(), format_amount(cli_total * sign, scale)),
         ];
-        match selector {
-            Some("originally_reported") => {
-                mcp_args["as_originally_reported"] = json!(true);
-                cli_args.push("--as-originally-reported".to_string());
-            }
-            Some("currently_stated") => {
-                mcp_args["as_currently_stated"] = json!(true);
-                cli_args.push("--as-currently-stated".to_string());
-            }
-            _ => {}
-        }
-        cli_args.push("--json".to_string());
-
-        let (err, mcp_text, _) = rec.call(
-            mcp,
-            "certified_reads",
+        let mcp_proj = vec![
+            ("read".into(), read_tok),
+            ("value".into(), format_amount(mcp_total * sign, scale)),
+        ];
+        let proj = compare_row(
+            report,
             &exp.id,
+            exp.kind.as_str(),
+            &variant.stem,
+            target_fact,
+            cli_proj,
+            mcp_proj,
             "fa_read_explain_balance",
-            mcp_args,
-            None,
+            perturb,
         );
-        assert!(!err, "fa_read_explain_balance {}: {mcp_text}", exp.id);
-        let mcp_data: JsonValue =
-            fastmcp_rust::serde_json::from_str(&mcp_text).expect("mcp explain balance");
-        mcp_total += explain_net_from_wire(&mcp_data, unit, scale);
-
-        let (cli_out, _) = cli_ok(&built.book_dir, &cli_args);
-        let cli_data = cli_event_wire(&cli_out, "balance_explained");
-        cli_total += explain_net_from_wire(&cli_data, unit, scale);
+        rec.set_last_projection(proj);
     }
-    let sign = natural_sign(variant, read_verb, read_target);
-    let read_tok = match selector {
-        Some(sel) => format!(
-            "{read_verb},{read_target},{read_coord},{}",
-            sel.replace('_', "-")
-        ),
-        None => format!("{read_verb},{read_target},{read_coord}"),
-    };
-    let cli_proj = vec![
-        ("read".into(), read_tok.clone()),
-        ("value".into(), format_amount(cli_total * sign, scale)),
-    ];
-    let mcp_proj = vec![
-        ("read".into(), read_tok),
-        ("value".into(), format_amount(mcp_total * sign, scale)),
-    ];
-    let proj = compare_row(
-        report,
-        &exp.id,
-        exp.kind.as_str(),
-        &variant.stem,
-        None,
-        cli_proj,
-        mcp_proj,
-        "fa_read_explain_balance",
-        perturb,
-    );
-    rec.set_last_projection(proj);
 }

@@ -111,6 +111,10 @@ pub const WORLDCOM: EmbeddedCase = EmbeddedCase {
             include_str!("../../cases/worldcom/expectations.toml"),
         ),
         ("README.md", include_str!("../../cases/worldcom/README.md")),
+        (
+            "AGENT_WALKTHROUGH.md",
+            include_str!("../../cases/worldcom/AGENT_WALKTHROUGH.md"),
+        ),
     ],
 };
 
