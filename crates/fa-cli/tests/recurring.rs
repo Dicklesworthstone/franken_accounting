@@ -88,6 +88,169 @@ fn write(dir: &Path, name: &str, contents: &str) -> String {
 }
 
 #[test]
+fn manual_sweep_names_calendar_and_posting_refusals() {
+    let dir = directory();
+    let book = dir.join("book");
+    ok(
+        &book,
+        &[
+            "book",
+            "create",
+            "--name",
+            "Month-end sweeps",
+            "--opening-date",
+            "2026-01-01",
+            "--time-zone",
+            "UTC",
+        ],
+    );
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"}]}"#,
+    );
+    ok(&book, &["chart", "import", &chart]);
+    let source = write(&dir, "lease.txt", "Reviewed lease: monthly rent 50.00 USD.");
+    let evidence = ok(
+        &book,
+        &[
+            "document",
+            "add",
+            &source,
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let template = write(
+        &dir,
+        "rent.json",
+        &format!(
+            r#"{{"effective_date":"2026-03-31","description":"Monthly rent","idempotency_key":"month-end","evidence":["{}"],"legs":[{{"side":"debit","account":"6000","amount":"50.00 USD"}},{{"side":"credit","account":"1000","amount":"50.00 USD"}}]}}"#,
+            text(&evidence, "oid")
+        ),
+    );
+    for (name, cadence) in [
+        ("strict-rent", "PreserveDay"),
+        ("clamped-rent", "ClampToMonthEnd"),
+    ] {
+        let file = dir.join(format!("{name}.plan"));
+        let file = file.to_str().unwrap();
+        let plan = ok(
+            &book,
+            &[
+                "schedule",
+                "recurring",
+                "create",
+                name,
+                "--template",
+                &template,
+                "--every-months",
+                "1",
+                "--month-end",
+                cadence,
+                "--dry-run",
+                "--plan-out",
+                file,
+            ],
+        );
+        let approval = ok(
+            &book,
+            &[
+                "approve",
+                "--proposal",
+                text(&plan, "proposal_digest"),
+                "--as",
+                "controller",
+            ],
+        );
+        ok(
+            &book,
+            &[
+                "schedule",
+                "recurring",
+                "create",
+                name,
+                "--plan",
+                file,
+                "--approval",
+                text(&approval, "approval_vid"),
+            ],
+        );
+    }
+    ok(&book, &["period", "create", "--fiscal-year", "2026"]);
+    ok(&book, &["period", "open", "FY2026-P03"]);
+    let keys = fa::BookKeys::load(&book.join("book.keys")).unwrap();
+    let tick = |instant| {
+        let mut opened =
+            fa::Book::open_dir(&book, keys.clone(), fa::Entropy::production()).unwrap();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
+        let witness = fa_policy::Capability::embedded(fgdb_types::VId(7), &["witness"]).unwrap();
+        let observed = fa_time::UtcInstant::parse(instant).unwrap();
+        runtime
+            .block_on(opened.record_tick(&cx, observed.unix_ns(), true, &witness))
+            .unwrap()
+            .unwrap();
+    };
+    tick("2026-03-31T12:00:00Z");
+    let march = ok(&book, &["sweep", "now"]);
+    assert_eq!(integer(&march, "recurring_posted"), 2);
+    assert_eq!(integer(&march, "recurring_blocked"), 0);
+    assert!(
+        get(&march, "blocked_recurring_occurrences")
+            .as_arr()
+            .unwrap()
+            .is_empty()
+    );
+
+    tick("2026-04-30T12:00:00Z");
+    let april = ok(&book, &["schedule", "sweep"]);
+    assert_eq!(integer(&april, "recurring_posted"), 0);
+    assert_eq!(integer(&april, "recurring_blocked"), 2);
+    let blocked = get(&april, "blocked_recurring_occurrences")
+        .as_arr()
+        .unwrap();
+    assert_eq!(blocked.len(), 2);
+    let occurrence = |name| {
+        blocked
+            .iter()
+            .find(|row| text(row, "schedule") == name)
+            .unwrap()
+    };
+    let strict = occurrence("strict-rent");
+    assert_eq!(integer(strict, "index"), 1);
+    assert_eq!(get(strict, "date"), &Json::Null);
+    assert_eq!(text(strict, "code"), fa_journal::refusal::code::STRUCTURE);
+    assert!(text(strict, "fix_hint").contains("cancel the blocked schedule"));
+    let clamped = occurrence("clamped-rent");
+    assert_eq!(integer(clamped, "index"), 1);
+    assert_eq!(text(clamped, "date"), "2026-04-30");
+    assert_eq!(text(clamped, "code"), fa_journal::refusal::code::PERIOD_LAW);
+    assert!(text(clamped, "cite").contains("Future"));
+    assert!(text(clamped, "fix_hint").contains("fa period open FY2026-P04"));
+
+    let human = Command::new(env!("CARGO_BIN_EXE_fa"))
+        .arg("--book")
+        .arg(&book)
+        .args(["--via", "direct", "sweep", "now"])
+        .env_remove("FA_BOOK")
+        .env_remove("FA_TOKEN")
+        .env_remove("FA_KEYS")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run human sweep");
+    assert!(human.status.success(), "{human:?}");
+    let stdout = String::from_utf8(human.stdout).unwrap();
+    assert!(stdout.contains("strict-rent"), "{stdout}");
+    assert!(stdout.contains("clamped-rent"), "{stdout}");
+    assert!(stdout.contains("fa period open FY2026-P04"), "{stdout}");
+}
+
+#[test]
 fn a_saved_recurring_plan_requires_independent_approval_then_lists_and_cancels_across_reopens() {
     let dir = directory();
     let book = dir.join("book");

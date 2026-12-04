@@ -7740,8 +7740,13 @@ example = "fa schedule recurring create monthly-rent --template rent.json --ever
 [[event]]
 name = "swept"
 book = true
-doc = "One bounded System sweep cycle under the latest corroborated TimeEvidence tick (fa sweep now / fa schedule sweep, plan §5.4, §7.6, FA-CFG-02): due timed holds expired, due scheduled reversals minted, and due recurring schedule occurrences posted, with the disposable paged sweep index advanced to the resulting head."
-fields = ["tick_entry:hex?", "tick_utc_ns:int?", "expiry_batches:int", "expired:int", "reversal_batches:int", "reversals_minted:int", "reversals_blocked:int", "recurring_batches:int", "recurring_posted:int", "recurring_blocked:int", "due_holds_remaining:int", "due_reversals_remaining:int", "index_through:seq"]
+doc = "One System sweep under the latest corroborated TimeEvidence tick (fa sweep now / fa schedule sweep, plan §5.4, §7.6, FA-CFG-02). It drains due timed holds, scheduled reversals and recurring occurrences in bounded batches and advances the disposable sweep index. blocked_recurring_occurrences reports each refusal in batch order and may repeat an occurrence seen by multiple batches."
+fields = ["tick_entry:hex?", "tick_utc_ns:int?", "expiry_batches:int", "expired:int", "reversal_batches:int", "reversals_minted:int", "reversals_blocked:int", "recurring_batches:int", "recurring_posted:int", "recurring_blocked:int", "blocked_recurring_occurrences:[blocked_recurring_occurrence]", "due_holds_remaining:int", "due_reversals_remaining:int", "index_through:seq"]
+
+[[shape]]
+name = "blocked_recurring_occurrence"
+doc = "A named recurring schedule occurrence that could not post. index is zero-based; date is null when the cadence could not construct the effective date."
+fields = ["schedule:string", "index:int", "date:date?", "code:string", "message:string", "cite:string", "fix_hint:string"]
 
 [[event]]
 name = "recurring_plan"

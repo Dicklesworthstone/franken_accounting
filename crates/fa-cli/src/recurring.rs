@@ -1,5 +1,6 @@
 //! Approved recurring fixed entries. Time is supplied only by committed ticks.
 
+use std::fmt::Write;
 use std::num::NonZeroU32;
 
 use fa::{RecurringPlan, RecurringRecorded, RecurringSpec};
@@ -170,6 +171,36 @@ fn sweep(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let reversals_blocked: usize = swept.reversals.iter().map(|b| b.blocked.len()).sum();
     let recurring_posted: usize = swept.recurring.iter().map(|b| b.posted.len()).sum();
     let recurring_blocked: usize = swept.recurring.iter().map(|b| b.blocked.len()).sum();
+    let mut human = format!(
+        "swept: {expired} hold(s) expired across {} batch(es), {reversals_minted} reversal(s) minted ({reversals_blocked} blocked) across {} batch(es), {recurring_posted} recurring occurrence(s) posted ({recurring_blocked} blocked) across {} batch(es); index through {index_through}",
+        swept.expiry.len(),
+        swept.reversals.len(),
+        swept.recurring.len()
+    );
+    let mut blocked_recurring = Vec::with_capacity(recurring_blocked);
+    for blocked in swept.recurring.iter().flat_map(|batch| &batch.blocked) {
+        let date = blocked.date.map(|date| date.to_string());
+        let refusal = &blocked.refusal;
+        let _ = write!(
+            human,
+            "\n  {} occurrence {} ({}) [{}] {}\n    Fix: {}",
+            blocked.name,
+            blocked.index,
+            date.as_deref().unwrap_or("no calendar date"),
+            refusal.code,
+            refusal.message,
+            refusal.fix,
+        );
+        blocked_recurring.push(obj(vec![
+            ("schedule", s(&blocked.name)),
+            ("index", Json::Int(i128::from(blocked.index))),
+            ("date", date.map_or(Json::Null, s)),
+            ("code", s(refusal.code)),
+            ("message", s(&refusal.message)),
+            ("cite", s(&refusal.cite)),
+            ("fix_hint", s(&refusal.fix)),
+        ]));
+    }
     ctx.out.at_book(&book)?;
     ctx.out.event(
         "swept",
@@ -196,6 +227,10 @@ fn sweep(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ("recurring_posted", Json::Int(recurring_posted as i128)),
             ("recurring_blocked", Json::Int(recurring_blocked as i128)),
             (
+                "blocked_recurring_occurrences",
+                Json::Arr(blocked_recurring),
+            ),
+            (
                 "due_holds_remaining",
                 Json::Int(due_holds_remaining as i128),
             ),
@@ -205,12 +240,7 @@ fn sweep(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ),
             ("index_through", Json::Int(i128::from(index_through))),
         ],
-        &format!(
-            "swept: {expired} hold(s) expired across {} batch(es), {reversals_minted} reversal(s) minted ({reversals_blocked} blocked) across {} batch(es), {recurring_posted} recurring occurrence(s) posted ({recurring_blocked} blocked) across {} batch(es); index through {index_through}",
-            swept.expiry.len(),
-            swept.reversals.len(),
-            swept.recurring.len()
-        ),
+        &human,
     );
     Ok(())
 }
