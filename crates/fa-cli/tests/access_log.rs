@@ -2771,3 +2771,722 @@ fn batch7_clean_surface_pre_access_and_scope_regressions() {
         );
     }
 }
+
+/// Batch 8 regressions:
+/// - `fx routes set`, `fx revalue` (review + direct + `--draft`), `chart lot-policy set`,
+///   `dispose`, `schedule asset create`, and `depreciate`/`amortize` enforce
+///   `admit_direct_write` (`requires_dry_run`) and `AgentOnTrunk` (`FA-REF-013`) in both
+///   unbound `--token` and bound `LaunchAuthority` modes BEFORE reading review files or
+///   logging an `AccessEvent`.
+/// - Corrupt/missing reviews on those surfaces refuse inside `open_admitted` with zero
+///   `AccessEvent`.
+/// - `rule check`, `rule propose`, `rule test`, `fx customs-basis`, `fx purchase`, and
+///   `scenario diff --certificate-out <existing>` refuse missing/existing files inside
+///   `open_admitted` with zero `AccessEvent`.
+#[test]
+fn batch8_fx_lot_asset_rule_and_scenario_pre_access_regressions() {
+    let f = AccessLogFixture::new("batch8-pre-access");
+    let (controller, _) = f.issue(
+        "batch8-controller",
+        &[
+            "read",
+            "post",
+            "schema_change",
+            "rule_change",
+            "produce",
+            "approve",
+            "witness",
+        ],
+    );
+    let (reader, _) = f.issue("batch8-reader", &["read"]);
+    let dry_run_token = "batch8-dry-run.token";
+    f.ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "batch8-dry-run",
+        "--profile",
+        "human",
+        "--op",
+        "read",
+        "--grant",
+        "read",
+        "--op",
+        "post",
+        "--grant",
+        "post",
+        "--op",
+        "schema_change",
+        "--grant",
+        "schema_change",
+        "--op",
+        "rule_change",
+        "--grant",
+        "rule_change",
+        "--op",
+        "produce",
+        "--grant",
+        "produce",
+        "--op",
+        "approve",
+        "--grant",
+        "approve",
+        "--requires-dry-run",
+        "--out",
+        dry_run_token,
+        "--grant",
+        "issue_capability",
+    ]);
+    let agent_token = "batch8-agent.token";
+    f.ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "batch8-agent",
+        "--profile",
+        "agent",
+        "--op",
+        "read",
+        "--grant",
+        "read",
+        "--op",
+        "post",
+        "--grant",
+        "post",
+        "--out",
+        agent_token,
+        "--grant",
+        "issue_capability",
+    ]);
+    let zero_digest = "00".repeat(32);
+    let rate_doc = format!("D:{zero_digest}");
+    std::fs::write(f.dir.join("corrupt.review"), b"not-a-valid-review").unwrap();
+    std::fs::write(f.dir.join("existing.cert"), b"already-here").unwrap();
+    std::fs::write(f.dir.join("malformed.json"), b"{not valid json").unwrap();
+
+    let before = f.head();
+
+    for (label, expected_exit, expected_needle, args) in [
+        (
+            "fx routes set refuses requires_dry_run pre-stamp",
+            7,
+            Some("requires_dry_run"),
+            vec![
+                "--token",
+                dry_run_token,
+                "fx",
+                "routes",
+                "set",
+                "--route",
+                "1000:1000:4000",
+                "--effective-from",
+                "2026-01-01",
+                "--key",
+                "b8-fx-routes",
+            ],
+        ),
+        (
+            "fx revalue --review refuses requires_dry_run before file read",
+            7,
+            Some("requires_dry_run"),
+            vec![
+                "--token",
+                dry_run_token,
+                "fx",
+                "revalue",
+                "--review",
+                "missing-fx.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "fx revalue --review --draft refuses requires_dry_run before file read",
+            7,
+            Some("requires_dry_run"),
+            vec![
+                "--token",
+                dry_run_token,
+                "fx",
+                "revalue",
+                "--review",
+                "missing-fx.review",
+                "--digest",
+                zero_digest.as_str(),
+                "--draft",
+                "b8-draft",
+            ],
+        ),
+        (
+            "fx revalue --review refuses AgentOnTrunk before file read",
+            7,
+            Some("FA-REF-013"),
+            vec![
+                "--token",
+                agent_token,
+                "fx",
+                "revalue",
+                "--review",
+                "missing-fx.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "fx revalue direct trunk refuses requires_dry_run pre-stamp",
+            7,
+            Some("requires_dry_run"),
+            vec![
+                "--token",
+                dry_run_token,
+                "fx",
+                "revalue",
+                "--period",
+                "FY2026-P03",
+                "--account",
+                "1000",
+                "--rate",
+                rate_doc.as_str(),
+                "--key",
+                "b8-fx-direct",
+            ],
+        ),
+        (
+            "fx revalue direct trunk refuses AgentOnTrunk pre-stamp",
+            7,
+            Some("FA-REF-013"),
+            vec![
+                "--token",
+                agent_token,
+                "fx",
+                "revalue",
+                "--period",
+                "FY2026-P03",
+                "--account",
+                "1000",
+                "--rate",
+                rate_doc.as_str(),
+                "--key",
+                "b8-fx-direct-agent",
+            ],
+        ),
+        (
+            "fx revalue --review corrupt bytes on --dry-run refuses before AccessEvent",
+            2,
+            None,
+            vec![
+                "--token",
+                controller.as_str(),
+                "fx",
+                "revalue",
+                "--review",
+                "corrupt.review",
+                "--digest",
+                zero_digest.as_str(),
+                "--dry-run",
+            ],
+        ),
+        (
+            "chart lot-policy set --review refuses requires_dry_run before file read",
+            7,
+            Some("requires_dry_run"),
+            vec![
+                "--token",
+                dry_run_token,
+                "chart",
+                "lot-policy",
+                "set",
+                "--review",
+                "missing-policy.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "chart lot-policy set --review corrupt bytes refuses before AccessEvent",
+            2,
+            None,
+            vec![
+                "--token",
+                controller.as_str(),
+                "chart",
+                "lot-policy",
+                "set",
+                "--review",
+                "corrupt.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "dispose --review refuses requires_dry_run before file read",
+            7,
+            Some("requires_dry_run"),
+            vec![
+                "--token",
+                dry_run_token,
+                "dispose",
+                "--review",
+                "missing-dispose.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "dispose --review refuses AgentOnTrunk before file read",
+            7,
+            Some("FA-REF-013"),
+            vec![
+                "--token",
+                agent_token,
+                "dispose",
+                "--review",
+                "missing-dispose.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "dispose --review corrupt bytes on --dry-run refuses before AccessEvent",
+            2,
+            None,
+            vec![
+                "--token",
+                controller.as_str(),
+                "dispose",
+                "--review",
+                "corrupt.review",
+                "--digest",
+                zero_digest.as_str(),
+                "--dry-run",
+            ],
+        ),
+        (
+            "schedule asset create --review refuses requires_dry_run before file read",
+            7,
+            Some("requires_dry_run"),
+            vec![
+                "--token",
+                dry_run_token,
+                "schedule",
+                "asset",
+                "create",
+                "b8-sched",
+                "--review",
+                "missing-sched.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "schedule asset create --review corrupt bytes refuses before AccessEvent",
+            2,
+            None,
+            vec![
+                "--token",
+                controller.as_str(),
+                "schedule",
+                "asset",
+                "create",
+                "b8-sched",
+                "--review",
+                "corrupt.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "depreciate --review refuses requires_dry_run before file read",
+            7,
+            Some("requires_dry_run"),
+            vec![
+                "--token",
+                dry_run_token,
+                "depreciate",
+                "--review",
+                "missing-dep.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "depreciate --review --draft refuses requires_dry_run before file read",
+            7,
+            Some("requires_dry_run"),
+            vec![
+                "--token",
+                dry_run_token,
+                "depreciate",
+                "--review",
+                "missing-dep.review",
+                "--digest",
+                zero_digest.as_str(),
+                "--draft",
+                "b8-draft",
+            ],
+        ),
+        (
+            "depreciate --review refuses AgentOnTrunk before file read",
+            7,
+            Some("FA-REF-013"),
+            vec![
+                "--token",
+                agent_token,
+                "depreciate",
+                "--review",
+                "missing-dep.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "amortize --review corrupt bytes on --dry-run refuses before AccessEvent",
+            2,
+            None,
+            vec![
+                "--token",
+                controller.as_str(),
+                "amortize",
+                "--review",
+                "corrupt.review",
+                "--digest",
+                zero_digest.as_str(),
+                "--dry-run",
+            ],
+        ),
+        (
+            "rule check missing file refuses before AccessEvent",
+            2,
+            None,
+            vec!["--token", reader.as_str(), "rule", "check", "missing.rule"],
+        ),
+        (
+            "rule propose missing file refuses before AccessEvent",
+            2,
+            None,
+            vec![
+                "--token",
+                controller.as_str(),
+                "rule",
+                "propose",
+                "missing.rule",
+            ],
+        ),
+        (
+            "rule test missing golden refuses before AccessEvent",
+            2,
+            None,
+            vec![
+                "--token",
+                reader.as_str(),
+                "rule",
+                "test",
+                "missing.rule",
+                "--golden",
+                "missing.toml",
+            ],
+        ),
+        (
+            "fx customs-basis missing file refuses before AccessEvent",
+            2,
+            None,
+            vec![
+                "--token",
+                reader.as_str(),
+                "fx",
+                "customs-basis",
+                "--from-json",
+                "missing.json",
+            ],
+        ),
+        (
+            "fx purchase malformed JSON refuses before AccessEvent",
+            2,
+            None,
+            vec![
+                "--token",
+                controller.as_str(),
+                "fx",
+                "purchase",
+                "--from-json",
+                "malformed.json",
+            ],
+        ),
+        (
+            "scenario diff existing --certificate-out refuses before AccessEvent",
+            2,
+            None,
+            vec![
+                "--token",
+                controller.as_str(),
+                "scenario",
+                "diff",
+                "b8-scenario",
+                "--period",
+                "FY2026-P03",
+                "--certificate-out",
+                "existing.cert",
+            ],
+        ),
+        (
+            "finding replay missing workpaper refuses before AccessEvent",
+            2,
+            None,
+            vec![
+                "--token",
+                reader.as_str(),
+                "finding",
+                "replay",
+                "missing.workpaper",
+            ],
+        ),
+        (
+            "finding review --file missing refuses requires_dry_run before file read",
+            7,
+            Some("requires_dry_run"),
+            vec![
+                "--token",
+                dry_run_token,
+                "finding",
+                "review",
+                "--certificate",
+                zero_digest.as_str(),
+                "--file",
+                "missing-reviews.json",
+            ],
+        ),
+        (
+            "finding review --file missing refuses before AccessEvent",
+            2,
+            None,
+            vec![
+                "--token",
+                controller.as_str(),
+                "finding",
+                "review",
+                "--certificate",
+                zero_digest.as_str(),
+                "--file",
+                "missing-reviews.json",
+            ],
+        ),
+        (
+            "checkpoint witness existing --out refuses before AccessEvent",
+            2,
+            None,
+            vec![
+                "--token",
+                controller.as_str(),
+                "checkpoint",
+                "witness",
+                "--key",
+                "missing-witness.key",
+                "--out",
+                "existing.cert",
+            ],
+        ),
+    ] {
+        let (exit, refused) = f.run(&args);
+        assert_eq!(exit, expected_exit, "{label}: {}", refused.render());
+        if let Some(needle) = expected_needle {
+            assert!(
+                refused.render().contains(needle),
+                "{label} expected `{needle}` in: {}",
+                refused.render()
+            );
+        }
+        assert_eq!(
+            refused.get("book"),
+            Some(&Json::Null),
+            "{label} leaked book: {}",
+            refused.render()
+        );
+        assert_eq!(
+            refused.get("coordinate"),
+            Some(&Json::Null),
+            "{label} leaked coordinate: {}",
+            refused.render()
+        );
+        assert_eq!(
+            f.head(),
+            before,
+            "{label} must not log AccessEvent on refusal/usage error"
+        );
+    }
+
+    // Bound-authority (`admit_bound_command`) must enforce the same pre-open refusals.
+    let dry_run_cap =
+        fa_policy::CapabilityToken::decode(&std::fs::read(f.dir.join(dry_run_token)).unwrap())
+            .unwrap();
+    let dry_run_auth = LaunchAuthority::from_operator_token(f.book.clone(), None, &dry_run_cap)
+        .unwrap()
+        .with_files(Some(f.dir.clone()))
+        .unwrap();
+    let agent_cap =
+        fa_policy::CapabilityToken::decode(&std::fs::read(f.dir.join(agent_token)).unwrap())
+            .unwrap();
+    let agent_auth = LaunchAuthority::from_operator_token(f.book.clone(), None, &agent_cap)
+        .unwrap()
+        .with_files(Some(f.dir.clone()))
+        .unwrap();
+
+    for (label, auth, needle, args) in [
+        (
+            "bound fx revalue --review refuses requires_dry_run pre-open",
+            &dry_run_auth,
+            "requires_dry_run",
+            vec![
+                "fx",
+                "revalue",
+                "--review",
+                "missing-fx.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "bound fx revalue --review --draft refuses requires_dry_run pre-open",
+            &dry_run_auth,
+            "requires_dry_run",
+            vec![
+                "fx",
+                "revalue",
+                "--review",
+                "missing-fx.review",
+                "--digest",
+                zero_digest.as_str(),
+                "--draft",
+                "b8-draft",
+            ],
+        ),
+        (
+            "bound dispose --review refuses requires_dry_run pre-open",
+            &dry_run_auth,
+            "requires_dry_run",
+            vec![
+                "dispose",
+                "--review",
+                "missing-dispose.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "bound depreciate --review refuses requires_dry_run pre-open",
+            &dry_run_auth,
+            "requires_dry_run",
+            vec![
+                "depreciate",
+                "--review",
+                "missing-dep.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "bound depreciate --review --draft refuses requires_dry_run pre-open",
+            &dry_run_auth,
+            "requires_dry_run",
+            vec![
+                "depreciate",
+                "--review",
+                "missing-dep.review",
+                "--digest",
+                zero_digest.as_str(),
+                "--draft",
+                "b8-draft",
+            ],
+        ),
+        (
+            "bound chart lot-policy set --review refuses requires_dry_run pre-open",
+            &dry_run_auth,
+            "requires_dry_run",
+            vec![
+                "chart",
+                "lot-policy",
+                "set",
+                "--review",
+                "missing-policy.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "bound schedule asset create --review refuses requires_dry_run pre-open",
+            &dry_run_auth,
+            "requires_dry_run",
+            vec![
+                "schedule",
+                "asset",
+                "create",
+                "b8-sched",
+                "--review",
+                "missing-sched.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "bound fx revalue --review refuses AgentOnTrunk pre-open",
+            &agent_auth,
+            "FA-REF-013",
+            vec![
+                "fx",
+                "revalue",
+                "--review",
+                "missing-fx.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "bound dispose --review refuses AgentOnTrunk pre-open",
+            &agent_auth,
+            "FA-REF-013",
+            vec![
+                "dispose",
+                "--review",
+                "missing-dispose.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "bound depreciate --review refuses AgentOnTrunk pre-open",
+            &agent_auth,
+            "FA-REF-013",
+            vec![
+                "depreciate",
+                "--review",
+                "missing-dep.review",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+    ] {
+        let (exit, refused) = f.bound(auth, &args, None);
+        assert_eq!(exit, 7, "{label}: {}", refused.render());
+        assert!(
+            refused.render().contains(needle),
+            "{label} expected `{needle}` in: {}",
+            refused.render()
+        );
+        assert_eq!(
+            refused.get("book"),
+            Some(&Json::Null),
+            "{label} leaked book: {}",
+            refused.render()
+        );
+        assert_eq!(
+            refused.get("coordinate"),
+            Some(&Json::Null),
+            "{label} leaked coordinate: {}",
+            refused.render()
+        );
+        assert_eq!(
+            f.head(),
+            before,
+            "{label} must not log AccessEvent on refusal"
+        );
+    }
+}

@@ -231,10 +231,13 @@ fn check(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let path = source(args, CHECK)?;
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read"])?;
-    let book = ctx
-        .books
-        .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let text = ctx.files.read_text(path)?;
+    let mut source_text = None;
+    let book = ctx.books.open_admitted(args, |book| {
+        crate::rea::admit_read(book, who, &cap)?;
+        source_text = Some(ctx.files.read_text(path)?);
+        Ok(())
+    })?;
+    let text = source_text.ok_or_else(|| Fail::Internal("rule source text is missing".into()))?;
     let rule = compile_rule(book.context(), &text).map_err(Fail::Refusal)?;
     let mut fields = rule_fields(&rule);
     fields.push((
@@ -263,11 +266,13 @@ fn propose(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let path = source(args, PROPOSE)?;
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["rule_change"])?;
+    let mut source_text = None;
     let mut book = ctx.books.open_admitted(args, |book| {
         book.admit_rule_change(who, &cap)??;
+        source_text = Some(ctx.files.read_text(path)?);
         Ok(())
     })?;
-    let text = ctx.files.read_text(path)?;
+    let text = source_text.ok_or_else(|| Fail::Internal("rule source text is missing".into()))?;
     // The default key is the source's own digest (64 hex digits, within the
     // key bound), so proposing the same text again is a retry.
     let key = args.flag("--key").map_or_else(
@@ -1519,46 +1524,47 @@ fn test(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read"])?;
+    let mut cases = Vec::new();
+    let mut text = None;
     let book = ctx.books.open_admitted(args, |book| {
         let scope = book.read_scope(who, &cap)??;
         let _admitted = scope.admit_whole_book(None)??;
-        Ok(())
-    })?;
-    let mut cases = Vec::new();
-    for path in &corpus {
-        let resolved = ctx.files.resolve(path);
-        if !resolved.is_dir() {
-            cases.push((path.to_string(), ctx.files.read_text(path)?));
-            continue;
-        }
-        let listing = |e: std::io::Error| usage(format!("--golden {path}: {e}"), TEST);
-        let mut names = Vec::new();
-        for entry in std::fs::read_dir(&resolved).map_err(listing)? {
-            let entry = entry.map_err(listing)?;
-            // Regular files only: a symlink could name a file outside a
-            // contained directory.
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if entry.file_type().is_ok_and(|kind| kind.is_file()) && name.ends_with(".toml") {
-                names.push(name);
+        for path in &corpus {
+            let resolved = ctx.files.resolve(path);
+            if !resolved.is_dir() {
+                cases.push((path.to_string(), ctx.files.read_text(path)?));
+                continue;
+            }
+            let listing = |e: std::io::Error| usage(format!("--golden {path}: {e}"), TEST);
+            let mut names = Vec::new();
+            for entry in std::fs::read_dir(&resolved).map_err(listing)? {
+                let entry = entry.map_err(listing)?;
+                // Regular files only: a symlink could name a file outside a
+                // contained directory.
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if entry.file_type().is_ok_and(|kind| kind.is_file()) && name.ends_with(".toml") {
+                    names.push(name);
+                }
+            }
+            names.sort();
+            for name in names {
+                let file = format!("{}/{name}", path.trim_end_matches('/'));
+                let text = ctx.files.read_text(&file)?;
+                cases.push((file, text));
             }
         }
-        names.sort();
-        for name in names {
-            let file = format!("{}/{name}", path.trim_end_matches('/'));
-            let text = ctx.files.read_text(&file)?;
-            cases.push((file, text));
+        if cases.is_empty() {
+            return Err(usage(
+                format!("no golden case (*.toml) in {}", corpus.join(", ")),
+                GOLDEN,
+            ));
         }
-    }
-    if cases.is_empty() {
-        return Err(usage(
-            format!("no golden case (*.toml) in {}", corpus.join(", ")),
-            GOLDEN,
-        ));
-    }
-    let text = match rule_path {
-        Some(path) => Some(ctx.files.read_text(path)?),
-        None => None,
-    };
+        text = match rule_path {
+            Some(path) => Some(ctx.files.read_text(path)?),
+            None => None,
+        };
+        Ok(())
+    })?;
     let rule = match (&text, from_journal) {
         (Some(text), _) => compile_rule(book.context(), text).map_err(Fail::Refusal)?,
         (None, Some(digest)) => {

@@ -402,50 +402,90 @@ fn policy_set(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let capability = ctx.capability(args, &["read", "schema_change"])?;
     let principal = ctx.principal(args);
     let bound = ctx.authority().is_some();
-    let mut book = ctx
-        .books
-        .open_admitted(args, |book| admit(book, &capability, Op::SchemaChange))?;
-    let intent = if args.flag("--review").is_some() {
-        if review_only
-            || [
-                "--account",
-                "--law",
-                "--regime",
-                "--rounding-law",
-                "--date",
-                "--key",
-                "--description",
-            ]
-            .iter()
-            .any(|name| args.flag(name).is_some())
-        {
-            return Err(usage(
-                "restoring a lot-policy review supplies every policy field",
-                "fa chart lot-policy set --review <file|hex|-> --digest <review_digest> --approval <vid> --approval <vid>",
+    let mut restored_policy = None;
+    let mut fresh_policy = None;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        if !review_only {
+            fa_policy::admit_direct_write(&capability)
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            if capability.profile() == fa_policy::Profile::Agent {
+                return Err(Fail::Refusal(fa_journal::policy::refusal(
+                    &fa_policy::Denial::AgentOnTrunk,
+                )));
+            }
+        }
+        admit(book, &capability, Op::SchemaChange)?;
+        if args.flag("--review").is_some() {
+            if review_only
+                || [
+                    "--account",
+                    "--law",
+                    "--regime",
+                    "--rounding-law",
+                    "--date",
+                    "--key",
+                    "--description",
+                ]
+                .iter()
+                .any(|name| args.flag(name).is_some())
+            {
+                return Err(usage(
+                    "restoring a lot-policy review supplies every policy field",
+                    "fa chart lot-policy set --review <file|hex|-> --digest <review_digest> --approval <vid> --approval <vid>",
+                ));
+            }
+            let intent = restore::<SchemaControlReview>(&ctx.files, bound, args, book)?;
+            let policy = match &intent.proposal().control {
+                Some(fa_model::ControlPayload::SchemaChange {
+                    kind,
+                    canonical_bytes,
+                }) if *kind == fa_journal::chart::lots::SCHEMA_CHANGE_LOT_POLICY => {
+                    LotPolicy::decode(canonical_bytes)
+                        .map_err(|error| usage(format!("lot policy: {error}"), POLICY_USAGE))?
+                }
+                _ => {
+                    return Err(usage(
+                        "review is not a lot-policy schema control",
+                        POLICY_USAGE,
+                    ));
+                }
+            };
+            let approval_refs = approvals(args, intent.proposal())?;
+            restored_policy = Some((intent, policy, approval_refs));
+        } else {
+            if args.flag("--digest").is_some() || args.flag("--approval").is_some() {
+                return Err(usage(
+                    "approvals require an unchanged policy --review",
+                    POLICY_USAGE,
+                ));
+            }
+            let account = account_vid(book.context().book_id, required(args, "--account")?);
+            let law = LotLaw::from_name(required(args, "--law")?)
+                .ok_or_else(|| usage("unknown lot law", POLICY_USAGE))?;
+            let regime = AccountingRegime::parse(required(args, "--regime")?)
+                .ok_or_else(|| usage("unknown accounting regime", POLICY_USAGE))?;
+            let rounding_law =
+                RoundingLaw::from_name(args.flag("--rounding-law").unwrap_or("HalfEven"))
+                    .ok_or_else(|| usage("unknown rounding law", POLICY_USAGE))?;
+            let effective = date(args)?;
+            let _ = required(args, "--key")?;
+            fresh_policy = Some((
+                LotPolicy {
+                    account,
+                    law,
+                    regime,
+                    rounding_law,
+                },
+                effective,
             ));
         }
-        restore::<SchemaControlReview>(&ctx.files, bound, args, &book)?
+        Ok(())
+    })?;
+    let (intent, policy, approval_refs) = if let Some(restored) = restored_policy {
+        restored
     } else {
-        if args.flag("--digest").is_some() || args.flag("--approval").is_some() {
-            return Err(usage(
-                "approvals require an unchanged policy --review",
-                POLICY_USAGE,
-            ));
-        }
-        let account = account_vid(book.context().book_id, required(args, "--account")?);
-        let law = LotLaw::from_name(required(args, "--law")?)
-            .ok_or_else(|| usage("unknown lot law", POLICY_USAGE))?;
-        let regime = AccountingRegime::parse(required(args, "--regime")?)
-            .ok_or_else(|| usage("unknown accounting regime", POLICY_USAGE))?;
-        let rounding_law =
-            RoundingLaw::from_name(args.flag("--rounding-law").unwrap_or("HalfEven"))
-                .ok_or_else(|| usage("unknown rounding law", POLICY_USAGE))?;
-        let policy = LotPolicy {
-            account,
-            law,
-            regime,
-            rounding_law,
-        };
+        let (policy, effective) =
+            fresh_policy.ok_or_else(|| Fail::Internal("parsed lot policy is missing".into()))?;
         let description = book.seal_text(
             args.flag("--description")
                 .unwrap_or("Inventory lot cost-flow policy"),
@@ -454,28 +494,19 @@ fn policy_set(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             book.context(),
             principal,
             &policy,
-            date(args)?,
+            effective,
             required(args, "--key")?.as_bytes(),
             description,
         )
         .map_err(fa::BookError::from)?;
-        SchemaControlReview::new(proposal)
-            .map_err(|error| usage(format!("lot-policy proposal: {error}"), POLICY_USAGE))?
-    };
-    let policy = match &intent.proposal().control {
-        Some(fa_model::ControlPayload::SchemaChange {
-            kind,
-            canonical_bytes,
-        }) if *kind == fa_journal::chart::lots::SCHEMA_CHANGE_LOT_POLICY => {
-            LotPolicy::decode(canonical_bytes)
-                .map_err(|error| usage(format!("lot policy: {error}"), POLICY_USAGE))?
-        }
-        _ => {
-            return Err(usage(
-                "review is not a lot-policy schema control",
-                POLICY_USAGE,
-            ));
-        }
+        let intent = SchemaControlReview::new(proposal)
+            .map_err(|error| usage(format!("lot-policy proposal: {error}"), POLICY_USAGE))?;
+        let approval_refs = if review_only {
+            Vec::new()
+        } else {
+            approvals(args, intent.proposal())?
+        };
+        (intent, policy, approval_refs)
     };
     if review_only {
         return emit_review(
@@ -493,11 +524,8 @@ fn policy_set(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ],
         );
     }
-    let recorded = book.set_lot_policy_proposal(
-        intent.proposal().clone(),
-        approvals(args, intent.proposal())?,
-        &capability,
-    )??;
+    let recorded =
+        book.set_lot_policy_proposal(intent.proposal().clone(), approval_refs, &capability)??;
     ctx.out.at_book(&book)?;
     ctx.out.event(
         "lot_policy_recorded",
@@ -593,56 +621,87 @@ pub(crate) fn dispose_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let principal = ctx.principal(args);
     let bound = ctx.authority().is_some();
     let mut draft = None;
+    let mut restored_intent = None;
+    let mut parsed_fresh = None;
     let mut book = ctx.books.open_admitted(args, |book| {
         if review_only && capability.branch().is_some() {
             draft = Some(book.draft_source_name(&capability)??);
-            Ok(())
         } else {
-            admit(book, &capability, Op::Post)
+            if !review_only && !args.switch("--dry-run") {
+                fa_policy::admit_direct_write(&capability)
+                    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+                if capability.profile() == fa_policy::Profile::Agent {
+                    return Err(Fail::Refusal(fa_journal::policy::refusal(
+                        &fa_policy::Denial::AgentOnTrunk,
+                    )));
+                }
+            }
+            admit(book, &capability, Op::Post)?;
         }
+        if args.flag("--review").is_some() {
+            if review_only
+                || [
+                    "--account",
+                    "--quantity",
+                    "--quantity-offset",
+                    "--cost-offset",
+                    "--date",
+                    "--key",
+                    "--description",
+                    "--evidence",
+                    "--target",
+                    "--dimension",
+                ]
+                .iter()
+                .any(|name| args.flag(name).is_some())
+            {
+                return Err(usage(
+                    "restoring a disposal review supplies the exact original proposal",
+                    "fa dispose --review <file|hex|-> --digest <review_digest> [--dry-run]",
+                ));
+            }
+            let intent = restore::<PostIntent>(&ctx.files, bound, args, book)?;
+            let _ = intent
+                .proposal()
+                .lot_disposal_basis()
+                .map_err(|error| usage(format!("lot disposal: {error}"), DISPOSE_USAGE))?
+                .ok_or_else(|| usage("review has no lot-disposal basis", DISPOSE_USAGE))?;
+            if intent.proposal().class != EntryClass::ORIGINAL {
+                return Err(usage("review is not an Original disposal", DISPOSE_USAGE));
+            }
+            restored_intent = Some(intent);
+        } else {
+            if args.flag("--digest").is_some() {
+                return Err(usage("--digest requires --review", DISPOSE_USAGE));
+            }
+            let units = &book.context().units;
+            let quantity = fa_money::Amount::parse(required(args, "--quantity")?, units)
+                .map_err(|error| usage(format!("--quantity: {error}"), DISPOSE_USAGE))?;
+            let mut targets = Vec::new();
+            for raw in args.flag_all("--target") {
+                let (id, ordinal) = raw.rsplit_once(':').ok_or_else(|| {
+                    usage(
+                        "--target requires <entry-vid>:<quantity-leg-ordinal>",
+                        DISPOSE_USAGE,
+                    )
+                })?;
+                let vid = parse_vid(id, "--target")?;
+                let ordinal = ordinal
+                    .parse::<u16>()
+                    .map_err(|_| usage("invalid quantity-leg ordinal", DISPOSE_USAGE))?;
+                targets.push((vid, ordinal));
+            }
+            parsed_fresh = Some((quantity, targets));
+        }
+        Ok(())
     })?;
-    let intent = if args.flag("--review").is_some() {
-        if review_only
-            || [
-                "--account",
-                "--quantity",
-                "--quantity-offset",
-                "--cost-offset",
-                "--date",
-                "--key",
-                "--description",
-                "--evidence",
-                "--target",
-                "--dimension",
-            ]
-            .iter()
-            .any(|name| args.flag(name).is_some())
-        {
-            return Err(usage(
-                "restoring a disposal review supplies the exact original proposal",
-                "fa dispose --review <file|hex|-> --digest <review_digest> [--dry-run]",
-            ));
-        }
-        restore::<PostIntent>(&ctx.files, bound, args, &book)?
+    let intent = if let Some(intent) = restored_intent {
+        intent
     } else {
-        if args.flag("--digest").is_some() {
-            return Err(usage("--digest requires --review", DISPOSE_USAGE));
-        }
-        let units = &book.context().units;
-        let quantity = fa_money::Amount::parse(required(args, "--quantity")?, units)
-            .map_err(|error| usage(format!("--quantity: {error}"), DISPOSE_USAGE))?;
-        let mut specific_ids = Vec::new();
-        for raw in args.flag_all("--target") {
-            let (id, ordinal) = raw.rsplit_once(':').ok_or_else(|| {
-                usage(
-                    "--target requires <entry-vid>:<quantity-leg-ordinal>",
-                    DISPOSE_USAGE,
-                )
-            })?;
-            let vid = parse_vid(id, "--target")?;
-            let ordinal = ordinal
-                .parse::<u16>()
-                .map_err(|_| usage("invalid quantity-leg ordinal", DISPOSE_USAGE))?;
+        let (quantity, targets) = parsed_fresh
+            .ok_or_else(|| Fail::Internal("parsed disposal arguments are missing".into()))?;
+        let mut specific_ids = Vec::with_capacity(targets.len());
+        for (vid, ordinal) in targets {
             let target = match draft.as_deref() {
                 Some(name) => book
                     .draft_source_entry_ref(&capability, name, vid)??

@@ -149,6 +149,13 @@ pub(crate) fn set_routes(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let capability = ctx.capability(args, &["read", "schema_change"])?;
     require_ops(&capability, &[Op::Read, Op::SchemaChange])?;
     let mut book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit_direct_write(&capability)
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        if capability.profile() == fa_policy::Profile::Agent {
+            return Err(Fail::Refusal(fa_journal::policy::refusal(
+                &fa_policy::Denial::AgentOnTrunk,
+            )));
+        }
         admit_current(book, &capability, Op::SchemaChange)
     })?;
     let book_id = book.context().book_id;
@@ -914,57 +921,70 @@ fn revalue_mode(ctx: &mut Ctx<'_>, args: &Args, stage_only: bool) -> Result<(), 
     require_ops(&capability, &[Op::Read, Op::Post])?;
     let bound = ctx.authority().is_some();
     if let Some(path) = saved_review {
-        if review_only
-            || args.switch("--allocate-open-items")
-            || [
-                "--period",
-                "--account",
-                "--rate",
-                "--key",
-                "--entity",
-                "--description",
-                "--evidence",
-            ]
-            .iter()
-            .any(|flag| args.flag(flag).is_some())
-        {
-            return Err(usage(
-                "a restored FX review supplies the complete unchanged proposal",
-                "fa fx revalue --review <file|hex|-> --digest <review_digest> [--approval <vid>] [--dry-run]",
-            ));
-        }
-        let expected = parse_digest(required(args, "--digest")?, "review digest")?;
-        let mut book = ctx
-            .books
-            .open_admitted(args, |book| admit_current(book, &capability, Op::Post))?;
-        let bytes = read_review_bytes(&ctx.files, path, bound)?;
-        let review = PostIntent::decode(&bytes).map_err(|error| {
-            usage(
-                format!("invalid FX review: {error}"),
-                "use the unchanged FX review bytes",
-            )
-        })?;
-        if review
-            .canonical_bytes()
-            .map_err(|error| Fail::Internal(error.to_string()))?
-            != bytes
-            || review
-                .digest()
+        let mut restored = None;
+        let mut book = ctx.books.open_admitted(args, |book| {
+            if !args.switch("--dry-run") {
+                fa_policy::admit_direct_write(&capability)
+                    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+                if draft.is_none() && capability.profile() == fa_policy::Profile::Agent {
+                    return Err(Fail::Refusal(fa_journal::policy::refusal(
+                        &fa_policy::Denial::AgentOnTrunk,
+                    )));
+                }
+            }
+            admit_current(book, &capability, Op::Post)?;
+            if review_only
+                || args.switch("--allocate-open-items")
+                || [
+                    "--period",
+                    "--account",
+                    "--rate",
+                    "--key",
+                    "--entity",
+                    "--description",
+                    "--evidence",
+                ]
+                .iter()
+                .any(|flag| args.flag(flag).is_some())
+            {
+                return Err(usage(
+                    "a restored FX review supplies the complete unchanged proposal",
+                    "fa fx revalue --review <file|hex|-> --digest <review_digest> [--approval <vid>] [--dry-run]",
+                ));
+            }
+            let expected = parse_digest(required(args, "--digest")?, "review digest")?;
+            let bytes = read_review_bytes(&ctx.files, path, bound)?;
+            let review = PostIntent::decode(&bytes).map_err(|error| {
+                usage(
+                    format!("invalid FX review: {error}"),
+                    "use the unchanged FX review bytes",
+                )
+            })?;
+            if review
+                .canonical_bytes()
                 .map_err(|error| Fail::Internal(error.to_string()))?
-                != expected
-            || review.proposal().class != EntryClass::REVALUATION
-            || review.proposal().book_id != book.context().book_id
-            || review.proposal().branch_id != Id128::TRUNK
-            || review.proposal().principal_ref != principal
-            || !review.approvals().is_empty()
-        {
-            return Err(usage(
-                "FX review bytes, digest, book, type or acting principal do not match",
-                "restore the unchanged review and its independently retained review_digest under the original principal",
-            ));
-        }
-        read_review_rate(&mut book, &capability, &review)?;
-        let intent = with_approvals(review, args)?;
+                != bytes
+                || review
+                    .digest()
+                    .map_err(|error| Fail::Internal(error.to_string()))?
+                    != expected
+                || review.proposal().class != EntryClass::REVALUATION
+                || review.proposal().book_id != book.context().book_id
+                || review.proposal().branch_id != Id128::TRUNK
+                || review.proposal().principal_ref != principal
+                || !review.approvals().is_empty()
+            {
+                return Err(usage(
+                    "FX review bytes, digest, book, type or acting principal do not match",
+                    "restore the unchanged review and its independently retained review_digest under the original principal",
+                ));
+            }
+            restored = Some(with_approvals(review, args)?);
+            Ok(())
+        })?;
+        let intent =
+            restored.ok_or_else(|| Fail::Internal("restored FX review is missing".into()))?;
+        read_review_rate(&mut book, &capability, &intent)?;
         if let Some(name) = draft {
             return plan_intent_into_draft(&ctx.out, &mut book, capability, name, intent);
         }
@@ -1012,9 +1032,18 @@ fn revalue_mode(ctx: &mut Ctx<'_>, args: &Args, stage_only: bool) -> Result<(), 
     };
     let mut prepared = None;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
-        if draft.is_some() {
+        if draft.is_some() || (!review_only && !args.switch("--dry-run")) {
             fa_policy::admit_direct_write(&capability)
                 .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        }
+        if !review_only
+            && draft.is_none()
+            && !args.switch("--dry-run")
+            && capability.profile() == fa_policy::Profile::Agent
+        {
+            return Err(Fail::Refusal(fa_journal::policy::refusal(
+                &fa_policy::Denial::AgentOnTrunk,
+            )));
         }
         admit_current(book, &capability, Op::Post)?;
         if let Some(at) = known_at {

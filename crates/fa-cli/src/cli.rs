@@ -3145,10 +3145,18 @@ fn admit_bound_command(ctx: &Ctx<'_>, verb: &Verb, args: &Args) -> Result<(), Fa
         || admission_args.flag("--review-out").is_some()
         || admission_args.flag("--draft").is_some()
         || admission_args.flag("--scenario").is_some();
+    let sub2 = args.positional.get(2).map(String::as_str);
     let direct_trunk_review_or_write = !preview_or_branch
         && ((verb.name == "post" && admission_args.flag("--review").is_some())
             || (verb.name == "close" && matches!(sub, Some("map" | "year-end")))
-            || matches!(verb.name.as_str(), "allocate" | "settle" | "approve")
+            || matches!(
+                verb.name.as_str(),
+                "allocate" | "settle" | "approve" | "dispose" | "depreciate" | "amortize"
+            )
+            || (verb.name == "fx"
+                && (sub == Some("revalue") || (sub == Some("routes") && sub2 == Some("set"))))
+            || (verb.name == "chart" && sub == Some("lot-policy") && sub2 == Some("set"))
+            || (verb.name == "schedule" && sub == Some("asset") && sub2 == Some("create"))
             || (matches!(verb.name.as_str(), "reverse" | "replace")
                 && admission_args.flag("--review").is_some())
             || (verb.name == "event" && sub == Some("record")));
@@ -3162,6 +3170,14 @@ fn admit_bound_command(ctx: &Ctx<'_>, verb: &Verb, args: &Args) -> Result<(), Fa
                 &fa_policy::Denial::AgentOnTrunk,
             )));
         }
+    }
+    if admission_args.flag("--draft").is_some()
+        && (matches!(verb.name.as_str(), "depreciate" | "amortize")
+            || (verb.name == "fx" && matches!(sub, Some("revalue" | "purchase")))
+            || (verb.name == "close" && matches!(sub, Some("stage-fx" | "stage-assets"))))
+    {
+        fa_policy::admit_direct_write(authority.capability())
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
     }
     if verb.name == "commit" && authority.capability().profile() == fa_policy::Profile::Agent {
         return Err(Fail::Refusal(fa_journal::policy::refusal(

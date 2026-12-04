@@ -105,12 +105,17 @@ pub(super) fn customs_basis(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
     }
     let path = args.require("--from-json", "customs.json (or - for stdin)")?;
     let capability = ctx.capability(args, &["read"])?;
-    // Doctrine 8: admit whole-book Read before opening or reading the JSON input.
-    let mut book = ctx
-        .books
-        .open_admitted(args, |book| admit_whole_book_fx(book, &capability, false))?;
-    let source = ctx.files.read_text(path)?;
-    let doc = parse_json(path, &source)?;
+    // Doctrine 8: admit whole-book Read before opening or reading the JSON input,
+    // and parse the input before recording an AccessEvent.
+    let mut parsed_doc = None;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        admit_whole_book_fx(book, &capability, false)?;
+        let source = ctx.files.read_text(path)?;
+        parsed_doc = Some(parse_json(path, &source)?);
+        Ok(())
+    })?;
+    let doc =
+        parsed_doc.ok_or_else(|| Fail::Internal("parsed customs-basis JSON is missing".into()))?;
     super::strict_object(
         &doc,
         &["foreign_invoice", "rate"],
@@ -257,7 +262,9 @@ pub(super) fn purchase(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let path = args.require("--from-json", "purchase.json (or - for stdin)")?;
 
-    // Doctrine 8: admit authority BEFORE reading the caller's JSON file or stdin.
+    // Doctrine 8: admit authority BEFORE reading the caller's JSON file or stdin,
+    // and parse the input before recording an AccessEvent.
+    let mut parsed_doc = None;
     let (capability, mut book) = if let Some(draft_name) = draft {
         let capability = ctx.capability(args, &["read", "post"])?;
         let book = ctx.books.open_admitted(args, |book| {
@@ -274,19 +281,24 @@ pub(super) fn purchase(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             } else {
                 admit_whole_book_fx(book, &capability, true)?;
             }
+            let source = ctx.files.read_text(path)?;
+            parsed_doc = Some(parse_json(path, &source)?);
             Ok(())
         })?;
         (capability, book)
     } else {
         let capability = ctx.capability(args, &["read", "post"])?;
-        let book = ctx
-            .books
-            .open_admitted(args, |book| admit_whole_book_fx(book, &capability, true))?;
+        let book = ctx.books.open_admitted(args, |book| {
+            admit_whole_book_fx(book, &capability, true)?;
+            let source = ctx.files.read_text(path)?;
+            parsed_doc = Some(parse_json(path, &source)?);
+            Ok(())
+        })?;
         (capability, book)
     };
 
-    let source = ctx.files.read_text(path)?;
-    let doc = parse_json(path, &source)?;
+    let doc = parsed_doc
+        .ok_or_else(|| Fail::Internal("parsed foreign-purchase JSON is missing".into()))?;
     let kind = super::required_string(&doc, "kind", "purchase", PURCHASE_USAGE)?;
     let book_id = book.context().book_id;
     let confined_draft = draft.filter(|_| capability.branch().is_some());

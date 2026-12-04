@@ -513,29 +513,34 @@ fn diff(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 "certifying or retaining a scenario diff",
             )?;
         }
-        crate::rea::admit_read(book, who, &cap)
+        crate::rea::admit_read(book, who, &cap)?;
+        if certify {
+            for (flag, kind, path) in [
+                (
+                    "--request-out",
+                    "scenario verification request",
+                    request_output,
+                ),
+                ("--certificate-out", "certificate", cert_output),
+            ] {
+                if let Some(path) = path
+                    && std::fs::symlink_metadata(ctx.files.resolve(path)).is_ok()
+                {
+                    return Err(usage(
+                        format!(
+                            "{kind} file {path} already exists; an existing path is never overwritten"
+                        ),
+                        format!("choose a new {flag} path"),
+                    ));
+                }
+            }
+        }
+        Ok(())
     })?;
     if !certify {
         let diff = book.scenario_diff(&cap, &name, &periods, activity)??;
         ctx.out.at_book(&book)?;
         return render_scenario_diff(&ctx.out, &book, &diff, None);
-    }
-    for (flag, kind, path) in [
-        (
-            "--request-out",
-            "scenario verification request",
-            request_output,
-        ),
-        ("--certificate-out", "certificate", cert_output),
-    ] {
-        if let Some(path) = path
-            && ctx.files.resolve(path).exists()
-        {
-            return Err(usage(
-                format!("{kind} file {path} already exists; an existing path is never overwritten"),
-                format!("choose a new {flag} path"),
-            ));
-        }
     }
     let certified = book.certify_scenario_diff(who, &cap, &name, &periods, activity)??;
     let artifact = fa::ReportArtifact::try_from(&certified.certificate)?;

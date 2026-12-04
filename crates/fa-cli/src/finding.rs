@@ -1073,33 +1073,38 @@ fn review_run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     // Current authority and whole-book scope precede reading the decisions.
     let who = ctx.principal(args);
     let cap = capability(ctx, args, &["read", "approve"])?;
-    let mut book = ctx
-        .books
-        .open_admitted(args, |book| admit_reviewer(book, who, &cap))?;
-    let text = ctx.files.read_text(file)?;
-    let doc = crate::json::parse(&text).map_err(|error| {
-        usage(
-            format!("invalid run review JSON: {error}"),
-            REVIEW_RUN_EXAMPLE,
-        )
+    let mut parsed_requests = None;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        admit_reviewer(book, who, &cap)?;
+        let text = ctx.files.read_text(file)?;
+        let doc = crate::json::parse(&text).map_err(|error| {
+            usage(
+                format!("invalid run review JSON: {error}"),
+                REVIEW_RUN_EXAMPLE,
+            )
+        })?;
+        let Json::Arr(items) = doc else {
+            return Err(usage(
+                "a run review is a JSON array of decisions",
+                REVIEW_RUN_EXAMPLE,
+            ));
+        };
+        if items.is_empty() {
+            return Err(usage(
+                "a run review names at least one finding",
+                REVIEW_RUN_EXAMPLE,
+            ));
+        }
+        let requests = items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| run_review_item(index, item))
+            .collect::<Result<Vec<_>, Fail>>()?;
+        parsed_requests = Some(requests);
+        Ok(())
     })?;
-    let Json::Arr(items) = doc else {
-        return Err(usage(
-            "a run review is a JSON array of decisions",
-            REVIEW_RUN_EXAMPLE,
-        ));
-    };
-    if items.is_empty() {
-        return Err(usage(
-            "a run review names at least one finding",
-            REVIEW_RUN_EXAMPLE,
-        ));
-    }
-    let requests = items
-        .iter()
-        .enumerate()
-        .map(|(index, item)| run_review_item(index, item))
-        .collect::<Result<Vec<_>, Fail>>()?;
+    let requests = parsed_requests
+        .ok_or_else(|| Fail::Internal("parsed run review requests are missing".into()))?;
     let before = book.head()?;
     let decisions = book.review_finding_run(who, &cap, &digest, &requests)??;
     ctx.out.at_book(&book)?;
@@ -1433,18 +1438,23 @@ fn replay(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let who = ctx.principal(args);
     let cap = capability(ctx, args, &["read"])?;
-    let mut book = ctx
-        .books
-        .open_admitted(args, |book| admit_book(book, who, &cap))?;
-    let bytes = read_workpaper(&ctx.files, &args.positional[2])?;
-    let reviews = bytes
-        .get(4..)
-        .is_some_and(|body| body.starts_with(FINDING_REVIEW_WORKPAPER_FORMAT));
-    if expected_digest.is_some() && !reviews {
-        return Err(invalid(
-            "the recipient requested a review workpaper, but the delivery is an observation-only package",
-        ));
-    }
+    let mut workpaper_bytes = None;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        admit_book(book, who, &cap)?;
+        let bytes = read_workpaper(&ctx.files, &args.positional[2])?;
+        let reviews = bytes
+            .get(4..)
+            .is_some_and(|body| body.starts_with(FINDING_REVIEW_WORKPAPER_FORMAT));
+        if expected_digest.is_some() && !reviews {
+            return Err(invalid(
+                "the recipient requested a review workpaper, but the delivery is an observation-only package",
+            ));
+        }
+        workpaper_bytes = Some((bytes, reviews));
+        Ok(())
+    })?;
+    let (bytes, reviews) = workpaper_bytes
+        .ok_or_else(|| Fail::Internal("finding workpaper bytes are missing".into()))?;
     let (id, digest, run, at, checked_through) = if reviews {
         let history = if let (Some(certificate_digest), Some(review_known_at)) =
             (expected_digest, expected_at)

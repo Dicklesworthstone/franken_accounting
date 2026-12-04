@@ -2443,6 +2443,7 @@ fn checkpoint_witness(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let capability = ctx.capability(args, &["read"])?;
     fa_policy::require(&capability, Op::Witness, "witnessing a checkpoint")
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    let mut loaded_inputs = None;
     let book = ctx.books.open_admitted(args, |book| {
         fa_policy::admit_read(&capability, actor, book.context().book_id)
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
@@ -2451,17 +2452,29 @@ fn checkpoint_witness(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             &capability,
             &[Op::Witness],
             "witnessing a checkpoint",
-        )
+        )?;
+        if std::fs::symlink_metadata(ctx.files.resolve(out)).is_ok() {
+            return Err(usage(
+                format!(
+                    "cosigned checkpoint file {out} already exists; an existing path is never overwritten"
+                ),
+                "choose a new --out path",
+            ));
+        }
+        let witness = load_witness_key(&ctx.files, key_path)?;
+        let previous = args
+            .flag("--previous")
+            .map(|path| ctx.files.read_bytes(path))
+            .transpose()?;
+        let onto = args
+            .flag("--onto")
+            .map(|path| ctx.files.read_bytes(path))
+            .transpose()?;
+        loaded_inputs = Some((witness, previous, onto));
+        Ok(())
     })?;
-    let witness = load_witness_key(&ctx.files, key_path)?;
-    let previous = args
-        .flag("--previous")
-        .map(|path| ctx.files.read_bytes(path))
-        .transpose()?;
-    let onto = args
-        .flag("--onto")
-        .map(|path| ctx.files.read_bytes(path))
-        .transpose()?;
+    let (witness, previous, onto) = loaded_inputs
+        .ok_or_else(|| Fail::Internal("checkpoint witness inputs are missing".into()))?;
     let witnessed = book.witness_checkpoint(
         actor,
         &capability,

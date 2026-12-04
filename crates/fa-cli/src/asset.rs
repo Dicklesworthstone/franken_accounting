@@ -468,18 +468,64 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let capability = ctx.capability(args, &["read", "schema_change"])?;
     let principal = ctx.principal(args);
     let bound = ctx.authority().is_some();
-    let mut book = ctx
-        .books
-        .open_admitted(args, |book| admit(book, &capability, Op::SchemaChange))?;
-    let intent = if args.flag("--review").is_some() {
-        restore::<SchemaControlReview>(&ctx.files, bound, args, &book, principal, SCHEDULE_INPUTS)?
-    } else {
-        if args.flag("--digest").is_some() || args.flag("--approval").is_some() {
+    let mut restored_schedule = None;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        if !review_only {
+            fa_policy::admit_direct_write(&capability)
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            if capability.profile() == fa_policy::Profile::Agent {
+                return Err(Fail::Refusal(fa_journal::policy::refusal(
+                    &fa_policy::Denial::AgentOnTrunk,
+                )));
+            }
+        }
+        admit(book, &capability, Op::SchemaChange)?;
+        if args.flag("--review").is_some() {
+            let intent = restore::<SchemaControlReview>(
+                &ctx.files,
+                bound,
+                args,
+                book,
+                principal,
+                SCHEDULE_INPUTS,
+            )?;
+            let spec = match &intent.proposal().control {
+                Some(ControlPayload::SchemaChange {
+                    kind,
+                    canonical_bytes,
+                }) if *kind == fa_model::asset_cost::SCHEMA_CHANGE_ASSET_SCHEDULE
+                    && intent.proposal().class == EntryClass::SCHEMA_CONTROL =>
+                {
+                    AssetScheduleSpec::decode(canonical_bytes).map_err(|error| {
+                        usage(format!("asset schedule: {error}"), SCHEDULE_USAGE)
+                    })?
+                }
+                _ => {
+                    return Err(usage(
+                        "review is not an asset-schedule schema control",
+                        SCHEDULE_USAGE,
+                    ));
+                }
+            };
+            if spec.name != *name {
+                return Err(usage(
+                    "the review names a different schedule",
+                    SCHEDULE_USAGE,
+                ));
+            }
+            let approval_refs = approvals(args, intent.proposal())?;
+            restored_schedule = Some((intent, spec, approval_refs));
+        } else if args.flag("--digest").is_some() || args.flag("--approval").is_some() {
             return Err(usage(
                 "approvals and a digest require an unchanged --review",
                 SCHEDULE_USAGE,
             ));
         }
+        Ok(())
+    })?;
+    let (intent, spec, approval_refs) = if let Some(restored) = restored_schedule {
+        restored
+    } else {
         let vid = parse_vid(required(args, "--acquisition")?, "--acquisition")?;
         let (entry, _) = book
             .read_scope(principal, &capability)??
@@ -536,32 +582,15 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             description,
         )
         .map_err(|error| usage(format!("asset schedule: {error}"), SCHEDULE_USAGE))?;
-        SchemaControlReview::new(proposal)
-            .map_err(|error| usage(format!("asset schedule: {error}"), SCHEDULE_USAGE))?
+        let intent = SchemaControlReview::new(proposal)
+            .map_err(|error| usage(format!("asset schedule: {error}"), SCHEDULE_USAGE))?;
+        let approval_refs = if review_only {
+            Vec::new()
+        } else {
+            approvals(args, intent.proposal())?
+        };
+        (intent, spec, approval_refs)
     };
-    let spec = match &intent.proposal().control {
-        Some(ControlPayload::SchemaChange {
-            kind,
-            canonical_bytes,
-        }) if *kind == fa_model::asset_cost::SCHEMA_CHANGE_ASSET_SCHEDULE
-            && intent.proposal().class == EntryClass::SCHEMA_CONTROL =>
-        {
-            AssetScheduleSpec::decode(canonical_bytes)
-                .map_err(|error| usage(format!("asset schedule: {error}"), SCHEDULE_USAGE))?
-        }
-        _ => {
-            return Err(usage(
-                "review is not an asset-schedule schema control",
-                SCHEDULE_USAGE,
-            ));
-        }
-    };
-    if spec.name != *name {
-        return Err(usage(
-            "the review names a different schedule",
-            SCHEDULE_USAGE,
-        ));
-    }
     if review_only {
         return emit_review(
             &ctx.out,
@@ -575,7 +604,7 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let recorded = book.create_asset_schedule_proposal(
         intent.proposal().clone(),
-        approvals(args, intent.proposal())?,
+        approval_refs,
         &capability,
     )??;
     let stored = StoredAssetSchedule {
@@ -721,19 +750,50 @@ fn charge(ctx: &mut Ctx<'_>, args: &Args, kind: AssetCostKind) -> Result<(), Fai
     let capability = ctx.capability(args, &["read", "post"])?;
     let principal = ctx.principal(args);
     let bound = ctx.authority().is_some();
-    let mut book = ctx
-        .books
-        .open_admitted(args, |book| admit(book, &capability, Op::Post))?;
-    let mut preview_amounts = None;
-    let intent = if args.flag("--review").is_some() {
-        restore::<PostIntent>(&ctx.files, bound, args, &book, principal, CHARGE_INPUTS)?
-    } else {
-        if args.flag("--digest").is_some() || args.flag("--approval").is_some() {
+    let mut restored_charge = None;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        if !review_only && !args.switch("--dry-run") {
+            fa_policy::admit_direct_write(&capability)
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            if draft.is_none() && capability.profile() == fa_policy::Profile::Agent {
+                return Err(Fail::Refusal(fa_journal::policy::refusal(
+                    &fa_policy::Denial::AgentOnTrunk,
+                )));
+            }
+        }
+        admit(book, &capability, Op::Post)?;
+        if args.flag("--review").is_some() {
+            let intent =
+                restore::<PostIntent>(&ctx.files, bound, args, book, principal, CHARGE_INPUTS)?;
+            let _ = intent
+                .proposal()
+                .asset_charge_basis()
+                .map_err(|error| usage(format!("asset charge: {error}"), CHARGE_USAGE))?
+                .ok_or_else(|| usage("review has no native asset-charge basis", CHARGE_USAGE))?;
+            if intent.proposal().class != EntryClass::ADJUSTING
+                || intent.proposal().extensions.len() != 1
+            {
+                return Err(usage(
+                    "review must be an Adjusting entry with one asset-charge basis",
+                    CHARGE_USAGE,
+                ));
+            }
+            let approval_refs = approvals(args, intent.proposal())?;
+            let intent = PostIntent::new(intent.proposal().clone(), approval_refs)
+                .map_err(|error| usage(format!("asset approvals: {error}"), CHARGE_USAGE))?;
+            restored_charge = Some(intent);
+        } else if args.flag("--digest").is_some() || args.flag("--approval").is_some() {
             return Err(usage(
                 "approvals and a digest require an unchanged --review",
                 CHARGE_USAGE,
             ));
         }
+        Ok(())
+    })?;
+    let mut preview_amounts = None;
+    let intent = if let Some(intent) = restored_charge {
+        intent
+    } else {
         let name = required(args, "--schedule")?;
         let schedule = book
             .asset_schedules(None, &capability)??
@@ -873,11 +933,6 @@ fn charge(ctx: &mut Ctx<'_>, args: &Args, kind: AssetCostKind) -> Result<(), Fai
             ],
         );
     }
-    let intent = PostIntent::new(
-        intent.proposal().clone(),
-        approvals(args, intent.proposal())?,
-    )
-    .map_err(|error| usage(format!("asset approvals: {error}"), CHARGE_USAGE))?;
     if let Some(name) = draft {
         return plan_intent_into_draft(&ctx.out, &mut book, capability, name, intent);
     }
