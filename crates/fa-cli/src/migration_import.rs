@@ -2343,16 +2343,26 @@ pub(crate) fn import_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let (action, format) = options(args)?;
     let writing = action != "show";
     let cap = capability(ctx, args, writing)?;
-    let mut book = ctx
-        .books
-        .open_admitted(args, |book| admit_book(book, &cap, writing))?;
+    let mut prepared_request = None;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        admit_book(book, &cap, writing)?;
+        if action == "prepare" {
+            let path = args.require("--intent", "import.json or -")?;
+            let bytes = crate::intake::read_document_with_limit(
+                &ctx.files,
+                path,
+                MAX_REQUEST_BYTES as u64,
+            )?;
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|_| usage("legacy import intent must be UTF-8 JSON", EXAMPLE))?;
+            prepared_request = Some(ImportRequest::parse(book.context().book_id, text, format)?);
+        }
+        Ok(())
+    })?;
     if action == "prepare" {
-        let path = args.require("--intent", "import.json or -")?;
-        let bytes =
-            crate::intake::read_document_with_limit(&ctx.files, path, MAX_REQUEST_BYTES as u64)?;
-        let text = std::str::from_utf8(&bytes)
-            .map_err(|_| usage("legacy import intent must be UTF-8 JSON", EXAMPLE))?;
-        let mut request = ImportRequest::parse(book.context().book_id, text, format)?;
+        let mut request = prepared_request.ok_or_else(|| {
+            Fail::Internal("migration import request missing after admission".into())
+        })?;
         let run = load_run(&book, request.run)?;
         let tie = book.migration_tie_out(&run, None)?;
         let source = full_document(&mut book, &cap, request.source)?;

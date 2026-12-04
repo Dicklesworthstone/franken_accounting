@@ -422,6 +422,7 @@ fn rehearse(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     })?;
     // Authority before any read of the certificate file or the book.
     let capability = ctx.capability(args, &["restate", "read", "produce"])?;
+    let mut certificate = None;
     let mut book = ctx.books.open_admitted(args, |book| {
         admit_case_control(book, &capability)?;
         crate::cli::admit_whole_book_read(
@@ -429,9 +430,15 @@ fn rehearse(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             &capability,
             &[fa_policy::Op::Restate, fa_policy::Op::Produce],
             "rehearsing a restatement case",
-        )
+        )?;
+        certificate = Some(fa::ScenarioDiffCertificate::decode(
+            &ctx.files.read_bytes(path)?,
+        )?);
+        Ok(())
     })?;
-    let certificate = fa::ScenarioDiffCertificate::decode(&ctx.files.read_bytes(path)?)?;
+    let certificate = certificate.ok_or_else(|| {
+        Fail::Internal("scenario diff certificate missing after admission".into())
+    })?;
     let key = match args.flag("--key") {
         Some(key) => key.to_string(),
         None => hex(&fa_model::domain_digest(

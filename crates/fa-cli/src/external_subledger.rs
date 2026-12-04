@@ -170,11 +170,15 @@ fn detail(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let path = args.require("--input", "batch.json (or - for stdin)")?;
     let principal = ctx.principal(args);
     let capability = ctx.capability(args, &["read"])?;
+    let mut batch = None;
     let book = ctx.books.open_admitted(args, |book| {
-        crate::rea::admit_read(book, principal, &capability)
+        crate::rea::admit_read(book, principal, &capability)?;
+        let source = ctx.files.read_text(path)?;
+        batch = Some(parse_batch(&parse_json(path, &source)?, book)?);
+        Ok(())
     })?;
-    let source = ctx.files.read_text(path)?;
-    let batch = parse_batch(&parse_json(path, &source)?, &book)?;
+    let batch = batch
+        .ok_or_else(|| Fail::Internal("external subledger batch missing after admission".into()))?;
     let bytes = batch.canonical_bytes()?;
     let evidence = batch.evidence()?;
     let legs = batch.summary_legs()?;

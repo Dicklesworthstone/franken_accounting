@@ -90,54 +90,73 @@ fn define(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         DEFINE,
     )?;
     let cap = ctx.capability(args, &["rule_change"])?;
-    // Admission precedes any caller-selected file or chart observation.
+    // Admission precedes any caller-selected file or chart observation, and
+    // policy parsing/validation precedes committing an AccessEvent.
+    let mut definition = None;
+    let mut effective_from = None;
     let book = ctx.books.open_admitted(args, |book| {
         book.admit_cash_flow_policy(&cap, true)??;
+        let path = args.require("--file", "a rule-policy JSON file, or - for inline source")?;
+        let doc = crate::json::parse(&ctx.files.read_text(path)?)
+            .map_err(|error| usage(format!("invalid cash-flow policy JSON: {error}"), DEFINE))?;
+        crate::cli::validate_cash_flow_rules_policy_fields(&doc, false)?;
+        let policy = crate::cli::parse_cash_flow_rules_policy(
+            &doc,
+            book.context().book_id,
+            &[],
+            "cash-flow",
+        )?;
+        if !policy.overrides.is_empty() {
+            return Err(usage(
+                "an activated policy contains reusable account rules; per-entry overrides are report inputs",
+                "omit overrides, or use gl cash-flow --policy for a report-specific classification",
+            ));
+        }
+        let version = args
+            .require("--policy-version", "a positive policy version")?
+            .parse::<u32>()
+            .map_err(|_| usage("--policy-version must be a positive u32", DEFINE))?;
+        let mut parsed = CashFlowPolicyDefinition {
+            name: policy.name,
+            version,
+            cash_accounts: policy.cash_accounts,
+            account_rules: policy
+                .account_rules
+                .into_iter()
+                .map(|rule| {
+                    let tag = match rule.activity {
+                        CashFlowActivity::Operating => 0,
+                        CashFlowActivity::Investing => 1,
+                        CashFlowActivity::Financing => 2,
+                        CashFlowActivity::ExchangeEffect => 3,
+                        CashFlowActivity::InternalTransfer => {
+                            return Err(usage(
+                                "internal transfers are derived from the selected cash accounts, not account rules",
+                                DEFINE,
+                            ));
+                        }
+                    };
+                    Ok((rule.account_id, tag))
+                })
+                .collect::<Result<_, Fail>>()?,
+        };
+        parsed.cash_accounts.sort_unstable();
+        parsed.account_rules.sort_unstable();
+        parsed.validate().map_err(|error| usage(error, DEFINE))?;
+        effective_from = Some(date(args, "--from", DEFINE)?);
+        definition = Some(parsed);
         Ok(())
     })?;
-    let path = args.require("--file", "a rule-policy JSON file, or - for inline source")?;
-    let doc = crate::json::parse(&ctx.files.read_text(path)?)
-        .map_err(|error| usage(format!("invalid cash-flow policy JSON: {error}"), DEFINE))?;
-    crate::cli::validate_cash_flow_rules_policy_fields(&doc, false)?;
-    let policy =
-        crate::cli::parse_cash_flow_rules_policy(&doc, book.context().book_id, &[], "cash-flow")?;
-    if !policy.overrides.is_empty() {
-        return Err(usage(
-            "an activated policy contains reusable account rules; per-entry overrides are report inputs",
-            "omit overrides, or use gl cash-flow --policy for a report-specific classification",
-        ));
-    }
-    let version = args
-        .require("--policy-version", "a positive policy version")?
-        .parse::<u32>()
-        .map_err(|_| usage("--policy-version must be a positive u32", DEFINE))?;
-    let mut definition = CashFlowPolicyDefinition {
-        name: policy.name,
-        version,
-        cash_accounts: policy.cash_accounts,
-        account_rules: policy.account_rules.into_iter().map(|rule| {
-            let tag = match rule.activity {
-                CashFlowActivity::Operating => 0,
-                CashFlowActivity::Investing => 1,
-                CashFlowActivity::Financing => 2,
-                CashFlowActivity::ExchangeEffect => 3,
-                CashFlowActivity::InternalTransfer => return Err(usage(
-                    "internal transfers are derived from the selected cash accounts, not account rules",
-                    DEFINE,
-                )),
-            };
-            Ok((rule.account_id, tag))
-        }).collect::<Result<_, Fail>>()?,
-    };
-    definition.cash_accounts.sort_unstable();
-    definition.account_rules.sort_unstable();
-    definition
-        .validate()
-        .map_err(|error| usage(error, DEFINE))?;
+    let definition = definition.ok_or_else(|| {
+        Fail::Internal("cash-flow policy definition missing after admission".into())
+    })?;
+    let effective_from = effective_from.ok_or_else(|| {
+        Fail::Internal("cash-flow policy effective date missing after admission".into())
+    })?;
     let plan = book.plan_cash_flow_policy(
         &cap,
         definition,
-        date(args, "--from", DEFINE)?,
+        effective_from,
         args.require("--key", "a stable activation intent key")?
             .as_bytes(),
     )??;

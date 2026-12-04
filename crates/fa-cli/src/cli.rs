@@ -6307,6 +6307,7 @@ fn approve_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let routed_through_daemon = ctx.routed_through_daemon();
         let files = &ctx.files;
         let mut parsed_digests = None;
+        let mut key = None;
         let mut book = ctx.books.open_admitted(args, |book| {
             fa_policy::admit_base(
                 &capability,
@@ -6323,19 +6324,19 @@ fn approve_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
             book.admit_current(&capability)??;
             // Admit current launch authority before observing group input or the
-            // client key. Validate the complete selection before stamping HEAD,
-            // loading that key, or publishing the first native approval.
+            // client key. Validate the complete selection and load the key before
+            // stamping HEAD, committing an AccessEvent, or publishing approvals.
             parsed_digests = Some(read_approval_group(files, input)?);
+            key = crate::principal::load_principal_key_from_files(
+                files,
+                routed_through_daemon,
+                args,
+                "--sign-key",
+            )?;
             Ok(())
         })?;
         let digests = parsed_digests
             .ok_or_else(|| Fail::Internal("approval group digests are missing".into()))?;
-        let key = crate::principal::load_principal_key_from_files(
-            &ctx.files,
-            routed_through_daemon,
-            args,
-            "--sign-key",
-        )?;
         for digest in digests {
             // Each native transaction rechecks current authority, revocation,
             // policy epoch and signing key before its idempotency lookup.
@@ -6387,6 +6388,8 @@ fn approve_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let digest = parse_digest(text, "--proposal")?;
     let capability = ctx.capability(args, &["approve"])?;
     let routed_through_daemon = ctx.routed_through_daemon();
+    let files = &ctx.files;
+    let mut key = None;
     let mut book = ctx.books.open_admitted(args, |book| {
         fa_policy::admit_base(
             &capability,
@@ -6402,14 +6405,14 @@ fn approve_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .and_then(|()| fa_policy::require_class(&capability, None))
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         book.admit_current(&capability)??;
+        key = crate::principal::load_principal_key_from_files(
+            files,
+            routed_through_daemon,
+            args,
+            "--sign-key",
+        )?;
         Ok(())
     })?;
-    let key = crate::principal::load_principal_key_from_files(
-        &ctx.files,
-        routed_through_daemon,
-        args,
-        "--sign-key",
-    )?;
     let approved = match &key {
         Some(key) => book.approve_signed(capability, digest, key)??,
         None => book.approve(capability, digest)??,
@@ -12266,16 +12269,18 @@ fn approve_post_review_bytes(
     .and_then(|()| fa_policy::require_class(&capability, Some(review.proposal().class)))
     .map_err(|denial| fa_journal::policy::refusal(&denial))?;
     let routed_through_daemon = ctx.routed_through_daemon();
+    let files = &ctx.files;
+    let mut key = None;
     let mut book = ctx.books.open_admitted(args, |book| {
         book.admit_entry_approval(&capability, review.proposal())??;
+        key = crate::principal::load_principal_key_from_files(
+            files,
+            routed_through_daemon,
+            args,
+            "--sign-key",
+        )?;
         Ok(())
     })?;
-    let key = crate::principal::load_principal_key_from_files(
-        &ctx.files,
-        routed_through_daemon,
-        args,
-        "--sign-key",
-    )?;
     let approved = match &key {
         Some(key) => book.approve_entry_signed(capability, review.proposal(), key)??,
         None => book.approve_entry(capability, review.proposal())??,
@@ -12295,7 +12300,9 @@ fn approve_allocation_review_bytes(
         Balance(Box<BalanceAllocationReview>),
         Explicit(Box<AllocationReview>),
     }
+    let files = &ctx.files;
     let mut decoded = None;
+    let mut key = None;
     let mut book = ctx.books.open_admitted(args, |book| {
         fa_policy::admit_base(
             &capability,
@@ -12337,16 +12344,16 @@ fn approve_allocation_review_bytes(
                 },
             )?))
         });
+        key = crate::principal::load_principal_key_from_files(
+            files,
+            routed_through_daemon,
+            args,
+            "--sign-key",
+        )?;
         Ok(())
     })?;
     let decoded =
         decoded.ok_or_else(|| Fail::Internal("decoded allocation review is missing".into()))?;
-    let key = crate::principal::load_principal_key_from_files(
-        &ctx.files,
-        routed_through_daemon,
-        args,
-        "--sign-key",
-    )?;
     if let Some(key) = key {
         book.sign_with_principal_key(key);
     }
@@ -12373,7 +12380,9 @@ fn approve_settlement_review_bytes(
         Group(Box<SettlementGroupReview>),
         Single(Box<SettlementReview>),
     }
+    let files = &ctx.files;
     let mut decoded = None;
+    let mut key = None;
     let mut book = ctx.books.open_admitted(args, |book| {
         fa_policy::admit_base(
             &capability,
@@ -12415,16 +12424,16 @@ fn approve_settlement_review_bytes(
                 },
             )?))
         });
+        key = crate::principal::load_principal_key_from_files(
+            files,
+            routed_through_daemon,
+            args,
+            "--sign-key",
+        )?;
         Ok(())
     })?;
     let decoded =
         decoded.ok_or_else(|| Fail::Internal("decoded settlement review is missing".into()))?;
-    let key = crate::principal::load_principal_key_from_files(
-        &ctx.files,
-        routed_through_daemon,
-        args,
-        "--sign-key",
-    )?;
     if let Some(key) = key {
         book.sign_with_principal_key(key);
     }
@@ -27350,10 +27359,16 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                 None => None,
             };
             let capability = ctx.capability(args, &["read"])?;
+            let files = &ctx.files;
+            let mut parsed_doc = None;
             let book = ctx.books.open_admitted(args, |book| {
-                admit_whole_book_read(book, &capability, &[], "calibrating a procedure threshold")
+                admit_whole_book_read(book, &capability, &[], "calibrating a procedure threshold")?;
+                parsed_doc = Some(parse_json(file_path, &files.read_text(file_path)?)?);
+                Ok(())
             })?;
-            let json_doc = parse_json(file_path, &ctx.files.read_text(file_path)?)?;
+            let json_doc = parsed_doc.ok_or_else(|| {
+                Fail::Internal("calibration input JSON missing after admission".into())
+            })?;
             let Json::Obj(fields) = &json_doc else {
                 return Err(usage(
                     format!(
@@ -27991,13 +28006,20 @@ fn migrate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         Some("open") => {
             let who = ctx.principal(args);
             let capability = migration_capability(ctx, args, true)?;
-            let mut book = ctx
-                .books
-                .open_admitted(args, |book| admit_migration(book, who, &capability, true))?;
-            let path = args.require("--intent", "run.json (or - for stdin)")?;
-            let text = ctx.files.read_text(path)?;
-            let doc = parse_json(path, &text)?;
-            let body = parse_migration_run_body(&book, args, &doc)?;
+            let files = &ctx.files;
+            let mut parsed_open = None;
+            let mut book = ctx.books.open_admitted(args, |book| {
+                admit_migration(book, who, &capability, true)?;
+                let path = args.require("--intent", "run.json (or - for stdin)")?;
+                let text = files.read_text(path)?;
+                let doc = parse_json(path, &text)?;
+                let body = parse_migration_run_body(book, args, &doc)?;
+                parsed_open = Some((doc, body));
+                Ok(())
+            })?;
+            let (doc, body) = parsed_open.ok_or_else(|| {
+                Fail::Internal("migration open intent missing after admission".into())
+            })?;
             let key = args
                 .flag("--key")
                 .or_else(|| doc.get("idempotency_key").and_then(Json::as_str))

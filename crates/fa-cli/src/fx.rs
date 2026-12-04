@@ -139,14 +139,17 @@ pub(crate) fn fx_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let path = args.require("--from-json", "rate.json (or - for stdin)")?;
     let capability = ctx.capability(args, &["post"])?;
     // The authenticated capability determines the upload grade. Preflight
-    // precedes opening even the caller's file, including the embedded route.
+    // precedes opening even the caller's file, and parsing precedes committing
+    // an AccessEvent.
+    let mut rate = None;
     let mut book = ctx.books.open_admitted(args, |book| {
         book.preflight_intake(&capability, fa::IntakeAction::Upload)??;
+        let source = ctx.files.read_text(path)?;
+        let doc = parse_json(path, &source)?;
+        rate = Some(parse_rate(&doc, &book.context().units)?);
         Ok(())
     })?;
-    let source = ctx.files.read_text(path)?;
-    let doc = parse_json(path, &source)?;
-    let rate = parse_rate(&doc, &book.context().units)?;
+    let rate = rate.ok_or_else(|| Fail::Internal("FX rate missing after admission".into()))?;
     let added = book.upload_fx_rate(&capability, &rate)??;
     let policy = fa_registry::evidence_policy::EvidencePolicy::embedded()
         .map_err(|error| Fail::Internal(format!("embedded evidence policy: {error}")))?;

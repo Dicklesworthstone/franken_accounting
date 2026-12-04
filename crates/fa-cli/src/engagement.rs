@@ -1344,11 +1344,15 @@ fn propose(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let intent = require_one(args, "--intent", PROPOSE_EXAMPLE)?;
     let stated_key = one_flag(args, "--key", PROPOSE_EXAMPLE)?;
     let capability = ctx.capability(args, &["produce"])?;
+    let mut parsed_intent = None;
     let mut book = ctx.books.open_admitted(args, |book| {
-        admit_writer(book, &capability, "proposing an audit adjustment")
+        admit_writer(book, &capability, "proposing an audit adjustment")?;
+        let text = ctx.files.read_text(intent)?;
+        parsed_intent = Some(parse_intent(&text, book)?);
+        Ok(())
     })?;
-    let text = ctx.files.read_text(intent)?;
-    let (effective_date, description, legs) = parse_intent(&text, &book)?;
+    let (effective_date, description, legs) = parsed_intent
+        .ok_or_else(|| Fail::Internal("adjustment intent missing after admission".into()))?;
     // The default key is the proposal's content: the identical proposal
     // retries exactly, and two different proposals never collide.
     let key = stated_key.map_or_else(

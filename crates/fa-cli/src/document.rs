@@ -1949,6 +1949,7 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             against.sort();
             let routed = ctx.routed_through_daemon();
             let capability = ctx.capability(args, &["approve"])?;
+            let mut key = None;
             let mut book = ctx.books.open_admitted(args, |book| {
                 fa_policy::admit(
                     &capability,
@@ -1962,14 +1963,14 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 )
                 .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
                 book.admit_current(&capability)??;
+                key = crate::principal::load_principal_key_from_files(
+                    &ctx.files,
+                    routed,
+                    args,
+                    "--sign-key",
+                )?;
                 Ok(())
             })?;
-            let key = crate::principal::load_principal_key_from_files(
-                &ctx.files,
-                routed,
-                args,
-                "--sign-key",
-            )?;
             crate::principal::sign_with(&mut book, key);
             let attested = book.record_review(&capability, &document, against)??;
             ctx.out.at_book(&book)?;
@@ -2017,6 +2018,9 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let routed = ctx.routed_through_daemon();
             let (attested, claim) = if kind == "confirmed" {
                 let capability = ctx.capability(args, &["produce"])?;
+                let mut key = None;
+                let mut party = None;
+                let mut balance = None;
                 let mut book = ctx.books.open_admitted(args, |book| {
                     fa_policy::admit(
                         &capability,
@@ -2030,19 +2034,29 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     )
                     .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
                     book.admit_current(&capability)??;
+                    key = crate::principal::load_principal_key_from_files(
+                        &ctx.files,
+                        routed,
+                        args,
+                        "--sign-key",
+                    )?;
+                    let party_code = args.require("--party", "the confirming party's code")?;
+                    let balance_text = args.require("--balance", "\"<amount> <UNIT>\"")?;
+                    balance = Some(
+                        fa_money::Amount::parse(balance_text, &book.context().units).map_err(
+                            |e| usage(format!("--balance `{balance_text}`: {e}"), example),
+                        )?,
+                    );
+                    party = Some(party_code);
                     Ok(())
                 })?;
-                let key = crate::principal::load_principal_key_from_files(
-                    &ctx.files,
-                    routed,
-                    args,
-                    "--sign-key",
-                )?;
                 crate::principal::sign_with(&mut book, key);
-                let party = args.require("--party", "the confirming party's code")?;
-                let balance_text = args.require("--balance", "\"<amount> <UNIT>\"")?;
-                let balance = fa_money::Amount::parse(balance_text, &book.context().units)
-                    .map_err(|e| usage(format!("--balance `{balance_text}`: {e}"), example))?;
+                let party = party.ok_or_else(|| {
+                    Fail::Internal("confirming party missing after admission".into())
+                })?;
+                let balance = balance.ok_or_else(|| {
+                    Fail::Internal("confirmed balance missing after admission".into())
+                })?;
                 let by_party = fa_model::party_vid(book.context().book_id, party);
                 let attested =
                     book.record_confirmation(&capability, &document, by_party, balance, as_of)??;
@@ -2061,6 +2075,7 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     ));
                 }
                 let capability = ctx.capability(args, &["approve"])?;
+                let mut key = None;
                 let mut book = ctx.books.open_admitted(args, |book| {
                     fa_policy::admit(
                         &capability,
@@ -2074,14 +2089,14 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     )
                     .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
                     book.admit_current(&capability)??;
+                    key = crate::principal::load_principal_key_from_files(
+                        &ctx.files,
+                        routed,
+                        args,
+                        "--sign-key",
+                    )?;
                     Ok(())
                 })?;
-                let key = crate::principal::load_principal_key_from_files(
-                    &ctx.files,
-                    routed,
-                    args,
-                    "--sign-key",
-                )?;
                 crate::principal::sign_with(&mut book, key);
                 let attested =
                     book.record_representation(&capability, &document, &claims, as_of)??;
@@ -2176,6 +2191,7 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
                 ctx.books.admit_current_before_input(args, &capability)?;
                 let review = restore_post_review(ctx, args)?;
+                let mut key = None;
                 let book = ctx.books.open_admitted(args, |book| {
                     fa_policy::admit(
                         &capability,
@@ -2189,14 +2205,14 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     )
                     .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
                     book.admit_current(&capability)??;
+                    key = crate::principal::load_principal_key_from_files(
+                        &ctx.files,
+                        routed,
+                        args,
+                        "--sign-key",
+                    )?;
                     Ok(())
                 })?;
-                let key = crate::principal::load_principal_key_from_files(
-                    &ctx.files,
-                    routed,
-                    args,
-                    "--sign-key",
-                )?;
                 (book, review.proposal().clone(), capability, key)
             } else {
                 let intent_path = intent_path.expect("non-review mode requires --intent");
@@ -2219,15 +2235,17 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 let text = ctx.files.read_text(intent_path)?;
                 let doc = parse_json(intent_path, &text)?;
                 let capability = ctx.capability(args, crate::fx::posting_ops(&doc))?;
+                let mut key = None;
                 let mut book = ctx.books.open_admitted(args, |book| {
-                    crate::fx::admit_intent_sources(book, &capability, &doc)
+                    crate::fx::admit_intent_sources(book, &capability, &doc)?;
+                    key = crate::principal::load_principal_key_from_files(
+                        &ctx.files,
+                        routed,
+                        args,
+                        "--sign-key",
+                    )?;
+                    Ok(())
                 })?;
-                let key = crate::principal::load_principal_key_from_files(
-                    &ctx.files,
-                    routed,
-                    args,
-                    "--sign-key",
-                )?;
                 let proposal = build_proposal_from_intent(
                     &ctx.out,
                     &mut book,
@@ -2328,27 +2346,34 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let routed = ctx.routed_through_daemon();
             let capability = ctx.capability(args, &["reconcile"])?;
             // Authority precedes observation: the record law's admission,
-            // decided from the capability alone, runs before the cell is
-            // evaluated, so a refused caller learns nothing about the book.
-            let mut book = ctx
-                .books
-                .open_admitted(args, |book| admit_reconciler(book, &capability))?;
-            let key = crate::principal::load_principal_key_from_files(
-                &ctx.files,
-                routed,
-                args,
-                "--sign-key",
-            )?;
-            let unit_id = match args.flag("--unit") {
-                Some(u) => {
-                    book.context()
-                        .units
-                        .lookup(u)
-                        .ok_or_else(|| usage(format!("unknown unit `{u}`"), "--unit USD"))?
-                        .0
-                }
-                None => book.spec()?.base_unit.0,
-            };
+            // decided from the capability alone, runs before the key file is
+            // read, the unit looked up, or the cell evaluated, and input
+            // validation precedes committing an AccessEvent.
+            let mut key = None;
+            let mut unit_id = None;
+            let mut book = ctx.books.open_admitted(args, |book| {
+                admit_reconciler(book, &capability)?;
+                key = crate::principal::load_principal_key_from_files(
+                    &ctx.files,
+                    routed,
+                    args,
+                    "--sign-key",
+                )?;
+                unit_id = Some(match args.flag("--unit") {
+                    Some(u) => {
+                        book.context()
+                            .units
+                            .lookup(u)
+                            .ok_or_else(|| usage(format!("unknown unit `{u}`"), "--unit USD"))?
+                            .0
+                    }
+                    None => book.spec()?.base_unit.0,
+                });
+                Ok(())
+            })?;
+            let unit_id = unit_id.ok_or_else(|| {
+                Fail::Internal("reconciliation unit missing after admission".into())
+            })?;
             let cell = fa::EntityCellKey {
                 account: account_vid(book.context().book_id, account_code),
                 unit_id,
@@ -2460,14 +2485,26 @@ pub(crate) fn assert_balance_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), F
     let evidence = sorted_evidence(args)?;
     let routed = ctx.routed_through_daemon();
     let capability = ctx.capability(args, &["reconcile"])?;
-    // Admitted before the key file is read, the balance is parsed, or the cell evaluated.
-    let mut book = ctx
-        .books
-        .open_admitted(args, |book| admit_reconciler(book, &capability))?;
-    let key =
-        crate::principal::load_principal_key_from_files(&ctx.files, routed, args, "--sign-key")?;
-    let balance = fa_money::Amount::parse(balance_text, &book.context().units)
-        .map_err(|e| usage(format!("--balance `{balance_text}`: {e}"), FIX))?;
+    // Admitted before the key file is read, the balance is parsed, or the cell
+    // evaluated; key loading and balance parsing precede committing an AccessEvent.
+    let mut key = None;
+    let mut balance = None;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        admit_reconciler(book, &capability)?;
+        key = crate::principal::load_principal_key_from_files(
+            &ctx.files,
+            routed,
+            args,
+            "--sign-key",
+        )?;
+        balance = Some(
+            fa_money::Amount::parse(balance_text, &book.context().units)
+                .map_err(|e| usage(format!("--balance `{balance_text}`: {e}"), FIX))?,
+        );
+        Ok(())
+    })?;
+    let balance =
+        balance.ok_or_else(|| Fail::Internal("asserted balance missing after admission".into()))?;
     let cell = fa::EntityCellKey {
         account: account_vid(book.context().book_id, account_code),
         unit_id: balance.unit.0,

@@ -3557,3 +3557,363 @@ fn batch8_fx_lot_asset_rule_and_scenario_pre_access_regressions() {
         );
     }
 }
+
+/// Batch 9 regressions (fa-7dw + Doctrine 8):
+/// Across all remaining `open_admitted` handlers in `fa-cli`, caller-supplied
+/// input files, `--sign-key` files, and book-unit balance/unit validations must
+/// execute inside `open_admitted` AFTER authority checks so:
+/// 1. Authorized external callers with missing/invalid files, keys, or units
+///    never commit a spurious `AccessEvent` or stamp the book coordinate.
+/// 2. Unauthorized callers still fail with exit 7 before any file or key probe.
+#[test]
+fn batch9_input_and_key_validation_precedes_access_event() {
+    let f = Fixture::new();
+    let (operator, _) = f.issue(
+        "batch9-operator",
+        &[
+            "read",
+            "post",
+            "approve",
+            "produce",
+            "restate",
+            "reconcile",
+            "rule_change",
+            "migrate",
+        ],
+    );
+    let (reader, _) = f.issue("batch9-reader", &["read"]);
+    let zero_digest = "0".repeat(64);
+    let proposals_json = format!(r#"["{zero_digest}"]"#);
+    let before = f.head();
+
+    for (label, expected_exit, args) in [
+        (
+            "case rehearse missing certificate refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "case",
+                "rehearse",
+                "1",
+                "--certificate",
+                "missing-rehearse.cert",
+            ],
+        ),
+        (
+            "cash-policy define missing file refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "cash-policy",
+                "define",
+                "--file",
+                "missing-cash-policy.json",
+                "--policy-version",
+                "1",
+                "--from",
+                "2026-01-01",
+            ],
+        ),
+        (
+            "fx rate add missing file refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "fx",
+                "rate",
+                "add",
+                "--from-json",
+                "missing-fx-rate.json",
+            ],
+        ),
+        (
+            "rule landed-cost missing file refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "rule",
+                "landed-cost",
+                "--from-json",
+                "missing-landed-cost.json",
+            ],
+        ),
+        (
+            "adjustment propose missing intent refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "adjustment",
+                "propose",
+                "--engagement",
+                "E1",
+                "--intent",
+                "missing-adjustment.json",
+            ],
+        ),
+        (
+            "subledger detail missing input refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "subledger",
+                "detail",
+                "--input",
+                "missing-subledger.json",
+            ],
+        ),
+        (
+            "procedure calibrate missing file refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "procedure",
+                "calibrate",
+                "jet.round_amounts@1",
+                "--parameter",
+                "min_amount",
+                "--file",
+                "missing-cal.json",
+            ],
+        ),
+        (
+            "migrate open missing intent refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "migrate",
+                "open",
+                "--intent",
+                "missing-migrate-open.json",
+            ],
+        ),
+        (
+            "migrate import prepare missing intent refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "migrate",
+                "import",
+                "--action",
+                "prepare",
+                "--intent",
+                "missing-migrate-import.json",
+            ],
+        ),
+        (
+            "approve single missing --sign-key refuses before AccessEvent",
+            5,
+            vec![
+                "--token",
+                operator.as_str(),
+                "approve",
+                "--proposal",
+                zero_digest.as_str(),
+                "--sign-key",
+                "missing-approve.key",
+            ],
+        ),
+        (
+            "approve group missing --sign-key refuses before AccessEvent",
+            5,
+            vec![
+                "--token",
+                operator.as_str(),
+                "approve",
+                "--proposals",
+                proposals_json.as_str(),
+                "--sign-key",
+                "missing-group.key",
+            ],
+        ),
+        (
+            "exhibit mark missing --sign-key refuses before AccessEvent",
+            5,
+            vec![
+                "--token",
+                operator.as_str(),
+                "exhibit",
+                "mark",
+                f.evidence.as_str(),
+                "--label",
+                "EX-1",
+                "--matter",
+                "M1",
+                "--sign-key",
+                "missing-exhibit.key",
+            ],
+        ),
+        (
+            "document attest review missing --sign-key refuses before AccessEvent",
+            5,
+            vec![
+                "--token",
+                operator.as_str(),
+                "document",
+                "attest",
+                "review",
+                f.evidence.as_str(),
+                "--sign-key",
+                "missing-review.key",
+            ],
+        ),
+        (
+            "document attest confirmed unknown balance unit refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "document",
+                "attest",
+                "confirmed",
+                f.evidence.as_str(),
+                "--as-of",
+                "2026-03-10",
+                "--party",
+                "P1",
+                "--balance",
+                "5.00 BOGUS",
+            ],
+        ),
+        (
+            "document attest represented missing --sign-key refuses before AccessEvent",
+            5,
+            vec![
+                "--token",
+                operator.as_str(),
+                "document",
+                "attest",
+                "represented",
+                f.evidence.as_str(),
+                "--as-of",
+                "2026-03-10",
+                "--claim",
+                "all liabilities disclosed",
+                "--sign-key",
+                "missing-rep.key",
+            ],
+        ),
+        (
+            "document attest register-equals unknown --unit refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "document",
+                "attest",
+                "register-equals",
+                "--account",
+                "1000",
+                "--period",
+                "FY2026-P03",
+                "--unit",
+                "BOGUS",
+            ],
+        ),
+        (
+            "assert-balance unknown balance unit refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "assert-balance",
+                "--account",
+                "1000",
+                "--period",
+                "FY2026-P03",
+                "--balance",
+                "5.00 BOGUS",
+            ],
+        ),
+        (
+            "assert-balance missing --sign-key refuses before AccessEvent",
+            5,
+            vec![
+                "--token",
+                operator.as_str(),
+                "assert-balance",
+                "--account",
+                "1000",
+                "--period",
+                "FY2026-P03",
+                "--balance",
+                "5.00 USD",
+                "--sign-key",
+                "missing-assert.key",
+            ],
+        ),
+        // Doctrine 8: unauthorized callers still refuse with exit 7 before file/key probes.
+        (
+            "unauthorized approve refuses exit 7 before missing --sign-key probe",
+            7,
+            vec![
+                "--token",
+                reader.as_str(),
+                "approve",
+                "--proposal",
+                zero_digest.as_str(),
+                "--sign-key",
+                "missing-unauth.key",
+            ],
+        ),
+        (
+            "unauthorized assert-balance refuses exit 7 before unknown unit probe",
+            7,
+            vec![
+                "--token",
+                reader.as_str(),
+                "assert-balance",
+                "--account",
+                "1000",
+                "--period",
+                "FY2026-P03",
+                "--balance",
+                "5.00 BOGUS",
+            ],
+        ),
+        (
+            "unauthorized cash-policy define refuses exit 7 before missing file probe",
+            7,
+            vec![
+                "--token",
+                reader.as_str(),
+                "cash-policy",
+                "define",
+                "--file",
+                "missing-unauth-policy.json",
+                "--policy-version",
+                "1",
+                "--from",
+                "2026-01-01",
+            ],
+        ),
+    ] {
+        let (exit, refused) = f.run(&args);
+        assert_eq!(exit, expected_exit, "{label}: {}", refused.render());
+        assert_eq!(
+            refused.get("book"),
+            Some(&Json::Null),
+            "{label} leaked book: {}",
+            refused.render()
+        );
+        assert_eq!(
+            refused.get("coordinate"),
+            Some(&Json::Null),
+            "{label} leaked coordinate: {}",
+            refused.render()
+        );
+        assert_eq!(
+            f.head(),
+            before,
+            "{label} must not log AccessEvent on failure"
+        );
+    }
+}

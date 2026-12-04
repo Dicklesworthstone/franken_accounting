@@ -181,6 +181,7 @@ fn mark_exhibit(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let routed = ctx.routed_through_daemon();
     let capability = ctx.capability(args, &["produce"])?;
+    let mut key = None;
     let mut book = ctx.books.open_admitted(args, |book| {
         fa_policy::admit_class(
             &capability,
@@ -195,10 +196,14 @@ fn mark_exhibit(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         book.admit_current(&capability)??;
+        key = crate::principal::load_principal_key_from_files(
+            &ctx.files,
+            routed,
+            args,
+            "--sign-key",
+        )?;
         Ok(())
     })?;
-    let key =
-        crate::principal::load_principal_key_from_files(&ctx.files, routed, args, "--sign-key")?;
     crate::principal::sign_with(&mut book, key);
     let marked = book.mark_exhibit(capability, matter, document, label)??;
     ctx.out.at_book(&book)?;

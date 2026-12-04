@@ -1317,7 +1317,9 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let path = args.require("--from-json", "landed_cost.json (or - for stdin)")?;
 
-    // Doctrine 8: admit authority BEFORE reading the caller's JSON file or stdin.
+    // Doctrine 8: admit authority BEFORE reading the caller's JSON file or stdin,
+    // and parse input BEFORE committing an AccessEvent.
+    let mut parsed_doc = None;
     let (capability, mut book) = if let Some(draft_name) = draft {
         let capability = ctx.capability(args, &["post"])?;
         let book = ctx.books.open_admitted(args, |book| {
@@ -1330,6 +1332,8 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             )
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
             book.admit_current(&capability)??;
+            let source = ctx.files.read_text(path)?;
+            parsed_doc = Some(parse_json(path, &source)?);
             Ok(())
         })?;
         (capability, book)
@@ -1344,20 +1348,26 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 "rehearsing a capitalized lot acquisition plan",
             )
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            let source = ctx.files.read_text(path)?;
+            parsed_doc = Some(parse_json(path, &source)?);
             Ok(())
         })?;
         (capability, book)
     } else {
         let who = ctx.principal(args);
         let capability = ctx.capability(args, &["read"])?;
-        let book = ctx
-            .books
-            .open_admitted(args, |book| crate::rea::admit_read(book, who, &capability))?;
+        let book = ctx.books.open_admitted(args, |book| {
+            crate::rea::admit_read(book, who, &capability)?;
+            let source = ctx.files.read_text(path)?;
+            parsed_doc = Some(parse_json(path, &source)?);
+            Ok(())
+        })?;
         (capability, book)
     };
 
-    let source = ctx.files.read_text(path)?;
-    let doc = parse_json(path, &source)?;
+    let doc = parsed_doc.ok_or_else(|| {
+        Fail::Internal("parsed landed-cost JSON is missing after admission".into())
+    })?;
     let mode = match doc.get("mode") {
         None | Some(Json::Null) => "evaluate",
         Some(Json::Str(m)) => m.as_str(),
