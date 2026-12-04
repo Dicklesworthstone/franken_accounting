@@ -36,7 +36,15 @@ use crate::rows::{edge_id, replacement_vid, resolution_vid, reversal_vid, scalar
 /// replacement plan, after authenticating the artifact and caller binding.
 /// Publication still reproduces and compares all original native effects.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct VerifiedPostPlan(());
+pub(crate) struct VerifiedPostPlan {
+    stage_allocation_driver: bool,
+}
+
+impl VerifiedPostPlan {
+    pub(crate) fn stages_allocation_driver(self) -> bool {
+        self.stage_allocation_driver
+    }
+}
 
 fn invalidated(message: impl Into<String>) -> Refusal {
     Refusal::new(
@@ -112,7 +120,14 @@ pub fn plan_post<V: Vfs + Clone>(
         .commitment()
         .map_err(|e| KernelError::Corrupt(format!("capability commitment: {e}")))?;
     let expires_at = capability.expires_at();
-    match prepare_plan(db, ctx, book, request(&intent, capability), carried)? {
+    match prepare_plan(
+        db,
+        ctx,
+        book,
+        request(&intent, capability),
+        carried,
+        intent.stages_allocation_driver(),
+    )? {
         Err(refusal) => Ok(Err(refusal)),
         Ok(PostPreparation::AlreadyRecorded(posted)) => Ok(Err(invalidated(format!(
             "this intent is already recorded as {:032x} at sequence {}; no new effects were planned",
@@ -683,7 +698,9 @@ pub async fn commit_plan<V: Vfs + Clone>(
         ctx,
         book,
         request(plan.intent(), capability),
-        VerifiedPostPlan(()),
+        VerifiedPostPlan {
+            stage_allocation_driver: plan.intent().stages_allocation_driver(),
+        },
         reconciliation,
     )? {
         Err(refusal) => {
@@ -1196,7 +1213,9 @@ pub async fn commit_replacement_plan<V: Vfs + Clone>(
             "the correction plan changed or belongs to a different acting capability",
         )));
     }
-    let admission = Admission::VerifiedPlan(VerifiedPostPlan(()));
+    let admission = Admission::VerifiedPlan(VerifiedPostPlan {
+        stage_allocation_driver: false,
+    });
     for member in [plan.reversal(), plan.replacement()] {
         if let Err(refusal) = crate::post::authorize_request(
             db,

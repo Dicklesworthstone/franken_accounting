@@ -1570,6 +1570,7 @@ pub(crate) async fn post_admitted<V: asupersync::fs::Vfs + Clone>(
         None,
         None,
         reconciliation,
+        false,
     )? {
         Err(refusal) => Ok(Err(refusal)),
         Ok(PostPreparation::AlreadyRecorded(posted)) => Ok(Ok(posted)),
@@ -1620,6 +1621,7 @@ pub fn prepare_post<V: asupersync::fs::Vfs + Clone>(
         None,
         None,
         &mut None,
+        false,
     )
 }
 
@@ -1644,6 +1646,7 @@ pub(crate) fn prepare_verified_plan<V: asupersync::fs::Vfs + Clone>(
         None,
         None,
         reconciliation,
+        verified.stages_allocation_driver(),
     )
 }
 
@@ -1657,6 +1660,7 @@ pub(crate) fn prepare_plan<V: asupersync::fs::Vfs + Clone>(
     book: &BookContext,
     req: PostRequest,
     carried: Option<&mut CarriedHistory>,
+    stage_allocation_driver: bool,
 ) -> Outcome<PostPreparation> {
     let mut fresh = None;
     let (reconciliation, capacity) = match carried {
@@ -1673,6 +1677,7 @@ pub(crate) fn prepare_plan<V: asupersync::fs::Vfs + Clone>(
         None,
         None,
         reconciliation,
+        stage_allocation_driver,
     )?;
     if let Ok(PostPreparation::Ready(p)) = &prepared {
         let accounts = crate::register_capacity::accounts(
@@ -1726,6 +1731,7 @@ pub(crate) fn prepare_recurring<V: asupersync::fs::Vfs + Clone>(
         None,
         None,
         &mut None,
+        false,
     )
 }
 
@@ -1789,6 +1795,7 @@ pub(crate) fn prepare_member<V: asupersync::fs::Vfs + Clone>(
         Some(member),
         carried_tracker,
         reconciliation,
+        false,
     )
 }
 
@@ -2234,6 +2241,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
     member: Option<crate::batch::MemberPreparation>,
     carried_tracker: Option<crate::batch::TemplateByteTracker>,
     reconciliation: &mut Option<crate::bank::ReconciliationHistory>,
+    stage_allocation_driver: bool,
 ) -> Outcome<PostPreparation> {
     let (carried, proofs) = match member {
         Some(member) => (member.txn, member.proofs),
@@ -3931,6 +3939,27 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
     //     staged. Nothing posts without a why.
     let evidence_policy =
         EvidencePolicy::embedded().map_err(|e| KernelError::Corrupt(e.to_string()))?;
+    let driver_intake = if stage_allocation_driver {
+        let basis = allocation.as_ref().ok_or_else(|| {
+            KernelError::Corrupt("only an allocation plan may stage its driver".into())
+        })?;
+        match crate::upload::stage_allocation_driver(
+            &mut txn,
+            db,
+            book,
+            &req.capability,
+            &evidence_policy,
+            basis,
+        )? {
+            Ok(effect) => effect,
+            Err(refusal) => {
+                txn.abort();
+                return Ok(Err(refusal));
+            }
+        }
+    } else {
+        None
+    };
     let evidence = if balancing {
         None
     } else {
@@ -5440,6 +5469,10 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
     for doc_vid in &evidence.documents {
         effect_hasher.update(&doc_vid.0.to_le_bytes());
     }
+    if let Some(intake) = driver_intake {
+        effect_hasher.update(b"fa:post-allocation-driver-intake:v1");
+        effect_hasher.update(&intake);
+    }
     match evidence.manual_assertion {
         Some(avid) => {
             effect_hasher.update(&[1]);
@@ -5462,6 +5495,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
         crate::recurring::stage_progress(&mut txn, db, &mut template_tracker, token, evid)?;
     }
     let append_only = !had_carried
+        && driver_intake.is_none()
         && paired_reversal.is_none()
         && judged.moves.is_empty()
         && usage.is_none()
@@ -6414,6 +6448,7 @@ pub(crate) fn prepare_replacement_pair_admitted<V: asupersync::fs::Vfs + Clone>(
         None,
         None,
         reconciliation,
+        false,
     )? {
         Err(refusal) => return Ok(Err(refusal)),
         Ok(PostPreparation::AlreadyRecorded(posted)) => {
@@ -6452,6 +6487,7 @@ pub(crate) fn prepare_replacement_pair_admitted<V: asupersync::fs::Vfs + Clone>(
         None,
         None,
         reconciliation,
+        false,
     )?;
     if let Ok(PostPreparation::Ready(p)) = &prepared {
         let accounts = crate::register_capacity::accounts(

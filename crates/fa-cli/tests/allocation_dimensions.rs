@@ -349,6 +349,102 @@ fn staged_allocation_review_rehearses_and_promotes_exact_effects() {
 }
 
 #[test]
+fn allocation_dry_run_does_not_publish_the_driver_and_commit_reuses_the_exact_plan() {
+    for source in [
+        r#""total":"100.00 USD","source_side":"credit""#,
+        r#""source_period":"FY2026-P03","unit":"USD""#,
+    ] {
+        let f = Fixture::new();
+        let intent = f.allocation(
+            "rent-atomic",
+            source,
+            r#""method":"largest_remainder""#,
+            TARGETS,
+        );
+        let (review, path) = f.review("rent-atomic", &intent);
+        let driver = text(&review, "driver_document_oid");
+        let digest = text(&review, "review_digest");
+        let approval = ok(
+            &f.book,
+            &[
+                "allocate",
+                "approve",
+                "--review",
+                &path,
+                "--digest",
+                digest,
+                "--as",
+                "controller",
+            ],
+        );
+        let before = f.head();
+        let plan_path = f.dir.join("rent-atomic.plan");
+        let plan_file = plan_path.to_str().unwrap();
+        ok(
+            &f.book,
+            &[
+                "allocate",
+                "--review",
+                &path,
+                "--digest",
+                digest,
+                "--approval",
+                text(&approval, "approval_vid"),
+                "--dry-run",
+                "--plan-out",
+                plan_file,
+            ],
+        );
+        let plan = fa::PostPlan::decode(&std::fs::read(&plan_path).unwrap()).unwrap();
+        assert!(plan.intent().stages_allocation_driver());
+        assert_eq!(f.head(), before);
+        let inventory = || ok(&f.book, &["document", "list", "--kind", "Workpaper"]);
+        assert!(get(&inventory(), "documents").as_arr().unwrap().is_empty());
+        f.assert_cell("SHARED", "100.00 USD", "0.00 USD");
+
+        let commit = ["commit", "--plan", plan_file, "--grant", "read"];
+        let recorded = ok(&f.book, &commit);
+        assert_eq!(f.head(), before + 1);
+        let found = inventory();
+        let documents = get(&found, "documents").as_arr().unwrap();
+        assert_eq!(documents.len(), 1);
+        assert_eq!(text(&documents[0], "oid"), driver);
+        assert_eq!(integer(&documents[0], "recorded_at"), before + 1);
+        let custody = ok(&f.book, &["document", "custody", driver]);
+        let receipts = get(&custody, "events").as_arr().unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(integer(&receipts[0], "recorded_at"), before + 1);
+
+        let retry = ok(&f.book, &commit);
+        assert_eq!(text(&recorded, "vid"), text(&retry, "vid"));
+        assert_eq!(get(&retry, "already_recorded"), &Json::Bool(true));
+        assert_eq!(f.head(), before + 1);
+        f.assert_cell("SHARED", "100.00 USD", "100.00 USD");
+        f.assert_cell("ENG", "60.00 USD", "0.00 USD");
+        f.assert_cell("SALES", "40.00 USD", "0.00 USD");
+    }
+}
+
+#[test]
+fn refused_allocation_dry_run_leaves_no_driver_workpaper() {
+    let f = Fixture::new();
+    let intent = write(
+        &f.dir,
+        "missing-period.json",
+        format!(
+            r#"{{"source":"6100","dimensions":{{"cost_center":"SHARED"}},"effective_date":"2027-03-10","idempotency_key":"missing-period","total":"100.00 USD","source_side":"credit","targets":{TARGETS}}}"#,
+        ),
+    );
+    let before = f.head();
+    let (exit, refused) = run(&f.book, &["allocate", "--intent", &intent, "--dry-run"]);
+    assert_eq!(exit, 7, "{}", refused.render());
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-021");
+    assert_eq!(f.head(), before);
+    let inventory = ok(&f.book, &["document", "list", "--kind", "Workpaper"]);
+    assert!(get(&inventory, "documents").as_arr().unwrap().is_empty());
+}
+
+#[test]
 fn two_key_allocation_preserves_exact_values_through_review_approval_and_posting() {
     let f = Fixture::new();
     let targets = r#"[{"account":"6100","basis":1,"value":10,"dimensions":{"cost_center":"ENG"}},{"account":"6100","basis":"1","value":"340282366920938463463374607431768211455","dimensions":{"cost_center":"SALES"}}]"#;

@@ -462,6 +462,74 @@ fn a_requires_dry_run_token_cannot_publish_an_unrehearsed_document_upload() {
 }
 
 #[test]
+fn a_requires_dry_run_token_can_plan_and_commit_an_allocation_with_its_driver() {
+    let mut f = Fixture::new(0xca);
+    std::fs::write(f.dir.join("chart.json"), r#"{"accounts":[{"code":"6000","name":"Rent","type":"Expense","unit":"USD"},{"code":"6100","name":"Allocated rent","type":"Expense","unit":"USD"}]}"#).unwrap();
+    f.owner(&["chart", "import", "chart.json"]);
+    let authority = f.issue(&requiring_dry_run(&token(
+        "allocation-preparer",
+        &[Op::Read, Op::Post],
+        42,
+    )));
+    let intent = r#"{"source":"6000","source_side":"credit","total":"1.00 USD","effective_date":"2026-03-20","idempotency_key":"bound-allocation","targets":[{"account":"6100","weight":1}]}"#;
+    let review = f.ok(
+        &authority,
+        &["allocate", "--intent", "-", "--review-only"],
+        Some(intent),
+    );
+    let bytes = text(&review, "bytes");
+    let digest = text(&review, "review_digest");
+    let approval = f.owner(&[
+        "allocate",
+        "approve",
+        "--review",
+        bytes,
+        "--digest",
+        digest,
+        "--as",
+        "controller",
+    ]);
+    let before = f.book.head().unwrap();
+    let plan = f.ok(
+        &authority,
+        &[
+            "allocate",
+            "--review",
+            "-",
+            "--digest",
+            digest,
+            "--approval",
+            text(&approval, "approval_vid"),
+            "--dry-run",
+        ],
+        Some(bytes),
+    );
+    let planned = f.book.head().unwrap();
+    assert_eq!(
+        planned.0,
+        before.0 + 1,
+        "only the access receipt was published"
+    );
+    let driver = text(&review, "driver_document_oid");
+    let inventory = f.owner(&["document", "list", "--kind", "Workpaper"]);
+    assert!(field(&inventory, "documents").as_arr().unwrap().is_empty());
+    let commit = ["commit", "--plan", "-"];
+    let committed = f.ok(&authority, &commit, Some(text(&plan, "bytes")));
+    assert_eq!(text(&committed, "event"), "plan_committed");
+    let recorded = f.book.head().unwrap();
+    assert_eq!(recorded.0, planned.0 + 1);
+    let custody = f.owner(&["document", "custody", driver]);
+    let receipts = field(&custody, "events").as_arr().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(
+        field(&receipts[0], "recorded_at"),
+        &Json::Int(i128::from(recorded.0))
+    );
+    f.ok(&authority, &commit, Some(text(&plan, "bytes")));
+    assert_eq!(f.book.head().unwrap(), recorded);
+}
+
+#[test]
 fn required_rehearsal_refuses_draft_and_scenario_publications() {
     for (seed, verb, open, opened, discarded) in [
         (0xbc, "draft", "new", "draft_opened", "draft_discarded"),

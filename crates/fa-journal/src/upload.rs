@@ -203,6 +203,70 @@ pub fn upload_grade(policy: &EvidencePolicy, profile: Profile) -> Result<u8, Ker
     Ok(grade.tag)
 }
 
+/// Stage only the Workpaper derived from an already-admitted allocation.
+/// The enclosing single-post transaction witnesses the caller, checks the
+/// evidence minimum, and either aborts or publishes this intake with the entry.
+pub(crate) fn stage_allocation_driver<V: asupersync::fs::Vfs + Clone>(
+    txn: &mut WriteTxn,
+    db: &mut Database<V>,
+    book: &BookContext,
+    capability: &Capability,
+    policy: &EvidencePolicy,
+    basis: &crate::allocation::AllocationPosting,
+) -> Outcome<Option<[u8; 32]>> {
+    let bytes = match basis.basis_bytes() {
+        Ok(bytes) => bytes,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let document = Document {
+        book_id: book.book_id,
+        kind: crate::allocation::ALLOCATION_DOCUMENT_KIND,
+        mime: "application/x-fa-allocation-basis".into(),
+        grade: upload_grade(policy, capability.sod_profile())?,
+        retrieved_by: capability.holder(),
+        bytes,
+    };
+    if txn.vertex(db, document_vid(&document.oid()))?.is_some() {
+        return Ok(Ok(None));
+    }
+    if let Err(denial) = fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None) {
+        return Ok(Err(crate::policy::refusal(&denial)));
+    }
+    let kind = match intake_check(
+        policy,
+        book,
+        &document,
+        crate::evidence::inline_document_bound(policy),
+    ) {
+        Ok(kind) => kind,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let source = IntakeSource::Upload {
+        principal: capability.holder(),
+    };
+    if let Err(refusal) = crate::custody::admit_source(&source) {
+        return Ok(Err(refusal));
+    }
+    let mut batch = WriteBatch::new(relation::CUSTODY_OF);
+    stage_document(&mut batch, book, &document, &kind)?;
+    crate::custody::stage_receipt(
+        &mut batch,
+        book,
+        &document,
+        source,
+        capability.holder(),
+        None,
+    )?;
+    // This intake version fixes the receipt at index zero with Upload source,
+    // no import run, and both actors equal to the document's retrieved_by.
+    let digest = fa_model::domain_digest(
+        b"fa:allocation-driver-intake:v1",
+        &[&document.canonical_bytes()?],
+    );
+    txn.write_ordered(db, vec![batch])?;
+    Ok(Ok(Some(digest)))
+}
+
 /// Shared inline/external admission. There is no storage observation before
 /// the operation, book and scope checks, and no content hashing or blob access
 /// before current expiry and the original revocation witness are checked.

@@ -25,8 +25,8 @@ use core::fmt;
 
 use fa_model::limits::{MAX_ENTRY_BYTES, MAX_PERIOD_REF_BYTES};
 use fa_model::{
-    ApprovalRef, DecodeError, EncodeError, Entry, EntryError, EntryOrigin, EntryPayload, Id128,
-    Reader, Writer, domain_digest,
+    ApprovalRef, DecodeError, EncodeError, Entry, EntryClass, EntryError, EntryOrigin,
+    EntryPayload, Id128, Reader, Writer, domain_digest,
 };
 use fgdb_types::{CommitSeq, VId};
 
@@ -41,6 +41,7 @@ const PLAN_MAGIC: &[u8; 13] = b"FA-POST-PLAN\0";
 const CERTIFICATE_MAGIC: &[u8; 13] = b"FA-POST-CERT\0";
 const SCHEMA_MAJOR: u16 = 1;
 const SCHEMA_MINOR: u16 = 0;
+const ALLOCATION_DRIVER_INTENT_MINOR: u16 = 1;
 const MAX_INTENT_BYTES: usize = MAX_ENTRY_BYTES + 32;
 const MAX_CERTIFICATE_BYTES: usize = 1024;
 
@@ -119,6 +120,7 @@ fn version(reader: &mut Reader<'_>) -> Result<(), IntentError> {
 enum PostIntentKind {
     PostEntry,
     RuleDerived,
+    AllocationWithDriver,
 }
 
 impl PostIntentKind {
@@ -126,6 +128,7 @@ impl PostIntentKind {
         match self {
             Self::PostEntry => 0,
             Self::RuleDerived => 1,
+            Self::AllocationWithDriver => 2,
         }
     }
 
@@ -133,11 +136,12 @@ impl PostIntentKind {
         match self {
             Self::PostEntry => b"fa:intent:post-entry:v1",
             Self::RuleDerived => b"fa:intent:rule-derived:v1",
+            Self::AllocationWithDriver => b"fa:intent:allocation-with-driver:v1",
         }
     }
 }
 
-/// The exact sealed request for PostEntry or a single rule derivation. The
+/// The exact sealed request for a single native post. The
 /// envelope has no caller-supplied plan reference. Private construction keeps
 /// each wire verb bound to its own origin and the canonical Entry checks.
 /// Decoding confers no authority or proof that the named rule reproduces the
@@ -182,6 +186,31 @@ impl PostIntent {
         })
     }
 
+    /// Request a single allocation with its canonical driver Workpaper as
+    /// part of the rehearsed effects. The kernel must derive the exact driver
+    /// from the allocation and admit it under the original caller's authority.
+    pub fn allocation_with_driver(
+        proposal: EntryPayload,
+        approvals: Vec<ApprovalRef>,
+    ) -> Result<Self, IntentError> {
+        if proposal.class != EntryClass::ALLOCATION
+            || !matches!(proposal.origin, EntryOrigin::Intent { .. })
+        {
+            return Err(IntentError::Invalid(
+                "staging a driver requires an Intent-origin Allocation",
+            ));
+        }
+        Ok(Self {
+            kind: PostIntentKind::AllocationWithDriver,
+            entry: proposal.seal(approvals, None)?,
+        })
+    }
+
+    #[must_use]
+    pub fn stages_allocation_driver(&self) -> bool {
+        self.kind == PostIntentKind::AllocationWithDriver
+    }
+
     #[must_use]
     pub fn proposal(&self) -> &EntryPayload {
         &self.entry.proposal
@@ -199,7 +228,11 @@ impl PostIntent {
         let mut w = Writer::new();
         w.fixed(INTENT_MAGIC)
             .u16(SCHEMA_MAJOR)
-            .u16(SCHEMA_MINOR)
+            .u16(if self.stages_allocation_driver() {
+                ALLOCATION_DRIVER_INTENT_MINOR
+            } else {
+                SCHEMA_MINOR
+            })
             .u8(self.kind.verb())
             .bytes(&self.entry.encode()?);
         let bytes = w.finish()?;
@@ -213,10 +246,17 @@ impl PostIntent {
         if r.fixed::<10>("intent.magic")? != *INTENT_MAGIC {
             return Err(IntentError::Invalid("wrong intent magic"));
         }
-        version(&mut r)?;
-        let kind = match r.u8("intent.verb")? {
-            0 => PostIntentKind::PostEntry,
-            1 => PostIntentKind::RuleDerived,
+        if r.u16("intent.schema_major")? != SCHEMA_MAJOR {
+            return Err(IntentError::Invalid("unsupported intent schema version"));
+        }
+        let minor = r.u16("intent.schema_minor")?;
+        if !matches!(minor, SCHEMA_MINOR | ALLOCATION_DRIVER_INTENT_MINOR) {
+            return Err(IntentError::Invalid("unsupported intent schema version"));
+        }
+        let kind = match (minor, r.u8("intent.verb")?) {
+            (SCHEMA_MINOR, 0) => PostIntentKind::PostEntry,
+            (SCHEMA_MINOR, 1) => PostIntentKind::RuleDerived,
+            (ALLOCATION_DRIVER_INTENT_MINOR, 2) => PostIntentKind::AllocationWithDriver,
             _ => return Err(IntentError::Invalid("unsupported intent verb")),
         };
         let entry = Entry::decode(r.bytes(MAX_ENTRY_BYTES, "intent.entry")?)?;
@@ -229,6 +269,9 @@ impl PostIntent {
         match kind {
             PostIntentKind::PostEntry => Self::new(entry.proposal, entry.approvals),
             PostIntentKind::RuleDerived => Self::rule_derived(entry.proposal, entry.approvals),
+            PostIntentKind::AllocationWithDriver => {
+                Self::allocation_with_driver(entry.proposal, entry.approvals)
+            }
         }
     }
 
@@ -746,6 +789,11 @@ impl PostBatch {
         let mut keys = std::collections::BTreeSet::new();
         let mut versions = std::collections::BTreeSet::new();
         for member in &members {
+            if member.stages_allocation_driver() {
+                return Err(IntentError::Invalid(
+                    "only a single native plan stages an allocation driver",
+                ));
+            }
             let p = member.proposal();
             match kind {
                 BatchKind::PostEntry => {

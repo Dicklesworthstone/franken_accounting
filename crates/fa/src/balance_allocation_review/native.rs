@@ -82,6 +82,19 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         approvals: Vec<ApprovalRef>,
         capability: &Capability,
     ) -> Outcome<PostPlan> {
+        self.plan_balance_allocation_mode(cx, review, expected_digest, approvals, capability, false)
+            .await
+    }
+
+    pub(crate) async fn plan_balance_allocation_mode(
+        &mut self,
+        cx: &PurposeContexts,
+        review: &BalanceAllocationReview,
+        expected_digest: [u8; 32],
+        approvals: Vec<ApprovalRef>,
+        capability: &Capability,
+        stage_driver: bool,
+    ) -> Outcome<PostPlan> {
         cx.txn().checkpoint().map_err(BookError::Context)?;
         let inner_digest = match checked_review_digest(
             self.context().book_id,
@@ -94,7 +107,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Err(refusal) => return Ok(Err(refusal)),
         };
         let request = review.request();
-        self.plan_balance_allocation_review(
+        self.plan_balance_allocation_review_mode(
             cx,
             &request,
             review.source_digest(),
@@ -102,6 +115,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             inner_digest,
             approvals,
             capability,
+            stage_driver,
         )
         .await
     }

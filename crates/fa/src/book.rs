@@ -10446,6 +10446,26 @@ impl Book {
         )))
     }
 
+    /// Revalidate the selected balance and rehearse an intake for its exact
+    /// allocation Workpaper if it is absent. Publication takes the saved plan.
+    pub fn plan_balance_allocation_with_driver(
+        &mut self,
+        review: &crate::BalanceAllocationReview,
+        expected_digest: [u8; 32],
+        approvals: Vec<fa_model::ApprovalRef>,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<crate::PostPlan> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.plan_balance_allocation_mode(
+            &purposes,
+            review,
+            expected_digest,
+            approvals,
+            capability,
+            true,
+        )))
+    }
+
     /// Record an approval from a restored source-bound balance allocation review.
     pub fn approve_balance_allocation(
         &mut self,

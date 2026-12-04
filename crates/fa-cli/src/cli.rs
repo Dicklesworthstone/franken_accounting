@@ -2154,7 +2154,9 @@ fn access_record(
                     .positional
                     .get(1)
                     .is_some_and(|sub| matches!(sub.as_str(), "bank-coverage" | "fx-rates"))));
-    let plan_delivery = period_plan_only(verb, args) || post_plan_only(verb, args);
+    let plan_delivery = period_plan_only(verb, args)
+        || close_task_plan_only(verb, args)
+        || post_plan_only(verb, args);
     if !(read_only || ordinary_read || protected_read || reconciliation_read || plan_delivery) {
         return Ok(None);
     }
@@ -12230,7 +12232,7 @@ fn admit_allocation(book: &Book, who: VId, capability: &Capability) -> Result<()
 }
 
 /// A saved handoff must match its original authority and independent digest
-/// before restoring its driver can observe or publish a document.
+/// before the native plan can prepare its driver Workpaper.
 fn admit_allocation_restore(
     book: &Book,
     capability: &Capability,
@@ -12281,30 +12283,6 @@ fn with_driver_evidence(evidence: &mut Vec<fa_model::EvidenceRef>, driver: fa_mo
         evidence.push(driver);
         evidence.sort_unstable();
     }
-}
-
-/// The allocation basis is the entry's driver evidence. It is supplied under
-/// the caller's capability, so `post` authority on this book is checked
-/// before the document is observed or written, and its uploader and grade
-/// derive from the capability (HumanUpload, or AgentUpload for an Agent).
-fn ensure_allocation_driver_imported(
-    book: &mut Book,
-    posting: &AllocationPosting,
-    capability: &Capability,
-) -> Result<fa_model::EvidenceRef, Fail> {
-    let driver_ev = posting.driver_evidence(book.context().book_id)?;
-    if book.document_commitment(&driver_ev.document_oid)?.is_none() {
-        book.upload_document(
-            capability,
-            fa_journal::UploadRequest {
-                kind: fa_journal::allocation::ALLOCATION_DOCUMENT_KIND,
-                mime: "application/x-fa-allocation-basis".into(),
-                bytes: posting.basis_bytes()?,
-                asserted_grade: None,
-            },
-        )??;
-    }
-    Ok(driver_ev)
 }
 
 fn parse_rounding_law(name: &str) -> Result<fa_money::RoundingLaw, Fail> {
@@ -13138,8 +13116,7 @@ fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     })
                 })
                 .collect::<Result<Vec<_>, Fail>>()?;
-            ensure_allocation_driver_imported(&mut book, review.review().posting(), &capability)?;
-            book.plan_balance_allocation(&review, digest, approvals, &capability)??
+            book.plan_balance_allocation_with_driver(&review, digest, approvals, &capability)??
         } else {
             let review = AllocationReview::decode(&bytes).map_err(|e| {
                 usage(
@@ -13166,8 +13143,7 @@ fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     })
                 })
                 .collect::<Result<Vec<_>, Fail>>()?;
-            ensure_allocation_driver_imported(&mut book, review.posting(), &capability)?;
-            book.plan_allocation_review(&review, digest, approvals, &capability)??
+            book.plan_allocation_with_driver(&review, digest, approvals, &capability)??
         };
         if args.switch("--dry-run") {
             return emit_post_plan(out, &book, &ctx.files, args, &plan, &capability);
@@ -13265,11 +13241,7 @@ fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             target_cells: parsed.cells,
         };
         let prepared = book.prepare_balance_allocation(&bal_req, &capability)??;
-        let driver_ev = if review_mode {
-            prepared.posting().driver_evidence(book_ctx.book_id)?
-        } else {
-            ensure_allocation_driver_imported(&mut book, prepared.posting(), &capability)?
-        };
+        let driver_ev = prepared.posting().driver_evidence(book_ctx.book_id)?;
         let mut evidence = document::parse_evidence(&doc, args, &mut book)?;
         with_driver_evidence(&mut evidence, driver_ev);
         let template = EntryPayload {
@@ -13346,8 +13318,12 @@ fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 })
             })
             .collect::<Result<Vec<_>, Fail>>()?;
-        let plan =
-            book.plan_balance_allocation(&review, review_digest, approvals, &capability)??;
+        let plan = book.plan_balance_allocation_with_driver(
+            &review,
+            review_digest,
+            approvals,
+            &capability,
+        )??;
         if args.switch("--dry-run") {
             return emit_post_plan(out, &book, &ctx.files, args, &plan, &capability);
         }
@@ -13404,11 +13380,7 @@ fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 "check that the selected law and complete allocation basis cover the total",
             )
         })?;
-        let driver_ev = if review_mode {
-            posting.driver_evidence(book_ctx.book_id)?
-        } else {
-            ensure_allocation_driver_imported(&mut book, &posting, &capability)?
-        };
+        let driver_ev = posting.driver_evidence(book_ctx.book_id)?;
         let mut evidence = document::parse_evidence(&doc, args, &mut book)?;
         with_driver_evidence(&mut evidence, driver_ev);
         let template = EntryPayload {
@@ -13485,7 +13457,7 @@ fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             })
             .collect::<Result<Vec<_>, Fail>>()?;
         let plan =
-            book.plan_allocation_review(&review, review_digest, approvals, &capability)??;
+            book.plan_allocation_with_driver(&review, review_digest, approvals, &capability)??;
         if args.switch("--dry-run") {
             return emit_post_plan(out, &book, &ctx.files, args, &plan, &capability);
         }

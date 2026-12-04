@@ -168,6 +168,11 @@ impl AllocationReview {
     }
 
     fn validate(&self) -> Result<(), AllocationReviewError> {
+        if self.intent.stages_allocation_driver() {
+            return Err(AllocationReviewError::Invalid(
+                "a review describes the allocation before staging its driver",
+            ));
+        }
         if !self.intent.approvals().is_empty() {
             return Err(AllocationReviewError::Invalid(
                 "a review carries no approvals",
@@ -336,6 +341,26 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         approvals: Vec<ApprovalRef>,
         capability: &Capability,
     ) -> Outcome<PostPlan> {
+        self.plan_allocation_review_mode(
+            cx,
+            review,
+            expected_review_digest,
+            approvals,
+            capability,
+            false,
+        )
+        .await
+    }
+
+    pub(crate) async fn plan_allocation_review_mode(
+        &mut self,
+        cx: &PurposeContexts,
+        review: &AllocationReview,
+        expected_review_digest: [u8; 32],
+        approvals: Vec<ApprovalRef>,
+        capability: &Capability,
+        stage_driver: bool,
+    ) -> Outcome<PostPlan> {
         cx.txn().checkpoint().map_err(BookError::Context)?;
         let intent = match reviewed_intent(
             self.context().book_id,
@@ -343,6 +368,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             expected_review_digest,
             approvals,
             capability,
+            stage_driver,
         ) {
             Ok(intent) => intent,
             Err(refusal) => return Ok(Err(refusal)),
@@ -358,6 +384,7 @@ fn reviewed_intent(
     expected: [u8; 32],
     approvals: Vec<ApprovalRef>,
     capability: &Capability,
+    stage_driver: bool,
 ) -> Result<PostIntent, Refusal> {
     let explicit: Vec<_> = review
         .proposal()
@@ -377,7 +404,12 @@ fn reviewed_intent(
     )
     .map_err(|denial| fa_journal::policy::refusal(&denial))?;
     review.verify_for(&expected).map_err(refusal)?;
-    PostIntent::new(review.proposal().clone(), approvals).map_err(|error| refusal(error.into()))
+    let intent = if stage_driver {
+        PostIntent::allocation_with_driver(review.proposal().clone(), approvals)
+    } else {
+        PostIntent::new(review.proposal().clone(), approvals)
+    };
+    intent.map_err(|error| refusal(error.into()))
 }
 
 impl Book {
@@ -397,6 +429,30 @@ impl Book {
             expected_review_digest,
             approvals,
             capability,
+            false,
+        ) {
+            Ok(intent) => intent,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        self.plan(intent, capability)
+    }
+
+    /// Rehearse an allocation and stage its canonical Workpaper if absent.
+    /// Only committing the authenticated plan publishes the staged intake.
+    pub fn plan_allocation_with_driver(
+        &mut self,
+        review: &AllocationReview,
+        expected_review_digest: [u8; 32],
+        approvals: Vec<ApprovalRef>,
+        capability: &Capability,
+    ) -> Outcome<PostPlan> {
+        let intent = match reviewed_intent(
+            self.context().book_id,
+            review,
+            expected_review_digest,
+            approvals,
+            capability,
+            true,
         ) {
             Ok(intent) => intent,
             Err(refusal) => return Ok(Err(refusal)),

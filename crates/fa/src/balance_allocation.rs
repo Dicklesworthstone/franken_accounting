@@ -253,6 +253,31 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         approvals: Vec<ApprovalRef>,
         capability: &Capability,
     ) -> Outcome<PostPlan> {
+        self.plan_balance_allocation_review_mode(
+            cx,
+            request,
+            expected_source_digest,
+            review,
+            expected_review_digest,
+            approvals,
+            capability,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn plan_balance_allocation_review_mode(
+        &mut self,
+        cx: &PurposeContexts,
+        request: &BalanceAllocationRequest,
+        expected_source_digest: [u8; 32],
+        review: &AllocationReview,
+        expected_review_digest: [u8; 32],
+        approvals: Vec<ApprovalRef>,
+        capability: &Capability,
+        stage_driver: bool,
+    ) -> Outcome<PostPlan> {
         let explicit: Vec<_> = review
             .proposal()
             .legs
@@ -294,8 +319,15 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         {
             return Ok(Err(changed()));
         }
-        self.plan_allocation_review(cx, review, expected_review_digest, approvals, capability)
-            .await
+        self.plan_allocation_review_mode(
+            cx,
+            review,
+            expected_review_digest,
+            approvals,
+            capability,
+            stage_driver,
+        )
+        .await
     }
 
     // Read-only shared observation. Callers separately admit their actual

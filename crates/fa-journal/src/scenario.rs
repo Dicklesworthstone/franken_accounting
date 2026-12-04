@@ -201,7 +201,9 @@ fn decode_intent(bytes: &[u8]) -> Result<(PostIntent, Capability), KernelError> 
             .map_err(decode)?,
     )
     .map_err(intent_error)?;
-    if !matches!(&intent.proposal().origin, EntryOrigin::Intent { .. }) {
+    if intent.stages_allocation_driver()
+        || !matches!(&intent.proposal().origin, EntryOrigin::Intent { .. })
+    {
         return Err(KernelError::Corrupt(
             "scenario intent version 1 requires an Intent-origin PostEntry".into(),
         ));
@@ -1012,6 +1014,12 @@ fn check_plan<V: asupersync::fs::Vfs + Clone>(
 ) -> Outcome<Checked> {
     if let Err(r) = check_name(name) {
         return Ok(Err(r));
+    }
+    if intent.stages_allocation_driver() {
+        return Ok(Err(usage(
+            "a scenario cannot stage an allocation driver intake",
+            "cite an existing Workpaper in the ordinary scenario intent",
+        )));
     }
     if !matches!(&intent.proposal().origin, EntryOrigin::Intent { .. }) {
         return Ok(Err(usage(
