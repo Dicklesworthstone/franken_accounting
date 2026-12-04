@@ -1606,6 +1606,11 @@ fn revalidate_balance_sources<V: asupersync::fs::Vfs + Clone>(
     Ok(Ok(has_source))
 }
 
+enum IncomingSource<'a> {
+    Balance(&'a BalanceSource),
+    FxClose(&'a crate::revaluation::FxCloseDraftSource),
+}
+
 async fn preview_ordered<V: asupersync::fs::Vfs + Clone>(
     db: &mut Database<V>,
     ctx: &PurposeContexts,
@@ -1613,7 +1618,7 @@ async fn preview_ordered<V: asupersync::fs::Vfs + Clone>(
     view: &DraftView,
     candidates: &[(PostIntent, &Capability)],
     incoming_group: Option<AutomaticDraftGroup>,
-    incoming_source: Option<&BalanceSource>,
+    incoming_source: Option<IncomingSource<'_>>,
 ) -> Outcome<DraftPreview> {
     if correction::is_correction(view) {
         if !candidates.is_empty() {
@@ -1682,8 +1687,8 @@ async fn preview_ordered<V: asupersync::fs::Vfs + Clone>(
     if let Err(refusal) = crate::scratch::ensure_history(db, ctx).await? {
         return Ok(Err(refusal));
     }
-    let mut groups = batch::automatic_groups(db, book, view)?;
-    groups.extend(incoming_group);
+    let mut groups = batch::retained_groups(db, book, view)?;
+    groups.automatic.extend(incoming_group);
     let staged = match stage_draft_batch(
         db,
         ctx,
@@ -1691,7 +1696,7 @@ async fn preview_ordered<V: asupersync::fs::Vfs + Clone>(
         &capabilities,
         &batch,
         planning_admission(book, &view.body.name),
-        &groups,
+        &groups.automatic,
     )? {
         Err(refusal) => return Ok(Err(refusal)),
         Ok(BatchStage::Recorded(_)) => {
@@ -1704,19 +1709,47 @@ async fn preview_ordered<V: asupersync::fs::Vfs + Clone>(
     };
     let query = ctx.query();
     let at = staged.txn.basis();
-    if let Err(refusal) = revalidate_balance_sources(db, &query, book, at, view)? {
+    if let Err(refusal) =
+        groups.revalidate_sources(db, ctx, book, at, view, staged.prepared_entries())?
+    {
         staged.txn.abort();
         return Ok(Err(refusal));
     }
     if let Some(source) = incoming_source {
-        let [(intent, capability)] = candidates else {
-            return Err(KernelError::Corrupt(
-                "a balance source requires one draft candidate".into(),
-            ));
+        let checked = match source {
+            IncomingSource::Balance(source) => {
+                let [(intent, capability)] = candidates else {
+                    return Err(KernelError::Corrupt(
+                        "a balance source requires one draft candidate".into(),
+                    ));
+                };
+                validate_balance_source(
+                    db,
+                    &query,
+                    book,
+                    capability,
+                    at,
+                    intent.proposal(),
+                    source,
+                )?
+            }
+            IncomingSource::FxClose(source) => {
+                let Some((_, capability)) = candidates.first() else {
+                    return Err(KernelError::Corrupt(
+                        "an FX close source requires an incoming batch".into(),
+                    ));
+                };
+                source.revalidate(
+                    db,
+                    ctx,
+                    book,
+                    capability,
+                    at,
+                    staged.prepared_entries()[..view.intents.len()].iter(),
+                )?
+            }
         };
-        if let Err(refusal) =
-            validate_balance_source(db, &query, book, capability, at, intent.proposal(), source)?
-        {
+        if let Err(refusal) = checked {
             staged.txn.abort();
             return Ok(Err(refusal));
         }
@@ -2083,7 +2116,7 @@ async fn plan_into_draft_with_source<V: asupersync::fs::Vfs + Clone>(
         &view,
         &[(intent.clone(), &req.capability)],
         None,
-        balance_source.as_ref(),
+        balance_source.as_ref().map(IncomingSource::Balance),
     )
     .await?
     {

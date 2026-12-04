@@ -2,6 +2,7 @@
 //! batch, so neither publication nor replay can expose only some members.
 
 use super::*;
+use crate::revaluation::FxCloseDraftSource;
 
 const BATCH_VERSION: u16 = 4;
 // V5 is the dedicated correction-pair record. Automatic event selections
@@ -10,6 +11,8 @@ const AUTOMATIC_BATCH_VERSION: u16 = 6;
 // Wrap the original canonical single Plan without changing the reviewed
 // proposal, approvals or the encoding of earlier draft records.
 const BALANCE_PLAN_VERSION: u16 = 7;
+// V8 is a batch with the complete FX close inventory, including omissions.
+const FX_CLOSE_BATCH_VERSION: u16 = 8;
 
 pub(super) struct DecodedPlanRecord {
     pub(super) kind: Kind,
@@ -17,6 +20,7 @@ pub(super) struct DecodedPlanRecord {
     pub(super) members: Vec<DecodedIntent>,
     pub(super) automatic_event: Option<VId>,
     pub(super) balance_source: Option<crate::allocation::BalanceSource>,
+    pub(super) fx_close_source: Option<FxCloseDraftSource>,
 }
 
 pub(super) fn balance_plan_bytes(
@@ -54,11 +58,26 @@ fn automatic_batch_bytes(
     Ok(w.finish()?)
 }
 
+fn fx_close_batch_bytes(
+    key: &[u8],
+    source: &FxCloseDraftSource,
+    members: &[Vec<u8>],
+) -> Result<Vec<u8>, KernelError> {
+    let mut w = Writer::new();
+    w.u16(FX_CLOSE_BATCH_VERSION).bytes(key);
+    source.encode(&mut w);
+    w.list(members, |w, bytes| {
+        w.bytes(bytes);
+    });
+    Ok(w.finish()?)
+}
+
 /// V1--V3 retain their original single-intent interpretation. V4 contains a
 /// batch key and an ordered list of complete V3 intents, including the exact
 /// reviewed entries. V6 additionally retains the automatic event selection;
 /// decoding rechecks its original AutomaticRules profile. V7 retains the
-/// source witness alongside a complete V3 allocation. The outer record is
+/// source witness alongside a complete V3 allocation. V8 binds the complete
+/// selected FX inventory. The outer record is
 /// the publication/identity boundary for wrapped intents.
 pub(super) fn decode_plan_record(bytes: &[u8]) -> Result<DecodedPlanRecord, KernelError> {
     if bytes.len() > fa_model::limits::MAX_EXTENSION_BYTES {
@@ -102,10 +121,12 @@ pub(super) fn decode_plan_record(bytes: &[u8]) -> Result<DecodedPlanRecord, Kern
             members: vec![member],
             automatic_event: None,
             balance_source: Some(source),
+            fx_close_source: None,
         });
     }
     let automatic = bytes.get(..2) == Some(AUTOMATIC_BATCH_VERSION.to_le_bytes().as_slice());
-    if !automatic && bytes.get(..2) != Some(BATCH_VERSION.to_le_bytes().as_slice()) {
+    let fx_close = bytes.get(..2) == Some(FX_CLOSE_BATCH_VERSION.to_le_bytes().as_slice());
+    if !automatic && !fx_close && bytes.get(..2) != Some(BATCH_VERSION.to_le_bytes().as_slice()) {
         let member = decode_intent(bytes)?;
         if member.0.proposal().class == EntryClass::REPLACEMENT {
             return Err(KernelError::Corrupt(
@@ -121,6 +142,7 @@ pub(super) fn decode_plan_record(bytes: &[u8]) -> Result<DecodedPlanRecord, Kern
             members: vec![member],
             automatic_event: None,
             balance_source: None,
+            fx_close_source: None,
         });
     }
     let mut r = Reader::new(bytes);
@@ -134,6 +156,11 @@ pub(super) fn decode_plan_record(bytes: &[u8]) -> Result<DecodedPlanRecord, Kern
         .to_vec();
     let automatic_event = if automatic {
         Some(VId(r.u128("draft_batch.event").map_err(decode)?))
+    } else {
+        None
+    };
+    let fx_close_source = if fx_close {
+        Some(FxCloseDraftSource::decode(&mut r).map_err(decode)?)
     } else {
         None
     };
@@ -172,13 +199,17 @@ pub(super) fn decode_plan_record(bytes: &[u8]) -> Result<DecodedPlanRecord, Kern
         None => PostBatch::for_draft(key.clone(), intents),
     }
     .map_err(intent_error)?;
-    let canonical = match automatic_event {
-        Some(event) => automatic_batch_bytes(&key, event, &encoded)?,
-        None => batch_bytes(&key, &encoded)?,
+    let canonical = match (automatic_event, &fx_close_source) {
+        (Some(event), _) => automatic_batch_bytes(&key, event, &encoded)?,
+        (None, Some(source)) => fx_close_batch_bytes(&key, source, &encoded)?,
+        (None, None) => batch_bytes(&key, &encoded)?,
     };
     let first = &members[0].1;
     if members.iter().any(|member| &member.1 != first)
         || first.holder() != batch.principal()
+        || fx_close_source
+            .as_ref()
+            .is_some_and(|source| !source.binds_members(batch.members()))
         || canonical != bytes
     {
         return Err(KernelError::Corrupt(
@@ -191,6 +222,7 @@ pub(super) fn decode_plan_record(bytes: &[u8]) -> Result<DecodedPlanRecord, Kern
         members,
         automatic_event,
         balance_source: None,
+        fx_close_source,
     })
 }
 
@@ -308,15 +340,47 @@ fn retained_record<V: asupersync::fs::Vfs + Clone>(
     Ok(decoded)
 }
 
-/// Recover complete groups from their immutable Plan records, never from a
-/// heuristic over Rule origins. The flattened public DraftView remains the
-/// same API for older records and for ordinary source-dependent intents.
-pub(super) fn automatic_groups<V: asupersync::fs::Vfs + Clone>(
+#[derive(Default)]
+pub(super) struct RetainedGroups {
+    pub(super) automatic: Vec<AutomaticDraftGroup>,
+    fx_close: Vec<(std::ops::Range<usize>, FxCloseDraftSource)>,
+}
+
+impl RetainedGroups {
+    pub(super) fn revalidate_sources<V: asupersync::fs::Vfs + Clone>(
+        &self,
+        db: &Database<V>,
+        ctx: &PurposeContexts,
+        book: &BookContext,
+        at: CommitSeq,
+        view: &DraftView,
+        entries: &[Entry],
+    ) -> Outcome<bool> {
+        let balance = match revalidate_balance_sources(db, &ctx.query(), book, at, view)? {
+            Ok(balance) => balance,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        for (members, source) in &self.fx_close {
+            let capability = &view.intents[members.start].capability;
+            let companions = entries[..members.start]
+                .iter()
+                .chain(&entries[members.end..]);
+            if let Err(refusal) = source.revalidate(db, ctx, book, capability, at, companions)? {
+                return Ok(Err(refusal.at("member", members.start)));
+            }
+        }
+        Ok(Ok(balance || !self.fx_close.is_empty()))
+    }
+}
+
+/// Recover complete groups from their immutable Plan records. Keep the
+/// flattened public DraftView and the interpretation of older records.
+pub(super) fn retained_groups<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
     view: &DraftView,
-) -> Result<Vec<AutomaticDraftGroup>, KernelError> {
-    let mut groups = Vec::new();
+) -> Result<RetainedGroups, KernelError> {
+    let mut groups = RetainedGroups::default();
     let mut first = 0;
     while first < view.intents.len() {
         let planned = &view.intents[first];
@@ -349,11 +413,14 @@ pub(super) fn automatic_groups<V: asupersync::fs::Vfs + Clone>(
                 decoded.members.into_iter().map(|member| member.0).collect(),
             )
             .map_err(intent_error)?;
-            groups.push(AutomaticDraftGroup {
+            groups.automatic.push(AutomaticDraftGroup {
                 first,
                 batch,
                 capability: planned.capability.clone(),
             });
+        }
+        if let Some(source) = decoded.fx_close_source {
+            groups.fx_close.push((first..first + length, source));
         }
         first += length;
     }
@@ -503,6 +570,13 @@ async fn plan_batch<V: asupersync::fs::Vfs + Clone>(
         Ok(view) => view,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    let fx_close_source = match fx_close {
+        Some(selected) => match FxCloseDraftSource::from_review(selected, batch.members())? {
+            Ok(source) => Some(source),
+            Err(refusal) => return Ok(Err(refusal)),
+        },
+        None => None,
+    };
     let mut proposal = record_proposal(
         book,
         &view.body,
@@ -522,7 +596,12 @@ async fn plan_batch<V: asupersync::fs::Vfs + Clone>(
     if !retained.is_empty() {
         let recorded = retained_record(db, book, &view, retained[0])?;
         let mut same = retained.len() == batch.members().len()
-            && recorded.automatic_event == batch.automatic_event();
+            && recorded.automatic_event == batch.automatic_event()
+            // V4 records did not distinguish an FX close from an ordinary
+            // batch. Preserve their original posting-member retry identity.
+            && recorded.fx_close_source.as_ref().is_none_or(|recorded| {
+                fx_close_source.as_ref() == Some(recorded)
+            });
         for (old, new) in retained.iter().zip(batch.members()) {
             same &= same_member(book, old, new, &req.capability)?;
         }
@@ -564,27 +643,23 @@ async fn plan_batch<V: asupersync::fs::Vfs + Clone>(
             "promote this draft before planning another batch into a new draft",
         )));
     }
-    // Check the whole inventory only for a fresh append. The retained batch
-    // above is still the receipt for an exact retry after the book changes.
-    if let Some(selected) = fx_close
-        && let Err(refusal) = crate::revaluation::validate_close_draft_inventory(
-            db,
-            ctx,
-            book,
-            &req.capability,
-            selected,
-            batch.members(),
-        )?
-    {
-        return Ok(Err(refusal));
-    }
     let candidates: Vec<_> = batch
         .members()
         .iter()
         .map(|intent| (intent.clone(), &req.capability))
         .collect();
     let group = AutomaticDraftGroup::incoming(view.intents.len(), &batch, &req.capability);
-    let preview = match preview_ordered(db, ctx, book, &view, &candidates, group, None).await? {
+    let preview = match preview_ordered(
+        db,
+        ctx,
+        book,
+        &view,
+        &candidates,
+        group,
+        fx_close_source.as_ref().map(IncomingSource::FxClose),
+    )
+    .await?
+    {
         Ok(preview) => preview,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -599,9 +674,10 @@ async fn plan_batch<V: asupersync::fs::Vfs + Clone>(
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let extension = match batch.automatic_event() {
-        Some(event) => automatic_batch_bytes(batch.idempotency_key(), event, &encoded)?,
-        None => batch_bytes(batch.idempotency_key(), &encoded)?,
+    let extension = match (batch.automatic_event(), &fx_close_source) {
+        (Some(event), _) => automatic_batch_bytes(batch.idempotency_key(), event, &encoded)?,
+        (None, Some(source)) => fx_close_batch_bytes(batch.idempotency_key(), source, &encoded)?,
+        (None, None) => batch_bytes(batch.idempotency_key(), &encoded)?,
     };
     if extension.len() > fa_model::limits::MAX_EXTENSION_BYTES {
         return Ok(Err(usage(
@@ -630,6 +706,12 @@ async fn plan_batch<V: asupersync::fs::Vfs + Clone>(
         return Ok(Err(refusal));
     }
     if let Err(refusal) = witness_membership(&txn, db, book, &view)? {
+        txn.abort();
+        return Ok(Err(refusal));
+    }
+    if fx_close_source.is_some()
+        && let Err(refusal) = crate::post::check_aggregate_basis(preview.snapshot_seq, txn.basis())
+    {
         txn.abort();
         return Ok(Err(refusal));
     }

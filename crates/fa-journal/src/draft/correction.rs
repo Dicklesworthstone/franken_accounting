@@ -96,6 +96,7 @@ pub(super) fn decode_record(bytes: &[u8]) -> Result<batch::DecodedPlanRecord, Ke
         members,
         automatic_event: None,
         balance_source: None,
+        fx_close_source: None,
     })
 }
 
@@ -239,15 +240,29 @@ pub(super) fn stage<V: asupersync::fs::Vfs + Clone>(
     view: &DraftView,
 ) -> Outcome<StagedDraft> {
     if !is_correction(view) {
-        let groups = batch::automatic_groups(db, book, view)?;
-        return match stage_draft_batch(db, ctx, book, capabilities, batch, admission, &groups)? {
+        let groups = batch::retained_groups(db, book, view)?;
+        return match stage_draft_batch(
+            db,
+            ctx,
+            book,
+            capabilities,
+            batch,
+            admission,
+            &groups.automatic,
+        )? {
             Err(refusal) => Ok(Err(refusal)),
             Ok(BatchStage::Recorded(_)) => Err(KernelError::Corrupt(
                 "an open draft already has its promotion outcome".into(),
             )),
             Ok(BatchStage::Staged(mut staged)) => {
-                match revalidate_balance_sources(db, &ctx.query(), book, staged.txn.basis(), view)?
-                {
+                match groups.revalidate_sources(
+                    db,
+                    ctx,
+                    book,
+                    staged.txn.basis(),
+                    view,
+                    staged.prepared_entries(),
+                )? {
                     Ok(true) => staged.require_aggregate_basis(),
                     Ok(false) => {}
                     Err(refusal) => {

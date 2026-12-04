@@ -22,9 +22,9 @@ use asupersync::fs::Vfs;
 use fa_model::entry::{EXTENSIONS_MINOR, FX_REVALUATION_EXTENSION};
 use fa_model::symbols::{label, property};
 use fa_model::{
-    AccountType, BaseTotals, Entry, EntryClass, EntryOrigin, EntryPayload, EvidenceRef,
-    FxRevaluationBasis, Id128, LEGAL_ENTITY_DIMENSION, LegPayload, Oid, Writer, entity_value_vid,
-    period_vid,
+    AccountType, BaseTotals, DecodeError, Entry, EntryClass, EntryOrigin, EntryPayload,
+    EvidenceRef, FxRevaluationBasis, Id128, LEGAL_ENTITY_DIMENSION, LegPayload, Oid, Reader,
+    Writer, domain_digest, entity_value_vid, period_vid,
 };
 use fa_money::rate::{ArithmeticBudget, BudgetLimits};
 use fa_money::{Amount, Side, UnitId, UnitKind};
@@ -431,74 +431,238 @@ pub fn prepare_fx_revaluation_at<V: Vfs + Clone>(
     })
 }
 
-/// Recheck the selected scopes that the batch cannot validate as postings.
-/// A no-op still represents a reviewed source and cannot silently go stale.
-pub(crate) fn validate_close_draft_inventory<V: Vfs + Clone>(
-    db: &Database<V>,
-    cx: &PurposeContexts,
-    book: &BookContext,
-    capability: &Capability,
-    selected: &[PreparedFxRevaluation],
-    members: &[fa_intents::PostIntent],
-) -> Outcome<()> {
-    let Some(first) = selected.first() else {
-        return Ok(Err(invalid("the reviewed FX closing inventory is empty")));
-    };
-    let adjustments = selected.iter().filter(|item| !item.is_noop());
-    if selected.iter().any(|item| {
-        item.known_at() != first.known_at() || item.request().period != first.request().period
-    }) || members.len() != adjustments.clone().count()
-        || !members.iter().zip(adjustments).all(|(member, item)| {
-            matches!(admit(member.proposal()), Ok(Some(basis)) if &basis == item.basis())
-        })
-    {
-        return Ok(Err(invalid("the draft batch must contain every adjustment from one reviewed FX inventory in its original order")));
+/// A complete ordered FX review, including scopes with no posting. The
+/// ordinary reviewed members already retain their full native bases.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FxCloseDraftSource {
+    period: String,
+    observed_at: CommitSeq,
+    closing_date: DateDay,
+    base_unit: UnitId,
+    scopes: Vec<FxCloseDraftScope>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FxCloseDraftScope {
+    scope: FxCloseScope,
+    native_unit: UnitId,
+    omitted: Option<FxCloseOmission>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FxCloseOmission {
+    rate_document: Oid,
+    item_allocation: bool,
+    basis_digest: [u8; 32],
+}
+
+fn close_omission_digest(basis: &FxRevaluationBasis) -> Result<[u8; 32], KernelError> {
+    Ok(domain_digest(
+        b"fa:fx-close-omission:v1",
+        &[&basis.canonical_bytes()?],
+    ))
+}
+
+impl FxCloseDraftSource {
+    pub(crate) fn from_review(
+        selected: &[PreparedFxRevaluation],
+        members: &[fa_intents::PostIntent],
+    ) -> Outcome<Self> {
+        let Some(first) = selected.first() else {
+            return Ok(Err(invalid("the reviewed FX closing inventory is empty")));
+        };
+        let omitted_or_adjusted = selected.iter().map(|item| {
+            let request = item.request();
+            let omitted = if item.is_noop() {
+                Some(FxCloseOmission {
+                    rate_document: request.rate_document,
+                    item_allocation: request.item_allocation,
+                    basis_digest: close_omission_digest(item.basis())?,
+                })
+            } else {
+                None
+            };
+            Ok(FxCloseDraftScope {
+                scope: FxCloseScope {
+                    source_account: request.source_account,
+                    entity: request.entity,
+                },
+                native_unit: item.native_unit(),
+                omitted,
+            })
+        });
+        let source = Self {
+            period: first.request().period.clone(),
+            observed_at: first.known_at(),
+            closing_date: first.closing_date(),
+            base_unit: first.base_unit(),
+            scopes: omitted_or_adjusted.collect::<Result<_, KernelError>>()?,
+        };
+        let mut adjustments = selected.iter().filter(|item| !item.is_noop());
+        if selected.iter().any(|item| {
+            item.known_at() != source.observed_at
+                || item.request().period != source.period
+                || item.closing_date() != source.closing_date
+                || item.base_unit() != source.base_unit
+        }) || !members.iter().all(|member| {
+            adjustments.next().is_some_and(|item| {
+                matches!(admit(member.proposal()), Ok(Some(basis)) if &basis == item.basis())
+            })
+        }) || adjustments.next().is_some()
+            || !source.binds_members(members)
+        {
+            return Ok(Err(invalid(
+                "the draft batch must contain every adjustment from one ordered reviewed FX inventory",
+            )));
+        }
+        Ok(Ok(source))
     }
-    let at = db.frontier()?;
-    let inventory =
-        match fx_close_inventory_at(db, cx, book, capability, &first.request().period, at)? {
+
+    pub(crate) fn binds_members(&self, members: &[fa_intents::PostIntent]) -> bool {
+        if self.period.is_empty()
+            || self.observed_at.0 == 0
+            || self
+                .scopes
+                .windows(2)
+                .any(|pair| pair[0].scope >= pair[1].scope)
+        {
+            return false;
+        }
+        let mut adjusted = self.scopes.iter().filter(|scope| scope.omitted.is_none());
+        members.iter().all(|member| {
+            adjusted.next().is_some_and(|expected| {
+                matches!(admit(member.proposal()), Ok(Some(basis))
+                    if basis.period == self.period
+                        && basis.observed_at == self.observed_at
+                        && basis.closing_date == self.closing_date
+                        && basis.source_account == expected.scope.source_account
+                        && basis.entity == expected.scope.entity)
+            })
+        }) && adjusted.next().is_none()
+    }
+
+    pub(crate) fn encode(&self, w: &mut Writer) {
+        w.str(&self.period)
+            .u64(self.observed_at.0)
+            .i32(self.closing_date.0)
+            .u32(self.base_unit.0)
+            .list(&self.scopes, |w, row| {
+                w.u128(row.scope.source_account.0)
+                    .opt(row.scope.entity.as_ref(), |w, entity| {
+                        w.u128(entity.0);
+                    })
+                    .u32(row.native_unit.0)
+                    .opt(row.omitted.as_ref(), |w, omitted| {
+                        w.fixed(&omitted.rate_document.0)
+                            .bool(omitted.item_allocation)
+                            .fixed(&omitted.basis_digest);
+                    });
+            });
+    }
+
+    pub(crate) fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        // Account, optional-entity tag, unit, and omission tag are mandatory.
+        const MAX_SCOPES: usize = fa_model::limits::MAX_EXTENSION_BYTES / (16 + 1 + 4 + 1);
+        Ok(Self {
+            period: r.str(64, "fx_close.period")?.to_string(),
+            observed_at: CommitSeq(r.u64("fx_close.observed_at")?),
+            closing_date: DateDay(r.i32("fx_close.closing_date")?),
+            base_unit: UnitId(r.u32("fx_close.base_unit")?),
+            scopes: r.list(MAX_SCOPES, "fx_close.scopes", |r| {
+                Ok(FxCloseDraftScope {
+                    scope: FxCloseScope {
+                        source_account: VId(r.u128("fx_close.account")?),
+                        entity: r
+                            .opt("fx_close.entity", |r| Ok(VId(r.u128("fx_close.entity")?)))?,
+                    },
+                    native_unit: UnitId(r.u32("fx_close.native_unit")?),
+                    omitted: r.opt("fx_close.omission", |r| {
+                        Ok(FxCloseOmission {
+                            rate_document: Oid(r.fixed("fx_close.rate_document")?),
+                            item_allocation: r.bool("fx_close.item_allocation")?,
+                            basis_digest: r.fixed("fx_close.basis_digest")?,
+                        })
+                    })?,
+                })
+            })?,
+        })
+    }
+
+    /// Recheck the complete selection at the posting transaction's basis.
+    /// Posted members independently reproduce their native monetary effects.
+    pub(crate) fn revalidate<'a, V: Vfs + Clone>(
+        &self,
+        db: &Database<V>,
+        cx: &PurposeContexts,
+        book: &BookContext,
+        capability: &Capability,
+        at: CommitSeq,
+        companions: impl Iterator<Item = &'a Entry>,
+    ) -> Outcome<()> {
+        let inventory = match fx_close_inventory_at(db, cx, book, capability, &self.period, at)? {
             Ok(inventory) => inventory,
             Err(refusal) => return Ok(Err(refusal)),
         };
-    let reviewed = selected.iter().map(|item| {
-        let request = item.request();
-        (
-            FxCloseScope {
-                source_account: request.source_account,
-                entity: request.entity,
-            },
-            item.native_unit(),
-        )
-    });
-    if inventory.closing_date != first.closing_date()
-        || inventory.base_unit != first.base_unit()
-        || !inventory.scopes.into_iter().eq(reviewed)
-    {
-        return Ok(Err(changed(
-            "the FX closing inventory changed since the selected review",
-        )));
-    }
+        if inventory.closing_date != self.closing_date
+            || inventory.base_unit != self.base_unit
+            || !inventory
+                .scopes
+                .into_iter()
+                .eq(self.scopes.iter().map(|row| (row.scope, row.native_unit)))
+        {
+            return Ok(Err(changed(
+                "the FX closing inventory changed since the selected review",
+            )));
+        }
 
-    cx.query().with_restriction(|| {
+        cx.query().with_restriction(|| {
+        // A sibling effect in the same atomic batch is absent from the
+        // committed basis. It cannot introduce an unreviewed routed exposure.
+        let prospective: BTreeSet<_> = companions
+            .filter(|entry| entry.proposal.effective_date <= self.closing_date)
+            .flat_map(|entry| &entry.proposal.legs)
+            .map(|leg| leg.account_ref)
+            .collect();
+        if !prospective.is_empty()
+            && fx_revaluation_routes_at(db, book, self.closing_date, at)?.is_some_and(|routes| {
+                routes.routes.iter().any(|(source, route)| {
+                    prospective.contains(source) || prospective.contains(&route.valuation_account)
+                })
+            })
+        {
+            return Ok(Err(changed(
+                "another draft member changes a routed FX source in the reviewed closing period",
+            )));
+        }
         let current = asupersync::Cx::current().ok_or_else(|| {
             KernelError::Corrupt("FX close validation requires the installed caller context".into())
         })?;
         let arithmetic = current.restrict::<asupersync::cx::cap::None>();
         let mut budget =
             ArithmeticBudget::new(&arithmetic, BudgetLimits::uniform(1_000_000, 0), 4096);
-        for old in selected.iter().filter(|item| item.is_noop()) {
-            let now = match observe_verified(db, cx, book, old.request(), at, &mut budget)? {
+        for row in &self.scopes {
+            let Some(old) = &row.omitted else { continue };
+            let request = FxRevaluationRequest {
+                period: self.period.clone(),
+                source_account: row.scope.source_account,
+                rate_document: old.rate_document,
+                entity: row.scope.entity,
+                item_allocation: old.item_allocation,
+            };
+            let mut now = match observe_verified(db, cx, book, &request, at, &mut budget)? {
                 Ok(now) => now,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-            if !now.is_noop() || !now.reproduces_basis(old.basis()) {
+            now.basis.observed_at = self.observed_at;
+            if !now.is_noop() || close_omission_digest(&now.basis)? != old.basis_digest {
                 return Ok(Err(changed(
                     "an omitted FX scope no longer reproduces its zero adjustment and source basis",
                 )));
             }
         }
         Ok(Ok(()))
-    })
+        })
+    }
 }
 
 fn selected_period<V: Vfs + Clone>(

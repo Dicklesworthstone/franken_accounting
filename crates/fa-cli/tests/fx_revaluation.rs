@@ -1410,36 +1410,23 @@ fn entity_revaluations_share_one_account_batch_and_replay_offline() {
     }
 }
 
-#[test]
-fn mixed_fx_close_inventory_rechecks_omitted_and_new_scopes_before_staging() {
-    let f = Fixture::with_entities(&["A:Alpha", "B:Beta", "C:Gamma"]);
-    f.post_source_for("mixed-a", false, "100.00", Some("A"));
-    f.post_source_for("mixed-b", false, "100.00", Some("B"));
-    let adjustment_rate = f.closing_rate(12);
-    let noop_rate = f.closing_rate(11);
-    for draft in ["original-fx", "refresh-fx", "expanded-fx"] {
-        agent_ok(&f, &["draft", "new", draft]);
-    }
+fn closing_bindings<const N: usize>(
+    f: &Fixture,
+    at: &str,
+    selections: [(&str, &Json); N],
+) -> [String; N] {
     let book_id = {
         let keys = BookKeys::load(&f.book.join("book.keys")).unwrap();
         let book = Book::open_dir(&f.book, keys, Entropy::production()).unwrap();
         book.context().book_id
     };
-    let at = head(&f.book).to_string();
     let inventory = ok(
         &f.book,
-        &[
-            "close",
-            "fx-rates",
-            "--period",
-            PERIOD,
-            "--as-known-at",
-            &at,
-        ],
+        &["close", "fx-rates", "--period", PERIOD, "--as-known-at", at],
     );
     let scopes = rows(data(&inventory), "scopes");
-    assert_eq!(scopes.len(), 2);
-    let bindings = [("A", &adjustment_rate), ("B", &noop_rate)].map(|(entity, rate)| {
+    assert_eq!(scopes.len(), N);
+    selections.map(|(entity, rate)| {
         let vid = fa_model::entity_value_vid(book_id, entity);
         let scope = scopes
             .iter()
@@ -1451,29 +1438,41 @@ fn mixed_fx_close_inventory_rechecks_omitted_and_new_scopes_before_staging() {
             vid.0,
             text(data(rate), "oid")
         )
-    });
-    let stage = |at: &str, draft: &str| {
-        fx_agent(
-            &f,
-            &["read", "post"],
-            &[
-                "close",
-                "stage-fx",
-                "--period",
-                PERIOD,
-                "--as-known-at",
-                at,
-                "--key",
-                "mixed-fx-close",
-                "--draft",
-                draft,
-                "--rate-binding",
-                &bindings[0],
-                "--rate-binding",
-                &bindings[1],
-            ],
-        )
-    };
+    })
+}
+
+fn stage_closing_bindings(f: &Fixture, at: &str, draft: &str, bindings: &[String]) -> (u8, Json) {
+    let mut args = vec![
+        "close",
+        "stage-fx",
+        "--period",
+        PERIOD,
+        "--as-known-at",
+        at,
+        "--key",
+        "mixed-fx-close",
+        "--draft",
+        draft,
+    ];
+    for binding in bindings {
+        args.extend(["--rate-binding", binding.as_str()]);
+    }
+    fx_agent(f, &["read", "post"], &args)
+}
+
+#[test]
+fn mixed_fx_close_inventory_rechecks_omitted_and_new_scopes_before_staging() {
+    let f = Fixture::with_entities(&["A:Alpha", "B:Beta", "C:Gamma"]);
+    f.post_source_for("mixed-a", false, "100.00", Some("A"));
+    f.post_source_for("mixed-b", false, "100.00", Some("B"));
+    let adjustment_rate = f.closing_rate(12);
+    let noop_rate = f.closing_rate(11);
+    for draft in ["original-fx", "refresh-fx", "expanded-fx"] {
+        agent_ok(&f, &["draft", "new", draft]);
+    }
+    let at = head(&f.book).to_string();
+    let bindings = closing_bindings(&f, &at, [("A", &adjustment_rate), ("B", &noop_rate)]);
+    let stage = |at: &str, draft: &str| stage_closing_bindings(&f, at, draft, &bindings);
     let (status, original) = stage(&at, "original-fx");
     assert_eq!(status, 0, "{}", original.render());
     assert_eq!(text(&original, "event"), "draft_planned");
@@ -1513,6 +1512,128 @@ fn mixed_fx_close_inventory_rechecks_omitted_and_new_scopes_before_staging() {
     let draft = ok(&f.book, &["draft", "show", "expanded-fx"]);
     assert!(rows(data(&draft), "intents").is_empty());
     assert_eq!(head(&f.book), expanded);
+}
+
+#[test]
+fn retained_fx_close_inventory_is_rechecked_at_rehearsal_and_promotion() {
+    for new_scope in [false, true] {
+        const DRAFT: &str = "retained-fx-close";
+        let f = Fixture::with_entities(&["A:Alpha", "B:Beta", "C:Gamma"]);
+        f.post_source_for("retained-a", false, "100.00", Some("A"));
+        f.post_source_for("retained-b", false, "100.00", Some("B"));
+        let adjustment = f.closing_rate(12);
+        let zero = f.closing_rate(11);
+        let other_zero = f.rate("other-zero", "period_close", "2026-01-31", 11, "HalfEven");
+        agent_ok(&f, &["draft", "new", DRAFT]);
+        let at = head(&f.book).to_string();
+        let selections = [("A", &adjustment), ("B", &zero)];
+        let bindings = closing_bindings(&f, &at, selections);
+        let stage = |bindings: &[String]| stage_closing_bindings(&f, &at, DRAFT, bindings);
+        let (status, initial) = stage(&bindings);
+        assert_eq!(status, 0, "{}", initial.render());
+
+        let branch = format!("draft:{DRAFT}");
+        let rehearse = ["tb", "--period", PERIOD, "--branch", &branch];
+        let promote = ["draft", "promote", DRAFT, "--as", "fx-controller", "--yes"];
+        let before = head(&f.book);
+        let rehearsal = ok(&f.book, &rehearse);
+        let trunk = ok(&f.book, &["tb", "--period", PERIOD]);
+        assert_ne!(rows(data(&rehearsal), "rows"), rows(data(&trunk), "rows"));
+        assert_eq!(head(&f.book), before);
+
+        if new_scope {
+            let rate = f.rate("draft-payable", "spot_close", "2026-01-05", 11, "HalfEven");
+            let oid = text(data(&rate), "oid");
+            let companion = format!(
+                r#"{{"effective_date":"2026-01-05","idempotency_key":"draft-payable","legs":[{{"side":"debit","account":"6000","amount":"25.00 EUR","entity":"C"}},{{"side":"credit","account":"2200","amount":"25.00 EUR","entity":"C"}}],"fx":{{"law":"SpotClose","rates":["D:{oid}"]}}}}"#
+            );
+            let after_rate = head(&f.book);
+            let (status, refused) = fx_agent_with_input(
+                &f,
+                &["read", "post"],
+                &[
+                    "post",
+                    "--intent",
+                    "-",
+                    "--draft",
+                    DRAFT,
+                    "--evidence",
+                    &f.evidence,
+                ],
+                Some(&companion),
+            );
+            assert_eq!(status, 6, "{}", refused.render());
+            assert_eq!(text(data(&refused), "refusal_id"), code::PLAN_INVALIDATED);
+            assert!(
+                refused
+                    .render()
+                    .contains("another draft member changes a routed FX source")
+            );
+            assert_eq!(head(&f.book), after_rate);
+        }
+
+        let (key, entity, detail) = if new_scope {
+            ("retained-c", "C", "FX closing inventory changed")
+        } else {
+            ("changed-retained-b", "B", "omitted FX scope")
+        };
+        f.post_source_for(key, false, "50.00", Some(entity));
+        let changed = head(&f.book);
+        for command in [&rehearse[..], &promote[..]] {
+            let (status, refused) = run(&f.book, command, None);
+            assert_eq!(status, 6, "{command:?}: {}", refused.render());
+            assert_eq!(text(data(&refused), "refusal_id"), code::PLAN_INVALIDATED);
+            assert!(refused.render().contains(detail));
+            assert_eq!(head(&f.book), changed);
+        }
+        let (status, retry) = stage(&bindings);
+        assert_eq!(status, 0, "{}", retry.render());
+        assert_eq!(
+            text(data(&retry), "control_entry"),
+            text(data(&initial), "control_entry")
+        );
+        assert_eq!(
+            data(&retry).get("already_recorded"),
+            Some(&Json::Bool(true))
+        );
+        let different = closing_bindings(&f, &at, [("A", &adjustment), ("B", &other_zero)]);
+        let (status, refused) = stage(&different);
+        assert_eq!(status, 6, "{}", refused.render());
+        assert_eq!(head(&f.book), changed);
+        let draft = ok(&f.book, &["draft", "show", DRAFT]);
+        assert_eq!(text(data(&draft).get("draft").unwrap(), "state"), "open");
+        assert_eq!(rows(data(&draft), "intents").len(), 1);
+
+        let fresh_draft = "fresh-retained-close";
+        agent_ok(&f, &["draft", "new", fresh_draft]);
+        let now = head(&f.book).to_string();
+        let fresh = if new_scope {
+            closing_bindings(&f, &now, [selections[0], selections[1], ("C", &zero)]).to_vec()
+        } else {
+            closing_bindings(&f, &now, selections).to_vec()
+        };
+        let (status, fresh_plan) = stage_closing_bindings(&f, &now, fresh_draft, &fresh);
+        assert_eq!(status, 0, "{}", fresh_plan.render());
+        let promote = [
+            "draft",
+            "promote",
+            fresh_draft,
+            "--as",
+            "fx-controller",
+            "--yes",
+        ];
+        let posted = ok(&f.book, &promote);
+        assert_eq!(text(&posted, "event"), "draft_promoted");
+        assert_eq!(rows(data(&posted), "entries").len(), 1);
+        f.post_source_for("after-fx-promotion", false, "25.00", Some("B"));
+        let after = head(&f.book);
+        let retry = ok(&f.book, &promote);
+        assert_eq!(
+            rows(data(&retry), "entries"),
+            rows(data(&posted), "entries")
+        );
+        assert_eq!(head(&f.book), after);
+    }
 }
 
 #[test]
