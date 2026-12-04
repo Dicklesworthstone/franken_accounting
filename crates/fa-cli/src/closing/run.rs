@@ -792,18 +792,10 @@ pub(super) fn execute(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     } = close_run_arguments(args)?;
     let principal = ctx.principal(args);
     let capability = ctx.capability(args, &["read", "close", "approve"])?;
+    let mut decoded_apply_plan = None;
     let mut book = ctx.books.open_admitted(args, |book| {
-        admit_close_control(book, principal, &capability, false)
-    })?;
-    let description = args
-        .flag("--description")
-        .unwrap_or("execute reviewed close run");
-    let transition = match transition {
-        Some(CloseRunTransitionInput::Apply {
-            task,
-            path,
-            approvals,
-        }) => {
+        admit_close_control(book, principal, &capability, false)?;
+        if let Some(CloseRunTransitionInput::Apply { path, .. }) = &transition {
             let bytes = read_plan_bytes(&ctx.files, path, b"fa:period-plan", "close period task")?;
             let plan = fa_journal::TransitionPlan::decode(&bytes).map_err(|error| {
                 usage(
@@ -811,6 +803,19 @@ pub(super) fn execute(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "prepare the ready period task with close step --dry-run",
                 )
             })?;
+            decoded_apply_plan = Some(plan);
+        }
+        Ok(())
+    })?;
+    let description = args
+        .flag("--description")
+        .unwrap_or("execute reviewed close run");
+    let transition = match transition {
+        Some(CloseRunTransitionInput::Apply {
+            task, approvals, ..
+        }) => {
+            let plan = decoded_apply_plan
+                .ok_or_else(|| Fail::Internal("period plan missing after admission".into()))?;
             let digest = book.plan_digest(&plan)??;
             let approvals = approvals
                 .into_iter()

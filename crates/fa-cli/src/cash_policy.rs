@@ -94,6 +94,7 @@ fn define(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     // policy parsing/validation precedes committing an AccessEvent.
     let mut definition = None;
     let mut effective_from = None;
+    let mut key = None;
     let book = ctx.books.open_admitted(args, |book| {
         book.admit_cash_flow_policy(&cap, true)??;
         let path = args.require("--file", "a rule-policy JSON file, or - for inline source")?;
@@ -144,6 +145,7 @@ fn define(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         parsed.account_rules.sort_unstable();
         parsed.validate().map_err(|error| usage(error, DEFINE))?;
         effective_from = Some(date(args, "--from", DEFINE)?);
+        key = Some(args.require("--key", "a stable activation intent key")?);
         definition = Some(parsed);
         Ok(())
     })?;
@@ -153,13 +155,10 @@ fn define(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let effective_from = effective_from.ok_or_else(|| {
         Fail::Internal("cash-flow policy effective date missing after admission".into())
     })?;
-    let plan = book.plan_cash_flow_policy(
-        &cap,
-        definition,
-        effective_from,
-        args.require("--key", "a stable activation intent key")?
-            .as_bytes(),
-    )??;
+    let key = key.ok_or_else(|| {
+        Fail::Internal("cash-flow policy activation key missing after admission".into())
+    })?;
+    let plan = book.plan_cash_flow_policy(&cap, definition, effective_from, key.as_bytes())??;
     let digest = plan
         .proposal_digest()
         .map_err(|error| Fail::Internal(format!("cash-policy proposal: {error}")))?;
@@ -197,50 +196,55 @@ fn activate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ACTIVATE,
     )?;
     let cap = ctx.capability(args, &["rule_change"])?;
+    let mut parsed_activation = None;
     let mut book = ctx.books.open_admitted(args, |book| {
         book.admit_cash_flow_policy(&cap, false)??;
-        Ok(())
-    })?;
-    let path = match (args.flag("--plan"), args.flag("--file")) {
-        (Some(path), None) | (None, Some(path)) => path,
-        _ => {
+        let path = match (args.flag("--plan"), args.flag("--file")) {
+            (Some(path), None) | (None, Some(path)) => path,
+            _ => {
+                return Err(usage(
+                    "activation takes exactly one --plan (or inline --file -)",
+                    ACTIVATE,
+                ));
+            }
+        };
+        let bytes = crate::cli::read_plan_bytes(
+            &ctx.files,
+            path,
+            fa::cash_flow_policy_activation::CASH_FLOW_POLICY_PLAN_FORMAT,
+            "cash-flow policy activation",
+        )?;
+        let plan = CashFlowPolicyPlan::decode(&bytes)
+            .map_err(|error| usage(format!("invalid cash-flow policy review: {error}"), DEFINE))?;
+        let digest = plan
+            .proposal_digest()
+            .map_err(|error| Fail::Internal(format!("cash-policy proposal: {error}")))?;
+        let expected = parse_digest(
+            args.require("--digest", "the reviewed proposal digest")?,
+            "--digest",
+        )?;
+        if digest != expected {
             return Err(usage(
-                "activation takes exactly one --plan (or inline --file -)",
+                "cash-flow policy review does not match --digest",
                 ACTIVATE,
             ));
         }
-    };
-    let bytes = crate::cli::read_plan_bytes(
-        &ctx.files,
-        path,
-        fa::cash_flow_policy_activation::CASH_FLOW_POLICY_PLAN_FORMAT,
-        "cash-flow policy activation",
-    )?;
-    let plan = CashFlowPolicyPlan::decode(&bytes)
-        .map_err(|error| usage(format!("invalid cash-flow policy review: {error}"), DEFINE))?;
-    let digest = plan
-        .proposal_digest()
-        .map_err(|error| Fail::Internal(format!("cash-policy proposal: {error}")))?;
-    let expected = parse_digest(
-        args.require("--digest", "the reviewed proposal digest")?,
-        "--digest",
-    )?;
-    if digest != expected {
-        return Err(usage(
-            "cash-flow policy review does not match --digest",
-            ACTIVATE,
-        ));
-    }
-    let approvals = args
-        .flag_all("--approval")
-        .into_iter()
-        .map(|id| {
-            Ok(ApprovalRef {
-                approval_vid: parse_vid(id, "--approval")?,
-                approved_digest: digest,
+        let approvals = args
+            .flag_all("--approval")
+            .into_iter()
+            .map(|id| {
+                Ok(ApprovalRef {
+                    approval_vid: parse_vid(id, "--approval")?,
+                    approved_digest: digest,
+                })
             })
-        })
-        .collect::<Result<Vec<_>, Fail>>()?;
+            .collect::<Result<Vec<_>, Fail>>()?;
+        parsed_activation = Some((plan, approvals));
+        Ok(())
+    })?;
+    let (plan, approvals) = parsed_activation.ok_or_else(|| {
+        Fail::Internal("cash-flow policy activation plan missing after admission".into())
+    })?;
     let activated = book.activate_cash_flow_policy(&cap, plan, approvals)??;
     ctx.out.at_book(&book)?;
     let mut fields = activation_fields(&activated);

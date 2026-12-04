@@ -256,33 +256,38 @@ fn party_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let who = ctx.principal(args);
     let capability = ctx.capability(args, &["schema_change"])?;
+    let mut parsed_party = None;
     let mut book = ctx.books.open_admitted(args, |book| {
         book.admit_rea_change(who, &capability)??;
+        let doc = read_object(
+            &ctx.files,
+            args,
+            &["code", "kind", "name", "identifiers", "external_ids"],
+            FIX,
+        )?;
+        let code = required(&doc, "code", FIX)?.to_string();
+        let kind = party_kind(required(&doc, "kind", FIX)?)?;
+        let name = required(&doc, "name", FIX)?.to_string();
+        let mut identifiers: BTreeMap<String, String> = BTreeMap::new();
+        match doc.get("identifiers") {
+            None | Some(Json::Null) => {}
+            Some(Json::Obj(fields)) => {
+                for (key, value) in fields {
+                    let Some(value) = value.as_str() else {
+                        return Err(usage(format!("identifier `{key}` must be a string"), FIX));
+                    };
+                    identifiers.insert(key.clone(), value.to_string());
+                }
+            }
+            Some(_) => return Err(usage("`identifiers` must be an object of strings", FIX)),
+        }
+        let ids = requested_ids(&doc)?;
+        let date = date_flag(args, DateDay(0))?;
+        parsed_party = Some((code, kind, name, identifiers, ids, date));
         Ok(())
     })?;
-    let doc = read_object(
-        &ctx.files,
-        args,
-        &["code", "kind", "name", "identifiers", "external_ids"],
-        FIX,
-    )?;
-    let code = required(&doc, "code", FIX)?.to_string();
-    let kind = party_kind(required(&doc, "kind", FIX)?)?;
-    let name = required(&doc, "name", FIX)?.to_string();
-    let mut identifiers: BTreeMap<String, String> = BTreeMap::new();
-    match doc.get("identifiers") {
-        None | Some(Json::Null) => {}
-        Some(Json::Obj(fields)) => {
-            for (key, value) in fields {
-                let Some(value) = value.as_str() else {
-                    return Err(usage(format!("identifier `{key}` must be a string"), FIX));
-                };
-                identifiers.insert(key.clone(), value.to_string());
-            }
-        }
-        Some(_) => return Err(usage("`identifiers` must be an object of strings", FIX)),
-    }
-    let ids = requested_ids(&doc)?;
+    let (code, kind, name, identifiers, ids, date) =
+        parsed_party.ok_or_else(|| Fail::Internal("party spec missing after admission".into()))?;
     let key = args
         .flag("--key")
         .map_or_else(|| format!("party:{code}"), str::to_string);
@@ -297,7 +302,6 @@ fn party_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         identifiers: sealed,
         external_ids: sealed_ids(&book, &ids)?,
     };
-    let date = date_flag(args, DateDay(0))?;
     let recorded = book.create_party(&spec, who, date, key.as_bytes(), &capability)??;
     emit_recorded(&ctx.out, &book, "party", &code, &recorded)
 }
@@ -309,37 +313,43 @@ fn instrument_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let who = ctx.principal(args);
     let capability = ctx.capability(args, &["schema_change"])?;
+    let mut parsed_instrument = None;
     let mut book = ctx.books.open_admitted(args, |book| {
         book.admit_rea_change(who, &capability)??;
+        let doc = read_object(
+            &ctx.files,
+            args,
+            &[
+                "code",
+                "name",
+                "kind",
+                "unit",
+                "held_at",
+                "mirrors",
+                "external_ids",
+            ],
+            FIX,
+        )?;
+        let code = required(&doc, "code", FIX)?.to_string();
+        let name = required(&doc, "name", FIX)?.to_string();
+        let kind = instrument_kind(required(&doc, "kind", FIX)?)?;
+        let unit_code = required(&doc, "unit", FIX)?;
+        let held_at = required(&doc, "held_at", FIX)?.to_string();
+        let mirrors = required(&doc, "mirrors", FIX)?.to_string();
+        let unit = book.context().units.lookup(unit_code).ok_or_else(|| {
+            usage(
+                format!("unknown unit `{unit_code}`"),
+                "unit: a registered unit code such as USD",
+            )
+        })?;
+        parsed_instrument = Some((doc, code, name, kind, unit, held_at, mirrors));
         Ok(())
     })?;
-    let doc = read_object(
-        &ctx.files,
-        args,
-        &[
-            "code",
-            "name",
-            "kind",
-            "unit",
-            "held_at",
-            "mirrors",
-            "external_ids",
-        ],
-        FIX,
-    )?;
-    let code = required(&doc, "code", FIX)?.to_string();
-    let name = required(&doc, "name", FIX)?.to_string();
-    let kind = instrument_kind(required(&doc, "kind", FIX)?)?;
-    let unit_code = required(&doc, "unit", FIX)?;
-    let held_at = required(&doc, "held_at", FIX)?;
-    let mirrors = required(&doc, "mirrors", FIX)?;
+    let (doc, code, name, kind, unit, held_at, mirrors) = parsed_instrument
+        .ok_or_else(|| Fail::Internal("instrument spec missing after admission".into()))?;
     let book_id = book.context().book_id;
-    let unit = book.context().units.lookup(unit_code).ok_or_else(|| {
-        usage(
-            format!("unknown unit `{unit_code}`"),
-            "unit: a registered unit code such as USD",
-        )
-    })?;
+    let held_at = held_at.as_str();
+    let mirrors = mirrors.as_str();
     if !book.accounts()?.iter().any(|a| a.code == mirrors) {
         return Err(usage(
             format!("no account `{mirrors}` in this book"),
@@ -377,53 +387,61 @@ fn instrument_profile(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let who = ctx.principal(args);
     let capability = ctx.capability(args, &["schema_change"])?;
+    let mut parsed_deposit = None;
     let mut book = ctx.books.open_admitted(args, |book| {
         book.admit_rea_change(who, &capability)??;
+        let doc = read_object(
+            &ctx.files,
+            args,
+            &[
+                "instrument",
+                "capacity",
+                "product",
+                "primary",
+                "interest_account",
+                "valid_from",
+                "participants",
+            ],
+            FIX,
+        )?;
+        let instrument = required(&doc, "instrument", FIX)?.to_string();
+        let capacity_code = required(&doc, "capacity", FIX)?;
+        let capacity = DepositCapacity::from_code(capacity_code).ok_or_else(|| {
+            let codes: Vec<&str> = DepositCapacity::ALL.iter().map(|c| c.code()).collect();
+            usage(
+                format!(
+                    "`capacity` `{capacity_code}` is not a Part 370 ownership right and capacity code"
+                ),
+                format!("capacity: {}", codes.join("|")),
+            )
+        })?;
+        let product_code = required(&doc, "product", FIX)?;
+        let product = DepositProduct::from_code(product_code).ok_or_else(|| {
+            let codes: Vec<&str> = DepositProduct::ALL.iter().map(|p| p.code()).collect();
+            usage(
+                format!("`product` `{product_code}` is not a deposit product category"),
+                format!("product: {}", codes.join("|")),
+            )
+        })?;
+        let primary = required(&doc, "primary", FIX)?.to_string();
+        let valid_from = optional_date(&doc, "valid_from", FIX)?
+            .ok_or_else(|| usage("`valid_from` is required (YYYY-MM-DD)", FIX))?;
+        let interest = match doc.get("interest_account") {
+            None | Some(Json::Null) => None,
+            Some(Json::Str(code)) if !code.is_empty() => Some(code.clone()),
+            Some(_) => {
+                return Err(usage("`interest_account` is an account code, or null", FIX));
+            }
+        };
+        if doc.get("participants").and_then(Json::as_arr).is_none() {
+            return Err(usage("`participants` is a list of objects", FIX));
+        }
+        parsed_deposit = Some((doc, instrument, capacity, product, primary, valid_from, interest));
         Ok(())
     })?;
-    let doc = read_object(
-        &ctx.files,
-        args,
-        &[
-            "instrument",
-            "capacity",
-            "product",
-            "primary",
-            "interest_account",
-            "valid_from",
-            "participants",
-        ],
-        FIX,
-    )?;
-    let instrument = required(&doc, "instrument", FIX)?.to_string();
-    let capacity_code = required(&doc, "capacity", FIX)?;
-    let capacity = DepositCapacity::from_code(capacity_code).ok_or_else(|| {
-        let codes: Vec<&str> = DepositCapacity::ALL.iter().map(|c| c.code()).collect();
-        usage(
-            format!(
-                "`capacity` `{capacity_code}` is not a Part 370 ownership right and capacity code"
-            ),
-            format!("capacity: {}", codes.join("|")),
-        )
-    })?;
-    let product_code = required(&doc, "product", FIX)?;
-    let product = DepositProduct::from_code(product_code).ok_or_else(|| {
-        let codes: Vec<&str> = DepositProduct::ALL.iter().map(|p| p.code()).collect();
-        usage(
-            format!("`product` `{product_code}` is not a deposit product category"),
-            format!("product: {}", codes.join("|")),
-        )
-    })?;
-    let primary = required(&doc, "primary", FIX)?;
-    let valid_from = optional_date(&doc, "valid_from", FIX)?
-        .ok_or_else(|| usage("`valid_from` is required (YYYY-MM-DD)", FIX))?;
-    let interest = match doc.get("interest_account") {
-        None | Some(Json::Null) => None,
-        Some(Json::Str(code)) if !code.is_empty() => Some(code.clone()),
-        Some(_) => {
-            return Err(usage("`interest_account` is an account code, or null", FIX));
-        }
-    };
+    let (doc, instrument, capacity, product, primary, valid_from, interest) = parsed_deposit
+        .ok_or_else(|| Fail::Internal("deposit profile spec missing after admission".into()))?;
+    let primary = primary.as_str();
     let Some(rows) = doc.get("participants").and_then(Json::as_arr) else {
         return Err(usage("`participants` is a list of objects", FIX));
     };
@@ -825,40 +843,52 @@ fn entity_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let who = ctx.principal(args);
     let capability = ctx.capability(args, &["schema_change"])?;
+    let mut parsed_entity = None;
     let mut book = ctx.books.open_admitted(args, |book| {
         book.admit_rea_change(who, &capability)??;
+        let doc = read_object(
+            &ctx.files,
+            args,
+            &[
+                "code",
+                "name",
+                "jurisdiction",
+                "functional_unit",
+                "formed",
+                "dissolved",
+                "external_ids",
+            ],
+            FIX,
+        )?;
+        let code = required(&doc, "code", FIX)?.to_string();
+        let name = required(&doc, "name", FIX)?.to_string();
+        let jurisdiction = required(&doc, "jurisdiction", FIX)?.to_string();
+        let unit_code = required(&doc, "functional_unit", FIX)?;
+        let formed = optional_date(&doc, "formed", FIX)?;
+        let dissolved = optional_date(&doc, "dissolved", FIX)?;
+        let ids = requested_ids(&doc)?;
+        let functional_unit = book.context().units.lookup(unit_code).ok_or_else(|| {
+            usage(
+                format!("unknown unit `{unit_code}`"),
+                "functional_unit: a registered unit code such as USD",
+            )
+        })?;
+        parsed_entity = Some((
+            code,
+            name,
+            jurisdiction,
+            functional_unit,
+            formed,
+            dissolved,
+            ids,
+        ));
         Ok(())
     })?;
-    let doc = read_object(
-        &ctx.files,
-        args,
-        &[
-            "code",
-            "name",
-            "jurisdiction",
-            "functional_unit",
-            "formed",
-            "dissolved",
-            "external_ids",
-        ],
-        FIX,
-    )?;
-    let code = required(&doc, "code", FIX)?.to_string();
-    let name = required(&doc, "name", FIX)?.to_string();
-    let jurisdiction = required(&doc, "jurisdiction", FIX)?.to_string();
-    let unit_code = required(&doc, "functional_unit", FIX)?;
-    let formed = optional_date(&doc, "formed", FIX)?;
-    let dissolved = optional_date(&doc, "dissolved", FIX)?;
-    let ids = requested_ids(&doc)?;
+    let (code, name, jurisdiction, functional_unit, formed, dissolved, ids) = parsed_entity
+        .ok_or_else(|| Fail::Internal("entity spec missing after admission".into()))?;
     let key = args
         .flag("--key")
         .map_or_else(|| format!("entity:{code}"), str::to_string);
-    let functional_unit = book.context().units.lookup(unit_code).ok_or_else(|| {
-        usage(
-            format!("unknown unit `{unit_code}`"),
-            "functional_unit: a registered unit code such as USD",
-        )
-    })?;
     let spec = LegalEntityFullSpec {
         code: code.clone(),
         name,

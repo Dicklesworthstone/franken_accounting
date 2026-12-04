@@ -236,79 +236,99 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let principal = ctx.principal(args);
     let capability = ctx.capability(args, &["read", "post"])?;
     let bound = ctx.authority().is_some();
+    enum RecurringInput {
+        Commit(RecurringPlan, Vec<ApprovalRef>),
+        Prepare(Json),
+    }
+    let mut parsed_input = None;
     let mut book = ctx.books.open_admitted(args, |book| {
-        fa_policy::require(
+        fa_policy::admit(
             &capability,
-            fa_policy::Op::Post,
-            "preparing or creating a recurring schedule",
+            &fa_policy::Intent {
+                principal,
+                trunk: true,
+                op: fa_policy::Op::Post,
+                book: book.context().book_id,
+                legs: &[],
+            },
         )
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         book.read_scope(principal, &capability)??;
+        if let Some(source) = args.flag("--plan") {
+            if args.switch("--dry-run")
+                || [
+                    "--template",
+                    "--every-months",
+                    "--month-end",
+                    "--end",
+                    "--plan-out",
+                ]
+                .iter()
+                .any(|flag| args.flag(flag).is_some())
+            {
+                return Err(usage(
+                    "a saved recurring plan carries the complete approved template and cadence",
+                    HELP,
+                ));
+            }
+            let bytes = read_review_bytes(&ctx.files, source, bound)?;
+            let plan = RecurringPlan::decode(&bytes)
+                .map_err(|error| usage(format!("recurring plan: {error}"), HELP))?;
+            if plan.spec().name != *name {
+                return Err(usage(
+                    "the saved recurring plan names a different schedule",
+                    HELP,
+                ));
+            }
+            let digest = plan.proposal_digest().map_err(fa::BookError::Kernel)?;
+            let approvals = args
+                .flag_all("--approval")
+                .iter()
+                .map(|value| {
+                    Ok(ApprovalRef {
+                        approval_vid: parse_vid(value, "--approval")?,
+                        approved_digest: digest,
+                    })
+                })
+                .collect::<Result<Vec<_>, Fail>>()?;
+            parsed_input = Some(RecurringInput::Commit(plan, approvals));
+        } else {
+            if !args.switch("--dry-run") || args.flag("--approval").is_some() {
+                return Err(usage(
+                    "prepare a recurring plan with --dry-run, obtain its independent approval, then publish the unchanged --plan",
+                    HELP,
+                ));
+            }
+            let input = args.require("--template", "entry.json (or - for stdin)")?;
+            let text = ctx.files.read_text(input)?;
+            let document = parse_json(input, &text)?;
+            parsed_input = Some(RecurringInput::Prepare(document));
+        }
         Ok(())
     })?;
-    if let Some(source) = args.flag("--plan") {
-        if args.switch("--dry-run")
-            || [
-                "--template",
-                "--every-months",
-                "--month-end",
-                "--end",
-                "--plan-out",
-            ]
-            .iter()
-            .any(|flag| args.flag(flag).is_some())
-        {
-            return Err(usage(
-                "a saved recurring plan carries the complete approved template and cadence",
-                HELP,
-            ));
+    let document = match parsed_input
+        .ok_or_else(|| Fail::Internal("recurring input missing after admission".into()))?
+    {
+        RecurringInput::Commit(plan, approvals) => {
+            let result = book.create_recurring(&capability, plan, approvals)??;
+            ctx.out.at_book(&book)?;
+            ctx.out.event(
+                "recurring_recorded",
+                recorded(name, &result),
+                &format!(
+                    "Recurring schedule {name} recorded at sequence {}{}",
+                    result.recorded_at.0,
+                    if result.already_recorded {
+                        " (already recorded)"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+            return Ok(());
         }
-        let bytes = read_review_bytes(&ctx.files, source, bound)?;
-        let plan = RecurringPlan::decode(&bytes)
-            .map_err(|error| usage(format!("recurring plan: {error}"), HELP))?;
-        if plan.spec().name != *name {
-            return Err(usage(
-                "the saved recurring plan names a different schedule",
-                HELP,
-            ));
-        }
-        let digest = plan.proposal_digest().map_err(fa::BookError::Kernel)?;
-        let approvals = args
-            .flag_all("--approval")
-            .iter()
-            .map(|value| {
-                Ok(ApprovalRef {
-                    approval_vid: parse_vid(value, "--approval")?,
-                    approved_digest: digest,
-                })
-            })
-            .collect::<Result<Vec<_>, Fail>>()?;
-        let result = book.create_recurring(&capability, plan, approvals)??;
-        ctx.out.at_book(&book)?;
-        ctx.out.event(
-            "recurring_recorded",
-            recorded(name, &result),
-            &format!(
-                "Recurring schedule {name} recorded at sequence {}{}",
-                result.recorded_at.0,
-                if result.already_recorded {
-                    " (already recorded)"
-                } else {
-                    ""
-                }
-            ),
-        );
-        return Ok(());
-    }
-    if !args.switch("--dry-run") || args.flag("--approval").is_some() {
-        return Err(usage(
-            "prepare a recurring plan with --dry-run, obtain its independent approval, then publish the unchanged --plan",
-            HELP,
-        ));
-    }
-    let input = args.require("--template", "entry.json (or - for stdin)")?;
-    let text = ctx.files.read_text(input)?;
-    let document = parse_json(input, &text)?;
+        RecurringInput::Prepare(document) => document,
+    };
     let template = recurring_template(
         &ctx.out,
         &mut book,

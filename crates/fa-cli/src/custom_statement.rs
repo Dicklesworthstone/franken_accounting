@@ -228,31 +228,36 @@ fn activate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     let cap = ctx.capability(args, &["rule_change"])?;
     let who = ctx.principal(args);
+    let mut parsed_activation = None;
     let mut book = ctx.books.open_admitted(args, |book| {
         book.admit_rule_change(who, &cap)??;
+        let bytes = crate::cli::read_plan_bytes(
+            &ctx.files,
+            path,
+            fa::statement_definition::STATEMENT_DEFINITION_PLAN_FORMAT,
+            "statement activation",
+        )?;
+        let plan = fa::statement_definition::StatementDefinitionPlan::decode(&bytes)
+            .map_err(|e| usage(format!("invalid statement activation review: {e}"), DEFINE))?;
+        let digest = plan
+            .proposal_digest()
+            .map_err(|e| Fail::Internal(format!("statement activation digest: {e}")))?;
+        let approvals = args
+            .flag_all("--approval")
+            .iter()
+            .map(|vid| {
+                Ok(ApprovalRef {
+                    approval_vid: parse_vid(vid, "--approval")?,
+                    approved_digest: digest,
+                })
+            })
+            .collect::<Result<Vec<_>, Fail>>()?;
+        parsed_activation = Some((plan, approvals));
         Ok(())
     })?;
-    let bytes = crate::cli::read_plan_bytes(
-        &ctx.files,
-        path,
-        fa::statement_definition::STATEMENT_DEFINITION_PLAN_FORMAT,
-        "statement activation",
-    )?;
-    let plan = fa::statement_definition::StatementDefinitionPlan::decode(&bytes)
-        .map_err(|e| usage(format!("invalid statement activation review: {e}"), DEFINE))?;
-    let digest = plan
-        .proposal_digest()
-        .map_err(|e| Fail::Internal(format!("statement activation digest: {e}")))?;
-    let approvals = args
-        .flag_all("--approval")
-        .iter()
-        .map(|vid| {
-            Ok(ApprovalRef {
-                approval_vid: parse_vid(vid, "--approval")?,
-                approved_digest: digest,
-            })
-        })
-        .collect::<Result<Vec<_>, Fail>>()?;
+    let (plan, approvals) = parsed_activation.ok_or_else(|| {
+        Fail::Internal("statement activation plan missing after admission".into())
+    })?;
     let activated = book.activate_statement_definition(&cap, plan, approvals)??;
     ctx.out.at_book(&book)?;
     ctx.out.event(

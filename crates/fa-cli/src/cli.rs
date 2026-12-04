@@ -3159,7 +3159,9 @@ fn admit_bound_command(ctx: &Ctx<'_>, verb: &Verb, args: &Args) -> Result<(), Fa
             || (verb.name == "fx"
                 && (sub == Some("revalue") || (sub == Some("routes") && sub2 == Some("set"))))
             || (verb.name == "chart" && sub == Some("lot-policy") && sub2 == Some("set"))
-            || (verb.name == "schedule" && sub == Some("asset") && sub2 == Some("create"))
+            || (verb.name == "schedule"
+                && matches!(sub, Some("asset" | "recurring"))
+                && sub2 == Some("create"))
             || (matches!(verb.name.as_str(), "reverse" | "replace")
                 && admission_args.flag("--review").is_some())
             || (verb.name == "event" && sub == Some("record")));
@@ -28104,85 +28106,110 @@ fn migrate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let who = ctx.principal(args);
             let capability = migration_capability(ctx, args, true)?;
             let approval_flags = args.flag_all("--approval");
-            let mut book = ctx
-                .books
-                .open_admitted(args, |book| admit_migration(book, who, &capability, true))?;
-            if let Some(plan_path) = args.flag("--plan") {
-                if args.switch("--dry-run") || args.flag("--plan-out").is_some() {
-                    return Err(usage(
-                        "--plan commits a previously prepared stage plan; do not combine with --dry-run or --plan-out",
-                        "fa migrate stage --plan <file> --approval <vid> --approval <vid>",
-                    ));
-                }
-                let plan_bytes = read_plan_bytes(
-                    &ctx.files,
-                    plan_path,
-                    MIGRATE_PLAN_DOMAIN,
-                    "migration stage",
-                )?;
-                let (run_vid, proposal) = decode_migrate_plan(&plan_bytes, 0, "stage")?;
-                if let Some(arg_run) = args
-                    .positional
-                    .get(2)
-                    .map(String::as_str)
-                    .or_else(|| args.flag("--run"))
-                {
-                    let expected = resolve_migration_run_vid(book.context().book_id, arg_run);
-                    if expected != run_vid {
+            let files = &ctx.files;
+            enum StageInput {
+                Plan(Box<(fa_model::EntryPayload, Vec<fa_model::ApprovalRef>)>),
+                Intent(Json, String),
+            }
+            let mut stage_input = None;
+            let mut book = ctx.books.open_admitted(args, |book| {
+                admit_migration(book, who, &capability, true)?;
+                if let Some(plan_path) = args.flag("--plan") {
+                    if args.switch("--dry-run") || args.flag("--plan-out").is_some() {
                         return Err(usage(
-                            format!(
-                                "{plan_path} stages into run {:032x}, not {:032x}",
-                                run_vid.0, expected.0
-                            ),
-                            "pass the stage plan prepared for this migration run",
+                            "--plan commits a previously prepared stage plan; do not combine with --dry-run or --plan-out",
+                            "fa migrate stage --plan <file> --approval <vid> --approval <vid>",
                         ));
                     }
-                }
-                let digest = proposal
-                    .proposal_digest()
-                    .map_err(|e| Fail::Internal(format!("proposal digest: {e}")))?;
-                let approvals = approval_flags
-                    .iter()
-                    .map(|v| {
-                        Ok(fa_model::ApprovalRef {
-                            approval_vid: parse_vid(v, "--approval")?,
-                            approved_digest: digest,
+                    let plan_bytes = read_plan_bytes(
+                        files,
+                        plan_path,
+                        MIGRATE_PLAN_DOMAIN,
+                        "migration stage",
+                    )?;
+                    let (run_vid, proposal) = decode_migrate_plan(&plan_bytes, 0, "stage")?;
+                    if let Some(arg_run) = args
+                        .positional
+                        .get(2)
+                        .map(String::as_str)
+                        .or_else(|| args.flag("--run"))
+                    {
+                        let expected = resolve_migration_run_vid(book.context().book_id, arg_run);
+                        if expected != run_vid {
+                            return Err(usage(
+                                format!(
+                                    "{plan_path} stages into run {:032x}, not {:032x}",
+                                    run_vid.0, expected.0
+                                ),
+                                "pass the stage plan prepared for this migration run",
+                            ));
+                        }
+                    }
+                    let digest = proposal
+                        .proposal_digest()
+                        .map_err(|e| Fail::Internal(format!("proposal digest: {e}")))?;
+                    let approvals = approval_flags
+                        .iter()
+                        .map(|v| {
+                            Ok(fa_model::ApprovalRef {
+                                approval_vid: parse_vid(v, "--approval")?,
+                                approved_digest: digest,
+                            })
                         })
-                    })
-                    .collect::<Result<Vec<_>, Fail>>()?;
-                let posted = book.post(PostRequest {
-                    proposal,
-                    approvals,
-                    plan_certificate: None,
-                    capability,
-                })??;
-                ctx.out.at_book(&book)?;
-                return emit_posted(&ctx.out, posted, "Migration", false, None, None);
-            }
-            let path = args.require("--intent", "chunk.json (or - for stdin)")?;
-            let text = ctx.files.read_text(path)?;
-            let doc = parse_json(path, &text)?;
+                        .collect::<Result<Vec<_>, Fail>>()?;
+                    stage_input = Some(StageInput::Plan(Box::new((proposal, approvals))));
+                } else {
+                    let path = args.require("--intent", "chunk.json (or - for stdin)")?;
+                    let text = files.read_text(path)?;
+                    let doc = parse_json(path, &text)?;
+                    if !matches!(&doc, Json::Obj(_)) {
+                        return Err(usage(
+                            "migration chunk intent must be a JSON object",
+                            "fa robot-docs examples",
+                        ));
+                    }
+                    let run_str = args
+                        .positional
+                        .get(2)
+                        .map(String::as_str)
+                        .or_else(|| args.flag("--run"))
+                        .or_else(|| doc.get("run").and_then(Json::as_str))
+                        .or_else(|| doc.get("run_key").and_then(Json::as_str))
+                        .ok_or_else(|| {
+                            usage(
+                                "`fa migrate stage` needs a migration run key or vid (`--run <key|vid>` or positional)",
+                                "fa migrate stage <run_key_or_vid> --intent chunk.json --book <dir> --json",
+                            )
+                        })?
+                        .to_string();
+                    stage_input = Some(StageInput::Intent(doc, run_str));
+                }
+                Ok(())
+            })?;
+            let (doc, run_str) = match stage_input.ok_or_else(|| {
+                Fail::Internal("migration stage input missing after admission".into())
+            })? {
+                StageInput::Plan(boxed) => {
+                    let (proposal, approvals) = *boxed;
+                    let posted = book.post(PostRequest {
+                        proposal,
+                        approvals,
+                        plan_certificate: None,
+                        capability,
+                    })??;
+                    ctx.out.at_book(&book)?;
+                    return emit_posted(&ctx.out, posted, "Migration", false, None, None);
+                }
+                StageInput::Intent(doc, run_str) => (doc, run_str),
+            };
             let Json::Obj(raw_fields) = &doc else {
                 return Err(usage(
                     "migration chunk intent must be a JSON object",
                     "fa robot-docs examples",
                 ));
             };
-            let run_str = args
-                .positional
-                .get(2)
-                .map(String::as_str)
-                .or_else(|| args.flag("--run"))
-                .or_else(|| doc.get("run").and_then(Json::as_str))
-                .or_else(|| doc.get("run_key").and_then(Json::as_str))
-                .ok_or_else(|| {
-                    usage(
-                        "`fa migrate stage` needs a migration run key or vid (`--run <key|vid>` or positional)",
-                        "fa migrate stage <run_key_or_vid> --intent chunk.json --book <dir> --json",
-                    )
-                })?;
             let book_id = book.context().book_id;
-            let run_vid = resolve_migration_run_vid(book_id, run_str);
+            let run_vid = resolve_migration_run_vid(book_id, &run_str);
             let run_row = book.migration_run(run_vid, None)?;
             let mut filtered = Vec::new();
             let mut has_class = false;
@@ -28342,65 +28369,91 @@ fn migrate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let who = ctx.principal(args);
             let capability = migration_capability(ctx, args, true)?;
             let approval_flags = args.flag_all("--approval");
-            let mut book = ctx
-                .books
-                .open_admitted(args, |book| admit_migration(book, who, &capability, true))?;
-            let book_id = book.context().book_id;
-            let (run_vid, proposal) = if let Some(plan_path) = args.flag("--plan") {
-                if args.switch("--dry-run") || args.flag("--plan-out").is_some() {
-                    return Err(usage(
-                        format!(
-                            "--plan commits a previously prepared {sub} plan; do not combine with --dry-run or --plan-out"
-                        ),
-                        format!("fa migrate {sub} --plan <file>"),
-                    ));
-                }
-                let plan_bytes = read_plan_bytes(
-                    &ctx.files,
-                    plan_path,
-                    MIGRATE_PLAN_DOMAIN,
-                    &format!("migration {sub}"),
-                )?;
-                let (plan_run, decoded) = decode_migrate_plan(&plan_bytes, plan_tag, sub)?;
-                if let Some(arg_run) = args
-                    .positional
-                    .get(2)
-                    .map(String::as_str)
-                    .or_else(|| args.flag("--run"))
-                {
-                    let expected = resolve_migration_run_vid(book_id, arg_run);
-                    if expected != plan_run {
+            let files = &ctx.files;
+            enum TransitionInput {
+                Plan(Box<(VId, fa_model::EntryPayload)>),
+                RunStr(String),
+            }
+            let mut transition_input = None;
+            let mut book = ctx.books.open_admitted(args, |book| {
+                admit_migration(book, who, &capability, true)?;
+                if let Some(plan_path) = args.flag("--plan") {
+                    if args.switch("--dry-run") || args.flag("--plan-out").is_some() {
                         return Err(usage(
                             format!(
-                                "{plan_path} plans {sub} of run {:032x}, not {:032x}",
-                                plan_run.0, expected.0
+                                "--plan commits a previously prepared {sub} plan; do not combine with --dry-run or --plan-out"
                             ),
-                            "pass the migration plan prepared for this run",
+                            format!("fa migrate {sub} --plan <file>"),
                         ));
                     }
+                    let plan_bytes = read_plan_bytes(
+                        files,
+                        plan_path,
+                        MIGRATE_PLAN_DOMAIN,
+                        &format!("migration {sub}"),
+                    )?;
+                    let (plan_run, decoded) = decode_migrate_plan(&plan_bytes, plan_tag, sub)?;
+                    if let Some(arg_run) = args
+                        .positional
+                        .get(2)
+                        .map(String::as_str)
+                        .or_else(|| args.flag("--run"))
+                    {
+                        let expected = resolve_migration_run_vid(book.context().book_id, arg_run);
+                        if expected != plan_run {
+                            return Err(usage(
+                                format!(
+                                    "{plan_path} plans {sub} of run {:032x}, not {:032x}",
+                                    plan_run.0, expected.0
+                                ),
+                                "pass the migration plan prepared for this run",
+                            ));
+                        }
+                    }
+                    transition_input = Some(TransitionInput::Plan(Box::new((plan_run, decoded))));
+                } else {
+                    if (args.switch("--dry-run") || args.flag("--plan-out").is_some())
+                        && !approval_flags.is_empty()
+                    {
+                        return Err(usage(
+                            format!(
+                                "--dry-run / --plan-out prepares a migration {sub} plan and commits nothing"
+                            ),
+                            format!("commit it with `fa migrate {sub} --plan <file>`"),
+                        ));
+                    }
+                    let run_str = args
+                        .positional
+                        .get(2)
+                        .map(String::as_str)
+                        .or_else(|| args.flag("--run"))
+                        .ok_or_else(|| {
+                            usage(
+                                format!("`fa migrate {sub}` needs a migration run key or vid"),
+                                format!("fa migrate {sub} <run_key_or_vid> --book <dir> --json"),
+                            )
+                        })?
+                        .to_string();
+                    transition_input = Some(TransitionInput::RunStr(run_str));
                 }
-                (plan_run, decoded)
-            } else {
-                let run_str = args
-                    .positional
-                    .get(2)
-                    .map(String::as_str)
-                    .or_else(|| args.flag("--run"))
-                    .ok_or_else(|| {
-                        usage(
-                            format!("`fa migrate {sub}` needs a migration run key or vid"),
-                            format!("fa migrate {sub} <run_key_or_vid> --book <dir> --json"),
-                        )
-                    })?;
-                let r_vid = resolve_migration_run_vid(book_id, run_str);
-                let key = args
-                    .flag("--key")
-                    .map(|k| k.as_bytes().to_vec())
-                    .unwrap_or_else(|| format!("migrate:{sub}:{:032x}", r_vid.0).into_bytes());
-                let description = book.seal_text(args.flag("--description").unwrap_or(""))?;
-                let planned =
-                    book.plan_migration_transition(r_vid, kind, who, &key, description)??;
-                (r_vid, planned)
+                Ok(())
+            })?;
+            let book_id = book.context().book_id;
+            let (run_vid, proposal) = match transition_input.ok_or_else(|| {
+                Fail::Internal("migration transition input missing after admission".into())
+            })? {
+                TransitionInput::Plan(boxed) => *boxed,
+                TransitionInput::RunStr(run_str) => {
+                    let r_vid = resolve_migration_run_vid(book_id, &run_str);
+                    let key = args
+                        .flag("--key")
+                        .map(|k| k.as_bytes().to_vec())
+                        .unwrap_or_else(|| format!("migrate:{sub}:{:032x}", r_vid.0).into_bytes());
+                    let description = book.seal_text(args.flag("--description").unwrap_or(""))?;
+                    let planned =
+                        book.plan_migration_transition(r_vid, kind, who, &key, description)??;
+                    (r_vid, planned)
+                }
             };
             let digest = proposal
                 .proposal_digest()

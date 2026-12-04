@@ -3917,3 +3917,393 @@ fn batch9_input_and_key_validation_precedes_access_event() {
         );
     }
 }
+
+/// Batch 10 regressions (fa-7dw + Doctrine 8):
+/// Plan/review/object/key readers hidden behind helper wrappers (`read_plan_bytes`,
+/// `read_review_bytes`, `read_object`, `load_principal_key_from_files`) and
+/// `schedule asset|recurring create` must validate inputs inside `open_admitted`
+/// after authority checks so missing/invalid files, keys, or flags never commit
+/// an `AccessEvent`, while unauthorized/Agent/`--requires-dry-run` callers refuse
+/// with exit 7 before probing host files.
+#[test]
+fn batch10_plan_object_and_key_readers_precede_access_event() {
+    let f = Fixture::new();
+    let (operator, _) = f.issue(
+        "batch10-operator",
+        &[
+            "read",
+            "post",
+            "approve",
+            "close",
+            "hold",
+            "rule_change",
+            "schema_change",
+            "migrate",
+        ],
+    );
+    let (reader, _) = f.issue("batch10-reader", &["read"]);
+    let agent_token = "batch10-agent.token";
+    f.ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "batch10-agent",
+        "--profile",
+        "agent",
+        "--op",
+        "read",
+        "--grant",
+        "read",
+        "--op",
+        "post",
+        "--grant",
+        "post",
+        "--out",
+        agent_token,
+        "--grant",
+        "issue_capability",
+    ]);
+    let dry_run_token = "batch10-dry-run.token";
+    f.ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "batch10-dry-run",
+        "--profile",
+        "human",
+        "--op",
+        "read",
+        "--grant",
+        "read",
+        "--op",
+        "post",
+        "--grant",
+        "post",
+        "--requires-dry-run",
+        "--out",
+        dry_run_token,
+        "--grant",
+        "issue_capability",
+    ]);
+
+    let zero_digest = "0".repeat(64);
+    let zero_vid = "0".repeat(32);
+    let before = f.head();
+
+    for (label, expected_exit, args) in [
+        (
+            "cash-policy activate missing plan refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "cash-policy",
+                "activate",
+                "--plan",
+                "missing-cp.plan",
+                "--digest",
+                zero_digest.as_str(),
+            ],
+        ),
+        (
+            "statement activate missing plan refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "statement",
+                "activate",
+                "--plan",
+                "missing-stmt.plan",
+            ],
+        ),
+        (
+            "statement issue missing plan refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "statement",
+                "issue",
+                "--plan",
+                "missing-issue.plan",
+            ],
+        ),
+        (
+            "rule activate missing plan refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "rule",
+                "activate",
+                "--plan",
+                "missing-rule.plan",
+            ],
+        ),
+        (
+            "document hold release missing plan refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "document",
+                "hold",
+                "release",
+                zero_vid.as_str(),
+                "--plan",
+                "missing-hold.plan",
+            ],
+        ),
+        (
+            "document retention activate missing plan refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "document",
+                "retention",
+                "activate",
+                "--plan",
+                "missing-ret.plan",
+            ],
+        ),
+        (
+            "document retention activate missing floor refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "document",
+                "retention",
+                "activate",
+                "--authority",
+                f.evidence.as_str(),
+                "--scope",
+                "all",
+            ],
+        ),
+        (
+            "migrate stage missing plan refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "migrate",
+                "stage",
+                "--plan",
+                "missing-stage.plan",
+            ],
+        ),
+        (
+            "migrate stage missing intent refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "migrate",
+                "stage",
+                "--intent",
+                "missing-stage.json",
+            ],
+        ),
+        (
+            "migrate finalize missing plan refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "migrate",
+                "finalize",
+                "--plan",
+                "missing-fin.plan",
+            ],
+        ),
+        (
+            "party add missing file refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "party",
+                "add",
+                "missing-party.json",
+            ],
+        ),
+        (
+            "instrument add missing file refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "instrument",
+                "add",
+                "missing-inst.json",
+            ],
+        ),
+        (
+            "instrument profile missing file refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "instrument",
+                "profile",
+                "missing-prof.json",
+            ],
+        ),
+        (
+            "entity add missing file refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "entity",
+                "add",
+                "missing-ent.json",
+            ],
+        ),
+        (
+            "principal key add missing --sign-key refuses before AccessEvent",
+            4,
+            vec![
+                "--token",
+                operator.as_str(),
+                "principal",
+                "key",
+                "add",
+                "--sign-key",
+                "missing-pk.key",
+            ],
+        ),
+        (
+            "principal key retire missing --sign-key refuses before AccessEvent",
+            4,
+            vec![
+                "--token",
+                operator.as_str(),
+                "principal",
+                "key",
+                "retire",
+                "--sign-key",
+                "missing-retire.key",
+            ],
+        ),
+        (
+            "schedule recurring create missing plan refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "schedule",
+                "recurring",
+                "create",
+                "rent",
+                "--plan",
+                "missing-rec.plan",
+            ],
+        ),
+        (
+            "schedule recurring create --dry-run missing template refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "schedule",
+                "recurring",
+                "create",
+                "rent",
+                "--dry-run",
+                "--template",
+                "missing-rec.json",
+            ],
+        ),
+        (
+            "schedule asset create invalid --acquisition refuses before AccessEvent",
+            2,
+            vec![
+                "--token",
+                operator.as_str(),
+                "schedule",
+                "asset",
+                "create",
+                "dep1",
+                "--review-only",
+                "--acquisition",
+                "not-a-vid",
+            ],
+        ),
+        // Doctrine 8: Agent, --requires-dry-run, and unauthorized callers refuse exit 7 pre-probe.
+        (
+            "Agent schedule recurring create --plan refuses FA-REF-013 before probe",
+            7,
+            vec![
+                "--token",
+                agent_token,
+                "schedule",
+                "recurring",
+                "create",
+                "rent",
+                "--plan",
+                "missing-agent-rec.plan",
+            ],
+        ),
+        (
+            "requires_dry_run schedule recurring create --plan refuses exit 7 before probe",
+            7,
+            vec![
+                "--token",
+                dry_run_token,
+                "schedule",
+                "recurring",
+                "create",
+                "rent",
+                "--plan",
+                "missing-dry-rec.plan",
+            ],
+        ),
+        (
+            "unauthorized party add refuses exit 7 before missing file probe",
+            7,
+            vec![
+                "--token",
+                reader.as_str(),
+                "party",
+                "add",
+                "missing-unauth-party.json",
+            ],
+        ),
+        (
+            "unauthorized rule activate refuses exit 7 before missing plan probe",
+            7,
+            vec![
+                "--token",
+                reader.as_str(),
+                "rule",
+                "activate",
+                "--plan",
+                "missing-unauth-rule.plan",
+            ],
+        ),
+    ] {
+        let (exit, refused) = f.run(&args);
+        assert_eq!(exit, expected_exit, "{label}: {}", refused.render());
+        assert_eq!(
+            refused.get("book"),
+            Some(&Json::Null),
+            "{label} leaked book: {}",
+            refused.render()
+        );
+        assert_eq!(
+            refused.get("coordinate"),
+            Some(&Json::Null),
+            "{label} leaked coordinate: {}",
+            refused.render()
+        );
+        assert_eq!(
+            f.head(),
+            before,
+            "{label} must not log AccessEvent on failure"
+        );
+    }
+}

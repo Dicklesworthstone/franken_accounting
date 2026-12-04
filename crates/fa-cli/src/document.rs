@@ -1671,6 +1671,9 @@ fn hold_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 .map(|k| k.as_bytes().to_vec())
                 .unwrap_or_else(|| format!("hold:release:{:032x}", hold.0).into_bytes());
             let approval_flags = args.flag_all("--approval");
+            let is_dry_release = args.switch("--dry-run") || args.flag("--plan-out").is_some();
+            let mut decoded_plan = None;
+            let mut parsed_approval_vids = Vec::new();
             let mut book = ctx.books.open_admitted(args, |book| {
                 fa_policy::admit_class(
                     &capability,
@@ -1685,15 +1688,41 @@ fn hold_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 )
                 .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
                 book.admit_current(&capability)??;
+                if is_dry_release {
+                    if args.flag("--plan").is_some() || !approval_flags.is_empty() {
+                        return Err(usage(
+                            "--plan-out / --dry-run prepares a release plan and commits nothing",
+                            "commit with `fa hold release <hold_vid> --plan <file> --approval <vid>`",
+                        ));
+                    }
+                } else {
+                    if let Some(path) = args.flag("--plan") {
+                        let bytes = read_plan_bytes(
+                            &ctx.files,
+                            path,
+                            HOLD_PLAN_DOMAIN,
+                            "legal hold release",
+                        )?;
+                        let decoded = decode_release_plan(&bytes)?;
+                        if decoded.hold != hold {
+                            return Err(usage(
+                                format!(
+                                    "{path} plans release of hold {:032x}, not {:032x}",
+                                    decoded.hold.0, hold.0
+                                ),
+                                "pass the release plan written for this hold",
+                            ));
+                        }
+                        decoded_plan = Some(decoded);
+                    }
+                    parsed_approval_vids = approval_flags
+                        .iter()
+                        .map(|v| parse_vid_arg(v, "--approval"))
+                        .collect::<Result<Vec<_>, Fail>>()?;
+                }
                 Ok(())
             })?;
-            if args.switch("--dry-run") || args.flag("--plan-out").is_some() {
-                if args.flag("--plan").is_some() || !approval_flags.is_empty() {
-                    return Err(usage(
-                        "--plan-out / --dry-run prepares a release plan and commits nothing",
-                        "commit with `fa hold release <hold_vid> --plan <file> --approval <vid>`",
-                    ));
-                }
+            if is_dry_release {
                 let plan = book.plan_legal_hold_release(&capability, hold, who, date, &key)??;
                 let digest = book.legal_hold_release_digest(&plan)?;
                 let bytes = encode_release_plan(&plan)?;
@@ -1718,34 +1747,18 @@ fn hold_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 );
                 return Ok(());
             }
-            let plan = match args.flag("--plan") {
-                Some(path) => {
-                    let bytes =
-                        read_plan_bytes(&ctx.files, path, HOLD_PLAN_DOMAIN, "legal hold release")?;
-                    let decoded = decode_release_plan(&bytes)?;
-                    if decoded.hold != hold {
-                        return Err(usage(
-                            format!(
-                                "{path} plans release of hold {:032x}, not {:032x}",
-                                decoded.hold.0, hold.0
-                            ),
-                            "pass the release plan written for this hold",
-                        ));
-                    }
-                    decoded
-                }
+            let plan = match decoded_plan {
+                Some(decoded) => decoded,
                 None => book.plan_legal_hold_release(&capability, hold, who, date, &key)??,
             };
             let digest = book.legal_hold_release_digest(&plan)?;
-            let approvals = approval_flags
-                .iter()
-                .map(|v| {
-                    Ok(ApprovalRef {
-                        approval_vid: parse_vid_arg(v, "--approval")?,
-                        approved_digest: digest,
-                    })
+            let approvals = parsed_approval_vids
+                .into_iter()
+                .map(|approval_vid| ApprovalRef {
+                    approval_vid,
+                    approved_digest: digest,
                 })
-                .collect::<Result<Vec<_>, Fail>>()?;
+                .collect::<Vec<_>>();
             let released = book.release_legal_hold(&plan, &capability, &approvals)??;
             ctx.out.at_book(&book)?;
             let release_hex = format!("{:032x}", released.release.0);
@@ -2962,7 +2975,9 @@ fn retention_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 ));
             }
             // Enforce capability admission (including rule_change, book_id, expiry, and revocation)
-            // before reading any host plan file or observing storage.
+            // before reading any host plan file or observing storage, and plan/arg
+            // parsing precedes committing an AccessEvent.
+            let mut parsed_retention = None;
             let mut book = ctx.books.open_admitted(args, |book| {
                 if !is_dry {
                     fa_policy::admit_direct_write(&capability)
@@ -2981,99 +2996,104 @@ fn retention_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 )
                 .map_err(|d| Fail::Refusal(fa_journal::policy::refusal(&d)))?;
                 book.admit_current(&capability)??;
+                let (ret_policy, proposal) = if let Some(plan_path) = args.flag("--plan") {
+                    let bytes = read_plan_bytes(
+                        &ctx.files,
+                        plan_path,
+                        RETENTION_PLAN_DOMAIN,
+                        "retention policy activation",
+                    )?;
+                    decode_retention_plan(&bytes)?
+                } else {
+                    let authority_text = args.require("--authority", "<authority_document_oid>")?;
+                    let authority = Oid(hex32(authority_text, "--authority")?);
+                    let scope = parse_retention_scope(args, &ev_policy)?;
+                    let floor = match (args.flag("--floor-days"), args.flag("--floor-commits")) {
+                        (Some(days), None) => {
+                            let n = days.parse::<u32>().map_err(|_| {
+                                usage(
+                                    format!(
+                                        "--floor-days `{days}` is not a positive 32-bit integer"
+                                    ),
+                                    FIX,
+                                )
+                            })?;
+                            fa_journal::RetentionFloor::Days(n)
+                        }
+                        (None, Some(commits)) => {
+                            let n = commits.parse::<u64>().map_err(|_| {
+                                usage(
+                                    format!(
+                                        "--floor-commits `{commits}` is not a positive 64-bit integer"
+                                    ),
+                                    FIX,
+                                )
+                            })?;
+                            fa_journal::RetentionFloor::Commits(n)
+                        }
+                        (Some(_), Some(_)) => {
+                            return Err(usage(
+                                "specify either `--floor-days <N>` or `--floor-commits <N>`, not both",
+                                FIX,
+                            ));
+                        }
+                        (None, None) => {
+                            return Err(usage(
+                                "`fa document retention activate` requires `--floor-days <N>` or `--floor-commits <N>`",
+                                FIX,
+                            ));
+                        }
+                    };
+                    let from_text = args
+                        .flag("--from")
+                        .or_else(|| args.flag("--effective"))
+                        .ok_or_else(|| {
+                            usage(
+                                "`fa document retention activate` requires `--from YYYY-MM-DD`",
+                                FIX,
+                            )
+                        })?;
+                    let effective_from = DateDay::parse(from_text).map_err(|e| {
+                        usage(format!("--from `{from_text}`: {e:?}"), "--from YYYY-MM-DD")
+                    })?;
+                    let effective_to = match args.flag("--to") {
+                        Some(to_text) => DateDay::parse(to_text).map_err(|e| {
+                            usage(format!("--to `{to_text}`: {e:?}"), "--to YYYY-MM-DD")
+                        })?,
+                        None => fa_journal::policy::OPEN_END,
+                    };
+                    let mut ret_policy = fa_journal::RetentionPolicy::new(
+                        book.context().book_id,
+                        scope,
+                        floor,
+                        authority,
+                        effective_from,
+                    );
+                    ret_policy.effective_to = effective_to;
+                    if let Err(why) = ret_policy.validate() {
+                        return Err(usage(format!("retention policy is invalid: {why}"), FIX));
+                    }
+                    let policy_oid = ret_policy
+                        .policy_oid()
+                        .map_err(|e| Fail::Internal(format!("retention policy oid: {e}")))?;
+                    let key = args
+                        .flag("--key")
+                        .map(|k| k.as_bytes().to_vec())
+                        .unwrap_or_else(|| {
+                            let oid_hex = hex(&policy_oid.0);
+                            format!("retention:activate:{}", &oid_hex[..32]).into_bytes()
+                        });
+                    let description = args.flag("--description").unwrap_or("");
+                    let proposal =
+                        book.prepare_retention_activation(who, &ret_policy, &key, description)?;
+                    (ret_policy, proposal)
+                };
+                parsed_retention = Some((ret_policy, proposal));
                 Ok(())
             })?;
-
-            let (ret_policy, proposal) = if let Some(plan_path) = args.flag("--plan") {
-                let bytes = read_plan_bytes(
-                    &ctx.files,
-                    plan_path,
-                    RETENTION_PLAN_DOMAIN,
-                    "retention policy activation",
-                )?;
-                decode_retention_plan(&bytes)?
-            } else {
-                let authority_text = args.require("--authority", "<authority_document_oid>")?;
-                let authority = Oid(hex32(authority_text, "--authority")?);
-                let scope = parse_retention_scope(args, &ev_policy)?;
-                let floor = match (args.flag("--floor-days"), args.flag("--floor-commits")) {
-                    (Some(days), None) => {
-                        let n = days.parse::<u32>().map_err(|_| {
-                            usage(
-                                format!("--floor-days `{days}` is not a positive 32-bit integer"),
-                                FIX,
-                            )
-                        })?;
-                        fa_journal::RetentionFloor::Days(n)
-                    }
-                    (None, Some(commits)) => {
-                        let n = commits.parse::<u64>().map_err(|_| {
-                            usage(
-                                format!(
-                                    "--floor-commits `{commits}` is not a positive 64-bit integer"
-                                ),
-                                FIX,
-                            )
-                        })?;
-                        fa_journal::RetentionFloor::Commits(n)
-                    }
-                    (Some(_), Some(_)) => {
-                        return Err(usage(
-                            "specify either `--floor-days <N>` or `--floor-commits <N>`, not both",
-                            FIX,
-                        ));
-                    }
-                    (None, None) => {
-                        return Err(usage(
-                            "`fa document retention activate` requires `--floor-days <N>` or `--floor-commits <N>`",
-                            FIX,
-                        ));
-                    }
-                };
-                let from_text = args
-                    .flag("--from")
-                    .or_else(|| args.flag("--effective"))
-                    .ok_or_else(|| {
-                        usage(
-                            "`fa document retention activate` requires `--from YYYY-MM-DD`",
-                            FIX,
-                        )
-                    })?;
-                let effective_from = DateDay::parse(from_text).map_err(|e| {
-                    usage(format!("--from `{from_text}`: {e:?}"), "--from YYYY-MM-DD")
-                })?;
-                let effective_to = match args.flag("--to") {
-                    Some(to_text) => DateDay::parse(to_text).map_err(|e| {
-                        usage(format!("--to `{to_text}`: {e:?}"), "--to YYYY-MM-DD")
-                    })?,
-                    None => fa_journal::policy::OPEN_END,
-                };
-                let mut ret_policy = fa_journal::RetentionPolicy::new(
-                    book.context().book_id,
-                    scope,
-                    floor,
-                    authority,
-                    effective_from,
-                );
-                ret_policy.effective_to = effective_to;
-                if let Err(why) = ret_policy.validate() {
-                    return Err(usage(format!("retention policy is invalid: {why}"), FIX));
-                }
-                let policy_oid = ret_policy
-                    .policy_oid()
-                    .map_err(|e| Fail::Internal(format!("retention policy oid: {e}")))?;
-                let key = args
-                    .flag("--key")
-                    .map(|k| k.as_bytes().to_vec())
-                    .unwrap_or_else(|| {
-                        let oid_hex = hex(&policy_oid.0);
-                        format!("retention:activate:{}", &oid_hex[..32]).into_bytes()
-                    });
-                let description = args.flag("--description").unwrap_or("");
-                let proposal =
-                    book.prepare_retention_activation(who, &ret_policy, &key, description)?;
-                (ret_policy, proposal)
-            };
+            let (ret_policy, proposal) = parsed_retention.ok_or_else(|| {
+                Fail::Internal("retention activation plan missing after admission".into())
+            })?;
 
             let policy_oid = ret_policy
                 .policy_oid()

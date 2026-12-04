@@ -458,34 +458,38 @@ fn commit(ctx: &mut Ctx<'_>, args: &Args, path: &str, approvals: &[&str]) -> Res
         "issuing financial statements",
     )
     .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    let mut parsed_commit = None;
     let mut book = ctx.books.open_admitted(args, |book| {
         book.admit_statement_issuance(&capability)??;
+        let bytes = read_plan_bytes(
+            &ctx.files,
+            path,
+            fa_journal::issuance::PLAN_DOMAIN,
+            "statement issuance",
+        )?;
+        let plan = IssuancePlan::decode(&bytes).map_err(|e| {
+            usage(
+                format!("{path} is not a statement issuance plan: {e}"),
+                PLAN_EXAMPLE,
+            )
+        })?;
+        let digest = plan
+            .proposal_digest(book.context())
+            .map_err(|e| Fail::Internal(format!("issuance plan digest: {e}")))?;
+        let approvals = approvals
+            .iter()
+            .map(|v| {
+                Ok(fa_model::ApprovalRef {
+                    approval_vid: parse_vid(v, "--approval")?,
+                    approved_digest: digest,
+                })
+            })
+            .collect::<Result<Vec<_>, Fail>>()?;
+        parsed_commit = Some((plan, approvals));
         Ok(())
     })?;
-    let bytes = read_plan_bytes(
-        &ctx.files,
-        path,
-        fa_journal::issuance::PLAN_DOMAIN,
-        "statement issuance",
-    )?;
-    let plan = IssuancePlan::decode(&bytes).map_err(|e| {
-        usage(
-            format!("{path} is not a statement issuance plan: {e}"),
-            PLAN_EXAMPLE,
-        )
-    })?;
-    let digest = plan
-        .proposal_digest(book.context())
-        .map_err(|e| Fail::Internal(format!("issuance plan digest: {e}")))?;
-    let approvals = approvals
-        .iter()
-        .map(|v| {
-            Ok(fa_model::ApprovalRef {
-                approval_vid: parse_vid(v, "--approval")?,
-                approved_digest: digest,
-            })
-        })
-        .collect::<Result<Vec<_>, Fail>>()?;
+    let (plan, approvals) = parsed_commit
+        .ok_or_else(|| Fail::Internal("statement issuance plan missing after admission".into()))?;
     let issued = book.issue_statements(&capability, plan, approvals)??;
     ctx.out.at_book(&book)?;
     let record = &issued.record;

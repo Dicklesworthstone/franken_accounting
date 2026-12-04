@@ -106,32 +106,34 @@ pub(super) fn customs_basis(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
     let path = args.require("--from-json", "customs.json (or - for stdin)")?;
     let capability = ctx.capability(args, &["read"])?;
     // Doctrine 8: admit whole-book Read before opening or reading the JSON input,
-    // and parse the input before recording an AccessEvent.
-    let mut parsed_doc = None;
+    // and parse/validate the input before recording an AccessEvent.
+    let mut parsed_basis = None;
     let mut book = ctx.books.open_admitted(args, |book| {
         admit_whole_book_fx(book, &capability, false)?;
         let source = ctx.files.read_text(path)?;
-        parsed_doc = Some(parse_json(path, &source)?);
+        let doc = parse_json(path, &source)?;
+        super::strict_object(
+            &doc,
+            &["foreign_invoice", "rate"],
+            "customs_basis",
+            CUSTOMS_USAGE,
+        )?;
+        let foreign_text =
+            super::required_string(&doc, "foreign_invoice", "customs_basis", CUSTOMS_USAGE)?;
+        let foreign_invoice =
+            Amount::parse(foreign_text, &book.context().units).map_err(|error| {
+                usage(
+                    format!("customs_basis.foreign_invoice: {error}"),
+                    CUSTOMS_USAGE,
+                )
+            })?;
+        let rate_text = super::required_string(&doc, "rate", "customs_basis", CUSTOMS_USAGE)?;
+        let rate_oid = parse_doc_oid(rate_text, "customs_basis.rate", CUSTOMS_USAGE)?;
+        parsed_basis = Some((foreign_invoice, rate_oid));
         Ok(())
     })?;
-    let doc =
-        parsed_doc.ok_or_else(|| Fail::Internal("parsed customs-basis JSON is missing".into()))?;
-    super::strict_object(
-        &doc,
-        &["foreign_invoice", "rate"],
-        "customs_basis",
-        CUSTOMS_USAGE,
-    )?;
-    let foreign_text =
-        super::required_string(&doc, "foreign_invoice", "customs_basis", CUSTOMS_USAGE)?;
-    let foreign_invoice = Amount::parse(foreign_text, &book.context().units).map_err(|error| {
-        usage(
-            format!("customs_basis.foreign_invoice: {error}"),
-            CUSTOMS_USAGE,
-        )
-    })?;
-    let rate_text = super::required_string(&doc, "rate", "customs_basis", CUSTOMS_USAGE)?;
-    let rate_oid = parse_doc_oid(rate_text, "customs_basis.rate", CUSTOMS_USAGE)?;
+    let (foreign_invoice, rate_oid) = parsed_basis
+        .ok_or_else(|| Fail::Internal("parsed customs-basis inputs are missing".into()))?;
     let basis = book.derive_customs_basis(&capability, foreign_invoice, rate_oid)??;
 
     let foreign_unit = registered_unit_code(basis.foreign_amount.unit, &book.context().units)?;

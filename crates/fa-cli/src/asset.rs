@@ -468,6 +468,7 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let capability = ctx.capability(args, &["read", "schema_change"])?;
     let principal = ctx.principal(args);
     let bound = ctx.authority().is_some();
+    let mut parsed_new_schedule = None;
     let mut restored_schedule = None;
     let mut book = ctx.books.open_admitted(args, |book| {
         if !review_only {
@@ -515,10 +516,58 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             }
             let approval_refs = approvals(args, intent.proposal())?;
             restored_schedule = Some((intent, spec, approval_refs));
-        } else if args.flag("--digest").is_some() || args.flag("--approval").is_some() {
-            return Err(usage(
-                "approvals and a digest require an unchanged --review",
-                SCHEDULE_USAGE,
+        } else {
+            if args.flag("--digest").is_some() || args.flag("--approval").is_some() {
+                return Err(usage(
+                    "approvals and a digest require an unchanged --review",
+                    SCHEDULE_USAGE,
+                ));
+            }
+            let vid = parse_vid(required(args, "--acquisition")?, "--acquisition")?;
+            let kind = AssetCostKind::from_name(required(args, "--kind")?).ok_or_else(|| {
+                usage(
+                    "--kind must be depreciation or amortization",
+                    SCHEDULE_USAGE,
+                )
+            })?;
+            let acquisition_ordinal: u16 = required(args, "--leg")?.parse().map_err(|_| {
+                usage(
+                    "--leg must be an unsigned acquisition-leg ordinal",
+                    SCHEDULE_USAGE,
+                )
+            })?;
+            let first_period = PeriodRef {
+                calendar: book.context().calendar.id.clone(),
+                code: required(args, "--first-period")?.into(),
+            };
+            let useful_life_periods: u32 = required(args, "--periods")?.parse().map_err(|_| {
+                usage(
+                    "--periods must be a positive integer at most 1200",
+                    SCHEDULE_USAGE,
+                )
+            })?;
+            let salvage = Amount::parse(required(args, "--salvage")?, &book.context().units)
+                .map_err(|error| usage(format!("--salvage: {error}"), SCHEDULE_USAGE))?;
+            let book_id = book.context().book_id;
+            let expense_account = account_vid(book_id, required(args, "--expense")?);
+            let accumulated_account = account_vid(book_id, required(args, "--accumulated")?);
+            let rounding_law = RoundingLaw::from_name(required(args, "--rounding-law")?)
+                .ok_or_else(|| usage("unknown rounding law", SCHEDULE_USAGE))?;
+            let date = DateDay::parse(required(args, "--date")?)
+                .map_err(|error| usage(format!("--date: {error}"), SCHEDULE_USAGE))?;
+            let key = required(args, "--key")?.to_string();
+            parsed_new_schedule = Some((
+                vid,
+                kind,
+                acquisition_ordinal,
+                first_period,
+                useful_life_periods,
+                salvage,
+                expense_account,
+                accumulated_account,
+                rounding_law,
+                date,
+                key,
             ));
         }
         Ok(())
@@ -526,49 +575,40 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let (intent, spec, approval_refs) = if let Some(restored) = restored_schedule {
         restored
     } else {
-        let vid = parse_vid(required(args, "--acquisition")?, "--acquisition")?;
+        let (
+            vid,
+            kind,
+            acquisition_ordinal,
+            first_period,
+            useful_life_periods,
+            salvage,
+            expense_account,
+            accumulated_account,
+            rounding_law,
+            date,
+            key,
+        ) = parsed_new_schedule.ok_or_else(|| {
+            Fail::Internal("asset schedule arguments missing after admission".into())
+        })?;
         let (entry, _) = book
             .read_scope(principal, &capability)??
             .read_entry(vid, None)??
             .ok_or_else(|| usage("the acquisition entry does not exist", SCHEDULE_USAGE))?;
-        let book_id = book.context().book_id;
         let spec = AssetScheduleSpec {
             name: name.clone(),
-            kind: AssetCostKind::from_name(required(args, "--kind")?).ok_or_else(|| {
-                usage(
-                    "--kind must be depreciation or amortization",
-                    SCHEDULE_USAGE,
-                )
-            })?,
+            kind,
             acquisition: EntryRef {
                 vid,
                 entry_digest: entry.entry_digest,
             },
-            acquisition_ordinal: required(args, "--leg")?.parse().map_err(|_| {
-                usage(
-                    "--leg must be an unsigned acquisition-leg ordinal",
-                    SCHEDULE_USAGE,
-                )
-            })?,
-            first_period: PeriodRef {
-                calendar: book.context().calendar.id.clone(),
-                code: required(args, "--first-period")?.into(),
-            },
-            useful_life_periods: required(args, "--periods")?.parse().map_err(|_| {
-                usage(
-                    "--periods must be a positive integer at most 1200",
-                    SCHEDULE_USAGE,
-                )
-            })?,
-            salvage: Amount::parse(required(args, "--salvage")?, &book.context().units)
-                .map_err(|error| usage(format!("--salvage: {error}"), SCHEDULE_USAGE))?,
-            expense_account: account_vid(book_id, required(args, "--expense")?),
-            accumulated_account: account_vid(book_id, required(args, "--accumulated")?),
-            rounding_law: RoundingLaw::from_name(required(args, "--rounding-law")?)
-                .ok_or_else(|| usage("unknown rounding law", SCHEDULE_USAGE))?,
+            acquisition_ordinal,
+            first_period,
+            useful_life_periods,
+            salvage,
+            expense_account,
+            accumulated_account,
+            rounding_law,
         };
-        let date = DateDay::parse(required(args, "--date")?)
-            .map_err(|error| usage(format!("--date: {error}"), SCHEDULE_USAGE))?;
         let description = book.seal_text(
             args.flag("--description")
                 .unwrap_or("Finite straight-line asset-cost schedule"),
@@ -578,7 +618,7 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             principal,
             &spec,
             date,
-            required(args, "--key")?.as_bytes(),
+            key.as_bytes(),
             description,
         )
         .map_err(|error| usage(format!("asset schedule: {error}"), SCHEDULE_USAGE))?;

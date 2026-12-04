@@ -454,6 +454,7 @@ fn commit_activation(
     approvals: &[&str],
 ) -> Result<(), Fail> {
     let capability = ctx.capability(args, &["rule_change"])?;
+    let mut parsed_activation = None;
     let mut book = ctx.books.open_admitted(args, |book| {
         fa_policy::admit_class(
             &capability,
@@ -468,32 +469,35 @@ fn commit_activation(
         )
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         book.admit_current(&capability)??;
+        let bytes = read_plan_bytes(
+            &ctx.files,
+            path,
+            RULE_ACTIVATION_PLAN_DOMAIN,
+            "rule activation",
+        )?;
+        let plan = RuleActivationPlan::decode(&bytes).map_err(|e| {
+            usage(
+                format!("{path} is not a rule activation plan: {e}"),
+                ACTIVATE,
+            )
+        })?;
+        let digest = plan
+            .proposal_digest(book.context())
+            .map_err(|e| Fail::Internal(format!("rule activation digest: {e}")))?;
+        let approvals = approvals
+            .iter()
+            .map(|v| {
+                Ok(fa_model::ApprovalRef {
+                    approval_vid: parse_vid(v, "--approval")?,
+                    approved_digest: digest,
+                })
+            })
+            .collect::<Result<Vec<_>, Fail>>()?;
+        parsed_activation = Some((plan, approvals));
         Ok(())
     })?;
-    let bytes = read_plan_bytes(
-        &ctx.files,
-        path,
-        RULE_ACTIVATION_PLAN_DOMAIN,
-        "rule activation",
-    )?;
-    let plan = RuleActivationPlan::decode(&bytes).map_err(|e| {
-        usage(
-            format!("{path} is not a rule activation plan: {e}"),
-            ACTIVATE,
-        )
-    })?;
-    let digest = plan
-        .proposal_digest(book.context())
-        .map_err(|e| Fail::Internal(format!("rule activation digest: {e}")))?;
-    let approvals = approvals
-        .iter()
-        .map(|v| {
-            Ok(fa_model::ApprovalRef {
-                approval_vid: parse_vid(v, "--approval")?,
-                approved_digest: digest,
-            })
-        })
-        .collect::<Result<Vec<_>, Fail>>()?;
+    let (plan, approvals) = parsed_activation
+        .ok_or_else(|| Fail::Internal("rule activation plan missing after admission".into()))?;
     let activated = book.activate_rule_version(&capability, plan, approvals)??;
     ctx.out.at_book(&book)?;
     ctx.out.event(

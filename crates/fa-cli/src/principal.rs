@@ -123,12 +123,20 @@ fn key_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let routed = ctx.routed_through_daemon();
     let capability = ctx.capability(args, &["approve"])?;
     let principal = capability.holder();
-    let mut book = ctx
-        .books
-        .open_admitted(args, |book| admit_key_control(book, &capability))?;
-    let key = load_principal_key_from_files(&ctx.files, routed, args, "--sign-key")?
-        .ok_or_else(|| usage("principal key add needs --sign-key <key file>", ADD_EXAMPLE))?;
-    let endorse = load_principal_key_from_files(&ctx.files, routed, args, "--endorse-key")?;
+    let mut key = None;
+    let mut endorse = None;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        admit_key_control(book, &capability)?;
+        key = Some(
+            load_principal_key_from_files(&ctx.files, routed, args, "--sign-key")?.ok_or_else(
+                || usage("principal key add needs --sign-key <key file>", ADD_EXAMPLE),
+            )?,
+        );
+        endorse = load_principal_key_from_files(&ctx.files, routed, args, "--endorse-key")?;
+        Ok(())
+    })?;
+    let key =
+        key.ok_or_else(|| Fail::Internal("principal signing key missing after admission".into()))?;
     let chain = book.principal_keys(&capability, principal)??;
     // Re-adding a key the chain holds is a retry: it answers with the
     // recorded generation, endorsed as it was.
@@ -261,9 +269,20 @@ fn key_retire(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .transpose()?;
     let capability = ctx.capability(args, &["approve"])?;
     let principal = capability.holder();
-    let mut book = ctx
-        .books
-        .open_admitted(args, |book| admit_key_control(book, &capability))?;
+    let mut key = None;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        admit_key_control(book, &capability)?;
+        if !prepare {
+            key = load_principal_key_from_files(&ctx.files, false, args, "--sign-key")?;
+            if signed.is_none() && key.is_none() {
+                return Err(usage(
+                    "supply a signing key or a signed retirement",
+                    RETIRE_EXAMPLE,
+                ));
+            }
+        }
+        Ok(())
+    })?;
     if prepare {
         // Keep the last generation visible here so an exact signed retirement
         // can be retried after publication. Submission rechecks its identity.
@@ -295,7 +314,6 @@ fn key_retire(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         );
         return Ok(());
     }
-    let key = load_principal_key_from_files(&ctx.files, false, args, "--sign-key")?;
     let key_id = signed
         .as_ref()
         .map(|retirement| retirement.key_id)
