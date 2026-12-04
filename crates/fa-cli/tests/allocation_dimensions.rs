@@ -882,10 +882,19 @@ fn allocation_export_refuses_unusable_workpaper_destination_before_writing_revie
         r#""method":"largest_remainder""#,
         TARGETS,
     );
-    let review = f.dir.join("allocation.review");
+    let reviews = f.dir.join("reviews");
+    std::fs::create_dir(&reviews).unwrap();
+    let review = reviews.join("allocation.review");
     let review_arg = review.to_str().unwrap();
     let occupied = write(&f.dir, "occupied.basis", b"existing Workpaper");
-    let alias = format!("{}/./allocation.review", f.dir.display());
+    let alias = format!("{}/./allocation.review", reviews.display());
+    let upper_directory = f.dir.join("REVIEWS");
+    let case_alias = if upper_directory.is_dir() {
+        upper_directory
+    } else {
+        reviews
+    }
+    .join("ALLOCATION.REVIEW");
     let missing = f.dir.join("missing/driver.basis");
     let prefix = f.head();
     let args = ["allocate", "--intent", &intent, "--review-out", review_arg];
@@ -893,6 +902,7 @@ fn allocation_export_refuses_unusable_workpaper_destination_before_writing_revie
     for (destination, problem) in [
         (occupied.as_str(), "already exists"),
         (alias.as_str(), "same file"),
+        (case_alias.to_str().unwrap(), "differ only by ASCII case"),
         (missing.to_str().unwrap(), "output directory"),
     ] {
         let (exit, event) = run(
@@ -906,11 +916,14 @@ fn allocation_export_refuses_unusable_workpaper_destination_before_writing_revie
             event.render()
         );
         assert!(!review.exists(), "refusal created {}", review.display());
+        assert!(!case_alias.exists());
         assert_eq!(f.head(), prefix);
     }
     assert_eq!(std::fs::read(&occupied).unwrap(), b"existing Workpaper");
 
-    let driver = f.dir.join("new-driver.basis");
+    let workpapers = f.dir.join("workpapers");
+    std::fs::create_dir(&workpapers).unwrap();
+    let driver = workpapers.join("ALLOCATION.REVIEW");
     let exported = ok(
         &f.book,
         &[

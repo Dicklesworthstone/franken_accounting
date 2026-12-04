@@ -13101,6 +13101,25 @@ fn allocation_export_target(files: &Files, path: &str, flag: &str) -> Result<Pat
     }
 }
 
+fn same_allocation_export_directory(review: &Path, workpaper: &Path) -> bool {
+    if review == workpaper {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Canonicalization can preserve different case spellings of one directory.
+        std::fs::metadata(review)
+            .ok()
+            .zip(std::fs::metadata(workpaper).ok())
+            .is_some_and(|(review, workpaper)| {
+                review.dev() == workpaper.dev() && review.ino() == workpaper.ino()
+            })
+    }
+    #[cfg(not(unix))]
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_allocation_reviewed(
     out: &Out,
@@ -13123,13 +13142,30 @@ fn emit_allocation_reviewed(
         .flag("--workpaper-out")
         .map(|path| -> Result<_, Fail> {
             let driver_target = allocation_export_target(files, path, "--workpaper-out")?;
-            if let Some(review_path) = review_out
-                && allocation_export_target(files, review_path, "--review-out")? == driver_target
-            {
-                return Err(usage(
-                    "--review-out and --workpaper-out name the same file",
-                    "choose distinct new output files for the review and its Workpaper",
-                ));
+            if let Some(review_path) = review_out {
+                let review_target = allocation_export_target(files, review_path, "--review-out")?;
+                let review_name = review_target.file_name();
+                let driver_name = driver_target.file_name();
+                // Reject ASCII case aliases even on case-sensitive filesystems.
+                if review_name.zip(driver_name).is_some_and(|(review, driver)| {
+                    review
+                        .as_encoded_bytes()
+                        .eq_ignore_ascii_case(driver.as_encoded_bytes())
+                }) && review_target
+                    .parent()
+                    .zip(driver_target.parent())
+                    .is_some_and(|(review, driver)| same_allocation_export_directory(review, driver))
+                {
+                    let message = if review_name == driver_name {
+                        "--review-out and --workpaper-out name the same file"
+                    } else {
+                        "--review-out and --workpaper-out differ only by ASCII case in the same directory"
+                    };
+                    return Err(usage(
+                        message,
+                        "choose distinct new output files for the review and its Workpaper",
+                    ));
+                }
             }
             Ok((path, posting.basis_bytes()?))
         })
