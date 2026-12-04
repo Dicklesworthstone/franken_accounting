@@ -107,7 +107,7 @@ fn a_saved_recurring_plan_requires_independent_approval_then_lists_and_cancels_a
     let chart = write(
         &dir,
         "chart.json",
-        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"}]}"#,
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"1010","name":"Reserve bank","type":"Asset","unit":"USD"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"}]}"#,
     );
     ok(&book, &["chart", "import", &chart]);
     let source = write(
@@ -476,15 +476,69 @@ fn a_saved_recurring_plan_requires_independent_approval_then_lists_and_cancels_a
 
     // Keep the standalone sweep coverage above, then exercise the same
     // posting laws through a reviewed durable close and separate processes.
-    let extra = ok(
+    exercise_reviewed_recurring_close(&book, &template, "january", None);
+
+    // Reconcile an actual period-end statement for a different account so
+    // this run can verify the original attestation after the rent posts.
+    let statement = write(
+        &dir,
+        "reserve.mt940",
+        ":20:CLOSE-RESERVE\n:25:RESERVE\n:28C:1\n:60F:C260101USD0,\n:62F:C260131USD0,\n",
+    );
+    let imported = ok(
         &book,
+        &[
+            "bank",
+            "import",
+            &statement,
+            "--bank-format",
+            "mt940",
+            "--account",
+            "1010",
+        ],
+    );
+    let manifest = text(&imported, "manifest_oid");
+    let reconciled = ok(
+        &book,
+        &[
+            "bank",
+            "reconcile",
+            "--import",
+            manifest,
+            "--source-known-at",
+            &head(&book).to_string(),
+            "--as",
+            "statement-reviewer",
+            "--grant",
+            "privileged",
+            "--yes",
+        ],
+    );
+    let attestation = text(get(&reconciled, "reconciliation"), "attestation_vid");
+    exercise_reviewed_recurring_close(
+        &book,
+        &template,
+        "january-bank",
+        Some((manifest, attestation)),
+    );
+}
+
+fn exercise_reviewed_recurring_close(
+    book: &Path,
+    template: &str,
+    name: &str,
+    bank: Option<(&str, &str)>,
+) {
+    let schedule = format!("{name}-rent");
+    let extra = ok(
+        book,
         &[
             "schedule",
             "recurring",
             "create",
-            "reviewed-rent",
+            &schedule,
             "--template",
-            &template,
+            template,
             "--every-months",
             "1",
             "--month-end",
@@ -495,7 +549,7 @@ fn a_saved_recurring_plan_requires_independent_approval_then_lists_and_cancels_a
         ],
     );
     let extra_approval = ok(
-        &book,
+        book,
         &[
             "approve",
             "--proposal",
@@ -505,33 +559,40 @@ fn a_saved_recurring_plan_requires_independent_approval_then_lists_and_cancels_a
         ],
     );
     ok(
-        &book,
+        book,
         &[
             "schedule",
             "recurring",
             "create",
-            "reviewed-rent",
+            &schedule,
             "--plan",
             text(&extra, "bytes"),
             "--approval",
             text(&extra_approval, "approval_vid"),
         ],
     );
-    let prefix = head(&book);
-    let tasks = format!(r#"[{{"id":"recurring","post_recurring":{prefix}}}]"#);
-    let started = ok(
-        &book,
-        &[
-            "close",
-            "start",
-            "--run",
-            "january",
-            "--period",
-            "FY2026-P01",
-            "--tasks",
-            &tasks,
-        ],
-    );
+    let prefix = head(book);
+    let mut tasks = format!(r#"[{{"id":"recurring","post_recurring":{prefix}}}"#);
+    if let Some((manifest, _)) = bank {
+        tasks.push_str(&format!(
+            r#",{{"id":"verify-bank","depends_on":["recurring"],"verify_bank_reconciliation":"D:{manifest}"}}"#,
+        ));
+    }
+    tasks.push(']');
+    let mut start = vec![
+        "close",
+        "start",
+        "--run",
+        name,
+        "--period",
+        "FY2026-P01",
+        "--tasks",
+        &tasks,
+    ];
+    if bank.is_some() {
+        start.extend(["--grant", "reconcile"]);
+    }
+    let started = ok(book, &start);
     assert_eq!(
         text(
             &get(get(&started, "run"), "tasks").as_arr().unwrap()[0],
@@ -539,13 +600,17 @@ fn a_saved_recurring_plan_requires_independent_approval_then_lists_and_cancels_a
         ),
         "post-recurring"
     );
-    let digest = {
-        let mut book = open();
-        let reviewer =
-            fa_policy::Capability::embedded(fgdb_types::VId(7), &["read", "produce"]).unwrap();
+    let certify = || {
+        let keys = fa::BookKeys::load(&book.join("book.keys")).unwrap();
+        let mut book = fa::Book::open_dir(book, keys, fa::Entropy::production()).unwrap();
+        let mut ops = vec!["read", "produce"];
+        if bank.is_some() {
+            ops.push("reconcile");
+        }
+        let reviewer = fa_policy::Capability::embedded(fgdb_types::VId(7), &ops).unwrap();
         let principal = reviewer.holder();
         let reviewed = book
-            .certify_close_run_rehearsal(principal, &reviewer, "january")
+            .certify_close_run_rehearsal(principal, &reviewer, name)
             .unwrap()
             .unwrap();
         book.retain_close_run_rehearsal(principal, &reviewer, &reviewed.certificate)
@@ -559,12 +624,13 @@ fn a_saved_recurring_plan_requires_independent_approval_then_lists_and_cancels_a
             .collect::<String>();
         format!("C:{hex}")
     };
-    let before_step = head(&book);
-    let step = [
+    let digest = certify();
+    let before_step = head(book);
+    let mut step = vec![
         "close",
         "step",
         "--run",
-        "january",
+        name,
         "--task",
         "recurring",
         "--rehearsal",
@@ -573,15 +639,58 @@ fn a_saved_recurring_plan_requires_independent_approval_then_lists_and_cancels_a
         "system",
         "--yes",
     ];
-    let posted = ok(&book, &step);
+    if bank.is_some() {
+        let (exit, refused) = run(book, &step);
+        assert_eq!(exit, 7, "{}", refused.render());
+        assert_eq!(
+            text(&refused, "refusal_id"),
+            fa_journal::refusal::code::CAPABILITY
+        );
+        assert!(text(&refused, "message").contains("reconcile"));
+        assert_eq!(
+            head(book),
+            before_step,
+            "the refused task publishes nothing"
+        );
+        step.extend(["--grant", "reconcile"]);
+    }
+    let posted = ok(book, &step);
     assert_eq!(text(&posted, "event"), "close_task_recorded");
     assert_eq!(get(&posted, "already_recorded"), &Json::Bool(false));
     assert_eq!(
         integer(get(&posted, "receipt"), "recorded_at"),
         before_step + 1
     );
-    let recovered = ok(&book, &step);
+    let recovered = ok(book, &step);
     assert_eq!(get(&recovered, "already_recorded"), &Json::Bool(true));
     assert_eq!(get(&recovered, "receipt"), get(&posted, "receipt"));
-    assert_eq!(head(&book), before_step + 1);
+    assert_eq!(head(book), before_step + 1);
+    if let Some((_, attestation)) = bank {
+        let digest = certify();
+        let before_bank = head(book);
+        let checked = ok(
+            book,
+            &[
+                "close",
+                "step",
+                "--run",
+                name,
+                "--task",
+                "verify-bank",
+                "--rehearsal",
+                &digest,
+                "--as",
+                "controller",
+                "--grant",
+                "reconcile",
+                "--yes",
+            ],
+        );
+        assert_eq!(text(get(&checked, "receipt"), "effect"), attestation);
+        assert_eq!(get(get(&checked, "run"), "complete"), &Json::Bool(true));
+        assert_eq!(head(book), before_bank + 1);
+        let preview = ok(book, &["close", "dry-run", "--run", name]);
+        assert_eq!(get(&preview, "complete_on_trunk"), &Json::Bool(true));
+        assert_eq!(head(book), before_bank + 1);
+    }
 }

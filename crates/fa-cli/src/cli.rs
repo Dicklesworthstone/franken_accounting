@@ -3119,6 +3119,15 @@ fn admit_bound_command(ctx: &Ctx<'_>, verb: &Verb, args: &Args) -> Result<(), Fa
                 Fail::Refusal(refusal)
             })?;
     }
+    // A timed daemon uses this admission before recording a command tick.
+    // CloseControl publishes only through the direct-write admission path.
+    if verb.name == "close"
+        && matches!(sub, Some("step" | "run"))
+        && !close_task_plan_only(&verb.name, args)
+    {
+        fa_policy::admit_direct_write(authority.capability())
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    }
     // Certifying these reports retains an immutable certificate. Refuse an
     // unsupported rehearsal prerequisite before opening the book, including
     // the AccessEvent a bound read would otherwise publish on its first open.
@@ -3128,6 +3137,33 @@ fn admit_bound_command(ctx: &Ctx<'_>, verb: &Verb, args: &Args) -> Result<(), Fa
     {
         fa_policy::admit_direct_write(authority.capability())
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    }
+    let preview_or_branch = admission_args.switch("--dry-run")
+        || admission_args.switch("--review-only")
+        || admission_args.flag("--review-out").is_some()
+        || admission_args.flag("--draft").is_some()
+        || admission_args.flag("--scenario").is_some();
+    let direct_trunk_review_or_write = !preview_or_branch
+        && ((verb.name == "post" && admission_args.flag("--review").is_some())
+            || (verb.name == "close"
+                && (sub == Some("map")
+                    || (sub == Some("year-end") && admission_args.switch("--yes"))))
+            || (matches!(verb.name.as_str(), "allocate" | "settle")
+                && sub != Some("approve")
+                && !admission_args.switch("--approve"))
+            || (matches!(verb.name.as_str(), "reverse" | "replace")
+                && admission_args.flag("--review").is_some())
+            || (verb.name == "event" && sub == Some("record")));
+    if direct_trunk_review_or_write {
+        fa_policy::admit_direct_write(authority.capability())
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        if !matches!(verb.name.as_str(), "reverse" | "replace")
+            && authority.capability().profile() == fa_policy::Profile::Agent
+        {
+            return Err(Fail::Refusal(fa_journal::policy::refusal(
+                &fa_policy::Denial::AgentOnTrunk,
+            )));
+        }
     }
     bound_scope_refusal(
         authority.capability(),

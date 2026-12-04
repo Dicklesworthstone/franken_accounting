@@ -296,6 +296,16 @@ fn admit<V: Vfs + Clone>(
     admit_at(db, book, capability, transition, None)
 }
 
+fn close_transition_op(transition: &str) -> Result<Op, KernelError> {
+    policy::steward()?
+        .transition_op("CloseControl", transition)
+        .ok_or_else(|| {
+            corrupt(format!(
+                "no registered CloseControl {transition} authority rule"
+            ))
+        })
+}
+
 fn admit_at<V: Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
@@ -303,17 +313,7 @@ fn admit_at<V: Vfs + Clone>(
     transition: Option<&str>,
     known_at: Option<CommitSeq>,
 ) -> Outcome<()> {
-    let op = transition
-        .map(|transition| {
-            policy::steward()?
-                .transition_op("CloseControl", transition)
-                .ok_or_else(|| {
-                    corrupt(format!(
-                        "no registered CloseControl {transition} authority rule"
-                    ))
-                })
-        })
-        .transpose()?;
+    let op = transition.map(close_transition_op).transpose()?;
     let permission = fa_policy::admit_read(capability, capability.holder(), book.book_id).and_then(
         |()| match op {
             Some(op) => fa_policy::admit_class(
@@ -442,6 +442,40 @@ pub fn admit_close_run_bank_sources<V: Vfs + Clone>(
         return Ok(Err(refusal));
     }
     admit_pending_bank_task(db, book, capability, name, task_id, known_at)
+}
+
+/// Admit read-only planning before the facade hydrates close history.
+pub fn admit_close_task_transition_plan<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    capability: &Capability,
+    name: &str,
+    task_id: &str,
+) -> Outcome<()> {
+    let intent = Intent {
+        principal: capability.holder(),
+        trunk: true,
+        op: close_transition_op("CompleteTask")?,
+        book: book.book_id,
+        legs: &[],
+    };
+    let permission =
+        fa_policy::admit_read(capability, intent.principal, book.book_id).and_then(|()| {
+            fa_policy::admit_preparation(
+                capability,
+                &intent,
+                &fa_policy::Reach::whole_book(true),
+                None,
+                Some(EntryClass::CLOSE_CONTROL),
+            )
+        });
+    if let Err(denial) = permission {
+        return Ok(Err(policy::refusal(&denial)));
+    }
+    if let Err(refusal) = policy::current_at(db, book, capability)? {
+        return Ok(Err(refusal));
+    }
+    admit_pending_bank_task(db, book, capability, name, Some(task_id), None)
 }
 
 fn target(transition: PeriodTransition) -> Result<u8, Refusal> {
@@ -2324,11 +2358,7 @@ pub fn plan_close_task_transition<V: Vfs + Clone>(
     key: &[u8],
     description: Erasable<String>,
 ) -> Outcome<TransitionPlan> {
-    if let Err(refusal) = admit(db, book, capability, Some("CompleteTask"))? {
-        return Ok(Err(refusal));
-    }
-    if let Err(refusal) = admit_pending_bank_task(db, book, capability, name, Some(task_id), None)?
-    {
+    if let Err(refusal) = admit_close_task_transition_plan(db, book, capability, name, task_id)? {
         return Ok(Err(refusal));
     }
     let Some(view) = read_view(db, cx, book, name)? else {

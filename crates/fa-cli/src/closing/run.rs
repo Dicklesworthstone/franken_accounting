@@ -1047,17 +1047,19 @@ pub(super) fn step(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             body.id == task && matches!(body.action, CloseTaskBodyAction::PostRecurring(_))
         }) {
             principal = fa_journal::rows::system_principal(book.context().book_id);
-            capability = fa_policy::Capability::new(
-                principal,
-                fa_policy::Profile::System,
-                &[
-                    fa_policy::Op::Read,
-                    fa_policy::Op::Close,
-                    fa_policy::Op::Post,
-                ],
-                principal,
-            )
-            .map_err(|error| Fail::Internal(error.to_string()))?;
+            let mut ops = vec![
+                fa_policy::Op::Read,
+                fa_policy::Op::Close,
+                fa_policy::Op::Post,
+            ];
+            // The recurring task replays the whole review, including bank
+            // checkpoints when the embedded operator explicitly granted access.
+            if capability.holds(fa_policy::Op::Reconcile) {
+                ops.push(fa_policy::Op::Reconcile);
+            }
+            capability =
+                fa_policy::Capability::new(principal, fa_policy::Profile::System, &ops, principal)
+                    .map_err(|error| Fail::Internal(error.to_string()))?;
         }
     }
     let plan = args

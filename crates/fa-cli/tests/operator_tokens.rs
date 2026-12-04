@@ -264,6 +264,95 @@ fn a_requires_dry_run_token_cannot_close_a_period_without_a_supported_rehearsal(
 }
 
 #[test]
+fn a_requires_dry_run_controller_can_prepare_but_cannot_publish_a_close_task() {
+    let mut f = Fixture::new(0xbd);
+    let started = f.owner(&[
+        "close",
+        "start",
+        "--run",
+        "review-close",
+        "--period",
+        PERIOD,
+        "--tasks",
+        r#"[{"id":"finish","transition":"soft-close"}]"#,
+    ]);
+    let controller = token(
+        "rehearsed-close-planner",
+        &[Op::Read, Op::Close, Op::Approve],
+        39,
+    );
+    let restricted = f.issue(&requiring_dry_run(&controller));
+    let publisher = f.issue(&controller);
+    let preflight = |f: &mut Fixture, authority: &LaunchAuthority, words: &[&str]| {
+        preflight_for_daemon(
+            &args(words),
+            &mut f.book,
+            f.dir.join("book"),
+            Some(f.dir.clone()),
+            None,
+            Some(authority),
+        )
+    };
+    let before = f.book.head().unwrap();
+    let preview = [
+        "close",
+        "step",
+        "--run",
+        "review-close",
+        "--task",
+        "finish",
+        "--key",
+        "review-close-finish",
+        "--reason",
+        "Scheduled",
+        "--dry-run",
+    ];
+    assert_eq!(preflight(&mut f, &restricted, &preview), Ok(false));
+    assert_eq!(f.book.head().unwrap(), before);
+    let plan = f.ok(&restricted, &preview, None);
+    assert_eq!(text(&plan, "event"), "close_task_planned");
+    assert_eq!(text(&plan, "period"), PERIOD);
+    assert_eq!(text(&plan, "from"), "Open");
+    assert_eq!(text(&plan, "to"), "SoftClosed");
+    let after = f.book.head().unwrap();
+    assert_eq!(after.0, before.0 + 1);
+    let access = f.owner(&["access", "log", "--since", &before.0.to_string()]);
+    assert_eq!(field(&access, "count"), &Json::Int(1));
+
+    let step = [
+        "close",
+        "step",
+        "--run",
+        "review-close",
+        "--task",
+        "finish",
+        "--plan",
+        "-",
+        "--yes",
+    ];
+    for command in [
+        &step[..],
+        &["close", "run", "--run", "review-close", "--yes"][..],
+    ] {
+        let (exit, out) = preflight(&mut f, &restricted, command)
+            .expect_err("a refused close must not request a command tick");
+        assert_eq!(exit, 7, "{out:?}");
+        let refusal = event(&out);
+        assert_eq!(text(&refusal, "refusal_id"), "FA-REF-011");
+        assert!(text(&refusal, "message").contains("requires_dry_run"));
+        assert_eq!(preflight(&mut f, &publisher, command), Ok(true));
+        assert_eq!(f.book.head().unwrap(), after);
+    }
+    let (exit, refused) = f.run(&restricted, &step, Some(text(&plan, "bytes")));
+    assert_eq!(exit, 7, "{}", refused.render());
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-011");
+    assert!(text(&refused, "message").contains("requires_dry_run"));
+    let status = f.owner(&["close", "status", "--run", "review-close"]);
+    assert_eq!(field(&status, "run"), field(&started, "run"));
+    assert_eq!(f.book.head().unwrap(), after);
+}
+
+#[test]
 fn a_requires_dry_run_token_cannot_place_a_legal_hold_without_a_supported_rehearsal() {
     let mut f = Fixture::new(0xb6);
     std::fs::write(

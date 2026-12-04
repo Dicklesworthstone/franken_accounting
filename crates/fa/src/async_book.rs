@@ -2635,12 +2635,14 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         key: &[u8],
         description: &str,
     ) -> Outcome<fa_journal::TransitionPlan> {
-        if let Err(refusal) =
-            self.admit_close_run_bank_sources(cx, name, Some(task), None, capability)?
-        {
+        if let Err(refusal) = self.query(cx, |db, book| {
+            Ok(fa_journal::close_run::admit_close_task_transition_plan(
+                db, book, capability, name, task,
+            )?)
+        })? {
             return Ok(Err(refusal));
         }
-        if let Err(refusal) = self.prepare_close_history(cx, capability, true).await? {
+        if let Err(refusal) = self.prepare_close_history(cx, capability, false).await? {
             return Ok(Err(refusal));
         }
         let description = self.seal_text(cx, description)?;
