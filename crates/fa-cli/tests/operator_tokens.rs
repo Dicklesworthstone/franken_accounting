@@ -353,6 +353,62 @@ fn a_requires_dry_run_controller_can_prepare_but_cannot_publish_a_close_task() {
 }
 
 #[test]
+fn malformed_close_step_refuses_before_a_daemon_tick() {
+    let mut f = Fixture::new(0xcb);
+    let controller = f.issue(&token(
+        "close-argument-controller",
+        &[Op::Read, Op::Close, Op::Approve],
+        43,
+    ));
+    let before = f.book.head().unwrap();
+    let base = [
+        "close",
+        "step",
+        "--run",
+        "review-close",
+        "--task",
+        "finish",
+        "--yes",
+    ];
+    for (flags, message) in [
+        (
+            &["--dry-run", "--plan", "-"][..],
+            "preview cannot consume a plan",
+        ),
+        (
+            &["--dry-run", "--approval", "01"][..],
+            "preview cannot consume a plan",
+        ),
+        (
+            &["--plan", "-", "--key", "changed"][..],
+            "plan already binds its key",
+        ),
+        (
+            &["--approval", "01"][..],
+            "draft and verification tasks accept no extra approval references",
+        ),
+    ] {
+        let words = [base.as_slice(), flags].concat();
+        let (exit, captured) = preflight_for_daemon(
+            &args(&words),
+            &mut f.book,
+            f.dir.join("book"),
+            Some(f.dir.clone()),
+            None,
+            Some(&controller),
+        )
+        .expect_err("malformed close must fail before the daemon can request a tick");
+        let preflight = event(&captured);
+        assert_eq!(exit, 2, "{}", preflight.render());
+        assert!(text(&preflight, "message").contains(message));
+        let (direct_exit, direct) = f.run(&controller, &words, None);
+        assert_eq!(direct_exit, exit, "{}", direct.render());
+        assert_eq!(text(&direct, "message"), text(&preflight, "message"));
+        assert_eq!(f.book.head().unwrap(), before);
+    }
+}
+
+#[test]
 fn a_requires_dry_run_token_cannot_place_a_legal_hold_without_a_supported_rehearsal() {
     let mut f = Fixture::new(0xb6);
     std::fs::write(

@@ -11,6 +11,7 @@ mod rehearsal;
 mod run;
 pub(crate) use draft_review::render_draft_diff;
 pub(crate) use rehearsal::render as render_close_run_rehearsal;
+pub(crate) use run::close_step_arguments;
 
 use std::collections::BTreeMap;
 

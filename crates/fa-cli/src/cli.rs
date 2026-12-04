@@ -1579,6 +1579,9 @@ pub fn preflight_for_daemon(
         true,
         |ctx, reg, args| {
             dispatch_with(ctx, reg, args, |ctx, verb, args, _handler| {
+                if verb.name == "close" && args.positional.get(1).is_some_and(|sub| sub == "step") {
+                    crate::closing::close_step_arguments(args)?;
+                }
                 if !needs_command_time_evidence(&verb.name, args) {
                     return Ok(());
                 }
@@ -13050,6 +13053,41 @@ fn render_proposal_legs(
     Ok((legs, human_legs))
 }
 
+fn allocation_export_target(files: &Files, path: &str, flag: &str) -> Result<PathBuf, Fail> {
+    let target = files.resolve(path);
+    let unavailable = |reason: &str| {
+        usage(
+            format!("cannot create {flag} file {path}: {reason}"),
+            format!("choose a new path for {flag} in an existing directory"),
+        )
+    };
+    let name = target.file_name().filter(|name| {
+        path != "-"
+            && !path.is_empty()
+            && target
+                .as_os_str()
+                .as_encoded_bytes()
+                .ends_with(name.as_encoded_bytes())
+    });
+    let name = name.ok_or_else(|| unavailable("expected a file name"))?;
+    let parent = target
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = parent
+        .canonicalize()
+        .map_err(|error| unavailable(&format!("cannot resolve output directory: {error}")))?;
+    if !parent.is_dir() {
+        return Err(unavailable("output directory is not a directory"));
+    }
+    let resolved = parent.join(name);
+    match std::fs::symlink_metadata(&resolved) {
+        Ok(_) => Err(unavailable("destination already exists")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(resolved),
+        Err(error) => Err(unavailable(&error.to_string())),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_allocation_reviewed(
     out: &Out,
@@ -13067,14 +13105,30 @@ fn emit_allocation_reviewed(
     driver_oid: Oid,
     bytes: &[u8],
 ) -> Result<(), Fail> {
-    if let Some(path) = args.flag("--review-out") {
+    let review_out = args.flag("--review-out");
+    let workpaper = args
+        .flag("--workpaper-out")
+        .map(|path| -> Result<_, Fail> {
+            let driver_target = allocation_export_target(files, path, "--workpaper-out")?;
+            if let Some(review_path) = review_out
+                && allocation_export_target(files, review_path, "--review-out")? == driver_target
+            {
+                return Err(usage(
+                    "--review-out and --workpaper-out name the same file",
+                    "choose distinct new output files for the review and its Workpaper",
+                ));
+            }
+            Ok((path, posting.basis_bytes()?))
+        })
+        .transpose()?;
+    if let Some(path) = review_out {
         write_review_file(files, path, bytes)?;
     }
-    if let Some(path) = args.flag("--workpaper-out") {
+    if let Some((path, basis)) = workpaper {
         write_new_output_file(
             files,
             path,
-            &posting.basis_bytes()?,
+            &basis,
             "allocation Workpaper",
             "--workpaper-out",
         )?;

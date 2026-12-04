@@ -874,6 +874,58 @@ fn dimensional_allocation_review_approval_plan_and_exact_retry_preserve_destinat
 }
 
 #[test]
+fn allocation_export_refuses_unusable_workpaper_destination_before_writing_review() {
+    let f = Fixture::new();
+    let intent = f.allocation(
+        "paired-review-exports",
+        r#""source_period":"FY2026-P03","unit":"USD""#,
+        r#""method":"largest_remainder""#,
+        TARGETS,
+    );
+    let review = f.dir.join("allocation.review");
+    let review_arg = review.to_str().unwrap();
+    let occupied = write(&f.dir, "occupied.basis", b"existing Workpaper");
+    let alias = format!("{}/./allocation.review", f.dir.display());
+    let missing = f.dir.join("missing/driver.basis");
+    let prefix = f.head();
+    let args = ["allocate", "--intent", &intent, "--review-out", review_arg];
+
+    for (destination, problem) in [
+        (occupied.as_str(), "already exists"),
+        (alias.as_str(), "same file"),
+        (missing.to_str().unwrap(), "output directory"),
+    ] {
+        let (exit, event) = run(
+            &f.book,
+            &[args.as_slice(), &["--workpaper-out", destination]].concat(),
+        );
+        assert_eq!(exit, 2, "{}", event.render());
+        assert!(
+            text(&event, "message").contains(problem),
+            "{}",
+            event.render()
+        );
+        assert!(!review.exists(), "refusal created {}", review.display());
+        assert_eq!(f.head(), prefix);
+    }
+    assert_eq!(std::fs::read(&occupied).unwrap(), b"existing Workpaper");
+
+    let driver = f.dir.join("new-driver.basis");
+    let exported = ok(
+        &f.book,
+        &[
+            args.as_slice(),
+            &["--workpaper-out", driver.to_str().unwrap()],
+        ]
+        .concat(),
+    );
+    assert_eq!(text(&exported, "event"), "allocation_reviewed");
+    assert!(std::fs::metadata(review).unwrap().len() > 0);
+    assert!(std::fs::metadata(driver).unwrap().len() > 0);
+    assert_eq!(f.head(), prefix);
+}
+
+#[test]
 fn staged_balance_allocation_review_refuses_changed_source() {
     let f = Fixture::new();
     let intent = f.allocation(

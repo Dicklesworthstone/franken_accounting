@@ -913,7 +913,8 @@ fn transition_reason(text: &str, transition: PeriodTransition) -> Result<u16, Fa
         })
 }
 
-pub(super) fn step(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+/// Validate the request shape before the daemon can publish TimeEvidence.
+pub(crate) fn close_step_arguments(args: &Args) -> Result<(&str, &str, bool), Fail> {
     options(
         args,
         &[
@@ -952,6 +953,28 @@ pub(super) fn step(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "pass --plan <file> and the approvals of its proposal_digest",
         ));
     }
+    if preview {
+        required(args, "--key")?;
+        required(args, "--reason")?;
+    } else if args.flag("--plan").is_none() {
+        if args.flag("--key").is_some() || args.flag("--reason").is_some() {
+            return Err(usage(
+                "only a period task accepts a new key and reason",
+                "execute --run <name> --task <id> --yes; period tasks require --plan",
+            ));
+        }
+        if !args.flag_all("--approval").is_empty() {
+            return Err(usage(
+                "draft and verification tasks accept no extra approval references",
+                "new approval flags apply only to a period task's --plan",
+            ));
+        }
+    }
+    Ok((name, task, preview))
+}
+
+pub(super) fn step(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    let (name, task, preview) = close_step_arguments(args)?;
     let mut principal = ctx.principal(args);
     let ops: &[&str] = if preview || args.flag("--plan").is_some() {
         &["read", "close"]
@@ -964,25 +987,7 @@ pub(super) fn step(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         && args.flag("--as") == Some("system")
         && args.flag("--rehearsal").is_some();
     let mut book = ctx.books.open_admitted(args, |book| {
-        admit_close_control(book, principal, &capability, preview)?;
-        if preview {
-            let _ = required(args, "--key")?;
-            let _ = required(args, "--reason")?;
-        } else if args.flag("--plan").is_none() {
-            if args.flag("--key").is_some() || args.flag("--reason").is_some() {
-                return Err(usage(
-                    "only a period task accepts a new key and reason",
-                    "execute --run <name> --task <id> --yes; period tasks require --plan",
-                ));
-            }
-            if !args.flag_all("--approval").is_empty() {
-                return Err(usage(
-                    "draft and verification tasks accept no extra approval references",
-                    "new approval flags apply only to a period task's --plan",
-                ));
-            }
-        }
-        Ok(())
+        admit_close_control(book, principal, &capability, preview)
     })?;
     let description = args
         .flag("--description")
