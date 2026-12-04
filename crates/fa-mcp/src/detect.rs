@@ -243,21 +243,42 @@ pub fn instants(tool: &ToolSpec, arguments: &JsonValue) -> Option<StructuredErro
     })
 }
 
-/// `<document oid>`, `TODO`, `…`, `YOUR_BOOK`: text that stands for a value.
+/// `<document oid>`, `<chart.json>`, `<file|->`, `TODO`, `…`, `YOUR_BOOK`:
+/// text that stands for a value.
 fn placeholder_in(s: &str) -> Option<String> {
-    if let Some(start) = s.find('<') {
-        let after = &s[start + 1..];
-        if let Some(end) = after.find('>') {
-            let inner = after[..end].trim();
-            let wordy = !inner.is_empty()
-                && inner.len() <= 40
-                && inner
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b' ' || b == b'_' || b == b'-');
-            if wordy {
-                return Some(format!("<{inner}>"));
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] != b'>' && bytes[j] != b'<' {
+                j += 1;
             }
+            if j < bytes.len() && bytes[j] == b'>' {
+                let inner = &s[i + 1..j];
+                let prev_ident =
+                    i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                let next_ident = j + 1 < bytes.len()
+                    && (bytes[j + 1].is_ascii_alphanumeric() || bytes[j + 1] == b'_');
+                let untrimmed = !inner.is_empty() && inner.trim() == inner;
+                let wordy = untrimmed
+                    && !prev_ident
+                    && !next_ident
+                    && inner.len() <= 40
+                    && inner.bytes().any(|b| b.is_ascii_alphabetic())
+                    && inner.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'-' | b'.' | b'|')
+                    });
+                if wordy {
+                    return Some(format!("<{inner}>"));
+                }
+                i = j + 1;
+                continue;
+            }
+            i = j;
+            continue;
         }
+        i += 1;
     }
     if s.contains('…') || s == "..." || s.ends_with("...") {
         return Some("…".into());
@@ -1082,13 +1103,45 @@ mod tests {
             e.suggested_tool_calls[0].tool,
             "fa_evidence_import_document"
         );
-        for bad in ["TODO", "tbd later: TBD", "…", "YOUR_BOOK", "<vid>"] {
+        for bad in [
+            "TODO",
+            "tbd later: TBD",
+            "…",
+            "YOUR_BOOK",
+            "<vid>",
+            "<N>",
+            "<chart.json>",
+            "<resolution.json>",
+            "<file|->",
+            "x < 10 and <oid>",
+        ] {
             let args = json!({"intent": {"resolves": bad, "effective_date": "2026-03-15", "idempotency_key": "r"}});
             assert!(
                 placeholders(&tool("fa_post_resolve"), &args).is_some(),
                 "{bad}"
             );
         }
+        // Valid GQL comparisons with `<` and `>` must not trigger placeholder false positives,
+        // while a genuine `<period>` placeholder inside GQL still triggers.
+        let gql = tool("fa_query_gql");
+        for ok_stmt in [
+            "MATCH (e:Entry) WHERE a < 10 AND b > 5 RETURN e",
+            "MATCH (e:Entry) WHERE a<10 AND b>5 RETURN e",
+            "MATCH (a:Account) WHERE a.code < '2000' AND a.code > '1000' RETURN a",
+        ] {
+            assert!(
+                placeholders(&gql, &json!({"statement": ok_stmt})).is_none(),
+                "valid GQL comparison must not trigger placeholder: {ok_stmt}"
+            );
+        }
+        assert!(
+            placeholders(
+                &gql,
+                &json!({"statement": "MATCH (e:Entry) FOR PERIOD '<period>' RETURN e"})
+            )
+            .is_some(),
+            "placeholder inside GQL must still be caught"
+        );
         assert!(
             placeholders(&post, &intent("2026-03-15", "inv-1001", json!("1.00 USD"))).is_none()
         );
