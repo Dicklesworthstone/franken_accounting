@@ -2764,7 +2764,7 @@ fn batch7_clean_surface_pre_access_and_scope_regressions() {
     let coord = ok_hist.get("coordinate").expect("bank history coordinate");
     assert_eq!(
         number(coord, "known_at"),
-        i128::from(pin_seq),
+        pin_seq,
         "bank history must stay at pin {pin_seq}: {}",
         ok_hist.render()
     );
@@ -2786,7 +2786,7 @@ fn batch7_clean_surface_pre_access_and_scope_regressions() {
         .expect("bank reconciliation coordinate");
     assert_eq!(
         number(recon_coord, "known_at"),
-        i128::from(pin_seq),
+        pin_seq,
         "bank reconciliation leaked HEAD instead of pin {pin_seq}: {}",
         recon.render()
     );
@@ -3710,7 +3710,7 @@ fn batch9_input_and_key_validation_precedes_access_event() {
         ),
         (
             "approve single missing --sign-key refuses before AccessEvent",
-            5,
+            4,
             vec![
                 "--token",
                 operator.as_str(),
@@ -3723,7 +3723,7 @@ fn batch9_input_and_key_validation_precedes_access_event() {
         ),
         (
             "approve group missing --sign-key refuses before AccessEvent",
-            5,
+            4,
             vec![
                 "--token",
                 operator.as_str(),
@@ -3736,7 +3736,7 @@ fn batch9_input_and_key_validation_precedes_access_event() {
         ),
         (
             "exhibit mark missing --sign-key refuses before AccessEvent",
-            5,
+            4,
             vec![
                 "--token",
                 operator.as_str(),
@@ -3753,7 +3753,7 @@ fn batch9_input_and_key_validation_precedes_access_event() {
         ),
         (
             "document attest review missing --sign-key refuses before AccessEvent",
-            5,
+            4,
             vec![
                 "--token",
                 operator.as_str(),
@@ -3785,7 +3785,7 @@ fn batch9_input_and_key_validation_precedes_access_event() {
         ),
         (
             "document attest represented missing --sign-key refuses before AccessEvent",
-            5,
+            4,
             vec![
                 "--token",
                 operator.as_str(),
@@ -3835,7 +3835,7 @@ fn batch9_input_and_key_validation_precedes_access_event() {
         ),
         (
             "assert-balance missing --sign-key refuses before AccessEvent",
-            5,
+            4,
             vec![
                 "--token",
                 operator.as_str(),
