@@ -50,17 +50,8 @@ fn refuse_daemon_key(routed_through_daemon: bool, flag: &str) -> Result<(), Fail
     Ok(())
 }
 
-/// A principal's key file ([`crate::notary::load_key_file`]).
-pub(crate) fn load_principal_key(
-    ctx: &Ctx<'_>,
-    args: &Args,
-    flag: &str,
-) -> Result<Option<fa::SigningKey>, Fail> {
-    load_principal_key_from_files(&ctx.files, ctx.routed_through_daemon(), args, flag)
-}
-
-/// Read the client key after current admission while the caller holds its
-/// Book. The ordinary loader above keeps the same validation and daemon rule.
+/// Read the client key after direct admission or validation of a daemon
+/// signing request. The daemon receives a detached signature.
 pub(crate) fn load_principal_key_from_files(
     files: &Files,
     routed_through_daemon: bool,
@@ -77,9 +68,8 @@ pub(crate) fn load_principal_key_from_files(
     }
 }
 
-/// Make `book` sign every approval and attestation it records with `key`,
-/// the `--sign-key` file [`load_principal_key`] read before the book opened
-/// (plan §14.5, fa-kae).
+/// Make `book` sign its approvals and attestations with the client key read
+/// by [`load_principal_key_from_files`] (plan §14.5, fa-kae).
 pub(crate) fn sign_with(book: &mut fa::Book, key: Option<fa::SigningKey>) {
     if let Some(key) = key {
         book.sign_with_principal_key(key);
