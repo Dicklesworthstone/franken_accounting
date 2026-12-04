@@ -233,6 +233,8 @@ fn reject_future_review_cutoff(book: &Book, at: Option<CommitSeq>) -> Result<(),
 /// Mirror `fa::findings::review::authorize_reviewer` before `open_admitted`
 /// stamps the book coordinate, records an `AccessEvent`, or reads `--file`.
 fn admit_reviewer(book: &Book, who: VId, cap: &Capability) -> Result<(), Fail> {
+    fa_policy::admit_direct_write(cap)
+        .map_err(|d| Fail::Refusal(fa_journal::policy::refusal(&d)))?;
     admit_book(book, who, cap)?;
     fa_policy::admit(
         cap,

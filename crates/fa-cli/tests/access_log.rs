@@ -1916,10 +1916,16 @@ fn post_review_and_explain_refuse_without_leaking_head_or_access_event() {
             ],
         ),
         (
-            "recover projections requires_dry_run refuses pre-stamp",
+            "recover projections host-only refuses pre-stamp on token",
+            7,
+            "not admitted by the launch-bound MCP command surface",
+            vec!["--token", dry_run_token, "recover", "projections", "--yes"],
+        ),
+        (
+            "recover outcomes requires_dry_run refuses pre-stamp",
             7,
             "requires_dry_run",
-            vec!["--token", dry_run_token, "recover", "projections", "--yes"],
+            vec!["--token", dry_run_token, "recover", "outcomes", "--yes"],
         ),
         (
             "explain entry period-scoped refuses pre-stamp",
@@ -2031,7 +2037,7 @@ fn post_review_and_explain_refuse_without_leaking_head_or_access_event() {
         (
             "verify export part370 missing package commits no AccessEvent",
             2,
-            "not a regular file",
+            "does not exist",
             vec![
                 "--token",
                 verifier.as_str(),
@@ -2523,11 +2529,31 @@ fn batch7_clean_surface_pre_access_and_scope_regressions() {
             ],
         ),
         (
-            "statement regulatory scoped token rejects future known-at before AccessEvent",
-            2,
+            "statement regulatory scoped token refuses periods caveat before AccessEvent",
+            7,
             vec![
                 "--token",
                 march_token,
+                "statement",
+                "regulatory",
+                "--form",
+                "041",
+                "--schedule",
+                "RC",
+                "--quarter",
+                "2026Q1",
+                "--for",
+                "FY2026-P03",
+                "--as-known-at",
+                future.as_str(),
+            ],
+        ),
+        (
+            "statement regulatory unscoped token rejects future known-at before AccessEvent",
+            2,
+            vec![
+                "--token",
+                auditor.as_str(),
                 "statement",
                 "regulatory",
                 "--form",
@@ -2743,8 +2769,8 @@ fn batch7_clean_surface_pre_access_and_scope_regressions() {
         ok_hist.render()
     );
 
-    // Bank reconciliation error at explicit `--as-known-at <pin>` stays at `pin`, never HEAD.
-    let (exit, bad_recon) = f.run(&[
+    // Explicit `--as-known-at <pin>` on bank reconciliation stays at `pin`, never HEAD.
+    let (exit, recon) = f.run(&[
         "--token",
         &full_bank,
         "bank",
@@ -2754,22 +2780,16 @@ fn batch7_clean_surface_pre_access_and_scope_regressions() {
         "--as-known-at",
         &pin,
     ]);
-    assert_ne!(
-        exit,
-        0,
-        "missing bank manifest must fail: {}",
-        bad_recon.render()
+    assert_eq!(exit, 0, "bank reconciliation at pin: {}", recon.render());
+    let recon_coord = recon
+        .get("coordinate")
+        .expect("bank reconciliation coordinate");
+    assert_eq!(
+        number(recon_coord, "known_at"),
+        i128::from(pin_seq),
+        "bank reconciliation leaked HEAD instead of pin {pin_seq}: {}",
+        recon.render()
     );
-    if let Some(coord) = bad_recon.get("coordinate")
-        && *coord != Json::Null
-    {
-        assert_eq!(
-            number(coord, "known_at"),
-            i128::from(pin_seq),
-            "bank reconciliation error leaked HEAD instead of pin {pin_seq}: {}",
-            bad_recon.render()
-        );
-    }
 }
 
 /// Batch 8 regressions:
@@ -2785,12 +2805,13 @@ fn batch7_clean_surface_pre_access_and_scope_regressions() {
 ///   `open_admitted` with zero `AccessEvent`.
 #[test]
 fn batch8_fx_lot_asset_rule_and_scenario_pre_access_regressions() {
-    let f = AccessLogFixture::new("batch8-pre-access");
+    let f = Fixture::new();
     let (controller, _) = f.issue(
         "batch8-controller",
         &[
             "read",
             "post",
+            "reconcile",
             "schema_change",
             "rule_change",
             "produce",
@@ -3173,9 +3194,9 @@ fn batch8_fx_lot_asset_rule_and_scenario_pre_access_regressions() {
             ],
         ),
         (
-            "rule test missing golden refuses before AccessEvent",
-            2,
-            None,
+            "rule test host-only refuses pre-stamp on token",
+            7,
+            Some("not admitted by the launch-bound MCP command surface"),
             vec![
                 "--token",
                 reader.as_str(),
@@ -3271,9 +3292,21 @@ fn batch8_fx_lot_asset_rule_and_scenario_pre_access_regressions() {
             ],
         ),
         (
-            "checkpoint witness existing --out refuses before AccessEvent",
-            2,
-            None,
+            "finding record refuses requires_dry_run pre-stamp",
+            7,
+            Some("requires_dry_run"),
+            vec![
+                "--token",
+                dry_run_token,
+                "finding",
+                "record",
+                "jet.round_amounts",
+            ],
+        ),
+        (
+            "checkpoint witness host-only refuses pre-stamp on token",
+            7,
+            Some("not admitted by the launch-bound MCP command surface"),
             vec![
                 "--token",
                 controller.as_str(),
@@ -3283,6 +3316,40 @@ fn batch8_fx_lot_asset_rule_and_scenario_pre_access_regressions() {
                 "missing-witness.key",
                 "--out",
                 "existing.cert",
+            ],
+        ),
+        (
+            "bank import missing file refuses before AccessEvent",
+            2,
+            None,
+            vec![
+                "--token",
+                controller.as_str(),
+                "bank",
+                "import",
+                "missing-statement.csv",
+                "--bank-format",
+                "csv",
+                "--account",
+                "1000",
+            ],
+        ),
+        (
+            "bank import missing layout file refuses before AccessEvent",
+            2,
+            None,
+            vec![
+                "--token",
+                controller.as_str(),
+                "bank",
+                "import",
+                "missing-statement.csv",
+                "--bank-format",
+                "csv",
+                "--account",
+                "1000",
+                "--layout",
+                "missing-layout.json",
             ],
         ),
     ] {
@@ -3318,14 +3385,14 @@ fn batch8_fx_lot_asset_rule_and_scenario_pre_access_regressions() {
     let dry_run_cap =
         fa_policy::CapabilityToken::decode(&std::fs::read(f.dir.join(dry_run_token)).unwrap())
             .unwrap();
-    let dry_run_auth = LaunchAuthority::from_operator_token(f.book.clone(), None, &dry_run_cap)
+    let dry_run_auth = LaunchAuthority::from_operator_token(f.dir.join("book"), None, &dry_run_cap)
         .unwrap()
         .with_files(Some(f.dir.clone()))
         .unwrap();
     let agent_cap =
         fa_policy::CapabilityToken::decode(&std::fs::read(f.dir.join(agent_token)).unwrap())
             .unwrap();
-    let agent_auth = LaunchAuthority::from_operator_token(f.book.clone(), None, &agent_cap)
+    let agent_auth = LaunchAuthority::from_operator_token(f.dir.join("book"), None, &agent_cap)
         .unwrap()
         .with_files(Some(f.dir.clone()))
         .unwrap();

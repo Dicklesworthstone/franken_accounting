@@ -480,6 +480,9 @@ fn authorize_reviewer<V: Vfs + Clone, B: Vfs + Clone>(
     principal: VId,
     capability: &Capability,
 ) -> Outcome<()> {
+    if let Err(denial) = fa_policy::admit_direct_write(capability) {
+        return Ok(Err(fa_journal::policy::refusal(&denial)));
+    }
     if let Err(r) = authorize(book, cx, principal, capability, false)? {
         return Ok(Err(r));
     }

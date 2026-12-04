@@ -3182,6 +3182,10 @@ fn admit_bound_command(ctx: &Ctx<'_>, verb: &Verb, args: &Args) -> Result<(), Fa
         fa_policy::admit_direct_write(authority.capability())
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
     }
+    if verb.name == "finding" && matches!(sub, Some("record" | "review")) {
+        fa_policy::admit_direct_write(authority.capability())
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    }
     if verb.name == "commit" && authority.capability().profile() == fa_policy::Profile::Agent {
         return Err(Fail::Refusal(fa_journal::policy::refusal(
             &fa_policy::Denial::AgentOnTrunk,

@@ -397,70 +397,75 @@ fn statement(
         .transpose()?;
     let capability = ctx.capability(args, &["read", "post", "reconcile"])?;
     admit(&capability, true)?;
-    // Current authority precedes response metadata as well as source input.
-    // The import kernel checks it again and retains its publication witnesses.
-    let mut book = ctx.books.open_admitted(args, |book| {
-        book.preflight_intake(&capability, fa::IntakeAction::BankImport)??;
-        Ok(())
-    })?;
-    let csv_layout = layout_input
-        .map(|input| {
-            if input.trim_start().starts_with('{') {
-                layout::parse(input)
-            } else {
-                let bytes = crate::intake::read_document_with_limit(
-                    &ctx.files,
-                    input,
-                    fa_model::bank_csv::MAX_LAYOUT_BYTES as u64,
-                )?;
-                let text = core::str::from_utf8(&bytes)
-                    .map_err(|_| usage("bank CSV layout must be UTF-8 JSON", IMPORT_EXAMPLE))?;
-                layout::parse(text)
-            }
-        })
-        .transpose()?;
     let max_statement_bytes = fa_registry::evidence_policy::EvidencePolicy::embedded()
         .map_err(|error| Fail::Internal(format!("the embedded evidence policy: {error}")))?
         .max_document_bytes;
-    let bytes = match source {
-        Source::File(path) => {
-            crate::intake::read_document_with_limit(&ctx.files, path, max_statement_bytes)?
-        }
-        Source::Fwc {
-            connector,
-            account,
-            since,
-        } => {
-            let payload = fa_formats::fwc::fetch_fwc_payload(
-                std::path::Path::new("fwc"),
+    let mut csv_layout = None;
+    let mut bytes = None;
+    // Current authority precedes response metadata as well as source input,
+    // and input/layout validation precedes committing an AccessEvent.
+    // The import kernel checks authority again and retains its publication witnesses.
+    let mut book = ctx.books.open_admitted(args, |book| {
+        book.preflight_intake(&capability, fa::IntakeAction::BankImport)??;
+        csv_layout = layout_input
+            .map(|input| {
+                if input.trim_start().starts_with('{') {
+                    layout::parse(input)
+                } else {
+                    let bytes = crate::intake::read_document_with_limit(
+                        &ctx.files,
+                        input,
+                        fa_model::bank_csv::MAX_LAYOUT_BYTES as u64,
+                    )?;
+                    let text = core::str::from_utf8(&bytes)
+                        .map_err(|_| usage("bank CSV layout must be UTF-8 JSON", IMPORT_EXAMPLE))?;
+                    layout::parse(text)
+                }
+            })
+            .transpose()?;
+        let loaded = match source {
+            Source::File(path) => {
+                crate::intake::read_document_with_limit(&ctx.files, path, max_statement_bytes)?
+            }
+            Source::Fwc {
                 connector,
                 account,
                 since,
-            )
-            .map_err(|error| match error {
-                fa_formats::fwc::FwcSubprocessError::Environment(refusal) => {
-                    Fail::Environment(format!(
-                        "`fwc` did not run: {}; install flywheel_connectors (`fwc` on PATH), or import a saved payload with fa bank import <file> --bank-format plaid-sync",
-                        refusal.message
-                    ))
-                }
-                fa_formats::fwc::FwcSubprocessError::Format(error) => usage(
-                    format!("the fwc payload: {error}"),
-                    "rerun fa bank fetch, or import a saved payload with fa bank import <file> --bank-format plaid-sync",
-                ),
-            })?;
-            if payload.len() as u64 > max_statement_bytes {
-                return Err(usage(
-                    format!(
-                        "the fwc payload is {} bytes, over the {max_statement_bytes}-byte statement limit",
-                        payload.len()
+            } => {
+                let payload = fa_formats::fwc::fetch_fwc_payload(
+                    std::path::Path::new("fwc"),
+                    connector,
+                    account,
+                    since,
+                )
+                .map_err(|error| match error {
+                    fa_formats::fwc::FwcSubprocessError::Environment(refusal) => {
+                        Fail::Environment(format!(
+                            "`fwc` did not run: {}; install flywheel_connectors (`fwc` on PATH), or import a saved payload with fa bank import <file> --bank-format plaid-sync",
+                            refusal.message
+                        ))
+                    }
+                    fa_formats::fwc::FwcSubprocessError::Format(error) => usage(
+                        format!("the fwc payload: {error}"),
+                        "rerun fa bank fetch, or import a saved payload with fa bank import <file> --bank-format plaid-sync",
                     ),
-                    "fetch a shorter --since window",
-                ));
+                })?;
+                if payload.len() as u64 > max_statement_bytes {
+                    return Err(usage(
+                        format!(
+                            "the fwc payload is {} bytes, over the {max_statement_bytes}-byte statement limit",
+                            payload.len()
+                        ),
+                        "fetch a shorter --since window",
+                    ));
+                }
+                payload.into_bytes()
             }
-            payload.into_bytes()
-        }
-    };
+        };
+        bytes = Some(loaded);
+        Ok(())
+    })?;
+    let bytes = bytes.expect("statement bytes loaded in open_admitted");
     let account = account_vid(book.context().book_id, account_code);
     let request = BankImportRequest {
         account,
@@ -1331,11 +1336,17 @@ fn reconcile_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let routed = ctx.routed_through_daemon();
     let capability = ctx.capability(args, &["read", "reconcile"])?;
     admit(&capability, false)?;
+    let mut key = None;
     let mut book = ctx.books.open_admitted(args, |book| {
-        admit_human_writer(book, &capability, "bank_statement_reconciler")
+        admit_human_writer(book, &capability, "bank_statement_reconciler")?;
+        key = crate::principal::load_principal_key_from_files(
+            &ctx.files,
+            routed,
+            args,
+            "--sign-key",
+        )?;
+        Ok(())
     })?;
-    let key =
-        crate::principal::load_principal_key_from_files(&ctx.files, routed, args, "--sign-key")?;
     crate::principal::sign_with(&mut book, key);
     let recorded = book.reconcile_bank_statement_with_outstanding(
         &capability,
