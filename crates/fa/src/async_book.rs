@@ -2852,6 +2852,31 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         )
     }
 
+    /// Stage fresh FX adjustments only while the complete reviewed inventory
+    /// still applies. An exact retry returns its retained draft receipt.
+    pub async fn plan_fx_close_batch_into_draft(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: fa_journal::Capability,
+        name: &str,
+        batch: fa_journal::PostBatch,
+        selected: &[crate::PreparedFxRevaluation],
+    ) -> Outcome<fa_journal::DraftPlanned> {
+        let date = batch.members()[0].proposal().effective_date;
+        let description = format!("plan batch into draft {name}");
+        let req = self.draft_request(cx, capability, date, &description)?;
+        Ok(fa_journal::draft::plan_fx_close_batch_into_draft(
+            &mut self.db,
+            cx,
+            &self.context,
+            name,
+            batch,
+            req,
+            selected,
+        )
+        .await?)
+    }
+
     /// Retain a reviewed Reversal and Replacement as one indivisible draft
     /// operation. The draft must be empty; both members are revalidated and
     /// published together by an independent promoter.

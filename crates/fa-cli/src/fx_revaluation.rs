@@ -23,8 +23,8 @@ use fgdb_types::{CommitSeq, VId};
 use crate::args::Args;
 use crate::cli::{
     Ctx, Fail, Out, check_post_planning_options, emit_post_plan, emit_posted, hex,
-    known_at_read_flag, parse_digest, parse_vid, plan_batch_into_draft, plan_intent_into_draft,
-    read_review_bytes, render_amount, usage, write_review_file,
+    known_at_read_flag, parse_digest, parse_vid, plan_fx_close_batch_into_draft,
+    plan_intent_into_draft, read_review_bytes, render_amount, usage, write_review_file,
 };
 use crate::json::{Json, obj, s};
 
@@ -854,7 +854,7 @@ fn stage_closing_inventory(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let batch = PostBatch::new(key.to_vec(), intents)
         .map_err(|error| usage(format!("FX batch: {error}"), STAGE_BATCH_EXAMPLE))?;
     ctx.out.effective(format!("period:{period}"));
-    plan_batch_into_draft(&ctx.out, &mut book, capability, name, batch)
+    plan_fx_close_batch_into_draft(&ctx.out, &mut book, capability, name, batch, &prepared)
 }
 
 fn stale_fx_noop() -> Fail {

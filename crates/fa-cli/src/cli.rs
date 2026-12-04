@@ -7611,6 +7611,19 @@ pub(crate) fn plan_batch_into_draft(
     batch_plan::emit_draft(out, book, name, &batch, &planned)
 }
 
+pub(crate) fn plan_fx_close_batch_into_draft(
+    out: &Out,
+    book: &mut Book,
+    capability: Capability,
+    name: &str,
+    batch: PostBatch,
+    selected: &[fa::PreparedFxRevaluation],
+) -> Result<(), Fail> {
+    let planned =
+        book.plan_fx_close_batch_into_draft(capability, name, batch.clone(), selected)??;
+    batch_plan::emit_draft(out, book, name, &batch, &planned)
+}
+
 /// Append one exact intent and expose the kernel's retained ordered preview.
 /// Source-derived commands use this after authenticating their complete review
 /// bytes, so the surface never reconstructs or changes the reviewed proposal.

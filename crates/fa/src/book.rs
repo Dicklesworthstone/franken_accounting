@@ -2525,6 +2525,21 @@ impl Book {
         )))
     }
 
+    /// Stage the posting members of a reviewed FX inventory at its current
+    /// scope, or return the retained receipt for an exact retry.
+    pub fn plan_fx_close_batch_into_draft(
+        &mut self,
+        capability: fa_journal::Capability,
+        name: &str,
+        batch: fa_journal::PostBatch,
+        selected: &[crate::PreparedFxRevaluation],
+    ) -> Outcome<fa_journal::DraftPlanned> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.plan_fx_close_batch_into_draft(
+            &purposes, capability, name, batch, selected,
+        )))
+    }
+
     /// Rehearse and retain an atomic correction pair in an empty draft.
     /// An independent promoter publishes both reviewed entries together.
     pub fn plan_correction_into_draft(
