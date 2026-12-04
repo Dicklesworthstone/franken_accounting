@@ -192,18 +192,22 @@ impl Fixture {
             &format!("{key}.basis"),
             review.posting().basis_bytes().unwrap(),
         );
+        self.upload_driver(&path);
+    }
+
+    fn upload_driver(&self, path: &str) -> Json {
         ok(
             &self.book,
             &[
                 "document",
                 "add",
-                &path,
+                path,
                 "--kind",
                 "Workpaper",
                 "--grade",
                 "HumanUpload",
             ],
-        );
+        )
     }
 
     fn assert_dimensions(&self, leg: &Json, value: &str) {
@@ -878,7 +882,22 @@ fn staged_balance_allocation_review_refuses_changed_source() {
         r#""method":"largest_remainder""#,
         TARGETS,
     );
-    let (review, path) = f.review("balance-draft", &intent);
+    let path = f.dir.join("balance-draft.review").display().to_string();
+    let driver_path = f.dir.join("balance-draft.basis").display().to_string();
+    let before_review = f.head();
+    let review = ok(
+        &f.book,
+        &[
+            "allocate",
+            "--intent",
+            &intent,
+            "--review-out",
+            &path,
+            "--workpaper-out",
+            &driver_path,
+        ],
+    );
+    assert_eq!(f.head(), before_review, "review exports files only");
     assert_eq!(text(&review, "total"), "100.00 USD");
     let restore = [
         "allocate",
@@ -887,7 +906,11 @@ fn staged_balance_allocation_review_refuses_changed_source() {
         "--digest",
         text(&review, "review_digest"),
     ];
+    let before_preview = f.head();
     ok(&f.book, &[restore.as_slice(), &["--dry-run"]].concat());
+    assert_eq!(f.head(), before_preview);
+    let driver = f.upload_driver(&driver_path);
+    assert_eq!(text(&driver, "oid"), text(&review, "driver_document_oid"));
     let draft = "balance-allocation";
     ok(&f.book, &["draft", "new", draft]);
     let stage = [restore.as_slice(), &["--draft", draft]].concat();

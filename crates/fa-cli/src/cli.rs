@@ -13054,6 +13054,15 @@ fn emit_allocation_reviewed(
     if let Some(path) = args.flag("--review-out") {
         write_review_file(files, path, bytes)?;
     }
+    if let Some(path) = args.flag("--workpaper-out") {
+        write_new_output_file(
+            files,
+            path,
+            &posting.basis_bytes()?,
+            "allocation Workpaper",
+            "--workpaper-out",
+        )?;
+    }
     out.at_book(book)?;
     let (legs, human_legs) = render_proposal_legs(book, proposal)?;
     let total_str = render_amount(posting.request.total, &book.context().units)?;
@@ -13217,6 +13226,22 @@ fn stage_allocation_review(ctx: &mut Ctx<'_>, args: &Args, draft: &str) -> Resul
 
 fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     check_post_planning_options(args)?;
+    if let Some(driver_path) = args.flag("--workpaper-out")
+        && (args.flag_all("--workpaper-out").len() != 1
+            || driver_path.is_empty()
+            || driver_path == "-"
+            || args.positional.len() != 1
+            || args.flag("--review").is_some()
+            || args.flag("--draft").is_some()
+            || args.switch("--approve")
+            || !(args.flag("--review-out").is_some() || args.switch("--review-only"))
+            || args.flag("--review-out") == Some(driver_path))
+    {
+        return Err(usage(
+            "--workpaper-out requires a fresh allocation review and a distinct output file",
+            "fa allocate --intent <file.json|-> --review-out <review> --workpaper-out <new-file>",
+        ));
+    }
     if let Some(draft) = args.flag("--draft") {
         return stage_allocation_review(ctx, args, draft);
     }

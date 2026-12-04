@@ -1006,9 +1006,11 @@ calculation has zero adjustment, staging reports `fx_revaluation_noop`.
 MCP offers `fa_draft_stage_fx` for staging and `fa_fx_revalue` for review.
 
 Prepare an explicit-total or balance-derived allocation review with
-`fa allocate --intent <intent.json> --review-out <review>`. Rehearse that review
-with `fa allocate --review <review> --digest <review-digest> --dry-run` to retain
-the driver Workpaper when needed. Then use `fa allocate --review <review>
+`fa allocate --intent <intent.json> --review-out <review> --workpaper-out <driver>`.
+An authorized human uploader can record a new Workpaper with
+`fa document add <driver> --kind Workpaper --mime application/x-fa-allocation-basis --grade HumanUpload`.
+An AgentUpload needs its independent Reviewed attestation before it can meet the allocation evidence minimum.
+Then use `fa allocate --review <review>
 --digest <review-digest> --draft <owned-draft>` to stage the reviewed entry in an
 otherwise empty draft. MCP accepts the same review bytes, digest and draft
 through `fa_post_allocate`. Include the draft in the close rehearsal and use
