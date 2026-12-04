@@ -49,11 +49,15 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_book_args(&[])
+    }
+
+    fn with_book_args(book_args: &[&str]) -> Self {
         let mut f = Self {
             dir: temporary(),
             evidence: String::new(),
         };
-        f.ok(&["book", "create", "--name", "Access log"]);
+        f.ok(&[&["book", "create", "--name", "Access log"][..], book_args].concat());
         std::fs::write(
             f.dir.join("chart.json"),
             r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","leaf":true,"unit":"USD"},{"code":"4000","name":"Revenue","type":"Revenue","leaf":true,"unit":"USD"}]}"#,
@@ -3919,6 +3923,70 @@ fn batch9_input_and_key_validation_precedes_access_event() {
 }
 
 /// Batch 10 regressions (fa-7dw + Doctrine 8):
+#[test]
+fn recurring_schedule_selectors_refuse_before_access_event() {
+    let f = Fixture::with_book_args(&["--time-zone", "UTC"]);
+    let (operator, _) = f.issue("rent-planner", &["read", "post"]);
+    std::fs::write(
+        f.dir.join("recurring.json"),
+        format!(
+            r#"{{"idempotency_key":"monthly-sale","effective_date":"2026-03-10","evidence":["{}"],"legs":[{{"side":"debit","account":"1000","amount":"5.00 USD"}},{{"side":"credit","account":"4000","amount":"5.00 USD"}}]}}"#,
+            f.evidence
+        ),
+    )
+    .unwrap();
+    let prepare = [
+        "--token",
+        operator.as_str(),
+        "schedule",
+        "recurring",
+        "create",
+        "monthly-sale",
+        "--dry-run",
+        "--template",
+        "recurring.json",
+    ];
+    let policy = Some("ClampToMonthEnd");
+    let cadence = Some("1");
+    let before = f.head();
+    let invalid: [(_, _, _, &[_]); 7] = [
+        ("--every-months", None, policy, &[]),
+        ("--every-months", Some("zero"), policy, &[]),
+        ("--every-months", Some("0"), policy, &[]),
+        ("--month-end", cadence, None, &[]),
+        ("--month-end", cadence, Some("guess"), &[]),
+        ("--end", cadence, policy, &["--end", "2026-02-30"]),
+        ("--plan-out", cadence, policy, &["--plan-out", "-"]),
+    ];
+    for (flag, cadence, policy, extra) in invalid {
+        let mut args = prepare.to_vec();
+        if let Some(cadence) = cadence {
+            args.extend(["--every-months", cadence]);
+        }
+        if let Some(policy) = policy {
+            args.extend(["--month-end", policy]);
+        }
+        args.extend_from_slice(extra);
+        let (status, refused) = f.run(&args);
+        assert_eq!(status, 2, "{args:?}: {}", refused.render());
+        assert!(refused.render().contains(flag), "{}", refused.render());
+        assert_eq!(f.head(), before, "{args:?} recorded an AccessEvent");
+        assert_eq!(refused.get("book"), Some(&Json::Null));
+        assert_eq!(refused.get("coordinate"), Some(&Json::Null));
+    }
+    let prepared = f.ok(&[
+        &prepare[..],
+        &["--every-months", "1", "--month-end", "ClampToMonthEnd"],
+    ]
+    .concat());
+    assert_eq!(text(&prepared, "event"), "recurring_plan");
+    assert_eq!(
+        f.head(),
+        before + 1,
+        "admitted preview records one AccessEvent"
+    );
+}
+
 /// Plan/review/object/key readers hidden behind helper wrappers (`read_plan_bytes`,
 /// `read_review_bytes`, `read_object`, `load_principal_key_from_files`) and
 /// `schedule asset|recurring create` must validate inputs inside `open_admitted`

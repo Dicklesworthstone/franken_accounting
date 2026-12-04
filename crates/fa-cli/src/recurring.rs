@@ -1,5 +1,7 @@
 //! Approved recurring fixed entries. Time is supplied only by committed ticks.
 
+use std::num::NonZeroU32;
+
 use fa::{RecurringPlan, RecurringRecorded, RecurringSpec};
 use fa_model::{ApprovalRef, EntryClass};
 use fa_time::{DateDay, MonthEndPolicy};
@@ -236,9 +238,15 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let principal = ctx.principal(args);
     let capability = ctx.capability(args, &["read", "post"])?;
     let bound = ctx.authority().is_some();
-    enum RecurringInput {
+    enum RecurringInput<'a> {
         Commit(Box<RecurringPlan>, Vec<ApprovalRef>),
-        Prepare(Json),
+        Prepare {
+            document: Json,
+            every_months: NonZeroU32,
+            month_end: MonthEndPolicy,
+            end: Option<DateDay>,
+            plan_out: Option<&'a str>,
+        },
     }
     let mut parsed_input = None;
     let mut book = ctx.books.open_admitted(args, |book| {
@@ -302,11 +310,32 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let input = args.require("--template", "entry.json (or - for stdin)")?;
             let text = ctx.files.read_text(input)?;
             let document = parse_json(input, &text)?;
-            parsed_input = Some(RecurringInput::Prepare(document));
+            let every_months = args
+                .require("--every-months", "positive integer")?
+                .parse::<NonZeroU32>()
+                .map_err(|_| usage("--every-months must be a positive integer", HELP))?;
+            let month_end = month_end(args.require("--month-end", "calendar policy")?)?;
+            let end = args
+                .flag("--end")
+                .map(|value| {
+                    DateDay::parse(value).map_err(|error| usage(format!("--end: {error}"), HELP))
+                })
+                .transpose()?;
+            let plan_out = args.flag("--plan-out");
+            if plan_out.is_some_and(|path| path.is_empty() || path == "-") {
+                return Err(usage("--plan-out must name a new file", HELP));
+            }
+            parsed_input = Some(RecurringInput::Prepare {
+                document,
+                every_months,
+                month_end,
+                end,
+                plan_out,
+            });
         }
         Ok(())
     })?;
-    let document = match parsed_input
+    let (document, every_months, month_end, end, plan_out) = match parsed_input
         .ok_or_else(|| Fail::Internal("recurring input missing after admission".into()))?
     {
         RecurringInput::Commit(plan, approvals) => {
@@ -327,7 +356,13 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             );
             return Ok(());
         }
-        RecurringInput::Prepare(document) => document,
+        RecurringInput::Prepare {
+            document,
+            every_months,
+            month_end,
+            end,
+            plan_out,
+        } => (document, every_months.get(), month_end, end, plan_out),
     };
     let template = recurring_template(
         &ctx.out,
@@ -343,31 +378,19 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             HELP,
         ));
     }
-    let every_months = args
-        .require("--every-months", "positive integer")?
-        .parse::<u32>()
-        .map_err(|_| usage("--every-months must be a positive integer", HELP))?;
-    let policy = month_end(args.require("--month-end", "calendar policy")?)?;
-    let end = args
-        .flag("--end")
-        .map(|text| DateDay::parse(text).map_err(|error| usage(format!("--end: {error}"), HELP)))
-        .transpose()?;
     let plan = book.plan_recurring(
         &capability,
         RecurringSpec {
             name: name.clone(),
             template,
             every_months,
-            month_end: policy,
+            month_end,
             end,
         },
     )??;
     let bytes = plan.encode().map_err(fa::BookError::Kernel)?;
     let digest = hex(&plan.proposal_digest().map_err(fa::BookError::Kernel)?);
-    if let Some(path) = args.flag("--plan-out") {
-        if path.is_empty() || path == "-" {
-            return Err(usage("--plan-out must name a new file", HELP));
-        }
+    if let Some(path) = plan_out {
         crate::proof::write_new(
             &ctx.files.resolve(path),
             path,
@@ -383,10 +406,10 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ("start", s(plan.spec().template.effective_date.render())),
         ("end", end.map_or(Json::Null, |day| s(day.render()))),
         ("every_months", Json::Int(i128::from(every_months))),
-        ("month_end", s(month_end_name(policy))),
+        ("month_end", s(month_end_name(month_end))),
         ("legs", Json::Int(plan.spec().template.legs.len() as i128)),
         ("bytes", s(hex(&bytes))),
-        ("file", args.flag("--plan-out").map_or(Json::Null, s)),
+        ("file", plan_out.map_or(Json::Null, s)),
         ("scope", s("fixed-effects-approval")),
     ], &format!("Prepared recurring schedule {name}; proposal {digest}. An independent Human approves this exact digest. Each occurrence will independently pass current posting and period laws."));
     Ok(())
