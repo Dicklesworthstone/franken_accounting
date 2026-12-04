@@ -16,6 +16,9 @@
 
 pub mod lint;
 pub mod templates;
+pub mod walkthrough;
+
+pub use walkthrough::{ToolCallRecord, WALKTHROUGH_GENERATED, render_walkthrough};
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

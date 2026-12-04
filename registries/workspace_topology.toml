@@ -184,7 +184,7 @@ name = "fa-mcp"
 layer = "surface"
 path = "crates/fa-mcp"
 planned = false
-allowlist = ["fa-cli", "fa", "fa-registry", "fa-verify"]
+allowlist = ["fa-cli", "fa", "fa-registry", "fa-verify", "fa-oracles"]
 
 [[crate]]
 name = "fa-reference"

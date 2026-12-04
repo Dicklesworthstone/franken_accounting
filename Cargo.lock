@@ -1059,6 +1059,7 @@ dependencies = [
  "asupersync",
  "fa",
  "fa-cli",
+ "fa-oracles",
  "fa-registry",
  "fa-verify",
  "fastmcp-rust",
