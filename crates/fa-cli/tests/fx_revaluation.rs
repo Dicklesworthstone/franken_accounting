@@ -1013,7 +1013,12 @@ fn agent_revaluation_review_survives_a_draft_and_independent_human_promotion() {
     }
     let (status, refused) = fx_agent(&f, &["read", "post"], &append[..6]);
     assert_eq!(status, 7, "{}", refused.render());
-    assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-007");
+    assert_eq!(
+        text(data(&refused), "refusal_id"),
+        fa_policy::denial::code::AGENT_TRUNK,
+        "{}",
+        refused.render()
+    );
     let (status, refused) = run(
         &f.book,
         &["draft", "promote", DRAFT, "--as", "fx-agent", "--yes"],
@@ -2105,6 +2110,15 @@ fn closing_rate_law_and_unambiguous_review_selectors_are_required_before_publica
             "--review-only",
         ],
         vec!["fx", "revalue", "--review", &missing_review, "--dry-run"],
+        vec![
+            "fx",
+            "revalue",
+            "--review",
+            &missing_review,
+            "--digest",
+            "invalid",
+            "--dry-run",
+        ],
         vec![
             "fx",
             "revalue",

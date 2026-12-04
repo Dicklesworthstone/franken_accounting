@@ -37,6 +37,7 @@ const FLAGS: &[&str] = &[
     "--period",
     "--account",
     "--rate",
+    "--rate-binding",
     "--entity",
     "--key",
     "--description",

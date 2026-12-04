@@ -423,6 +423,10 @@ fn malformed_close_step_refuses_before_a_daemon_tick() {
             "is not a 32-hex vid",
         ),
         (&["--rehearsal", "C:invalid"][..], "is not a 64-hex digest"),
+        (
+            &["--rate-binding", "invalid"][..],
+            "--rate-binding is not used by this close operation",
+        ),
     ];
     assert_malformed_close_refusals(&mut f, &controller, &base, &cases);
 }
@@ -454,6 +458,10 @@ fn malformed_close_run_refuses_before_a_daemon_tick() {
             "is not a 32-hex vid",
         ),
         (&["--rehearsal", "C:invalid"][..], "is not a 64-hex digest"),
+        (
+            &["--rate-binding", "invalid"][..],
+            "--rate-binding is not used by this close operation",
+        ),
     ];
     assert_malformed_close_refusals(
         &mut f,

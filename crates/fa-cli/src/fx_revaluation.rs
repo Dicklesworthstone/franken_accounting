@@ -921,6 +921,26 @@ fn revalue_mode(ctx: &mut Ctx<'_>, args: &Args, stage_only: bool) -> Result<(), 
     require_ops(&capability, &[Op::Read, Op::Post])?;
     let bound = ctx.authority().is_some();
     if let Some(path) = saved_review {
+        if review_only
+            || args.switch("--allocate-open-items")
+            || [
+                "--period",
+                "--account",
+                "--rate",
+                "--key",
+                "--entity",
+                "--description",
+                "--evidence",
+            ]
+            .iter()
+            .any(|flag| args.flag(flag).is_some())
+        {
+            return Err(usage(
+                "a restored FX review supplies the complete unchanged proposal",
+                "fa fx revalue --review <file|hex|-> --digest <review_digest> [--approval <vid>] [--dry-run]",
+            ));
+        }
+        let expected = parse_digest(required(args, "--digest")?, "review digest")?;
         let mut restored = None;
         let mut book = ctx.books.open_admitted(args, |book| {
             if !args.switch("--dry-run") {
@@ -933,26 +953,6 @@ fn revalue_mode(ctx: &mut Ctx<'_>, args: &Args, stage_only: bool) -> Result<(), 
                 }
             }
             admit_current(book, &capability, Op::Post)?;
-            if review_only
-                || args.switch("--allocate-open-items")
-                || [
-                    "--period",
-                    "--account",
-                    "--rate",
-                    "--key",
-                    "--entity",
-                    "--description",
-                    "--evidence",
-                ]
-                .iter()
-                .any(|flag| args.flag(flag).is_some())
-            {
-                return Err(usage(
-                    "a restored FX review supplies the complete unchanged proposal",
-                    "fa fx revalue --review <file|hex|-> --digest <review_digest> [--approval <vid>] [--dry-run]",
-                ));
-            }
-            let expected = parse_digest(required(args, "--digest")?, "review digest")?;
             let bytes = read_review_bytes(&ctx.files, path, bound)?;
             let review = PostIntent::decode(&bytes).map_err(|error| {
                 usage(
