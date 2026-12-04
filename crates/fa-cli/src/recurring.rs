@@ -237,7 +237,7 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let capability = ctx.capability(args, &["read", "post"])?;
     let bound = ctx.authority().is_some();
     enum RecurringInput {
-        Commit(RecurringPlan, Vec<ApprovalRef>),
+        Commit(Box<RecurringPlan>, Vec<ApprovalRef>),
         Prepare(Json),
     }
     let mut parsed_input = None;
@@ -291,7 +291,7 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     })
                 })
                 .collect::<Result<Vec<_>, Fail>>()?;
-            parsed_input = Some(RecurringInput::Commit(plan, approvals));
+            parsed_input = Some(RecurringInput::Commit(Box::new(plan), approvals));
         } else {
             if !args.switch("--dry-run") || args.flag("--approval").is_some() {
                 return Err(usage(
@@ -310,7 +310,7 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .ok_or_else(|| Fail::Internal("recurring input missing after admission".into()))?
     {
         RecurringInput::Commit(plan, approvals) => {
-            let result = book.create_recurring(&capability, plan, approvals)??;
+            let result = book.create_recurring(&capability, *plan, approvals)??;
             ctx.out.at_book(&book)?;
             ctx.out.event(
                 "recurring_recorded",
