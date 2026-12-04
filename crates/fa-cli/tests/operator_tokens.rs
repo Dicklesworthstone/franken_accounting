@@ -387,6 +387,15 @@ fn malformed_close_step_refuses_before_a_daemon_tick() {
             &["--approval", "01"][..],
             "draft and verification tasks accept no extra approval references",
         ),
+        (
+            &["unexpected"][..],
+            "close needs one subcommand and named options",
+        ),
+        (
+            &["--plan", "-", "--approval", "invalid"][..],
+            "is not a 32-hex vid",
+        ),
+        (&["--rehearsal", "C:invalid"][..], "is not a 64-hex digest"),
     ] {
         let words = [base.as_slice(), flags].concat();
         let (exit, captured) = preflight_for_daemon(

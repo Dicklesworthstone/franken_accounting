@@ -74,7 +74,7 @@ const SWITCHES: &[&str] = &[
     "--include-recurring",
 ];
 
-pub(crate) fn close_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+fn close_subcommand(args: &Args) -> Result<&str, Fail> {
     let [_, subcommand] = args.positional.as_slice() else {
         return Err(usage(
             "close needs one subcommand and named options",
@@ -89,7 +89,11 @@ pub(crate) fn close_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             draft_review::RECURRING_EXAMPLE,
         ));
     }
-    match subcommand.as_str() {
+    Ok(subcommand)
+}
+
+pub(crate) fn close_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    match close_subcommand(args)? {
         "map" => set_routes(ctx, args),
         "routes" => show_routes(ctx, args),
         "year-end" => year_end(ctx, args),

@@ -913,8 +913,18 @@ fn transition_reason(text: &str, transition: PeriodTransition) -> Result<u16, Fa
         })
 }
 
-/// Validate the request shape before the daemon can publish TimeEvidence.
-pub(crate) fn close_step_arguments(args: &Args) -> Result<(&str, &str, bool), Fail> {
+pub(crate) struct CloseStepArguments<'a> {
+    name: &'a str,
+    task: &'a str,
+    preview: Option<(&'a str, &'a str)>,
+    plan: Option<&'a str>,
+    approvals: Vec<fgdb_types::VId>,
+    rehearsal: Option<[u8; 32]>,
+}
+
+/// Parse the arguments before the daemon can publish TimeEvidence.
+pub(crate) fn close_step_arguments(args: &Args) -> Result<CloseStepArguments<'_>, Fail> {
+    super::close_subcommand(args)?;
     options(
         args,
         &[
@@ -933,17 +943,16 @@ pub(crate) fn close_step_arguments(args: &Args) -> Result<(&str, &str, bool), Fa
     let name = required(args, "--run")?;
     let task = required(args, "--task")?;
     let preview = args.switch("--dry-run") || args.flag("--plan-out").is_some();
-    if preview
-        && (args.flag("--plan").is_some()
-            || !args.flag_all("--approval").is_empty()
-            || args.flag("--rehearsal").is_some())
-    {
+    let plan = args.flag("--plan");
+    let approvals = args.flag_all("--approval");
+    let rehearsal = args.flag("--rehearsal");
+    if preview && (plan.is_some() || !approvals.is_empty() || rehearsal.is_some()) {
         return Err(usage(
             "a close task preview cannot consume a plan, approvals or combined review",
             "prepare the period task first, then execute its exact plan",
         ));
     }
-    if args.flag("--plan").is_some()
+    if plan.is_some()
         && (args.flag("--key").is_some()
             || args.flag("--reason").is_some()
             || args.flag("--description").is_some())
@@ -953,30 +962,53 @@ pub(crate) fn close_step_arguments(args: &Args) -> Result<(&str, &str, bool), Fa
             "pass --plan <file> and the approvals of its proposal_digest",
         ));
     }
-    if preview {
-        required(args, "--key")?;
-        required(args, "--reason")?;
-    } else if args.flag("--plan").is_none() {
+    if !preview && plan.is_none() {
         if args.flag("--key").is_some() || args.flag("--reason").is_some() {
             return Err(usage(
                 "only a period task accepts a new key and reason",
                 "execute --run <name> --task <id> --yes; period tasks require --plan",
             ));
         }
-        if !args.flag_all("--approval").is_empty() {
+        if !approvals.is_empty() {
             return Err(usage(
                 "draft and verification tasks accept no extra approval references",
                 "new approval flags apply only to a period task's --plan",
             ));
         }
     }
-    Ok((name, task, preview))
+    let preview = if preview {
+        Some((required(args, "--key")?, required(args, "--reason")?))
+    } else {
+        None
+    };
+    let approvals = approvals
+        .iter()
+        .map(|value| parse_vid(value, "--approval"))
+        .collect::<Result<_, _>>()?;
+    let rehearsal = rehearsal
+        .map(|value| parse_digest(value.strip_prefix("C:").unwrap_or(value), "--rehearsal"))
+        .transpose()?;
+    Ok(CloseStepArguments {
+        name,
+        task,
+        preview,
+        plan,
+        approvals,
+        rehearsal,
+    })
 }
 
 pub(super) fn step(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    let (name, task, preview) = close_step_arguments(args)?;
+    let CloseStepArguments {
+        name,
+        task,
+        preview,
+        plan,
+        approvals,
+        rehearsal,
+    } = close_step_arguments(args)?;
     let mut principal = ctx.principal(args);
-    let ops: &[&str] = if preview || args.flag("--plan").is_some() {
+    let ops: &[&str] = if preview.is_some() || plan.is_some() {
         &["read", "close"]
     } else {
         &["read", "close", "approve"]
@@ -985,15 +1017,14 @@ pub(super) fn step(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let embedded_system_step = ctx.authority().is_none()
         && !ctx.routed_through_daemon()
         && args.flag("--as") == Some("system")
-        && args.flag("--rehearsal").is_some();
+        && rehearsal.is_some();
     let mut book = ctx.books.open_admitted(args, |book| {
-        admit_close_control(book, principal, &capability, preview)
+        admit_close_control(book, principal, &capability, preview.is_some())
     })?;
     let description = args
         .flag("--description")
         .unwrap_or("execute reviewed close task");
-    if preview {
-        let key = required(args, "--key")?;
+    if let Some((key, reason_text)) = preview {
         let view = book
             .close_run_status(name, &capability)??
             .ok_or_else(|| usage(format!("close run {name} does not exist"), EXAMPLE))?;
@@ -1014,7 +1045,6 @@ pub(super) fn step(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 ));
             }
         };
-        let reason_text = required(args, "--reason")?;
         let reasons = fa_registry::reason_codes::ReasonCodes::embedded()
             .map_err(|error| Fail::Internal(error.to_string()))?;
         let scope = fa_journal::period::reason_scope(transition);
@@ -1085,8 +1115,7 @@ pub(super) fn step(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     .map_err(|error| Fail::Internal(error.to_string()))?;
         }
     }
-    let plan = args
-        .flag("--plan")
+    let plan = plan
         .map(|path| {
             let bytes = read_plan_bytes(&ctx.files, path, b"fa:period-plan", "close period task")?;
             fa_journal::TransitionPlan::decode(&bytes).map_err(|error| {
@@ -1097,37 +1126,20 @@ pub(super) fn step(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             })
         })
         .transpose()?;
-    if plan.is_none() && (args.flag("--key").is_some() || args.flag("--reason").is_some()) {
-        return Err(usage(
-            "only a period task accepts a new key and reason",
-            "execute --run <name> --task <id> --yes; period tasks require --plan",
-        ));
-    }
     let approvals = if let Some(plan) = &plan {
         let digest = book.plan_digest(plan)??;
-        args.flag_all("--approval")
-            .iter()
-            .map(|value| {
-                Ok(ApprovalRef {
-                    approval_vid: parse_vid(value, "--approval")?,
-                    approved_digest: digest,
-                })
+        approvals
+            .into_iter()
+            .map(|approval_vid| ApprovalRef {
+                approval_vid,
+                approved_digest: digest,
             })
-            .collect::<Result<Vec<_>, Fail>>()?
+            .collect()
     } else {
-        if !args.flag_all("--approval").is_empty() {
-            return Err(usage(
-                "draft and verification tasks accept no extra approval references",
-                "new approval flags apply only to a period task's --plan",
-            ));
-        }
         Vec::new()
     };
-    let rehearsal = args
-        .flag("--rehearsal")
-        .map(|value| {
-            let digits = value.strip_prefix("C:").unwrap_or(value);
-            let digest = parse_digest(digits, "--rehearsal")?;
+    let rehearsal = rehearsal
+        .map(|digest| {
             let artifact = book.read_report_artifact(principal, &capability, &digest)??;
             fa::CloseRunRehearsalCertificate::decode(&artifact.canonical_bytes()?)
                 .map_err(Fail::Refusal)
