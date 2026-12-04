@@ -179,7 +179,8 @@ pub struct RecurringCloseRehearsal {
 pub struct RecurringBlocked {
     pub name: String,
     pub index: u64,
-    pub date: DateDay,
+    /// A resolved occurrence date, if the calendar could construct one.
+    pub date: Option<DateDay>,
     pub refusal: Refusal,
 }
 
@@ -2333,14 +2334,16 @@ pub async fn sweep_recurring_batch_with_history<V: Vfs + Clone>(
         .clone();
     for (schedule, mut record) in all {
         loop {
-            let date = match next_date(&record) {
-                Ok(Some(date)) if date <= today => date,
-                Ok(_) => break,
+            // The tick bounds discovery before calendar validation, so
+            // PreserveDay can only block a month the book has reached.
+            let date = match next_date_through(&record, record.next_index, Some(today)) {
+                Ok(Some(date)) => date,
+                Ok(None) => break,
                 Err(error) => {
                     batch.blocked.push(RecurringBlocked {
                         name: record.plan.spec.name.clone(),
                         index: record.next_index,
-                        date: record.plan.spec.template.effective_date,
+                        date: None,
                         refusal: refusal(error.to_string()),
                     });
                     break;
@@ -2390,7 +2393,7 @@ pub async fn sweep_recurring_batch_with_history<V: Vfs + Clone>(
                     batch.blocked.push(RecurringBlocked {
                         name: record.plan.spec.name.clone(),
                         index: record.next_index,
-                        date,
+                        date: Some(date),
                         refusal: r,
                     });
                     break;

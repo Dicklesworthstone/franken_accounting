@@ -1243,6 +1243,10 @@ fn current_creator_revocation_stops_approved_effects_and_public_post_cannot_forg
     assert!(blocked.posted.is_empty());
     assert_eq!(blocked.blocked.len(), 1);
     assert!(blocked.blocked[0].refusal.message.contains("revoked"));
+    assert_eq!(
+        blocked.blocked[0].date,
+        Some(DateDay::parse("2026-03-15").unwrap())
+    );
     assert_eq!(h.db.frontier().unwrap(), head);
 }
 
@@ -1268,11 +1272,74 @@ fn preserve_day_refuses_a_short_month_without_skipping_its_occurrence_index() {
     assert_eq!(batch.posted.len(), 1);
     assert_eq!(batch.blocked.len(), 1);
     assert_eq!(batch.blocked[0].index, 1);
+    assert_eq!(batch.blocked[0].date, None);
     let view = recurring_schedules(&h.db, &h.ctx(), &h.book, &capability())
         .unwrap()
         .unwrap();
     assert_eq!(view[0].next_index, 1);
     assert!(view[0].blocked.is_some());
+}
+
+#[test]
+fn recurring_sweep_only_reports_invalid_cadence_in_reached_months() {
+    let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+    let mut definition = spec(&h, "month-end-rent", "2026-03-31", "2026-05-31");
+    definition.month_end = MonthEndPolicy::PreserveDay;
+    approved(&mut h, definition, &capability());
+    let mut history = None;
+
+    tick_on(&mut h, "2026-03-30");
+    let before_anchor = h.db.frontier().unwrap();
+    assert_eq!(
+        sweep_with_history(&mut h, 2, &mut history)
+            .unwrap()
+            .unwrap(),
+        None
+    );
+    assert_eq!(h.db.frontier().unwrap(), before_anchor);
+
+    tick_on(&mut h, "2026-03-31");
+    let before_post = h.db.frontier().unwrap();
+    let batch = sweep_with_history(&mut h, 2, &mut history)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(batch.posted.len(), 1);
+    assert!(
+        batch.blocked.is_empty(),
+        "March sweep reported April: {batch:?}"
+    );
+    assert!(!batch.more);
+    let (entry, _) = read_entry(&h.db, batch.posted[0].vid).unwrap().unwrap();
+    assert_eq!(
+        entry.proposal.effective_date,
+        DateDay::parse("2026-03-31").unwrap()
+    );
+    let after_post = h.db.frontier().unwrap();
+    assert_eq!(after_post.0, before_post.0 + 1);
+    assert_eq!(
+        sweep_with_history(&mut h, 2, &mut history)
+            .unwrap()
+            .unwrap(),
+        None
+    );
+    assert_eq!(h.db.frontier().unwrap(), after_post);
+
+    tick_on(&mut h, "2026-04-30");
+    let before_refusal = h.db.frontier().unwrap();
+    let batch = sweep_with_history(&mut h, 2, &mut history)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(batch.posted.is_empty());
+    assert!(!batch.more);
+    let [blocked] = batch.blocked.as_slice() else {
+        panic!("expected the one invalid April occurrence: {batch:?}");
+    };
+    assert_eq!(blocked.name, "month-end-rent");
+    assert_eq!(blocked.index, 1);
+    assert_eq!(blocked.refusal.code, code::STRUCTURE);
+    assert_eq!(h.db.frontier().unwrap(), before_refusal);
 }
 
 #[test]
