@@ -433,6 +433,9 @@ impl Fixture {
         selections: &[NativeConsolidationSelection; 2],
         prefixes: [Option<CommitSeq>; 2],
     ) -> Vec<NativeConsolidationMember> {
+        // No member maps into the group CTA leaf: translation derives CTA, and
+        // the engine refuses a mapped source balance there. The members' own
+        // `cta` leaves carry no activity, so leaving them unmapped is exact.
         let mapping = || {
             [
                 "cash",
@@ -441,7 +444,6 @@ impl Fixture {
                 "payable",
                 "capital",
                 "retained",
-                "cta",
                 "revenue",
                 "expense",
             ]
