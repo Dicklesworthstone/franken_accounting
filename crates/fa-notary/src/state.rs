@@ -918,10 +918,14 @@ fn extend_carried_journal<V: asupersync::fs::Vfs + Clone>(
                         if valid_time.is_some() || carried.protected.contains(vid) {
                             return Ok(None);
                         }
-                        if (labels.contains(&label::ACCUMULATOR_STATE)
-                            || labels.contains(&label::ENTRY_FRAGMENT))
-                            && !new_protected.insert(*vid)
+                        // Another publication after the memo's marker needs a
+                        // fresh head check, even if the pointer was restored.
+                        if labels.contains(&label::ACCUMULATOR_STATE)
+                            || labels.contains(&label::TRANSPARENCY_CHECKPOINT)
                         {
+                            return Ok(None);
+                        }
+                        if labels.contains(&label::ENTRY_FRAGMENT) && !new_protected.insert(*vid) {
                             return Ok(None);
                         }
                         if crate::journal::has_record_labels(labels) {
@@ -1093,6 +1097,27 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
                 return Err(error.into());
             }
         };
+        // The root pointer is a projection. A well-formed pointer to an
+        // earlier publication (or a cleared pointer) cannot authorize a fork
+        // past a state or checkpoint already present in this snapshot.
+        if let Some(later) = rows.iter().find(|row| {
+            (row.labels.contains(&label::ACCUMULATOR_STATE)
+                || row.labels.contains(&label::TRANSPARENCY_CHECKPOINT))
+                && prev
+                    .as_ref()
+                    .is_none_or(|head| row.created_at > head.recorded_at)
+        }) {
+            jwork.vertices_read = rows.len();
+            work.accumulate(jwork);
+            txn.abort();
+            return Ok((
+                Err(drift(format!(
+                    "accumulator_head omits the notary publication at sequence {}",
+                    later.created_at.0
+                ))),
+                work,
+            ));
+        }
         let protected: BTreeSet<_> = rows
             .iter()
             .filter(|row| {

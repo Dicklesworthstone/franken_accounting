@@ -1270,6 +1270,48 @@ fn a_rewritten_state_or_dangling_head_is_a_finding_and_blocks_checkpoints() {
     assert_eq!(refused.exit, exit::VERIFICATION);
 }
 
+#[test]
+fn checkpoint_refuses_to_fork_a_cleared_or_rewound_head() {
+    for clear_head in [false, true] {
+        let mut h = harness();
+        let ctx = h.ctx();
+        let mut memo = fa_notary::CarriedAccumulator::default();
+        let (first, _) = h
+            .runtime
+            .block_on(fa_notary::checkpoint_carried_counted(
+                &mut h.db, &ctx, &h.book, &h.signer, &mut memo,
+            ))
+            .unwrap();
+        let first = first.unwrap().stored;
+        h.post(h.rent, 5, b"after-first");
+        let second = h.checkpoint();
+
+        // The retained memo still matches the first genuine publication.
+        // Rewinding the pointer must not turn it into the parent of a fork.
+        let mut change = WriteBatch::new(relation::DERIVED_FROM);
+        change.set_vertex_property(
+            book_root(),
+            property::ACCUMULATOR_HEAD,
+            (!clear_head).then(|| CanonicalScalar::bytes(first.oid.0.to_vec()).unwrap()),
+        );
+        h.write_raw(change);
+        let frontier = h.db.frontier().unwrap();
+        let found = verify_accumulator(&h.db, &ctx, &h.book, &h.signer).unwrap();
+        assert!(found.unchained.contains(&second.vid));
+        let (outcome, _) = h
+            .runtime
+            .block_on(fa_notary::checkpoint_carried_counted(
+                &mut h.db, &ctx, &h.book, &h.signer, &mut memo,
+            ))
+            .unwrap();
+        for refused in [outcome.unwrap_err(), h.checkpoint_refusal()] {
+            assert_eq!(refused.code, code::ACCUMULATOR_DRIFT);
+            assert_eq!(refused.exit, exit::VERIFICATION);
+        }
+        assert_eq!(h.db.frontier().unwrap(), frontier);
+    }
+}
+
 /// WhiteCreek's predecessor review (fa-l3c): a well-hashed predecessor whose
 /// root and peaks are a true prefix but whose `through_seq` is falsely
 /// advanced is refused — `checkpoint()` used to publish over it although
