@@ -436,14 +436,12 @@ pub fn admit_draft_container(
     if cap.branch() == Some(draft_branch) {
         return Ok(());
     }
-    let reach = Reach {
+    let requested = Reach {
         branch: Some(draft_branch),
         ..Reach::whole_book(op == Op::Read)
     };
-    if op != Op::Read {
-        require_class(cap, None)?;
-    }
-    reach_coordinates(cap, &reach, None)
+    // A draft name alone establishes no class for its retained members.
+    reach(cap, &requested, None)
 }
 
 /// Admit a write that has no verified rehearsal certificate. This is

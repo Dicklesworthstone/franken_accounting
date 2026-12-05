@@ -3481,6 +3481,10 @@ mod tests {
         .on_branch(branch)
         .unwrap();
         let unconfined = Capability::embedded(ScopedDraftFixture::APPROVER, &["read"]).unwrap();
+        let class_only = unconfined
+            .clone()
+            .for_classes(&[EntryClass::ORIGINAL])
+            .unwrap();
         let ctx = f.ctx();
 
         // Admission of one exact branch does not manufacture a draft. Keep
@@ -3573,6 +3577,22 @@ mod tests {
             .block_on(f.db.write(&ctx.commit(), poison))
             .unwrap();
         let head = f.db.frontier().unwrap();
+
+        // Naming a draft must not reveal its existence or decode its members
+        // to a class-limited reader without a branch, even when the caller
+        // guesses the actual class of the retained proposal.
+        for candidate in [name, "absent-draft"] {
+            let refusal = read_draft_admitted(&f.db, &ctx.query(), &f.book, &class_only, candidate)
+                .expect("class admission precedes every draft lookup")
+                .unwrap_err();
+            assert_eq!(refusal.code, code::CAPABILITY);
+            assert!(refusal.message.contains("classes"));
+        }
+        let refusal = list_drafts_admitted(&f.db, &ctx.query(), &f.book, &class_only)
+            .expect("class admission precedes the draft scan")
+            .unwrap_err();
+        assert_eq!(refusal.code, code::CAPABILITY);
+        assert!(refusal.message.contains("classes"));
 
         let hidden_after = read_draft_admitted(&f.db, &ctx.query(), &f.book, &other, name)
             .expect("unowned draft history must not be decoded")
