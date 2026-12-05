@@ -189,8 +189,8 @@ pub struct RecurringBatch {
     pub tick: VId,
     pub posted: Vec<EntryRef>,
     pub blocked: Vec<RecurringBlocked>,
-    /// True only for due work left by the batch bound, never just a blocked
-    /// schedule. A caller can continue without an endless blocked loop.
+    /// True when the batch bound left due work, or a later posting may have
+    /// cleared an earlier availability refusal while the executor is current.
     pub more: bool,
 }
 
@@ -2332,6 +2332,7 @@ pub async fn sweep_recurring_batch_with_history<V: Vfs + Clone>(
         .ok_or_else(|| corrupt("verified recurring history missing"))?
         .records
         .clone();
+    let mut first_availability_refusal_after = None;
     for (schedule, mut record) in all {
         loop {
             // The tick bounds discovery before calendar validation, so
@@ -2390,6 +2391,9 @@ pub async fn sweep_recurring_batch_with_history<V: Vfs + Clone>(
                         .ok_or_else(|| corrupt("index overflow"))?;
                 }
                 Err(r) => {
+                    if matches!(r.code, code::AVAILABILITY_LOWER | code::AVAILABILITY_UPPER) {
+                        first_availability_refusal_after.get_or_insert(batch.posted.len());
+                    }
                     batch.blocked.push(RecurringBlocked {
                         name: record.plan.spec.name.clone(),
                         index: record.next_index,
@@ -2400,6 +2404,15 @@ pub async fn sweep_recurring_batch_with_history<V: Vfs + Clone>(
                 }
             }
         }
+    }
+    // Only a posting after the refusal could change the availability it saw.
+    // An expired executor can return this batch without starting a new one.
+    if !batch.more
+        && first_availability_refusal_after.is_some_and(|count| count < batch.posted.len())
+        && (req.capability.expires_at().is_none()
+            || fa_policy::current(&req.capability, db.frontier()?).is_ok())
+    {
+        batch.more = true;
     }
     if batch.posted.is_empty() && batch.blocked.is_empty() && !batch.more {
         Ok(Ok(None))

@@ -70,18 +70,22 @@ fn sweep(h: &mut Harness, max_batch: usize) -> Option<RecurringBatch> {
 
 fn full_sweep(h: &mut Harness, max_batch: usize) -> fa_journal::Swept {
     let system = fa_journal::rows::system_principal(h.book.book_id);
-    let req = SweepRequest {
-        principal_ref: system,
-        capability: Capability::new(system, Profile::System, &[Op::Post], system).unwrap(),
-        max_batch,
-    };
+    let capability = Capability::new(system, Profile::System, &[Op::Post], system).unwrap();
+    full_sweep_as(h, capability, max_batch)
+}
+
+fn full_sweep_as(h: &mut Harness, capability: Capability, max_batch: usize) -> fa_journal::Swept {
     let ctx = h.ctx();
     h.runtime
         .block_on(fa_journal::sweep::sweep(
             &mut h.db,
             &ctx,
             &h.book,
-            &req,
+            &SweepRequest {
+                principal_ref: capability.holder(),
+                capability,
+                max_batch,
+            },
             &mut |_| panic!("no hold or reversal to describe"),
         ))
         .unwrap()
@@ -1325,10 +1329,7 @@ fn full_sweep_retries_a_recurring_occurrence_after_an_independent_post_restores_
     for name in [fund, later] {
         let mut funding = spec(&h, name, day, day);
         for leg in &mut funding.template.legs {
-            leg.side = match leg.side {
-                Side::Debit => Side::Credit,
-                Side::Credit => Side::Debit,
-            };
+            leg.side = leg.side.flipped();
         }
         approved(&mut h, funding, &capability());
     }
@@ -1349,6 +1350,88 @@ fn full_sweep_retries_a_recurring_occurrence_after_an_independent_post_restores_
     );
     assert!(swept.recurring.iter().all(|batch| batch.blocked.is_empty()));
     assert!(full_sweep(&mut h, 1).recurring.is_empty());
+}
+
+fn schedules_at_a_cash_limit(upper: bool) -> (Harness, VId, VId) {
+    let mut h = harness_configured(
+        Vec::new(),
+        Some(TimeZonePolicy::Utc),
+        Some(BalanceLimit {
+            lower: (!upper).then_some(0),
+            upper: upper.then_some(0),
+            scope: LimitScope::Lifetime,
+        }),
+    );
+    let mut names = ["limited-first", "limited-second"];
+    names.sort_by_key(|name| recurring_schedule_vid(h.book.book_id, name));
+    let [blocked, frees_capacity] = names;
+    let day = "2026-03-15";
+    for (name, inflow) in [(blocked, upper), (frees_capacity, !upper)] {
+        let mut definition = spec(&h, name, day, day);
+        if inflow {
+            for leg in &mut definition.template.legs {
+                leg.side = leg.side.flipped();
+            }
+        }
+        approved(&mut h, definition, &capability());
+    }
+    tick_on(&mut h, day);
+    let occurrence =
+        |name| recurring_occurrence_vid(recurring_schedule_vid(h.book.book_id, name), 0);
+    let (blocked, frees_capacity) = (occurrence(blocked), occurrence(frees_capacity));
+    (h, blocked, frees_capacity)
+}
+
+#[test]
+fn full_sweep_retries_after_the_last_scheduled_post_restores_capacity() {
+    for (upper, max_batch) in [(false, 1), (false, 16), (true, 1), (true, 16)] {
+        let (mut h, previously_blocked, restored_capacity) = schedules_at_a_cash_limit(upper);
+        let swept = full_sweep(&mut h, max_batch);
+        let posted: Vec<_> = swept
+            .recurring
+            .iter()
+            .flat_map(|batch| &batch.posted)
+            .map(|entry| entry.vid)
+            .collect();
+        assert_eq!(posted, [restored_capacity, previously_blocked]);
+        assert!(swept.recurring.iter().all(|batch| batch.blocked.is_empty()));
+        assert!(
+            swept
+                .recurring
+                .iter()
+                .all(|batch| batch.posted.len() <= max_batch)
+        );
+        let head = h.db.frontier().unwrap();
+        assert!(full_sweep(&mut h, max_batch).recurring.is_empty());
+        assert_eq!(h.db.frontier().unwrap(), head);
+    }
+}
+
+#[test]
+fn full_sweep_keeps_progress_when_the_executor_expires_before_a_capacity_retry() {
+    let (mut h, previously_blocked, restored_capacity) = schedules_at_a_cash_limit(false);
+    let head = h.db.frontier().unwrap();
+    let system = fa_journal::rows::system_principal(h.book.book_id);
+    let cap = Capability::new(system, Profile::System, &[Op::Post], system)
+        .unwrap()
+        .expiring_at(CommitSeq(head.0 + 1));
+    let swept = full_sweep_as(&mut h, cap, 16);
+    let [batch] = swept.recurring.as_slice() else {
+        panic!("expected the one authorized batch: {swept:?}");
+    };
+    assert_eq!(batch.posted[0].vid, restored_capacity);
+    assert_eq!(batch.posted.len(), 1);
+    assert_eq!(batch.blocked.len(), 1);
+    assert_eq!(batch.blocked[0].refusal.code, code::AVAILABILITY_LOWER);
+    assert_eq!(h.db.frontier().unwrap(), CommitSeq(head.0 + 1));
+
+    let resumed = full_sweep(&mut h, 16);
+    let [batch] = resumed.recurring.as_slice() else {
+        panic!("expected the settled occurrence on retry: {resumed:?}");
+    };
+    assert_eq!(batch.posted[0].vid, previously_blocked);
+    assert_eq!(batch.posted.len(), 1);
+    assert!(batch.blocked.is_empty());
 }
 
 #[test]
