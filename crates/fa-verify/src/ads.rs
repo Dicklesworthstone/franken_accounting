@@ -1596,27 +1596,29 @@ pub(crate) fn balance_rows(
     scope: Option<&str>,
     parts: &Parts,
 ) -> Result<u64, String> {
-    let mut folded: BTreeMap<(&str, &str), (i128, u32)> = BTreeMap::new();
-    for row in extract
-        .iter()
-        .flat_map(|entry| &entry.rows)
-        .filter(|row| scope.is_none_or(|code| row.account == code))
-    {
-        let cell = folded
-            .entry((row.account.as_str(), row.unit.as_str()))
-            .or_insert((0, row.scale));
-        if cell.1 != row.scale {
+    let mut scales = BTreeMap::new();
+    let mut folded: BTreeMap<(&str, &str), i128> = BTreeMap::new();
+    for row in extract.iter().flat_map(|entry| &entry.rows) {
+        // Even a counter-leg outside the balance scope describes the same
+        // native unit. Its display scale must agree across the whole extract.
+        if *scales.entry(row.unit.as_str()).or_insert(row.scale) != row.scale {
             return Err(format!(
                 "{} states two scales for {}",
                 parts.entries, row.unit
             ));
         }
+        if scope.is_some_and(|code| row.account != code) {
+            continue;
+        }
+        let cell = folded
+            .entry((row.account.as_str(), row.unit.as_str()))
+            .or_default();
         let moved = if row.debit {
-            cell.0.checked_add(row.mantissa)
+            cell.checked_add(row.mantissa)
         } else {
-            cell.0.checked_sub(row.mantissa)
+            cell.checked_sub(row.mantissa)
         };
-        cell.0 = moved
+        *cell = moved
             .ok_or_else(|| format!("a {} balance exceeds the exact fold range", parts.entries))?;
     }
     if stated.len() != folded.len() {
@@ -1628,7 +1630,8 @@ pub(crate) fn balance_rows(
             folded.len()
         ));
     }
-    for (row, ((account, unit), (balance, scale))) in stated.iter().zip(&folded) {
+    for (row, ((account, unit), balance)) in stated.iter().zip(&folded) {
+        let scale = scales[unit];
         let magnitude = balance
             .checked_abs()
             .ok_or_else(|| format!("a {} balance exceeds the exact fold range", parts.entries))?;
@@ -1636,8 +1639,8 @@ pub(crate) fn balance_rows(
         let agrees = row.account == *account
             && row.as_of == cutoff
             && row.side == side
-            && row.scale.is_none_or(|stated| stated == *scale)
-            && exact(&row.amount, *scale) == Some(magnitude)
+            && row.scale.is_none_or(|stated| stated == scale)
+            && exact(&row.amount, scale) == Some(magnitude)
             && row.unit == *unit;
         if !agrees {
             return Err(format!(
@@ -2593,6 +2596,16 @@ mod tests {
             trial_balance_rows(&tb, &extract, "2026-03-31", false, Some("1000")).is_err(),
             "a contra account's balance is not the scoped account's"
         );
+        // Both displays encode the authenticated mantissa 1500, and the
+        // altered trial balance agrees with the altered account in isolation.
+        let mixed = gl.replace("6000|D|15.00|USD|2", "6000|D|150.0|USD|1");
+        let mixed = extracted(&mixed, false, false).unwrap();
+        let mixed_tb = tb.replace("D|15.00|USD|2", "D|150.0|USD|1");
+        for (balances, scope) in [(mixed_tb.as_str(), None), (cash.as_str(), Some("1000"))] {
+            let error =
+                trial_balance_rows(balances, &mixed, "2026-03-31", false, scope).unwrap_err();
+            assert!(error.contains("two scales for USD"), "{error}");
+        }
         for bad in [
             tb.replace("C|14.00", "C|14.01"),
             tb.replace("C|14.00", "D|14.00"),
