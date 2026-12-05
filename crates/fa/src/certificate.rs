@@ -1018,10 +1018,10 @@ fn report_registries(selection: &ReportSelection) -> Vec<(&'static str, &'static
 const GENESIS_UNITS_SOURCE: &str = include_str!("certificate/units_genesis.toml");
 
 fn uses_original_units(units: &fa_money::UnitRegistry) -> bool {
-    units.len() == 13
-        && units
-            .iter()
-            .eq(fa_money::UnitRegistry::with_defaults().iter())
+    // Bind the genesis table first: its iterator borrows it, and a temporary
+    // in the tail expression would be dropped while that borrow is live.
+    let genesis = fa_money::UnitRegistry::with_defaults();
+    units.len() == 13 && units.iter().eq(genesis.iter())
 }
 
 fn report_registries_for_book(
