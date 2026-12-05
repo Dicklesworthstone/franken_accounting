@@ -1387,21 +1387,12 @@ pub async fn open_draft<V: asupersync::fs::Vfs + Clone>(
             }),
         );
     }
-    if let Some(existing) = txn.vertex(db, draft)? {
+    if txn.vertex(db, draft)?.is_some() {
         txn.abort();
-        let owner = draft_row_body(&existing).map(|b| b.owner).ok();
         return Ok(Err(Refusal::new(
             code::IDEMPOTENCY_CONFLICT,
             exit::CONFLICT,
-            // The row's created_at starts its current version, not the
-            // draft's opening, so only the owner is named here.
-            format!(
-                "draft `{name}` already exists{}",
-                owner.map_or_else(String::new, |o| format!(
-                    " (opened by principal {:032x})",
-                    o.0
-                ))
-            ),
+            format!("draft `{name}` already exists"),
             "plan §15.2 (one draft per name in a book)",
             "choose another name, or inspect it with `fa draft show <name> --json`",
         )));
@@ -1625,6 +1616,19 @@ fn owned_draft<V: asupersync::fs::Vfs + Clone>(
     if let Err(refusal) = admit(db, book, capability, Kind::Plan, name)? {
         return Ok(Err(refusal));
     }
+    transition_view(db, ctx, book, name, capability, Kind::Plan)
+}
+
+/// Check the caller's role on the immutable draft header before decoding
+/// state or traversing member records. The caller admits its operation first.
+fn transition_view<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    name: &str,
+    capability: &Capability,
+    kind: Kind,
+) -> Outcome<DraftView> {
     let vid = draft_vid(book.book_id, name);
     let Some(row) = db.vertex(vid)? else {
         return Ok(Err(unknown(name)));
@@ -1636,14 +1640,30 @@ fn owned_draft<V: asupersync::fs::Vfs + Clone>(
         )));
     }
     let body = draft_row_body(&row)?;
-    if body.owner != capability.holder() {
-        return Ok(Err(Refusal::new(
-            code::CAPABILITY,
-            exit::SAFETY,
-            format!("only the owner may prepare further intents for draft `{name}`"),
-            "plan §15.2 (a draft is its owner's intent log)",
-            "open your own draft with `fa draft new <name>`",
-        )));
+    let owner = body.owner == capability.holder();
+    match kind {
+        Kind::Promote if owner => {
+            return Ok(Err(denial(&Denial::SelfApproval {
+                rule: "draft-promote".into(),
+                approver: capability.holder(),
+            })));
+        }
+        Kind::Discard if !owner && !capability.holds(Op::Approve) => {
+            return Ok(Err(denial(&Denial::MissingOp {
+                op: Op::Approve,
+                what: format!("discarding draft `{name}`, which another principal owns"),
+            })));
+        }
+        Kind::Plan | Kind::PlanBatch | Kind::PlanCorrection | Kind::Open if !owner => {
+            return Ok(Err(Refusal::new(
+                code::CAPABILITY,
+                exit::SAFETY,
+                format!("only the owner may prepare further intents for draft `{name}`"),
+                "plan §15.2 (a draft is its owner's intent log)",
+                "open your own draft with `fa draft new <name>`",
+            )));
+        }
+        _ => {}
     }
     Ok(Ok(view_of(db, &ctx.query(), &row)?))
 }
@@ -1787,21 +1807,10 @@ pub async fn plan_into_draft<V: asupersync::fs::Vfs + Clone>(
     )? {
         return Ok(Err(refusal));
     }
-    let Some(view) = read_draft(db, &ctx.query(), book, name)? else {
-        return Ok(Err(unknown(name)));
+    let view = match transition_view(db, ctx, book, name, &req.capability, Kind::Plan)? {
+        Ok(view) => view,
+        Err(refusal) => return Ok(Err(refusal)),
     };
-    if view.body.owner != req.capability.holder() {
-        return Ok(Err(Refusal::new(
-            code::CAPABILITY,
-            exit::SAFETY,
-            format!(
-                "draft `{name}` belongs to principal {:032x}; only its owner plans into it",
-                view.body.owner.0
-            ),
-            "plan §15.2 (a draft is its owner's intent log)",
-            "open your own draft with `fa draft new <name>`",
-        )));
-    }
     let extension = intent_bytes(&intent, &req.capability, None, None)?;
     let mut proposal = record_proposal(
         book,
@@ -1966,15 +1975,10 @@ pub async fn discard_draft<V: asupersync::fs::Vfs + Clone>(
     if let Err(r) = admit(db, book, &req.capability, Kind::Discard, name)? {
         return Ok(Err(r));
     }
-    let Some(view) = read_draft(db, &ctx.query(), book, name)? else {
-        return Ok(Err(unknown(name)));
+    let view = match transition_view(db, ctx, book, name, &req.capability, Kind::Discard)? {
+        Ok(view) => view,
+        Err(refusal) => return Ok(Err(refusal)),
     };
-    if view.body.owner != req.capability.holder() && !req.capability.holds(Op::Approve) {
-        return Ok(Err(denial(&Denial::MissingOp {
-            op: Op::Approve,
-            what: format!("discarding draft `{name}`, which another principal owns"),
-        })));
-    }
     let proposal = record_proposal(
         book,
         &view.body,
@@ -2082,15 +2086,10 @@ async fn promote_draft_in<V: asupersync::fs::Vfs + Clone>(
     if let Err(r) = admit(db, book, &req.capability, Kind::Promote, name)? {
         return Ok(Err(r));
     }
-    let Some(view) = read_draft(db, &ctx.query(), book, name)? else {
-        return Ok(Err(unknown(name)));
+    let view = match transition_view(db, ctx, book, name, &req.capability, Kind::Promote)? {
+        Ok(view) => view,
+        Err(refusal) => return Ok(Err(refusal)),
     };
-    if view.body.owner == req.capability.holder() {
-        return Ok(Err(denial(&Denial::SelfApproval {
-            rule: "draft-promote".into(),
-            approver: req.capability.holder(),
-        })));
-    }
     let closing = view
         .intents
         .iter()
@@ -3612,6 +3611,57 @@ mod tests {
             assert!(read_draft_admitted(&f.db, &ctx.query(), &f.book, reader, name).is_err());
             assert!(list_drafts_admitted(&f.db, &ctx.query(), &f.book, reader).is_err());
         }
+        let outsider = Capability::embedded(VId(73), &["post"]).unwrap();
+        let request = scoped_req(&f.book, outsider.clone(), day, "request on private draft");
+        let owner_id = format!("{:032x}", owner.holder().0);
+        let conflict = f
+            .runtime
+            .block_on(open_draft(&mut f.db, &ctx, &f.book, name, request.clone()))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(conflict.code, code::IDEMPOTENCY_CONFLICT);
+        assert!(!conflict.message.contains(&owner_id));
+        let intent = f.intent(outsider.holder(), "1000", "4000", day, 100, b"other-sale");
+        let denied = f
+            .runtime
+            .block_on(plan_into_draft(
+                &mut f.db,
+                &ctx,
+                &f.book,
+                name,
+                intent,
+                request.clone(),
+            ))
+            .expect("a non-owner cannot observe the retained members while planning")
+            .unwrap_err();
+        assert_eq!(denied.code, code::CAPABILITY);
+        assert!(!denied.message.contains(&owner_id));
+        let denied = f
+            .runtime
+            .block_on(discard_draft(&mut f.db, &ctx, &f.book, name, request))
+            .expect("discard authority is checked before reading member history")
+            .unwrap_err();
+        assert_eq!(denied.code, code::CAPABILITY);
+        assert!(denied.message.contains("approve"));
+
+        let self_promotion = scoped_req(
+            &f.book,
+            Capability::embedded(owner.holder(), &["approve"]).unwrap(),
+            day,
+            "self-promotion",
+        );
+        let denied = f
+            .runtime
+            .block_on(promote_draft(
+                &mut f.db,
+                &ctx,
+                &f.book,
+                name,
+                self_promotion,
+            ))
+            .expect("self-promotion is refused before decoding the draft")
+            .unwrap_err();
+        assert_eq!(denied.code, fa_policy::denial::code::SOD);
         assert_eq!(f.db.frontier().unwrap(), head);
     }
 
