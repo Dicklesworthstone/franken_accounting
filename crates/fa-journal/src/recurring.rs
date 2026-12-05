@@ -31,7 +31,7 @@ use fgdb_types::{CanonicalScalar, CommitSeq, MarkerRef, VId};
 use crate::batch::{AggregateProofs, MemberPreparation, OutcomeBody, TemplateByteTracker};
 use crate::genesis::BookContext;
 use crate::policy;
-use crate::post::{Admission, PostPreparation, PostRequest};
+use crate::post::{Admission, PostPreparation, PostRequest, Posted};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
 use crate::rows::{bytes, edge_id, scalar_bytes, scalar_text};
 use crate::sweep::{SweepRequest, Tick, conflict, decode_entry};
@@ -189,8 +189,8 @@ pub struct RecurringBatch {
     pub tick: VId,
     pub posted: Vec<EntryRef>,
     pub blocked: Vec<RecurringBlocked>,
-    /// True when the batch bound left due work, or a later posting may have
-    /// cleared an earlier availability refusal while the executor is current.
+    /// True when the batch bound or executor expiry interrupted discovery,
+    /// or a later posting may have cleared an earlier availability refusal.
     pub more: bool,
 }
 
@@ -2332,8 +2332,8 @@ pub async fn sweep_recurring_batch_with_history<V: Vfs + Clone>(
         .ok_or_else(|| corrupt("verified recurring history missing"))?
         .records
         .clone();
-    let mut first_availability_refusal_after = None;
-    for (schedule, mut record) in all {
+    let mut saw_availability_refusal = false;
+    'schedules: for (schedule, mut record) in all {
         loop {
             // The tick bounds discovery before calendar validation, so
             // PreserveDay can only block a month the book has reached.
@@ -2385,6 +2385,16 @@ pub async fn sweep_recurring_batch_with_history<V: Vfs + Clone>(
             match result {
                 Ok(posted) => {
                     batch.posted.push(posted.entry_ref());
+                    if let Posted::Committed { recorded_at, .. } = posted {
+                        // This post was authorized at the preceding frontier.
+                        // Reaching the expiry boundary ends work on this token
+                        // before the next occurrence is prepared.
+                        if fa_policy::current(&req.capability, recorded_at).is_err() {
+                            batch.more = true;
+                            break 'schedules;
+                        }
+                        batch.more |= saw_availability_refusal;
+                    }
                     record.next_index = record
                         .next_index
                         .checked_add(1)
@@ -2392,7 +2402,7 @@ pub async fn sweep_recurring_batch_with_history<V: Vfs + Clone>(
                 }
                 Err(r) => {
                     if matches!(r.code, code::AVAILABILITY_LOWER | code::AVAILABILITY_UPPER) {
-                        first_availability_refusal_after.get_or_insert(batch.posted.len());
+                        saw_availability_refusal = true;
                     }
                     batch.blocked.push(RecurringBlocked {
                         name: record.plan.spec.name.clone(),
@@ -2404,15 +2414,6 @@ pub async fn sweep_recurring_batch_with_history<V: Vfs + Clone>(
                 }
             }
         }
-    }
-    // Only a posting after the refusal could change the availability it saw.
-    // An expired executor can return this batch without starting a new one.
-    if !batch.more
-        && first_availability_refusal_after.is_some_and(|count| count < batch.posted.len())
-        && (req.capability.expires_at().is_none()
-            || fa_policy::current(&req.capability, db.frontier()?).is_ok())
-    {
-        batch.more = true;
     }
     if batch.posted.is_empty() && batch.blocked.is_empty() && !batch.more {
         Ok(Ok(None))

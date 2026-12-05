@@ -5042,13 +5042,18 @@ impl Harness {
     }
 
     fn sweep_expiry(&mut self) -> Swept {
-        let ctx = self.ctx();
         let system = fa_journal::rows::system_principal(self.book.book_id);
+        let capability = Capability::new(system, Profile::System, &[Op::Post], system)
+            .expect("a System capability");
+        self.sweep_timed(capability, 8).expect("swept")
+    }
+
+    fn sweep_timed(&mut self, capability: Capability, max_batch: usize) -> Result<Swept, Refusal> {
+        let ctx = self.ctx();
         let req = SweepRequest {
-            principal_ref: system,
-            capability: Capability::new(system, Profile::System, &[Op::Post], system)
-                .expect("a System capability"),
-            max_batch: 8,
+            principal_ref: capability.holder(),
+            capability,
+            max_batch,
         };
         let db = &mut self.db;
         let book = &self.book;
@@ -5068,7 +5073,6 @@ impl Harness {
                 sweep(db, &ctx, book, &req, &mut describe).await
             })
             .expect("kernel")
-            .expect("swept")
     }
 }
 
@@ -5601,6 +5605,79 @@ fn a_held_pending_still_expires_at_its_deadline() {
     assert_eq!(h.holds_on(pending.vid), vec![placed.hold]);
     let eraser = Capability::embedded(PRINCIPAL, &["erase"]).expect("erase");
     assert_eq!(h.erase(&eraser, pending.vid).code, "FA-REF-117");
+}
+
+#[test]
+fn full_sweep_preserves_hold_and_reversal_batches_at_executor_expiry() {
+    let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+    h.transition(&h.april.clone(), PeriodTransition::Open, b"open-april")
+        .unwrap();
+    let march = DateDay::from_ymd(2026, 3, 15).unwrap();
+    let april = DateDay::from_ymd(2026, 4, 1).unwrap();
+    let ns = |day: DateDay| u64::try_from(day.0).unwrap() * 86_400_000_000_000;
+    h.tick(ns(march), b"sweep-anchor", 63);
+    let holds = [b"hold-1", b"hold-2"].map(|key| {
+        let mut timed = h.pending(h.rent_legs(10), key);
+        timed.pending.as_mut().unwrap().timeout_ns = Some(10);
+        h.post(h.request(timed, &["post"])).unwrap().entry_ref()
+    });
+    let targets = [b"accrual-1", b"accrual-2"].map(|key| {
+        let proposal = with_auto_reverse(
+            h.proposal(h.rent_legs(10), key, EntryClass::ADJUSTING),
+            april,
+        );
+        h.post(h.request(proposal, &["post"])).unwrap().entry_ref()
+    });
+    h.tick(ns(april), b"sweep-due", 64);
+    let system = fa_journal::rows::system_principal(h.book.book_id);
+    let executor = Capability::new(system, Profile::System, &[Op::Post], system).unwrap();
+
+    for (index, max_batch) in [1, 16, 1].into_iter().enumerate() {
+        let stop_at = fgdb_types::CommitSeq(h.db.frontier().unwrap().0 + 1);
+        let expiring = executor.clone().expiring_at(stop_at);
+        let swept = h.sweep_timed(expiring.clone(), max_batch).unwrap();
+        assert_eq!(h.db.frontier().unwrap(), stop_at);
+        assert_eq!(
+            swept.stopped.as_ref().unwrap().code,
+            fa_policy::denial::code::EXPIRED
+        );
+        if index < holds.len() {
+            let [batch] = swept.expiry.as_slice() else {
+                panic!("expected one expiry batch: {swept:?}");
+            };
+            assert_eq!(batch.expired.len(), 1);
+            assert_eq!(batch.expired[0].0, holds[index]);
+            assert_eq!(batch.remaining_due, holds.len() - index - 1);
+            assert!(swept.reversals.is_empty());
+        } else {
+            assert!(swept.expiry.is_empty());
+            let [batch] = swept.reversals.as_slice() else {
+                panic!("expected one scheduled reversal batch: {swept:?}");
+            };
+            assert_eq!(batch.minted.len(), 1);
+            assert_eq!(batch.minted[0].0, targets[0]);
+            assert_eq!(batch.remaining, 1);
+        }
+        assert!(swept.recurring.is_empty());
+        assert_eq!(
+            h.sweep_timed(expiring, max_batch).unwrap_err().code,
+            fa_policy::denial::code::EXPIRED
+        );
+        assert_eq!(h.db.frontier().unwrap(), stop_at);
+    }
+
+    let swept = h.sweep_timed(executor.clone(), 16).unwrap();
+    assert!(swept.stopped.is_none());
+    assert!(swept.expiry.is_empty());
+    let [batch] = swept.reversals.as_slice() else {
+        panic!("expected one remaining scheduled reversal: {swept:?}");
+    };
+    assert_eq!(batch.minted.len(), 1);
+    assert_eq!(batch.minted[0].0, targets[1]);
+    assert_eq!(batch.remaining, 0);
+    let head = h.db.frontier().unwrap();
+    assert_eq!(h.sweep_timed(executor, 16).unwrap(), Swept::default());
+    assert_eq!(h.db.frontier().unwrap(), head);
 }
 
 // ---------------------------------------------------------------------------

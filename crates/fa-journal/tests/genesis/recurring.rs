@@ -1424,14 +1424,67 @@ fn full_sweep_keeps_progress_when_the_executor_expires_before_a_capacity_retry()
     assert_eq!(batch.blocked.len(), 1);
     assert_eq!(batch.blocked[0].refusal.code, code::AVAILABILITY_LOWER);
     assert_eq!(h.db.frontier().unwrap(), CommitSeq(head.0 + 1));
+    assert_eq!(
+        swept.stopped.unwrap().code,
+        fa_policy::denial::code::EXPIRED
+    );
 
     let resumed = full_sweep(&mut h, 16);
+    assert!(resumed.stopped.is_none());
     let [batch] = resumed.recurring.as_slice() else {
         panic!("expected the settled occurrence on retry: {resumed:?}");
     };
     assert_eq!(batch.posted[0].vid, previously_blocked);
     assert_eq!(batch.posted.len(), 1);
     assert!(batch.blocked.is_empty());
+}
+
+#[test]
+fn full_sweep_preserves_recurring_batches_at_executor_expiry() {
+    for max_batch in [1, 16] {
+        let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+        let creator = capability();
+        let mut schedules = ["rent-a", "rent-b"].map(|name| {
+            let definition = spec(&h, name, "2026-03-15", "2026-03-15");
+            approved(&mut h, definition, &creator);
+            recurring_schedule_vid(h.book.book_id, name)
+        });
+        schedules.sort_unstable();
+        let [first, second] = schedules.map(|id| recurring_occurrence_vid(id, 0));
+        tick_on(&mut h, "2026-03-31");
+        let head = h.db.frontier().unwrap();
+        let stop_at = CommitSeq(head.0 + 1);
+        let system = fa_journal::rows::system_principal(h.book.book_id);
+        let executor = Capability::new(system, Profile::System, &[Op::Post], system)
+            .unwrap()
+            .expiring_at(stop_at);
+        let swept = full_sweep_as(&mut h, executor, max_batch);
+        let [batch] = swept.recurring.as_slice() else {
+            panic!("expected one recurring batch: {swept:?}");
+        };
+        assert!(batch.more);
+        assert!(batch.blocked.is_empty());
+        assert_eq!(batch.posted.len(), 1);
+        assert_eq!(batch.posted[0].vid, first);
+        assert_eq!(h.db.frontier().unwrap(), stop_at);
+        assert!(h.db.vertex(second).unwrap().is_none());
+        assert_eq!(
+            swept.stopped.unwrap().code,
+            fa_policy::denial::code::EXPIRED
+        );
+
+        let resumed = full_sweep(&mut h, max_batch);
+        assert!(resumed.stopped.is_none());
+        let [batch] = resumed.recurring.as_slice() else {
+            panic!("expected one remaining recurring batch: {resumed:?}");
+        };
+        assert!(!batch.more);
+        assert!(batch.blocked.is_empty());
+        assert_eq!(batch.posted.len(), 1);
+        assert_eq!(batch.posted[0].vid, second);
+        assert_eq!(h.db.frontier().unwrap(), CommitSeq(stop_at.0 + 1));
+        assert!(full_sweep(&mut h, max_batch).recurring.is_empty());
+    }
 }
 
 #[test]

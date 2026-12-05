@@ -6377,8 +6377,9 @@ impl Book {
         ).await)
     }
 
-    /// Drain expiry batches and then reversal batches under the latest
-    /// tick. Each batch commits separately; a refusal stops further work.
+    /// Drain expiry, reversal, and recurring batches under the latest tick.
+    /// Each batch commits separately. If the executor expires after a
+    /// commit, the result includes the completed batches and why it stopped.
     pub async fn sweep(
         &mut self,
         cx: &Cx,
@@ -6389,10 +6390,10 @@ impl Book {
         with_store!(&mut self.store, core => core.sweep(&purposes, capability, max_batch).await)
     }
 
-    /// Drain expiry batches and then reversal batches synchronously under this
+    /// Drain expiry, reversal, and recurring batches synchronously under this
     /// book's runtime and the supplied System capability (`fa sweep now`,
     /// plan §5.4, §7.6, FA-CFG-02), advancing the disposable sweep index to
-    /// the resulting head once admitted.
+    /// the resulting head while the capability authorizes the sweep.
     pub fn sweep_now(
         &mut self,
         capability: &fa_journal::Capability,
@@ -6412,6 +6413,7 @@ impl Book {
             }
             let outcome = core.sweep(&purposes, capability, max_batch).await?;
             if let Ok(swept) = &outcome
+                && swept.stopped.is_none()
                 && (has_corroborated_tick
                     || !swept.expiry.is_empty()
                     || !swept.reversals.is_empty()

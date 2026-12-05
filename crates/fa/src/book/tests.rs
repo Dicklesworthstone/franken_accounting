@@ -4313,6 +4313,76 @@ fn denied_manual_sweep_does_not_advance_index_or_frontier() {
     );
 }
 
+#[test]
+fn manual_sweep_preserves_progress_at_executor_expiry_without_advancing_index() {
+    use fa_policy::{Op, Profile};
+
+    let (mut book, _, _, rent) = certified_fixture();
+    let anchor = fa_time::UtcInstant::parse("2026-03-15T12:00:00Z")
+        .unwrap()
+        .unix_ns();
+    certificate_tick(&mut book, anchor, true);
+    let mut proposal = book.read_entry(rent).unwrap().unwrap().0.proposal;
+    proposal.class = EntryClass::PENDING;
+    proposal.idempotency_key = b"finite-executor-hold".to_vec();
+    proposal.pending = Some(fa_model::Pending {
+        timeout_ns: Some(5),
+        resolution_of: None,
+        disposition: None,
+    });
+    let hold = book
+        .post(PostRequest {
+            proposal,
+            approvals: Vec::new(),
+            plan_certificate: None,
+            capability: Capability::embedded(VId(1), &["post"]).unwrap(),
+        })
+        .unwrap()
+        .unwrap()
+        .entry_ref();
+    certificate_tick(&mut book, anchor + 10, true);
+    let system = fa_journal::rows::system_principal(book.context().book_id);
+    let executor = Capability::new(system, Profile::System, &[Op::Post], system).unwrap();
+    let reader = Capability::embedded(VId(1), &["read"]).unwrap();
+    let stop_at = CommitSeq(book.head().unwrap().0 + 1);
+    let expiring = executor.clone().expiring_at(stop_at);
+    assert!(
+        !book
+            .verify_sweep_index(&reader)
+            .unwrap()
+            .unwrap()
+            .index_present
+    );
+
+    let swept = book.sweep_now(&expiring, 16).unwrap().unwrap();
+    let [batch] = swept.expiry.as_slice() else {
+        panic!("expected one expiry batch: {swept:?}");
+    };
+    assert_eq!(batch.expired.len(), 1);
+    assert_eq!(batch.expired[0].0, hold);
+    assert_eq!(batch.recorded_at, stop_at);
+    assert_eq!(
+        swept.stopped.unwrap().code,
+        fa_policy::denial::code::EXPIRED
+    );
+    assert_eq!(book.head().unwrap(), stop_at);
+    assert!(
+        !book
+            .verify_sweep_index(&reader)
+            .unwrap()
+            .unwrap()
+            .index_present
+    );
+
+    assert_eq!(
+        book.sweep_now(&executor, 16).unwrap().unwrap(),
+        fa_journal::Swept::default()
+    );
+    assert!(book.due_holds().unwrap().is_empty());
+    let index = book.verify_sweep_index(&reader).unwrap().unwrap();
+    assert!(index.index_present && index.is_green());
+}
+
 /// Declared ticks exercise committed-tick semantics in one lab runtime,
 /// without asserting the accuracy of a physical clock.
 #[test]

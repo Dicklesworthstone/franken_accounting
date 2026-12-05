@@ -4775,10 +4775,9 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         )?)
     }
 
-    /// Sweep expiry batches, then scheduled-reversal batches, until nothing
-    /// remains under the latest tick. Each transaction is bounded by
-    /// `max_batch`. A refusal or failure stops the sweep; earlier committed
-    /// batches remain journaled.
+    /// Sweep expiry, scheduled-reversal, and recurring batches under the
+    /// latest tick. Each transaction is bounded by `max_batch`. Executor
+    /// expiry after a commit returns completed batches and the stop reason.
     pub async fn sweep(
         &mut self,
         cx: &PurposeContexts,

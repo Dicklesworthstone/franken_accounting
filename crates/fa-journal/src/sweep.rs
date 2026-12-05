@@ -1638,11 +1638,16 @@ pub struct Swept {
     pub expiry: Vec<SweepBatch>,
     pub reversals: Vec<crate::schedule::ReversalBatch>,
     pub recurring: Vec<crate::recurring::RecurringBatch>,
+    /// The executor expired after a commit. The batches above remain
+    /// recorded. A current System capability can resume the sweep.
+    pub stopped: Option<Refusal>,
 }
 
 /// Drain expiry, scheduled reversals, and recurring entries under the latest
 /// tick (plan §5.4 and §7.6). A batch-level refusal stops the sweep. Individual
 /// recurring refusals are reported once, and independent schedules keep going.
+/// If a committed batch exhausts the executor's lifetime, return the batches
+/// already run along with the refusal to continue.
 pub async fn sweep<V: asupersync::fs::Vfs + Clone>(
     db: &mut Database<V>,
     ctx: &PurposeContexts,
@@ -1657,7 +1662,12 @@ pub async fn sweep<V: asupersync::fs::Vfs + Clone>(
             Ok(None) => break,
             Ok(Some(batch)) => {
                 let done = batch.remaining_due == 0;
+                let current = fa_policy::current(&req.capability, batch.recorded_at);
                 out.expiry.push(batch);
+                if let Err(denial) = current {
+                    out.stopped = Some(policy::refusal(&denial));
+                    return Ok(Ok(out));
+                }
                 if done {
                     break;
                 }
@@ -1670,7 +1680,12 @@ pub async fn sweep<V: asupersync::fs::Vfs + Clone>(
             Ok(None) => break,
             Ok(Some(batch)) => {
                 let done = batch.remaining == 0;
+                let current = fa_policy::current(&req.capability, batch.recorded_at);
                 out.reversals.push(batch);
+                if let Err(denial) = current {
+                    out.stopped = Some(policy::refusal(&denial));
+                    return Ok(Ok(out));
+                }
                 if done {
                     break;
                 }
@@ -1695,6 +1710,13 @@ pub async fn sweep<V: asupersync::fs::Vfs + Clone>(
                 out.recurring.push(batch);
                 if !more {
                     break;
+                }
+                if req.capability.expires_at().is_some() {
+                    let head = ctx.query().with_restriction(|| db.frontier())?;
+                    if let Err(denial) = fa_policy::current(&req.capability, head) {
+                        out.stopped = Some(policy::refusal(&denial));
+                        break;
+                    }
                 }
             }
         }
