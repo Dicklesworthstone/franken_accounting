@@ -1632,8 +1632,7 @@ pub async fn sweep_batch_with_crash_and_witness<V: asupersync::fs::Vfs + Clone>(
     }
 }
 
-/// What one full sweep committed: the expiry batches, then the
-/// scheduled-reversal batches.
+/// The expiry, scheduled-reversal, and recurring batches of one full sweep.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Swept {
     pub expiry: Vec<SweepBatch>,
@@ -1641,10 +1640,9 @@ pub struct Swept {
     pub recurring: Vec<crate::recurring::RecurringBatch>,
 }
 
-/// Sweep until nothing remains under the latest tick: expiry batches (plan
-/// §5.4), then scheduled-reversal batches (§7.6), each batch at most
-/// `req.max_batch` and its own transaction. A refusal stops the sweep; the
-/// batches committed before it stay journaled.
+/// Drain expiry, scheduled reversals, and recurring entries under the latest
+/// tick (plan §5.4 and §7.6). A batch-level refusal stops the sweep. Individual
+/// recurring refusals are reported once, and independent schedules keep going.
 pub async fn sweep<V: asupersync::fs::Vfs + Clone>(
     db: &mut Database<V>,
     ctx: &PurposeContexts,
@@ -1679,19 +1677,42 @@ pub async fn sweep<V: asupersync::fs::Vfs + Clone>(
             }
         }
     }
+    let mut recurring_history = None;
     loop {
-        match crate::recurring::sweep_recurring_batch(db, ctx, book, req).await? {
+        match crate::recurring::sweep_recurring_batch_with_history(
+            db,
+            ctx,
+            book,
+            req,
+            &mut recurring_history,
+        )
+        .await?
+        {
             Err(r) => return Ok(Err(r)),
-            Ok(None) => return Ok(Ok(out)),
+            Ok(None) => break,
             Ok(Some(batch)) => {
                 let more = batch.more;
                 out.recurring.push(batch);
                 if !more {
-                    return Ok(Ok(out));
+                    break;
                 }
             }
         }
     }
+    // A later batch can retry an occurrence after another schedule posts.
+    // Keep the last refusal for each occurrence that still has no posting.
+    let mut reported_or_posted = BTreeSet::new();
+    for batch in out.recurring.iter_mut().rev() {
+        reported_or_posted.extend(batch.posted.iter().map(|entry| entry.vid));
+        batch.blocked.retain(|blocked| {
+            let schedule = crate::recurring::recurring_schedule_vid(book.book_id, &blocked.name);
+            reported_or_posted.insert(crate::recurring::recurring_occurrence_vid(
+                schedule,
+                blocked.index,
+            ))
+        });
+    }
+    Ok(Ok(out))
 }
 
 pub(crate) fn sweep_index_digest(book_id: Id128, payload: &[u8]) -> [u8; 32] {
@@ -2709,6 +2730,23 @@ pub async fn advance_sweep_index_report<V: asupersync::fs::Vfs + Clone>(
             .await
             .map(SweepIndexAdvance::reconstructed);
     };
+    // The index publication follows the source frontier it folded. Reuse
+    // the validated pages if the one following commit changed no sweep input.
+    // Republishing in that case would create another identical gap forever.
+    if let Some(state) = &previous
+        && from.0.checked_add(1) == Some(basis.0)
+        && tail.witness.delta_batches_read == 1
+        && tail.latest_corroborated_tick == initial_tick
+        && tail.added_holds.is_empty()
+        && tail.resolved_holds.is_empty()
+        && tail.added_schedules.is_empty()
+        && tail.reversed_targets.is_empty()
+    {
+        return Ok(SweepIndexAdvance {
+            state: state.clone(),
+            rebuilt: false,
+        });
+    }
     for resolved in &tail.resolved_holds {
         holds_map.remove(resolved);
     }
@@ -3573,6 +3611,50 @@ mod tests {
             "publication selects identical index contents"
         );
         (full.len(), changed.len())
+    }
+
+    #[test]
+    fn idle_sweep_index_advance_preserves_head_until_sweep_inputs_change() {
+        let mut env = SweepTestEnv::new();
+        let t0 = 1_773_532_800_000_000_000_u64;
+        env.record_tick_at(t0, b"idle-index-tick");
+        let ctx = env.ctx();
+        let advance = |env: &mut SweepTestEnv| {
+            env.runtime
+                .block_on(advance_sweep_index_report(&mut env.db, &ctx, &env.book))
+                .unwrap()
+        };
+        let initial = advance(&mut env);
+        let head = env.db.frontier().unwrap();
+        assert_eq!(head.0, initial.state.through.0 + 1);
+        assert!(initial.rebuilt);
+        for _ in 0..2 {
+            let idle = advance(&mut env);
+            assert!(!idle.rebuilt);
+            assert_eq!(env.db.frontier().unwrap(), head);
+            assert_eq!(idle.state, initial.state);
+        }
+
+        let hold = env.post_timed_hold(10, b"idle-index-hold");
+        let tick = env.record_tick_at(t0 + 10, b"idle-index-next-tick");
+        let source = env.db.frontier().unwrap();
+        let advanced = advance(&mut env);
+        assert!(!advanced.rebuilt);
+        assert_eq!(advanced.state.through, source);
+        assert_eq!(
+            advanced.state.latest_corroborated_tick,
+            Some((source, tick.tick))
+        );
+        let Some((due, witness)) = indexed_due_holds(&env.db, tick.tick).unwrap() else {
+            panic!("advanced index must serve the newly due hold");
+        };
+        assert!(witness.used_index);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].hold, hold);
+        let head = env.db.frontier().unwrap();
+        assert_eq!(advance(&mut env).state, advanced.state);
+        assert_eq!(env.db.frontier().unwrap(), head);
+        assert!(verify_sweep_index(&env.db, &env.book).unwrap().is_green());
     }
 
     #[test]

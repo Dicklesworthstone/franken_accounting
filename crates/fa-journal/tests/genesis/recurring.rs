@@ -68,6 +68,26 @@ fn sweep(h: &mut Harness, max_batch: usize) -> Option<RecurringBatch> {
         .unwrap()
 }
 
+fn full_sweep(h: &mut Harness, max_batch: usize) -> fa_journal::Swept {
+    let system = fa_journal::rows::system_principal(h.book.book_id);
+    let req = SweepRequest {
+        principal_ref: system,
+        capability: Capability::new(system, Profile::System, &[Op::Post], system).unwrap(),
+        max_batch,
+    };
+    let ctx = h.ctx();
+    h.runtime
+        .block_on(fa_journal::sweep::sweep(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            &req,
+            &mut |_| panic!("no hold or reversal to describe"),
+        ))
+        .unwrap()
+        .unwrap()
+}
+
 fn sweep_with_history(
     h: &mut Harness,
     max_batch: usize,
@@ -1213,6 +1233,122 @@ fn closed_due_schedule_remains_blocked_without_starving_an_open_schedule() {
     assert_eq!(retry.blocked.len(), 1);
     assert!(!retry.more);
     assert_eq!(h.db.frontier().unwrap(), head);
+}
+
+#[test]
+fn full_sweep_reports_one_blocked_occurrence_while_draining_multiple_batches() {
+    let mut h = harness_configured(Vec::new(), Some(TimeZonePolicy::Utc), None);
+    let month_end = "month-end-rent";
+    let open = "open-rent";
+    let first_open = [month_end, open]
+        .map(|name| recurring_schedule_vid(h.book.book_id, name))
+        .into_iter()
+        .min()
+        .unwrap();
+    let future = (0..1000)
+        .map(|n| format!("future-rent-{n}"))
+        .find(|name| recurring_schedule_vid(h.book.book_id, name) < first_open)
+        .unwrap();
+    let future_spec = spec(&h, &future, "2026-04-15", "2026-04-15");
+    approved(&mut h, future_spec, &capability());
+    let open_spec = spec(&h, open, "2026-03-15", "2026-03-15");
+    approved(&mut h, open_spec, &capability());
+    let mut end_spec = spec(&h, month_end, "2026-03-31", "2026-04-30");
+    end_spec.month_end = MonthEndPolicy::PreserveDay;
+    approved(&mut h, end_spec, &capability());
+    tick_on(&mut h, "2026-04-30");
+
+    let first = full_sweep(&mut h, 1);
+    assert_eq!(first.recurring.len(), 2);
+    assert!(first.recurring.iter().all(|batch| batch.posted.len() == 1));
+    assert_ne!(first.recurring[0].posted, first.recurring[1].posted);
+    let blocked: Vec<_> = first
+        .recurring
+        .iter()
+        .flat_map(|batch| &batch.blocked)
+        .collect();
+    assert_eq!(blocked.len(), 2, "{blocked:?}");
+    assert_eq!(blocked[0].name, future);
+    assert_eq!(blocked[0].index, 0);
+    assert_eq!(blocked[0].date, Some(DateDay::parse("2026-04-15").unwrap()));
+    assert!(blocked[0].refusal.cite.contains("Future"));
+    assert_eq!(blocked[1].name, month_end);
+    assert_eq!(blocked[1].index, 1);
+    assert_eq!(blocked[1].date, None);
+    assert_eq!(blocked[1].refusal.code, code::STRUCTURE);
+
+    let head = h.db.frontier().unwrap();
+    let retry = full_sweep(&mut h, 1);
+    let [batch] = retry.recurring.as_slice() else {
+        panic!("expected only the retried blockers: {retry:?}");
+    };
+    assert!(batch.posted.is_empty());
+    assert_eq!(batch.blocked.iter().collect::<Vec<_>>(), blocked);
+    assert_eq!(h.db.frontier().unwrap(), head);
+
+    h.transition(
+        &h.april.clone(),
+        PeriodTransition::Open,
+        b"open-future-rent",
+    )
+    .unwrap();
+    let unblocked = full_sweep(&mut h, 1);
+    let [batch] = unblocked.recurring.as_slice() else {
+        panic!("expected one scheduled post after opening April: {unblocked:?}");
+    };
+    assert_eq!(batch.posted.len(), 1);
+    assert_eq!(batch.blocked, [(*blocked[1]).clone()]);
+    assert!(
+        verify_recurring(&h.db, &h.ctx(), &h.book)
+            .unwrap()
+            .is_green()
+    );
+}
+
+#[test]
+fn full_sweep_retries_a_recurring_occurrence_after_an_independent_post_restores_capacity() {
+    let mut h = harness_configured(
+        Vec::new(),
+        Some(TimeZonePolicy::Utc),
+        Some(BalanceLimit {
+            lower: Some(0),
+            upper: None,
+            scope: LimitScope::Lifetime,
+        }),
+    );
+    let mut names = ["capacity-a", "capacity-b", "capacity-c"];
+    names.sort_by_key(|name| recurring_schedule_vid(h.book.book_id, name));
+    let [spend, fund, later] = names;
+    let day = "2026-03-15";
+    let spending = spec(&h, spend, day, day);
+    approved(&mut h, spending, &capability());
+    for name in [fund, later] {
+        let mut funding = spec(&h, name, day, day);
+        for leg in &mut funding.template.legs {
+            leg.side = match leg.side {
+                Side::Debit => Side::Credit,
+                Side::Credit => Side::Debit,
+            };
+        }
+        approved(&mut h, funding, &capability());
+    }
+    tick_on(&mut h, day);
+
+    let swept = full_sweep(&mut h, 1);
+    let posted: Vec<_> = swept
+        .recurring
+        .iter()
+        .flat_map(|batch| &batch.posted)
+        .map(|entry| entry.vid)
+        .collect();
+    assert_eq!(
+        posted,
+        [fund, spend, later].map(|name| {
+            recurring_occurrence_vid(recurring_schedule_vid(h.book.book_id, name), 0)
+        })
+    );
+    assert!(swept.recurring.iter().all(|batch| batch.blocked.is_empty()));
+    assert!(full_sweep(&mut h, 1).recurring.is_empty());
 }
 
 #[test]

@@ -7740,7 +7740,7 @@ example = "fa schedule recurring create monthly-rent --template rent.json --ever
 [[event]]
 name = "swept"
 book = true
-doc = "One System sweep under the latest corroborated TimeEvidence tick (fa sweep now / fa schedule sweep, plan §5.4, §7.6, FA-CFG-02). It drains due timed holds, scheduled reversals and recurring occurrences in bounded batches and advances the disposable sweep index. blocked_recurring_occurrences reports each refusal in batch order and may repeat an occurrence seen by multiple batches."
+doc = "One System sweep under the latest corroborated TimeEvidence tick (fa sweep now / fa schedule sweep, plan §5.4, §7.6, FA-CFG-02). It drains due timed holds, scheduled reversals and recurring occurrences in bounded batches and advances the disposable sweep index. blocked_recurring_occurrences lists each still-blocked occurrence once, using the last refusal from this sweep."
 fields = ["tick_entry:hex?", "tick_utc_ns:int?", "expiry_batches:int", "expired:int", "reversal_batches:int", "reversals_minted:int", "reversals_blocked:int", "recurring_batches:int", "recurring_posted:int", "recurring_blocked:int", "blocked_recurring_occurrences:[blocked_recurring_occurrence]", "due_holds_remaining:int", "due_reversals_remaining:int", "index_through:seq"]
 
 [[shape]]
