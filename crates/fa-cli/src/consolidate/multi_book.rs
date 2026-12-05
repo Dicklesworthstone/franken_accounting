@@ -785,7 +785,9 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .daemon
         .lease
         .clone();
-    let reporting_unit = book.context().base_unit;
+    // The reporting currency is the group book's base unit, which genesis
+    // journals in its BookSpec (the runtime BookContext does not carry it).
+    let reporting_unit = book.spec()?.base_unit;
     let mut previous = None;
     for (prior, directories) in input.history.iter().zip(&historical_directories) {
         let reader = MemberReader {
