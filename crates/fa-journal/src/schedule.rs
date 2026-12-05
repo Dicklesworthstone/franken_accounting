@@ -1332,7 +1332,7 @@ pub(crate) fn mint_on_open<V: asupersync::fs::Vfs + Clone>(
     let tick_row = txn
         .vertex(db, tick.entry)?
         .ok_or_else(|| KernelError::Corrupt("the latest tick's entry is missing".into()))?;
-    if !tick_corroborated(&tick_row)? {
+    if !tick_corroborated(&tick_row, tick)? {
         return Ok(Ok(mints));
     }
     mints.opening_tick = Some(tick.entry);
@@ -1414,7 +1414,7 @@ pub(crate) fn recorded_open_mints<V: asupersync::fs::Vfs + Clone>(
     let tick_row = db
         .vertex_at(tick.entry, before)?
         .ok_or_else(|| KernelError::Corrupt("the latest tick's entry is missing".into()))?;
-    if !tick_corroborated(&tick_row)? {
+    if !tick_corroborated(&tick_row, tick)? {
         return Ok((Vec::new(), Vec::new()));
     }
     let today = policy.civil_date(tick.observed_utc_ns);

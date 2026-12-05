@@ -209,13 +209,13 @@ pub fn latest_corroborated_tick<V: asupersync::fs::Vfs + Clone>(
         Some(seq) => db.vertex_at(latest.entry, seq)?,
     }
     .ok_or_else(|| KernelError::Corrupt("the latest tick's entry is missing".into()))?;
-    if tick_corroborated(&latest_row)? {
+    if tick_corroborated(&latest_row, latest)? {
         return Ok(Some(latest));
     }
     if at.is_none()
         && let Ok(Some(tick)) = indexed_latest_corroborated_tick(db)
     {
-        return Ok(tick);
+        return Ok(Some(tick));
     }
     let rows = match at {
         None => crate::op_witness::vertices(db)?,
@@ -286,9 +286,23 @@ pub(crate) fn tick_witness<V: asupersync::fs::Vfs + Clone>(
 /// corroborated by its source's monotonic clock: its TimeTick payload's
 /// `monotonic_ok`. Entries are immutable, so a witness that the tick is
 /// still the latest keeps this answer current.
-pub(crate) fn tick_corroborated(row: &VertexRow) -> Result<bool, KernelError> {
+pub(crate) fn tick_corroborated(row: &VertexRow, latest: Tick) -> Result<bool, KernelError> {
+    // Only the instant recorded in the journal can inherit the tick's
+    // monotonic-clock corroboration.
     match decode_entry(row)?.proposal.control {
-        Some(ControlPayload::TimeTick { monotonic_ok, .. }) => Ok(monotonic_ok),
+        Some(ControlPayload::TimeTick {
+            observed_utc_ns,
+            monotonic_ok,
+            ..
+        }) => {
+            if row.vid != latest.entry || observed_utc_ns != latest.observed_utc_ns {
+                return Err(KernelError::Corrupt(format!(
+                    "latest tick mirror ({:032x}, {} ns) disagrees with journal tick ({:032x}, {observed_utc_ns} ns)",
+                    latest.entry.0, latest.observed_utc_ns, row.vid.0
+                )));
+            }
+            Ok(monotonic_ok)
+        }
         other => Err(KernelError::Corrupt(format!(
             "tick entry {:032x} carries {other:?}, not a TimeTick",
             row.vid.0
@@ -347,7 +361,7 @@ pub(crate) fn corroborated_at_head<V: asupersync::fs::Vfs + Clone>(
     let row = db
         .vertex(tick.entry)?
         .ok_or_else(|| KernelError::Corrupt("the latest tick's entry is missing".into()))?;
-    if tick_corroborated(&row)? {
+    if tick_corroborated(&row, tick)? {
         Ok(Ok(()))
     } else {
         Ok(Err(uncorroborated(tick)))
@@ -1920,6 +1934,18 @@ pub(crate) fn fold_sweep_delta_tail<V: asupersync::fs::Vfs + Clone>(
         latest_corroborated_tick: initial_tick,
         ..SweepDeltaTail::default()
     };
+    // A checksum binds the cached fields to one another, not to the instant
+    // in the journal. Validate the carried anchor before using it to date
+    // a hold or replace an uncorroborated latest observation.
+    if let Some((seq, tick)) = initial_tick {
+        tail.witness.substrate_rows_read += 1;
+        let Some(row) = db.vertex_at(tick.entry, from)? else {
+            return Ok(None);
+        };
+        if row.created_at != seq || !matches!(tick_corroborated(&row, tick), Ok(true)) {
+            return Ok(None);
+        }
+    }
     for batch in batches {
         tail.witness.delta_batches_read += 1;
         let seq = batch.commit_seq();
@@ -2108,7 +2134,7 @@ pub(crate) fn fold_sweep_delta_tail<V: asupersync::fs::Vfs + Clone>(
 
 fn indexed_latest_corroborated_tick<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
-) -> Result<Option<Option<Tick>>, KernelError> {
+) -> Result<Option<Tick>, KernelError> {
     let Some((state, _)) = load_servable_sweep_index(db)? else {
         return Ok(None);
     };
@@ -2116,7 +2142,7 @@ fn indexed_latest_corroborated_tick<V: asupersync::fs::Vfs + Clone>(
     else {
         return Ok(None);
     };
-    Ok(Some(tail.latest_corroborated_tick.map(|(_, t)| t)))
+    Ok(tail.latest_corroborated_tick.map(|(_, t)| t))
 }
 
 fn read_hold_page_checked<V: asupersync::fs::Vfs + Clone>(
@@ -3290,6 +3316,111 @@ mod tests {
                     .block_on(self.db.write(&ctx.commit(), batch))
                     .expect("bulk write");
             }
+        }
+    }
+
+    #[test]
+    fn a_changed_tick_mirror_cannot_expire_a_hold_early() {
+        let mut env = SweepTestEnv::new();
+        let t0 = 1_773_532_800_000_000_000_u64;
+        let observed = env.record_tick_at(t0, b"observed").tick;
+        let hold = env.post_timed_hold(100, b"future-hold");
+        let clean = env.db.frontier().unwrap();
+        assert!(due_holds(&env.db, None).unwrap().is_empty());
+
+        let mut change = WriteBatch::new(relation::IN_BOOK);
+        let early = Tick {
+            observed_utc_ns: t0 + 101,
+            ..observed
+        };
+        change.set_vertex_property(
+            book_root(),
+            property::LATEST_TICK,
+            Some(early.scalar().unwrap()),
+        );
+        let ctx = env.ctx();
+        let changed = env
+            .runtime
+            .block_on(env.db.write(&ctx.commit(), change))
+            .unwrap();
+        let system = crate::rows::system_principal(env.book.book_id);
+        let request = SweepRequest {
+            principal_ref: system,
+            capability: Capability::new(system, Profile::System, &[Op::Post], VId(7)).unwrap(),
+            max_batch: 1,
+        };
+        let error = env
+            .runtime
+            .block_on(sweep_batch(
+                &mut env.db,
+                &ctx,
+                &env.book,
+                &request,
+                &mut |_| panic!("no expiry description before validating the tick"),
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(error, KernelError::Corrupt(ref message) if message.contains("latest tick mirror")),
+            "{error:?}"
+        );
+        assert!(env.db.vertex(resolution_vid(hold.vid)).unwrap().is_none());
+        assert_eq!(env.db.frontier().unwrap(), changed);
+        assert_eq!(
+            latest_corroborated_tick(&env.db, Some(clean)).unwrap(),
+            Some(observed)
+        );
+    }
+
+    #[test]
+    fn an_indexed_tick_must_match_the_journal_before_it_can_supply_a_deadline() {
+        let mut env = SweepTestEnv::new();
+        let t0 = 1_773_532_800_000_000_000_u64;
+        let observed = env.record_tick_at(t0, b"clock-anchor");
+        // Beyond the skew bound, the second observation is committed as
+        // uncorroborated. The legitimate previous tick must supply the anchor.
+        env.record_tick_at(t0 + MAX_CLOCK_SKEW_NS + 1, b"clock-jump");
+        let ctx = env.ctx();
+        let state = env
+            .runtime
+            .block_on(advance_sweep_index(&mut env.db, &ctx, &env.book))
+            .unwrap();
+        let anchor = (observed.recorded_at, observed.tick);
+        assert_eq!(state.latest_corroborated_tick, Some(anchor));
+        assert_eq!(
+            indexed_latest_corroborated_tick(&env.db).unwrap(),
+            Some(observed.tick)
+        );
+
+        let forged = Tick {
+            observed_utc_ns: t0 + 2,
+            ..observed.tick
+        };
+        for cached in [
+            Some((anchor.0, forged)),
+            Some((CommitSeq::ORIGIN, anchor.1)),
+            None,
+        ] {
+            let root = env.db.vertex(sweep_index_vid()).unwrap().unwrap();
+            let (_, batch) = stage_sweep_index_write(
+                env.book.book_id,
+                state.through,
+                cached,
+                Vec::new(),
+                Vec::new(),
+                0,
+                0,
+                None,
+                prop(&root, property::FA_PAYLOAD).cloned(),
+            )
+            .unwrap();
+            env.runtime
+                .block_on(env.db.write(&ctx.commit(), batch))
+                .unwrap();
+            assert_eq!(indexed_latest_corroborated_tick(&env.db).unwrap(), None);
+            assert_eq!(
+                latest_corroborated_tick(&env.db, None).unwrap(),
+                Some(observed.tick)
+            );
         }
     }
 
