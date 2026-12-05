@@ -9834,9 +9834,9 @@ fn timed_cli_intents_preserve_their_requests_and_execute_under_recorded_ticks()
 
 /// fa-gpd4 (plan §5.4, §7.6, FA-CFG-02): `fa sweep now` (and `fa schedule
 /// sweep`) drains due timed holds and due scheduled reversals in bounded
-/// batches under the book's intrinsic System principal, advances the
-/// disposable paged sweep index to the resulting head, and keeps `fa verify
-/// schedules` green; non-System callers are refused with FA-REF-011.
+/// batches under the book's intrinsic System principal, reports the source
+/// frontier folded by the paged index, and keeps `fa verify schedules` green.
+/// Non-System callers are refused with FA-REF-011.
 #[test]
 fn sweep_now_expires_due_holds() -> std::io::Result<()> {
     use asupersync::Budget;
@@ -9876,6 +9876,18 @@ fn sweep_now_expires_due_holds() -> std::io::Result<()> {
     let evidence = source_doc(&dir, &book);
     let keys = BookKeys::load(&book.join("book.keys")).unwrap();
     let open = || Book::open_dir(&book, keys.clone(), Entropy::production()).unwrap();
+    let reader = Capability::embedded(VId(7), &["read"]).unwrap();
+    let index_source = || {
+        let index = open().verify_sweep_index(&reader).unwrap().unwrap();
+        assert!(index.is_green(), "{index:?}");
+        index.through
+    };
+    let without_tick = open().head().unwrap();
+    let unswept = doc(&ok(&["sweep", "now", "--json"]));
+    assert_eq!(int(&unswept, "index_through"), Some(0));
+    assert_eq!(index_source(), None);
+    assert_eq!(open().head().unwrap(), without_tick);
+
     let runtime = RuntimeBuilder::new().build().unwrap();
     let root = runtime.request_cx_with_budget(Budget::INFINITE);
     let witness = Capability::embedded(VId(7), &["witness"]).unwrap();
@@ -9937,17 +9949,21 @@ fn sweep_now_expires_due_holds() -> std::io::Result<()> {
     );
     assert_eq!(open().head().unwrap(), head_before);
 
-    // Host System sweep via `fa sweep now` drains both due holds and advances
-    // the paged sweep index to the resulting head.
+    // The index publication follows the source frontier it folded.
     let swept = doc(&ok(&["sweep", "now", "--json"]));
     assert_eq!(int(&swept, "expired"), Some(2));
     assert_eq!(int(&swept, "expiry_batches"), Some(1));
     assert_eq!(int(&swept, "reversals_minted"), Some(0));
     assert_eq!(int(&swept, "due_holds_remaining"), Some(0));
-    assert_eq!(
-        int(&swept, "index_through"),
-        Some(i128::from(open().head().unwrap().0))
-    );
+    let indexed = index_source().unwrap();
+    let published = open().head().unwrap();
+    assert!(indexed < published);
+    assert_eq!(int(&swept, "index_through"), Some(i128::from(indexed.0)));
+    let idle = doc(&ok(&["sweep", "now", "--json"]));
+    assert_eq!(int(&idle, "expiry_batches"), Some(0));
+    assert_eq!(int(&idle, "index_through"), Some(i128::from(indexed.0)));
+    assert_eq!(open().head().unwrap(), published);
+    assert_eq!(index_source(), Some(indexed));
     let triage_after = doc(&ok(&["triage", "--json"]));
     assert_eq!(int(&triage_after, "due_holds"), Some(0));
     let verified = doc(&ok(&["verify", "schedules", "--json"]));
@@ -9961,6 +9977,12 @@ fn sweep_now_expires_due_holds() -> std::io::Result<()> {
     assert_eq!(int(&swept_rev, "reversals_minted"), Some(1));
     assert_eq!(int(&swept_rev, "reversal_batches"), Some(1));
     assert_eq!(int(&swept_rev, "due_reversals_remaining"), Some(0));
+    let indexed = index_source().unwrap();
+    assert!(indexed < open().head().unwrap());
+    assert_eq!(
+        int(&swept_rev, "index_through"),
+        Some(i128::from(indexed.0))
+    );
     let verified_after = doc(&ok(&["verify", "schedules", "--json"]));
     assert_eq!(int(&verified_after, "executed"), Some(1));
     assert!(

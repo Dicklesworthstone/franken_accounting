@@ -6399,6 +6399,19 @@ impl Book {
         capability: &fa_journal::Capability,
         max_batch: usize,
     ) -> Outcome<fa_journal::Swept> {
+        Ok(self
+            .sweep_now_with_index_watermark(capability, max_batch)?
+            .map(|(swept, _)| swept))
+    }
+
+    /// Run a manual sweep and return the source frontier confirmed by its
+    /// final index maintenance. The watermark is absent when that maintenance
+    /// did not run, including when the executor expired during the sweep.
+    pub fn sweep_now_with_index_watermark(
+        &mut self,
+        capability: &fa_journal::Capability,
+        max_batch: usize,
+    ) -> Outcome<(fa_journal::Swept, Option<CommitSeq>)> {
         let purposes = self.purposes();
         with_store!(&mut self.store, core => self.runtime.block_on(async {
             let has_corroborated_tick =
@@ -6411,17 +6424,21 @@ impl Book {
             if has_corroborated_tick && capability.expires_at().is_none() {
                 core.advance_sweep_index(&purposes).await?;
             }
-            let outcome = core.sweep(&purposes, capability, max_batch).await?;
-            if let Ok(swept) = &outcome
-                && swept.stopped.is_none()
+            let swept = match core.sweep(&purposes, capability, max_batch).await? {
+                Ok(swept) => swept,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let index_through = if swept.stopped.is_none()
                 && (has_corroborated_tick
                     || !swept.expiry.is_empty()
                     || !swept.reversals.is_empty()
                     || !swept.recurring.is_empty())
             {
-                core.advance_sweep_index(&purposes).await?;
-            }
-            Ok(outcome)
+                Some(core.advance_sweep_index(&purposes).await?.through)
+            } else {
+                None
+            };
+            Ok(Ok((swept, index_through)))
         }))
     }
 

@@ -148,7 +148,9 @@ fn sweep(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .map_err(|e| Fail::Internal(e.to_string()))?
         }
     };
-    let swept = book.sweep_now(&capability, fa_model::limits::MAX_BATCH_ENTRIES)??;
+    let (swept, index_through) =
+        book.sweep_now_with_index_watermark(&capability, fa_model::limits::MAX_BATCH_ENTRIES)??;
+    let index_through = index_through.unwrap_or(CommitSeq::ORIGIN).0;
     let head = book.head()?;
     let tick = book.corroborated_tick_at(head)?;
     let due_holds_remaining = book.due_holds()?.len();
@@ -157,15 +159,6 @@ fn sweep(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .iter()
         .filter(|r| r.status == fa_journal::ReversalStatus::Due)
         .count();
-    let index_through = if tick.is_some()
-        || !swept.expiry.is_empty()
-        || !swept.reversals.is_empty()
-        || !swept.recurring.is_empty()
-    {
-        head.0
-    } else {
-        0
-    };
     let expired: usize = swept.expiry.iter().map(|b| b.expired.len()).sum();
     let reversals_minted: usize = swept.reversals.iter().map(|b| b.minted.len()).sum();
     let reversals_blocked: usize = swept.reversals.iter().map(|b| b.blocked.len()).sum();

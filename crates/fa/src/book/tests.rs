@@ -4354,7 +4354,11 @@ fn manual_sweep_preserves_progress_at_executor_expiry_without_advancing_index() 
             .index_present
     );
 
-    let swept = book.sweep_now(&expiring, 16).unwrap().unwrap();
+    let (swept, index_through) = book
+        .sweep_now_with_index_watermark(&expiring, 16)
+        .unwrap()
+        .unwrap();
+    assert_eq!(index_through, None);
     let [batch] = swept.expiry.as_slice() else {
         panic!("expected one expiry batch: {swept:?}");
     };
@@ -4374,13 +4378,15 @@ fn manual_sweep_preserves_progress_at_executor_expiry_without_advancing_index() 
             .index_present
     );
 
-    assert_eq!(
-        book.sweep_now(&executor, 16).unwrap().unwrap(),
-        fa_journal::Swept::default()
-    );
+    let (swept, index_through) = book
+        .sweep_now_with_index_watermark(&executor, 16)
+        .unwrap()
+        .unwrap();
+    assert_eq!(swept, fa_journal::Swept::default());
     assert!(book.due_holds().unwrap().is_empty());
     let index = book.verify_sweep_index(&reader).unwrap().unwrap();
     assert!(index.index_present && index.is_green());
+    assert_eq!(index_through, index.through);
 }
 
 /// Declared ticks exercise committed-tick semantics in one lab runtime,
