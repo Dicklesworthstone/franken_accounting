@@ -4759,6 +4759,22 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         .await?)
     }
 
+    pub(crate) fn preflight_indexed_sweep(
+        &self,
+        cx: &PurposeContexts,
+        capability: &fa_journal::Capability,
+        max_batch: usize,
+    ) -> Outcome<bool> {
+        cx.query().checkpoint().map_err(BookError::Context)?;
+        let req = sweep_request(capability, max_batch);
+        Ok(fa_journal::sweep::preflight_indexed_sweep(
+            &self.db,
+            cx,
+            &self.context,
+            &req,
+        )?)
+    }
+
     /// Sweep expiry batches, then scheduled-reversal batches, until nothing
     /// remains under the latest tick. Each transaction is bounded by
     /// `max_batch`. A refusal or failure stops the sweep; earlier committed

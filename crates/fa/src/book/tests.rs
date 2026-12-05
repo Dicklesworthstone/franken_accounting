@@ -4234,6 +4234,85 @@ fn prepared_open_conflicts_with_a_new_due_schedule_and_fresh_open_mints_once() {
     });
 }
 
+#[test]
+fn denied_manual_sweep_does_not_advance_index_or_frontier() {
+    use fa_journal::refusal::code;
+    use fa_policy::{Op, Profile};
+
+    let book_id = Id128([90; 16]);
+    let (mut spec, _) = spec(book_id);
+    spec.time_zone_policy = Some(fa_journal::TimeZonePolicy::Utc);
+    let mut book = Book::create_memory(
+        BookKeys::for_development(90),
+        spec,
+        Entropy::deterministic(90),
+    )
+    .unwrap();
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap();
+    let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+    let witness = Capability::embedded(VId(1), &["witness"]).unwrap();
+    let observed = fa_time::UtcInstant::parse("2026-03-15T12:00:00Z")
+        .unwrap()
+        .unix_ns();
+    runtime
+        .block_on(book.record_tick(&cx, observed, true, &witness))
+        .unwrap()
+        .unwrap();
+    let system = fa_journal::rows::system_principal(book_id);
+    let authorized = Capability::new(system, Profile::System, &[Op::Post], system).unwrap();
+    let denied = Capability::new(VId(1), Profile::System, &[Op::Post], system).unwrap();
+    let reader = Capability::embedded(VId(1), &["read"]).unwrap();
+    let before = book.head().unwrap();
+    assert!(
+        !book
+            .verify_sweep_index(&reader)
+            .unwrap()
+            .unwrap()
+            .index_present
+    );
+    assert_eq!(
+        book.sweep_now(&denied, 16).unwrap().unwrap_err().code,
+        code::CAPABILITY
+    );
+    assert_eq!(
+        book.sweep_now(&authorized, 0).unwrap().unwrap_err().code,
+        code::STRUCTURE
+    );
+    assert_eq!(book.head().unwrap(), before);
+    assert!(
+        !book
+            .verify_sweep_index(&reader)
+            .unwrap()
+            .unwrap()
+            .index_present
+    );
+
+    // Advancing a cold index first would consume the only recorded frontier
+    // at which this capability is current.
+    let expiring = authorized.clone().expiring_at(CommitSeq(before.0 + 1));
+    let outcome = book.sweep_now(&expiring, 16).unwrap().unwrap();
+    assert_eq!(outcome, fa_journal::Swept::default());
+    let index = book.verify_sweep_index(&reader).unwrap().unwrap();
+    assert!(index.index_present && index.is_green());
+
+    runtime
+        .block_on(book.record_tick(&cx, observed + 1, false, &witness))
+        .unwrap()
+        .unwrap();
+    let before = book.head().unwrap();
+    assert_eq!(
+        book.sweep_now(&authorized, 16).unwrap().unwrap_err().code,
+        code::TICK_UNCORROBORATED
+    );
+    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(
+        book.verify_sweep_index(&reader).unwrap().unwrap().through,
+        index.through
+    );
+}
+
 /// Declared ticks exercise committed-tick semantics in one lab runtime,
 /// without asserting the accuracy of a physical clock.
 #[test]

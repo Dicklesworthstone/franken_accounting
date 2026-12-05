@@ -6400,9 +6400,14 @@ impl Book {
     ) -> Outcome<fa_journal::Swept> {
         let purposes = self.purposes();
         with_store!(&mut self.store, core => self.runtime.block_on(async {
-            let head = core.head(&purposes)?;
-            let has_corroborated_tick = core.corroborated_tick_at(&purposes, head)?.is_some();
-            if capability.profile() == fa_policy::Profile::System && has_corroborated_tick {
+            let has_corroborated_tick =
+                match core.preflight_indexed_sweep(&purposes, capability, max_batch)? {
+                    Ok(has_tick) => has_tick,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+            // Index publication moves the frontier. Keep a finite capability's
+            // recorded lifetime available for the sweep itself.
+            if has_corroborated_tick && capability.expires_at().is_none() {
                 core.advance_sweep_index(&purposes).await?;
             }
             let outcome = core.sweep(&purposes, capability, max_batch).await?;

@@ -1191,6 +1191,15 @@ pub(crate) fn admit_sweep<V: asupersync::fs::Vfs + Clone>(
     req: &SweepRequest,
     key: &fa_registry::sod_policy::SodKey,
 ) -> Outcome<()> {
+    admit_sweep_for_keys(db, book, req, std::slice::from_ref(key))
+}
+
+fn admit_sweep_for_keys<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    req: &SweepRequest,
+    keys: &[fa_registry::sod_policy::SodKey],
+) -> Outcome<()> {
     if req.max_batch == 0 || req.max_batch > MAX_BATCH_ENTRIES {
         return Ok(Err(Refusal::new(
             code::STRUCTURE,
@@ -1218,13 +1227,8 @@ pub(crate) fn admit_sweep<V: asupersync::fs::Vfs + Clone>(
             "run the sweep from the daemon (its System capability); a person releases a hold with Resolution(Voids) or reverses an entry by hand",
         )));
     }
-    let Some(op) = policy::steward()?.preparer_op(key) else {
-        return Err(KernelError::Corrupt(format!(
-            "sod_policy.toml has no rule for {key:?}"
-        )));
-    };
-    for op in [op, Op::Post] {
-        if let Err(d) = fa_policy::admit(
+    let admit_op = |op| {
+        fa_policy::admit(
             &req.capability,
             &Intent {
                 principal: req.principal_ref,
@@ -1233,9 +1237,21 @@ pub(crate) fn admit_sweep<V: asupersync::fs::Vfs + Clone>(
                 book: book.book_id,
                 legs: &[],
             },
-        ) {
+        )
+    };
+    let steward = policy::steward()?;
+    for key in keys {
+        let Some(op) = steward.preparer_op(key) else {
+            return Err(KernelError::Corrupt(format!(
+                "sod_policy.toml has no rule for {key:?}"
+            )));
+        };
+        if let Err(d) = admit_op(op) {
             return Ok(Err(policy::refusal(&d)));
         }
+    }
+    if let Err(d) = admit_op(Op::Post) {
+        return Ok(Err(policy::refusal(&d)));
     }
     if let Err(d) = fa_policy::current(&req.capability, db.frontier()?) {
         return Ok(Err(policy::refusal(&d)));
@@ -1243,6 +1259,27 @@ pub(crate) fn admit_sweep<V: asupersync::fs::Vfs + Clone>(
     // Not revoked, before the candidate scan reads the head; each batch
     // re-reads it as the first witness of its transaction.
     policy::capability_admitted(db, book, &req.capability)
+}
+
+/// Admit every family covered by the paged index before an indexed sweep
+/// reads or advances it. True means the latest tick can drive automatic work.
+pub fn preflight_indexed_sweep<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    req: &SweepRequest,
+) -> Outcome<bool> {
+    let keys = ["Expire", "Reverse", "Recurring"]
+        .map(|action| fa_policy::sod::control_key("SweepControl", None, action));
+    ctx.query().with_restriction(|| {
+        if let Err(r) = admit_sweep_for_keys(db, book, req, &keys)? {
+            return Ok(Err(r));
+        }
+        let Some(tick) = latest_tick(db)? else {
+            return Ok(Ok(false));
+        };
+        Ok(corroborated_at_head(db, tick)?.map(|()| true))
+    })
 }
 
 /// Expire up to `req.max_batch` due holds in one transaction (plan §5.4).
