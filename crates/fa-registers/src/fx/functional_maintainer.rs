@@ -26,7 +26,7 @@ use fa_model::limits::{
 use fa_model::symbols::{label, property, relation};
 use fa_model::{ControlPayload, Entry, EntryClass, Id128, Reader, Writer, domain_digest};
 use fa_money::UnitId;
-use fgdb::{Database, VertexRow, WriteBatch, WriteMismatchPolicy};
+use fgdb::{Database, WriteBatch, WriteMismatchPolicy};
 use fgdb_delta_types::{DeltaRow, ElementId, IndexError};
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CanonicalScalar, CommitSeq, ObjectId, QueryCx, VId};
@@ -1224,24 +1224,9 @@ pub fn verify_each<V: Vfs + Clone>(
         .collect()
 }
 
-fn entry_inventory<V: Vfs + Clone>(
-    db: &Database<V>,
-    cx: &QueryCx,
-    at: CommitSeq,
-) -> Result<BTreeMap<VId, VertexRow>, RegisterError> {
-    let mut entries = BTreeMap::new();
-    for row in fa_journal::op_witness::vertices_at(db, at)? {
-        context(cx)?;
-        if row.labels.contains(&label::ENTRY) {
-            entries.insert(row.vid, row);
-        }
-    }
-    Ok(entries)
-}
-
 #[derive(Default)]
 struct LagReads {
-    current: Option<BTreeMap<VId, VertexRow>>,
+    current: Option<crate::JournalInventory>,
     retained: crate::RetainedEntryLags,
 }
 
@@ -1258,48 +1243,20 @@ fn entry_lag<V: Vfs + Clone>(
         return Ok((lag, Vec::new()));
     }
     if reads.current.is_none() {
-        reads.current = Some(entry_inventory(db, cx, at)?);
+        reads.current = Some(crate::journal_inventory(db, Some(cx), at)?);
     }
     let current = reads
         .current
         .as_ref()
         .ok_or_else(|| drift("the selected Entry inventory was not loaded"))?;
-    let mut lag = if through.is_none() { current.len() } else { 0 };
-    let mut findings = Vec::new();
-    if let Some(basis) = through.filter(|basis| *basis < at) {
-        let before = entry_inventory(db, cx, basis)?;
-        for (vid, row) in &before {
-            context(cx)?;
-            if current.get(vid).is_none_or(|now| {
-                now.created_at != row.created_at
-                    || now.labels != row.labels
-                    || prop(now, property::FA_PAYLOAD) != prop(row, property::FA_PAYLOAD)
-                    || prop(now, property::FA_DIGEST) != prop(row, property::FA_DIGEST)
-            }) {
-                findings.push(format!(
-                    "journal entry {:032x} changed or disappeared after the checked prefix",
-                    vid.0
-                ));
-            }
+    match through {
+        None => Ok((current.entry_count, Vec::new())),
+        Some(basis) if basis < at => {
+            let before = crate::journal_inventory(db, Some(cx), basis)?;
+            crate::compare_journal_inventories(Some(cx), &before, current, basis)
         }
-        for row in current.values() {
-            context(cx)?;
-            // A new content version of an existing Entry is drift, not a
-            // birth. Only identities absent from the checked prefix add lag.
-            if before.contains_key(&row.vid) {
-                continue;
-            }
-            if row.created_at > basis {
-                lag = lag.checked_add(1).ok_or(RegisterError::Overflow)?;
-            } else {
-                findings.push(format!(
-                    "journal entry {:032x} appeared with a creation sequence inside the checked prefix",
-                    row.vid.0
-                ));
-            }
-        }
+        Some(_) => Ok((0, Vec::new())),
     }
-    Ok((lag, findings))
 }
 
 fn verify_at<V: Vfs + Clone>(
