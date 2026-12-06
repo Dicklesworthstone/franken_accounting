@@ -2270,6 +2270,13 @@ fn a_saft_extract_with_proofs_is_exactly_its_proven_selection_offline() {
         "{}",
         rejected.stdout
     );
+    // The two original transactions also comprise this complete signed
+    // prefix at a much later effective cutoff. Compare calendar days
+    // numerically across the four-to-five-digit year boundary.
+    let future_cutoff = xml.replace("2026-03-31", "10000-03-31");
+    let future = cli(&future_cutoff, true, &strict);
+    assert_eq!(future.exit, 0, "{}", future.stdout);
+    assert!(future.stdout.contains(r#""authenticated_entry_ids":2"#));
     for altered in [
         xml.replace(">USD<", ">EUR<"),
         xml.replace(">12.34<", ">1.234<")

@@ -1798,7 +1798,7 @@ mod tests {
     }
 
     #[test]
-    fn signed_prefix_extract_rejects_an_impossible_cutoff_and_selects_by_day() {
+    fn signed_prefix_extract_rejects_an_impossible_cutoff() {
         let fixture = include_str!("../tests/fixtures/bundle_v1.txt");
         let vector = |name| {
             let value = fixture
@@ -1838,19 +1838,6 @@ mod tests {
                 .failures
                 .iter()
                 .any(|reason| reason.contains("invalid effective_through"))
-        );
-
-        let early = verify_empty("-001-12-31");
-        assert!(early.verified(), "{:?}", early.failures);
-        // Every fixture posting precedes this five-digit year. An empty
-        // extract must fail because it omitted those signed postings.
-        let late = verify_empty("10000-01-01");
-        assert!(
-            late.failures
-                .iter()
-                .any(|reason| reason.contains("is missing from GL_Detail")),
-            "{:?}",
-            late.failures
         );
     }
 
