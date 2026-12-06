@@ -477,6 +477,8 @@ impl Units {
 /// order with each row's account, side, amount and (consistent) unit.
 #[cfg(test)]
 fn same(extract: &Extracted, proven: &Proven, book: &[u8; 16], units: &Units) -> bool {
+    let mut within_code = BTreeMap::new();
+    let mut within_id = BTreeMap::new();
     extract.class == proven.class
         && extract.date == proven.date
         && extract.rows.len() == proven.legs.len()
@@ -490,6 +492,8 @@ fn same(extract: &Extracted, proven: &Proven, book: &[u8; 16], units: &Units) ->
                     && row.debit == leg.debit
                     && row.mantissa == leg.mantissa
                     && units.admits(&row.unit, leg.unit)
+                    && *within_code.entry(&row.unit).or_insert(leg.unit) == leg.unit
+                    && *within_id.entry(leg.unit).or_insert(&row.unit) == &row.unit
                     && row
                         .dimensions
                         .as_ref()
@@ -510,6 +514,9 @@ struct MatchKey {
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct MatchLeg {
+    // Ordinal of this unit in the order distinct units first occur in the entry.
+    // A candidate must preserve repeated units even before their codes are known.
+    unit_group: usize,
     account: u128,
     debit: bool,
     mantissa: i128,
@@ -841,6 +848,7 @@ impl ProvenMatcher {
             candidates: BTreeMap::new(),
         };
         for (seq, proven) in proven {
+            let mut groups = BTreeMap::new();
             let key = MatchKey {
                 seq,
                 class: proven.class,
@@ -848,10 +856,14 @@ impl ProvenMatcher {
                 legs: proven
                     .legs
                     .iter()
-                    .map(|leg| MatchLeg {
-                        account: leg.account,
-                        debit: leg.debit,
-                        mantissa: leg.mantissa,
+                    .map(|leg| {
+                        let next = groups.len();
+                        MatchLeg {
+                            unit_group: *groups.entry(leg.unit).or_insert(next),
+                            account: leg.account,
+                            debit: leg.debit,
+                            mantissa: leg.mantissa,
+                        }
                     })
                     .collect(),
             };
@@ -874,6 +886,7 @@ impl ProvenMatcher {
         units: &Units,
         mut visit: impl FnMut(MatchVisit),
     ) -> Option<Proven> {
+        let mut groups = BTreeMap::new();
         let key = MatchKey {
             seq: extract.seq,
             class: extract.class,
@@ -890,7 +903,9 @@ impl ProvenMatcher {
                         self.accounts.insert(row.account.clone(), account);
                         account
                     };
+                    let next = groups.len();
                     MatchLeg {
+                        unit_group: *groups.entry(row.unit.as_str()).or_insert(next),
                         account,
                         debit: row.debit,
                         mantissa: row.mantissa,
@@ -1943,6 +1958,39 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn the_first_multi_currency_entry_cannot_merge_or_split_denomination_identities() {
+        let book = [8; 16];
+        let split = balanced_matching_record(&book, &[3, 9]);
+        let single = balanced_matching_record(&book, &[3, 3]);
+        let merged_codes = balanced_matching_extract(&split, &["USD", "USD"], false);
+        let split_codes = balanced_matching_extract(&single, &["USD", "EUR"], false);
+        let mut records = ProvenMatcher::new([(7, split.clone())], book);
+        assert!(
+            records
+                .take(&merged_codes, &Units::default(), |_| {})
+                .is_none()
+        );
+        let mut records = ProvenMatcher::new([(7, single.clone())], book);
+        assert!(
+            records
+                .take(&split_codes, &Units::default(), |_| {})
+                .is_none()
+        );
+
+        // An inconsistent earlier candidate in the same commit must not
+        // consume the extract row before its consistent sibling can match.
+        let mut records = ProvenMatcher::new([(7, split.clone()), (7, single.clone())], book);
+        assert_eq!(
+            records.take(&merged_codes, &Units::default(), |_| {}),
+            Some(single)
+        );
+        assert_eq!(
+            records.take(&split_codes, &Units::default(), |_| {}),
+            Some(split)
+        );
     }
 
     #[test]
