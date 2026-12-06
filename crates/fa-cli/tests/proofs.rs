@@ -2228,6 +2228,48 @@ fn a_saft_extract_with_proofs_is_exactly_its_proven_selection_offline() {
     let correct = cli(&xml, true, &definitions);
     assert_eq!(correct.exit, 0, "{}", correct.stdout);
     assert!(correct.stdout.contains(r#""denomination_rows":4"#));
+    let strict = ["--require-entry-ids"];
+    let identified = cli(&xml, true, &strict);
+    assert_eq!(identified.exit, 0, "{}", identified.stdout);
+    assert!(identified.stdout.contains(r#""authenticated_entry_ids":2"#));
+
+    // Change one printed identity to a different valid 32-hex label.
+    // Every amount, coordinate, checkpoint and signed bundle byte stays put.
+    let (_, first) = xml.split_once("<TransactionID>").unwrap();
+    let (id, _) = first.split_once("</TransactionID>").unwrap();
+    let replacement = (0..=2)
+        .map(|i| format!("<TransactionID>{i:032x}</TransactionID>"))
+        .find(|candidate| !xml.contains(candidate.as_str()))
+        .expect("two transactions cannot use all three labels");
+    let relabeled = xml.replacen(
+        &format!("<TransactionID>{id}</TransactionID>"),
+        &replacement,
+        1,
+    );
+    let ordinary = cli(&relabeled, true, &[]);
+    assert_eq!(ordinary.exit, 0, "{}", ordinary.stdout);
+    assert!(
+        ordinary
+            .stdout
+            .contains(r#""authenticated_entry_ids":null"#)
+    );
+    let rejected = cli(&relabeled, true, &strict);
+    assert_eq!(rejected.exit, 8, "{}", rejected.stdout);
+    assert!(
+        rejected.stdout.contains("is no proven entry"),
+        "{}",
+        rejected.stdout
+    );
+
+    // Change the assertion dates too, so the XML still agrees with itself.
+    let invalid_cutoff = xml.replace("2026-03-31", "2026-03-32");
+    let rejected = cli(&invalid_cutoff, true, &strict);
+    assert_eq!(rejected.exit, 8, "{}", rejected.stdout);
+    assert!(
+        rejected.stdout.contains("invalid effective_through date"),
+        "{}",
+        rejected.stdout
+    );
     for altered in [
         xml.replace(">USD<", ">EUR<"),
         xml.replace(">12.34<", ">1.234<")

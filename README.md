@@ -701,6 +701,14 @@ establish departmental attribution. The public-ledger driver requires the
 stronger check and independently compares the export with original source
 rows, including a negative case that changes only a dimension value.
 
+An auditor can also check the identifiers used to trace transactions back to
+the journal. Pass `--require-entry-ids` to `fa-verify ads` or `fa-verify saft`
+to bind each printed transaction ID to its authenticated proposal. A successful
+report gives the count in `authenticated_entry_ids`. A historical replacement
+with two possible native IDs fails this check. To check the units and decimal
+places printed on each line, supply a `--unit-definition ID:CODE:SCALE` for
+each unit in the extract.
+
 The exported values are book-local native identities. Human-readable names
 and codes remain separate metadata; importing into another book requires an
 explicit mapping, and native legacy preparation refuses transplanted IDs.

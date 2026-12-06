@@ -1154,6 +1154,29 @@ fn escaped_format(certificate: &str) -> Result<bool, String> {
     }
 }
 
+/// Decode the writer's canonical proleptic Gregorian date across the signed
+/// day range. Round-tripping rejects invalid dates and alternate spellings.
+fn cutoff_day(text: &str) -> Option<i32> {
+    let (year_month, day) = text.rsplit_once('-')?;
+    let (year, month) = year_month.rsplit_once('-')?;
+    let year = i64::from(year.parse::<i32>().ok()?);
+    let month = i64::from(month.parse::<u8>().ok()?);
+    let day = i64::from(day.parse::<u8>().ok()?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    // Invert civil() with March-based 400-year Gregorian eras.
+    let year = year - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let march_month = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * march_month + 2) / 5 + day - 1;
+    let day_of_era = 365 * year_of_era + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let ordinal = i32::try_from(era * 146_097 + day_of_era - 719_468).ok()?;
+    (civil(ordinal) == text).then_some(ordinal)
+}
+
 /// Judge what an extract states against the records a verified bundle
 /// authenticates (the core `fa-verify ads` and `fa-verify saft` share):
 /// the coordinate is the checkpoint's; the bundle proves the extract's scope
@@ -1184,13 +1207,13 @@ pub(crate) fn judge(
         return out;
     }
     let cutoff = stated.effective_through.clone();
-    if cutoff.len() != 10 {
+    let Some(cutoff_day) = cutoff_day(&cutoff) else {
         out.failures.push(format!(
-            "{} states no effective_through date",
+            "{} states an invalid effective_through date: {cutoff:?}",
             parts.coordinate
         ));
         return out;
-    }
+    };
     // The whole chart needs a complete prefix. One account's extract needs
     // the prefix or that account's scope-index run over every effective
     // day through the cutoff (ScopeIndexComplete).
@@ -1200,7 +1223,7 @@ pub(crate) fn judge(
     let complete = match (&manifest.scope, account) {
         (BundleScope::Prefix, _) => true,
         (BundleScope::Account(claim), Some(vid)) => {
-            claim.account == vid && claim.from == i32::MIN && civil(claim.to) == cutoff
+            claim.account == vid && claim.from == i32::MIN && claim.to == cutoff_day
         }
         _ => false,
     };
@@ -1244,15 +1267,15 @@ pub(crate) fn judge(
         let Some(day) = envelope.effective_day else {
             continue;
         };
-        let date = civil(day);
         if envelope.kind != KIND_ENTRY
             || envelope.class == CLASS_PENDING
             || legs.is_empty()
-            || date > cutoff
+            || day > cutoff_day
             || account.is_some_and(|vid| legs.iter().all(|leg| leg.account != vid))
         {
             continue;
         }
+        let date = civil(day);
         if envelope.class == CLASS_MIGRATION {
             let visibility = migration_visibility.get_or_insert_with(|| {
                 MigrationVisibility::new(
@@ -1748,6 +1771,88 @@ pub(crate) fn balance_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_cutoff_accepts_canonical_dates_across_the_signed_day_range() {
+        for day in [i32::MIN, -719_528, -719_469, -1, 0, 11_016, i32::MAX] {
+            assert_eq!(cutoff_day(&civil(day)), Some(day));
+        }
+        for valid in ["-001-12-31", "0000-02-29", "2000-02-29", "10000-01-01"] {
+            assert_eq!(civil(cutoff_day(valid).unwrap()), valid);
+        }
+        for invalid in [
+            "1900-02-29",
+            "2026-02-30",
+            "2000-00-05",
+            "2000-13-01",
+            "2025-05-00",
+            "2025-04-31",
+            "00000-01-01",
+            "2026-2-01",
+            "+2026-01-01",
+            "9999999-01-01",
+            "zzzz-zz-zz",
+        ] {
+            assert_eq!(cutoff_day(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn signed_prefix_extract_rejects_an_impossible_cutoff_and_selects_by_day() {
+        let fixture = include_str!("../tests/fixtures/bundle_v1.txt");
+        let vector = |name| {
+            let value = fixture
+                .lines()
+                .filter_map(|line| line.split_once(' '))
+                .find(|(label, _)| *label == name)
+                .unwrap()
+                .1;
+            value
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let prefix = vector("bundle_prefix");
+        let key: [u8; 32] = vector("public_key").try_into().unwrap();
+        let verify_empty = |cutoff| {
+            let certificate =
+                format!("effective_through = \"{cutoff}\"\nknown_at_seq = 7\nentry_count = 0\n");
+            verify_ads(
+                &certificate,
+                CHART_HEADER,
+                GL_HEADER,
+                TB_HEADER,
+                &prefix,
+                &[key],
+                None,
+            )
+            .unwrap()
+        };
+        let impossible = verify_empty("0000-02-30");
+        assert!(impossible.bundle.verified());
+        assert!(
+            impossible
+                .failures
+                .iter()
+                .any(|reason| reason.contains("invalid effective_through"))
+        );
+
+        let early = verify_empty("-001-12-31");
+        assert!(early.verified(), "{:?}", early.failures);
+        // Every fixture posting precedes this five-digit year. An empty
+        // extract must fail because it omitted those signed postings.
+        let late = verify_empty("10000-01-01");
+        assert!(
+            late.failures
+                .iter()
+                .any(|reason| reason.contains("is missing from GL_Detail")),
+            "{:?}",
+            late.failures
+        );
+    }
 
     #[test]
     fn dimension_wire_is_canonical_bounded_and_independent_of_the_exporter() {
