@@ -895,58 +895,8 @@ fn post_inventory_invoice(
     )?;
     if let Some(name) = scenario {
         let batch = inventory::prepare_in_scenario(&mut book, &capability, name, &invoice, relief)?;
-        let entries: Vec<_> = batch
-            .members()
-            .iter()
-            .map(|member| {
-                let proposal = member.proposal();
-                fa_model::entry_vid(
-                    proposal.book_id,
-                    &proposal.principal_ref.0.to_le_bytes(),
-                    &proposal.idempotency_key,
-                )
-            })
-            .collect();
-        let run = book.run_batch_in_scenario(capability, name, batch)??;
-        let recorded = &run.recorded;
-        let members = entries
-            .iter()
-            .enumerate()
-            .map(|(index, entry)| {
-                obj(vec![
-                    ("ordinal", Json::Int((run.ordinal + index) as i128)),
-                    ("entry", s(format!("{:032x}", entry.0))),
-                ])
-            })
-            .collect();
-        ctx.out.at_book(&book)?;
-        ctx.out.event(
-            "scenario_batch_run",
-            vec![
-                ("scenario", s(format!("{:032x}", recorded.scenario.0))),
-                ("name", s(name)),
-                (
-                    "control_entry",
-                    s(format!("{:032x}", recorded.control_entry.0)),
-                ),
-                ("recorded_at", Json::Int(i128::from(recorded.recorded_at.0))),
-                ("already_recorded", Json::Bool(recorded.already_recorded)),
-                ("ordinal", Json::Int(run.ordinal as i128)),
-                ("members", Json::Arr(members)),
-                ("rehearsed", Json::Bool(!run.rehearsed.is_empty())),
-            ],
-            &format!(
-                "ran invoice and inventory relief in scenario {name} as {} intents from #{}{}",
-                entries.len(),
-                run.ordinal,
-                if recorded.already_recorded {
-                    "; already recorded"
-                } else {
-                    ""
-                }
-            ),
-        );
-        return Ok(());
+        let run = book.run_batch_in_scenario(capability, name, batch.clone())??;
+        return crate::cli::emit_scenario_batch(&ctx.out, &book, name, &batch, &run);
     }
     let batch = inventory::prepare(&mut book, &capability, draft, &invoice, relief)?;
     let classes = vec!["Original".to_string(); batch.members().len()];

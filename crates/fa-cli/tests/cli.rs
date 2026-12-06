@@ -27,6 +27,8 @@ mod principal_key;
 mod proportional_post;
 #[path = "cli/rule_drafts.rs"]
 mod rule_drafts;
+#[path = "cli/scenario_batch.rs"]
+mod scenario_batch;
 #[path = "cli/scenario_math.rs"]
 mod scenario_math;
 

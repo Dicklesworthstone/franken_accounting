@@ -1,0 +1,551 @@
+//! Native compound counterfactuals resolve dependencies inside their scenario
+//! and publish only one complete retained Plan group.
+
+use super::*;
+use fa::{Book, BookKeys, Entropy};
+use fgdb_types::VId;
+
+const ACTOR: &str = "scenario-batch-owner";
+const SCENARIO: &str = "forecast";
+
+fn call(book: &Path, args: &[&str]) -> (i32, String, String) {
+    let mut full = args.to_vec();
+    full.extend(["--as", ACTOR, "--json"]);
+    fa(Some(book), &full)
+}
+
+fn ok(book: &Path, args: &[&str]) -> Json {
+    let (code, out, err) = call(book, args);
+    assert_eq!(code, 0, "{args:?}\n{out}\n{err}");
+    doc(&out)
+}
+
+fn open(book: &Path) -> Book {
+    Book::open_dir(
+        book,
+        BookKeys::load(&book.join("book.keys")).unwrap(),
+        Entropy::production(),
+    )
+    .unwrap()
+}
+
+fn fixture(name: &str) -> std::io::Result<(PathBuf, PathBuf, String)> {
+    let dir = tmp(name)?;
+    let book = dir.join("book");
+    ok(&book, &["book", "create", "--name", "Compound forecast"]);
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"1200","name":"Receivables","type":"Asset","unit":"USD"},{"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"},{"code":"6000","name":"Expense","type":"Expense","unit":"USD"}]}"#,
+    );
+    ok(&book, &["chart", "import", &chart]);
+    ok(&book, &["period", "create", "--fiscal-year", "2026"]);
+    ok(&book, &["period", "open", "FY2026-P03"]);
+    let evidence = source_doc(&dir, &book);
+    ok(&book, &["scenario", "fork", SCENARIO]);
+    Ok((dir, book, evidence))
+}
+
+fn entry(book: &Path, key: &str) -> VId {
+    fa_model::entry_vid(
+        open(book).context().book_id,
+        &fa_model::principal_vid(ACTOR).0.to_le_bytes(),
+        key.as_bytes(),
+    )
+}
+
+fn invoice(evidence: &str, key: &str, amount: &str) -> String {
+    format!(
+        r#"{{"effective_date":"2026-03-15","idempotency_key":"{key}","description":"Counterfactual invoice","evidence":["{evidence}"],"legs":[{{"side":"debit","account":"1200","amount":"{amount} USD"}},{{"side":"credit","account":"4000","amount":"{amount} USD"}}]}}"#,
+    )
+}
+
+fn receipt(evidence: &str, key: &str, target: VId, amount: &str) -> String {
+    format!(
+        r#"{{"effective_date":"2026-03-16","idempotency_key":"{key}","description":"Counterfactual receipt","evidence":["{evidence}"],"legs":[{{"side":"debit","account":"1000","amount":"{amount} USD"}},{{"side":"credit","account":"1200","amount":"{amount} USD","settles":[{{"entry":"{:032x}","ordinal":0,"amount":"{amount} USD"}}]}}]}}"#,
+        target.0,
+    )
+}
+
+fn batch(dir: &Path, key: &str, members: &[String]) -> String {
+    write(
+        dir,
+        &format!("{key}.json"),
+        &format!(
+            r#"{{"idempotency_key":"{key}","intents":[{}]}}"#,
+            members.join(","),
+        ),
+    )
+}
+
+fn assert_no_trunk_members(book: &Path, output: &Json) {
+    let owner = open(book);
+    for member in arr(output, "members") {
+        let vid = VId(u128::from_str_radix(text(member, "entry"), 16).unwrap());
+        assert!(owner.read_entry(vid).unwrap().is_none());
+    }
+}
+
+#[test]
+fn scenario_batch_runs_dependent_invoice_and_settlement_in_one_record() -> std::io::Result<()> {
+    let (dir, book, evidence) = fixture("scenario-batch-dependent")?;
+    let invoice_vid = entry(&book, "group-invoice");
+    let path = batch(
+        &dir,
+        "sale-and-receipt",
+        &[
+            invoice(&evidence, "group-invoice", "50.00"),
+            receipt(&evidence, "group-receipt", invoice_vid, "20.00"),
+        ],
+    );
+    let before = open(&book).head().unwrap();
+    let trunk = ok(&book, &["tb", "--period", "FY2026-P03"]);
+    let output = ok(&book, &["scenario", "run", SCENARIO, "--intent", &path]);
+    assert_eq!(int(&output, "ordinal"), Some(1));
+    assert_eq!(arr(&output, "members").len(), 2);
+    assert_eq!(output.get("rehearsed"), Some(&Json::Bool(true)));
+    assert_eq!(open(&book).head().unwrap().0, before.0 + 1);
+    assert_no_trunk_members(&book, &output);
+    assert_eq!(
+        ok(&book, &["tb", "--period", "FY2026-P03"]).get("rows"),
+        trunk.get("rows")
+    );
+    let mut owner = open(&book);
+    let materialized = owner.materialize_scenario(SCENARIO).unwrap().unwrap();
+    let view = &materialized.view;
+    assert_eq!(view.intents.len(), 2);
+    assert_eq!(view.intents[0].record, view.intents[1].record);
+    assert_eq!(view.intents[0].recorded_at, view.intents[1].recorded_at);
+    let invoice = materialized
+        .book
+        .read_entry(invoice_vid)
+        .unwrap()
+        .unwrap()
+        .0;
+    let receipt_vid =
+        VId(u128::from_str_radix(text(&arr(&output, "members")[1], "entry"), 16).unwrap());
+    let receipt = materialized
+        .book
+        .read_entry(receipt_vid)
+        .unwrap()
+        .unwrap()
+        .0;
+    assert_eq!(
+        receipt.proposal.legs[1].settles[0].target,
+        invoice.entry_ref(invoice_vid)
+    );
+    drop(materialized);
+    drop(owner);
+    let items = ok(
+        &book,
+        &[
+            "open-items",
+            "--account",
+            "1200",
+            "--branch",
+            "scenario:forecast",
+        ],
+    );
+    let invoice_item = arr(&items, "items")
+        .iter()
+        .find(|item| text(item, "entry") == format!("{:032x}", invoice_vid.0))
+        .expect("the hypothetical invoice remains partly open");
+    assert_eq!(text(invoice_item, "original"), "50.00 USD");
+    assert_eq!(text(invoice_item, "applied"), "20.00 USD");
+    assert_eq!(text(invoice_item, "open"), "30.00 USD");
+    Ok(())
+}
+
+#[test]
+fn scenario_batch_resolves_retained_scenario_targets_instead_of_later_trunk_entries()
+-> std::io::Result<()> {
+    let (dir, book, evidence) = fixture("scenario-batch-prior-target")?;
+    let invoice_vid = entry(&book, "scenario-only-invoice");
+    let prior = write(
+        &dir,
+        "prior.json",
+        &invoice(&evidence, "scenario-only-invoice", "50.00"),
+    );
+    ok(&book, &["post", "--scenario", SCENARIO, "--intent", &prior]);
+    assert!(open(&book).read_entry(invoice_vid).unwrap().is_none());
+    // The same identity exists on trunk only after the fork, with a different
+    // amount and seal. Parsing must use the scenario's retained target.
+    let actual = write(
+        &dir,
+        "actual.json",
+        &invoice(&evidence, "scenario-only-invoice", "500.00"),
+    );
+    ok(&book, &["post", "--intent", &actual]);
+    let path = batch(
+        &dir,
+        "apply-prior",
+        &[receipt(
+            &evidence,
+            "apply-prior-receipt",
+            invoice_vid,
+            "20.00",
+        )],
+    );
+    let before = open(&book).head().unwrap();
+    let output = ok(&book, &["batch", "--scenario", SCENARIO, "--intent", &path]);
+    assert_eq!(int(&output, "ordinal"), Some(2));
+    assert_eq!(open(&book).head().unwrap().0, before.0 + 1);
+    assert_no_trunk_members(&book, &output);
+    let mut owner = open(&book);
+    let trunk_target = owner.read_entry(invoice_vid).unwrap().unwrap().0;
+    let materialized = owner.materialize_scenario(SCENARIO).unwrap().unwrap();
+    let target = materialized
+        .book
+        .read_entry(invoice_vid)
+        .unwrap()
+        .unwrap()
+        .0;
+    assert_ne!(target.entry_digest, trunk_target.entry_digest);
+    let receipt_vid =
+        VId(u128::from_str_radix(text(&arr(&output, "members")[0], "entry"), 16).unwrap());
+    let receipt = materialized
+        .book
+        .read_entry(receipt_vid)
+        .unwrap()
+        .unwrap()
+        .0;
+    assert_eq!(
+        receipt.proposal.legs[1].settles[0].target,
+        target.entry_ref(invoice_vid)
+    );
+    Ok(())
+}
+
+#[test]
+fn scenario_batch_retries_preserve_dependent_refs_after_activity_and_discard() -> std::io::Result<()>
+{
+    let (dir, book, evidence) = fixture("scenario-batch-retry")?;
+    let invoice_vid = entry(&book, "retry-invoice");
+    let members = [
+        invoice(&evidence, "retry-invoice", "50.00"),
+        receipt(&evidence, "retry-receipt", invoice_vid, "20.00"),
+    ];
+    let path = batch(&dir, "retry-group", &members);
+    let original = ok(&book, &["batch", "--scenario", SCENARIO, "--intent", &path]);
+    let later = batch(
+        &dir,
+        "later-group",
+        &[receipt(&evidence, "later-receipt", invoice_vid, "15.00")],
+    );
+    ok(&book, &["post", "--scenario", SCENARIO, "--intent", &later]);
+    ok(&book, &["scenario", "discard", SCENARIO]);
+    let before = open(&book).head().unwrap();
+    let retry = ok(&book, &["batch", "--scenario", SCENARIO, "--intent", &path]);
+    assert_eq!(retry.get("already_recorded"), Some(&Json::Bool(true)));
+    assert_eq!(retry.get("rehearsed"), Some(&Json::Bool(false)));
+    for field in ["control_entry", "recorded_at", "ordinal", "members"] {
+        assert_eq!(retry.get(field), original.get(field), "{field}");
+    }
+    for changed in [
+        vec![members[1].clone(), members[0].clone()],
+        vec![members[0].clone()],
+        vec![
+            members[0].clone(),
+            receipt(&evidence, "retry-receipt", invoice_vid, "21.00"),
+        ],
+    ] {
+        let changed = batch(&dir, "retry-group", &changed);
+        let (code, out, err) = call(
+            &book,
+            &["batch", "--scenario", SCENARIO, "--intent", &changed],
+        );
+        assert_eq!(code, 6, "{out}\n{err}");
+        assert_eq!(open(&book).head().unwrap(), before);
+    }
+    assert_eq!(
+        open(&book)
+            .scenario(SCENARIO)
+            .unwrap()
+            .unwrap()
+            .intents
+            .len(),
+        3
+    );
+    assert_no_trunk_members(&book, &original);
+    Ok(())
+}
+
+#[test]
+fn scenario_batch_prepares_proportional_resolution_with_authority_issued_after_its_fork()
+-> std::io::Result<()> {
+    let (dir, book, evidence) = fixture("scenario-batch-new-authority")?;
+    let token_path = dir.join("current-owner.token");
+    let issued = ok(
+        &book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            ACTOR,
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--op",
+            "post",
+            "--out",
+            token_path.to_str().unwrap(),
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+            "--grant",
+            "post",
+        ],
+    );
+    let token = fa_policy::CapabilityToken::decode(&std::fs::read(&token_path)?).unwrap();
+    let mut owner = open(&book);
+    assert!(owner.admit_current(token.capability()).unwrap().is_ok());
+    let isolated = owner.materialize_scenario(SCENARIO).unwrap().unwrap();
+    assert!(
+        isolated
+            .book
+            .admit_current(token.capability())
+            .unwrap()
+            .is_err(),
+        "the fork must not already contain the later capability issuance"
+    );
+    drop(isolated);
+    drop(owner);
+
+    let hold_vid = entry(&book, "delegated-hold");
+    let pending = format!(
+        r#"{{"class":"Pending","effective_date":"2026-03-15","idempotency_key":"delegated-hold","evidence":["{evidence}"],"legs":[{{"side":"debit","account":"6000","amount":"50.00 USD"}},{{"side":"credit","account":"1000","amount":"50.00 USD"}}]}}"#,
+    );
+    let resolution = format!(
+        r#"{{"class":"Resolution","effective_date":"2026-03-16","idempotency_key":"delegated-resolution","resolves":"{:032x}","disposition":"posts","proportion":{{"law":"BalancedLargestRemainder","rate":"0.37"}},"evidence":["{evidence}"]}}"#,
+        hold_vid.0,
+    );
+    batch(&dir, "delegated-group", &[pending, resolution]);
+    // Issued-token sessions admit input paths relative to their working
+    // directory and cannot be accompanied by an embedded --as or --grant.
+    let bound = || {
+        let args = [
+            "--book",
+            "book",
+            "--token",
+            "current-owner.token",
+            "batch",
+            "--scenario",
+            SCENARIO,
+            "--intent",
+            "delegated-group.json",
+            "--json",
+        ];
+        let output = Command::new(env!("CARGO_BIN_EXE_fa"))
+            .current_dir(&dir)
+            .args(args)
+            .env_remove("FA_BOOK")
+            .output()
+            .unwrap();
+        let code = output.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        check_robot_output(&args, code, &stdout);
+        (code, stdout, stderr)
+    };
+    let before = open(&book).head().unwrap();
+    let (code, out, err) = bound();
+    assert_eq!(code, 0, "{out}\n{err}");
+    let original = doc(&out);
+    assert_eq!(original.get("rehearsed"), Some(&Json::Bool(true)));
+    assert_eq!(arr(&original, "members").len(), 2);
+    assert_eq!(open(&book).head().unwrap().0, before.0 + 1);
+    let mut owner = open(&book);
+    let materialized = owner.materialize_scenario(SCENARIO).unwrap().unwrap();
+    assert!(
+        materialized
+            .view
+            .intents
+            .iter()
+            .all(|member| member.capability == *token.capability())
+    );
+    let hold = materialized.book.read_entry(hold_vid).unwrap().unwrap().0;
+    let resolution_vid =
+        VId(u128::from_str_radix(text(&arr(&original, "members")[1], "entry"), 16).unwrap());
+    let resolution = materialized
+        .book
+        .read_entry(resolution_vid)
+        .unwrap()
+        .unwrap()
+        .0;
+    assert_eq!(
+        resolution.proposal.pending.as_ref().unwrap().resolution_of,
+        Some(hold.entry_ref(hold_vid))
+    );
+    let expected =
+        fa_money::Amount::parse("18.50 USD", &materialized.book.context().units).unwrap();
+    assert!(
+        resolution
+            .proposal
+            .legs
+            .iter()
+            .all(|leg| leg.amount == expected)
+    );
+    drop(materialized);
+    drop(owner);
+    assert_no_trunk_members(&book, &original);
+    ok(&book, &["scenario", "discard", SCENARIO]);
+    let before = open(&book).head().unwrap();
+    let (code, out, err) = bound();
+    assert_eq!(code, 0, "{out}\n{err}");
+    let retry = doc(&out);
+    assert_eq!(retry.get("already_recorded"), Some(&Json::Bool(true)));
+    assert_eq!(retry.get("control_entry"), original.get("control_entry"));
+    assert_eq!(open(&book).head().unwrap(), before);
+
+    ok(
+        &book,
+        &[
+            "capability",
+            "revoke",
+            "--commitment",
+            text(&issued, "commitment"),
+            "--grant",
+            "issue_capability",
+            "--yes",
+        ],
+    );
+    let before = open(&book).head().unwrap();
+    let (code, out, err) = bound();
+    assert_eq!(code, 7, "{out}\n{err}");
+    assert_eq!(text(&doc(&out), "refusal_id"), "FA-REF-023");
+    assert_eq!(open(&book).head().unwrap(), before);
+    Ok(())
+}
+
+#[test]
+fn scenario_batch_late_refusal_keeps_the_complete_group_out_of_history() -> std::io::Result<()> {
+    let (dir, book, evidence) = fixture("scenario-batch-late-refusal")?;
+    let invoice_vid = entry(&book, "unretained-invoice");
+    let invalid = receipt(&evidence, "bad-later-receipt", invoice_vid, "20.00").replacen(
+        "20.00 USD",
+        "19.00 USD",
+        1,
+    );
+    let path = batch(
+        &dir,
+        "refused-group",
+        &[invoice(&evidence, "unretained-invoice", "50.00"), invalid],
+    );
+    let before = open(&book).head().unwrap();
+    let (code, out, err) = call(&book, &["batch", "--scenario", SCENARIO, "--intent", &path]);
+    assert_eq!(code, 3, "{out}\n{err}");
+    assert!(text(&doc(&out), "message").contains("intent #2"), "{out}");
+    let mut owner = open(&book);
+    assert_eq!(owner.head().unwrap(), before);
+    assert!(
+        owner
+            .scenario(SCENARIO)
+            .unwrap()
+            .unwrap()
+            .intents
+            .is_empty()
+    );
+    assert!(owner.read_entry(invoice_vid).unwrap().is_none());
+    assert!(
+        owner
+            .materialize_scenario(SCENARIO)
+            .unwrap()
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn scenario_batch_refuses_unsupported_sources_and_ambiguous_outer_modes() -> std::io::Result<()> {
+    let (dir, book, evidence) = fixture("scenario-batch-input-boundaries")?;
+    let before = open(&book).head().unwrap();
+    for (index, unsupported) in [
+        r#"{"fx":{}}"#,
+        r#"{"external_subledger":"D:not-a-document"}"#,
+        r#"{"review":"not-hex","review_digest":"not-a-digest"}"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let path = batch(
+            &dir,
+            &format!("unsupported-{index}"),
+            &[
+                invoice(&evidence, "unretained-first", "50.00"),
+                (*unsupported).into(),
+            ],
+        );
+        let (code, out, err) = call(&book, &["batch", "--scenario", SCENARIO, "--intent", &path]);
+        assert_eq!(code, 2, "{out}\n{err}");
+        assert!(
+            text(&doc(&out), "message").contains("batch member 1"),
+            "{out}"
+        );
+        assert_eq!(open(&book).head().unwrap(), before);
+    }
+    let valid = batch(
+        &dir,
+        "valid-group",
+        &[invoice(&evidence, "valid-first", "50.00")],
+    );
+    let plan = dir.join("must-not-create.plan");
+    let plan_arg = plan.display().to_string();
+    for suffix in [
+        vec!["--draft", "other"],
+        vec!["--dry-run"],
+        vec!["--plan-out", plan_arg.as_str()],
+        vec!["--evidence", evidence.as_str()],
+        vec!["--event", "unexpected-event"],
+        vec!["--scenario", "other"],
+    ] {
+        let mut args = vec!["batch", "--scenario", SCENARIO, "--intent", &valid];
+        args.extend(suffix);
+        let (code, out, err) = call(&book, &args);
+        assert_eq!(code, 2, "{args:?}\n{out}\n{err}");
+        assert_eq!(open(&book).head().unwrap(), before);
+    }
+    assert!(!plan.exists());
+    let (code, out, err) = fa(
+        Some(&book),
+        &[
+            "batch",
+            "--scenario",
+            SCENARIO,
+            "--intent",
+            &valid,
+            "--as",
+            "another-scenario-owner",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 7, "{out}\n{err}");
+    assert_eq!(open(&book).head().unwrap(), before);
+    for malformed in [
+        r#"{"idempotency_key":"empty","intents":[]}"#.to_string(),
+        format!(
+            r#"{{"idempotency_key":"{}","intents":[{{}}]}}"#,
+            "x".repeat(fa_model::limits::MAX_IDEMPOTENCY_KEY_BYTES + 1)
+        ),
+        r#"{"idempotency_key":"bad-member","intents":[0]}"#.to_string(),
+        r#"{"idempotency_key":"unknown-field","intents":[{}],"effective_date":"2026-03-15"}"#
+            .to_string(),
+    ] {
+        let path = write(&dir, "malformed.json", &malformed);
+        let (code, out, err) = call(&book, &["scenario", "run", SCENARIO, "--intent", &path]);
+        assert_eq!(code, 2, "{out}\n{err}");
+        assert_eq!(open(&book).head().unwrap(), before);
+    }
+    assert!(
+        open(&book)
+            .scenario(SCENARIO)
+            .unwrap()
+            .unwrap()
+            .intents
+            .is_empty()
+    );
+    Ok(())
+}

@@ -66,6 +66,7 @@ mod batch_plan;
 pub(crate) use batch_plan::emit as emit_batch_plan;
 mod correction_review;
 mod outcome_recovery;
+mod scenario_batch;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -7566,6 +7567,12 @@ pub(crate) fn plan_document_into_scenario(
     forced: Option<EntryClass>,
     doc: &Json,
 ) -> Result<(), Fail> {
+    if args.flag_all("--scenario").len() > 1 || name.is_empty() {
+        return Err(usage(
+            "--scenario needs one nonempty name",
+            "select one scenario with --scenario <name>",
+        ));
+    }
     if args.flag("--draft").is_some() {
         return Err(usage(
             "--draft and --scenario name different intent logs; nothing was planned",
@@ -7579,10 +7586,13 @@ pub(crate) fn plan_document_into_scenario(
         ));
     }
     if doc.get("intents").is_some() {
-        return Err(usage(
-            "a batch document cannot run in a scenario yet; nothing was planned",
-            "run each intent in the scenario in turn",
-        ));
+        if forced.is_some() {
+            return Err(usage(
+                "this typed entry command accepts one intent, not a PostBatch",
+                "run the complete batch with fa batch --intent <file> --scenario <name>",
+            ));
+        }
+        return scenario_batch::run(ctx, args, name, doc);
     }
     let who = ctx.principal(args);
     // A PPA rehearsal reads retained-earnings role history. These implied
@@ -7648,6 +7658,58 @@ pub(crate) fn plan_document_into_scenario(
             "ran in scenario {name} as intent #{} (entry {:032x} in the scenario; trunk unchanged){}",
             run.ordinal,
             entry.0,
+            if recorded.already_recorded {
+                "; already recorded"
+            } else {
+                ""
+            }
+        ),
+    );
+    Ok(())
+}
+
+/// One complete receipt for every atomic counterfactual operation. Typed
+/// invoices and generic batches share the record, ordering and retry contract.
+pub(crate) fn emit_scenario_batch(
+    out: &Out,
+    book: &Book,
+    name: &str,
+    batch: &PostBatch,
+    run: &fa::ScenarioBatchRun,
+) -> Result<(), Fail> {
+    let members = batch
+        .members()
+        .iter()
+        .enumerate()
+        .map(|(index, member)| {
+            let entry = batch_plan::proposal_vid(member.proposal())?;
+            Ok(obj(vec![
+                ("ordinal", Json::Int((run.ordinal + index) as i128)),
+                ("entry", s(format!("{:032x}", entry.0))),
+            ]))
+        })
+        .collect::<Result<Vec<_>, Fail>>()?;
+    let recorded = &run.recorded;
+    out.at_book(book)?;
+    out.event(
+        "scenario_batch_run",
+        vec![
+            ("scenario", s(format!("{:032x}", recorded.scenario.0))),
+            ("name", s(name)),
+            (
+                "control_entry",
+                s(format!("{:032x}", recorded.control_entry.0)),
+            ),
+            ("recorded_at", Json::Int(i128::from(recorded.recorded_at.0))),
+            ("already_recorded", Json::Bool(recorded.already_recorded)),
+            ("ordinal", Json::Int(run.ordinal as i128)),
+            ("members", Json::Arr(members)),
+            ("rehearsed", Json::Bool(!run.rehearsed.is_empty())),
+        ],
+        &format!(
+            "ran atomic batch in scenario {name} as {} intents from #{}{}",
+            batch.members().len(),
+            run.ordinal,
             if recorded.already_recorded {
                 "; already recorded"
             } else {
