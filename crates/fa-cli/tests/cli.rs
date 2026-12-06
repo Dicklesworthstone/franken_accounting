@@ -29,6 +29,8 @@ mod proportional_post;
 mod rule_drafts;
 #[path = "cli/scenario_batch.rs"]
 mod scenario_batch;
+#[path = "cli/scenario_fx.rs"]
+mod scenario_fx;
 #[path = "cli/scenario_math.rs"]
 mod scenario_math;
 

@@ -482,6 +482,35 @@ pub(crate) fn scope_scenario_invoice(
     invoice: &PostIntent,
 ) -> Result<PostIntent, Fail> {
     book.admit_scenario_candidates(name, std::slice::from_ref(invoice), capability)??;
+    let mut proposal = invoice.proposal().clone();
+    let key = scope_scenario_invoice_key(book, capability, name, &proposal.idempotency_key)?;
+    if key == proposal.idempotency_key {
+        return Ok(invoice.clone());
+    }
+    proposal.idempotency_key = key;
+    if let EntryOrigin::Intent { intent_oid, .. } = &mut proposal.origin {
+        *intent_oid = Oid(fa_model::domain_digest(
+            b"fa:intent:v1",
+            &[
+                &proposal.book_id.0,
+                &proposal.principal_ref.0.to_le_bytes(),
+                &proposal.idempotency_key,
+            ],
+        ));
+    }
+    PostIntent::new(proposal, invoice.approvals().to_vec())
+        .map_err(|error| usage(format!("scenario invoice: {error}"), EXAMPLE))
+}
+
+/// Select the same stable identity before source-derived valuation. This lets
+/// a retry prepare at the invoice's original position, before its applications.
+pub(crate) fn scope_scenario_invoice_key(
+    book: &Book,
+    capability: &Capability,
+    name: &str,
+    key: &[u8],
+) -> Result<Vec<u8>, Fail> {
+    book.admit_scenario_plan(capability)??;
     let view = book.scenario(name)?.ok_or_else(|| {
         fa_journal::Refusal::new(
             fa_journal::refusal::code::SCENARIO_UNKNOWN,
@@ -501,37 +530,25 @@ pub(crate) fn scope_scenario_invoice(
         )
         .into());
     }
-    let mut proposal = invoice.proposal().clone();
     if view
         .intents
         .iter()
-        .any(|planned| planned.intent.proposal().idempotency_key == proposal.idempotency_key)
+        .any(|planned| planned.intent.proposal().idempotency_key == key)
     {
-        return Ok(invoice.clone());
+        return Ok(key.to_vec());
     }
     // A hypothetical invoice never collides with the real invoice or the
     // same external number in a different scenario. Native disposal keys
     // are subsequently confined by their existing scenario namespace.
-    proposal.idempotency_key = hex(&fa_model::domain_digest(
+    Ok(hex(&fa_model::domain_digest(
         b"fa:scenario-invoice-key:v1",
-        &[&view.vid.0.to_le_bytes(), &proposal.idempotency_key],
+        &[&view.vid.0.to_le_bytes(), key],
     ))
-    .into_bytes();
-    if let EntryOrigin::Intent { intent_oid, .. } = &mut proposal.origin {
-        *intent_oid = Oid(fa_model::domain_digest(
-            b"fa:intent:v1",
-            &[
-                &proposal.book_id.0,
-                &proposal.principal_ref.0.to_le_bytes(),
-                &proposal.idempotency_key,
-            ],
-        ));
-    }
-    PostIntent::new(proposal, invoice.approvals().to_vec())
-        .map_err(|error| usage(format!("scenario invoice: {error}"), EXAMPLE))
+    .into_bytes())
 }
 
 /// Compose the complete counterfactual sale in an isolated scenario history.
+/// The caller has already bound the invoice to its stable scenario identity.
 /// Each relief is derived after the invoice and the earlier members have
 /// rehearsed. Preparation records nothing; the facade appends the complete
 /// ordered batch only after every member has passed its native posting laws.
@@ -551,7 +568,6 @@ pub(super) fn prepare_in_scenario(
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
     book.read_scope(capability.holder(), capability)??
         .admit_whole_book(None)??;
-    let invoice = scope_scenario_invoice(book, capability, name, invoice)?;
     let proposal = invoice.proposal();
     let groups = group_lines(book, proposal, relief)?;
     let key = derived_key(proposal, None);

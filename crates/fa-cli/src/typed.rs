@@ -35,7 +35,7 @@ use crate::json::{Json, obj, s};
 mod differences;
 mod inventory;
 
-pub(crate) use inventory::scope_scenario_invoice;
+pub(crate) use inventory::{scope_scenario_invoice, scope_scenario_invoice_key};
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -97,7 +97,7 @@ impl Kind {
 
     fn example(self) -> String {
         format!(
-            "fa {} --party <code> --number <document number> --date YYYY-MM-DD {} <code> {} <code> --line 'qty=10 unit_price=\"125.00 USD\" item=SKU-9' [--line ...] [--due-date YYYY-MM-DD] [--evidence <oid>] [--dry-run] --json",
+            "fa {} --party <code> --number <document number> --date YYYY-MM-DD {} <code> {} <code> --line 'qty=10 unit_price=\"125.00 USD\" item=SKU-9' [--line ...] [--due-date YYYY-MM-DD] [--fx-rate D:<oid> [--fx-law SpotClose|PeriodAverage]] [--evidence <oid>] [--dry-run] --json",
             self.verb(),
             self.control_flag(),
             self.line_flag()
@@ -604,6 +604,8 @@ fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
         "--number",
         "--date",
         "--due-date",
+        "--fx-rate",
+        "--fx-law",
         "--key",
         "--description",
         "--entity",
@@ -625,6 +627,22 @@ fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
     if let Some(due_date) = due_date {
         fa_time::DateDay::parse(due_date)
             .map_err(|e| usage(format!("--due-date: {e}"), "--due-date YYYY-MM-DD"))?;
+    }
+    let fx_rate = args.flag("--fx-rate");
+    if args.flag("--fx-law").is_some() && fx_rate.is_none() {
+        return Err(usage(
+            "invoice and bill valuation requires a retained --fx-rate document",
+            "--fx-rate D:<Rate oid> [--fx-law SpotClose|PeriodAverage]",
+        ));
+    }
+    let fx_law = args.flag("--fx-law").unwrap_or("SpotClose");
+    if fx_rate.is_some()
+        && (fx_rate.is_some_and(str::is_empty) || !matches!(fx_law, "SpotClose" | "PeriodAverage"))
+    {
+        return Err(usage(
+            "invoice and bill valuation uses a nonempty Rate document and SpotClose or PeriodAverage",
+            "--fx-rate D:<Rate oid> [--fx-law SpotClose|PeriodAverage]; carrying settlement laws belong to receipt and payment",
+        ));
     }
     let control = args.require(kind.control_flag(), "<account code>")?;
     let default_account = args.flag(kind.line_flag());
@@ -807,6 +825,15 @@ fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
         ("idempotency_key", s(key)),
         ("legs", Json::Arr(legs)),
     ];
+    if let Some(rate) = fx_rate {
+        fields.push((
+            "fx",
+            obj(vec![
+                ("law", s(fx_law)),
+                ("rates", Json::Arr(vec![s(rate)])),
+            ]),
+        ));
+    }
     if let Some(due_date) = due_date {
         fields.push((
             kind.maturity_field(),
@@ -885,14 +912,25 @@ fn post_inventory_invoice(
             )
         }
     })?;
-    let invoice = crate::cli::build_original_post_intent(
-        &ctx.out,
-        &mut book,
-        args,
-        doc,
-        principal,
-        capability.clone(),
-    )?;
+    let invoice = match scenario {
+        Some(name) => crate::cli::build_scenario_invoice_intent(
+            &ctx.out,
+            &mut book,
+            args,
+            doc,
+            principal,
+            &capability,
+            name,
+        )?,
+        None => crate::cli::build_original_post_intent(
+            &ctx.out,
+            &mut book,
+            args,
+            doc,
+            principal,
+            capability.clone(),
+        )?,
+    };
     if let Some(name) = scenario {
         let batch = inventory::prepare_in_scenario(&mut book, &capability, name, &invoice, relief)?;
         let run = book.run_batch_in_scenario(capability, name, batch.clone())??;

@@ -7621,17 +7621,23 @@ pub(crate) fn plan_document_into_scenario(
         crate::fx::admit_intent_sources(book, &capability, doc)?;
         Ok(())
     })?;
-    let BuiltPost { request: req, .. } = if reads_target {
+    let (built, retained) = if doc.get("fx").is_some() {
+        build_scenario_fx_request(out, &mut book, args, forced, doc, who, &capability, name)?
+    } else if reads_target {
         let mut scenario = scenario_batch::source_book(&mut book, &capability, name)?;
         let prepared = scenario_batch::preparation_capability(&capability)?;
         let mut built =
             build_post_request(out, &mut scenario.book, args, forced, doc, who, prepared)?;
         // Only the original current capability can authorize the retained Plan.
         built.request.capability = capability;
-        built
+        (built, None)
     } else {
-        build_post_request(out, &mut book, args, forced, doc, who, capability)?
+        (
+            build_post_request(out, &mut book, args, forced, doc, who, capability)?,
+            None,
+        )
     };
+    let BuiltPost { request: req, .. } = built;
     let req = prepare_balancing_request(args, req)?;
     let intent = PostIntent::new(req.proposal, req.approvals).map_err(|e| {
         usage(
@@ -7648,6 +7654,7 @@ pub(crate) fn plan_document_into_scenario(
     } else {
         intent
     };
+    let intent = scenario_batch::preserve_retained_member(&book, intent, retained.as_ref())?;
     let entry = batch_plan::proposal_vid(intent.proposal())?;
     let run = book.run_in_scenario(req.capability, name, intent)??;
     out.at_book(&book)?;
@@ -7679,6 +7686,46 @@ pub(crate) fn plan_document_into_scenario(
         ),
     );
     Ok(())
+}
+
+/// Value every FX law against the scenario's original operation prefix.
+/// Even SpotClose, which has no dependent EntryRef, must use fork-local rates.
+#[allow(clippy::too_many_arguments)]
+fn build_scenario_fx_request(
+    out: &Out,
+    book: &mut Book,
+    args: &Args,
+    forced: Option<EntryClass>,
+    doc: &Json,
+    principal: VId,
+    capability: &Capability,
+    name: &str,
+) -> Result<(BuiltPost, Option<PostIntent>), Fail> {
+    let key = req_str(doc, "idempotency_key", "intent")?;
+    let source_key = if args
+        .positional
+        .first()
+        .is_some_and(|verb| verb == "invoice")
+    {
+        crate::typed::scope_scenario_invoice_key(book, capability, name, key.as_bytes())?
+    } else {
+        key.as_bytes().to_vec()
+    };
+    let (mut scenario, retained) =
+        book.materialize_scenario_intent_source(capability, name, &source_key)??;
+    let prepared = scenario_batch::preparation_capability(capability)?;
+    let mut built = build_post_request(
+        out,
+        &mut scenario.book,
+        args,
+        forced,
+        doc,
+        principal,
+        prepared,
+    )?;
+    // The preparation grant exists only inside the isolated scratch history.
+    built.request.capability = capability.clone();
+    Ok((built, retained))
 }
 
 /// One complete receipt for every atomic counterfactual operation. Typed
@@ -8803,6 +8850,48 @@ pub(crate) fn build_original_post_intent(
             "check the typed document's inputs",
         )
     })
+}
+
+/// Build and bind the invoice member before its scenario inventory relief.
+/// FX retries recover their original seals after valuation and key scoping,
+/// so the following native disposal members see the same immutable invoice.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_scenario_invoice_intent(
+    out: &Out,
+    book: &mut Book,
+    args: &Args,
+    doc: &Json,
+    principal: VId,
+    capability: &Capability,
+    name: &str,
+) -> Result<PostIntent, Fail> {
+    let (invoice, retained) = if doc.get("fx").is_some() {
+        let (built, retained) = build_scenario_fx_request(
+            out,
+            book,
+            args,
+            Some(EntryClass::ORIGINAL),
+            doc,
+            principal,
+            capability,
+            name,
+        )?;
+        let invoice =
+            PostIntent::new(built.request.proposal, built.request.approvals).map_err(|error| {
+                usage(
+                    format!("invalid scenario invoice: {error}"),
+                    "check the typed document's inputs",
+                )
+            })?;
+        (invoice, retained)
+    } else {
+        (
+            build_original_post_intent(out, book, args, doc, principal, capability.clone())?,
+            None,
+        )
+    };
+    let invoice = crate::typed::scope_scenario_invoice(book, capability, name, &invoice)?;
+    scenario_batch::preserve_retained_member(book, invoice, retained.as_ref())
 }
 
 /// The timing fields of an entry intent, and the earlier period an

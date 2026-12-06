@@ -132,6 +132,16 @@ An unchanged retry returns the original complete group after later scenario
 activity or discard, with `already_recorded: true`; it does not relieve stock
 again. Changed invoice or cost inputs under the same key refuse.
 
+Foreign-currency sale prices accept `--fx-rate D:<oid>` and optional
+`--fx-law SpotClose|PeriodAverage` (default `SpotClose`). The invoice's functional
+amounts are derived from retained Rate evidence; inventory relief still uses
+the source's native carrying cost. In a scenario, that Rate must exist at the
+fork. The invoice is valued at its original scenario position before any later
+applications, and its exact retained identity is restored on an unchanged
+retry before preparing the disposal members. The revenue and relief remain one
+atomic group. See [foreign-currency scenarios](foreign_currency_scenarios.md)
+for invoice and settlement examples.
+
 ## Standalone counterfactual lot disposal
 
 `fa dispose --scenario <name>` derives relief from the scenario's isolated

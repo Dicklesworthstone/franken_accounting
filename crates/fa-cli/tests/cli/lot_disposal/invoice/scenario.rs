@@ -262,6 +262,274 @@ fn scenario_inventory_invoice_retry_preserves_group_after_stock_changes_and_disc
 }
 
 #[test]
+fn foreign_scenario_inventory_invoice_keeps_native_cost_and_retries_after_cash_and_discard()
+-> std::io::Result<()> {
+    let (dir, book, evidence) = fixture("FIFO")?;
+    let chart = write(
+        &dir,
+        "foreign-sale-accounts.json",
+        r#"{"accounts":[{"code":"1200","name":"Foreign receivables","type":"Asset","unit":"EUR"},{"code":"4100","name":"Foreign sales","type":"Revenue","unit":"EUR"},{"code":"2990","name":"Conversion","type":"Liability","unit":"any-currency"},{"code":"4900","name":"Realized FX","type":"Revenue","unit":"USD"}]}"#,
+    );
+    ok(
+        &book,
+        "declare foreign sale accounts",
+        &["chart", "import", &chart, "--json"],
+    );
+    let mut rates = Vec::new();
+    for (purpose, numerator) in [("spot_close", "12"), ("settlement", "15")] {
+        let path = write(
+            &dir,
+            &format!("foreign-stock-{purpose}.json"),
+            &format!(
+                r#"{{"base_unit":"USD","quote_unit":"EUR","rate_num":"{numerator}","rate_den":"10","rounding":"HalfEven","as_of":"2026-03-15","retrieved_at_ns":1,"purpose":"{purpose}","source":"foreign inventory scenario fixture"}}"#,
+            ),
+        );
+        let added = doc(&ok(
+            &book,
+            "retain rate before the stock forecast",
+            &["fx", "rate", "add", "--from-json", &path, "--json"],
+        ));
+        rates.push(format!("D:{}", text(&added, "oid")));
+    }
+    fork(&book, "foreign-stock");
+    ok(
+        &book,
+        "exhaust actual stock after the foreign forecast fork",
+        &[
+            "dispose",
+            "--account",
+            "1400",
+            "--quantity",
+            "20.000000 SHARE",
+            "--quantity-offset",
+            "1499",
+            "--cost-offset",
+            "5100",
+            "--date",
+            "2026-03-15",
+            "--key",
+            "actual-foreign-stock-sale",
+            "--evidence",
+            &evidence,
+            "--json",
+        ],
+    );
+    let trunk_lots = remaining_lots(&book, "1400");
+    let trunk = doc(&ok(
+        &book,
+        "actual balances before hypothetical sale",
+        &["tb", "--period", "FY2026-P03", "--json"],
+    ));
+    let line = FIFO_THREE
+        .replace("qty=3", "qty=12")
+        .replace("25.00 USD", "25.00 EUR");
+    let mut request = args(&evidence, "foreign-stock-sale", "foreign-stock", &[&line]);
+    for (flag, value) in [("--receivable", "1200"), ("--revenue", "4100")] {
+        let index = request.iter().position(|word| word == flag).unwrap() + 1;
+        request[index] = value.to_string();
+    }
+    request.extend(["--fx-rate".into(), rates[0].clone()]);
+    let before = open(&book).head().unwrap();
+    let original = doc(&invoke(
+        &book,
+        "run foreign sale and native stock relief together",
+        &request,
+    ));
+    assert_eq!(arr(&original, "members").len(), 2);
+    assert_eq!(open(&book).head().unwrap().0, before.0 + 1);
+    let entries = group_entries(&book, "foreign-stock", &original);
+    let invoice = &entries[0].proposal;
+    assert_eq!(
+        invoice.base_totals.as_ref().unwrap().fx_law_oid,
+        fa::FxLawId::SpotClose.oid()
+    );
+    assert_eq!(invoice.legs[0].amount.mantissa, 30_000);
+    assert_eq!(invoice.legs[0].base_amount.unwrap().mantissa, 36_000);
+    assert_eq!(invoice.legs[0].side, Side::Debit);
+    assert_eq!(invoice.legs[1].amount.mantissa, 30_000);
+    assert_eq!(invoice.legs[1].base_amount.unwrap().mantissa, 36_000);
+    assert_eq!(invoice.legs[1].side, Side::Credit);
+    let disposal = &entries[1].proposal;
+    let basis = disposal.lot_disposal_basis().unwrap().unwrap();
+    let source_book = open(&book);
+    let units = &source_book.context().units;
+    assert_eq!(
+        basis.quantity,
+        Amount::parse("12.000000 SHARE", units).unwrap()
+    );
+    assert_eq!(
+        disposal.legs[2].amount,
+        Amount::parse("104.00 USD", units).unwrap()
+    );
+    assert_eq!(disposal.legs[2].side, Side::Credit);
+    assert_eq!(
+        disposal.legs[3].amount,
+        Amount::parse("104.00 USD", units).unwrap()
+    );
+    assert_eq!(disposal.legs[3].side, Side::Debit);
+    assert!(
+        disposal.base_totals.is_none(),
+        "native inventory cost is not repriced at the invoice FX rate"
+    );
+    assert_eq!(basis.scenario.unwrap().ordinal, 2);
+    drop(source_book);
+    let owner = open(&book);
+    let retained = owner.scenario("foreign-stock").unwrap().unwrap().intents;
+    assert_eq!(retained[0].record, retained[1].record);
+    for member in arr(&original, "members") {
+        let vid = VId(u128::from_str_radix(text(member, "entry"), 16).unwrap());
+        assert!(owner.read_entry(vid).unwrap().is_none());
+    }
+    drop(owner);
+
+    ok(
+        &book,
+        "consume the forecast's remaining native inventory",
+        &[
+            "dispose",
+            "--account",
+            "1400",
+            "--quantity",
+            "8.000000 SHARE",
+            "--quantity-offset",
+            "1499",
+            "--cost-offset",
+            "5100",
+            "--date",
+            "2026-03-15",
+            "--key",
+            "later-foreign-stock-relief",
+            "--evidence",
+            &evidence,
+            "--scenario",
+            "foreign-stock",
+            "--json",
+        ],
+    );
+    let target = text(&arr(&original, "members")[0], "entry");
+    let applied = format!("{target}:0=300.00 EUR");
+    let receipt_args = [
+        "receipt",
+        "--party",
+        "CUSTOMER",
+        "--number",
+        "FOREIGN-STOCK-WIRE",
+        "--date",
+        "2026-03-15",
+        "--cash",
+        "1000",
+        "--receivable",
+        "1200",
+        "--amount",
+        "450.00 USD",
+        "--applies",
+        &applied,
+        "--fx-rate",
+        &rates[1],
+        "--conversion",
+        "2990",
+        "--realized-fx",
+        "4900",
+        "--evidence",
+        &evidence,
+        "--scenario",
+        "foreign-stock",
+        "--json",
+    ];
+    let receipt = doc(&ok(
+        &book,
+        "settle the complete hypothetical foreign invoice",
+        &receipt_args,
+    ));
+    let receipt_vid = VId(u128::from_str_radix(text(&receipt, "entry"), 16).unwrap());
+    let mut owner = open(&book);
+    let materialized = owner
+        .materialize_scenario("foreign-stock")
+        .unwrap()
+        .unwrap();
+    let receipt_entry = materialized
+        .book
+        .read_entry(receipt_vid)
+        .unwrap()
+        .unwrap()
+        .0;
+    let control = receipt_entry
+        .proposal
+        .legs
+        .iter()
+        .find(|leg| !leg.settles.is_empty())
+        .unwrap();
+    assert_eq!(control.amount.mantissa, 30_000);
+    assert_eq!(control.base_amount.unwrap().mantissa, 36_000);
+    let realized = receipt_entry
+        .proposal
+        .legs
+        .iter()
+        .find(|leg| leg.account_ref == account_vid(owner.context().book_id, "4900"))
+        .unwrap();
+    assert_eq!(realized.amount.mantissa, 9_000);
+    assert_eq!(realized.side, Side::Credit);
+    assert!(owner.read_entry(receipt_vid).unwrap().is_none());
+    drop(materialized);
+    drop(owner);
+
+    for discarded in [false, true] {
+        if discarded {
+            ok(
+                &book,
+                "discard the completed foreign forecast",
+                &["scenario", "discard", "foreign-stock", "--json"],
+            );
+        }
+        let before = open(&book).head().unwrap();
+        let retried = doc(&invoke(
+            &book,
+            "retry the same foreign sale and cost group",
+            &request,
+        ));
+        assert_eq!(retried.get("already_recorded"), Some(&Json::Bool(true)));
+        assert_eq!(retried.get("rehearsed"), Some(&Json::Bool(false)));
+        for field in ["control_entry", "recorded_at", "ordinal", "members"] {
+            assert_eq!(retried.get(field), original.get(field), "{field}");
+        }
+        let cash_retry = doc(&ok(
+            &book,
+            "retry the settled foreign inventory receipt",
+            &receipt_args,
+        ));
+        assert_eq!(cash_retry.get("already_recorded"), Some(&Json::Bool(true)));
+        assert_eq!(
+            cash_retry.get("control_entry"),
+            receipt.get("control_entry")
+        );
+        let view = open(&book).scenario("foreign-stock").unwrap().unwrap();
+        assert_eq!(view.intents.len(), 4);
+        assert_eq!(&view.intents[..2], retained.as_slice());
+        let mut changed = request.clone();
+        let line = changed.iter().position(|arg| arg == "--line").unwrap() + 1;
+        changed[line] = changed[line].replace("25.00 EUR", "26.00 EUR");
+        refused(
+            &book,
+            "changing foreign price cannot replace a retained stock group",
+            &changed,
+            &[6],
+        );
+        assert_eq!(open(&book).head().unwrap(), before);
+    }
+    assert_eq!(remaining_lots(&book, "1400"), trunk_lots);
+    assert_eq!(
+        doc(&ok(
+            &book,
+            "actual balances after foreign forecast retries",
+            &["tb", "--period", "FY2026-P03", "--json"]
+        ))
+        .get("rows"),
+        trunk.get("rows")
+    );
+    Ok(())
+}
+
+#[test]
 fn scenario_invoice_keys_are_separate_from_real_sales_and_other_scenarios() -> std::io::Result<()> {
     let (_dir, book, evidence) = fixture("FIFO")?;
     let actual = doc(&invoke(
