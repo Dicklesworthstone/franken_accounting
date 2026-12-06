@@ -119,10 +119,14 @@ impl ProbeOutcome {
 
 fn run_cli_probe(argv: &[String]) -> ProbeOutcome {
     let (exit, captured) = fa_cli::entry::fa(argv, true);
+    cli_probe_outcome(exit, captured.stdout, captured.stderr)
+}
+
+fn cli_probe_outcome(exit: u8, raw_stdout: String, raw_stderr: String) -> ProbeOutcome {
     let primary_line = if exit == 0 {
-        captured.stdout.lines().next()
+        raw_stdout.lines().next()
     } else {
-        captured.stdout.lines().last()
+        raw_stdout.lines().last()
     }
     .unwrap_or("");
     let parsed = json::parse(primary_line).unwrap_or(Json::Null);
@@ -140,8 +144,8 @@ fn run_cli_probe(argv: &[String]) -> ProbeOutcome {
         exit,
         event,
         refusal_id,
-        raw_stdout: captured.stdout,
-        raw_stderr: captured.stderr,
+        raw_stdout,
+        raw_stderr,
     }
 }
 
@@ -1128,7 +1132,7 @@ fn setup_fixture_book(dir: &Path) -> BTreeMap<String, String> {
         json::parse(last).expect("valid robot json")
     };
 
-    run_ok(&[
+    let created = run_ok(&[
         "book",
         "create",
         "--name",
@@ -1136,9 +1140,48 @@ fn setup_fixture_book(dir: &Path) -> BTreeMap<String, String> {
         "--base-unit",
         "USD",
     ]);
-    run_ok(&["chart", "import", "--template", "us-gaap-smb"]);
+    assert_eq!(
+        created.get("event").and_then(Json::as_str),
+        Some("book_created")
+    );
+    let book_id = created
+        .get("data")
+        .and_then(|d| d.get("book_id"))
+        .and_then(Json::as_str)
+        .expect("book creation receipt");
+    let chart = run_ok(&["chart", "import", "--template", "us-gaap-smb"]);
+    assert_eq!(
+        chart.get("event").and_then(Json::as_str),
+        Some("chart_installed")
+    );
+    let chart = chart.get("data").expect("chart installation receipt");
+    assert!(matches!(chart.get("accounts"), Some(Json::Int(count)) if *count > 0));
+    assert!(
+        chart
+            .get("control_entry")
+            .and_then(Json::as_str)
+            .is_some_and(|id| !id.is_empty())
+    );
+    let chart_seq = match chart.get("recorded_at") {
+        Some(Json::Int(seq)) if *seq > 0 => *seq,
+        other => panic!("chart installation lacks its journal coordinate: {other:?}"),
+    };
     run_ok(&["period", "create", "--fiscal-year", "2025"]);
-    run_ok(&["period", "create", "--fiscal-year", "2026"]);
+    let calendar = run_ok(&["period", "create", "--fiscal-year", "2026"]);
+    assert_eq!(
+        calendar.get("event").and_then(Json::as_str),
+        Some("periods_created")
+    );
+    let calendar = calendar.get("data").expect("calendar installation receipt");
+    assert!(matches!(calendar.get("recorded_at"), Some(Json::Int(seq)) if *seq > chart_seq));
+    assert!(
+        calendar
+            .get("periods")
+            .and_then(Json::as_arr)
+            .is_some_and(|periods| periods
+                .iter()
+                .any(|period| period.as_str() == Some("FY2026-P03")))
+    );
     run_ok(&["period", "open", "FY2025-P12"]);
     run_ok(&["period", "open", "FY2026-P01"]);
     run_ok(&[
@@ -1231,6 +1274,7 @@ fn setup_fixture_book(dir: &Path) -> BTreeMap<String, String> {
         r#"{"effective_date":"2026-03-14","idempotency_key":"inv-10442","legs":[{"side":"debit","account":"1200","amount":"1250.00 USD"},{"side":"credit","account":"4000","amount":"1250.00 USD"}]}"#,
     );
     let posted_1 = run_ok(&["post", "--intent", &sale_1, "--evidence", &doc_oid]);
+    assert_eq!(posted_1.get("event").and_then(Json::as_str), Some("posted"));
     let entry_vid = posted_1
         .get("data")
         .and_then(|d| d.get("vid"))
@@ -1368,6 +1412,7 @@ fn setup_fixture_book(dir: &Path) -> BTreeMap<String, String> {
 
     let mut vars = BTreeMap::new();
     vars.insert("{book}".into(), book_str);
+    vars.insert("{book_id}".into(), book_id.to_string());
     vars.insert(
         "{demo_book}".into(),
         dir.join("retail-demo").display().to_string(),
@@ -1424,7 +1469,15 @@ fn vision_workflows_and_gate_criteria_match_declared_scoreboard_in_both_directio
     let gate_vars = setup_fixture_book(&gate_dir);
     for crit in &sb.gate_criteria {
         let argv = substitute(&crit.argv, &gate_vars);
-        let outcome = run_typed_probe(crit.probe_kind, &argv, crit.artifact.as_deref());
+        let outcome = match crit.id.as_str() {
+            "GEN-09" | "GEN-10" => genesis::required_refusal(crit, &argv, &gate_vars["{book}"]),
+            _ => Ok(run_typed_probe(
+                crit.probe_kind,
+                &argv,
+                crit.artifact.as_deref(),
+            )),
+        }
+        .unwrap_or_else(|err| panic!("{}: {err}", crit.id));
         check_expectation(
             &crit.id,
             &crit.expected,

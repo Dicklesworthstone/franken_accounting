@@ -397,8 +397,7 @@ impl ScopedHarness {
         ops: &[&str],
         roots: &[&str],
         periods: Option<&[&str]>,
-        known_at_most: Option<CommitSeq>,
-        requires_dry_run: bool,
+        (known_at_most, requires_dry_run): (Option<CommitSeq>, bool),
     ) -> Capability {
         let cx = self.cx();
         let granted: Vec<_> = ops
@@ -522,8 +521,7 @@ fn scoped_period_activity_folds_visible_legs_without_disclosing_full_entry() {
         &["read", "produce"],
         &["1000"],
         Some(&["FY2026-P03"]),
-        Some(settled_at),
-        false,
+        (Some(settled_at), false),
     );
 
     // Certify under ordinary Read + Produce.
@@ -705,8 +703,7 @@ fn scoped_period_activity_folds_visible_legs_without_disclosing_full_entry() {
         &["read", "partial_view"],
         &["1000"],
         Some(&["FY2026-P03"]),
-        Some(settled_at),
-        false,
+        (Some(settled_at), false),
     );
     let partial_report = h
         .book
@@ -790,8 +787,7 @@ fn scoped_period_activity_folds_visible_legs_without_disclosing_full_entry() {
         &["read"],
         &["4000"],
         Some(&["FY2026-P03"]),
-        None,
-        false,
+        (None, false),
     );
     assert!(
         h.book
@@ -807,8 +803,7 @@ fn scoped_period_activity_folds_visible_legs_without_disclosing_full_entry() {
         &["read"],
         &["1010"],
         Some(&["FY2026-P03"]),
-        None,
-        false,
+        (None, false),
     );
     assert!(
         h.book
@@ -875,8 +870,7 @@ fn scoped_period_activity_folds_visible_legs_without_disclosing_full_entry() {
         &["read"],
         &["1000"],
         Some(&["FY2026-P03"]),
-        None,
-        false,
+        (None, false),
     );
     let agent_ro_err = h
         .book
@@ -891,8 +885,7 @@ fn scoped_period_activity_folds_visible_legs_without_disclosing_full_entry() {
         &["read", "produce"],
         &["1000"],
         Some(&["FY2026-P03"]),
-        None,
-        true,
+        (None, true),
     );
     let dry_err = h
         .book
@@ -918,8 +911,7 @@ fn scoped_period_activity_folds_visible_legs_without_disclosing_full_entry() {
         &["read", "produce"],
         &["1000"],
         Some(&["FY2026-P03"]),
-        Some(settled_at),
-        false,
+        (Some(settled_at), false),
     );
     let agent_certified = h
         .book
@@ -977,8 +969,7 @@ fn scoped_period_activity_folds_visible_legs_without_disclosing_full_entry() {
         &["read"],
         &["1000"],
         Some(&["FY2026-P04"]),
-        None,
-        false,
+        (None, false),
     );
     let p04_read_err = h
         .book
@@ -1007,8 +998,7 @@ fn scoped_period_activity_folds_visible_legs_without_disclosing_full_entry() {
         &["read"],
         &["1000"],
         Some(&["FY2026-P03"]),
-        Some(CommitSeq(settled_at.0 - 1)),
-        false,
+        (Some(CommitSeq(settled_at.0 - 1)), false),
     );
     let earlier_read_err = h
         .book
@@ -1114,8 +1104,7 @@ fn scoped_period_activity_preserves_promoted_summary_historical_postings() {
         &["read", "produce"],
         &["1010"],
         Some(&["FY2026-P03"]),
-        Some(head),
-        false,
+        (Some(head), false),
     );
     let periods = vec!["FY2026-P03".to_string()];
     let certified = h
@@ -1234,8 +1223,7 @@ fn scoped_period_activity_folds_posting_resolution_legs_and_releases_pending_hol
         &["read", "produce"],
         &["1000"],
         Some(&["FY2026-P03"]),
-        Some(head),
-        false,
+        (Some(head), false),
     );
     let periods = vec!["FY2026-P03".to_string()];
     let certified = h

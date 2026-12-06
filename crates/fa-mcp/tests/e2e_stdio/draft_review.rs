@@ -94,6 +94,24 @@ impl Fixture {
         cli_data(&["draft", "show", name, "--book", &self.book_arg, "--json"])
     }
 
+    fn retain_allocation_driver(&self, path: &Path, review: &JsonValue) {
+        let document = wire(&cli_data(&[
+            "document",
+            "add",
+            path.to_str().unwrap(),
+            "--kind",
+            "Workpaper",
+            "--mime",
+            "application/x-fa-allocation-basis",
+            "--grade",
+            "HumanUpload",
+            "--book",
+            &self.book_arg,
+            "--json",
+        ]));
+        assert_eq!(document["oid"], review["driver_document_oid"]);
+    }
+
     fn assert_unposted(&self, entry: &str) {
         let shown = wire(&cli_data(&[
             "entry",
@@ -145,11 +163,14 @@ fn allocate_stage_review_uses_owned_draft_over_stdio() {
         r#"{"source":"6000","total":"25.00 USD","source_side":"credit","effective_date":"2026-03-10","idempotency_key":"mcp-allocation-review","targets":[{"account":"6100","weight":10000},{"account":"6200","weight":1}]}"#,
     )
     .unwrap();
+    let driver = fixture.dir.join("allocate-rent.basis");
     let review = run(&[
         "allocate",
         "--intent",
         file.to_str().unwrap(),
         "--review-only",
+        "--workpaper-out",
+        driver.to_str().unwrap(),
         "--as",
         principal,
     ]);
@@ -166,6 +187,7 @@ fn allocate_stage_review_uses_owned_draft_over_stdio() {
         "--as",
         principal,
     ]);
+    fixture.retain_allocation_driver(&driver, &review);
     run(&[
         "draft",
         "new",
@@ -293,11 +315,14 @@ fn balance_allocation_review_stages_and_rehearses_over_stdio() {
         r#"{"source":"6000","source_period":"FY2026-P03","unit":"USD","effective_date":"2026-03-20","idempotency_key":"mcp-balance-allocation","targets":[{"account":"6100","weight":1}]}"#,
     ).unwrap();
     let principal = "balance-allocation-preparer";
+    let driver = fixture.dir.join("balance-review.basis");
     let review = run(&[
         "allocate",
         "--intent",
         allocation.to_str().unwrap(),
         "--review-only",
+        "--workpaper-out",
+        driver.to_str().unwrap(),
         "--as",
         principal,
     ]);
@@ -313,6 +338,7 @@ fn balance_allocation_review_stages_and_rehearses_over_stdio() {
         "--as",
         principal,
     ]);
+    fixture.retain_allocation_driver(&driver, &review);
     let draft = "rent-balance";
     run(&["draft", "new", draft, "--as", principal]);
 

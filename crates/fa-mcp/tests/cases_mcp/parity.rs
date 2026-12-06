@@ -22,7 +22,7 @@ use super::mcp::{Mcp, McpRecorder, cli_ok};
 
 /// Optional test-only perturbation applied to an MCP row's projection to verify
 /// that parity divergence fails loudly with both sides printed.
-pub type PerturbFn = fn(&str, &mut Vec<(String, String)>);
+pub type PerturbFn = fn(&str, &mut [(String, String)]);
 
 /// Result of comparing CLI and MCP projections across one case variant.
 pub struct ParityReport {
@@ -343,17 +343,27 @@ fn extract_case_diff_delta(
     format_amount(minor, scale)
 }
 
+struct RowIdentity<'a> {
+    id: &'a str,
+    kind: &'a str,
+    variant: &'a str,
+    target: Option<&'a str>,
+}
+
 fn compare_row(
     report: &mut ParityReport,
-    id: &str,
-    kind: &str,
-    variant: &str,
-    target: Option<&str>,
+    identity: RowIdentity<'_>,
     cli_proj: Vec<(String, String)>,
     mut mcp_proj: Vec<(String, String)>,
     tool_call: &str,
     perturb: Option<PerturbFn>,
 ) -> String {
+    let RowIdentity {
+        id,
+        kind,
+        variant,
+        target,
+    } = identity;
     if let Some(f) = perturb {
         f(id, &mut mcp_proj);
     }
@@ -593,10 +603,12 @@ pub fn run_parity(
         };
         let proj = compare_row(
             &mut report,
-            &format!("{}-CASE-{case_label}", case.header.id),
-            "R",
-            &variant.stem,
-            None,
+            RowIdentity {
+                id: &format!("{}-CASE-{case_label}", case.header.id),
+                kind: "R",
+                variant: &variant.stem,
+                target: None,
+            },
             extract(&cli_case),
             extract(&mcp_case),
             "fa_case_read",
@@ -724,10 +736,12 @@ fn replay_d(
         let mcp_proj = find_target_projection(built, &mcp_findings, target, &selector);
         last_proj = compare_row(
             report,
-            &exp.id,
-            "D",
-            &variant.stem,
-            target,
+            RowIdentity {
+                id: &exp.id,
+                kind: "D",
+                variant: &variant.stem,
+                target,
+            },
             cli_proj,
             mcp_proj,
             "fa_forensics_procedure",
@@ -825,10 +839,12 @@ fn replay_t_or_r(
             let mcp_proj = vec![("read".into(), read_tok), ("value".into(), mcp_val)];
             let proj = compare_row(
                 report,
-                &exp.id,
-                exp.kind.as_str(),
-                &variant.stem,
-                target_fact,
+                RowIdentity {
+                    id: &exp.id,
+                    kind: exp.kind.as_str(),
+                    variant: &variant.stem,
+                    target: target_fact,
+                },
                 cli_proj,
                 mcp_proj,
                 "fa_case_read",
@@ -908,10 +924,12 @@ fn replay_t_or_r(
         ];
         let proj = compare_row(
             report,
-            &exp.id,
-            exp.kind.as_str(),
-            &variant.stem,
-            target_fact,
+            RowIdentity {
+                id: &exp.id,
+                kind: exp.kind.as_str(),
+                variant: &variant.stem,
+                target: target_fact,
+            },
             cli_proj,
             mcp_proj,
             "fa_read_explain_balance",

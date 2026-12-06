@@ -21,7 +21,7 @@ fn last_event(stdout: &str) -> Json {
     parse(line).expect("valid robot JSON")
 }
 
-fn data<'a>(event: &'a Json) -> &'a Json {
+fn data(event: &Json) -> &Json {
     event.get("data").expect("event data")
 }
 
@@ -102,7 +102,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 fn hex_decode(text: &str) -> Vec<u8> {
     assert!(text.len().is_multiple_of(2), "odd hex length");
     let mut out = Vec::with_capacity(text.len() / 2);
-    for pair in text.as_bytes().chunks_exact(2) {
+    for pair in text.as_bytes().as_chunks::<2>().0 {
         let s = std::str::from_utf8(pair).expect("utf8 hex");
         out.push(u8::from_str_radix(s, 16).expect("valid hex byte"));
     }

@@ -1563,32 +1563,42 @@ fn close_stages_shared_acquisition_schedules_in_separate_drafts() {
     let charges = rows(data(&checklist), "charges");
     assert_eq!(charges.len(), 2);
     let at = integer(data(&checklist), "known_at").to_string();
-    let stage = |draft: &str, schedule: &str, binding: &str, status| {
-        call(
-            &f.book,
-            "stage selected schedule",
-            &[
-                "close",
-                "stage-assets",
-                "--period",
-                FIRST,
-                "--draft",
-                draft,
-                "--as-known-at",
-                &at,
-                "--key",
-                draft,
-                "--schedule-entry",
-                schedule,
-                "--evidence",
-                binding,
-            ],
-            status,
-        )
+    let stage = |draft: &str, schedule: &str, binding: Option<&str>, status| {
+        let mut args = vec![
+            "close",
+            "stage-assets",
+            "--period",
+            FIRST,
+            "--draft",
+            draft,
+            "--as-known-at",
+            &at,
+            "--key",
+            draft,
+            "--schedule-entry",
+            schedule,
+        ];
+        if let Some(binding) = binding {
+            args.extend(["--evidence", binding]);
+        }
+        call(&f.book, "stage selected schedule", &args, status)
     };
     let before = head(&f.book);
-    let absent = stage("press", "00000000000000000000000000000000", "", 2);
-    assert!(absent.render().contains("has no due charge at that prefix"));
+    let missing_schedule = "00000000000000000000000000000000";
+    let absent = stage("press", missing_schedule, None, 2);
+    assert!(
+        text(data(&absent), "message").contains("has no due charge at that prefix"),
+        "{}",
+        absent.render()
+    );
+    assert_eq!(head(&f.book), before);
+    let malformed = stage("press", missing_schedule, Some(""), 2);
+    assert!(
+        text(data(&malformed), "message").contains("--evidence must bind <schedule-entry>=D:<oid>"),
+        "{}",
+        malformed.render()
+    );
+    assert_eq!(head(&f.book), before);
     let unused = call(
         &f.book,
         "refuse the staging selector on the discovery command",
@@ -1613,11 +1623,11 @@ fn close_stages_shared_acquisition_schedules_in_separate_drafts() {
         assert_eq!(text(charge, "amount"), amount);
         let selection = text(charge, "schedule_entry");
         let evidence = format!("{selection}={}", f.evidence);
-        let planned = stage(name, selection, &evidence, 0);
+        let planned = stage(name, selection, Some(&evidence), 0);
         assert_eq!(text(&planned, "event"), "draft_planned");
         expected.push(text(data(&planned), "entry").to_owned());
         let staged_at = head(&f.book);
-        let retry = stage(name, selection, &evidence, 0);
+        let retry = stage(name, selection, Some(&evidence), 0);
         assert_eq!(
             text(data(&retry), "entry"),
             expected.last().unwrap().as_str()

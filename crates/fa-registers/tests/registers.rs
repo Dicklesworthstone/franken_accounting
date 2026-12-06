@@ -898,6 +898,84 @@ fn prefix_verification_refuses_rewritten_or_retired_journal_entries() {
     }
 }
 
+#[test]
+fn prefix_verification_checks_large_entry_fragments_without_counting_them_as_entries() {
+    use fa_registers::functional_maintainer;
+
+    let mut h = harness();
+    let ctx = h.ctx();
+    let legs: Vec<_> = (0..64).flat_map(|_| h.expense_legs(1)).collect();
+    let initial_lag = verify_period(&h.db, &h.book, &h.march).unwrap().lag_entries;
+    let posted = h.commit(h.proposal(legs.clone(), b"checked-large-entry", EntryClass::ORIGINAL));
+    let fragment = h
+        .db
+        .vertices()
+        .unwrap()
+        .into_iter()
+        .find(|row| {
+            row.labels.contains(&label::ENTRY_FRAGMENT) && row.created_at == posted.recorded_at()
+        })
+        .expect("the posting has immutable payload fragments");
+    let native = verify_period(&h.db, &h.book, &h.march).unwrap();
+    let functional =
+        functional_maintainer::verify(&h.db, &ctx.query(), &h.book, &h.march, None).unwrap();
+    assert_eq!(native.lag_entries, initial_lag + 1);
+    assert_eq!(functional.lag_entries, native.lag_entries);
+
+    h.materialize_march();
+    h.runtime
+        .block_on(functional_maintainer::advance(
+            &mut h.db, &ctx, &h.book, &h.march,
+        ))
+        .unwrap();
+    h.commit(h.proposal(legs, b"unread-large-entry", EntryClass::ORIGINAL));
+    let clean = h.db.frontier().unwrap();
+    let native = verify_period(&h.db, &h.book, &h.march).unwrap();
+    let functional =
+        functional_maintainer::verify(&h.db, &ctx.query(), &h.book, &h.march, Some(clean)).unwrap();
+    assert!(native.is_green() && native.stale, "{native:?}");
+    assert!(
+        functional.drift.is_empty() && functional.stale,
+        "{functional:?}"
+    );
+    assert_eq!(native.lag_entries, 1);
+    assert_eq!(functional.lag_entries, 1);
+
+    let mut tamper = WriteBatch::new(relation::IN_BOOK);
+    tamper.set_vertex_property(
+        fragment.vid,
+        property::FA_PAYLOAD,
+        Some(scalar_bytes(vec![0xff])),
+    );
+    h.write_derived(tamper);
+    let native = verify_period_with_context(&h.db, &ctx.query(), &h.book, &h.march).unwrap();
+    let functional =
+        functional_maintainer::verify(&h.db, &ctx.query(), &h.book, &h.march, None).unwrap();
+    assert_eq!(native.cache_status, CacheStatus::Corrupt, "{native:?}");
+    assert_eq!(native.verified_through, None);
+    let expected = format!(
+        "journal entry fragment {:032x} changed or disappeared",
+        fragment.vid.0
+    );
+    assert!(
+        native
+            .projection_errors
+            .iter()
+            .any(|f| f.contains(&expected)),
+        "{native:?}"
+    );
+    assert!(
+        functional.drift.iter().any(|f| f.contains(&expected)),
+        "{functional:?}"
+    );
+    assert_eq!(native.lag_entries, 1);
+    assert_eq!(functional.lag_entries, 1);
+    let earlier =
+        functional_maintainer::verify(&h.db, &ctx.query(), &h.book, &h.march, Some(clean)).unwrap();
+    assert!(earlier.drift.is_empty() && earlier.stale, "{earlier:?}");
+    assert_eq!(earlier.lag_entries, 1);
+}
+
 /// fa-0hs4.5: a period that holds entries but was never materialized has no
 /// cache to disagree with the journal. It is uninitialized lag, green and
 /// stale, on both verification paths, never corruption. Materialized cells

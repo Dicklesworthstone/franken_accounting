@@ -19416,6 +19416,8 @@ fn gl_known_at(args: &Args, book: &Book, out: &Out) -> Result<Option<CommitSeq>,
     if let (Some(sequence), Some(_)) = (known_at, requested_utc_ns)
         && (args.switch("--certify") || args.flag("--certificate-out").is_some())
     {
+        // The format refusal can leave the opener before its usual stamp.
+        out.at_prefix(book, sequence);
         return Err(usage(
             "GL certificates bind a recorded sequence; instant-resolution evidence is not part of this certificate format",
             format!(

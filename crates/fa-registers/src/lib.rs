@@ -1538,8 +1538,8 @@ pub struct ProjectionReadWork {
 /// (fa-rbs3). A `&Database` cannot change, so every answer is the one a
 /// fresh read gives: a journal prefix is read and decoded once, and every
 /// requested period folded from it ([`folds_at`]); the current vertices and
-/// the edges' period memberships are scanned once, and a prefix's Entry rows
-/// once while it is in use.
+/// the edges' period memberships are scanned once, and a prefix's Entry
+/// storage rows once while it is in use.
 pub(crate) struct Reads<'a, V: asupersync::fs::Vfs + Clone> {
     pub(crate) db: &'a Database<V>,
     pub(crate) book: &'a BookContext,
@@ -1547,7 +1547,7 @@ pub(crate) struct Reads<'a, V: asupersync::fs::Vfs + Clone> {
     folds: BTreeMap<CommitSeq, PeriodFolds>,
     vertices: Option<RegisterRows>,
     memberships: Option<Memberships>,
-    entry_rows: BTreeMap<CommitSeq, BTreeMap<VId, VertexRow>>,
+    entry_rows: BTreeMap<CommitSeq, JournalInventory>,
     projection_work: ProjectionReadWork,
 }
 
@@ -1624,30 +1624,105 @@ impl<'a, V: asupersync::fs::Vfs + Clone> Reads<'a, V> {
         }
     }
 
-    /// Read the Entry rows at `seq` unless they are held. Rows are the
-    /// book's size, so at most the head's and one other prefix's are held:
-    /// a book's periods usually share one basis.
-    fn load_entry_rows(&mut self, seq: CommitSeq, head: CommitSeq) -> Result<(), RegisterError> {
+    /// Retain the Entry roots and fragments at the head and at most one
+    /// other prefix. A book's periods usually share a basis.
+    fn load_entry_rows(
+        &mut self,
+        cx: Option<&QueryCx>,
+        seq: CommitSeq,
+        head: CommitSeq,
+    ) -> Result<(), RegisterError> {
         if self.entry_rows.contains_key(&seq) {
             return Ok(());
         }
         if seq != head {
             self.entry_rows.retain(|at, _| *at == head);
         }
-        let rows = fa_journal::op_witness::vertices_at(self.db, seq)?
-            .into_iter()
-            .filter(|row| row.labels.contains(&label::ENTRY))
-            .map(|row| (row.vid, row))
-            .collect();
+        let rows = journal_inventory(self.db, cx, seq)?;
         self.entry_rows.insert(seq, rows);
         Ok(())
     }
 
-    fn entry_rows(&self, seq: CommitSeq) -> Result<&BTreeMap<VId, VertexRow>, RegisterError> {
+    fn entry_rows(&self, seq: CommitSeq) -> Result<&JournalInventory, RegisterError> {
         self.entry_rows.get(&seq).ok_or_else(|| {
             KernelError::Corrupt("a prefix's entry rows were not read".into()).into()
         })
     }
+}
+
+/// Entry roots account for lag. Their immutable backing fragments participate
+/// in the same integrity check.
+struct JournalInventory {
+    rows: BTreeMap<VId, VertexRow>,
+    entry_count: usize,
+}
+
+fn journal_inventory<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    cx: Option<&QueryCx>,
+    at: CommitSeq,
+) -> Result<JournalInventory, RegisterError> {
+    let mut rows = BTreeMap::new();
+    let mut entry_count = 0usize;
+    for row in fa_journal::op_witness::vertices_at(db, at)? {
+        report_checkpoint(cx)?;
+        let is_entry = row.labels.contains(&label::ENTRY);
+        if is_entry {
+            entry_count = entry_count.checked_add(1).ok_or(RegisterError::Overflow)?;
+        }
+        if is_entry || row.labels.contains(&label::ENTRY_FRAGMENT) {
+            rows.insert(row.vid, row);
+        }
+    }
+    Ok(JournalInventory { rows, entry_count })
+}
+
+fn compare_journal_inventories(
+    cx: Option<&QueryCx>,
+    before: &JournalInventory,
+    current: &JournalInventory,
+    basis: CommitSeq,
+) -> Result<(usize, Vec<String>), RegisterError> {
+    let mut findings = Vec::new();
+    let mut lag = 0usize;
+    for (vid, row) in &before.rows {
+        report_checkpoint(cx)?;
+        if current.rows.get(vid).is_none_or(|now| {
+            now.created_at != row.created_at || now.labels != row.labels || now.props != row.props
+        }) {
+            let kind = if row.labels.contains(&label::ENTRY_FRAGMENT) {
+                "entry fragment"
+            } else {
+                "entry"
+            };
+            findings.push(format!(
+                "journal {kind} {:032x} changed or disappeared after the checked prefix",
+                vid.0
+            ));
+        }
+    }
+    for row in current.rows.values() {
+        report_checkpoint(cx)?;
+        // A changed version of an existing identity is drift. Only a new
+        // Entry identity increases lag.
+        if before.rows.contains_key(&row.vid) {
+            continue;
+        }
+        if row.created_at <= basis {
+            let kind = if row.labels.contains(&label::ENTRY_FRAGMENT) {
+                "entry fragment"
+            } else {
+                "entry"
+            };
+            findings.push(format!(
+                "journal {kind} {:032x} appeared with a creation sequence inside the checked prefix",
+                row.vid.0
+            ));
+        } else if row.labels.contains(&label::ENTRY) {
+            lag = lag.checked_add(1).ok_or(RegisterError::Overflow)?;
+        }
+    }
+    Ok((lag, findings))
 }
 
 fn verify_period_in<V: asupersync::fs::Vfs + Clone>(
@@ -1680,8 +1755,8 @@ fn verify_period_in<V: asupersync::fs::Vfs + Clone>(
         result.drift.clear();
         result.pending_drift.clear();
         result.cells_checked = 0;
-        reads.load_entry_rows(head, head)?;
-        result.lag_entries = reads.entry_rows(head)?.len();
+        reads.load_entry_rows(cx, head, head)?;
+        result.lag_entries = reads.entry_rows(head)?.entry_count;
     } else {
         let folded_legs: u64 = fold
             .cells
@@ -1695,37 +1770,13 @@ fn verify_period_in<V: asupersync::fs::Vfs + Clone>(
         );
     }
     if basis < head {
-        reads.load_entry_rows(basis, head)?;
-        reads.load_entry_rows(head, head)?;
+        reads.load_entry_rows(cx, basis, head)?;
+        reads.load_entry_rows(cx, head, head)?;
         let before = reads.entry_rows(basis)?;
         let current = reads.entry_rows(head)?;
-        // Freshness is not head-minus-basis: register publications and other
-        // non-entry commits do not create work. Never hide a rewrite or
-        // retirement of the authoritative prefix behind a historical check.
-        result.lag_entries = current
-            .values()
-            .filter(|row| row.created_at > basis)
-            .count();
-        for (vid, row) in before {
-            if current.get(vid).is_none_or(|now| {
-                now.created_at != row.created_at
-                    || prop(now, property::FA_PAYLOAD) != prop(row, property::FA_PAYLOAD)
-                    || prop(now, property::FA_DIGEST) != prop(row, property::FA_DIGEST)
-            }) {
-                result.projection_errors.push(format!(
-                    "journal entry {:032x} changed or disappeared after the checked prefix",
-                    vid.0
-                ));
-            }
-        }
-        for row in current.values() {
-            if row.created_at <= basis && !before.contains_key(&row.vid) {
-                result.projection_errors.push(format!(
-                    "journal entry {:032x} appeared with a creation sequence inside the checked prefix",
-                    row.vid.0
-                ));
-            }
-        }
+        let (lag, findings) = compare_journal_inventories(cx, before, current, basis)?;
+        result.lag_entries = lag;
+        result.projection_errors.extend(findings);
     }
     result.stale = result.lag_entries != 0;
     result.cache_status = if uninitialized {

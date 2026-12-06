@@ -246,7 +246,7 @@ fn redated_retry_is_refused_by_redated_intent_before_dispatch() {
 /// produce `FAIL parity <id>: cli=... mcp=...`.
 #[test]
 fn divergent_projection_fails_parity() {
-    fn perturb_mcp(id: &str, proj: &mut Vec<(String, String)>) {
+    fn perturb_mcp(id: &str, proj: &mut [(String, String)]) {
         if id == "_selftest-D-01" {
             for (k, v) in proj.iter_mut() {
                 if k == "statistic" {

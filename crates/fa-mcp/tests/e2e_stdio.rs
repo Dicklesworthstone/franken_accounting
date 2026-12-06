@@ -564,7 +564,8 @@ fn financial_statements_and_retained_replay_use_the_same_agent_bound_surface() {
     );
     assert!(error, "{output}");
     assert_eq!(structured_error(&output)["exit"], json!(2), "{output}");
-    // Statement lint (fa-qh60) answers through the same tool, with no for.
+    // Lint admits the chart prefix before its access receipt advances HEAD.
+    let lint_at = head(&b);
     let (error, output, _) = call_tool(
         &mut mcp,
         "fa_read_statement",
@@ -578,10 +579,16 @@ fn financial_statements_and_retained_replay_use_the_same_agent_bound_surface() {
             "lint",
             "--definition",
             "us_gaap_small_company_balance_sheet",
+            "--as-known-at",
+            &lint_at.to_string(),
             "--book",
             &b,
             "--json",
         ])
+    );
+    assert_eq!(
+        access_receipts_since(&b, lint_at, "mcp-agent"),
+        ["statement"]
     );
     let (error, output, _) = call_tool(
         &mut mcp,
@@ -4379,6 +4386,11 @@ fn inline_fx_rates_keep_agent_provenance_and_functional_reports_match_the_cli() 
         assert_eq!(repeated[key], uploaded[key], "{key}");
     }
     assert_eq!(repeated["already_recorded"], json!(true));
+    assert_eq!(
+        cli_data(&["book", "info", "--book", &b, "--json"]),
+        before,
+        "repeating the exact upload leaves the book at its original frontier"
+    );
 
     let expected_routes = cli_data(&[
         "fx",
@@ -4510,19 +4522,38 @@ fn inline_fx_rates_keep_agent_provenance_and_functional_reports_match_the_cli() 
             .contains("host filesystem path")
     );
 
-    let (error, unconfirmed, _) = call_tool(
+    let denial_frontier = head(&b);
+    let (error, trunk_refusal, _) = call_tool(
         &mut mcp,
         "fa_fx_revalue",
         json!({"review": reviewed["bytes"], "digest": reviewed["review_digest"]}),
     );
     assert!(
         error,
-        "a portable review does not confirm an MCP commit: {unconfirmed}"
+        "an Agent review cannot authorize a trunk posting: {trunk_refusal}"
     );
     assert_eq!(
-        structured_error(&unconfirmed)["refusal_id"],
-        json!("FA-REF-007")
+        structured_error(&trunk_refusal)["refusal_id"],
+        json!("FA-REF-013")
     );
+    let (exit, unconfirmed) = cli(&[
+        "fx",
+        "revalue",
+        "--review",
+        reviewed["bytes"].as_str().unwrap(),
+        "--digest",
+        reviewed["review_digest"].as_str().unwrap(),
+        "--as",
+        "fx-agent-uploader",
+        "--book",
+        &b,
+        "--json",
+    ]);
+    assert_eq!(exit, 7, "{unconfirmed}");
+    let unconfirmed: JsonValue = fastmcp_rust::serde_json::from_str(&unconfirmed).unwrap();
+    assert_eq!(unconfirmed["event"], json!("error"));
+    assert_eq!(unconfirmed["data"]["refusal_id"], json!("FA-REF-007"));
+    assert_eq!(head(&b), denial_frontier);
 
     // fa-7dw: the bound read commits its access receipt before it observes,
     // so the owner's CLI asks the same question at the frontier it left.
@@ -4582,11 +4613,6 @@ fn inline_fx_rates_keep_agent_provenance_and_functional_reports_match_the_cli() 
     assert_eq!(before_invoice["totals"]["debits"], json!("0.00 USD"));
     assert_eq!(before_invoice["entries"], json!(0));
     assert_eq!(mcp.finish(), 0);
-    assert_eq!(
-        cli_data(&["book", "info", "--book", &b, "--json"]),
-        before,
-        "exact retry, route reads, revaluation review and functional reads must not publish"
-    );
     assert_eq!(
         access_receipts_since(&b, before_seq, "fx-agent-uploader"),
         ["fx routes", "fx revalue", "tb", "tb", "tb"],
