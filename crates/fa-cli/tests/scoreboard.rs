@@ -1162,10 +1162,7 @@ fn setup_fixture_book(dir: &Path) -> BTreeMap<String, String> {
             .and_then(Json::as_str)
             .is_some_and(|id| !id.is_empty())
     );
-    let chart_seq = match chart.get("recorded_at") {
-        Some(Json::Int(seq)) if *seq > 0 => *seq,
-        other => panic!("chart installation lacks its journal coordinate: {other:?}"),
-    };
+    let chart_seq = chart.get("recorded_at");
     run_ok(&["period", "create", "--fiscal-year", "2025"]);
     let calendar = run_ok(&["period", "create", "--fiscal-year", "2026"]);
     assert_eq!(
@@ -1173,7 +1170,12 @@ fn setup_fixture_book(dir: &Path) -> BTreeMap<String, String> {
         Some("periods_created")
     );
     let calendar = calendar.get("data").expect("calendar installation receipt");
-    assert!(matches!(calendar.get("recorded_at"), Some(Json::Int(seq)) if *seq > chart_seq));
+    let calendar_seq = calendar.get("recorded_at");
+    assert!(
+        matches!((chart_seq, calendar_seq),
+            (Some(Json::Int(chart)), Some(Json::Int(calendar))) if *chart > 0 && calendar > chart),
+        "chart and calendar installs must have increasing journal coordinates, got {chart_seq:?} and {calendar_seq:?}"
+    );
     assert!(
         calendar
             .get("periods")

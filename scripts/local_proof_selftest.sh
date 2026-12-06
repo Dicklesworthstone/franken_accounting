@@ -13,11 +13,12 @@ source_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 run_id="$$-${RANDOM:-0}"
 base="${TMPDIR:-/tmp}/fa-local-proof-selftest-$run_id"
 fixture="$base/repository"
-mkdir -p "$fixture/scripts/lib"
+mkdir -p "$fixture/scripts/lib" "$fixture/registries"
 cp "$source_root/scripts/local_proof.sh" "$fixture/scripts/local_proof.sh"
 cp "$source_root/scripts/local_proof_verify.sh" "$fixture/scripts/local_proof_verify.sh"
 cp "$source_root/scripts/close_bead.sh" "$fixture/scripts/close_bead.sh"
 cp "$source_root/scripts/lib/gate_verdict.sh" "$fixture/scripts/lib/gate_verdict.sh"
+cp "$source_root/registries/scoreboard.toml" "$fixture/registries/scoreboard.toml"
 
 cat > "$fixture/scripts/check.sh" <<'CHECK'
 #!/usr/bin/env bash
@@ -44,13 +45,47 @@ cat >> "$fixture/scripts/check.sh" <<'CHECK'
 emit_step() {
   local step="$1" status="$2"
   printf 'fixture gate %s %s\n' "$step" "$status" >"$LOG_DIR/$step.log"
-  if [ "${FAKE_PROOF_MODE:-}" = compile-controls ] || [ "${FAKE_PROOF_MODE:-}" = compile-red-controls ]; then
+  if [[ "${FAKE_PROOF_MODE:-}" = compile-controls || "${FAKE_PROOF_MODE:-}" = compile-red-controls || "${FAKE_PROOF_MODE:-}" = genesis-controls ]]; then
     case "$step" in
       check) printf '    Finished dev profile\n' >>"$LOG_DIR/$step.log" ;;
       test-list|test)
-        python3 -B - "$step" "${FAKE_PROOF_INVENTORY_SIZE:-2}" "$FAKE_PROOF_MODE" >>"$LOG_DIR/$step.log" <<'PY'
+        python3 -B - "$step" "${FAKE_PROOF_INVENTORY_SIZE:-2}" "$FAKE_PROOF_MODE" "${FAKE_GENESIS_CASE:-complete}" >>"$LOG_DIR/$step.log" <<'PY'
 import sys
 step, count, mode = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+if mode == 'genesis-controls':
+    # Synthetic transcripts exercise the verifier, never the accounting predicates.
+    case = sys.argv[4]
+    lab = 'book::tests::every_barrier_crashed_at_every_commit_point_recovers_as_fa_art_lab_02'
+    cli = [f'genesis::genesis_observed_gen_{n:02}' for n in range(1, 12) if n != 6]
+    if case == 'wrong-producer':
+        cli.append(lab)
+    if case == 'duplicate-refusal':
+        cli.append('genesis::genesis_observed_gen_09')
+    groups = [('tests/scoreboard.rs', 'scoreboard', cli)]
+    if case not in {'missing-lab', 'wrong-producer'}:
+        groups.append(('unittests src/lib.rs', 'fa', [lab]))
+    for target, binary, names in groups:
+        if step == 'test-list':
+            for name in names:
+                print(f'{name}: test')
+            continue
+        print(f'     Running {target} (/fixture/debug/deps/{binary}-hash)')
+        failed = ignored = 0
+        for name in names:
+            outcome = 'ok'
+            if case in {'failed-refusal', 'interrupted-refusal'} and name.endswith('_09'):
+                outcome = 'FAILED'
+                failed += 1
+            if case == 'ignored-refusal' and name.endswith('_10'):
+                outcome = 'ignored'
+                ignored += 1
+            print(f'test {name} ... {outcome}')
+        if failed and case == 'interrupted-refusal':
+            print('---- genesis::genesis_observed_gen_09 stdout ----')
+            print('Error: "UNRUN could not launch the refusal probe"')
+        verdict = 'FAILED' if failed else 'ok'
+        print(f'test result: {verdict}. {len(names) - failed - ignored} passed; {failed} failed; {ignored} ignored')
+    sys.exit(0)
 assert count >= 2
 names = ['sample::one', 'sample::two'] + [
     f'inventory::ledger_report_case_{i:05d}' for i in range(count - 2)
@@ -81,12 +116,12 @@ PY
 }
 
 case "${FAKE_PROOF_MODE:-pass}" in
-  compile-controls|compile-red-controls)
+  compile-controls|compile-red-controls|genesis-controls)
     for step in check test-list; do
       emit_step "$step" PASS
       printf 'PASS %s\n' "$step"
     done
-    if [ "$FAKE_PROOF_MODE" = compile-red-controls ]; then
+    if [[ "$FAKE_PROOF_MODE" = compile-red-controls || "${FAKE_GENESIS_CASE:-}" = failed-refusal || "${FAKE_GENESIS_CASE:-}" = interrupted-refusal ]]; then
       emit_step test FAIL
       printf 'FAIL test\nQUALITY GATE RED\n'
       printf 'QUALITY GATE RED\n' >&2
@@ -809,6 +844,52 @@ FAKE_PROOF_MODE=pass bash scripts/local_proof.sh --output "$base/push-note-fail"
 grep -Fq 'could not push refs/notes/fa-verdict to origin' "$base/push-note-fail.stderr" \
   || fail "local_proof.sh did not surface push-note diagnostic ($(cat "$base/push-note-fail.stderr"))"
 printf 'PASS local_proof_selftest::note_write_failure_is_surfaced_not_swallowed\n'
+
+genesis_control() {
+  local control="$1" expected_producer="$2" expected_observer="$3"
+  local proof="$base/genesis-$control" producer_rc=0 observer_rc=0
+  FAKE_PROOF_MODE=genesis-controls FAKE_GENESIS_CASE="$control" bash scripts/local_proof.sh --output "$proof" \
+    >"$base/genesis-$control.producer" 2>&1 || producer_rc=$?
+  [ "$producer_rc" -eq "$expected_producer" ] || fail "Genesis $control producer: $producer_rc"
+  bash scripts/local_proof_verify.sh --genesis HEAD --repository "$fixture" "$proof" \
+    >"$base/genesis-$control.observed" 2>"$base/genesis-$control.verify-stderr" || observer_rc=$?
+  [ "$observer_rc" -eq "$expected_observer" ] \
+    || fail "Genesis $control observer: $observer_rc ($(cat "$base/genesis-$control.verify-stderr"))"
+}
+
+genesis_convergence_counts_proven_required_refusals() {
+  genesis_control complete 0 0
+  local observed="$base/genesis-complete.observed"
+  [ "$(grep -Ec '^genesis_criterion=GEN-[0-9]+ PASS ' "$observed")" -eq 9 ] || fail "Genesis affirmative denominator"
+  [ "$(grep -Ec '^genesis_criterion=GEN-(09|10) REFUSED cli ' "$observed")" -eq 2 ] || fail "Genesis required refusal denominator"
+  grep -Fxq 'genesis=PASS' "$observed" || fail "Genesis all eleven failed aggregate"
+}
+
+genesis_convergence_rejects_unproved_or_incorrect_refusals() {
+  genesis_control missing-lab 0 2
+  genesis_control wrong-producer 0 2
+  genesis_control ignored-refusal 0 2
+  genesis_control failed-refusal 7 1
+  genesis_control interrupted-refusal 7 2
+  genesis_control duplicate-refusal 0 1
+  grep -q '^genesis_criterion=GEN-06 UNRUN lab-campaign ' "$base/genesis-missing-lab.observed" || fail "missing lab satisfied Genesis"
+  grep -q '^genesis_criterion=GEN-06 UNRUN lab-campaign ' "$base/genesis-wrong-producer.observed" || fail "wrong producer satisfied the lab"
+  grep -q '^genesis_criterion=GEN-10 UNRUN cli ' "$base/genesis-ignored-refusal.observed" || fail "ignored refusal satisfied Genesis"
+  grep -q '^genesis_criterion=GEN-09 FAIL cli ' "$base/genesis-failed-refusal.observed" || fail "incorrect refusal lost its FAIL"
+  grep -q '^genesis_criterion=GEN-09 UNRUN cli ' "$base/genesis-interrupted-refusal.observed" || fail "interrupted refusal lost its UNRUN"
+  grep -q '^genesis_criterion=GEN-09 FAIL cli ' "$base/genesis-duplicate-refusal.observed" || fail "duplicated refusal satisfied Genesis"
+  if bash scripts/local_proof_verify.sh --genesis "$commit_a" --repository "$fixture" "$base/genesis-complete" \
+    >"$base/genesis-stale.observed" 2>"$base/genesis-stale.verify-stderr"; then
+    fail "a proof for another candidate satisfied Genesis"
+  fi
+  grep -q 'Genesis proof tree differs from the requested candidate' "$base/genesis-stale.verify-stderr" \
+    || fail "stale Genesis proof did not reach the tree check"
+}
+
+genesis_convergence_counts_proven_required_refusals
+printf 'PASS genesis_convergence_counts_proven_required_refusals\n'
+genesis_convergence_rejects_unproved_or_incorrect_refusals
+printf 'PASS genesis_convergence_rejects_unproved_or_incorrect_refusals\n'
 
 printf 'PASS local-proof v3 semantic controls (verified partial reuse, retained provenance, legacy verification, git notes, bead-close attribution, and refusal of unproved per-crate verdicts)\n'
 printf 'fixture=%s\n' "$fixture"

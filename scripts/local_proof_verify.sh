@@ -9,7 +9,7 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: bash scripts/local_proof_verify.sh [--repository DIR] [--for-resume|--for-close] [PROOF_DIR]
+Usage: bash scripts/local_proof_verify.sh [--repository DIR] [--for-resume|--for-close|--genesis REV] [PROOF_DIR]
        bash scripts/local_proof_verify.sh [--repository DIR] [--for-close] --note COMMIT_OR_REF [PROOF_DIR]
 
 Options:
@@ -21,6 +21,9 @@ Options:
   --for-close       Require a retained v3 full canonical gate and executed tests.
   --for-resume      Require v3, a stable tree matching DIR's current tree,
                     identical check script/toolchain, and zero FAIL records.
+  --genesis REV     Report the observed Genesis criteria in a stable v3 proof
+                    for REV's tree in --repository. Exit 0 only when all eleven
+                    are satisfied, 1 on failure and 2 on incomplete evidence.
   -h, --help        Show this help.
 
 Verification never reruns check.sh. It proves strict format, checksums,
@@ -38,6 +41,8 @@ proof_arg=""
 note_arg=""
 for_resume=0
 for_close=0
+for_genesis=0
+genesis_revision=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --repository)
@@ -52,6 +57,12 @@ while [ "$#" -gt 0 ]; do
       ;;
     --for-resume) for_resume=1; shift ;;
     --for-close) for_close=1; shift ;;
+    --genesis)
+      [ "$#" -ge 2 ] || fail "--genesis requires a candidate revision"
+      for_genesis=1
+      genesis_revision="$2"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -65,7 +76,11 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 [ -n "$proof_arg" ] || [ -n "$note_arg" ] || { usage >&2; exit 2; }
-[ "$for_resume" -eq 0 ] || [ "$for_close" -eq 0 ] || fail "choose --for-resume or --for-close"
+[ "$((for_resume + for_close + for_genesis))" -le 1 ] || fail "choose one specialized verification mode"
+if [ "$for_genesis" -eq 1 ]; then
+  [ -n "$repository" ] && [ -d "$proof_arg" ] && [ -z "$note_arg" ] \
+    || fail "--genesis requires --repository and a retained proof directory"
+fi
 
 if [ -n "$repository" ]; then
   [ -d "$repository" ] || fail "not a repository directory: $repository"
@@ -302,6 +317,9 @@ if [ "$for_resume" -eq 1 ]; then
   [ "$format_version" = 3 ] || fail "resume requires v3 retained step evidence; legacy proof verification is unchanged"
   [ -n "$repository" ] || fail "--for-resume requires --repository"
 fi
+if [ "$for_genesis" -eq 1 ]; then
+  [ "$format_version" = 3 ] || fail "Genesis requires retained v3 step evidence"
+fi
 keys_v1=(authority check_exit commit finished_utc format_version ref repository started_utc tree_stable verdict)
 keys_v2=(authority check_exit check_script_blob check_script_path commit finished_utc format_version ref repository started_utc tree tree_stable verdict)
 actual_keys="$(awk -F= 'NF >= 2 && length($1) > 0 { print $1; next } { exit 2 }' \
@@ -459,10 +477,15 @@ case "$verdict" in
 esac
 
 proof_scope="historical"
+if [ "$for_genesis" -eq 1 ]; then
+  candidate_tree="$(git -C "$repository" rev-parse --verify --end-of-options "${genesis_revision}^{tree}")" \
+    || fail "cannot resolve the Genesis candidate tree"
+  [ "$candidate_tree" = "$tree" ] || fail "Genesis proof tree differs from the requested candidate"
+fi
 if [ "$format_version" = 3 ]; then
   command -v python3 >/dev/null 2>&1 || fail "v3 step verification requires python3"
   step_validation="$(python3 -B - "$proof" "$tree" "$script_blob" "$verdict" "$for_resume" \
-      "$repository" "$commit" "$for_close" <<'PY'
+      "$repository" "$commit" "$for_close" "$for_genesis" <<'PY'
 import collections
 import datetime
 import hashlib
@@ -473,7 +496,7 @@ import subprocess
 import sys
 
 root = pathlib.Path(sys.argv[1])
-tree, script_blob, verdict, for_resume, repository, commit, for_close = sys.argv[2:]
+tree, script_blob, verdict, for_resume, repository, commit, for_close, for_genesis = sys.argv[2:]
 
 def require(condition, message):
     if not condition:
@@ -496,6 +519,65 @@ def records_at(directory):
                 and name not in (".", "..") for name in names), "invalid step name")
     require(len(set(names)) == len(names), "duplicate step record")
     return {record["step"]: record for record in records}
+
+def genesis_results(criterion_rows, test_status, test_log):
+    # A test name alone is insufficient. The native libtest target identifies
+    # which producer executed it, including the stronger lab campaign.
+    runs = collections.defaultdict(list)
+    interruptions = set()
+    target = None
+    failure = None
+    for line in test_log.splitlines() if test_status in {"PASS", "FAIL"} else ():
+        if line.lstrip().startswith(("Running ", "Doc-tests ")):
+            match = re.fullmatch(r"\s*Running (.+) \((.+)\)", line)
+            target = None
+            failure = None
+            if match:
+                source, executable = match.groups()
+                binary = pathlib.PurePath(executable).name
+                if source == "tests/scoreboard.rs" and binary.startswith("scoreboard-"):
+                    target = "cli"
+                if source == "unittests src/lib.rs" and binary.startswith("fa-"):
+                    target = "lab-campaign"
+        if target:
+            result = re.fullmatch(r"test (\S+) \.\.\. (ok|FAILED|ignored(?:, .*)?)", line)
+            if result:
+                runs[target, result[1]].append(result[2])
+            section = re.fullmatch(r"---- (\S+) stdout ----", line)
+            if section:
+                failure = (target, section[1])
+            elif failure and line.startswith('Error: "UNRUN '):
+                interruptions.add(failure)
+
+    ids = [f"GEN-{number:02}" for number in range(1, 12)]
+    rows = {row["id"]: row for row in criterion_rows}
+    require(len(rows) == len(criterion_rows) and set(rows) == set(ids), "Genesis criterion inventory changed")
+    for identifier in ids:
+        row = rows[identifier]
+        lab = identifier == "GEN-06"
+        evidence = "lab-campaign" if lab else "cli"
+        name = ("book::tests::every_barrier_crashed_at_every_commit_point_recovers_as_fa_art_lab_02"
+                if lab else "genesis::genesis_observed_" + identifier.lower().replace("-", "_"))
+        refusal = {"GEN-09": (3, "FA-REF-001"), "GEN-10": (7, "FA-REF-010")}.get(identifier)
+        expected = "refused" if refusal else "works"
+        conforms = (row.get("evidence_class") == row.get("probe_kind") == evidence
+                    and row.get("expected") == expected
+                    and row.get("artifact") == ("FA-ART-LAB-02" if lab else None))
+        if refusal:
+            conforms &= (row.get("expected_exit"), row.get("refusal_id")) == refusal and row.get("expected_event") == "error"
+        else:
+            conforms &= row.get("expected_exit") == 0
+        witness = (evidence, name)
+        outcomes = runs[witness]
+        status = "UNRUN"
+        if row.get("expected") == "absent":
+            status = "ABSENT"
+        elif conforms:
+            if len(outcomes) > 1 or (outcomes == ["FAILED"] and witness not in interruptions):
+                status = "FAIL"
+            elif test_status == "PASS" and outcomes == ["ok"]:
+                status = "REFUSED" if refusal else "PASS"
+        yield identifier, status, evidence, name
 
 try:
     records = records_at(root)
@@ -541,6 +623,7 @@ try:
     offered_sources = [line.removeprefix("resume_source=") for line in tools if line.startswith("resume_source=")]
     require(len(offered_sources) <= 1 and all(re.fullmatch(r"[0-9a-f]{64}", value) for value in offered_sources), "invalid resume source identity")
     source_ids = set(offered_sources)
+    genesis_test_log = ""
     required_keys = {"step", "status", "tree_hash", "toolchain", "worker", "started", "finished", "duration_secs", "log_digest"}
     for name, record in records.items():
         require(set(record) in (required_keys, required_keys | {"reused_from"}), f"{name}: unexpected record fields")
@@ -560,7 +643,10 @@ try:
         else:
             require(isinstance(record["log_digest"], str) and re.fullmatch(r"[0-9a-f]{64}", record["log_digest"]), f"{name}: invalid log digest")
             require(log.is_file(), f"{name}: missing step log")
-            require(hashlib.sha256(log.read_bytes()).hexdigest() == record["log_digest"], f"{name}: step log digest mismatch")
+            log_bytes = log.read_bytes()
+            require(hashlib.sha256(log_bytes).hexdigest() == record["log_digest"], f"{name}: step log digest mismatch")
+            if for_genesis == "1" and name == "test":
+                genesis_test_log = log_bytes.decode("utf-8", errors="replace")
         if for_resume == "1" and log.is_file():
             require(not re.search(r"RCH_SCOPED_COMPLETION_UNCONFIRMED|completion unconfirmed", log.read_text(encoding="utf-8", errors="replace")), f"{name}: uncertain completion requires reconciliation before resume")
         if record["status"] == "PASS" and name in {"check", "clippy", "test-list", "test", "robot-schema", "registry-check", "fuzz-smoke", "bench-smoke", "reachability"}:
@@ -603,7 +689,20 @@ try:
     print("scope=" + ("full" if full_scope else "partial"))
     for source_id in sorted(source_ids):
         print("source=" + source_id)
-except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+    if for_genesis == "1":
+        import tomllib
+
+        require(manifest["tree_stable"] == "true", "Genesis requires a stable candidate tree")
+        catalog = subprocess.check_output(
+            ["git", "-C", repository, "show", f"{commit}:registries/scoreboard.toml"], text=True)
+        rows = [row for row in tomllib.loads(catalog)["gate_criterion"] if row["gate"] == "Genesis"]
+        results = list(genesis_results(rows, records.get("test", {}).get("status"), genesis_test_log))
+        for identifier, status, evidence, name in results:
+            print(f"genesis_criterion={identifier} {status} {evidence} {name}")
+        states = {row[1] for row in results}
+        aggregate = "FAIL" if "FAIL" in states else "PASS" if states <= {"PASS", "REFUSED"} else "UNRUN"
+        print("genesis=" + aggregate)
+except (OSError, ValueError, KeyError, TypeError, ImportError, subprocess.CalledProcessError) as error:
     print(f"local-proof-verify: {error}", file=sys.stderr)
     sys.exit(1)
 PY
@@ -641,3 +740,12 @@ printf 'check_exit=%s\n' "$check_exit"
 printf 'tree_stable=%s\n' "$stable"
 printf 'verdict=%s\n' "$verdict"
 printf 'scope=%s\n' "$proof_scope"
+if [ "$for_genesis" -eq 1 ]; then
+  printf '%s\n' "$step_validation" | sed -n '/^genesis[_=]/p'
+  case "$(awk -F= '$1 == "genesis" { print $2 }' <<< "$step_validation")" in
+    PASS) exit 0 ;;
+    FAIL) exit 1 ;;
+    UNRUN) exit 2 ;;
+    *) fail "missing Genesis verdict" ;;
+  esac
+fi
