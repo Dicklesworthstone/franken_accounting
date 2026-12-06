@@ -15,7 +15,7 @@ const FIX: &str = "fa batch --scenario <name> --intent <batch.json> --json; the 
 /// history, so parser-only derivations use the same embedded rehearsal
 /// posture as native scenario replay. Preserve the operator's SoD identity;
 /// the original capability still authorizes and is retained with every member.
-fn preparation_capability(
+pub(super) fn preparation_capability(
     capability: &fa_policy::Capability,
 ) -> Result<fa_policy::Capability, Fail> {
     let profile = match capability.profile() {
@@ -32,6 +32,28 @@ fn preparation_capability(
             }
         })
         .map_err(|error| Fail::Internal(format!("scenario preparation capability: {error}")))
+}
+
+/// Source construction uses only the admitted owner's isolated scenario.
+pub(super) fn source_book(
+    book: &mut fa::Book,
+    capability: &fa_policy::Capability,
+    name: &str,
+) -> Result<fa::ScenarioBook, Fail> {
+    if let Some(view) = book.scenario(name)?
+        && view.body.owner != capability.holder()
+    {
+        return Err(Fail::Refusal(fa_journal::policy::refusal(
+            &fa_policy::Denial::NotHolder {
+                holder: view.body.owner,
+                principal: capability.holder(),
+            },
+        )));
+    }
+    // This also supplies the normal unknown-scenario refusal. A discarded
+    // scenario still materializes its immutable history for complete retries;
+    // the batch writer independently refuses any new append to it.
+    Ok(book.materialize_scenario(name)??)
 }
 
 pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args, name: &str, doc: &Json) -> Result<(), Fail> {
@@ -147,20 +169,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args, name: &str, doc: &Json) -> Res
         book.admit_scenario_plan(&capability)??;
         Ok(())
     })?;
-    if let Some(view) = book.scenario(name)?
-        && view.body.owner != capability.holder()
-    {
-        return Err(Fail::Refusal(fa_journal::policy::refusal(
-            &fa_policy::Denial::NotHolder {
-                holder: view.body.owner,
-                principal: capability.holder(),
-            },
-        )));
-    }
-    // This also supplies the normal unknown-scenario refusal. A discarded
-    // scenario still materializes its immutable history for complete retries;
-    // the batch writer independently refuses any new append to it.
-    let mut scenario = book.materialize_scenario(name)??;
+    let mut scenario = source_book(&mut book, &capability, name)?;
     let preparation_capability = preparation_capability(&capability)?;
     let mut earlier = batch_plan::PriorEntries::new();
     let mut intents = Vec::with_capacity(members.len());

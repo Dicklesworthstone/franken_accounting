@@ -549,3 +549,104 @@ fn scenario_batch_refuses_unsupported_sources_and_ambiguous_outer_modes() -> std
     );
     Ok(())
 }
+
+#[test]
+fn single_receipt_uses_the_scenario_invoice_and_retries_after_discard() -> std::io::Result<()> {
+    let (dir, book, evidence) = fixture("scenario-single-receipt")?;
+    let target = entry(&book, "shared-number");
+    let hypothetical = write(
+        &dir,
+        "hypothetical.json",
+        &invoice(&evidence, "shared-number", "50.00"),
+    );
+    let actual = write(
+        &dir,
+        "actual.json",
+        &invoice(&evidence, "shared-number", "500.00"),
+    );
+    ok(
+        &book,
+        &["post", "--scenario", SCENARIO, "--intent", &hypothetical],
+    );
+    ok(&book, &["post", "--intent", &actual]);
+    let path = write(
+        &dir,
+        "single.json",
+        &receipt(&evidence, "receipt", target, "20.00"),
+    );
+    let run = ok(&book, &["scenario", "run", SCENARIO, "--intent", &path]);
+    let receipt_vid = VId(u128::from_str_radix(text(&run, "entry"), 16).unwrap());
+    let mut owner = open(&book);
+    assert!(owner.read_entry(receipt_vid).unwrap().is_none());
+    let actual = owner.read_entry(target).unwrap().unwrap().0;
+    let scratch = owner.materialize_scenario(SCENARIO).unwrap().unwrap();
+    let hypothetical = scratch.book.read_entry(target).unwrap().unwrap().0;
+    assert_ne!(actual.entry_digest, hypothetical.entry_digest);
+    let settled = scratch.book.read_entry(receipt_vid).unwrap().unwrap().0;
+    assert_eq!(
+        settled.proposal.legs[1].settles[0].target,
+        hypothetical.entry_ref(target)
+    );
+    drop(scratch);
+    drop(owner);
+
+    let later = write(
+        &dir,
+        "later.json",
+        &invoice(&evidence, "after-fork", "100.00"),
+    );
+    ok(&book, &["post", "--intent", &later]);
+    let unknown = write(
+        &dir,
+        "unknown.json",
+        &receipt(&evidence, "excluded", entry(&book, "after-fork"), "20.00"),
+    );
+    let before = open(&book).head().unwrap();
+    let (code, out, err) = call(
+        &book,
+        &["post", "--scenario", SCENARIO, "--intent", &unknown],
+    );
+    assert_ne!(code, 0, "{out}\n{err}");
+    assert_eq!(before, open(&book).head().unwrap());
+
+    ok(&book, &["scenario", "discard", SCENARIO]);
+    let before = open(&book).head().unwrap();
+    let retry = ok(&book, &["post", "--scenario", SCENARIO, "--intent", &path]);
+    assert_eq!(retry.get("already_recorded"), Some(&Json::Bool(true)));
+    assert_eq!(retry.get("control_entry"), run.get("control_entry"));
+    assert_eq!(before, open(&book).head().unwrap());
+    Ok(())
+}
+
+#[test]
+fn single_resolution_returns_the_entry_created_from_the_scenario_hold() -> std::io::Result<()> {
+    let (dir, book, evidence) = fixture("scenario-single-resolution")?;
+    let pending = format!(
+        r#"{{"class":"Pending","effective_date":"2026-03-15","idempotency_key":"hold","evidence":["{evidence}"],"legs":[{{"side":"debit","account":"6000","amount":"50.00 USD"}},{{"side":"credit","account":"1000","amount":"50.00 USD"}}]}}"#,
+    );
+    let pending = write(&dir, "hold.json", &pending);
+    let hold = ok(
+        &book,
+        &["post", "--scenario", SCENARIO, "--intent", &pending],
+    );
+    let target = text(&hold, "entry");
+    let resolution = format!(
+        r#"{{"class":"Resolution","effective_date":"2026-03-16","idempotency_key":"release","resolves":"{target}","disposition":"posts","amount":"20.00 USD","evidence":["{evidence}"]}}"#,
+    );
+    let resolution = write(&dir, "resolution.json", &resolution);
+    let args = ["post", "--scenario", SCENARIO, "--intent", &resolution];
+    let posted = ok(&book, &args);
+    let expected = fa_journal::rows::resolution_vid(VId(u128::from_str_radix(target, 16).unwrap()));
+    assert_eq!(text(&posted, "entry"), format!("{:032x}", expected.0));
+    let mut owner = open(&book);
+    assert!(owner.read_entry(expected).unwrap().is_none());
+    let scratch = owner.materialize_scenario(SCENARIO).unwrap().unwrap();
+    let resolved = scratch.book.read_entry(expected).unwrap().unwrap().0;
+    assert_eq!(resolved.proposal.legs[0].amount.mantissa, 2_000);
+    drop(scratch);
+    drop(owner);
+    let retry = ok(&book, &args);
+    assert_eq!(retry.get("entry"), posted.get("entry"));
+    assert_eq!(retry.get("already_recorded"), Some(&Json::Bool(true)));
+    Ok(())
+}

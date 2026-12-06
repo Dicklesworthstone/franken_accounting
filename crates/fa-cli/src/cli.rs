@@ -7595,6 +7595,8 @@ pub(crate) fn plan_document_into_scenario(
         return scenario_batch::run(ctx, args, name, doc);
     }
     let who = ctx.principal(args);
+    // A dependent EntryRef binds its scenario target, including its seal.
+    let reads_target = !batch_plan::dependency_targets(doc)?.is_empty();
     // A PPA rehearsal reads retained-earnings role history. These implied
     // ops apply only to the embedded owner; a bound capability is unchanged.
     let implied: &[&str] = if doc.get("relates_to").is_some() || args.flag("--relates-to").is_some()
@@ -7608,12 +7610,28 @@ pub(crate) fn plan_document_into_scenario(
     // Current authority to run intents in a scenario is admitted before the
     // book, its frontier or the scenario is disclosed.
     let mut book = ctx.books.open_admitted(args, |book| {
+        if reads_target {
+            // A named target may belong to another entry class. As with a
+            // draft dependency, a whole-book Post grant can derive the
+            // reference but gains no reusable read capability.
+            fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None)
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        }
         book.admit_scenario_plan(&capability)??;
         crate::fx::admit_intent_sources(book, &capability, doc)?;
         Ok(())
     })?;
-    let BuiltPost { request: req, .. } =
-        build_post_request(out, &mut book, args, forced, doc, who, capability)?;
+    let BuiltPost { request: req, .. } = if reads_target {
+        let mut scenario = scenario_batch::source_book(&mut book, &capability, name)?;
+        let prepared = scenario_batch::preparation_capability(&capability)?;
+        let mut built =
+            build_post_request(out, &mut scenario.book, args, forced, doc, who, prepared)?;
+        // Only the original current capability can authorize the retained Plan.
+        built.request.capability = capability;
+        built
+    } else {
+        build_post_request(out, &mut book, args, forced, doc, who, capability)?
+    };
     let req = prepare_balancing_request(args, req)?;
     let intent = PostIntent::new(req.proposal, req.approvals).map_err(|e| {
         usage(
@@ -7630,12 +7648,7 @@ pub(crate) fn plan_document_into_scenario(
     } else {
         intent
     };
-    let p = intent.proposal();
-    let entry = fa_model::entry_vid(
-        book.context().book_id,
-        &p.principal_ref.0.to_le_bytes(),
-        &p.idempotency_key,
-    );
+    let entry = batch_plan::proposal_vid(intent.proposal())?;
     let run = book.run_in_scenario(req.capability, name, intent)??;
     out.at_book(&book)?;
     let recorded = &run.recorded;
