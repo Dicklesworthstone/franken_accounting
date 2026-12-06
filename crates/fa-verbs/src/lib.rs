@@ -1469,7 +1469,7 @@ fn scalar_admits(s: Scalar, v: &Json) -> bool {
                 && whole.bytes().all(|b| b.is_ascii_digit())
                 && frac.bytes().all(|b| b.is_ascii_digit())
                 && !unit.is_empty()
-                && unit.bytes().all(|b| b.is_ascii_alphanumeric())
+                && unit.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         }
         _ => false,
     }
@@ -1897,6 +1897,8 @@ fields = ["digest:hex"]
             ("1500.00 USD", true),
             ("-2100.00 USD", true),
             ("1500 JPY", true),
+            ("0.000000 LCFS_CREDIT", true),
+            ("1.00 LCFS CREDIT", false),
             ("1500.00", false),
             ("1.5e3 USD", false),
             (" USD", false),
@@ -1905,6 +1907,14 @@ fields = ["digest:hex"]
                 scalar_admits(Scalar::Amount, &Json::Str(amount.into())),
                 ok,
                 "{amount}"
+            );
+        }
+        for unit in fa_registry::units_embedded().unwrap() {
+            let value = format!("0 {}", unit.code);
+            assert!(
+                scalar_admits(Scalar::Amount, &Json::Str(value)),
+                "{}",
+                unit.code
             );
         }
         assert!(scalar_admits(Scalar::Date, &Json::Str("2026-03-15".into())));
