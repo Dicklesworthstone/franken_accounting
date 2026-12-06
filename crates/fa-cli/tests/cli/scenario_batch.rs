@@ -650,3 +650,296 @@ fn single_resolution_returns_the_entry_created_from_the_scenario_hold() -> std::
     assert_eq!(retry.get("already_recorded"), Some(&Json::Bool(true)));
     Ok(())
 }
+
+fn fx_rate(
+    dir: &Path,
+    book: &Path,
+    key: &str,
+    purpose: &str,
+    date: &str,
+    numerator: &str,
+) -> String {
+    let path = write(
+        dir,
+        &format!("{key}.json"),
+        &format!(
+            r#"{{"base_unit":"USD","quote_unit":"EUR","rate_num":"{numerator}","rate_den":"10","rounding":"HalfEven","as_of":"{date}","retrieved_at_ns":1,"purpose":"{purpose}","source":"scenario fixture {key}"}}"#,
+        ),
+    );
+    let added = ok(book, &["fx", "rate", "add", "--from-json", &path]);
+    format!("D:{}", text(&added, "oid"))
+}
+
+fn fx_fixture(name: &str) -> std::io::Result<(PathBuf, PathBuf, String, String, String)> {
+    let dir = tmp(name)?;
+    let book = dir.join("book");
+    ok(&book, &["book", "create", "--name", "Foreign forecast"]);
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"1200","name":"Receivables","type":"Asset","unit":"EUR"},{"code":"2990","name":"Conversion","type":"Liability","unit":"any-currency"},{"code":"4000","name":"Revenue","type":"Revenue","unit":"EUR"},{"code":"4900","name":"Realized FX","type":"Revenue","unit":"USD"}]}"#,
+    );
+    ok(&book, &["chart", "import", &chart]);
+    ok(&book, &["period", "create", "--fiscal-year", "2026"]);
+    ok(&book, &["period", "open", "FY2026-P03"]);
+    let evidence = source_doc(&dir, &book);
+    let spot = fx_rate(&dir, &book, "spot", "spot_close", "2026-03-15", "11");
+    let settlement = fx_rate(&dir, &book, "settlement", "settlement", "2026-03-16", "13");
+    ok(&book, &["scenario", "fork", SCENARIO]);
+    Ok((dir, book, evidence, spot, settlement))
+}
+
+fn fx_invoice(evidence: &str, key: &str, rate: &str, amount: &str) -> String {
+    format!(
+        r#"{{"effective_date":"2026-03-15","idempotency_key":"{key}","description":"Foreign counterfactual invoice","evidence":["{evidence}"],"legs":[{{"side":"debit","account":"1200","amount":"{amount} EUR"}},{{"side":"credit","account":"4000","amount":"{amount} EUR"}}],"fx":{{"law":"SpotClose","rates":["{rate}"]}}}}"#,
+    )
+}
+
+fn fx_receipt(
+    evidence: &str,
+    key: &str,
+    rate: &str,
+    target: VId,
+    foreign: &str,
+    cash: &str,
+) -> String {
+    format!(
+        r#"{{"effective_date":"2026-03-16","idempotency_key":"{key}","description":"Foreign counterfactual cash","evidence":["{evidence}"],"legs":[{{"side":"debit","account":"1000","amount":"{cash} USD"}},{{"side":"credit","account":"1200","amount":"{foreign} EUR","settles":[{{"entry":"{:032x}","ordinal":0,"amount":"{foreign} EUR"}}]}}],"fx":{{"law":"SettlementCarryingBasis","rates":["{rate}"],"conversion_account":"2990","realized_fx_account":"4900"}}}}"#,
+        target.0,
+    )
+}
+
+#[test]
+fn scenario_fx_batch_values_invoice_and_sequential_carrying_relief_atomically()
+-> std::io::Result<()> {
+    let (dir, book, evidence, spot, settlement) = fx_fixture("scenario-fx-dependent")?;
+    let invoice_vid = entry(&book, "foreign-invoice");
+    let members = [
+        fx_invoice(&evidence, "foreign-invoice", &spot, "100.00"),
+        fx_receipt(
+            &evidence,
+            "foreign-first",
+            &settlement,
+            invoice_vid,
+            "33.33",
+            "43.33",
+        ),
+        fx_receipt(
+            &evidence,
+            "foreign-second",
+            &settlement,
+            invoice_vid,
+            "33.33",
+            "43.33",
+        ),
+        fx_receipt(
+            &evidence,
+            "foreign-final",
+            &settlement,
+            invoice_vid,
+            "33.34",
+            "43.34",
+        ),
+    ];
+    let path = batch(&dir, "foreign-round-trip", &members);
+    let before = open(&book).head().unwrap();
+    let output = ok(&book, &["batch", "--scenario", SCENARIO, "--intent", &path]);
+    assert_eq!(int(&output, "ordinal"), Some(1));
+    assert_eq!(arr(&output, "members").len(), 4);
+    assert_eq!(open(&book).head().unwrap().0, before.0 + 1);
+    assert_no_trunk_members(&book, &output);
+    let mut owner = open(&book);
+    let scratch = owner.materialize_scenario(SCENARIO).unwrap().unwrap();
+    assert!(
+        scratch
+            .view
+            .intents
+            .iter()
+            .all(|intent| intent.record == scratch.view.intents[0].record)
+    );
+    let invoice = scratch.book.read_entry(invoice_vid).unwrap().unwrap().0;
+    assert_eq!(invoice.proposal.legs[0].amount.mantissa, 10_000);
+    assert_eq!(
+        invoice.proposal.legs[0].base_amount.unwrap().mantissa,
+        11_000
+    );
+    // Repeated partial relief carries its own rounding remainder forward;
+    // the final 33.34 EUR closes the last 36.68 USD, not a freshly valued
+    // 36.67 USD computed against the original unconsumed invoice.
+    for (index, expected_base) in [3_666, 3_666, 3_668].into_iter().enumerate() {
+        let member = &arr(&output, "members")[index + 1];
+        let vid = VId(u128::from_str_radix(text(member, "entry"), 16).unwrap());
+        let receipt = scratch.book.read_entry(vid).unwrap().unwrap().0;
+        let applying = receipt
+            .proposal
+            .legs
+            .iter()
+            .find(|leg| !leg.settles.is_empty())
+            .unwrap();
+        assert_eq!(applying.settles[0].target, invoice.entry_ref(invoice_vid));
+        assert_eq!(applying.base_amount.unwrap().mantissa, expected_base);
+        assert_eq!(
+            receipt.proposal.base_totals.as_ref().unwrap().fx_law_oid,
+            fa::FxLawId::SettlementCarryingBasis.oid()
+        );
+    }
+    drop(scratch);
+    drop(owner);
+    let functional = ok(
+        &book,
+        &[
+            "tb",
+            "--functional",
+            "--period",
+            "FY2026-P03",
+            "--branch",
+            "scenario:forecast",
+        ],
+    );
+    let net = |account: &str| {
+        text(
+            arr(&functional, "rows")
+                .iter()
+                .find(|row| text(row, "account") == account)
+                .expect("functional account"),
+            "net",
+        )
+    };
+    assert_eq!(net("1000"), "130.00 USD");
+    assert_eq!(net("1200"), "0.00 USD");
+    assert_eq!(net("2990"), "0.00 USD");
+    assert_eq!(net("4000"), "-110.00 USD");
+    assert_eq!(net("4900"), "-20.00 USD");
+    assert_eq!(functional.get("balanced"), Some(&Json::Bool(true)));
+
+    // Later real activity under the same invoice identity cannot select a
+    // different carrying basis or EntryRef when this group is retried.
+    let actual = write(
+        &dir,
+        "actual-invoice.json",
+        &fx_invoice(&evidence, "foreign-invoice", &spot, "500.00"),
+    );
+    ok(&book, &["post", "--intent", &actual]);
+    let later = batch(
+        &dir,
+        "later-foreign-group",
+        &[fx_invoice(
+            &evidence,
+            "later-foreign-invoice",
+            &spot,
+            "9.00",
+        )],
+    );
+    ok(&book, &["post", "--scenario", SCENARIO, "--intent", &later]);
+    ok(&book, &["scenario", "discard", SCENARIO]);
+    let before = open(&book).head().unwrap();
+    let retry = ok(&book, &["scenario", "run", SCENARIO, "--intent", &path]);
+    assert_eq!(retry.get("already_recorded"), Some(&Json::Bool(true)));
+    assert_eq!(retry.get("rehearsed"), Some(&Json::Bool(false)));
+    for field in ["control_entry", "recorded_at", "ordinal", "members"] {
+        assert_eq!(retry.get(field), output.get(field), "{field}");
+    }
+    assert_eq!(open(&book).head().unwrap(), before);
+    let mut reordered = members.to_vec();
+    reordered.swap(1, 2);
+    let mut changed = members.to_vec();
+    changed[0] = fx_invoice(&evidence, "foreign-invoice", &spot, "101.00");
+    for changed in [reordered, members[..3].to_vec(), changed] {
+        let changed = batch(&dir, "foreign-round-trip", &changed);
+        let (code, out, err) = call(
+            &book,
+            &["batch", "--scenario", SCENARIO, "--intent", &changed],
+        );
+        assert_ne!(code, 0, "{out}\n{err}");
+        assert_eq!(open(&book).head().unwrap(), before);
+    }
+    Ok(())
+}
+
+#[test]
+fn scenario_fx_batch_late_overapplication_publishes_no_invoice_or_receipt() -> std::io::Result<()> {
+    let (dir, book, evidence, spot, settlement) = fx_fixture("scenario-fx-late-refusal")?;
+    let target = entry(&book, "unretained-foreign-invoice");
+    let path = batch(
+        &dir,
+        "foreign-overapplication",
+        &[
+            fx_invoice(&evidence, "unretained-foreign-invoice", &spot, "100.00"),
+            fx_receipt(
+                &evidence,
+                "unretained-foreign-first",
+                &settlement,
+                target,
+                "33.33",
+                "43.33",
+            ),
+            fx_receipt(
+                &evidence,
+                "unretained-foreign-second",
+                &settlement,
+                target,
+                "80.00",
+                "104.00",
+            ),
+        ],
+    );
+    let before = open(&book).head().unwrap();
+    let (code, out, err) = call(&book, &["batch", "--scenario", SCENARIO, "--intent", &path]);
+    assert_eq!(code, 3, "{out}\n{err}");
+    assert!(
+        text(&doc(&out), "message").contains("batch member 2"),
+        "{out}"
+    );
+    let owner = open(&book);
+    assert_eq!(owner.head().unwrap(), before);
+    assert!(owner.read_entry(target).unwrap().is_none());
+    assert!(
+        owner
+            .scenario(SCENARIO)
+            .unwrap()
+            .unwrap()
+            .intents
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn scenario_fx_batch_refuses_rates_added_after_the_fork_without_retaining_a_prefix()
+-> std::io::Result<()> {
+    let (dir, book, evidence, spot, _) = fx_fixture("scenario-fx-fork-rates")?;
+    let later = fx_rate(
+        &dir,
+        &book,
+        "after-fork-rate",
+        "spot_close",
+        "2026-03-15",
+        "19",
+    );
+    let path = batch(
+        &dir,
+        "foreign-late-rate",
+        &[
+            fx_invoice(&evidence, "valid-foreign-first", &spot, "100.00"),
+            fx_invoice(&evidence, "invalid-foreign-second", &later, "100.00"),
+        ],
+    );
+    let before = open(&book).head().unwrap();
+    let (code, out, err) = call(&book, &["batch", "--scenario", SCENARIO, "--intent", &path]);
+    assert_ne!(code, 0, "{out}\n{err}");
+    assert!(
+        text(&doc(&out), "message").contains("batch member 1"),
+        "{out}"
+    );
+    let owner = open(&book);
+    assert_eq!(owner.head().unwrap(), before);
+    assert!(
+        owner
+            .scenario(SCENARIO)
+            .unwrap()
+            .unwrap()
+            .intents
+            .is_empty()
+    );
+    Ok(())
+}

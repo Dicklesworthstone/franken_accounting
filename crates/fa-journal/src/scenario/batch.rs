@@ -145,10 +145,11 @@ fn check_batch<V: asupersync::fs::Vfs + Clone>(
             principal: capability.holder(),
         })));
     }
-    let evid = entry_vid(
+    let evid = batch_record_vid(
         book.book_id,
-        &view.body.owner.0.to_le_bytes(),
-        &record_key(Kind::PlanBatch, view.vid, batch.idempotency_key()),
+        view.body.owner,
+        view.vid,
+        batch.idempotency_key(),
     );
     let retained: Vec<_> = view
         .intents

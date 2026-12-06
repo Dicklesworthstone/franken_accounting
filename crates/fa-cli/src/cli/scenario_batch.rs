@@ -56,6 +56,36 @@ pub(super) fn source_book(
     Ok(book.materialize_scenario(name)??)
 }
 
+/// Reusing a retained request's seal is lawful only after comparing every
+/// semantic proposal field and approval. This keeps dependent EntryRefs and
+/// source-derived carrying bases stable on exact retries; changed requests
+/// keep their new bytes and are judged by the ordinary scenario writer.
+pub(super) fn preserve_retained_member(
+    book: &fa::Book,
+    requested: PostIntent,
+    retained: Option<&PostIntent>,
+) -> Result<PostIntent, Fail> {
+    let Some(retained) = retained else {
+        return Ok(requested);
+    };
+    if retained.approvals() != requested.approvals() {
+        return Ok(requested);
+    }
+    let old = retained.proposal();
+    let new = requested.proposal();
+    let same = match (
+        old.semantic_digest(&book.context().seal_key),
+        new.semantic_digest(&book.context().seal_key),
+    ) {
+        (Ok(old), Ok(new)) => old == new,
+        _ => old
+            .proposal_digest()
+            .and_then(|old| new.proposal_digest().map(|new| old == new))
+            .map_err(|error| Fail::Internal(format!("scenario retry proposal digest: {error}")))?,
+    };
+    Ok(if same { retained.clone() } else { requested })
+}
+
 pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args, name: &str, doc: &Json) -> Result<(), Fail> {
     if !args.flag_all("--draft").is_empty()
         || args.switch("--dry-run")
@@ -141,15 +171,12 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args, name: &str, doc: &Json) -> Res
                 ),
             ));
         }
-        if member.get("fx").is_some()
-            || member.get("external_subledger").is_some()
-            || crate::disposal::is_batch_review(member)
-        {
+        if member.get("external_subledger").is_some() || crate::disposal::is_batch_review(member) {
             return Err(batch_member_fail(
                 index,
                 usage(
-                    "a generic scenario batch does not accept FX, external-subledger or inline lot-disposal reviews",
-                    "use native source-independent entry intents here; use fa invoice --scenario for inventory sales or the dedicated scenario builder for source-bound effects",
+                    "a generic scenario batch does not accept external-subledger or inline lot-disposal reviews",
+                    "use native or retained-rate FX entry intents here; use fa invoice --scenario for inventory sales or the dedicated scenario builder for other source-bound effects",
                 ),
             ));
         }
@@ -169,11 +196,25 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args, name: &str, doc: &Json) -> Res
         book.admit_scenario_plan(&capability)??;
         Ok(())
     })?;
-    let mut scenario = source_book(&mut book, &capability, name)?;
+    let source_bound = members.iter().any(|member| member.get("fx").is_some());
+    let (mut scenario, retained) = if source_bound {
+        book.materialize_scenario_batch_source(&capability, name, key.as_bytes(), &[])??
+    } else {
+        (source_book(&mut book, &capability, name)?, Vec::new())
+    };
     let preparation_capability = preparation_capability(&capability)?;
     let mut earlier = batch_plan::PriorEntries::new();
     let mut intents = Vec::with_capacity(members.len());
     for (index, member) in members.iter().enumerate() {
+        if source_bound && index > 0 {
+            // An FX application's carrying value depends on the invoice and
+            // every preceding application, not merely their parsed targets.
+            // Post those candidates in the native protected scratch factory
+            // before deriving this member, always at the original retry basis.
+            scenario = book
+                .materialize_scenario_batch_source(&capability, name, key.as_bytes(), &intents)??
+                .0;
+        }
         let built = build_post_request_with_prior(
             out,
             &mut scenario.book,
@@ -193,6 +234,8 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args, name: &str, doc: &Json) -> Res
                     usage(format!("invalid scenario intent: {error}"), FIX),
                 )
             })?;
+        let intent = preserve_retained_member(&book, intent, retained.get(index))
+            .map_err(|failure| batch_member_fail(index, failure))?;
         // target_entry first selects the scratch book's immutable entry. A
         // retry's fresh seal salts therefore cannot change an EntryRef to an
         // already retained member. Otherwise only an earlier incoming member

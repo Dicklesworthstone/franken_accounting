@@ -328,6 +328,18 @@ fn record_key(kind: Kind, scenario: VId, discriminator: &[u8]) -> Vec<u8> {
     .to_vec()
 }
 
+/// The immutable Plan record for one complete scenario batch. Source
+/// preparation uses the same identity as publication to find the original
+/// pre-batch history on a retry, without decoding an independent key format.
+#[must_use]
+pub fn batch_record_vid(book: Id128, owner: VId, scenario: VId, key: &[u8]) -> VId {
+    entry_vid(
+        book,
+        &owner.0.to_le_bytes(),
+        &record_key(Kind::PlanBatch, scenario, key),
+    )
+}
+
 fn record_vid(book: &BookContext, proposal: &EntryPayload) -> VId {
     entry_vid(
         book.book_id,

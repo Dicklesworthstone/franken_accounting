@@ -50,6 +50,12 @@ enum ScenarioReplay {
     LegacyCertificateV1,
 }
 
+#[derive(Clone, Copy)]
+enum ScenarioSourceKey<'a> {
+    Intent(&'a [u8]),
+    Batch(&'a [u8]),
+}
+
 /// A scenario's materialization: a scratch replay of its trunk prefix plus
 /// its intents.
 pub struct ScenarioBook {
@@ -411,6 +417,151 @@ impl Book {
         };
         let through = view.intents.len();
         self.materialize(view, through)
+    }
+
+    /// Prepare a source-derived intent at its original scenario position.
+    /// A retry excludes its own effects and every subsequent intent, so an
+    /// exhausted open item can still reproduce its original carrying relief.
+    /// The retained intent is returned only for semantic retry comparison;
+    /// publication must still pass [`Book::run_in_scenario`].
+    pub fn materialize_scenario_intent_source(
+        &mut self,
+        capability: &fa_journal::Capability,
+        name: &str,
+        key: &[u8],
+    ) -> Outcome<(ScenarioBook, Option<fa_journal::PostIntent>)> {
+        Ok(self
+            .materialize_scenario_source(capability, name, ScenarioSourceKey::Intent(key), &[])?
+            .map(|(scenario, mut retained)| (scenario, retained.pop())))
+    }
+
+    /// Prepare the next source-derived member of a complete scenario batch.
+    /// Retained groups select their original pre-group prefix; new groups
+    /// select the current scenario prefix. The supplied predecessors are
+    /// admitted on source and posted through the protected scratch factory
+    /// before the caller derives the next member. Nothing is journaled here.
+    pub fn materialize_scenario_batch_source(
+        &mut self,
+        capability: &fa_journal::Capability,
+        name: &str,
+        key: &[u8],
+        preceding: &[fa_journal::PostIntent],
+    ) -> Outcome<(ScenarioBook, Vec<fa_journal::PostIntent>)> {
+        self.materialize_scenario_source(capability, name, ScenarioSourceKey::Batch(key), preceding)
+    }
+
+    fn materialize_scenario_source(
+        &mut self,
+        capability: &fa_journal::Capability,
+        name: &str,
+        selected: ScenarioSourceKey<'_>,
+        preceding: &[fa_journal::PostIntent],
+    ) -> Outcome<(ScenarioBook, Vec<fa_journal::PostIntent>)> {
+        use fa_policy::{Op, Reach};
+
+        if let Err(denial) =
+            fa_policy::admit_read(capability, capability.holder(), self.context().book_id)
+                .and_then(|()| {
+                    fa_policy::require(capability, Op::Post, "preparing a scenario source")
+                })
+                .and_then(|()| fa_policy::reach(capability, &Reach::whole_book(true), None))
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        if let Err(refusal) = self.admit_current(capability)? {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = self.admit_scenario_plan(capability)? {
+            return Ok(Err(refusal));
+        }
+        let (ScenarioSourceKey::Intent(key) | ScenarioSourceKey::Batch(key)) = selected;
+        if key.is_empty() || key.len() > fa_model::limits::MAX_IDEMPOTENCY_KEY_BYTES {
+            return Ok(Err(Refusal::new(
+                code::STRUCTURE,
+                exit::USAGE,
+                "scenario source preparation requires a bounded nonempty intent or batch key",
+                "plan §5.9 / §15.2 (source preparation retains the operation's identity)",
+                "supply the original idempotency_key or use a distinct key for a new operation",
+            )));
+        }
+        if let Err(refusal) = self.admit_scenario_candidates(name, preceding, capability)? {
+            return Ok(Err(refusal));
+        }
+        let Some(view) = self.scenario(name)? else {
+            return Ok(Err(unknown(name)));
+        };
+        if view.body.owner != capability.holder() {
+            return Ok(Err(fa_journal::policy::refusal(
+                &fa_policy::Denial::NotHolder {
+                    holder: view.body.owner,
+                    principal: capability.holder(),
+                },
+            )));
+        }
+        let prior = match selected {
+            ScenarioSourceKey::Intent(key) => view
+                .intents
+                .iter()
+                .position(|planned| planned.intent.proposal().idempotency_key == key),
+            ScenarioSourceKey::Batch(key) => {
+                let record = fa_journal::scenario::batch_record_vid(
+                    self.context().book_id,
+                    view.body.owner,
+                    view.vid,
+                    key,
+                );
+                view.intents
+                    .iter()
+                    .position(|planned| planned.record == record)
+            }
+        };
+        if prior.is_none() && view.state != fa_journal::scenario::ScenarioState::Open {
+            return Ok(Err(Refusal::new(
+                code::SCENARIO_NOT_OPEN,
+                exit::REFUSAL,
+                format!("scenario `{name}` is discarded: it takes no further records"),
+                "plan §15.2 (a discarded scenario is closed; its history is immutable)",
+                "fork a new scenario with `fa scenario fork <name>` and run its intents there",
+            )));
+        }
+        let through = prior.unwrap_or(view.intents.len());
+        let retained = prior.map_or_else(Vec::new, |position| match selected {
+            ScenarioSourceKey::Intent(_) => vec![view.intents[position].intent.clone()],
+            ScenarioSourceKey::Batch(_) => view.intents[position..]
+                .iter()
+                .take_while(|planned| planned.record == view.intents[position].record)
+                .map(|planned| planned.intent.clone())
+                .collect(),
+        });
+        if through
+            .checked_add(preceding.len())
+            .is_none_or(|length| length > fa_model::limits::MAX_BATCH_ENTRIES)
+        {
+            return Ok(Err(Refusal::new(
+                code::STRUCTURE,
+                exit::USAGE,
+                "scenario source preparation exceeds max_batch_entries",
+                "plan §5.8 / §15.2 (bounded complete scenario history)",
+                "fork another scenario for this complete counterfactual operation",
+            )));
+        }
+        let mut candidates = Vec::with_capacity(preceding.len());
+        for (index, intent) in preceding.iter().enumerate() {
+            match scratch_request(intent.clone(), capability)? {
+                Ok(request) => candidates.push(request),
+                Err(refusal) => {
+                    return Ok(Err(in_scenario(
+                        name,
+                        view.body.fork_at,
+                        through + index + 1,
+                        refusal,
+                    )));
+                }
+            }
+        }
+        Ok(self
+            .materialize_with(view, through, ScenarioReplay::Protected, candidates)?
+            .map(|scenario| (scenario, retained)))
     }
 
     /// The scratch replay at the fork plus the scenario's first `through`
