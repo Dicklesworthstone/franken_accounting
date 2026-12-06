@@ -157,6 +157,112 @@ fn control<'a>(proposal: &'a [u8], selected: u128) -> Result<Option<Control<'a>>
     }))
 }
 
+/// The retained record is the publication boundary. A v2 Plan wraps one
+/// nonempty ordered group of complete v1 member frames; it cannot nest groups
+/// or vary its planner declaration between members.
+struct PlanMember<'a> {
+    intent: &'a [u8],
+    capability: &'a [u8],
+}
+
+struct PlanRecord<'a> {
+    batch_key: Option<&'a [u8]>,
+    members: Vec<PlanMember<'a>>,
+}
+
+fn plan_member(bytes: &[u8]) -> Result<PlanMember<'_>, ReportError> {
+    let mut r = Reader::new(bytes);
+    if r.u16("scenario_plan.version")? != 1 {
+        return Err(failed(
+            "scenario_profile",
+            "a scenario Plan member requires version 1 framing",
+        ));
+    }
+    let intent = r.bytes(MAX_RECORD_BYTES, "scenario_plan.intent")?;
+    let capability = r.bytes(64 * 1024, "scenario_plan.historical_capability")?;
+    r.finish("scenario Plan member")?;
+    Ok(PlanMember { intent, capability })
+}
+
+fn plan_record(bytes: &[u8]) -> Result<PlanRecord<'_>, ReportError> {
+    let mut r = Reader::new(bytes);
+    match r.u16("scenario_plan.version")? {
+        1 => Ok(PlanRecord {
+            batch_key: None,
+            members: vec![plan_member(bytes)?],
+        }),
+        2 => {
+            if bytes.len() > 64 * 1024 {
+                return Err(failed(
+                    "scenario_records",
+                    "scenario batch exceeds its 64 KiB extension bound",
+                ));
+            }
+            let key = r.bytes(64, "scenario_batch.key")?;
+            if key.is_empty() {
+                return Err(failed(
+                    "scenario_records",
+                    "a scenario batch requires a nonempty key",
+                ));
+            }
+            let n = r.count(super::MAX_INTENTS, 14, "scenario_batch.members")?;
+            if n == 0 {
+                return Err(failed(
+                    "scenario_records",
+                    "a scenario batch requires a nonempty ordered member list",
+                ));
+            }
+            let mut members: Vec<PlanMember<'_>> = Vec::with_capacity(n);
+            for _ in 0..n {
+                let member = plan_member(r.bytes(MAX_RECORD_BYTES, "scenario_batch.member")?)?;
+                if members
+                    .first()
+                    .is_some_and(|first| first.capability != member.capability)
+                {
+                    return Err(failed(
+                        "scenario_records",
+                        "one scenario batch cannot declare different planners",
+                    ));
+                }
+                members.push(member);
+            }
+            r.finish("scenario batch Plan")?;
+            Ok(PlanRecord {
+                batch_key: Some(key),
+                members,
+            })
+        }
+        _ => Err(failed(
+            "scenario_profile",
+            "unsupported scenario Plan version",
+        )),
+    }
+}
+
+/// A certified prefix selects every member of a retained group, in its
+/// recorded order. Repeating a singleton, omitting a group suffix, and adding
+/// fictitious members all fail this same complete-record boundary.
+fn selected_group(
+    selected: &[u128],
+    start: usize,
+    record: u128,
+    members: usize,
+) -> Result<(), ReportError> {
+    let run = selected
+        .get(start..)
+        .ok_or_else(|| failed("scenario_intents", "selected Plan prefix is exhausted"))?
+        .iter()
+        .take_while(|id| **id == record)
+        .count();
+    if run != members {
+        return Err(failed(
+            "scenario_intents",
+            "selected Plan prefix splits, repeats or omits a retained atomic group",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn plans<'a>(
     cert: &ScenarioCertificate<'_>,
     expected: &ScenarioExpectation,
@@ -266,42 +372,55 @@ pub(super) fn plans<'a>(
                         "selected Plan records are not the exact ordered journal prefix",
                     ));
                 }
-                let mut r = Reader::new(bytes);
-                if r.u16("scenario_plan.version")? != 1 {
-                    return Err(failed(
-                        "scenario_profile",
-                        "unsupported scenario Plan version",
-                    ));
-                }
-                let intent = r.bytes(MAX_RECORD_BYTES, "scenario_plan.intent")?;
-                let capability = r.bytes(64 * 1024, "scenario_plan.historical_capability")?;
-                r.finish("scenario Plan")?;
-                let assumption = assumed_entry(intent, expected, owner, fork_schema)?;
-                declarations.push(super::planner::check(
-                    capability,
-                    owner,
-                    record_id,
-                    envelope.commit_seq,
-                    &super::planner::Effect {
-                        book: expected.book_id,
-                        day: assumption.day,
-                        period: &assumption.period,
-                        period_state: fork_states
-                            .get(&assumption.period)
-                            .copied()
-                            .or_else(|| fork_schema.period_state(&assumption.period).map(|p| p.3))
-                            .ok_or_else(|| failed("scenario_period", "missing fork period"))?,
-                        legs: &assumption.legs,
-                        schema: fork_schema,
-                    },
-                )?);
-                if record.key != control_key(record.object, 1, assumption.key).as_slice() {
+                let plan = plan_record(bytes)?;
+                selected_group(&cert.intents, assumed.len(), record_id, plan.members.len())?;
+                if let Some(key) = plan.batch_key
+                    && record.key != control_key(record.object, 3, key).as_slice()
+                {
                     return Err(failed(
                         "scenario_records",
-                        "scenario Plan key does not bind its exact intent key",
+                        "scenario batch Plan key does not bind its exact batch key",
                     ));
                 }
-                assumed.push(assumption);
+                let mut member_keys = BTreeSet::new();
+                for member in plan.members {
+                    let assumption = assumed_entry(member.intent, expected, owner, fork_schema)?;
+                    if !member_keys.insert(assumption.key) {
+                        return Err(failed(
+                            "scenario_intents",
+                            "a scenario batch repeats a member's intent key",
+                        ));
+                    }
+                    declarations.push(super::planner::check(
+                        member.capability,
+                        owner,
+                        record_id,
+                        envelope.commit_seq,
+                        &super::planner::Effect {
+                            book: expected.book_id,
+                            day: assumption.day,
+                            period: &assumption.period,
+                            period_state: fork_states
+                                .get(&assumption.period)
+                                .copied()
+                                .or_else(|| {
+                                    fork_schema.period_state(&assumption.period).map(|p| p.3)
+                                })
+                                .ok_or_else(|| failed("scenario_period", "missing fork period"))?,
+                            legs: &assumption.legs,
+                            schema: fork_schema,
+                        },
+                    )?);
+                    if plan.batch_key.is_none()
+                        && record.key != control_key(record.object, 1, assumption.key).as_slice()
+                    {
+                        return Err(failed(
+                            "scenario_records",
+                            "scenario Plan key does not bind its exact intent key",
+                        ));
+                    }
+                    assumed.push(assumption);
+                }
             }
             (1, 2, None) => {
                 if discarded
@@ -648,4 +767,92 @@ pub(super) fn documents(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::Writer;
+
+    fn member(intent: &[u8], capability: &[u8]) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u16(1).bytes(intent).bytes(capability);
+        w.buf
+    }
+
+    fn group(key: &[u8], members: &[Vec<u8>]) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u16(2).bytes(key).count(members.len());
+        for member in members {
+            w.bytes(member);
+        }
+        w.buf
+    }
+
+    #[test]
+    fn atomic_plan_frames_preserve_member_order_and_refuse_incomplete_or_nested_groups() {
+        // Only framing is tested here. Each assumed entry and capability is
+        // independently validated by plans before its arithmetic is used.
+        let first = member(b"sale", b"planner");
+        let second = member(b"relief", b"planner");
+        let single = plan_record(&first).unwrap();
+        assert!(single.batch_key.is_none());
+        assert_eq!(single.members.len(), 1);
+        assert_eq!(single.members[0].intent, b"sale");
+        let bytes = group(b"invoice", &[first.clone(), second.clone()]);
+        let parsed = plan_record(&bytes).unwrap();
+        assert_eq!(parsed.batch_key, Some(b"invoice".as_slice()));
+        assert_eq!(parsed.members.len(), 2);
+        assert_eq!(parsed.members[0].intent, b"sale");
+        assert_eq!(parsed.members[1].intent, b"relief");
+        assert_eq!(parsed.members[0].capability, b"planner");
+        assert_eq!(parsed.members[1].capability, b"planner");
+        for end in 0..bytes.len() {
+            assert!(plan_record(&bytes[..end]).is_err(), "prefix {end}");
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(plan_record(&trailing).is_err());
+        assert!(plan_record(&group(b"nested", &[bytes])).is_err());
+        assert!(plan_record(&group(b"", &[first.clone()])).is_err());
+        assert!(plan_record(&group(&[0; 65], &[first.clone()])).is_err());
+        assert!(plan_record(&group(b"empty", &[])).is_err());
+        let oversized = group(b"large", &[member(&vec![0; 64 * 1024], b"planner")]);
+        assert!(plan_record(&oversized).is_err());
+        assert!(
+            plan_record(&group(
+                b"mixed-planners",
+                &[first, member(b"relief", b"another-planner")],
+            ))
+            .is_err()
+        );
+        let mut unknown = second;
+        unknown[..2].copy_from_slice(&3_u16.to_le_bytes());
+        assert!(plan_record(&unknown).is_err());
+
+        let mut excessive = Writer::default();
+        excessive
+            .u16(2)
+            .bytes(b"too-many")
+            .count(super::super::MAX_INTENTS + 1);
+        assert!(plan_record(&excessive.buf).is_err());
+    }
+
+    #[test]
+    fn selected_prefix_keeps_atomic_groups_whole_and_singletons_single() {
+        let selected = [7, 7, 7, 11, 13, 13];
+        assert!(selected_group(&selected, 0, 7, 3).is_ok());
+        assert!(selected_group(&selected, 3, 11, 1).is_ok());
+        assert!(selected_group(&selected, 4, 13, 2).is_ok());
+        // A prefix that stops within a retained atomic record is not a
+        // published scenario state, even when its arithmetic would foot.
+        assert!(selected_group(&selected[..2], 0, 7, 3).is_err());
+        assert!(selected_group(&selected, 0, 7, 2).is_err());
+        assert!(selected_group(&selected, 0, 7, 4).is_err());
+        assert!(selected_group(&selected, 0, 7, 1).is_err());
+        assert!(selected_group(&selected, 3, 7, 3).is_err());
+        assert!(selected_group(&selected, 7, 13, 2).is_err());
+        assert!(selected_group(&[11, 11], 0, 11, 1).is_err());
+        assert!(selected_group(&[11], 0, 11, 1).is_ok());
+    }
 }

@@ -230,8 +230,14 @@ fn certificate(bytes: &[u8]) -> Result<ScenarioCertificate<'_>, ReportError> {
     let mut distinct = BTreeSet::new();
     for _ in 0..n {
         let id = r.u128("scenario.plan")?;
-        if !distinct.insert(id) {
-            return Err(failed("scenario_intents", "duplicate selected Plan record"));
+        // An atomic Plan repeats its record for each ordered member. The
+        // authenticated history below proves the exact complete run length;
+        // the same record may never reappear after another group.
+        if intents.last().copied() != Some(id) && !distinct.insert(id) {
+            return Err(failed(
+                "scenario_intents",
+                "selected Plan record reappears outside its contiguous group",
+            ));
         }
         intents.push(id);
     }
@@ -642,4 +648,55 @@ fn recompute(
             .i128(row.pending_delta);
     }
     Ok((rows, w.buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grouped_certificate(records: &[u128]) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.bytes(b"fa:scenario-diff-certificate:v2")
+            .bytes(b"trunk certificate is checked separately")
+            .u128(47)
+            .bytes(b"grouped-assumptions")
+            .fixed(&[3; 32])
+            .count(records.len());
+        for record in records {
+            w.u128(*record);
+        }
+        w.fixed(&[5; 32])
+            .u64(19)
+            .u128(23)
+            .fixed(&[7; 32])
+            .bytes(b"output is independently recomputed");
+        let digest = framed(b"fa:scenario-diff-certificate-digest:v2", &[&w.buf]);
+        w.fixed(&digest);
+        w.buf
+    }
+
+    #[test]
+    fn certificate_keeps_group_member_order_and_refuses_noncontiguous_record_reuse() {
+        for records in [vec![], vec![9], vec![9, 9, 9], vec![9, 9, 4, 4, 13]] {
+            let bytes = grouped_certificate(&records);
+            let parsed = certificate(&bytes).unwrap();
+            assert_eq!(parsed.intents, records);
+            assert_eq!(intents_digest(&parsed.intents), intents_digest(&records));
+        }
+        for records in [vec![9, 4, 9], vec![9, 9, 4, 4, 9], vec![9, 4, 4, 9, 9]] {
+            let bytes = grouped_certificate(&records);
+            assert!(certificate(&bytes).is_err(), "{records:?}");
+        }
+        let bytes = grouped_certificate(&[9, 9, 4, 4]);
+        for end in 0..bytes.len() {
+            assert!(certificate(&bytes[..end]).is_err(), "prefix {end}");
+        }
+        let mut changed = bytes.clone();
+        let end = changed.len() - 1;
+        changed[end] ^= 1;
+        assert!(certificate(&changed).is_err());
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(certificate(&trailing).is_err());
+    }
 }

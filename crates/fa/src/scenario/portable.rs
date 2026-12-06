@@ -136,6 +136,16 @@ impl Book {
         if view.intents.len() < through {
             return Ok(Err(refused("selected scenario Plan prefix is unavailable")));
         }
+        if through > 0
+            && view
+                .intents
+                .get(through)
+                .is_some_and(|next| next.record == view.intents[through - 1].record)
+        {
+            return Ok(Err(refused(
+                "selected scenario prefix splits an atomic Plan record",
+            )));
+        }
         let mut document_oids: BTreeSet<Oid> = view.assumptions.iter().copied().collect();
         for planned in view.intents.iter().take(through) {
             let p = planned.intent.proposal();

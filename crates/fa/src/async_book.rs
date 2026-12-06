@@ -3912,6 +3912,57 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    pub(crate) fn admit_scenario_candidates(
+        &self,
+        cx: &PurposeContexts,
+        name: &str,
+        intents: &[fa_journal::PostIntent],
+        capability: &fa_journal::Capability,
+    ) -> Outcome<()> {
+        self.query(cx, |db, context| {
+            Ok(fa_journal::scenario::admit_scenario_candidates(
+                db, context, name, intents, capability,
+            )?)
+        })
+    }
+
+    /// Admit all members before scenario observation; an identical complete
+    /// retry returns its original atomic control.
+    pub fn admit_scenario_batch(
+        &self,
+        cx: &PurposeContexts,
+        name: &str,
+        batch: &fa_journal::PostBatch,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<Option<fa_journal::ScenarioRecorded>> {
+        self.query(cx, |db, context| {
+            Ok(fa_journal::scenario::admit_scenario_batch(
+                db, context, name, batch, capability,
+            )?)
+        })
+    }
+
+    pub(crate) async fn record_scenario_batch(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: fa_journal::Capability,
+        name: &str,
+        batch: fa_journal::PostBatch,
+    ) -> Outcome<fa_journal::ScenarioRecorded> {
+        let date = batch.members()[0].proposal().effective_date;
+        let description = format!("plan atomic batch into scenario {name}");
+        let req = self.scenario_request(cx, capability, date, &description)?;
+        Ok(fa_journal::scenario::plan_batch_into_scenario(
+            &mut self.db,
+            cx,
+            &self.context,
+            name,
+            batch,
+            req,
+        )
+        .await?)
+    }
+
     /// Journal `intent` into the open scenario `name`. The kernel checks its
     /// authority and shape but cannot rehearse it, so this stays inside the
     /// crate: an unrehearsed intent the

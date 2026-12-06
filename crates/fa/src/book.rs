@@ -3505,6 +3505,46 @@ impl Book {
         with_store!(&self.store, core => core.admit_scenario_intent(&self.purposes(), name, intent, capability))
     }
 
+    /// Admit current authority over each candidate before a typed command
+    /// observes scenario history. This checks neither scenario ownership,
+    /// state, membership nor intent positions and does not authorize a Plan
+    /// publication; the complete single-intent or batch writer checks those.
+    pub fn admit_scenario_candidates(
+        &self,
+        name: &str,
+        intents: &[fa_journal::PostIntent],
+        capability: &fa_journal::Capability,
+    ) -> Outcome<()> {
+        with_store!(&self.store, core => core.admit_scenario_candidates(
+            &self.purposes(), name, intents, capability,
+        ))
+    }
+
+    /// Admit a complete scenario operation before observing or replaying its
+    /// history. An exact retry returns the original complete group receipt.
+    pub fn admit_scenario_batch(
+        &self,
+        name: &str,
+        batch: &fa_journal::PostBatch,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<Option<fa_journal::ScenarioRecorded>> {
+        with_store!(&self.store, core => core.admit_scenario_batch(
+            &self.purposes(), name, batch, capability,
+        ))
+    }
+
+    pub(crate) fn record_scenario_batch(
+        &mut self,
+        capability: fa_journal::Capability,
+        name: &str,
+        batch: fa_journal::PostBatch,
+    ) -> Outcome<fa_journal::ScenarioRecorded> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.record_scenario_batch(
+            &purposes, capability, name, batch,
+        )))
+    }
+
     /// Journal `intent` into the open scenario `name` without rehearsing it.
     /// Crate-private: [`Book::run_in_scenario`] is the public path, which
     /// rehearses on the materialization first.

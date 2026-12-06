@@ -70,6 +70,15 @@ pub struct ScenarioRun {
     pub ordinal: usize,
 }
 
+/// One atomic ordered scenario operation. Every member shares the recorded
+/// control; an exact retry returns its first ordinal and no new rehearsals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScenarioBatchRun {
+    pub recorded: ScenarioRecorded,
+    pub ordinal: usize,
+    pub rehearsed: Vec<VId>,
+}
+
 /// One (account, unit) whose balance the scenario changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScenarioDiffRow {
@@ -157,7 +166,7 @@ impl Book {
         request: &crate::LotDisposalPostRequest,
         template: fa_model::EntryPayload,
     ) -> Outcome<crate::PreparedLotDisposal> {
-        self.prepare_scenario_disposal(capability, name, request, None, template)
+        self.prepare_scenario_disposal(capability, name, request, None, template, &[])
     }
 
     /// Resolve SpecificId selectors in the isolated history, including lots
@@ -170,9 +179,33 @@ impl Book {
         targets: &[(VId, u16)],
         template: fa_model::EntryPayload,
     ) -> Outcome<crate::PreparedLotDisposal> {
-        self.prepare_scenario_disposal(capability, name, request, Some(targets), template)
+        self.prepare_scenario_disposal(capability, name, request, Some(targets), template, &[])
     }
 
+    /// Derive the next member of an atomic scenario operation after its
+    /// preceding candidates have passed every posting law in scratch.
+    /// Exact retries use the member's original position and source prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_lot_disposal_targets_in_scenario_after(
+        &mut self,
+        capability: &fa_journal::Capability,
+        name: &str,
+        request: &crate::LotDisposalPostRequest,
+        targets: &[(VId, u16)],
+        template: fa_model::EntryPayload,
+        preceding: &[fa_journal::PostIntent],
+    ) -> Outcome<crate::PreparedLotDisposal> {
+        self.prepare_scenario_disposal(
+            capability,
+            name,
+            request,
+            Some(targets),
+            template,
+            preceding,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn prepare_scenario_disposal(
         &mut self,
         capability: &fa_journal::Capability,
@@ -180,6 +213,7 @@ impl Book {
         request: &crate::LotDisposalPostRequest,
         targets: Option<&[(VId, u16)]>,
         mut template: fa_model::EntryPayload,
+        preceding: &[fa_journal::PostIntent],
     ) -> Outcome<crate::PreparedLotDisposal> {
         use fa_model::{EntryOrigin, EntryRef, Id128};
         use fa_policy::{Op, Reach};
@@ -229,6 +263,9 @@ impl Book {
                 "invalid scenario disposal template or idempotency key",
             )));
         }
+        if let Err(refusal) = self.admit_scenario_candidates(name, preceding, capability)? {
+            return Ok(Err(refusal));
+        }
         let Some(view) = self.scenario(name)? else {
             return Ok(Err(unknown(name)));
         };
@@ -271,13 +308,17 @@ impl Book {
         });
         if prior.is_none()
             && (view.state != fa_journal::scenario::ScenarioState::Open
-                || view.intents.len() >= fa_model::limits::MAX_BATCH_ENTRIES)
+                || view
+                    .intents
+                    .len()
+                    .checked_add(preceding.len())
+                    .is_none_or(|length| length >= fa_model::limits::MAX_BATCH_ENTRIES))
         {
             return Ok(Err(invalid(
                 "the scenario is closed or its intent bound is exhausted",
             )));
         }
-        let ordinal = prior.unwrap_or(view.intents.len()) + 1;
+        let ordinal = prior.unwrap_or(view.intents.len() + preceding.len()) + 1;
         let scope = fa_model::lot_disposal::LotDisposalScenario {
             scenario: view.vid,
             body_digest: view.body.digest()?,
@@ -291,10 +332,27 @@ impl Book {
         // A retry derives at its original position. Subsequent scenario
         // activity never reprices the previously recorded intent.
         let through = prior.unwrap_or(view.intents.len());
-        let mut scenario = match self.materialize(view, through)? {
-            Ok(scenario) => scenario,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
+        let mut candidates = Vec::new();
+        if prior.is_none() {
+            for (index, intent) in preceding.iter().enumerate() {
+                match scratch_request(intent.clone(), capability)? {
+                    Ok(request) => candidates.push(request),
+                    Err(refusal) => {
+                        return Ok(Err(in_scenario(
+                            name,
+                            view.body.fork_at,
+                            through + index + 1,
+                            refusal,
+                        )));
+                    }
+                }
+            }
+        }
+        let mut scenario =
+            match self.materialize_with(view, through, ScenarioReplay::Protected, candidates)? {
+                Ok(scenario) => scenario,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
         let mut request = request.clone();
         if let Some(targets) = targets {
             request.specific_ids.clear();
@@ -330,7 +388,13 @@ impl Book {
         })?;
         let intent = fa_journal::PostIntent::new(prepared.proposal().clone(), Vec::new())
             .map_err(|error| fa_journal::KernelError::Corrupt(error.to_string()))?;
-        if let Err(refusal) = self.admit_scenario_intent(name, &intent, capability)? {
+        if preceding.is_empty() {
+            if let Err(refusal) = self.admit_scenario_intent(name, &intent, capability)? {
+                return Ok(Err(refusal));
+            }
+        } else if let Err(refusal) =
+            self.admit_scenario_candidates(name, std::slice::from_ref(&intent), capability)?
+        {
             return Ok(Err(refusal));
         }
         Ok(Ok(prepared))
@@ -362,18 +426,18 @@ impl Book {
         through: usize,
         replay: ScenarioReplay,
     ) -> Outcome<ScenarioBook> {
-        self.materialize_with(view, through, replay, None)
+        self.materialize_with(view, through, replay, Vec::new())
     }
 
     /// The materialization, through fa-journal's factory (so a case-bound
     /// class rehearses in scratch and nowhere else), plus `candidate` as
-    /// the last request when given: its entry is then `entries`' last.
+    /// the final requests when given, preserving their declared order.
     fn materialize_with(
         &mut self,
         view: ScenarioView,
         through: usize,
         replay: ScenarioReplay,
-        candidate: Option<PostRequest>,
+        candidates: Vec<PostRequest>,
     ) -> Outcome<ScenarioBook> {
         let mut requests = Vec::with_capacity(through.min(view.intents.len()));
         for (i, planned) in view.intents.iter().take(through).enumerate() {
@@ -389,7 +453,7 @@ impl Book {
                 }
             }
         }
-        requests.extend(candidate);
+        requests.extend(candidates);
         let coordinates = match replay {
             ScenarioReplay::Protected => Coordinates::ProtectedScenario {
                 scenario: view.vid,
@@ -461,7 +525,7 @@ impl Book {
             view,
             through,
             ScenarioReplay::Protected,
-            Some(candidate),
+            vec![candidate],
         )? {
             Ok(scenario) => scenario,
             Err(refusal) => return Ok(Err(refusal)),
@@ -476,6 +540,80 @@ impl Book {
             .map(|recorded| ScenarioRun {
                 ordinal,
                 rehearsed: (!recorded.already_recorded).then_some(rehearsed),
+                recorded,
+            }))
+    }
+
+    /// Rehearse every batch member against the same ordered scenario history,
+    /// then retain all members in one immutable Plan control. A late refusal
+    /// publishes neither the invoice nor any of its inventory relief.
+    pub fn run_batch_in_scenario(
+        &mut self,
+        capability: fa_journal::Capability,
+        name: &str,
+        batch: fa_journal::PostBatch,
+    ) -> Outcome<ScenarioBatchRun> {
+        let retry = match self.admit_scenario_batch(name, &batch, &capability)? {
+            Ok(retry) => retry,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let Some(view) = self.scenario(name)? else {
+            return Ok(Err(unknown(name)));
+        };
+        if let Some(recorded) = retry {
+            let ordinal = view
+                .intents
+                .iter()
+                .position(|member| member.record == recorded.control_entry)
+                .ok_or_else(|| {
+                    fa_journal::KernelError::Corrupt(
+                        "a recorded scenario batch is absent from its history".into(),
+                    )
+                })?
+                + 1;
+            return Ok(Ok(ScenarioBatchRun {
+                recorded,
+                ordinal,
+                rehearsed: Vec::new(),
+            }));
+        }
+        let through = view.intents.len();
+        let ordinal = through + 1;
+        let mut candidates = Vec::with_capacity(batch.members().len());
+        for (index, member) in batch.members().iter().enumerate() {
+            match scratch_request(member.clone(), &capability)? {
+                Ok(request) => candidates.push(request),
+                Err(refusal) => {
+                    return Ok(Err(in_scenario(
+                        name,
+                        view.body.fork_at,
+                        ordinal + index,
+                        refusal,
+                    )));
+                }
+            }
+        }
+        let scenario =
+            match self.materialize_with(view, through, ScenarioReplay::Protected, candidates)? {
+                Ok(scenario) => scenario,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+        let rehearsed = scenario.entries[through..].to_vec();
+        if rehearsed.len() != batch.members().len() {
+            return Err(fa_journal::KernelError::Corrupt(
+                "a scenario batch rehearsal did not post every member".into(),
+            )
+            .into());
+        }
+        Ok(self
+            .record_scenario_batch(capability, name, batch)?
+            .map(|recorded| ScenarioBatchRun {
+                ordinal,
+                rehearsed: if recorded.already_recorded {
+                    Vec::new()
+                } else {
+                    rehearsed
+                },
                 recorded,
             }))
     }
