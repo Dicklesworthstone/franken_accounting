@@ -514,6 +514,26 @@ pub fn verify_saft_with_units(
     receipt: Option<&[u8]>,
     definitions: Option<&ads::UnitDefinitions>,
 ) -> Result<AdsReport, BundleError> {
+    verify_saft_with_options(
+        xml,
+        bundle,
+        trusted_keys,
+        receipt,
+        ads::ExtractOptions {
+            unit_definitions: definitions,
+            ..ads::ExtractOptions::default()
+        },
+    )
+}
+
+/// Verify a signed SAF-T package with the recipient's assurance requirements.
+pub fn verify_saft_with_options(
+    xml: &str,
+    bundle: &[u8],
+    trusted_keys: &[[u8; 32]],
+    receipt: Option<&[u8]>,
+    options: ads::ExtractOptions<'_>,
+) -> Result<AdsReport, BundleError> {
     let (report, authenticated) = ads::prove(bundle, trusted_keys, receipt)?;
     let doc = read(xml);
     let header = doc.as_ref().ok().and_then(|d| d.child("Header").ok());
@@ -534,7 +554,7 @@ pub fn verify_saft_with_units(
         return Ok(out);
     }
     match doc.and_then(|doc| stated(&doc)) {
-        Ok(stated) => Ok(ads::judge(out, authenticated, stated, &PARTS, definitions)),
+        Ok(stated) => Ok(ads::judge(out, authenticated, stated, &PARTS, options)),
         Err(why) => {
             out.failures.push(why);
             Ok(out)

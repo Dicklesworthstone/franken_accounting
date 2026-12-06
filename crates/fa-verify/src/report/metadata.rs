@@ -147,6 +147,30 @@ pub(super) fn entry_info<'a>(
     entry_info_with_shape(proposal, envelope, None)
 }
 
+/// The native ID independently determined by a monetary entry's authenticated
+/// proposal. Historical replacement keys require additional lineage evidence.
+pub(crate) fn extract_entry_id(
+    proposal: &[u8],
+    envelope: &LeafEnvelope,
+) -> Result<u128, ReportError> {
+    // New schema versions can introduce new identity rules.
+    let mut header = Reader::new(proposal);
+    if header.u16("entry.major")? != 1 || header.u16("entry.minor")? > 12 {
+        return Err(failed(
+            "entry_identity",
+            "unsupported proposal version for native entry identity",
+        ));
+    }
+    let info = entry_info(proposal, envelope)?;
+    if !(1..=15).contains(&envelope.class) || info.identities().count() != 1 {
+        return Err(failed(
+            "entry_identity",
+            "the proposal does not establish one supported native entry identity",
+        ));
+    }
+    Ok(info.identity)
+}
+
 fn entry_info_with_shape<'a>(
     proposal: &'a [u8],
     envelope: &LeafEnvelope,

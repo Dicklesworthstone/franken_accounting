@@ -220,7 +220,7 @@ pub use indirect_cash_flow::{
     VerifiedIndirectCashFlow,
 };
 pub use lots::{VerifiedLot, VerifiedLotAmount, VerifiedLotRelief, VerifiedLots};
-pub(crate) use metadata::{DeclaredAccount, declared_chart};
+pub(crate) use metadata::{DeclaredAccount, declared_chart, extract_entry_id};
 pub use native_subledger::{
     NativeSubledgerRequest, VerifiedNativeSubledger, VerifiedNativeSubledgerRow,
     VerifiedNativeSubledgerTotal,

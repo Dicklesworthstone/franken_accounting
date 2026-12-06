@@ -59,7 +59,7 @@ mod external_feed;
 mod native_subledger;
 mod scenario;
 
-use crate::ads::{AdsFiles, AdsReport, UnitDefinitions, verify_ads_with_units};
+use crate::ads::{AdsFiles, AdsReport, ExtractOptions, UnitDefinitions, verify_ads_with_options};
 use crate::blake3::hex;
 use crate::bundle::{BundleReport, BundleScope, Completeness, Grade, verify_bundle};
 use crate::checkpoint::{CheckpointError, SignedCheckpoint, verify_checkpoint};
@@ -159,7 +159,7 @@ commands:
                                                 proves through the certificate's cutoff,
                                                 Trial_Balance exactly their refold and, against a
                                                 complete prefix, Chart_of_Accounts its declarations
-               [--unit-definition ID:CODE:SCALE ...]
+               [--unit-definition ID:CODE:SCALE ...] [--require-entry-ids]
                [--through D --expect-checkpoint HEX64 [--account CODE]]
                                                 require the whole chart or one chart account at
                                                 your effective cutoff and signed checkpoint
@@ -167,7 +167,7 @@ commands:
                                                 Checks transactions, balance assertions and accounts
                                                 against the signed journal. OECD XSD validation
                                                 requires a separate standards validator.
-               [--unit-definition ID:CODE:SCALE ...]
+               [--unit-definition ID:CODE:SCALE ...] [--require-entry-ids]
                [--through D --expect-checkpoint HEX64]
                                                 require the whole chart at your effective cutoff
                                                 and signed checkpoint (D is days since 1970-01-01)
@@ -182,6 +182,8 @@ ANCHOR — how you trust the checkpoint (exactly one; a proof never supplies its
 
 options:
   --proof P      the proof file (instead of naming it positionally)
+  --require-entry-ids    ADS and SAF-T: bind every printed transaction ID to its journal proposal.
+                         Refuses replacement entries with ambiguous historical identities.
   --unit-definition ID:CODE:SCALE  ADS and SAF-T: check every transaction line against your unit
                  definitions, e.g. 0:USD:2. Repeat for each used code. IDs are decimal.
   --key K        a trusted Ed25519 public key, 64 hex characters (repeatable)
@@ -307,7 +309,12 @@ const VALUE_FLAGS: [&str; 36] = [
     "--through",
     "--known-at",
 ];
-const SWITCHES: [&str; 3] = ["--json", "--hex", "--unsigned-checkpoint"];
+const SWITCHES: [&str; 4] = [
+    "--json",
+    "--hex",
+    "--unsigned-checkpoint",
+    "--require-entry-ids",
+];
 
 /// The flags each command admits beyond `--json` and `--hex`. Anything else
 /// is refused before a file is opened.
@@ -353,6 +360,7 @@ fn admitted(command: &str) -> &'static [&'static str] {
         "doc-commit" => &["--kind", "--expect"],
         "bundle" => &["--key", "--receipt", "--account", "--from", "--to"],
         "ads" => &[
+            "--require-entry-ids",
             "--unit-definition",
             "--key",
             "--receipt",
@@ -361,6 +369,7 @@ fn admitted(command: &str) -> &'static [&'static str] {
             "--expect-checkpoint",
         ],
         "saft" => &[
+            "--require-entry-ids",
             "--key",
             "--receipt",
             "--through",
@@ -2215,7 +2224,7 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
                 Some(p) => load(read, p, args.hex)?,
                 None => load(read, &format!("{dir}/ADS_Proof.receipt"), false)?,
             };
-            let verified = verify_ads_with_units(
+            let verified = verify_ads_with_options(
                 AdsFiles {
                     certificate: &certificate,
                     chart_of_accounts: &chart_of_accounts,
@@ -2225,7 +2234,10 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
                 &bundle,
                 &keys,
                 Some(&receipt),
-                definitions.as_ref(),
+                ExtractOptions {
+                    unit_definitions: definitions.as_ref(),
+                    require_entry_ids: args.has("--require-entry-ids"),
+                },
             );
             Ok(extract_verdict(verified, "ads_extract", selection))
         }
@@ -2253,12 +2265,15 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
                 Some(p) => load(read, p, args.hex)?,
                 None => load(read, &format!("{dir}/SAFT_Proof.receipt"), false)?,
             };
-            let verified = crate::saft::verify_saft_with_units(
+            let verified = crate::saft::verify_saft_with_options(
                 &xml,
                 &bundle,
                 &keys,
                 Some(&receipt),
-                definitions.as_ref(),
+                ExtractOptions {
+                    unit_definitions: definitions.as_ref(),
+                    require_entry_ids: args.has("--require-entry-ids"),
+                },
             );
             Ok(extract_verdict(verified, "saft_extract", selection))
         }
@@ -5821,6 +5836,10 @@ fn ads_checks(report: &AdsReport, name: &'static str) -> Vec<Check> {
             report.account_scope.as_deref().map_or(Json::Null, s),
         ),
         ("entries", n(report.entries)),
+        (
+            "authenticated_entry_ids",
+            report.authenticated_entry_ids.map_or(Json::Null, n),
+        ),
         ("rows", n(report.rows)),
         ("tb_rows", n(report.tb_rows)),
         ("chart_rows", report.chart_rows.map_or(Json::Null, n)),

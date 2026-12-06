@@ -63,6 +63,8 @@ pub struct AdsReport {
     pub account_scope: Option<String>,
     /// GL_Detail entries and rows matched to proven entries.
     pub entries: u64,
+    /// Entries whose displayed ID was required and independently matched.
+    pub authenticated_entry_ids: Option<u64>,
     pub rows: u64,
     /// Trial_Balance rows equal to the refold of those rows.
     pub tb_rows: u64,
@@ -196,6 +198,7 @@ const ADS_PARTS: Parts = Parts {
 /// One proven entry the export selects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Proven {
+    entry_id: Option<u128>,
     class: u16,
     date: String,
     legs: Vec<Leg>,
@@ -506,6 +509,7 @@ fn same(extract: &Extracted, proven: &Proven, book: &[u8; 16], units: &Units) ->
 /// have a separate index so wildcard queries cannot disable exact lookups.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct MatchKey {
+    entry_id: Option<u128>,
     seq: u64,
     class: u16,
     date: String,
@@ -832,6 +836,7 @@ impl MatchBucket {
 /// Indexed counterpart of the literal first-compatible-record scan. Stable
 /// slots preserve missing-record diagnostics in sequence and source order.
 struct ProvenMatcher {
+    identified: bool,
     book: [u8; 16],
     accounts: BTreeMap<String, u128>,
     records: Vec<Option<(u64, Proven)>>,
@@ -842,6 +847,7 @@ impl ProvenMatcher {
     /// `proven` arrives in recorded-sequence and within-sequence order.
     fn new(proven: impl IntoIterator<Item = (u64, Proven)>, book: [u8; 16]) -> Self {
         let mut matcher = Self {
+            identified: false,
             book,
             accounts: BTreeMap::new(),
             records: Vec::new(),
@@ -849,7 +855,9 @@ impl ProvenMatcher {
         };
         for (seq, proven) in proven {
             let mut groups = BTreeMap::new();
+            matcher.identified |= proven.entry_id.is_some();
             let key = MatchKey {
+                entry_id: proven.entry_id,
                 seq,
                 class: proven.class,
                 date: proven.date.clone(),
@@ -887,7 +895,21 @@ impl ProvenMatcher {
         mut visit: impl FnMut(MatchVisit),
     ) -> Option<Proven> {
         let mut groups = BTreeMap::new();
+        let entry_id = if self.identified {
+            let id = extract.journal_id.as_bytes();
+            if id.len() != 32
+                || !id
+                    .iter()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+            {
+                return None;
+            }
+            Some(u128::from_str_radix(&extract.journal_id, 16).ok()?)
+        } else {
+            None
+        };
         let key = MatchKey {
+            entry_id,
             seq: extract.seq,
             class: extract.class,
             date: extract.date.clone(),
@@ -976,6 +998,7 @@ impl AdsReport {
             known_at_seq,
             account_scope: None,
             entries: 0,
+            authenticated_entry_ids: None,
             rows: 0,
             tb_rows: 0,
             chart_rows: None,
@@ -1013,6 +1036,15 @@ pub fn verify_ads(
     )
 }
 
+/// Assurance a recipient requires in addition to the monetary refold.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExtractOptions<'a> {
+    pub unit_definitions: Option<&'a UnitDefinitions>,
+    /// Require every transaction ID to equal the native entry identity
+    /// independently derived from its authenticated proposal.
+    pub require_entry_ids: bool,
+}
+
 /// Text files from one ADS package.
 pub struct AdsFiles<'a> {
     pub certificate: &'a str,
@@ -1029,6 +1061,26 @@ pub fn verify_ads_with_units(
     trusted_keys: &[[u8; 32]],
     receipt: Option<&[u8]>,
     definitions: Option<&UnitDefinitions>,
+) -> Result<AdsReport, BundleError> {
+    verify_ads_with_options(
+        files,
+        bundle,
+        trusted_keys,
+        receipt,
+        ExtractOptions {
+            unit_definitions: definitions,
+            ..ExtractOptions::default()
+        },
+    )
+}
+
+/// Verify a signed ADS package with the recipient's assurance requirements.
+pub fn verify_ads_with_options(
+    files: AdsFiles<'_>,
+    bundle: &[u8],
+    trusted_keys: &[[u8; 32]],
+    receipt: Option<&[u8]>,
+    options: ExtractOptions<'_>,
 ) -> Result<AdsReport, BundleError> {
     let AdsFiles {
         certificate,
@@ -1088,7 +1140,7 @@ pub fn verify_ads_with_units(
         balances: ads_balances(trial_balance, escaped),
         chart: ads_chart(chart_of_accounts, escaped),
     };
-    Ok(judge(out, authenticated, stated, &ADS_PARTS, definitions))
+    Ok(judge(out, authenticated, stated, &ADS_PARTS, options))
 }
 
 fn escaped_format(certificate: &str) -> Result<bool, String> {
@@ -1113,8 +1165,9 @@ pub(crate) fn judge(
     authenticated: Authenticated,
     stated: Stated,
     parts: &Parts,
-    definitions: Option<&UnitDefinitions>,
+    options: ExtractOptions<'_>,
 ) -> AdsReport {
+    let definitions = options.unit_definitions;
     let Authenticated { records, balances } = authenticated;
     let scoped = stated.account_scope;
     out.account_scope.clone_from(&scoped);
@@ -1186,6 +1239,7 @@ pub(crate) fn judge(
     // The proven entries the export selects, by recorded sequence.
     let mut proven: BTreeMap<u64, Vec<Proven>> = BTreeMap::new();
     let mut migration_visibility = None;
+    let mut entry_ids = std::collections::BTreeSet::new();
     for (leaf, envelope, legs, proposal) in records {
         let Some(day) = envelope.effective_day else {
             continue;
@@ -1246,7 +1300,28 @@ pub(crate) fn judge(
                 return out;
             }
         };
+        let entry_id = if options.require_entry_ids {
+            match crate::report::extract_entry_id(&proposal, &envelope) {
+                Ok(id) if entry_ids.insert(id) => Some(id),
+                Ok(id) => {
+                    out.failures.push(format!(
+                        "multiple selected journal entries have ID {id:032x}"
+                    ));
+                    return out;
+                }
+                Err(why) => {
+                    out.failures.push(format!(
+                        "cannot authenticate the entry ID at sequence {}: {why}",
+                        envelope.commit_seq
+                    ));
+                    return out;
+                }
+            }
+        } else {
+            None
+        };
         proven.entry(envelope.commit_seq).or_default().push(Proven {
+            entry_id,
             class: envelope.class,
             date,
             legs,
@@ -1340,6 +1415,9 @@ pub(crate) fn judge(
         }
     }
     out.units = units.by_code.into_iter().collect();
+    if out.failures.is_empty() && options.require_entry_ids {
+        out.authenticated_entry_ids = Some(out.entries);
+    }
     if out.failures.is_empty() && definitions.is_some() {
         out.denomination_rows = Some(out.rows);
     }
@@ -1807,6 +1885,7 @@ mod tests {
             .map(|detail| detail.dimensions)
             .collect();
         let proven = Proven {
+            entry_id: None,
             class: 1,
             date: "1970-01-01".into(),
             legs,
@@ -1855,6 +1934,7 @@ mod tests {
 
     fn matching_record(book: &[u8; 16], amount: i128, units: [u32; 2], tag: u128) -> Proven {
         Proven {
+            entry_id: None,
             class: 1,
             date: "1970-01-01".into(),
             legs: ["1000", "4000"]
@@ -1922,6 +2002,7 @@ mod tests {
             })
             .collect();
         Proven {
+            entry_id: None,
             class: 1,
             date: "1970-01-01".into(),
             dimensions: vec![vec![(3, 11)]; legs.len()],
@@ -1958,6 +2039,37 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn identified_extracts_match_the_exact_posting_in_a_same_sequence_batch() {
+        let book = [8; 16];
+        let mut first = balanced_matching_record(&book, &[3]);
+        first.entry_id = Some(0xaa);
+        let mut second = first.clone();
+        second.entry_id = Some(0xbb);
+        let mut extract = balanced_matching_extract(&first, &["USD"], false);
+        let mut records = ProvenMatcher::new([(7, first.clone()), (7, second.clone())], book);
+        for altered in [
+            "batch-entry",
+            "aa",
+            "000000000000000000000000000000AA",
+            "000000000000000000000000000000cc",
+        ] {
+            extract.journal_id = altered.to_owned();
+            assert!(records.take(&extract, &Units::default(), |_| {}).is_none());
+        }
+        extract.journal_id = format!("{:032x}", 0xbb);
+        assert_eq!(
+            records.take(&extract, &Units::default(), |_| {}),
+            Some(second)
+        );
+        assert!(records.take(&extract, &Units::default(), |_| {}).is_none());
+        extract.journal_id = format!("{:032x}", 0xaa);
+        assert_eq!(
+            records.take(&extract, &Units::default(), |_| {}),
+            Some(first)
+        );
     }
 
     #[test]
