@@ -37,7 +37,9 @@ use crate::amount::{
     amount_difference, amount_magnitude, amount_negated, amount_scaled_bps, amount_sum, signed_leg,
 };
 use crate::jet::finding;
-use crate::{Cite, Finding, LanternError, MAX_CITES, Meter, Severity, Snapshot, Statistic};
+use crate::{
+    Cite, Finding, LanternError, MAX_CITES, Meter, Severity, Snapshot, SnapshotEntry, Statistic,
+};
 
 /// Domain tag for canonical `AuthenticatedObligationSchedule` bytes.
 pub const OBLIGATION_SCHEDULE_DOMAIN: &[u8] = b"fa:solvency-obligation-schedule:v1";
@@ -74,6 +76,33 @@ fn as_of_day(snapshot: &Snapshot) -> Result<DateDay, LanternError> {
         .map(|e| e.entry.proposal.effective_date)
         .max()
         .unwrap_or(DateDay(0)))
+}
+
+/// Select the accounting position once. When no date was requested the
+/// last surviving posting dates the maturity horizon, but a later reversal
+/// still governs whether a posting belongs to this position.
+pub(crate) struct CashFlowPosition<'a> {
+    pub(crate) as_of: DateDay,
+    entries: Vec<&'a SnapshotEntry>,
+}
+
+impl<'a> CashFlowPosition<'a> {
+    pub(crate) fn select(snapshot: &'a Snapshot, version: u16) -> Result<Self, LanternError> {
+        let through = snapshot.coordinate.effective_through;
+        let mut entries = snapshot.live_postings_through(through)?;
+        let as_of = through.unwrap_or_else(|| {
+            entries
+                .iter()
+                .map(|e| e.entry.proposal.effective_date)
+                .max()
+                .unwrap_or(DateDay(0))
+        });
+        if version == 5 && through.is_none() {
+            // Replay v5's inferred cutoff exactly.
+            entries = snapshot.live_postings_through(Some(as_of))?;
+        }
+        Ok(Self { as_of, entries })
+    }
 }
 
 /// Compute `as_of + horizon_days` using checked civil-day arithmetic with no
@@ -398,12 +427,28 @@ pub fn schedule_from_inline_extensions(
     snapshot: &Snapshot,
     as_of: DateDay,
 ) -> Result<Option<AuthenticatedObligationSchedule>, LanternError> {
+    let live = snapshot.live_postings_through(Some(as_of))?;
+    inline_obligations(
+        procedure,
+        snapshot,
+        &CashFlowPosition {
+            as_of,
+            entries: live,
+        },
+    )
+}
+
+pub(crate) fn inline_obligations(
+    procedure: &str,
+    snapshot: &Snapshot,
+    position: &CashFlowPosition<'_>,
+) -> Result<Option<AuthenticatedObligationSchedule>, LanternError> {
     let mut any_inline = false;
     let mut obligations = Vec::new();
-    let live = snapshot.live_postings_through(Some(as_of))?;
+    let live = &position.entries;
     let scope = crate::projection::entity_scope(live.iter().flat_map(|e| &e.entry.proposal.legs))?;
 
-    for e in &live {
+    for e in live {
         for (tag, bytes) in &e.entry.proposal.extensions {
             if *tag != OBLIGATION_MATURITY_EXT_TAG {
                 continue;
@@ -455,7 +500,7 @@ pub fn schedule_from_inline_extensions(
         schema_version: SCHEDULE_SCHEMA_VERSION,
         book_id: snapshot.coordinate.book_id,
         known_at: snapshot.coordinate.known_at,
-        as_of,
+        as_of: position.as_of,
         unit_filter: None,
         entity_filter: None,
         obligations,
@@ -474,6 +519,27 @@ pub fn evaluate_cash_flow_solvency(
     schedule: &AuthenticatedObligationSchedule,
     work: &mut Meter<'_>,
 ) -> Result<CashFlowSolvencyReport, LanternError> {
+    let position = CashFlowPosition::select(snapshot, 6)?;
+    evaluate_cash_flow_position(
+        procedure,
+        snapshot,
+        book,
+        horizon_days,
+        schedule,
+        work,
+        position,
+    )
+}
+
+pub(crate) fn evaluate_cash_flow_position(
+    procedure: &str,
+    snapshot: &Snapshot,
+    book: &BookContext,
+    horizon_days: u32,
+    schedule: &AuthenticatedObligationSchedule,
+    work: &mut Meter<'_>,
+    position: CashFlowPosition<'_>,
+) -> Result<CashFlowSolvencyReport, LanternError> {
     if schedule.schema_version != SCHEDULE_SCHEMA_VERSION {
         return Err(LanternError::Parameter {
             procedure: procedure.into(),
@@ -484,12 +550,12 @@ pub fn evaluate_cash_flow_solvency(
             ),
         });
     }
-    let as_of = as_of_day(snapshot)?;
+    let as_of = position.as_of;
     // The position is judged as it stood on `as_of`: supersession nets
     // within that window, so a reversal dated later leaves the obligation
     // that was open on the day, and a payment dated later neither relieves
     // an obligation nor spends cash that the fold counted.
-    let mut all_live = snapshot.live_postings_through(Some(as_of))?;
+    let mut all_live = position.entries;
     all_live.sort_by_key(|e| e.vid);
     if schedule.book_id != snapshot.coordinate.book_id {
         return Err(LanternError::Parameter {
@@ -1196,15 +1262,16 @@ pub(crate) fn run_unscheduled_book_screen(
     book: &BookContext,
     horizon_days: u32,
     work: &mut Meter<'_>,
+    position: CashFlowPosition<'_>,
 ) -> Result<Vec<Finding>, LanternError> {
     let cash = snapshot.role_population(procedure)?;
-    let ref_date = as_of_day(snapshot)?;
+    let ref_date = position.as_of;
     checked_horizon_end(procedure, ref_date, horizon_days)?;
     // A balance screen has no contractual maturities from which to project a
     // future position. Judge cash and liabilities at the same effective cutoff:
     // a later payment cannot relieve debt while leaving its spent cash here,
     // and a later reversal or new borrowing cannot change the earlier position.
-    let mut visit = snapshot.live_postings_through(Some(ref_date))?;
+    let mut visit = position.entries;
     visit.sort_by_key(|e| e.vid);
 
     // Version 5 deliberately judged the whole book per unit. Preserve that
@@ -1521,7 +1588,7 @@ pub fn valuation_schedule_from_inline_extensions(
     let as_of = as_of_day(snapshot)?;
     // Only valuations posted on or before `as_of`, netted within that window:
     // one dated later did not exist on the day the balance sheet is judged.
-    let mut all_live = snapshot.live_postings_through(Some(as_of))?;
+    let mut all_live = snapshot.live_postings_through(snapshot.coordinate.effective_through)?;
     all_live.sort_by_key(|e| (e.recorded_at, e.vid));
     let mut caller_principal = VId(1);
 
@@ -1976,7 +2043,7 @@ pub fn evaluate_balance_sheet_solvency(
 
     // 3. Fold posted book balances through `as_of` (ignoring any `RegisterEquals`
     // reconciliation assertions in `snapshot.attestations`).
-    let mut live_through = snapshot.live_postings_through(Some(as_of))?;
+    let mut live_through = snapshot.live_postings_through(snapshot.coordinate.effective_through)?;
     live_through.sort_by_key(|e| e.vid);
     let scope =
         crate::projection::entity_scope(live_through.iter().flat_map(|e| &e.entry.proposal.legs))?;
@@ -3863,8 +3930,9 @@ fn cash_flow_findings_never_truncate_their_accounting_basis() {
             evaluate_cash_flow_solvency(procedure, &snapshot, &book, 30, &schedule, &mut meter)
                 .map(|report| report.findings);
         let mut meter = Meter::new(procedure, None, None);
+        let position = CashFlowPosition::select(&snapshot, 6).unwrap();
         let unscheduled =
-            run_unscheduled_book_screen(procedure, 6, &snapshot, &book, 30, &mut meter);
+            run_unscheduled_book_screen(procedure, 6, &snapshot, &book, 30, &mut meter, position);
         for (result, needed, has_document) in [
             (scheduled, count + 2, true),
             (unscheduled, count + 1, false),

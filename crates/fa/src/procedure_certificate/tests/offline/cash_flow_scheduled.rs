@@ -49,6 +49,7 @@ fn post_with_terms(
     }
     proposal.unit_totals = EntryPayload::fold_unit_totals(&proposal.legs).unwrap();
     if !terms.is_empty() {
+        proposal.schema_minor = proposal.schema_minor.max(fa_model::entry::EXTENSIONS_MINOR);
         proposal
             .extensions
             .push(InlineObligationTerms::to_extension_for_legs(terms, &proposal.legs).unwrap());
@@ -210,7 +211,7 @@ fn scheduled_cash_flow_keeps_entities_and_their_evidence_basis_separate() {
     );
     f.assign_role("1000", "cash");
     liability_account(&mut f, "2000");
-    let (source, _) = f.post(1, "3000", "1000", 1, false);
+    let (source, _) = f.post_for_entity(1, "3000", "1000", 1, false, Some("ALPHA"));
     reverse(&mut f, source, b"retire-schedule-template", 1);
     let alpha_cash = post_with_terms(
         &mut f,
@@ -325,6 +326,38 @@ fn scheduled_cash_flow_does_not_convert_receivable_maturity_into_expected_cash()
     let produced = produce(&mut f, &certified.certificate);
     drop(f);
     verify(&produced, &certified.certificate, key);
+}
+
+#[test]
+fn latest_cash_flow_drops_maturity_terms_on_a_reversed_obligation() {
+    let mut f = Fixture::new(250);
+    f.assign_role("1000", "cash");
+    liability_account(&mut f, "2000");
+    let (source, _) = f.post(1, "3000", "1000", 500, false);
+    let debt = post_with_terms(
+        &mut f,
+        source,
+        b"obligation",
+        2,
+        ("2000", "6000", 2_000),
+        &[term(0, &[(day(10), 2_000)])],
+        None,
+    );
+    f.post(3, "3000", "1000", 500, false);
+    let mut undo = reversal(&f, debt, b"reverse-obligation", 15);
+    // The reversal cancels the payable; it declares no receivable maturity.
+    undo.extensions.clear();
+    post(&mut f, undo);
+
+    let earlier = f.certify(&cash_request(&f, 3, 30));
+    assert_eq!(earlier.report.findings[0].statistic.value, 1_000);
+    let latest = f.certify(&request(&f, "solvency.cash_flow_test", None));
+    assert!(latest.report.findings.is_empty());
+    let key = f.book.checkpoint_public_key();
+    for certified in [earlier, latest] {
+        let produced = produce(&mut f, &certified.certificate);
+        verify(&produced, &certified.certificate, key);
+    }
 }
 
 #[test]

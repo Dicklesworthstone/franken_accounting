@@ -52,6 +52,7 @@ fn valued_post(
     proposal.evidence = f.evidence.clone();
     proposal.unit_totals = EntryPayload::fold_unit_totals(&proposal.legs).unwrap();
     if !terms.is_empty() {
+        proposal.schema_minor = proposal.schema_minor.max(fa_model::entry::EXTENSIONS_MINOR);
         proposal
             .extensions
             .push(InlineValuationTerms::to_extension(terms).unwrap());
@@ -206,7 +207,7 @@ fn account_valuations_preserve_entity_scope_and_cite_only_its_complete_basis() {
             .to_vec(),
     );
     liability_account(&mut f, "2000");
-    let (source, _) = f.post(1, "3000", "1000", 1, false);
+    let (source, _) = f.post_for_entity(1, "3000", "1000", 1, false, Some("ALPHA"));
     reverse(&mut f, source, b"retire-valuation-template", 1);
     let alpha_cash = valued_post(
         &mut f,

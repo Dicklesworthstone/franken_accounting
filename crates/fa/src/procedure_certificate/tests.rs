@@ -185,12 +185,30 @@ impl Fixture {
         amount: i128,
         approve: bool,
     ) -> (VId, Option<VId>) {
+        self.post_for_entity(date, from, to, amount, approve, None)
+    }
+    fn post_for_entity(
+        &mut self,
+        date: u8,
+        from: &str,
+        to: &str,
+        amount: i128,
+        approve: bool,
+        entity: Option<&str>,
+    ) -> (VId, Option<VId>) {
         let cx = self.cx();
         self.next += 1;
-        let legs = vec![
+        let mut legs = vec![
             LegPayload::simple(Side::Credit, self.id(from), Amount::new(self.unit, amount)),
             LegPayload::simple(Side::Debit, self.id(to), Amount::new(self.unit, amount)),
         ];
+        if let Some(code) = entity {
+            let value = fa_model::entity_value_vid(self.book.context().book_id, code);
+            for leg in &mut legs {
+                leg.dimension_set
+                    .push((fa_model::LEGAL_ENTITY_DIMENSION, value));
+            }
+        }
         let proposal = EntryPayload {
             schema_minor: 0,
             book_id: self.book.context().book_id,

@@ -390,7 +390,7 @@ fn portable_cash_flow_keeps_each_legal_entitys_liquidity_and_citations_separate(
     );
     f.assign_role("1000", "cash");
     liability_account(&mut f, "2000");
-    let (source, _) = f.post(1, "3000", "1000", 1, false);
+    let (source, _) = f.post_for_entity(1, "3000", "1000", 1, false, Some("ALPHA"));
     reverse(&mut f, source, b"retire-template-amount", 1);
     let mut ids = Vec::new();
     for (key, entity, from, to, amount) in [
@@ -447,6 +447,7 @@ fn portable_cash_flow_ignores_future_maturity_terms_and_preserves_earlier_fronti
     let (source, _) = f.post(1, "2000", "6000", 10_000, false);
     let original = f.certify(&request(&f, "solvency.cash_flow_test", Some(30)));
     let mut future = template(&f, source, b"future-contractual-maturity", 31);
+    future.schema_minor = fa_model::entry::EXTENSIONS_MINOR;
     future.extensions.push((
         fa_model::entry::OBLIGATION_MATURITY_EXTENSION,
         InlineObligationTerms::encode_list(&[InlineObligationTerms {
@@ -736,6 +737,7 @@ fn portable_solvency_refuses_instrument_valuations_even_outside_its_effective_wi
     let (source, _) = f.post(1, "2000", "1000", 10_000, false);
     let original = f.certify(&solvency_request(&f, Some(30), 1_000));
     let mut later_valuation = template(&f, source, b"offline-future-valuation", 31);
+    later_valuation.schema_minor = fa_model::entry::EXTENSIONS_MINOR;
     later_valuation.extensions.push(
         InlineValuationTerms::to_extension(&[InlineValuationTerms {
             valuation_id: "future-independent-valuation".into(),
