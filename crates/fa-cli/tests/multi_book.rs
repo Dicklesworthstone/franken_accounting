@@ -513,6 +513,112 @@ fn assert_group_size(report: &Json, member_count: usize, assets: &str, nci: &str
 }
 
 #[test]
+fn native_multi_book_cli_resolves_a_common_instant_on_each_members_own_clock() {
+    use asupersync::Budget;
+    use asupersync::runtime::RuntimeBuilder;
+
+    fn tick(directory: &Path, instant: u64) -> u64 {
+        let keys = fa::BookKeys::load(&directory.join("book.keys")).unwrap();
+        let mut book =
+            fa::Book::open_dir(directory, keys, fa::Entropy::deterministic(170)).unwrap();
+        let runtime = RuntimeBuilder::new().build().unwrap();
+        let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+        let capability =
+            fa::Capability::embedded(fa_model::principal_vid("time-witness"), &["witness"])
+                .unwrap();
+        runtime
+            .block_on(book.record_tick(&cx, instant, true, &capability))
+            .unwrap()
+            .unwrap()
+            .recorded_at
+            .0
+    }
+
+    let f = Fixture::new();
+    let mut input = f.manifest();
+    for index in 0..2 {
+        let Json::Obj(fields) = member(&mut input, index) else {
+            panic!("member")
+        };
+        fields.retain(|(name, _)| name != "known_at");
+    }
+    let path = f.file("common-cutoff.json", &input.render());
+    let instant = "2026-03-31T00:00:00.000000000Z";
+    let ns = fa_time::UtcInstant::parse(instant).unwrap().unix_ns();
+    let run = || {
+        f.run(
+            &f.group,
+            &[
+                "consolidate",
+                "--period",
+                "FY2026-P03",
+                "--as-known-at",
+                instant,
+                "--input",
+                &path,
+            ],
+        )
+    };
+    let group_at = tick(&f.group, ns);
+    let parent_at = tick(&f.parent, ns);
+    let (exit, output) = run();
+    assert_ne!(
+        exit, 0,
+        "a member without TimeEvidence was accepted: {output}"
+    );
+    let subsidiary_at = tick(&f.subsidiary, ns);
+    tick(&f.subsidiary, ns + 1_000_000_000);
+    f.post(
+        &f.subsidiary,
+        "LOCAL-S",
+        &f.subsidiary_evidence,
+        "after-common-cutoff",
+        &[("debit", "S100", "25.00"), ("credit", "S400", "25.00")],
+    );
+    let (exit, output) = run();
+    assert_eq!(exit, 0, "{output}");
+    let report = data(&output);
+    assert_group(&report, "1160.00 USD", "112.00 USD", "48.00 USD");
+    for (entity, at) in [("P", parent_at), ("S", subsidiary_at)] {
+        let source = rows(&report, "member_sources")
+            .iter()
+            .find(|s| text(s, "entity") == entity)
+            .unwrap();
+        assert_eq!(source.get("known_at"), Some(&Json::Int(i128::from(at))));
+        let time = source.get("time_evidence").unwrap();
+        assert_eq!(text(time, "requested_instant"), instant);
+        assert_eq!(time.get("resolved_seq"), source.get("known_at"));
+        assert_eq!(
+            time.get("lower").unwrap().get("recorded_at"),
+            source.get("known_at")
+        );
+    }
+    // The disclosed source sequences reproduce the same accounting commitments.
+    for (index, at) in [parent_at, subsidiary_at].into_iter().enumerate() {
+        set(
+            member(&mut input, index),
+            "known_at",
+            Json::Int(i128::from(at)),
+        );
+    }
+    let path = f.file("resolved-cutoffs.json", &input.render());
+    let pinned = f.ok(
+        &f.group,
+        &[
+            "consolidate",
+            "--period",
+            "FY2026-P03",
+            "--as-known-at",
+            &group_at.to_string(),
+            "--input",
+            &path,
+        ],
+    );
+    assert_eq!(report.get("run_digest"), pinned.get("run_digest"));
+    assert_eq!(report.get("input_digest"), pinned.get("input_digest"));
+}
+
+#[test]
 fn native_multi_book_cli_maps_accounts_and_replays_independent_member_prefixes() {
     let f = Fixture::new();
     let original = f.manifest();

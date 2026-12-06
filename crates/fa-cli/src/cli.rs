@@ -13777,7 +13777,7 @@ pub(crate) fn periods_selector(periods: &[String]) -> String {
     }
 }
 
-fn time_selection_json(time: &fa::InstantSelection) -> Json {
+pub(crate) fn time_selection_json(time: &fa::InstantSelection) -> Json {
     let resolution = &time.resolution;
     let tick = |tick: &fa_time::TimeObservation, entry: VId| {
         obj(vec![

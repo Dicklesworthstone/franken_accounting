@@ -4,7 +4,7 @@
 //! current read authority. The shared facade owns accounting and mapping law;
 //! this module accepts no caller-provided balances or attestations.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use fa::consolidation::native_multi_book::{
@@ -26,7 +26,7 @@ use crate::cli::{
 use crate::json::Json;
 use crate::lease::{Lease, LeaseError};
 
-const HELP: &str = "fa consolidate --period FY2026-P03 --input members.json [--as-known-at <group-seq>] [--functional] --book <group-dir> --json; each member names entity, book, period, positive known_at, positive mapping_version and accounts mapping local codes to group codes; optional group ownership [{parent, subsidiary, investment_account}] binds every active OWNS edge to a group investment account without supplying stakes; optional intercompany selects exact reciprocal entry/digest/leg and counterparty book/entry/digest/leg endpoints without supplying amounts; foreign members also name translation {cta_account, closing_rate, average_rate, historical_rates} using retained Rate OIDs; optional history contains prior {period, known_at, members, ownership?} manifests in contiguous chronological order; book paths resolve against the command working directory";
+const HELP: &str = "fa consolidate --period FY2026-P03 --input members.json [--as-known-at <group-seq|RFC3339>] [--functional] --book <group-dir> --json; each member names entity, book, period, known_at (positive sequence or RFC3339 instant; omit to inherit an explicit group instant), positive mapping_version and accounts mapping local codes to group codes; optional group ownership [{parent, subsidiary, investment_account}] binds every active OWNS edge to a group investment account without supplying stakes; optional intercompany selects exact reciprocal entry/digest/leg and counterparty book/entry/digest/leg endpoints without supplying amounts; foreign members also name translation {cta_account, closing_rate, average_rate, historical_rates} using retained Rate OIDs; optional history contains prior {period, known_at, members, ownership?} manifests in contiguous chronological order; book paths resolve against the command working directory";
 const MAX_MEMBERS: usize = 1024;
 const MAX_HISTORY: usize = 120;
 const MAX_HISTORICAL_RATES: usize = 65_536;
@@ -39,11 +39,47 @@ struct TranslationSpec {
     historical_rates: Vec<Oid>,
 }
 
+#[derive(Clone, Copy)]
+enum Cutoff {
+    Sequence(CommitSeq),
+    Instant(u64),
+}
+
+impl Cutoff {
+    fn parse(value: &Json, inherited_instant: Option<u64>) -> Result<Self, Fail> {
+        match value.get("known_at") {
+            Some(Json::Int(_)) => Ok(Self::Sequence(CommitSeq(positive_u64(value, "known_at")?))),
+            Some(Json::Str(raw)) => fa_time::UtcInstant::parse(raw)
+                .map(|instant| Self::Instant(instant.unix_ns()))
+                .map_err(|error| usage(format!("known_at requires a positive sequence or an RFC3339 instant: {error}"), HELP)),
+            None => inherited_instant.map(Self::Instant).ok_or_else(|| usage("known_at requires an explicit positive sequence or RFC3339 instant unless the group selects an instant", HELP)),
+            _ => Err(usage("known_at must be a positive sequence or an RFC3339 instant", HELP)),
+        }
+    }
+
+    fn instant(self) -> Option<u64> {
+        match self {
+            Self::Instant(ns) => Some(ns),
+            Self::Sequence(_) => None,
+        }
+    }
+
+    fn resolve(self, book: &Book) -> Result<(CommitSeq, Option<fa::InstantSelection>), Fail> {
+        match self {
+            Self::Sequence(seq) => Ok((seq, None)),
+            Self::Instant(ns) => {
+                let time = book.resolve_known_at_instant(ns)??;
+                Ok((CommitSeq(time.resolution.resolved_seq), Some(time)))
+            }
+        }
+    }
+}
+
 struct MemberSpec {
     entity: String,
     directory: String,
     period: String,
-    known_at: CommitSeq,
+    known_at: Cutoff,
     mapping_version: u64,
     accounts: Vec<(String, String)>,
     expected_book: Option<Id128>,
@@ -53,7 +89,7 @@ struct MemberSpec {
 
 struct HistoricalPeriod {
     period: String,
-    known_at: CommitSeq,
+    known_at: Cutoff,
     members: Vec<MemberSpec>,
     selection: NativeGroupSelection,
 }
@@ -351,7 +387,7 @@ fn intercompany(value: &Json) -> Result<Vec<NativeIntercompanySelection>, Fail> 
     Ok(selections)
 }
 
-fn parse_members(value: &Json) -> Result<Vec<MemberSpec>, Fail> {
+fn parse_members(value: &Json, group_instant: Option<u64>) -> Result<Vec<MemberSpec>, Fail> {
     let Some(Json::Arr(members)) = value.get("members") else {
         return Err(usage("multi-book input requires a members array", HELP));
     };
@@ -385,7 +421,7 @@ fn parse_members(value: &Json) -> Result<Vec<MemberSpec>, Fail> {
         }
         let directory = text(member, "book")?.to_string();
         let period = text(member, "period")?.to_string();
-        let known_at = CommitSeq(positive_u64(member, "known_at")?);
+        let known_at = Cutoff::parse(member, group_instant)?;
         let mapping_version = positive_u64(member, "mapping_version")?;
         let Some(Json::Obj(mapping)) = member.get("accounts") else {
             return Err(usage(
@@ -494,13 +530,13 @@ fn group_selection(value: &Json) -> Result<NativeGroupSelection, Fail> {
     })
 }
 
-fn parse(value: &Json) -> Result<Input, Fail> {
+fn parse(value: &Json, group_instant: Option<u64>) -> Result<Input, Fail> {
     fields(
         value,
         &["members", "history", "ownership"],
         "multi-book input",
     )?;
-    let members = parse_members(value)?;
+    let members = parse_members(value, group_instant)?;
     let selection = group_selection(value)?;
     let mut history = Vec::new();
     if let Some(prior) = value.get("history") {
@@ -517,7 +553,6 @@ fn parse(value: &Json) -> Result<Input, Fail> {
             ));
         }
         let mut periods = BTreeSet::new();
-        let mut previous_at = None;
         for prior in prior {
             fields(
                 prior,
@@ -531,18 +566,11 @@ fn parse(value: &Json) -> Result<Input, Fail> {
                     HELP,
                 ));
             }
-            let known_at = CommitSeq(positive_u64(prior, "known_at")?);
-            if previous_at.is_some_and(|previous: CommitSeq| previous > known_at) {
-                return Err(usage(
-                    "historical group known_at values must not move backwards",
-                    HELP,
-                ));
-            }
-            previous_at = Some(known_at);
+            let known_at = Cutoff::parse(prior, None)?;
             history.push(HistoricalPeriod {
                 period,
                 known_at,
-                members: parse_members(prior)?,
+                members: parse_members(prior, known_at.instant())?,
                 selection: group_selection(prior)?,
             });
         }
@@ -606,6 +634,7 @@ fn source(
     spec: &MemberSpec,
     reader: &MemberReader<'_>,
     seen: &mut BTreeSet<Id128>,
+    member_times: &mut BTreeMap<Id128, fa::InstantSelection>,
 ) -> Result<NativeConsolidationMember, Fail> {
     // Read/whole-book authority is checked before any member file. A live
     // writer is a conflict, including when a member's key file is unreadable.
@@ -682,11 +711,15 @@ fn source(
         intercompany: spec.intercompany.clone(),
         translation,
     };
+    let (known_at, time) = spec.known_at.resolve(&book)?;
+    if let Some(time) = time {
+        member_times.insert(actual, time);
+    }
     let source = book.consolidation_source_selected(
         reader.principal,
         reader.capability,
         &spec.period,
-        Some(spec.known_at),
+        Some(known_at),
         &selection,
     )??;
     // The source owns its authenticated immutable fold; the member handle and
@@ -707,11 +740,24 @@ fn run_period(
     directories: &[PathBuf],
     reader: &MemberReader<'_>,
     selection: &NativeGroupSelection,
-) -> Result<NativeMultiBookConsolidation, Fail> {
+) -> Result<
+    (
+        NativeMultiBookConsolidation,
+        BTreeMap<Id128, fa::InstantSelection>,
+    ),
+    Fail,
+> {
+    let mut member_times = BTreeMap::new();
     let mut seen = BTreeSet::from([book.context().book_id]);
     let mut members = Vec::with_capacity(specs.len());
     for (spec, directory) in specs.iter().zip(directories) {
-        members.push(source(directory, spec, reader, &mut seen)?);
+        members.push(source(
+            directory,
+            spec,
+            reader,
+            &mut seen,
+            &mut member_times,
+        )?);
     }
     let report = book.consolidate_member_books_selected(
         reader.principal,
@@ -734,7 +780,7 @@ fn run_period(
             ));
         }
     }
-    Ok(report)
+    Ok((report, member_times))
 }
 
 pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
@@ -750,9 +796,9 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut book = ctx.books.open_admitted(args, |book| {
         admit_whole_book_read(book, &capability, &[], "consolidating native member books")
     })?;
-    let (known_at, _) = known_at_flag(args, &book, &ctx.out)?;
+    let (known_at, group_instant) = known_at_flag(args, &book, &ctx.out)?;
     let document = ctx.files.read_text(input)?;
-    let input = parse(&parse_json(input, &document)?)?;
+    let input = parse(&parse_json(input, &document)?, group_instant)?;
     let known_at = known_at.unwrap_or(book.head()?);
     if input.history.iter().any(|prior| prior.period == period) {
         return Err(usage(
@@ -760,10 +806,23 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             HELP,
         ));
     }
-    if input
+    let historical_frontiers = input
         .history
+        .iter()
+        .map(|prior| prior.known_at.resolve(&book).map(|(at, _)| at))
+        .collect::<Result<Vec<_>, _>>()?;
+    if historical_frontiers
+        .windows(2)
+        .any(|pair| pair[0] > pair[1])
+    {
+        return Err(usage(
+            "historical group known_at values must not move backwards",
+            HELP,
+        ));
+    }
+    if historical_frontiers
         .last()
-        .is_some_and(|prior| prior.known_at > known_at)
+        .is_some_and(|prior| *prior > known_at)
     {
         return Err(usage(
             "historical group known_at cannot exceed the current group known_at",
@@ -789,7 +848,12 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     // journals in its BookSpec (the runtime BookContext does not carry it).
     let reporting_unit = book.spec()?.base_unit;
     let mut previous = None;
-    for (prior, directories) in input.history.iter().zip(&historical_directories) {
+    for ((prior, directories), frontier) in input
+        .history
+        .iter()
+        .zip(&historical_directories)
+        .zip(historical_frontiers)
+    {
         let reader = MemberReader {
             lease_name: &lease_name,
             principal,
@@ -797,15 +861,18 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             reporting_unit,
             previous: previous.as_ref(),
         };
-        previous = Some(run_period(
-            &mut book,
-            &prior.period,
-            prior.known_at,
-            &prior.members,
-            directories,
-            &reader,
-            &prior.selection,
-        )?);
+        previous = Some(
+            run_period(
+                &mut book,
+                &prior.period,
+                frontier,
+                &prior.members,
+                directories,
+                &reader,
+                &prior.selection,
+            )?
+            .0,
+        );
     }
     let reader = MemberReader {
         lease_name: &lease_name,
@@ -814,7 +881,7 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         reporting_unit,
         previous: previous.as_ref(),
     };
-    let report = run_period(
+    let (report, member_times) = run_period(
         &mut book,
         period,
         known_at,
@@ -823,5 +890,5 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         &reader,
         &input.selection,
     )?;
-    super::render_native_multi_book(&ctx.out, &book, &report)
+    super::render_native_multi_book(&ctx.out, &book, &report, &member_times)
 }

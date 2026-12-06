@@ -3074,10 +3074,21 @@ fa consolidate --period FY2026-P03 --input members.json \
 ```
 
 Each `members` row selects a group `entity`, a source `book` directory,
-`period`, positive numeric `known_at`, positive `mapping_version`, and an
+`period`, `known_at` (a positive sequence or RFC3339 instant), positive
+`mapping_version`, and an
 `accounts` object mapping local codes to group codes. Member sequences are
 independent; the group chart, account roles and period-end `OWNS` edges come
 from the selected group prefix. All gross member activity must be mapped.
+
+For a common reporting cutoff, pass `--as-known-at 2026-03-31T23:59:59Z`
+and omit `known_at` from each member that should inherit it. Each book resolves
+the instant against its own journaled time observations. The report lists the
+resolved sequence and time evidence for each time-selected member. A missing
+observation needed to resolve the instant causes the run to refuse. Until a
+later tick brackets the cutoff, resolution extends to the observed head. Save
+the disclosed numeric sequences to replay that exact snapshot vector. Explicit
+member pins keep their own coordinates. A prior period in `history` can also
+select an RFC3339 group `known_at` for its members to inherit.
 
 A parent with separate investment accounts for its subsidiaries supplies a
 top-level `ownership` array, for example this addition to the manifest:

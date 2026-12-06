@@ -183,7 +183,7 @@ fn render_consolidation_basis(
     certificate: Option<&str>,
     functional_unit: Option<UnitId>,
 ) -> Result<(), Fail> {
-    render_consolidation_view(out, book, group, certificate, functional_unit, None)
+    render_consolidation_view(out, book, group, certificate, functional_unit, None, None)
 }
 
 /// Native member sources are loaded under each book's current authority.
@@ -193,6 +193,7 @@ pub(crate) fn render_native_multi_book(
     out: &Out,
     book: &Book,
     report: &fa::consolidation::native_multi_book::NativeMultiBookConsolidation,
+    member_times: &std::collections::BTreeMap<fa_model::Id128, fa::InstantSelection>,
 ) -> Result<(), Fail> {
     render_consolidation_view(
         out,
@@ -201,6 +202,7 @@ pub(crate) fn render_native_multi_book(
         None,
         Some(report.base_unit),
         Some(report),
+        Some(member_times),
     )
 }
 
@@ -211,6 +213,7 @@ fn render_consolidation_view(
     certificate: Option<&str>,
     functional_unit: Option<UnitId>,
     native: Option<&fa::consolidation::native_multi_book::NativeMultiBookConsolidation>,
+    member_times: Option<&std::collections::BTreeMap<fa_model::Id128, fa::InstantSelection>>,
 ) -> Result<(), Fail> {
     out.known_at(group.known_at);
     let units = &book.context().units;
@@ -420,6 +423,15 @@ fn render_consolidation_view(
                         binding.mapping.version,
                         hex(&snapshot.source_digest.0),
                     ));
+                    let time = member_times.and_then(|times| times.get(&snapshot.book_id));
+                    if let Some(time) = time {
+                        human.push(format!(
+                            "    as known at {} ({}; {})",
+                            fa_time::UtcInstant::from_unix_ns(time.resolution.requested_utc_ns),
+                            time.resolution.precision_grade(),
+                            time.resolution.source_grade(),
+                        ));
+                    }
                     let mut mapping: Vec<_> = binding.mapping.entries.iter().collect();
                     mapping.sort_by_key(|entry| entry.source_account_id);
                     obj(vec![
@@ -427,6 +439,10 @@ fn render_consolidation_view(
                         ("book_id", s(snapshot.book_id.to_hex())),
                         ("branch_id", s(snapshot.branch_id.to_hex())),
                         ("known_at", Json::Int(i128::from(snapshot.known_at))),
+                        (
+                            "time_evidence",
+                            time.map_or(Json::Null, crate::cli::time_selection_json),
+                        ),
                         ("period", s(&snapshot.period)),
                         ("effective_from", s(snapshot.effective_from.render())),
                         ("effective_through", s(snapshot.effective_through.render())),
