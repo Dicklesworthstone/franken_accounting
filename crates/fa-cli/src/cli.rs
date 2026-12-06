@@ -7611,6 +7611,15 @@ pub(crate) fn plan_document_into_scenario(
             "check the entry intent",
         )
     })?;
+    let intent = if args
+        .positional
+        .first()
+        .is_some_and(|verb| verb == "invoice")
+    {
+        crate::typed::scope_scenario_invoice(&book, &req.capability, name, &intent)?
+    } else {
+        intent
+    };
     let p = intent.proposal();
     let entry = fa_model::entry_vid(
         book.context().book_id,

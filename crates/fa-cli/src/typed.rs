@@ -35,6 +35,8 @@ use crate::json::{Json, obj, s};
 mod differences;
 mod inventory;
 
+pub(crate) use inventory::scope_scenario_invoice;
+
 #[derive(Clone, Copy)]
 enum Kind {
     Invoice,
@@ -838,38 +840,50 @@ fn post_inventory_invoice(
     doc: &Json,
     relief: &[inventory::LineRelief],
 ) -> Result<(), Fail> {
-    if args.flag("--scenario").is_some() {
-        return Err(usage(
-            "an inventory invoice requires trunk or an owned draft; counterfactual lot disposal is not supported",
-            "use --dry-run for a native plan or --draft <name> for reviewed promotion",
-        ));
-    }
-    if args.flag_all("--draft").len() > 1 || args.flag("--draft").is_some_and(str::is_empty) {
+    let draft = args.flag("--draft");
+    let scenario = args.flag("--scenario");
+    if args.flag_all("--draft").len() > 1 || draft.is_some_and(str::is_empty) {
         return Err(usage("--draft needs one nonempty name", "--draft <name>"));
     }
+    if args.flag_all("--scenario").len() > 1 || scenario.is_some_and(str::is_empty) {
+        return Err(usage(
+            "--scenario needs one nonempty name",
+            "--scenario <name>",
+        ));
+    }
+    if draft.is_some() && scenario.is_some() {
+        return Err(usage(
+            "an inventory invoice selects one draft or one scenario",
+            "use --draft <name> or --scenario <name>",
+        ));
+    }
     crate::cli::check_post_planning_options(args)?;
-    if args.flag("--draft").is_some()
+    if (draft.is_some() || scenario.is_some())
         && (args.switch("--dry-run") || args.flag("--plan-out").is_some())
     {
         return Err(usage(
-            "select a native dry-run plan or a retained draft",
-            "use --dry-run [--plan-out <new-file>] or --draft <name>",
+            "select a native dry-run plan, a retained draft or a scenario",
+            "use --dry-run [--plan-out <new-file>], --draft <name> or --scenario <name>",
         ));
     }
     let principal = ctx.principal(args);
     let capability = ctx.capability(args, &["read", "post"])?;
-    let draft = args.flag("--draft");
     let mut book = ctx.books.open_admitted(args, |book| match draft {
         // Admit the ordinary invoice first. Retained draft entries can be
         // retried after closure; only fresh source derivation needs an open
         // draft, which the native disposal factory independently checks.
         Some(name) => crate::fx::admit_draft_intent_sources(book, &capability, doc, name),
-        None => crate::cli::admit_whole_book_read(
-            book,
-            &capability,
-            &[fa_policy::Op::Post],
-            "deriving an invoice's inventory quantity and cost relief",
-        ),
+        None => {
+            if scenario.is_some() {
+                book.admit_scenario_plan(&capability)??;
+            }
+            crate::cli::admit_whole_book_read(
+                book,
+                &capability,
+                &[fa_policy::Op::Post],
+                "deriving an invoice's inventory quantity and cost relief",
+            )
+        }
     })?;
     let invoice = crate::cli::build_original_post_intent(
         &ctx.out,
@@ -879,6 +893,61 @@ fn post_inventory_invoice(
         principal,
         capability.clone(),
     )?;
+    if let Some(name) = scenario {
+        let batch = inventory::prepare_in_scenario(&mut book, &capability, name, &invoice, relief)?;
+        let entries: Vec<_> = batch
+            .members()
+            .iter()
+            .map(|member| {
+                let proposal = member.proposal();
+                fa_model::entry_vid(
+                    proposal.book_id,
+                    &proposal.principal_ref.0.to_le_bytes(),
+                    &proposal.idempotency_key,
+                )
+            })
+            .collect();
+        let run = book.run_batch_in_scenario(capability, name, batch)??;
+        let recorded = &run.recorded;
+        let members = entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                obj(vec![
+                    ("ordinal", Json::Int((run.ordinal + index) as i128)),
+                    ("entry", s(format!("{:032x}", entry.0))),
+                ])
+            })
+            .collect();
+        ctx.out.at_book(&book)?;
+        ctx.out.event(
+            "scenario_batch_run",
+            vec![
+                ("scenario", s(format!("{:032x}", recorded.scenario.0))),
+                ("name", s(name)),
+                (
+                    "control_entry",
+                    s(format!("{:032x}", recorded.control_entry.0)),
+                ),
+                ("recorded_at", Json::Int(i128::from(recorded.recorded_at.0))),
+                ("already_recorded", Json::Bool(recorded.already_recorded)),
+                ("ordinal", Json::Int(run.ordinal as i128)),
+                ("members", Json::Arr(members)),
+                ("rehearsed", Json::Bool(!run.rehearsed.is_empty())),
+            ],
+            &format!(
+                "ran invoice and inventory relief in scenario {name} as {} intents from #{}{}",
+                entries.len(),
+                run.ordinal,
+                if recorded.already_recorded {
+                    "; already recorded"
+                } else {
+                    ""
+                }
+            ),
+        );
+        return Ok(());
+    }
     let batch = inventory::prepare(&mut book, &capability, draft, &invoice, relief)?;
     let classes = vec!["Original".to_string(); batch.members().len()];
     crate::cli::submit_post_batch(

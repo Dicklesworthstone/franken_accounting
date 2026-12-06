@@ -15722,10 +15722,12 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
         "lots-assets-chart.json",
         r#"{"accounts":[
         {"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
+        {"code":"1100","name":"Receivables","type":"Asset","unit":"USD"},
         {"code":"1400","name":"Inventory","type":"Asset","unit":"any"},
         {"code":"1499","name":"Quantity offset","type":"Equity","unit":"SHARE"},
         {"code":"1500","name":"Equipment","type":"Asset","unit":"USD"},
         {"code":"1590","name":"Accumulated cost","type":"Asset","normal_balance":"credit","unit":"USD"},
+        {"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"},
         {"code":"5100","name":"Cost of goods sold","type":"Expense","unit":"USD"},
         {"code":"6100","name":"Depreciation","type":"Expense","unit":"USD"}
     ]}"#,
@@ -15764,6 +15766,40 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
     ]}"#,
     );
     run_assets(&["post", "--intent", &lots, "--evidence", &assets_evidence]);
+    let scenario_customer = write(
+        &dir,
+        "scenario-invoice-customer.json",
+        r#"{"code":"SCENARIO-CUSTOMER","kind":"Customer","name":"Counterfactual customer"}"#,
+    );
+    run_assets(&["party", "add", &scenario_customer]);
+    run_assets(&["scenario", "fork", "inventory-invoice-events"]);
+    let scenario_invoice = run_assets(&[
+        "invoice",
+        "--scenario",
+        "inventory-invoice-events",
+        "--party",
+        "SCENARIO-CUSTOMER",
+        "--number",
+        "SCENARIO-EVENT-1",
+        "--date",
+        "2026-01-15",
+        "--receivable",
+        "1100",
+        "--revenue",
+        "4000",
+        "--line",
+        "qty=3 unit_price=\"25.00 USD\" inventory=1400 quantity_unit=SHARE quantity_offset=1499 cost_offset=5100 lot_law=FIFO",
+        "--evidence",
+        &assets_evidence,
+    ]);
+    assert_eq!(
+        field(&scenario_invoice, "event"),
+        Some("scenario_batch_run")
+    );
+    let scenario_invoice = doc(&scenario_invoice);
+    assert_eq!(int(&scenario_invoice, "ordinal"), Some(1));
+    assert_eq!(arr(&scenario_invoice, "members").len(), 2);
+    assert_eq!(scenario_invoice.get("rehearsed"), Some(&Json::Bool(true)));
     run_assets(&[
         "dispose",
         "--account",
