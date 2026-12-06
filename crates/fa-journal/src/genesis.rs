@@ -748,8 +748,9 @@ pub fn read_book_spec_at<V: asupersync::fs::Vfs + Clone>(
 }
 
 /// Reconstruct the runtime unit table from the complete journaled payloads,
-/// checking every mirror and the binary's supported definitions. Additional
-/// binary rows are allowed but are not installed into an existing book.
+/// checking its genesis commitment, every mirror and the binary's supported
+/// definitions. Additional binary rows are allowed but are not installed
+/// into an existing book.
 /// Missing pre-payload metadata is refused; it is never inferred from the
 /// binary that happened to open the book (fa-nnm, fa-k1u).
 pub fn read_units<V: asupersync::fs::Vfs + Clone>(
@@ -778,6 +779,33 @@ pub fn read_units<V: asupersync::fs::Vfs + Clone>(
             ));
         }
     };
+    // The first native commit creates the Book and its unit table together.
+    // The head row's created_at can move with later Book property updates.
+    let genesis = db
+        .vertex_at(book_root(), CommitSeq(1))?
+        .filter(|birth| {
+            birth.birth_ordinal == root.birth_ordinal && birth.labels.contains(&label::BOOK)
+        })
+        .ok_or_else(|| KernelError::Corrupt("unit table has no original Book root".into()))?;
+    if bytes(&genesis, property::BOOK_ID, "genesis book.book_id")? != book_id.0 {
+        return Err(KernelError::Corrupt(
+            "journaled unit table does not belong to the genesis book".into(),
+        ));
+    }
+    let genesis_digest = match prop(&genesis, property::UNIT_TABLE_DIGEST) {
+        None => return Err(pre_payload("Book.unit_table_digest is absent at genesis")),
+        Some(CanonicalScalar::Bytes(bytes)) if bytes.as_slice().len() == 32 => bytes.as_slice(),
+        _ => {
+            return Err(KernelError::Corrupt(
+                "genesis Book.unit_table_digest must contain 32 bytes".into(),
+            ));
+        }
+    };
+    if expected_digest.as_slice() != genesis_digest {
+        return Err(KernelError::Corrupt(
+            "Book.unit_table_digest differs from the genesis commitment to the unit table".into(),
+        ));
+    }
     let mut definitions = std::collections::BTreeMap::new();
     for vid in db.in_neighbours(book_root(), relation::IN_BOOK)? {
         let Some(row) = db.vertex(vid)? else {

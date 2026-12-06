@@ -6309,6 +6309,7 @@ fn unit_payload_and_table_commitment_damage_are_refused_without_repair() {
         "table_type",
         "table_digest",
         "last_membership",
+        "replaced_commitment",
         "book_id",
         "code",
         "version",
@@ -6363,11 +6364,23 @@ fn unit_payload_and_table_commitment_damage_are_refused_without_repair() {
                     Some(CanonicalScalar::bytes(vec![0; 32]).unwrap()),
                 );
             }
-            "last_membership" => {
+            "last_membership" | "replaced_commitment" => {
                 let (_, last) = h.book.units.iter().last().unwrap();
                 let last_vid =
                     fa_model::unit_vid(h.book.book_id, &format!("{}@v{}", last.code, last.version));
                 batch.delete_edge(edge_id(relation::IN_BOOK, last_vid, book_root()));
+                if damage == "replaced_commitment" {
+                    let mut shorter = UnitRegistry::empty();
+                    for (id, unit) in h.book.units.iter().take(h.book.units.len() - 1) {
+                        assert_eq!(shorter.register(unit.clone()).unwrap(), id);
+                    }
+                    let digest = fa_model::unit::unit_table_digest(&shorter).unwrap();
+                    batch.set_vertex_property(
+                        book_root(),
+                        property::UNIT_TABLE_DIGEST,
+                        Some(CanonicalScalar::bytes(digest.to_vec()).unwrap()),
+                    );
+                }
             }
             "book_id" => {
                 batch.set_vertex_property(
@@ -6402,6 +6415,8 @@ fn unit_payload_and_table_commitment_damage_are_refused_without_repair() {
         if damage.starts_with("missing") {
             assert!(error.contains("pre-payload"), "{damage}: {error}");
             assert!(error.contains("no backfill"), "{damage}: {error}");
+        } else if damage == "replaced_commitment" {
+            assert!(error.contains("genesis commitment"), "{damage}: {error}");
         } else {
             assert!(error.contains("unit"), "{damage}: {error}");
         }

@@ -2991,11 +2991,11 @@ fn register_advance_consumes_only_new_entries_and_refuses_damaged_cache() -> std
     use asupersync::runtime::RuntimeBuilder;
     use asupersync::types::Budget;
     use fa::{Book, BookKeys, Entropy};
-    use fa_journal::BookSpec;
+    use fa_journal::{BookSpec, Capability};
     use fa_model::Id128;
     use fa_model::symbols::{property, relation};
     use fgdb::{Database, DatabaseKeys, WriteBatch};
-    use fgdb_types::CanonicalScalar;
+    use fgdb_types::{CanonicalScalar, CommitSeq, VId};
     use fgdb_types::context::PurposeContexts;
     use fgdb_types::ids::DatabaseSecurityNamespaceId;
 
@@ -19509,13 +19509,14 @@ fn directory_reopen_refuses_changed_or_missing_unit_facts_through_facade_and_cli
         "minor",
         "missing_payload",
         "missing_table",
+        "replaced_commitment",
     ] {
         let dir = tmp("unit-reopen")?;
         let book = dir.join("book");
         let book_id = Id128([57; 16]);
         let keys = BookKeys::for_development(57);
         let usd = UnitRegistry::embedded().unwrap().lookup("USD").unwrap();
-        let handle = Book::create_dir(
+        let mut handle = Book::create_dir(
             &book,
             keys.clone(),
             BookSpec {
@@ -19530,8 +19531,20 @@ fn directory_reopen_refuses_changed_or_missing_unit_facts_through_facade_and_cli
             Entropy::deterministic(57),
         )
         .unwrap();
-        let original = handle.context().units.get(usd).unwrap().clone();
+        let units = handle.context().units.clone();
+        let original = units.get(usd).unwrap().clone();
         keys.save(&book.join("book.keys")).unwrap();
+        let runtime = RuntimeBuilder::new().build().unwrap();
+        let root = runtime.request_cx_with_budget(Budget::INFINITE);
+        let ctx = PurposeContexts::narrow_runtime_root(&root);
+        if damage == "replaced_commitment" {
+            let witness = Capability::embedded(VId(7), &["witness"]).unwrap();
+            runtime
+                .block_on(handle.record_tick(&root, 1_774_000_000_000_000_000, true, &witness))
+                .unwrap()
+                .unwrap();
+            handle.compact_storage().unwrap();
+        }
         drop(handle);
 
         let reopened = Book::open_dir(&book, keys.clone(), Entropy::deterministic(57)).unwrap();
@@ -19540,9 +19553,6 @@ fn directory_reopen_refuses_changed_or_missing_unit_facts_through_facade_and_cli
         let (code, out, err) = fa(Some(&book), &["book", "info", "--json"]);
         assert_eq!(code, 0, "before {damage}: {out}\n{err}");
 
-        let runtime = RuntimeBuilder::new().build().unwrap();
-        let root = runtime.request_cx_with_budget(Budget::INFINITE);
-        let ctx = PurposeContexts::narrow_runtime_root(&root);
         let mut db = runtime
             .block_on(Database::open(
                 &ctx.commit(),
@@ -19597,6 +19607,32 @@ fn directory_reopen_refuses_changed_or_missing_unit_facts_through_facade_and_cli
                     None,
                 );
             }
+            "replaced_commitment" => {
+                let book_root = fa_journal::rows::book_root();
+                let origin = db.vertex_at(book_root, CommitSeq(1)).unwrap().unwrap();
+                let current = db.vertex(book_root).unwrap().unwrap();
+                assert!(current.created_at > origin.created_at);
+                assert_eq!(current.birth_ordinal, origin.birth_ordinal);
+                let (_, last) = units.iter().last().unwrap();
+                let last_vid =
+                    fa_model::unit_vid(book_id, &format!("{}@v{}", last.code, last.version));
+                batch.delete_edge(fa_journal::rows::edge_id(
+                    relation::IN_BOOK,
+                    last_vid,
+                    book_root,
+                ));
+                let mut shorter = UnitRegistry::empty();
+                for (id, unit) in units.iter().take(units.len() - 1) {
+                    assert_eq!(shorter.register(unit.clone()).unwrap(), id);
+                }
+                assert_eq!(shorter.get(usd), Some(&original));
+                let digest = fa_model::unit::unit_table_digest(&shorter).unwrap();
+                batch.set_vertex_property(
+                    book_root,
+                    property::UNIT_TABLE_DIGEST,
+                    Some(CanonicalScalar::bytes(digest.to_vec()).unwrap()),
+                );
+            }
             _ => unreachable!(),
         }
         let damaged_at = runtime.block_on(db.write(&ctx.commit(), batch)).unwrap();
@@ -19611,6 +19647,7 @@ fn directory_reopen_refuses_changed_or_missing_unit_facts_through_facade_and_cli
             "major" => "unit.schema_major",
             "minor" => "unit.schema_minor",
             "missing_payload" | "missing_table" => "pre-payload",
+            "replaced_commitment" => "genesis commitment",
             _ => "unit.",
         };
         assert!(
@@ -19620,6 +19657,10 @@ fn directory_reopen_refuses_changed_or_missing_unit_facts_through_facade_and_cli
         let (code, out, err) = fa(Some(&book), &["book", "info", "--json"]);
         assert_eq!(code, 5, "{damage}: {out}\n{err}");
         assert!(out.contains(expected), "{damage}: {out}\n{err}");
+        if damage == "replaced_commitment" {
+            assert_eq!(out.lines().count(), 1, "{out}");
+            assert_eq!(text(&robot_line(&out), "event"), "error");
+        }
         if damage.starts_with("missing") {
             assert!(out.contains("no backfill"), "{out}");
             assert!(out.contains("creating binary"), "{out}");
