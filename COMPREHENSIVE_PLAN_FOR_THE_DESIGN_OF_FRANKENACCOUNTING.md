@@ -1284,6 +1284,121 @@ This section records an audit and remaining work; it neither changes the target
 contracts above nor closes implementation beads. The generated workflow scoreboard
 is a sample of commands, not a percentage of the complete product delivered.
 
+#### Current-cut refresh (2026-12-06)
+
+FrankenAccounting delivers a substantive journal-to-evidence workflow in the
+tested profiles. The 1.0 release is unqualified. The main dependency is a
+single candidate containing both histories and their negative controls. A
+release built from either tip alone would omit behavior available in the other.
+
+**Audited revisions.** Local `main` was `5047b546868c94e0c7649022ff5430d9f624f397`
+(tree `4e648216e1a778be4b00221d3f8f578d08445855`). GitHub `main` and `master`
+both pointed to `c5d0adc9cd4bf3d27b5080af23ffee725664c2bf`
+(tree `7e369e4891caa9dc6e618481d1add8b0a0324f76`). There were 249 local-only
+and 125 public-only commits since `20392953d9fa466947082f390685467debce8d5f`.
+The checked GitHub releases list was empty. Local source preserves reviewed
+close FX and recurring obligations, the sweep cursor, portable parent stock,
+dimension-aware additive scenario proofs, and the new receipt-driven Genesis
+roll-up. Public source adds ordered scenario batches and typed FX invoicing
+and settlement, a common instant resolved independently for each consolidation
+member, recipient-selected audit transaction IDs, witness rotation, and the
+larger CloseRun envelope. These differences were inspected at the two Git
+revisions. Neither tip had a Tier 0 or Tier 1 note in the local verification refs.
+
+During the review local `main` advanced to `24f874c23bc80ea453c4e68ba59d84343780cbd3`
+(tree `d2371f15ef12d09b265f85e2e41a08be3942931b`), making the split 250 local-only
+and 125 public-only commits. That commit compares the reopened unit table
+to the original Book root, with a control that changes membership and its
+head commitment together (`fa-genesis-unit-commitment-p027`). Its test remains
+UNRUN here. The final format check exited 1 on the same CLI test import order,
+and the offending file's Git blob matched the new commit. This tip also lacked
+both exact-tree notes.
+
+**Executed evidence.**
+
+| Probe | Result and scope |
+|---|---|
+| New persistent invoice book | The retained CLI passed all 21 README commands, including the native fold, projection verification and checkpoint. The replayed trial-balance NDJSON line was byte-identical. The unbalanced Original refused with exit 3 and `FA-REF-001` at unchanged frontier 22. The Original in a Closed period refused with exit 7 and `FA-REF-010` at unchanged frontier 23. |
+| Local RPC and MCP | A retained daemon returned the direct CLI's exact trial-balance data and coordinate over its writer-lease socket. A separate retained stdio MCP process returned the CLI's pinned data after discovery and tool listing, and refused a per-call principal override. These are two bounded transport checks. The grouped, issued-token, fad-hosted session campaign remains open. |
+| Public university artifact | The standalone retained verifier passed 91 checks after matching every compressed and decompressed file to the public example manifest. An incorrect expected certificate digest returned 8. The selected question was department 1000001 in FY2024-P12 at native sequence 270. |
+| Current source checks | The four public-ledger test commands passed 145, 25, 6 and 22 tests. The seven doctrine checks passed. The documentation gate passed four probes and its selftests, including resolution of 151 present-tense CLI examples. The working copy's formatting check exited 1 on an unstaged import ordering change in `crates/fa-cli/tests/cli.rs`. The proof runner and clean Tier 0 preflight refused the dirty working copy. The configured path on hz2 was not a Git checkout, and the canonical checkout on trj was a different, dirty tree. The Mac's build-space preflight also refused. Current-tree compilation, workspace tests and full Tier 1 remain UNRUN in this review. |
+| Proof driver | The Genesis driver accepted nine positive fixture rows and the two exact required refusals. Six planted mutations produced the expected FAIL or UNRUN outcomes, and a different candidate tree was refused. These eight controls exercised the receipt parser and roll-up. The full shell self-test encountered a false note-publication failure on Darwin when the consumer exited early (pipeline statuses 141 and 0). The expected note was present and reading it fully returned 0 and 0. A separate Homebrew Bash verifier run timed out; the system Bash replay verified the same partial fixture. `fa-0hs4.2.4` tracks both reproducible shell observations. |
+| Dependency and release scope | Both audited lockfiles still resolve `curve25519-dalek` 4.1.3. The prior locked audit failed on `RUSTSEC-2026-0620`, whose published exposure is the x86-64 AVX-512 backend. The repair remains with `fa-dalek-audit-bs17`. Source-only procedure and invariant counts provide an inventory, and all 20 performance rows remain inactive. |
+
+The retained executables used above are identified by SHA-256 prefixes. They
+are `645405f8c456` (CLI), `8bf31be51b27` (daemon), `67dae7a62ca6` (MCP),
+and `3b33a4ac4a0d` (offline verifier). These results apply to those executables
+and inputs. The scoreboard still declares 33 runnable probes and 55 gate
+criteria with 36 positive expectations, two expected refusals and 17 absent.
+The new `local_proof_verify.sh --genesis` path interprets the eleven observed
+criteria from a stable retained v3 test receipt. The generated table still
+shows Genesis UNMET from its expectation-only all-`works` predicate.
+`fa-ubl0.3` owns the observed verdict, with both required refusals retained.
+
+**Vision checklist and acceptance gaps.**
+
+| Goals | What the evidence supports | Decisive remaining acceptance and owners |
+|---|---|---|
+| V01, V02, V08, V10, V11 · Posting, journals, reservations and migration | The CLI exercised a persisted two-leg entry through the N-leg kernel, lawful refusals and journal-derived verification. The public workload evidence includes complete attributed extracts with explicitly modeled counterparts. | Exercise ordered retries after uncertain publication, held capacity, staged invisibility and atomic migration activation against the independent fold. `fa-lm7`, `fa-nl7`, `fa-zddh`, `fa-0fl`. |
+| V03, V34 · Maintained reads and cost | The native and functional maintained paths, historical fold and exact tail have real implementations. Existing scoped work counts show bounded reads in some paths and increasing scanned rows in others. | Run the §17 workload matrix with the registered source and live incumbent. Preserve field work counts, cache and tail basis, fsync floor, crash or cold fallback, gross memory and lag. `fa-715`, `fa-rcw1`, `fa-vtzt`, `fa-ykbp`. |
+| V04–V06 · Period law, recorded time and restatement | The refusal probe covered period law on the retained CLI. Code enforces period state inside the witnessed transaction and retains issued and later restated views. | Run both publication orders under the pinned substrate and prove that a later issued restatement leaves the earlier report and approval evidence replayable. `fa-0fl`, `fa-75j4`, `fa-wrrw`, `fa-vdc`. |
+| V07, V09 · Close and scheduled effects | Retained close actions and recurring, asset, FX and bank checks exist in source with narrower support than the complete close workflow. | Combine the public 128-task bound and 12 KiB envelope with local source revalidation. Run at least 40 meaningful tasks including recurring drafts and full FX discovery. Resume after a durable partial receipt, reject a stale source even when net effects cancel, then attest and issue from the completed basis. `fa-4o0`, `fa-0bi`, `fa-chk8`, `fa-nfq2.1`. |
+| V12, V13, V15, V37 · Exact accounting laws and control detail | Integer amounts, wide rounding, lots, native AR/AP, explicit bank layouts, matured installments and audited functional profiles are implemented for specified inputs. | Preserve historical unit identities, derived carrying and relief laws, source-bound external detail and aging-to-control ties, including zero-net omissions, stale allocations, and unsupported legacy identities. `fa-thp`, `fa-pvt7`, `fa-03s`, `fa-y1vr`, `fa-0hs4.9`. |
+| V14, V16–V18 · Provenance, offline proof and custody | Independent verification is demonstrated for a source-bound report at a fixed coordinate. Source also contains checkpoint continuity, witness and scoped evidence mechanisms. | Authenticate the reported scope independently of the producer. Preserve key, epoch, original source and redaction semantics. Finish cross-epoch receipt and witness policy qualification, including refusal after a trust-anchor or Book change. Substrate-dependent erasure stays absent until its checker is live. `fa-ge0y`, `fa-70h4`, `fa-qtfd`, `fa-v74`. |
+| V19–V21, V23–V24 · Authority, Canon and surfaces | The retained transports served a pinned report. Source has scoped tokens, retirement, access receipts, rule admission, approval and commit-time reproduction. | On CLI, fad-hosted MCP and embedded paths, verify issued independent Human authority, scope agreement after access journaling, revocation, expiry and redirection through usable refusal fixes. Retain full commit-time SoD and `confirm_plan` controls. `fa-651f`, `fa-7dw`, `fa-c34`, `fa-we7`, `fa-z5u`, `fa-y6eu`. |
+| V22, V25 · Drafts, scenarios and query composition | In-book scratch replay and gated promotion are real. Local portable proof supports additive Original proposals, including its dimensioned profile. Public native scenario source can execute typed FX batches. Local query source has bounded open-item continuation with exact-unit checks. | Keep supported additive offline replay and ordered native FX behavior on one candidate. Retain original rates, carrying operations, planner policy and ordered effects before claiming offline FX replay. A restricted recipient must see a typed refusal until that profile can be recomputed. Complete correlated valid-time query work. `fa-k07b`, `fa-0m9r`, `fa-70h4.1`, `fa-5c1`. |
+| V26–V27 · Statements and consolidation | Custom layouts, historical issuance, calibrated presentations and portable parent stock have concrete source paths. Public cross-book code retains common-instant, translation, CTA and intercompany behavior. | Independently check entity membership, exact rates, translations, eliminations, minority interests and top-side effects at the chosen member coordinates. Reject a different parent, rate, member or historical instant, including a changed input with the same net result. `fa-bwri`, `fa-76hy`, `fa-259c`, `fa-oimc`. |
+| V28–V31, V38–V39 · Professional workflows and interop | Source registers 71 forensic procedures. The publicly retained BLMIS and government-ledger executions have exact bounded source comparisons. Part 370 and receivership have runnable scoreboard probes. Native audit extract formats disclose their own profile. | Use independently retained populations and expectations for the six reader workflows. Require regulator-format and representative near-miss validation for the claims made. Retain unanswered or branched scenarios in the public-record case studies. `fa-wwip`, `fa-4psc`, `fa-p370`, `fa-k07b`, `fa-ipom`, `fa-yugf`. |
+| V32–V33 · Independent tests and models | The reference engine is separate from production arithmetic. Registered lab artifacts, constructive proofs and bounded model results cover stated predicates. | Execute full generated-history and crash campaigns, check reference trace and evidence-class coverage, and run fuzz, differential and planted fault controls on the reconciled candidate. `fa-2ihd`, `fa-0fl`, `fa-sa4w`, `fa-apde`, `fa-yrhb`. |
+| V35–V36 · Credible qualification and delivery | The gate machinery and installer exist. The exact-tree ledger, full native verdict, live performance matrix and downloadable artifacts are outstanding. | Require matching candidate and proof tree, release graph reachability, independent installed-verifier checks, distinct-builder results and four publications within the proven scope. `fa-0hs4.2`, `fa-ygj2`, `fa-0hs4.3`, `fa-nfq2.2`, `fa-q5kx`, `fa-rdid`, `fa-nfq2`. |
+
+**Bridge and evidence order.**
+
+1. Recover a trustworthy candidate. Reconcile through `fa-nfq2.1` with both
+   tip inventories and negative controls preserved. Make the current dependency
+   audit green through its pinned foundation owner. Record exact-tree Tier 0
+   and a canonical Tier 1 proof with a complete native test inventory.
+2. Qualify the joint ledger mechanics before timing them. Include ordered
+   effects, prepared publication in both orders, exact retry after lost
+   acknowledgement, evidence/approval invalidation, and uninterrupted old
+   certificate replay. A synthetic proof-driver fixture exercises the driver.
+   The executed ledger tests supply the actual Genesis and workflow evidence.
+3. Exercise the reader questions on the same candidate. The agent's reviewed
+   close binds authority and effects to the final issued package. The CPA and
+   receiver reproduce the selected audit population or deposits with two
+   independent controls. The trustee pins the appointment and estate branch.
+   The expert verifies a supported counterfactual while the investigator
+   replays source citations and the governed access trail. Select scope,
+   trust anchors, source and report digests independently of the producer.
+   Perturb one source record, rate, signer, dimension, or order at a time.
+4. Measure and publish only after those predicates hold. Run the reference
+   workload, including 1M entries and 40 close tasks, with the incumbent in
+   the same invocation. Check target linkage, install shipped artifacts into
+   a fresh destination and run the standalone verifier offline with golden
+   and tampered inputs. Bind reader, measurement and artifact evidence to the
+   one delivered tree.
+
+The live graph initially had 580 issues, and the G4 milestone reached 170
+including itself. G1-05 and G3-03 had owners outside that chain. The composed
+workflow also lacked links to the observed Genesis work and full Tier 1.
+GOV-02 and GOV-03 fell outside the release chain. The bridge adds those six
+links and the `fa-nfq2.2` graph-coverage control. It makes a missing blocking
+path visible even when the graph is acyclic. The full-gate work also blocks
+on `fa-0hs4.2.4` for the two reproducible shell observations. Existing
+product owners cover the identified accounting, authority, proof, format
+and measurement gaps. Closing issue records alone would still leave the
+same-tree runtime and publication predicates to prove.
+
+The revised live graph has 582 issues (119 open, 221 in progress, 242 closed).
+The release chain reaches 185 records and all 20 named absent gate or
+governance owners. Replacing either of the two missing §19 blocking links
+with an informational link in a read-only graph copy leaves its owner
+unreachable. Both `br dep cycles --include-closed` and the computed `bv`
+cycle result were empty. The existing closure checker found proof debt on
+all 242 historical closures. The exact-ID Beads exporter exited 65 with 104
+undeclared existing record changes. The new records and links are visible
+in the live database and await a coordinated tracked export.
+
 #### Current-cut refresh (2026-12-05)
 
 FrankenAccounting already runs a useful accounting-to-evidence workflow. It has a durable posting kernel, historical reporting, and a standalone verifier that answers independently selected questions for supported artifacts. Release qualification depends first on reconciling the two histories of `main` and then proving their combined behavior. Both histories contain features and negative controls the other lacks.
