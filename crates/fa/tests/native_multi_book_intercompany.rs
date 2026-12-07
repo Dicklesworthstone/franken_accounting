@@ -24,6 +24,7 @@ use fgdb_types::{CommitSeq, VId};
 const PRINCIPAL: VId = VId(0x7654);
 const JANUARY: &str = "FY2026-P01";
 const FEBRUARY: &str = "FY2026-P02";
+const DECEMBER: &str = "FY2026-P12";
 
 fn day(month: u8, date: u8) -> DateDay {
     DateDay::from_ymd(2026, month, date).unwrap()
@@ -213,6 +214,93 @@ impl Ledger {
         self.commit(proposal)
     }
 
+    fn post_on(
+        &mut self,
+        key: &str,
+        at: DateDay,
+        debit: &str,
+        credit: &str,
+        amount: i128,
+    ) -> EntryRef {
+        let proposal = self.proposal(key, at, debit, credit, self.unit, amount);
+        self.commit(proposal)
+    }
+
+    fn open_period(&mut self, period: &str) {
+        self.book
+            .transition_period(
+                period,
+                PeriodTransition::Open,
+                PRINCIPAL,
+                1,
+                format!("open-{period}").as_bytes(),
+                &cap(&["close"]),
+            )
+            .unwrap()
+            .unwrap();
+    }
+
+    fn closing_routes(&mut self, retained: &str, key: &[u8]) {
+        let id = self.book.context().book_id;
+        let description = self
+            .book
+            .seal_text("Reviewed income closing routes")
+            .unwrap();
+        self.book
+            .set_closing_routes(
+                fa::ClosingRoutesRequest {
+                    principal: PRINCIPAL,
+                    effective_from: day(1, 1),
+                    routes: [
+                        (account_vid(id, "revenue"), account_vid(id, retained)),
+                        (account_vid(id, "expense"), account_vid(id, retained)),
+                    ]
+                    .into(),
+                    idempotency_key: key.to_vec(),
+                    description,
+                },
+                &cap(&["read", "schema_change"]),
+            )
+            .unwrap()
+            .unwrap();
+    }
+
+    fn configure_closing(&mut self, retained: &str) {
+        self.role("retained", "retained_earnings");
+        self.open_period("FY2026-CLOSE");
+        self.closing_routes(retained, b"income-closing-routes");
+    }
+
+    fn close_income(&mut self, key: &str) -> EntryRef {
+        let capability = cap(&["read", "post", "close"]);
+        let prepared = self
+            .book
+            .prepare_year_end_close(
+                &fa::YearEndCloseRequest {
+                    fiscal_year: 2026,
+                    closing_period: "FY2026-CLOSE".into(),
+                },
+                &capability,
+            )
+            .unwrap()
+            .unwrap();
+        let mut template = self.proposal(key, day(12, 31), "cash", "capital", self.unit, 0);
+        template.class = EntryClass::CLOSING;
+        template.effective_period = Some(fa_model::PeriodRef {
+            calendar: self.book.context().calendar.id.clone(),
+            code: "FY2026-CLOSE".into(),
+        });
+        template.legs.clear();
+        template.unit_totals.clear();
+        let intent = fa::PostIntent::new(prepared.proposal(template).unwrap(), Vec::new()).unwrap();
+        let plan = self.book.plan(intent, &capability).unwrap().unwrap();
+        self.book
+            .commit_plan(plan, &capability)
+            .unwrap()
+            .unwrap()
+            .entry_ref()
+    }
+
     fn reverse(&mut self, key: &str, target: EntryRef, at: DateDay) {
         let (entry, _) = self.book.read_entry(target.vid).unwrap().unwrap();
         let mut proposal = entry.proposal;
@@ -328,6 +416,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(currency: &str, marked: bool) -> Self {
+        Self::new_in_month(currency, marked, 1)
+    }
+
+    fn new_in_month(currency: &str, marked: bool, month: u8) -> Self {
         let chart = [
             ("cash", AccountType::ASSET),
             ("investment", AccountType::ASSET),
@@ -365,28 +457,40 @@ impl Fixture {
             .unwrap();
         let mut parent = Ledger::new(122, "USD", &[], &chart);
         let mut subsidiary = Ledger::new(123, currency, &[], &chart);
+        if month == 12 {
+            for ledger in [&mut group, &mut parent, &mut subsidiary] {
+                ledger.open_period(DECEMBER);
+            }
+        }
         if marked {
             parent.role("receivable", "intercompany");
             subsidiary.role("payable", "intercompany");
             group.role("receivable", "intercompany");
             group.role("payable", "intercompany");
         }
-        parent.post("parent-capital", "cash", "capital", 100_000);
-        parent.post(
+        parent.post_on("parent-capital", day(month, 15), "cash", "capital", 100_000);
+        parent.post_on(
             "investment",
+            day(month, 15),
             "investment",
             "cash",
             if currency == "USD" { 50_000 } else { 35_000 },
         );
-        subsidiary.post("subsidiary-capital", "cash", "capital", 50_000);
+        subsidiary.post_on(
+            "subsidiary-capital",
+            day(month, 15),
+            "cash",
+            "capital",
+            50_000,
+        );
         let translation = if currency == "USD" {
             None
         } else {
             subsidiary.role("capital", "contributed_capital");
             subsidiary.role("retained", "retained_earnings");
-            let historical = subsidiary.rate(7, 10, day(1, 15), FxRatePurpose::SpotClose);
-            let closing = subsidiary.rate(3, 4, day(1, 31), FxRatePurpose::PeriodClose);
-            let average = subsidiary.rate(18, 25, day(1, 31), FxRatePurpose::PeriodAverage);
+            let historical = subsidiary.rate(7, 10, day(month, 15), FxRatePurpose::SpotClose);
+            let closing = subsidiary.rate(3, 4, day(month, 31), FxRatePurpose::PeriodClose);
+            let average = subsidiary.rate(18, 25, day(month, 31), FxRatePurpose::PeriodAverage);
             Some(NativeCurrentRateSelection {
                 reporting_unit: group.unit,
                 cta_account: "cta".into(),
@@ -971,4 +1075,446 @@ fn equal_valued_repairing_changes_provenance_and_unknown_group_entities_refuse_n
             .refuses_group(&unknown)
             .contains("unknown group entity")
     );
+}
+
+#[test]
+fn intrinsic_closing_attributes_current_foreign_income_to_retained_equity_and_pins_history() {
+    let mut fixture = Fixture::new_in_month("CAD", false, 12);
+    fixture.parent.role("revenue", "intercompany_activity");
+    fixture.subsidiary.role("expense", "intercompany_activity");
+    let left = fixture
+        .parent
+        .post_on("closed-fee", day(12, 20), "cash", "revenue", 7_200);
+    let right = fixture
+        .subsidiary
+        .post_on("closed-fee", day(12, 20), "expense", "cash", 10_000);
+    let selections = fixture.selections(&[fixture.pair("closed-fee", left, 1, right, 0)]);
+    fixture.parent.configure_closing("retained");
+    fixture.subsidiary.configure_closing("retained");
+    fixture.parent.close_income("parent-first-close");
+    fixture.subsidiary.close_income("subsidiary-first-close");
+    let heads = [
+        fixture.group.book.head().unwrap(),
+        fixture.parent.book.head().unwrap(),
+        fixture.subsidiary.book.head().unwrap(),
+    ];
+    let members = fixture.members(DECEMBER, &selections, [Some(heads[1]), Some(heads[2])]);
+    let report = fixture.run(DECEMBER, &members);
+    let fee = &report.intercompany[0];
+    assert_eq!((fee.left.stock_net, fee.right.stock_net), (0, 0));
+    assert_eq!(
+        (fee.left.income_net, fee.right.income_net),
+        (-7_200, 10_000)
+    );
+    let parent = fee.left.closing.as_ref().unwrap();
+    let subsidiary = fee.right.closing.as_ref().unwrap();
+    assert_eq!(
+        (parent.closed_net, parent.current_closed_net),
+        (-7_200, -7_200)
+    );
+    assert_eq!(
+        (subsidiary.closed_net, subsidiary.current_closed_net),
+        (10_000, 10_000)
+    );
+    assert_eq!(parent.retained_earnings_account, "retained");
+    let retained = account_vid(fixture.group.book.context().book_id, "retained").0;
+    let eliminated: Vec<_> = report
+        .group
+        .run
+        .eliminations
+        .iter()
+        .filter(|entry| entry.code.contains("closed-fee"))
+        .flat_map(|entry| &entry.legs)
+        .collect();
+    assert_eq!(eliminated.len(), 2);
+    assert!(eliminated.iter().all(|leg| leg.account_id == retained));
+    assert_eq!(value(&report.group.run.balance_sheet, "assets"), 102_200);
+    assert_eq!(
+        value(&report.group.run.balance_sheet, "total_equity"),
+        102_200
+    );
+    assert_eq!(value(&report.group.run.balance_sheet, "balance_check"), 0);
+    assert_eq!(value(&report.group.run.income_statement, "net_income"), 0);
+    assert_eq!(
+        report.translations[0]
+            .result
+            .statement
+            .ending_retained_earnings_reporting,
+        -7_200
+    );
+    assert_eq!(
+        heads,
+        [
+            fixture.group.book.head().unwrap(),
+            fixture.parent.book.head().unwrap(),
+            fixture.subsidiary.book.head().unwrap()
+        ]
+    );
+
+    // A later reclose cannot hide an unselected gross posting from a marked
+    // account, or change the exact closing sources of an earlier report.
+    fixture.parent.post_on(
+        "unselected-after-close",
+        day(12, 22),
+        "cash",
+        "revenue",
+        100,
+    );
+    fixture.parent.close_income("parent-reclose-unselected");
+    assert!(
+        fixture
+            .parent
+            .refuses(DECEMBER, &selections[0])
+            .contains("unselected gross native")
+    );
+    let replay = fixture.members(DECEMBER, &selections, [Some(heads[1]), Some(heads[2])]);
+    assert_eq!(fixture.run(DECEMBER, &replay), report);
+}
+
+#[test]
+fn intrinsic_closing_matches_a_closed_peer_with_an_unclosed_reporting_currency_peer() {
+    let mut fixture = Fixture::new_in_month("USD", false, 12);
+    let left = fixture
+        .parent
+        .post_on("mixed-fee", day(12, 20), "cash", "revenue", 500);
+    let right = fixture
+        .subsidiary
+        .post_on("mixed-fee", day(12, 20), "expense", "cash", 500);
+    let selections = fixture.selections(&[fixture.pair("mixed-fee", left, 1, right, 0)]);
+    fixture.parent.configure_closing("retained");
+    fixture.parent.close_income("only-parent-close");
+    let members = fixture.members(DECEMBER, &selections, [None, None]);
+    let report = fixture.run(DECEMBER, &members);
+    assert_eq!(
+        (
+            report.intercompany[0].left.stock_net,
+            report.intercompany[0].right.stock_net
+        ),
+        (0, 500)
+    );
+    assert!(report.intercompany[0].right.closing.is_none());
+    let id = fixture.group.book.context().book_id;
+    let accounts: std::collections::BTreeSet<_> = report
+        .group
+        .run
+        .eliminations
+        .iter()
+        .filter(|entry| entry.code.contains("mixed-fee"))
+        .flat_map(|entry| entry.legs.iter().map(|leg| leg.account_id))
+        .collect();
+    assert_eq!(
+        accounts,
+        [account_vid(id, "retained").0, account_vid(id, "expense").0].into()
+    );
+    assert_eq!(value(&report.group.run.balance_sheet, "assets"), 100_000);
+    assert_eq!(value(&report.group.run.balance_sheet, "balance_check"), 0);
+    assert_eq!(value(&report.group.run.income_statement, "net_income"), 0);
+}
+
+#[test]
+fn intrinsic_closing_preserves_zero_total_stock_portions_after_economic_reversal_and_reclose() {
+    let mut fixture = Fixture::new_in_month("USD", false, 12);
+    let left = fixture
+        .parent
+        .post_on("reversed-closed-fee", day(12, 20), "cash", "revenue", 500);
+    let right =
+        fixture
+            .subsidiary
+            .post_on("reversed-closed-fee", day(12, 20), "expense", "cash", 500);
+    let selections = fixture.selections(&[fixture.pair("reversed-closed-fee", left, 1, right, 0)]);
+    fixture.parent.configure_closing("retained");
+    fixture.subsidiary.configure_closing("retained");
+    fixture.parent.close_income("parent-before-reversal");
+    fixture
+        .subsidiary
+        .close_income("subsidiary-before-reversal");
+    fixture
+        .parent
+        .reverse("parent-economic-reversal", left, day(12, 21));
+    fixture
+        .subsidiary
+        .reverse("subsidiary-economic-reversal", right, day(12, 21));
+    let members = fixture.members(DECEMBER, &selections, [None, None]);
+    let reversed = fixture.run(DECEMBER, &members);
+    let fee = &reversed.intercompany[0];
+    assert_eq!((fee.left.stock_net, fee.right.stock_net), (500, -500));
+    assert_eq!((fee.left.income_net, fee.right.income_net), (0, 0));
+    assert_eq!(fee.left.closing.as_ref().unwrap().closed_net, -500);
+    assert_eq!(fee.right.closing.as_ref().unwrap().closed_net, 500);
+    let legs: Vec<_> = reversed
+        .group
+        .run
+        .eliminations
+        .iter()
+        .filter(|entry| entry.code.contains("reversed-closed-fee"))
+        .flat_map(|entry| &entry.legs)
+        .collect();
+    assert_eq!(
+        legs.len(),
+        4,
+        "zero total economic stock retains both physical carrying portions"
+    );
+    assert_eq!(value(&reversed.group.run.balance_sheet, "balance_check"), 0);
+    assert_eq!(
+        value(&reversed.group.run.balance_sheet, "total_equity"),
+        100_000
+    );
+
+    fixture.parent.close_income("parent-after-reversal");
+    fixture.subsidiary.close_income("subsidiary-after-reversal");
+    let members = fixture.members(DECEMBER, &selections, [None, None]);
+    let reclosed = fixture.run(DECEMBER, &members);
+    for endpoint in [
+        &reclosed.intercompany[0].left,
+        &reclosed.intercompany[0].right,
+    ] {
+        assert_eq!(endpoint.stock_net, 0);
+        assert_eq!(endpoint.closing.as_ref().unwrap().closed_net, 0);
+    }
+    assert_eq!(
+        value(&reclosed.group.run.balance_sheet, "total_equity"),
+        100_000
+    );
+    assert_eq!(value(&reclosed.group.run.balance_sheet, "balance_check"), 0);
+    assert_ne!(reclosed.input_digest, reversed.input_digest);
+}
+
+#[test]
+fn intrinsic_closing_refuses_different_retained_routes_and_netted_gross_attribution() {
+    let mut wrong = Fixture::new_in_month("USD", false, 12);
+    let left = wrong
+        .parent
+        .post_on("wrong-route-fee", day(12, 20), "cash", "revenue", 500);
+    let right = wrong
+        .subsidiary
+        .post_on("wrong-route-fee", day(12, 20), "expense", "cash", 500);
+    let selected = wrong.selections(&[wrong.pair("wrong-route-fee", left, 1, right, 0)]);
+    wrong.parent.configure_closing("capital");
+    wrong.parent.close_income("wrong-equity-close");
+    let before = wrong.parent.book.head().unwrap();
+    assert!(
+        wrong
+            .parent
+            .refuses(DECEMBER, &selected[0])
+            .contains("original route map")
+    );
+    assert_eq!(wrong.parent.book.head().unwrap(), before);
+
+    let mut netted = Fixture::new_in_month("CAD", false, 12);
+    let left = netted
+        .parent
+        .post_on("netted-fee", day(12, 20), "cash", "revenue", 7_200);
+    let right = netted
+        .subsidiary
+        .post_on("netted-fee", day(12, 20), "expense", "cash", 10_000);
+    netted
+        .subsidiary
+        .post_on("unrelated-refund", day(12, 21), "cash", "expense", 9_000);
+    let selected = netted.selections(&[netted.pair("netted-fee", left, 1, right, 0)]);
+    netted.parent.configure_closing("retained");
+    netted.subsidiary.configure_closing("retained");
+    netted.parent.close_income("parent-netted-close");
+    netted.subsidiary.close_income("subsidiary-netted-close");
+    let members = netted.members(DECEMBER, &selected, [None, None]);
+    let before = netted.group.book.head().unwrap();
+    let refusal = netted
+        .group
+        .book
+        .consolidate_member_books(PRINCIPAL, &cap(&["read"]), DECEMBER, None, &members)
+        .unwrap()
+        .unwrap_err();
+    assert!(refusal.to_string().contains("gross"), "{refusal}");
+    assert_eq!(netted.group.book.head().unwrap(), before);
+}
+
+#[test]
+fn intrinsic_closing_carries_prior_foreign_pairs_and_their_later_economic_reversals() {
+    let mut fixture = Fixture::new_in_month("CAD", false, 12);
+    let left = fixture
+        .parent
+        .post_on("prior-closed-fee", day(12, 20), "cash", "revenue", 7_200);
+    let right =
+        fixture
+            .subsidiary
+            .post_on("prior-closed-fee", day(12, 20), "expense", "cash", 10_000);
+    let mut selections = fixture.selections(&[fixture.pair("prior-closed-fee", left, 1, right, 0)]);
+    fixture.parent.configure_closing("retained");
+    fixture.subsidiary.configure_closing("retained");
+    fixture.parent.close_income("parent-december-close");
+    fixture.subsidiary.close_income("subsidiary-december-close");
+    let members = fixture.members(DECEMBER, &selections, [None, None]);
+    let december = fixture.run(DECEMBER, &members);
+    let carry = december
+        .translation_carry(fixture.subsidiary.book.context().book_id)
+        .unwrap();
+    for ledger in [
+        &mut fixture.group,
+        &mut fixture.parent,
+        &mut fixture.subsidiary,
+    ] {
+        ledger
+            .book
+            .create_periods(2027, PRINCIPAL, &cap(&["read", "schema_change"]))
+            .unwrap()
+            .unwrap();
+        ledger.open_period("FY2027-P01");
+    }
+    let through = DateDay::from_ymd(2027, 1, 31).unwrap();
+    let closing = fixture
+        .subsidiary
+        .rate(4, 5, through, FxRatePurpose::PeriodClose);
+    let average = fixture
+        .subsidiary
+        .rate(18, 25, through, FxRatePurpose::PeriodAverage);
+    let selected = selections[1].translation.as_mut().unwrap();
+    selected.opening = Some(carry);
+    selected.closing_rate = closing;
+    selected.average_rate = average;
+    let members = fixture.members("FY2027-P01", &selections, [None, None]);
+    let january = fixture.run("FY2027-P01", &members);
+    assert_eq!(value(&january.group.run.balance_sheet, "assets"), 104_200);
+    assert_eq!(value(&january.group.run.balance_sheet, "balance_check"), 0);
+    assert_eq!(
+        january.translations[0].result.intercompany_carry[0].reporting_net,
+        7_200
+    );
+    assert_eq!(
+        january.intercompany[0]
+            .right
+            .closing
+            .as_ref()
+            .unwrap()
+            .current_closed_net,
+        0
+    );
+
+    let reversed_on = DateDay::from_ymd(2027, 1, 20).unwrap();
+    fixture
+        .parent
+        .reverse("parent-next-year-reversal", left, reversed_on);
+    fixture
+        .subsidiary
+        .reverse("subsidiary-next-year-reversal", right, reversed_on);
+    let members = fixture.members("FY2027-P01", &selections, [None, None]);
+    let reversed = fixture.run("FY2027-P01", &members);
+    assert_eq!(value(&reversed.group.run.balance_sheet, "assets"), 105_000);
+    assert_eq!(value(&reversed.group.run.balance_sheet, "balance_check"), 0);
+    assert_eq!(value(&reversed.group.run.income_statement, "net_income"), 0);
+    let translated = &reversed.translations[0].result;
+    assert_eq!(translated.intercompany_carry[0].functional_net, 0);
+    assert_eq!(translated.intercompany_carry[0].reporting_net, 0);
+    assert_eq!(translated.statement.ending_retained_earnings_reporting, 0);
+    assert_eq!(
+        translated
+            .statement
+            .cta_schedule
+            .ending_cumulative_cta_credit,
+        5_000
+    );
+    assert_eq!(
+        (
+            reversed.intercompany[0].left.stock_net,
+            reversed.intercompany[0].right.stock_net
+        ),
+        (7_200, -10_000)
+    );
+    let legs: Vec<_> = reversed
+        .group
+        .run
+        .eliminations
+        .iter()
+        .filter(|entry| entry.code.contains("prior-closed-fee"))
+        .flat_map(|entry| &entry.legs)
+        .collect();
+    assert_eq!(legs.len(), 4);
+}
+
+#[test]
+fn intrinsic_closing_refuses_mixed_foreign_current_income_without_mutation() {
+    let mut fixture = Fixture::new_in_month("CAD", false, 12);
+    let left = fixture
+        .parent
+        .post_on("mixed-current-fee", day(12, 20), "cash", "revenue", 7_200);
+    let right =
+        fixture
+            .subsidiary
+            .post_on("mixed-current-fee", day(12, 20), "expense", "cash", 10_000);
+    let selections = fixture.selections(&[fixture.pair("mixed-current-fee", left, 1, right, 0)]);
+    fixture.parent.configure_closing("retained");
+    fixture.subsidiary.configure_closing("retained");
+    fixture.parent.close_income("mixed-parent-close");
+    fixture.subsidiary.close_income("mixed-subsidiary-close");
+    fixture
+        .parent
+        .reverse("mixed-parent-reversal", left, day(12, 21));
+    fixture
+        .subsidiary
+        .reverse("mixed-subsidiary-reversal", right, day(12, 21));
+    let members = fixture.members(DECEMBER, &selections, [None, None]);
+    let heads = [
+        fixture.group.book.head().unwrap(),
+        fixture.parent.book.head().unwrap(),
+        fixture.subsidiary.book.head().unwrap(),
+    ];
+    let refusal = fixture
+        .group
+        .book
+        .consolidate_member_books(PRINCIPAL, &cap(&["read"]), DECEMBER, None, &members)
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        refusal.to_string().contains("current") && refusal.to_string().contains("clos"),
+        "{refusal}"
+    );
+    assert_eq!(
+        heads,
+        [
+            fixture.group.book.head().unwrap(),
+            fixture.parent.book.head().unwrap(),
+            fixture.subsidiary.book.head().unwrap()
+        ]
+    );
+
+    // The selected pair can remain entirely unclosed while an unrelated
+    // current-period income population has already reached retained equity.
+    // Empty per-pair Closing metadata must still preserve that whole-member fact.
+    let mut unrelated = Fixture::new_in_month("CAD", false, 12);
+    unrelated.subsidiary.post_on(
+        "external-before-close",
+        day(12, 19),
+        "cash",
+        "revenue",
+        1_000,
+    );
+    unrelated.subsidiary.configure_closing("retained");
+    unrelated.subsidiary.close_income("external-only-close");
+    let left = unrelated.parent.post_on(
+        "after-external-close",
+        day(12, 20),
+        "cash",
+        "revenue",
+        7_200,
+    );
+    let right = unrelated.subsidiary.post_on(
+        "after-external-close",
+        day(12, 20),
+        "expense",
+        "cash",
+        10_000,
+    );
+    let selected =
+        unrelated.selections(&[unrelated.pair("after-external-close", left, 1, right, 0)]);
+    let members = unrelated.members(DECEMBER, &selected, [None, None]);
+    let before = unrelated.group.book.head().unwrap();
+    let refusal = unrelated
+        .group
+        .book
+        .consolidate_member_books(PRINCIPAL, &cap(&["read"]), DECEMBER, None, &members)
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        refusal.to_string().contains("current") && refusal.to_string().contains("clos"),
+        "{refusal}"
+    );
+    assert_eq!(unrelated.group.book.head().unwrap(), before);
 }

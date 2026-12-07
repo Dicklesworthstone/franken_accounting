@@ -599,6 +599,28 @@ fn native_intercompany_presentation(
                     hex(&contribution.entry.entry_digest),
                     hex(&contribution.source_digest.0),
                 ));
+                let closing = match &contribution.closing {
+                    Some(closing) => {
+                        let closed = render_amount(
+                            Amount::new(contribution.functional_unit, closing.closed_net),
+                            units,
+                        )?;
+                        let current = render_amount(
+                            Amount::new(contribution.functional_unit, closing.current_closed_net),
+                            units,
+                        )?;
+                        human.push(format!(
+                            "    carried in retained earnings {}: {}; current income closed {}",
+                            closing.retained_earnings_account, closed, current,
+                        ));
+                        obj(vec![
+                            ("retained_earnings_account", s(&closing.retained_earnings_account)),
+                            ("closed_net", s(closed)),
+                            ("current_closed_net", s(current)),
+                        ])
+                    }
+                    None => Json::Null,
+                };
                 Ok(obj(vec![
                     ("book_id", s(contribution.book_id.to_hex())),
                     ("entity", s(&contribution.entity_code)),
@@ -612,6 +634,7 @@ fn native_intercompany_presentation(
                     ),
                     ("stock_net", s(stock)),
                     ("income_net", s(activity)),
+                    ("closing", closing),
                     ("source_digest", s(hex(&contribution.source_digest.0))),
                 ]))
             };

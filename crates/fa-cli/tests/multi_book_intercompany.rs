@@ -201,17 +201,17 @@ impl Fixture {
             (
                 &f.group,
                 "group-chart.json",
-                r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"1200","name":"Intercompany receivable","type":"Asset","unit":"USD","roles":["intercompany"]},{"code":"1500","name":"Investment","type":"Asset","unit":"USD","roles":["investment_in_subsidiary"]},{"code":"2100","name":"Intercompany payable","type":"Liability","unit":"USD","roles":["intercompany"]},{"code":"3000","name":"Capital","type":"Equity","unit":"USD","roles":["contributed_capital"]},{"code":"3200","name":"NCI","type":"Equity","unit":"USD","roles":["noncontrolling_interest"]},{"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"},{"code":"5000","name":"Expense","type":"Expense","unit":"USD"},{"code":"5900","name":"NCI income","type":"Expense","unit":"USD","roles":["noncontrolling_interest_income"]}]}"#,
+                r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"1200","name":"Intercompany receivable","type":"Asset","unit":"USD","roles":["intercompany"]},{"code":"1500","name":"Investment","type":"Asset","unit":"USD","roles":["investment_in_subsidiary"]},{"code":"2100","name":"Intercompany payable","type":"Liability","unit":"USD","roles":["intercompany"]},{"code":"3000","name":"Capital","type":"Equity","unit":"USD","roles":["contributed_capital"]},{"code":"3100","name":"Retained earnings","type":"Equity","unit":"USD"},{"code":"3200","name":"NCI","type":"Equity","unit":"USD","roles":["noncontrolling_interest"]},{"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"},{"code":"5000","name":"Expense","type":"Expense","unit":"USD"},{"code":"5900","name":"NCI income","type":"Expense","unit":"USD","roles":["noncontrolling_interest_income"]}]}"#,
             ),
             (
                 &f.parent.path,
                 "parent-chart.json",
-                r#"{"accounts":[{"code":"P100","name":"Cash","type":"Asset","unit":"USD"},{"code":"P120","name":"Intercompany receivable","type":"Asset","unit":"USD","roles":["intercompany"]},{"code":"P150","name":"Investment","type":"Asset","unit":"USD"},{"code":"P300","name":"Capital","type":"Equity","unit":"USD"},{"code":"P400","name":"Revenue","type":"Revenue","unit":"USD"}]}"#,
+                r#"{"accounts":[{"code":"P100","name":"Cash","type":"Asset","unit":"USD"},{"code":"P120","name":"Intercompany receivable","type":"Asset","unit":"USD","roles":["intercompany"]},{"code":"P150","name":"Investment","type":"Asset","unit":"USD"},{"code":"P300","name":"Capital","type":"Equity","unit":"USD"},{"code":"P310","name":"Retained earnings","type":"Equity","unit":"USD","roles":["retained_earnings"]},{"code":"P400","name":"Revenue","type":"Revenue","unit":"USD"}]}"#,
             ),
             (
                 &f.subsidiary.path,
                 "subsidiary-chart.json",
-                r#"{"accounts":[{"code":"S100","name":"Cash","type":"Asset","unit":"USD"},{"code":"S210","name":"Intercompany payable","type":"Liability","unit":"USD","roles":["intercompany"]},{"code":"S300","name":"Capital","type":"Equity","unit":"USD"},{"code":"S400","name":"Revenue","type":"Revenue","unit":"USD"},{"code":"S500","name":"Expense","type":"Expense","unit":"USD"}]}"#,
+                r#"{"accounts":[{"code":"S100","name":"Cash","type":"Asset","unit":"USD"},{"code":"S210","name":"Intercompany payable","type":"Liability","unit":"USD","roles":["intercompany"]},{"code":"S300","name":"Capital","type":"Equity","unit":"USD"},{"code":"S310","name":"Retained earnings","type":"Equity","unit":"USD","roles":["retained_earnings"]},{"code":"S400","name":"Revenue","type":"Revenue","unit":"USD"},{"code":"S500","name":"Expense","type":"Expense","unit":"USD"}]}"#,
             ),
         ] {
             let path = f.file(name, chart);
@@ -381,6 +381,59 @@ impl Fixture {
         Entry::posted(&self.ok(&source.path, &["post", "--intent", &path]))
     }
 
+    fn prepare_closing(&self, source: &NativeBook, routes: &[&str]) {
+        self.ok(&source.path, &["period", "open", "FY2026-P12"]);
+        self.ok(&source.path, &["period", "open", "FY2026-CLOSE"]);
+        let mut args = vec![
+            "close",
+            "map",
+            "--effective-from",
+            "2026-01-01",
+            "--key",
+            "intrinsic-intercompany-closing-map",
+        ];
+        for route in routes {
+            args.extend(["--route", *route]);
+        }
+        self.ok(&source.path, &args);
+    }
+
+    fn close_source(&self, source: &NativeBook, key: &str) {
+        let evidence_path = self.file(
+            &format!("{key}-workpaper.txt"),
+            "Reproduce the complete native fiscal-year income and its retained-earnings routes.",
+        );
+        let evidence = self.ok(
+            &source.path,
+            &[
+                "document",
+                "add",
+                &evidence_path,
+                "--kind",
+                "Workpaper",
+                "--grade",
+                "HumanUpload",
+            ],
+        );
+        let closed = self.ok(
+            &source.path,
+            &[
+                "close",
+                "year-end",
+                "--fiscal-year",
+                "2026",
+                "--period",
+                "FY2026-CLOSE",
+                "--key",
+                key,
+                "--evidence",
+                text(&evidence, "oid"),
+                "--yes",
+            ],
+        );
+        assert_eq!(text(&closed, "class"), "Closing");
+    }
+
     fn loan(&self) -> Pair {
         Pair {
             key: "working-capital-loan".into(),
@@ -438,7 +491,7 @@ impl Fixture {
 
     fn manifest(&self, period: &str, heads: [u64; 3], pairs: &[Pair]) -> Json {
         let mut input = json::parse(&format!(
-            r#"{{"members":[{{"entity":"P","book":"parent","period":"{period}","known_at":{},"mapping_version":1,"accounts":{{"P100":"1000","P120":"1200","P150":"1500","P300":"3000","P400":"4000"}}}},{{"entity":"S","book":"subsidiary","period":"{period}","known_at":{},"mapping_version":7,"accounts":{{"S100":"1000","S210":"2100","S300":"3000","S400":"4000","S500":"5000"}}}}]}}"#,
+            r#"{{"members":[{{"entity":"P","book":"parent","period":"{period}","known_at":{},"mapping_version":1,"accounts":{{"P100":"1000","P120":"1200","P150":"1500","P300":"3000","P310":"3100","P400":"4000"}}}},{{"entity":"S","book":"subsidiary","period":"{period}","known_at":{},"mapping_version":7,"accounts":{{"S100":"1000","S210":"2100","S300":"3000","S310":"3100","S400":"4000","S500":"5000"}}}}]}}"#,
             heads[1], heads[2],
         )).unwrap();
         set(
@@ -1006,4 +1059,145 @@ fn native_intercompany_cli_preserves_minority_loss_allocation_before_fee_elimina
         report
     );
     assert_eq!(f.heads(), heads);
+}
+
+#[test]
+fn native_intercompany_cli_follows_intrinsic_closing_and_later_economic_reversals() {
+    let f = Fixture::new(8_000);
+    let service = f.service("120.00", "120.00", "2026-03-15");
+    f.prepare_closing(&f.parent, &["P400:P310"]);
+    f.prepare_closing(&f.subsidiary, &["S400:S310", "S500:S310"]);
+    let before = f.heads();
+    let before_input = f.manifest("FY2026-P12", before, std::slice::from_ref(&service));
+    let unclosed = f.report("unclosed-december.json", "FY2026-P12", &before_input);
+    assert_group(
+        &unclosed,
+        "1160.00 USD",
+        "0.00 USD",
+        "0.00 USD",
+        "0.00 USD",
+        "88.00 USD",
+    );
+
+    f.close_source(&f.parent, "close-parent-income");
+    let parent_heads = f.heads();
+    let parent_input = f.manifest("FY2026-P12", parent_heads, std::slice::from_ref(&service));
+    let parent_closed = f.report("parent-closed.json", "FY2026-P12", &parent_input);
+    assert_group(
+        &parent_closed,
+        "1160.00 USD",
+        "0.00 USD",
+        "0.00 USD",
+        "0.00 USD",
+        "88.00 USD",
+    );
+    let selected = pair(&parent_closed, &service.key, "revenue_expense");
+    let parent = endpoint(selected, "P");
+    let subsidiary = endpoint(selected, "S");
+    assert_eq!(text(parent, "stock_net"), "0.00 USD");
+    assert_eq!(text(parent, "income_net"), "0.00 USD");
+    let closed = parent.get("closing").unwrap();
+    assert_eq!(text(closed, "retained_earnings_account"), "P310");
+    assert_eq!(text(closed, "closed_net"), "-120.00 USD");
+    assert_eq!(text(closed, "current_closed_net"), "0.00 USD");
+    assert_eq!(text(subsidiary, "stock_net"), "120.00 USD");
+    assert_eq!(subsidiary.get("closing"), Some(&Json::Null));
+    let elimination = rows(&parent_closed, "eliminations")
+        .iter()
+        .find(|entry| text(entry, "code").starts_with("ELIM-IC-STOCK-service-fee-"))
+        .unwrap();
+    let mut accounts: Vec<_> = rows(elimination, "legs")
+        .iter()
+        .map(|leg| text(leg, "code"))
+        .collect();
+    accounts.sort_unstable();
+    assert_eq!(accounts, ["3100", "5000"]);
+
+    f.close_source(&f.subsidiary, "close-subsidiary-income");
+    let closed_heads = f.heads();
+    let closed_input = f.manifest("FY2026-P12", closed_heads, std::slice::from_ref(&service));
+    let both_closed = f.report("both-closed.json", "FY2026-P12", &closed_input);
+    assert_group(
+        &both_closed,
+        "1160.00 USD",
+        "0.00 USD",
+        "0.00 USD",
+        "0.00 USD",
+        "88.00 USD",
+    );
+    let selected = pair(&both_closed, &service.key, "revenue_expense");
+    let subsidiary = endpoint(selected, "S");
+    assert_eq!(text(subsidiary, "stock_net"), "0.00 USD");
+    let closed = subsidiary.get("closing").unwrap();
+    assert_eq!(text(closed, "retained_earnings_account"), "S310");
+    assert_eq!(text(closed, "closed_net"), "120.00 USD");
+    assert_eq!(text(closed, "current_closed_net"), "0.00 USD");
+    assert_eq!(
+        f.report("both-closed-replay.json", "FY2026-P12", &closed_input),
+        both_closed,
+    );
+    assert_eq!(
+        f.report("parent-closed-replay.json", "FY2026-P12", &parent_input),
+        parent_closed,
+    );
+    assert_eq!(
+        f.report("before-closing-replay.json", "FY2026-P12", &before_input),
+        unclosed,
+    );
+    assert_eq!(
+        f.heads(),
+        closed_heads,
+        "source preparation and reporting are reads"
+    );
+
+    // Each original fee has net-zero lifetime activity after reversal, but its
+    // old retained contribution and new nominal reversal both still exist.
+    f.reverse(
+        &f.parent,
+        "return-parent-fee",
+        "2026-12-20",
+        &service.parent,
+    );
+    f.reverse(
+        &f.subsidiary,
+        "return-subsidiary-fee",
+        "2026-12-20",
+        &service.subsidiary,
+    );
+    let reversed_heads = f.heads();
+    let reversed_input = f.manifest("FY2026-P12", reversed_heads, std::slice::from_ref(&service));
+    let reversed = f.report("reversed-after-closing.json", "FY2026-P12", &reversed_input);
+    assert_group(
+        &reversed,
+        "1160.00 USD",
+        "0.00 USD",
+        "24.00 USD",
+        "-24.00 USD",
+        "112.00 USD",
+    );
+    let selected = pair(&reversed, &service.key, "revenue_expense");
+    assert_eq!(text(endpoint(selected, "P"), "stock_net"), "120.00 USD");
+    assert_eq!(text(endpoint(selected, "S"), "stock_net"), "-120.00 USD");
+    let elimination = rows(&reversed, "eliminations")
+        .iter()
+        .find(|entry| text(entry, "code").starts_with("ELIM-IC-STOCK-service-fee-"))
+        .unwrap();
+    assert_eq!(rows(elimination, "legs").len(), 4);
+    assert_eq!(
+        f.report(
+            "reversed-after-closing-replay.json",
+            "FY2026-P12",
+            &reversed_input
+        ),
+        reversed,
+    );
+    assert_eq!(
+        f.report(
+            "retained-original-closing.json",
+            "FY2026-P12",
+            &closed_input
+        ),
+        both_closed,
+    );
+    assert_eq!(f.heads(), reversed_heads);
 }

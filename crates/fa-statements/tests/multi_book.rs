@@ -7,8 +7,10 @@ use fa_model::{Id128, Oid};
 use fa_money::rounding::RoundingLaw;
 use fa_statements::concordat::multi_book::{
     AccountMapping, BookMemberInput, BookSnapshot, ChartMapping, GroupAdjustmentMember,
-    GroupAdjustments, MemberIntercompanyContribution, MultiBookConsolidationInput,
-    consolidate_multi_book, consolidate_multi_book_with_adjustments, verify_multi_book_run,
+    GroupAdjustments, IntercompanyStockAttribution, MemberIntercompanyContribution,
+    MultiBookConsolidationInput, OpeningIntercompanyContribution, consolidate_multi_book,
+    consolidate_multi_book_with_adjustments, consolidate_multi_book_with_stock_attribution,
+    consolidate_multi_book_with_stock_attribution_and_adjustments, verify_multi_book_run,
     verify_multi_book_run_with_adjustments,
 };
 use fa_statements::concordat::{
@@ -1044,4 +1046,383 @@ fn exact_mapping_and_consolidated_totals_refuse_overflow() {
         consolidate_multi_book(&input),
         Err(ConcordatError::Overflow(_))
     ));
+}
+
+fn closed_fee_fixture() -> (
+    MultiBookConsolidationInput,
+    Vec<IntercompanyStockAttribution>,
+) {
+    let mut input = fixture();
+    input.accounts.push(account(3100, "Retained", 3));
+    input.ownership[0].ownership_bps = 5000;
+    // Parent owns half of Sub's capital10, paid5, and earned an internal fee1.
+    input.members[0].stock = vec![
+        balance(1, 16, 0),
+        balance(3, 5, 0),
+        balance(4, 0, 20),
+        balance(6, 0, 1),
+    ];
+    input.members[0].income = vec![balance(6, 0, 1)];
+    input.members[0].intercompany = vec![contribution(
+        "fee",
+        IntercompanyPairKind::ReciprocalRevenueExpense,
+        6,
+        2,
+        0,
+        -1,
+    )];
+    let sub = &mut input.members[1];
+    sub.accounts.push(account(7, "RETAINED", 3));
+    sub.mapping.entries.push(AccountMapping {
+        source_account_id: 7,
+        group_account_id: 3100,
+    });
+    // Sub earned external income2. Only its fee expense1 was closed: the
+    // original debit and Closing credit remain in gross nominal stock, while
+    // the debit carrying value is now in retained earnings.
+    sub.stock = vec![
+        balance(1, 11, 0),
+        balance(3, 0, 10),
+        balance(4, 0, 2),
+        balance(6, 1, 1),
+        balance(7, 1, 0),
+    ];
+    sub.income = vec![balance(4, 0, 2), balance(6, 1, 0)];
+    sub.intercompany = vec![contribution(
+        "fee",
+        IntercompanyPairKind::ReciprocalRevenueExpense,
+        6,
+        1,
+        0,
+        1,
+    )];
+    let attributions = vec![
+        IntercompanyStockAttribution {
+            entity_id: id(1),
+            pair_key: "fee".into(),
+            source_account_id: 6,
+            retained_account_id: None,
+            counterparty_entity: id(2),
+            nominal_net: -1,
+            retained_net: 0,
+        },
+        IntercompanyStockAttribution {
+            entity_id: id(2),
+            pair_key: "fee".into(),
+            source_account_id: 6,
+            retained_account_id: Some(7),
+            counterparty_entity: id(1),
+            nominal_net: 0,
+            retained_net: 1,
+        },
+    ];
+    (input, attributions)
+}
+
+#[test]
+fn attributed_closed_income_preserves_physical_nci_rounding_and_matches_current_income() {
+    let (input, attributions) = closed_fee_fixture();
+    let original = input.clone();
+    let run = consolidate_multi_book_with_stock_attribution(&input, &[], &attributions).unwrap();
+    assert_eq!(input, original, "attribution changes no member stock rows");
+    assert_eq!(line(&run.run.balance_sheet, "assets"), 27);
+    assert_eq!(line(&run.run.balance_sheet, "total_equity"), 27);
+    assert_eq!(line(&run.run.balance_sheet, "balance_check"), 0);
+    assert_eq!(line(&run.run.income_statement, "net_income"), 1);
+    // Controlling shares round first; the minority receives each residual.
+    // Capital5 + unclosed income1 + closed loss(-1) gives minority equity5.
+    // Reopening the fee combines earnings1, whose minority residual is1,
+    // and would incorrectly change minority equity to6.
+    assert_eq!(
+        run.run.equity_reconciliations[0].non_controlling_interest_equity,
+        5
+    );
+    let stock = run
+        .run
+        .eliminations
+        .iter()
+        .find(|entry| entry.code == "ELIM-IC-STOCK-fee-U1")
+        .unwrap();
+    assert!(stock.is_balanced());
+    assert_eq!(stock.legs.len(), 2);
+    assert!(
+        stock
+            .legs
+            .iter()
+            .any(|leg| leg.entity_id == id(1) && leg.account_id == 4300 && leg.debits == 1)
+    );
+    assert!(
+        stock
+            .legs
+            .iter()
+            .any(|leg| leg.entity_id == id(2) && leg.account_id == 3100 && leg.credits == 1)
+    );
+    assert!(
+        run.run
+            .income_eliminations
+            .iter()
+            .any(|entry| entry.code == "ELIM-IC-DECLARED-fee-U1")
+    );
+
+    let mut reopened = input.clone();
+    reopened.members[0].intercompany[0].stock_net = -1;
+    reopened.members[1].intercompany[0].stock_net = 1;
+    reopened.members[1]
+        .stock
+        .iter_mut()
+        .find(|row| row.account_id == 6)
+        .unwrap()
+        .credits = 0;
+    reopened.members[1]
+        .stock
+        .iter_mut()
+        .find(|row| row.account_id == 7)
+        .unwrap()
+        .debits = 0;
+    let other_economics = consolidate_multi_book(&reopened).unwrap();
+    assert_eq!(
+        other_economics.run.equity_reconciliations[0].non_controlling_interest_equity,
+        6
+    );
+    assert_eq!(line(&other_economics.run.balance_sheet, "total_equity"), 27);
+
+    let mut mismatched_income = input;
+    mismatched_income.members[1].intercompany[0].income_net = 0;
+    assert!(matches!(
+        consolidate_multi_book_with_stock_attribution(&mismatched_income, &[], &attributions),
+        Err(ConcordatError::UnmatchedIntercompanyPair { .. })
+    ));
+}
+
+#[test]
+fn attributed_zero_economic_stock_still_eliminates_closed_original_and_later_reversal() {
+    let (mut input, mut attributions) = closed_fee_fixture();
+    input.members[0].stock = vec![
+        balance(1, 15, 0),
+        balance(3, 5, 0),
+        balance(4, 0, 20),
+        balance(6, 1, 1),
+    ];
+    input.members[1].stock = vec![
+        balance(1, 12, 0),
+        balance(3, 0, 10),
+        balance(4, 0, 2),
+        balance(6, 1, 2),
+        balance(7, 1, 0),
+    ];
+    input.members[0].income = vec![balance(6, 1, 0)];
+    input.members[1].income = vec![balance(6, 0, 1)];
+    input.members[0].intercompany[0].income_net = 1;
+    input.members[1].intercompany[0].income_net = -1;
+    attributions[0].nominal_net = 0;
+    attributions[1].nominal_net = -1;
+    let run = consolidate_multi_book_with_stock_attribution(&input, &[], &attributions).unwrap();
+    let stock = run
+        .run
+        .eliminations
+        .iter()
+        .find(|entry| entry.code == "ELIM-IC-STOCK-fee-U1")
+        .unwrap();
+    assert!(stock.is_balanced());
+    assert_eq!(stock.legs.len(), 2);
+    assert!(stock.legs.iter().all(|leg| leg.entity_id == id(2)));
+    assert!(
+        stock
+            .legs
+            .iter()
+            .any(|leg| leg.account_id == 5300 && leg.debits == 1)
+    );
+    assert!(
+        stock
+            .legs
+            .iter()
+            .any(|leg| leg.account_id == 3100 && leg.credits == 1)
+    );
+    assert_eq!(line(&run.run.balance_sheet, "balance_check"), 0);
+    assert_eq!(line(&run.run.income_statement, "net_income"), -1);
+}
+
+#[test]
+fn stock_attribution_binds_zero_accounts_and_is_canonical_without_changing_empty_runs() {
+    let input = fixture();
+    assert_eq!(
+        consolidate_multi_book(&input).unwrap(),
+        consolidate_multi_book_with_stock_attribution(&input, &[], &[]).unwrap()
+    );
+    assert_eq!(
+        consolidate_multi_book_with_adjustments(&input, &group_adjustments()).unwrap(),
+        consolidate_multi_book_with_stock_attribution_and_adjustments(
+            &input,
+            &[],
+            &[],
+            &group_adjustments()
+        )
+        .unwrap()
+    );
+    let (mut input, attributions) = closed_fee_fixture();
+    input.members[0].accounts.push(account(8, "RETAINED", 3));
+    input.members[0].mapping.entries.push(AccountMapping {
+        source_account_id: 8,
+        group_account_id: 3100,
+    });
+    let run = consolidate_multi_book_with_stock_attribution(&input, &[], &attributions).unwrap();
+    let mut reordered = attributions.clone();
+    reordered.reverse();
+    let mut reordered_input = input.clone();
+    reordered_input.members.reverse();
+    for member in &mut reordered_input.members {
+        member.accounts.reverse();
+        member.mapping.entries.reverse();
+        member.stock.reverse();
+        member.income.reverse();
+    }
+    assert_eq!(
+        run,
+        consolidate_multi_book_with_stock_attribution(&reordered_input, &[], &reordered).unwrap()
+    );
+    let mut bound_zero = attributions;
+    bound_zero[0].retained_account_id = Some(8);
+    let changed = consolidate_multi_book_with_stock_attribution(&input, &[], &bound_zero).unwrap();
+    assert_eq!(changed.run, run.run);
+    assert_ne!(changed.input_digest, run.input_digest);
+}
+
+#[test]
+fn stock_attribution_rejects_changed_identity_categories_and_duplicate_consumption() {
+    let (input, attributions) = closed_fee_fixture();
+    assert!(
+        consolidate_multi_book_with_stock_attribution(&input, &[], &attributions[..1]).is_err()
+    );
+    for plant in 0..9 {
+        let mut rows = attributions.clone();
+        match plant {
+            0 => rows[0].pair_key = "unknown".into(),
+            1 => rows[0].source_account_id = 5,
+            2 => rows[0].counterparty_entity = id(1),
+            3 => rows[1].retained_account_id = None,
+            4 => rows[1].retained_account_id = Some(3),
+            5 => rows[1].retained_account_id = Some(6),
+            6 => rows[0].nominal_net = 0,
+            7 => rows.push(rows[0].clone()),
+            8 => rows[1].retained_net = i128::MIN,
+            _ => unreachable!(),
+        }
+        assert!(
+            consolidate_multi_book_with_stock_attribution(&input, &[], &rows).is_err(),
+            "plant {plant}"
+        );
+    }
+    let mut ordinary = input.clone();
+    ordinary.members[0].intercompany[0].stock_net = -1;
+    ordinary.members[1].intercompany[0].stock_net = 1;
+    assert!(consolidate_multi_book_with_stock_attribution(&ordinary, &[], &attributions).is_err());
+    let openings = vec![
+        OpeningIntercompanyContribution {
+            entity_id: id(1),
+            pair_key: "fee".into(),
+            source_account_id: 6,
+            carrying_account_id: 6,
+            counterparty_entity: id(2),
+            net: -1,
+        },
+        OpeningIntercompanyContribution {
+            entity_id: id(2),
+            pair_key: "fee".into(),
+            source_account_id: 6,
+            carrying_account_id: 7,
+            counterparty_entity: id(1),
+            net: 1,
+        },
+    ];
+    assert!(
+        consolidate_multi_book_with_stock_attribution(&input, &openings, &attributions).is_err()
+    );
+}
+
+#[test]
+fn attributed_stock_reserves_original_gross_jointly_with_openings_before_adjustments() {
+    let (mut input, attributions) = closed_fee_fixture();
+    let mut openings = Vec::new();
+    for member in &mut input.members {
+        let mut pair = member.intercompany[0].clone();
+        pair.pair_key = "prior-fee".into();
+        pair.income_net = 0;
+        member.intercompany.push(pair);
+        openings.push(OpeningIntercompanyContribution {
+            entity_id: member.entity_id,
+            pair_key: "prior-fee".into(),
+            source_account_id: 6,
+            carrying_account_id: if member.entity_id == id(1) { 6 } else { 7 },
+            counterparty_entity: if member.entity_id == id(1) {
+                id(2)
+            } else {
+                id(1)
+            },
+            net: if member.entity_id == id(1) { -1 } else { 1 },
+        });
+    }
+    let adjustment = GroupAdjustments {
+        snapshot: BookSnapshot {
+            book_id: input.consolidation_book_id,
+            branch_id: input.branch_id,
+            known_at: input.known_at,
+            period: input.period.clone(),
+            effective_from: input.effective_from,
+            effective_through: input.effective_through,
+            source_digest: Oid([70; 32]),
+        },
+        members: vec![GroupAdjustmentMember {
+            entity_id: id(2),
+            stock: vec![balance(1000, 0, 10), balance(3100, 10, 0)],
+            income: vec![],
+        }],
+    };
+    let error = consolidate_multi_book_with_stock_attribution_and_adjustments(
+        &input,
+        &openings,
+        &attributions,
+        &adjustment,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains(
+            "ordinary, opening and attributed intercompany stock exceed their original member stock"
+        ),
+        "{error}"
+    );
+
+    // Extra retained turnover on another local leaf maps into the same group
+    // account. It still cannot cover attribution from the first local leaf.
+    let (mut input, mut attributions) = closed_fee_fixture();
+    input.members[0]
+        .stock
+        .iter_mut()
+        .find(|row| row.account_id == 1)
+        .unwrap()
+        .debits = 17;
+    input.members[0]
+        .stock
+        .iter_mut()
+        .find(|row| row.account_id == 6)
+        .unwrap()
+        .credits = 2;
+    let sub = &mut input.members[1];
+    sub.accounts.push(account(8, "OTHER-RETAINED", 3));
+    sub.mapping.entries.push(AccountMapping {
+        source_account_id: 8,
+        group_account_id: 3100,
+    });
+    sub.stock.push(balance(8, 10, 0));
+    sub.stock
+        .iter_mut()
+        .find(|row| row.account_id == 1)
+        .unwrap()
+        .debits = 1;
+    attributions[0].nominal_net = -2;
+    attributions[1].retained_net = 2;
+    let error = consolidate_multi_book_with_stock_attribution(&input, &[], &attributions)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("original member stock"), "{error}");
 }

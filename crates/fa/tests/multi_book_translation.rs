@@ -1714,3 +1714,591 @@ fn distinct_equity_activity_dates_are_bound_even_when_they_share_one_period() {
     );
     assert_ne!(changed.digest().unwrap(), original.digest().unwrap());
 }
+
+fn close_fixture_income(member: &mut BookMemberInput) -> MemberIncomeClosing {
+    if !member.accounts.iter().any(|account| account.id == 4) {
+        member.accounts.push(account(4, "Retained", 3));
+        member.mapping.entries.push(AccountMapping {
+            source_account_id: 4,
+            group_account_id: 3100,
+        });
+    }
+    let mut retained_debits = 0;
+    let mut retained_credits = 0;
+    // Preserve the real per-account Closing legs, including both sides of
+    // retained gross activity. Never synthesize nominal reopening turnover.
+    for balance in &mut member.stock {
+        if !member.accounts.iter().any(|account| {
+            account.id == balance.account_id && matches!(account.account_type, 4 | 5)
+        }) {
+            continue;
+        }
+        let net = balance.debits - balance.credits;
+        if net > 0 {
+            balance.credits += net;
+            retained_debits += net;
+        } else {
+            balance.debits -= net;
+            retained_credits -= net;
+        }
+    }
+    if let Some(retained) = member
+        .stock
+        .iter_mut()
+        .find(|balance| balance.account_id == 4)
+    {
+        retained.debits += retained_debits;
+        retained.credits += retained_credits;
+    } else {
+        member.stock.push(row(
+            4,
+            member.functional_unit,
+            retained_debits,
+            retained_credits,
+        ));
+    }
+    let mut pairs = Vec::new();
+    for pair in &mut member.intercompany {
+        assert_eq!(pair.kind, IntercompanyPairKind::ReciprocalRevenueExpense);
+        pairs.push(IntercompanyClosingAttribution {
+            pair_key: pair.pair_key.clone(),
+            source_account_id: pair.account_id,
+            counterparty_entity: pair.counterparty_entity,
+            retained_account_id: 4,
+            closed_net: pair.stock_net,
+            current_closed_net: pair.income_net,
+        });
+        pair.stock_net = 0;
+    }
+    MemberIncomeClosing {
+        entity_id: member.entity_id,
+        source_digest: member.snapshot.source_digest,
+        current_income_was_closed: true,
+        pairs,
+    }
+}
+
+fn run_with_closings(
+    units: &UnitRegistry,
+    input: &MultiBookConsolidationInput,
+    plans: &[CurrentRateMemberTranslation],
+    closings: &[MemberIncomeClosing],
+) -> Result<TranslatedMultiBookRun, fa_statements::concordat::ConcordatError> {
+    let cx = asupersync::Cx::detached_cancel_context();
+    let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
+    consolidate_multi_book_with_translation_and_closing(&mut budget, input, plans, units, closings)
+}
+
+fn run_with_closings_and_adjustments(
+    units: &UnitRegistry,
+    input: &MultiBookConsolidationInput,
+    plans: &[CurrentRateMemberTranslation],
+    closings: &[MemberIncomeClosing],
+    adjustments: &GroupAdjustments,
+) -> Result<TranslatedMultiBookRun, fa_statements::concordat::ConcordatError> {
+    let cx = asupersync::Cx::detached_cancel_context();
+    let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
+    consolidate_multi_book_with_translation_closing_and_adjustments(
+        &mut budget,
+        input,
+        plans,
+        units,
+        closings,
+        adjustments,
+    )
+}
+
+fn closing_pair_stock_legs(output: &MultiBookConsolidationRun) -> Vec<(Id128, u128, i128, i128)> {
+    let mut legs = output
+        .run
+        .eliminations
+        .iter()
+        .filter(|entry| entry.code.contains("service-fee"))
+        .flat_map(|entry| entry.legs.iter())
+        .map(|leg| (leg.entity_id, leg.account_id, leg.debits, leg.credits))
+        .collect::<Vec<_>>();
+    legs.sort();
+    legs
+}
+
+#[test]
+fn explicit_closing_attribution_eliminates_each_endpoint_from_its_physical_stock() {
+    let (units, input, plan) = income_pair_fixture();
+    let baseline = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    let empty = run_with_closings(&units, &input, std::slice::from_ref(&plan), &[]).unwrap();
+    assert_eq!(
+        empty, baseline,
+        "empty Closing inputs preserve legacy bytes"
+    );
+
+    for (parent_closed, foreign_closed) in [(true, true), (true, false), (false, true)] {
+        let mut selected = input.clone();
+        let mut selected_plan = plan.clone();
+        let mut closings = Vec::new();
+        if parent_closed {
+            closings.push(close_fixture_income(&mut selected.members[0]));
+        }
+        if foreign_closed {
+            closings.push(close_fixture_income(&mut selected.members[1]));
+            selected_plan.income_close_state = IncomeCloseState::Closed;
+        }
+        let source = selected.clone();
+        let output = run_with_closings(
+            &units,
+            &selected,
+            std::slice::from_ref(&selected_plan),
+            &closings,
+        )
+        .unwrap();
+        assert_eq!(selected, source, "Closing cannot alter the supplied source");
+        assert_eq!(
+            closing_pair_stock_legs(&output.group),
+            vec![
+                (id(1), if parent_closed { 3100 } else { 4000 }, 720, 0),
+                (id(2), if foreign_closed { 3100 } else { 5000 }, 0, 720),
+            ],
+            "wrong physical stock destination for {parent_closed}/{foreign_closed}"
+        );
+        assert_eq!(
+            output.group.run.income_statement,
+            baseline.group.run.income_statement
+        );
+        assert_eq!(
+            value(&output.group.run.income_statement, "net_income"),
+            1296
+        );
+        assert_eq!(value(&output.group.run.balance_sheet, "assets"), 20470);
+        assert_eq!(value(&output.group.run.balance_sheet, "liabilities"), 1500);
+        assert_eq!(
+            value(&output.group.run.balance_sheet, "total_equity"),
+            18970
+        );
+        assert_eq!(value(&output.group.run.balance_sheet, "balance_check"), 0);
+        assert_eq!(
+            value(&output.group.run.balance_sheet, "unclosed_earnings"),
+            if foreign_closed { 0 } else { 1296 }
+        );
+        assert_eq!(
+            value(&output.group.run.balance_sheet, "equity"),
+            if foreign_closed { 18970 } else { 17674 }
+        );
+        assert_eq!(
+            output.group.run.equity_reconciliations[0].non_controlling_interest_equity,
+            1650
+        );
+        assert_eq!(
+            output.translations[0]
+                .statement
+                .translated_net_income_reporting,
+            720
+        );
+        assert_eq!(
+            output.translations[0]
+                .statement
+                .cta_schedule
+                .ending_cumulative_cta_credit,
+            530
+        );
+        assert!(
+            output
+                .group
+                .run
+                .eliminations
+                .iter()
+                .all(|entry| entry.is_balanced())
+        );
+        assert!(
+            output
+                .group
+                .run
+                .income_eliminations
+                .iter()
+                .all(|entry| entry.is_balanced())
+        );
+        assert_eq!(
+            output.translations[0].intercompany_carry,
+            vec![IntercompanyTranslationCarry {
+                pair_key: "service-fee".into(),
+                account_id: 6,
+                counterparty_entity: id(1),
+                functional_net: 1000,
+                reporting_net: 720,
+            }]
+        );
+        closings.reverse();
+        let reordered = run_with_closings(&units, &selected, &[selected_plan], &closings).unwrap();
+        assert_eq!(
+            reordered, output,
+            "Closing source order is not accounting evidence"
+        );
+    }
+}
+
+#[test]
+fn closed_income_pair_carries_at_its_original_reporting_value_then_reverses() {
+    let (units, mut input, mut plan) = income_pair_fixture();
+    let mut closings = vec![
+        close_fixture_income(&mut input.members[0]),
+        close_fixture_income(&mut input.members[1]),
+    ];
+    plan.income_close_state = IncomeCloseState::Closed;
+    let first = run_with_closings(&units, &input, std::slice::from_ref(&plan), &closings).unwrap();
+    carry_income_pair_to_february(&units, &mut input, &mut plan, &first);
+    plan.income_close_state = IncomeCloseState::Unclosed;
+    for closing in &mut closings {
+        closing.current_income_was_closed = false;
+        for pair in &mut closing.pairs {
+            pair.current_closed_net = 0;
+        }
+    }
+    let carried =
+        run_with_closings(&units, &input, std::slice::from_ref(&plan), &closings).unwrap();
+    assert_eq!(
+        carried.translations[0].intercompany_carry,
+        first.translations[0].intercompany_carry
+    );
+    assert_eq!(
+        closing_pair_stock_legs(&carried.group),
+        vec![(id(1), 3100, 720, 0), (id(2), 3100, 0, 720)]
+    );
+    assert_eq!(value(&carried.group.run.income_statement, "net_income"), 0);
+    assert_eq!(
+        value(&carried.group.run.balance_sheet, "total_equity"),
+        19520
+    );
+    assert_eq!(
+        value(&carried.group.run.balance_sheet, "unclosed_earnings"),
+        0
+    );
+    assert_eq!(
+        carried.group.run.equity_reconciliations[0].non_controlling_interest_equity,
+        1760
+    );
+    assert_eq!(
+        carried.translations[0]
+            .statement
+            .cta_schedule
+            .ending_cumulative_cta_credit,
+        1080
+    );
+
+    // The source Closing stays in retained earnings. A later economic reversal
+    // is ordinary current nominal activity; it does not undo the old Closing.
+    let usd = input.reporting_unit;
+    let cad = input.members[1].functional_unit;
+    input.members[0].stock[0].credits += 720;
+    input.members[0]
+        .stock
+        .iter_mut()
+        .find(|row| row.account_id == 8)
+        .unwrap()
+        .debits += 720;
+    input.members[0].income = vec![row(8, usd, 720, 0)];
+    input.members[0].intercompany[0].stock_net = 720;
+    input.members[0].intercompany[0].income_net = 720;
+    input.members[1].stock[0].debits += 1000;
+    input.members[1]
+        .stock
+        .iter_mut()
+        .find(|row| row.account_id == 6)
+        .unwrap()
+        .credits += 1000;
+    input.members[1].income = vec![row(6, cad, 0, 1000)];
+    input.members[1].intercompany[0].stock_net = -1000;
+    input.members[1].intercompany[0].income_net = -1000;
+    // The opposite current income must match the peer exactly at the selected
+    // period rate. The changed closing rate still produces current CTA.
+    plan.average_rate = rate(&units, 18, 25, date(2, 28), FxRatePurpose::PeriodAverage);
+    let reversed =
+        run_with_closings(&units, &input, std::slice::from_ref(&plan), &closings).unwrap();
+    assert_eq!(
+        closing_pair_stock_legs(&reversed.group),
+        vec![
+            (id(1), 3100, 720, 0),
+            (id(1), 4000, 0, 720),
+            (id(2), 3100, 0, 720),
+            (id(2), 5000, 720, 0),
+        ]
+    );
+    assert_eq!(
+        reversed.translations[0].intercompany_carry,
+        vec![IntercompanyTranslationCarry {
+            pair_key: "service-fee".into(),
+            account_id: 6,
+            counterparty_entity: id(1),
+            functional_net: 0,
+            reporting_net: 0,
+        }]
+    );
+    assert_eq!(
+        reversed.translations[0].ending_retained_earnings_functional_credit,
+        2000
+    );
+    assert_eq!(
+        reversed.translations[0]
+            .statement
+            .ending_retained_earnings_reporting,
+        1440
+    );
+    assert_eq!(
+        reversed.translations[0]
+            .statement
+            .cta_schedule
+            .ending_cumulative_cta_credit,
+        1160
+    );
+    assert_eq!(value(&reversed.group.run.balance_sheet, "assets"), 21200);
+    assert_eq!(
+        value(&reversed.group.run.balance_sheet, "liabilities"),
+        1600
+    );
+    assert_eq!(
+        value(&reversed.group.run.balance_sheet, "total_equity"),
+        19600
+    );
+    assert_eq!(value(&reversed.group.run.balance_sheet, "balance_check"), 0);
+    assert_eq!(
+        value(&reversed.group.run.income_statement, "net_income"),
+        -144
+    );
+    assert_eq!(
+        reversed.group.run.equity_reconciliations[0].non_controlling_interest_equity,
+        1920
+    );
+    let mut missing = plan.clone();
+    missing.intercompany_opening.clear();
+    assert!(run_with_closings(&units, &input, &[missing], &closings).is_err());
+    let mut wrong_average = plan;
+    wrong_average.average_rate = rate(&units, 19, 20, date(2, 28), FxRatePurpose::PeriodAverage);
+    assert!(run_with_closings(&units, &input, &[wrong_average], &closings).is_err());
+}
+
+#[test]
+fn explicit_closing_rejects_false_source_gross_and_mismatched_stock_or_income() {
+    let (units, mut input, mut plan) = income_pair_fixture();
+    let closings = vec![
+        close_fixture_income(&mut input.members[0]),
+        close_fixture_income(&mut input.members[1]),
+    ];
+    plan.income_close_state = IncomeCloseState::Closed;
+    run_with_closings(&units, &input, std::slice::from_ref(&plan), &closings).unwrap();
+
+    // Collapsing retained gross leaves the same net balance and balanced book,
+    // but removes the debit population claimed by the closed expense pair.
+    let mut collapsed = input.clone();
+    let retained = collapsed.members[1]
+        .stock
+        .iter_mut()
+        .find(|row| row.account_id == 4)
+        .unwrap();
+    retained.debits = 0;
+    retained.credits = 1000;
+    let error = run_with_closings(&units, &collapsed, std::slice::from_ref(&plan), &closings)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("original gross"), "{error}");
+    let mut adjustments = group_expense(&collapsed);
+    adjustments.members[0].stock = vec![
+        row(3100, input.reporting_unit, 720, 0),
+        row(1000, input.reporting_unit, 0, 720),
+    ];
+    adjustments.members[0].income.clear();
+    assert!(
+        run_with_closings_and_adjustments(
+            &units,
+            &collapsed,
+            std::slice::from_ref(&plan),
+            &closings,
+            &adjustments
+        )
+        .is_err(),
+        "reporting adjustments cannot supply missing original retained gross"
+    );
+
+    let mut stock_mismatch = input.clone();
+    stock_mismatch.members[0].stock[0].debits += 1;
+    stock_mismatch.members[0]
+        .stock
+        .iter_mut()
+        .find(|row| row.account_id == 4)
+        .unwrap()
+        .credits += 1;
+    let mut wrong_closings = closings.clone();
+    wrong_closings[0].pairs[0].closed_net -= 1;
+    assert!(
+        run_with_closings(
+            &units,
+            &stock_mismatch,
+            std::slice::from_ref(&plan),
+            &wrong_closings
+        )
+        .is_err()
+    );
+
+    let mut income_mismatch = input.clone();
+    income_mismatch.members[1].intercompany[0].income_net += 1;
+    let mut wrong_closings = closings.clone();
+    wrong_closings[1].pairs[0].closed_net += 1;
+    wrong_closings[1].pairs[0].current_closed_net += 1;
+    assert!(
+        run_with_closings(
+            &units,
+            &income_mismatch,
+            std::slice::from_ref(&plan),
+            &wrong_closings
+        )
+        .is_err()
+    );
+
+    for mutation in 0..9 {
+        let mut wrong = closings.clone();
+        match mutation {
+            0 => wrong[1].source_digest = Oid([0; 32]),
+            1 => wrong[1].source_digest = Oid([99; 32]),
+            2 => wrong[1].entity_id = id(99),
+            3 => wrong[1].pairs[0].pair_key = "another-pair".into(),
+            4 => wrong[1].pairs[0].source_account_id = 5,
+            5 => wrong[1].pairs[0].counterparty_entity = id(99),
+            6 => wrong[1].pairs[0].retained_account_id = 3,
+            7 => wrong[1].pairs[0].current_closed_net -= 1,
+            8 => {
+                let repeated = wrong[1].pairs[0].clone();
+                wrong[1].pairs.push(repeated);
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            run_with_closings(&units, &input, std::slice::from_ref(&plan), &wrong).is_err(),
+            "accepted Closing evidence mutation {mutation}"
+        );
+    }
+    assert!(
+        run_with_closings(&units, &input, &[plan], &closings[..1]).is_err(),
+        "an affected foreign Closed endpoint needs its own Closing allocation"
+    );
+}
+
+#[test]
+fn foreign_unclosed_state_refuses_closed_unrelated_zero_net_current_income() {
+    let (units, mut input, mut plan) = income_pair_fixture();
+    let mut closings = vec![
+        close_fixture_income(&mut input.members[0]),
+        close_fixture_income(&mut input.members[1]),
+    ];
+    plan.income_close_state = IncomeCloseState::Closed;
+    let first = run_with_closings(&units, &input, std::slice::from_ref(&plan), &closings).unwrap();
+    carry_income_pair_to_february(&units, &mut input, &mut plan, &first);
+    plan.income_close_state = IncomeCloseState::Unclosed;
+    for closing in &mut closings {
+        closing.current_income_was_closed = false;
+        closing.pairs[0].current_closed_net = 0;
+    }
+    let cad = input.members[1].functional_unit;
+    let member = &mut input.members[1];
+    member.income = vec![row(5, cad, 0, 100), row(6, cad, 100, 0)];
+    for account_id in [4, 5, 6] {
+        let source = member
+            .stock
+            .iter_mut()
+            .find(|row| row.account_id == account_id)
+            .unwrap();
+        source.debits += 100;
+        source.credits += 100;
+    }
+    // The old service pair has no current income. Nevertheless a genuine
+    // Closing covered the unrelated current sale and cost, whose net is zero.
+    closings[1].current_income_was_closed = true;
+    assert_eq!(member.intercompany[0].income_net, 0);
+    assert_eq!(closings[1].pairs[0].current_closed_net, 0);
+    assert!(
+        run_with_closings(&units, &input, &[plan], &closings).is_err(),
+        "pair-only or net-income-only checks must not hide a member-wide Closing"
+    );
+}
+
+#[test]
+fn closing_attribution_precedes_reporting_adjustments_and_preserves_minority_allocation() {
+    let (units, mut input, mut plan) = income_pair_fixture();
+    let closings = vec![
+        close_fixture_income(&mut input.members[0]),
+        close_fixture_income(&mut input.members[1]),
+    ];
+    plan.income_close_state = IncomeCloseState::Closed;
+    let baseline =
+        run_with_closings(&units, &input, std::slice::from_ref(&plan), &closings).unwrap();
+    let adjustments = group_expense(&input);
+    let adjusted =
+        run_with_closings_and_adjustments(&units, &input, &[plan], &closings, &adjustments)
+            .unwrap();
+    assert_eq!(adjusted.translations, baseline.translations);
+    assert_eq!(
+        closing_pair_stock_legs(&adjusted.group),
+        closing_pair_stock_legs(&baseline.group)
+    );
+    assert_eq!(value(&adjusted.group.run.balance_sheet, "assets"), 20420);
+    assert_eq!(
+        value(&adjusted.group.run.balance_sheet, "total_equity"),
+        18920
+    );
+    assert_eq!(value(&adjusted.group.run.balance_sheet, "balance_check"), 0);
+    assert_eq!(
+        value(&adjusted.group.run.income_statement, "net_income"),
+        1256
+    );
+    assert_eq!(
+        adjusted.group.run.equity_reconciliations[0].non_controlling_interest_equity,
+        1640
+    );
+}
+
+#[test]
+fn at_par_closing_keeps_the_unclosed_peer_on_its_nominal_account() {
+    let (_, mut input, _) = income_pair_fixture();
+    let usd = input.reporting_unit;
+    let parent = &mut input.members[0];
+    parent.stock[0].debits = 11000;
+    parent
+        .stock
+        .iter_mut()
+        .find(|row| row.account_id == 2)
+        .unwrap()
+        .debits = 8000;
+    parent
+        .stock
+        .iter_mut()
+        .find(|row| row.account_id == 3)
+        .unwrap()
+        .credits = 18000;
+    parent
+        .stock
+        .iter_mut()
+        .find(|row| row.account_id == 8)
+        .unwrap()
+        .credits = 1000;
+    parent.income[0].credits = 1000;
+    parent.intercompany[0].stock_net = -1000;
+    parent.intercompany[0].income_net = -1000;
+    let foreign = &mut input.members[1];
+    foreign.functional_unit = usd;
+    for source in foreign.stock.iter_mut().chain(foreign.income.iter_mut()) {
+        source.unit_id = usd;
+    }
+    let closing = close_fixture_income(&mut input.members[0]);
+    let original = input.clone();
+    let output = consolidate_multi_book_with_closing(&input, &[closing]).unwrap();
+    assert_eq!(input, original);
+    assert_eq!(
+        closing_pair_stock_legs(&output),
+        vec![(id(1), 3100, 1000, 0), (id(2), 5000, 0, 1000)]
+    );
+    assert_eq!(value(&output.run.balance_sheet, "assets"), 24000);
+    assert_eq!(value(&output.run.balance_sheet, "liabilities"), 2000);
+    assert_eq!(value(&output.run.balance_sheet, "total_equity"), 22000);
+    assert_eq!(value(&output.run.balance_sheet, "unclosed_earnings"), 1800);
+    assert_eq!(value(&output.run.balance_sheet, "balance_check"), 0);
+    assert_eq!(value(&output.run.income_statement, "net_income"), 1800);
+    assert_eq!(
+        output.run.equity_reconciliations[0].non_controlling_interest_equity,
+        2200
+    );
+}

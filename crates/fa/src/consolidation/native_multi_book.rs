@@ -13,8 +13,10 @@
 //! predecessor. Explicit report associations can pair authenticated native legs
 //! across books. Independently approved group top-side adjustments enter each
 //! entity in reporting currency after translation and before ownership/NCI.
-//! Unclassified equity, aggregate pair closing attribution, adjustment layers
-//! and derived group postings without a native basis are refused explicitly.
+//! Intrinsic fiscal-year Closing is replayed to attribute selected income to
+//! its retained-earnings carrying account. Mixed current foreign closing,
+//! reversals of Closing entries, unclassified equity and unsupported adjustment
+//! layers remain explicit refusals.
 
 mod adjustments;
 mod intercompany;
@@ -22,8 +24,8 @@ mod translation;
 
 pub use fa_statements::concordat::IntercompanyPairKind;
 pub use intercompany::{
-    NativeConsolidationSelection, NativeIntercompanyContribution, NativeIntercompanyPair,
-    NativeIntercompanySelection,
+    NativeConsolidationSelection, NativeIntercompanyClosingAttribution,
+    NativeIntercompanyContribution, NativeIntercompanyPair, NativeIntercompanySelection,
 };
 pub use translation::{
     NativeCurrentRateSelection, NativeMemberTranslation, NativeTranslationCarry,
@@ -48,9 +50,10 @@ use fgdb_types::{CommitSeq, VId};
 
 use super::multi_book::{
     AccountMapping, BookMemberInput, BookSnapshot, ChartMapping, MemberBinding,
-    MultiBookConsolidationInput, consolidate_multi_book, consolidate_multi_book_with_adjustments,
-    consolidate_multi_book_with_translation,
-    consolidate_multi_book_with_translation_and_adjustments,
+    MultiBookConsolidationInput, consolidate_multi_book_with_closing,
+    consolidate_multi_book_with_closing_and_adjustments,
+    consolidate_multi_book_with_translation_and_closing,
+    consolidate_multi_book_with_translation_closing_and_adjustments,
 };
 use super::{BookKind, CONSOLIDATION_ROUNDING, Consolidation, GroupMember};
 use crate::{AsyncBook, BookError, Outcome};
@@ -263,6 +266,7 @@ fn source_at<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &PurposeContexts,
     book: &BookContext,
+    capability: &Capability,
     period: &str,
     at: CommitSeq,
     selections: &[NativeIntercompanySelection],
@@ -366,6 +370,12 @@ fn source_at<V: Vfs + Clone>(
         SOURCE_DOMAIN,
         &[&writer.finish().map_err(encoding)?],
     ));
+    let closings = match intercompany::income_closings(
+        db, cx, book, capability, at, end, &accounts, &roles, &entries, selections,
+    )? {
+        Ok(closings) => closings,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     let intercompany = match intercompany::prepare(
         book.book_id,
         spec.base_unit,
@@ -376,6 +386,7 @@ fn source_at<V: Vfs + Clone>(
         &required_accounts,
         &entries,
         selections,
+        &closings,
         |entry| Ok(fa_registers::entry_period(book, entry)?),
     )? {
         Ok(prepared) => prepared,
@@ -766,8 +777,12 @@ fn group_at<V: Vfs + Clone>(
     };
     let evaluated = if translation_plans.is_empty() {
         match &adjustments {
-            Some(adjustments) => consolidate_multi_book_with_adjustments(&input, adjustments),
-            None => consolidate_multi_book(&input),
+            Some(adjustments) => consolidate_multi_book_with_closing_and_adjustments(
+                &input,
+                &intercompany.closings,
+                adjustments,
+            ),
+            None => consolidate_multi_book_with_closing(&input, &intercompany.closings),
         }
         .map(|run| (run, None))
     } else {
@@ -781,18 +796,20 @@ fn group_at<V: Vfs + Clone>(
             4096,
         );
         match &adjustments {
-            Some(adjustments) => consolidate_multi_book_with_translation_and_adjustments(
+            Some(adjustments) => consolidate_multi_book_with_translation_closing_and_adjustments(
                 &mut budget,
                 &input,
                 &translation_plans,
                 &book.units,
+                &intercompany.closings,
                 adjustments,
             ),
-            None => consolidate_multi_book_with_translation(
+            None => consolidate_multi_book_with_translation_and_closing(
                 &mut budget,
                 &input,
                 &translation_plans,
                 &book.units,
+                &intercompany.closings,
             ),
         }
         .map(|translated| (translated.group.clone(), Some(translated)))

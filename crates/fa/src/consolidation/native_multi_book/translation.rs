@@ -527,7 +527,7 @@ fn native_basis<V: Vfs + Clone>(
         }
     }
     layers.sort_by_key(|layer| (layer.recorded_at, layer.entry, layer.ordinal));
-    let income_close_state = if !source.intercompany.has_income_pairs()
+    let income_close_state = if !source.intercompany.has_unclosed_income_pairs()
         && source.stock.iter().all(|row| {
             !chart
                 .get(&row.account_id)
@@ -983,8 +983,15 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Err(refusal) => return Ok(Err(refusal)),
         };
         let prepared = self.query(cx, |db, book| {
-            let source = match super::source_at(db, cx, book, period, at, &selection.intercompany)?
-            {
+            let source = match super::source_at(
+                db,
+                cx,
+                book,
+                capability,
+                period,
+                at,
+                &selection.intercompany,
+            )? {
                 Ok(source) => source,
                 Err(refusal) => return Ok(Err(refusal)),
             };

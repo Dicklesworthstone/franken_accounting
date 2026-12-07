@@ -19,8 +19,10 @@
 //! Revenue/expense pairs retain their own opening translation attribution.
 //! Current income uses the selected interval's average rate; prior income is
 //! carried at its previously translated amount and eliminated in earned equity.
-//! A reporting-currency peer retains its original nominal carrying account.
-//! Aggregate closing attribution remains unsupported for carried pairs.
+//! Authenticated Closing attribution follows each pair into retained earnings
+//! without reopening the source's nominal accounts or changing its NCI basis.
+//! Mixed current-period foreign closing and reversals of Closing entries need
+//! a more complete source classification and remain explicit refusals.
 //!
 //! Historical dividend layers remain part of the complete gross equity source.
 //! Only current dividend movements are translated; prior distributions are
@@ -42,12 +44,22 @@ use fa_statements::{Account, AccountBalance};
 use fa_time::DateDay;
 use fgdb_types::VId;
 
+mod closing;
+
+pub use closing::{
+    IntercompanyClosingAttribution, MemberIncomeClosing, consolidate_multi_book_with_closing,
+    consolidate_multi_book_with_closing_and_adjustments, verify_multi_book_run_with_closing,
+    verify_multi_book_run_with_closing_and_adjustments,
+};
+
 pub use fa_statements::concordat::multi_book::{
     AccountMapping, BookMemberInput, BookSnapshot, ChartMapping, GroupAdjustmentMember,
-    GroupAdjustments, MemberBinding, MemberIntercompanyContribution, MultiBookConsolidationInput,
-    MultiBookConsolidationRun, OpeningIntercompanyContribution, consolidate_multi_book,
-    consolidate_multi_book_with_adjustments, consolidate_multi_book_with_openings,
-    consolidate_multi_book_with_openings_and_adjustments, verify_multi_book_run,
+    GroupAdjustments, IntercompanyStockAttribution, MemberBinding, MemberIntercompanyContribution,
+    MultiBookConsolidationInput, MultiBookConsolidationRun, OpeningIntercompanyContribution,
+    consolidate_multi_book, consolidate_multi_book_with_adjustments,
+    consolidate_multi_book_with_openings, consolidate_multi_book_with_openings_and_adjustments,
+    consolidate_multi_book_with_stock_attribution,
+    consolidate_multi_book_with_stock_attribution_and_adjustments, verify_multi_book_run,
     verify_multi_book_run_with_adjustments,
 };
 
@@ -230,6 +242,23 @@ fn translated_net(amount: Amount, side: Side) -> Result<i128, ConcordatError> {
     }
 }
 
+fn convert_contribution(
+    budget: &mut ArithmeticBudget<'_, impl Sized>,
+    net: i128,
+    functional: UnitId,
+    reporting: UnitId,
+    document: &FxRateDocument,
+    units: &UnitRegistry,
+) -> Result<i128, ConcordatError> {
+    let rate = document
+        .to_rate(budget)
+        .map_err(|error| invalid(error.to_string()))?;
+    let amount = Amount::new(functional, magnitude(net)?)
+        .convert(budget, reporting, &rate, document.rounding, units)
+        .map_err(|error| invalid(error.to_string()))?;
+    translated_net(amount, if net >= 0 { Side::Debit } else { Side::Credit })
+}
+
 fn require_currency(units: &UnitRegistry, id: u32) -> Result<(), ConcordatError> {
     match units.get(UnitId(id)) {
         Some(unit) if matches!(unit.kind, UnitKind::Currency { .. }) => Ok(()),
@@ -250,7 +279,7 @@ pub fn consolidate_multi_book_with_translation(
     plans: &[CurrentRateMemberTranslation],
     units: &UnitRegistry,
 ) -> Result<TranslatedMultiBookRun, ConcordatError> {
-    consolidate_translated_group(budget, input, plans, units, None)
+    consolidate_translated_group(budget, input, plans, units, None, &[])
 }
 
 /// Translate the original member folds, then include independently admitted
@@ -263,7 +292,36 @@ pub fn consolidate_multi_book_with_translation_and_adjustments(
     units: &UnitRegistry,
     adjustments: &GroupAdjustments,
 ) -> Result<TranslatedMultiBookRun, ConcordatError> {
-    consolidate_translated_group(budget, input, plans, units, Some(adjustments))
+    consolidate_translated_group(budget, input, plans, units, Some(adjustments), &[])
+}
+
+/// Translate members while retaining authenticated Closing allocations on
+/// their actual nominal/retained accounts. Closing never enters period income.
+pub fn consolidate_multi_book_with_translation_and_closing(
+    budget: &mut ArithmeticBudget<'_, impl Sized>,
+    input: &MultiBookConsolidationInput,
+    plans: &[CurrentRateMemberTranslation],
+    units: &UnitRegistry,
+    closings: &[MemberIncomeClosing],
+) -> Result<TranslatedMultiBookRun, ConcordatError> {
+    consolidate_translated_group(budget, input, plans, units, None, closings)
+}
+
+pub fn consolidate_multi_book_with_translation_closing_and_adjustments(
+    budget: &mut ArithmeticBudget<'_, impl Sized>,
+    input: &MultiBookConsolidationInput,
+    plans: &[CurrentRateMemberTranslation],
+    units: &UnitRegistry,
+    closings: &[MemberIncomeClosing],
+    adjustments: &GroupAdjustments,
+) -> Result<TranslatedMultiBookRun, ConcordatError> {
+    consolidate_translated_group(budget, input, plans, units, Some(adjustments), closings)
+}
+
+struct IntercompanyPlacement<'a> {
+    closing: closing::PreparedClosings<'a>,
+    openings: Vec<OpeningIntercompanyContribution>,
+    stock_attributions: Vec<IntercompanyStockAttribution>,
 }
 
 fn consolidate_translated_group(
@@ -272,8 +330,14 @@ fn consolidate_translated_group(
     plans: &[CurrentRateMemberTranslation],
     units: &UnitRegistry,
     adjustments: Option<&GroupAdjustments>,
+    closings: &[MemberIncomeClosing],
 ) -> Result<TranslatedMultiBookRun, ConcordatError> {
     input.validate_sources()?;
+    let mut placement = IntercompanyPlacement {
+        closing: closing::prepare(input, closings)?,
+        openings: Vec::new(),
+        stock_attributions: Vec::new(),
+    };
     require_currency(units, input.reporting_unit)?;
     if plans.len() > input.members.len() {
         return Err(invalid("more translation plans than group members"));
@@ -327,6 +391,7 @@ fn consolidate_translated_group(
         }
         None => input.digest()?,
     };
+    let source_input_digest = closing::bind_source(source_input_digest, closings)?;
     let translation_plan_digest = plan_digest(input, plans, units)?;
     let mut prepared = input.clone();
     // Normalize traversal before spending the caller's shared arithmetic
@@ -340,7 +405,6 @@ fn consolidate_translated_group(
         .map(|opening| opening.pair_key.as_str())
         .collect();
     let mut translations = Vec::new();
-    let mut openings = Vec::new();
     for member in &mut prepared.members {
         require_currency(units, member.functional_unit)?;
         let plan = by_entity.remove(&member.entity_id);
@@ -350,10 +414,14 @@ fn consolidate_translated_group(
                     "a reporting-currency member must not be translated",
                 ));
             }
-            // The native adapter refuses aggregate Closing on selected income
-            // pairs. In this unclosed profile stock - interval is the complete
-            // prior contribution, still held on its original nominal account.
             for pair in &mut member.intercompany {
+                if placement.closing.affected_keys.contains(&pair.pair_key) {
+                    placement
+                        .stock_attributions
+                        .push(placement.closing.at_par_attribution(member.entity_id, pair));
+                    pair.stock_net = 0;
+                    continue;
+                }
                 if pair.kind
                     == fa_statements::concordat::IntercompanyPairKind::ReciprocalRevenueExpense
                     && carried_pair_keys.contains(pair.pair_key.as_str())
@@ -363,7 +431,7 @@ fn consolidate_translated_group(
                         pair.income_net,
                         "at-par intercompany opening",
                     )?;
-                    openings.push(OpeningIntercompanyContribution {
+                    placement.openings.push(OpeningIntercompanyContribution {
                         entity_id: member.entity_id,
                         pair_key: pair.pair_key.clone(),
                         source_account_id: pair.account_id,
@@ -388,7 +456,7 @@ fn consolidate_translated_group(
             member,
             plan,
             units,
-            &mut openings,
+            &mut placement,
         )?);
     }
     if !by_entity.is_empty() {
@@ -400,17 +468,27 @@ fn consolidate_translated_group(
     // Empty openings preserve the existing no-opening transcript. Keep both
     // endpoints whenever either has an amount, so an omitted/mismatched peer
     // cannot be silently dropped after rounding.
-    let nonzero_openings: BTreeSet<_> = openings
+    let nonzero_openings: BTreeSet<_> = placement
+        .openings
         .iter()
         .filter(|opening| opening.net != 0)
         .map(|opening| opening.pair_key.clone())
         .collect();
-    openings.retain(|opening| nonzero_openings.contains(&opening.pair_key));
+    placement
+        .openings
+        .retain(|opening| nonzero_openings.contains(&opening.pair_key));
     let group = match adjustments {
-        Some(adjustments) => {
-            consolidate_multi_book_with_openings_and_adjustments(&prepared, &openings, adjustments)?
-        }
-        None => consolidate_multi_book_with_openings(&prepared, &openings)?,
+        Some(adjustments) => consolidate_multi_book_with_stock_attribution_and_adjustments(
+            &prepared,
+            &placement.openings,
+            &placement.stock_attributions,
+            adjustments,
+        )?,
+        None => consolidate_multi_book_with_stock_attribution(
+            &prepared,
+            &placement.openings,
+            &placement.stock_attributions,
+        )?,
     };
     Ok(TranslatedMultiBookRun {
         source_input_digest,
@@ -426,7 +504,7 @@ fn translate_member(
     member: &mut BookMemberInput,
     plan: &CurrentRateMemberTranslation,
     units: &UnitRegistry,
-    openings: &mut Vec<OpeningIntercompanyContribution>,
+    placement: &mut IntercompanyPlacement<'_>,
 ) -> Result<MemberTranslationResult, ConcordatError> {
     let local: BTreeMap<_, _> = member
         .accounts
@@ -487,7 +565,18 @@ fn translate_member(
         .map(|row| (row.account_id, row))
         .collect();
     let income = nets(&member.income)?;
-    let pair_openings = intercompany_openings(member, plan)?;
+    if plan.income_close_state == IncomeCloseState::Unclosed
+        && placement
+            .closing
+            .members
+            .get(&member.entity_id)
+            .is_some_and(|closing| closing.current_income_was_closed)
+    {
+        return Err(invalid(
+            "mixed current-period foreign Closing requires complete income-account allocation; replay a fully closed or wholly unclosed current population",
+        ));
+    }
+    let pair_openings = intercompany_openings(member, plan, &placement.closing)?;
     let functional = UnitId(member.functional_unit);
     let mut lines = Vec::new();
     let mut income_credit = 0;
@@ -551,12 +640,36 @@ fn translate_member(
                 pair.stock_net
             };
             if flow {
+                let closing = placement.closing.pair(member.entity_id, &pair.pair_key);
+                if let Some(closing) = closing {
+                    if closing.retained_account_id != retained.id
+                        || closing.current_closed_net
+                            != match plan.income_close_state {
+                                IncomeCloseState::Closed => pair.income_net,
+                                IncomeCloseState::Unclosed => 0,
+                            }
+                    {
+                        return Err(invalid(
+                            "Closing allocation differs from the member's retained account or current income closing state",
+                        ));
+                    }
+                } else if plan.income_close_state == IncomeCloseState::Closed
+                    && placement.closing.affected_keys.contains(&pair.pair_key)
+                {
+                    return Err(invalid(
+                        "a closed income endpoint needs its own authenticated Closing allocation",
+                    ));
+                }
                 let expected = match plan.income_close_state {
                     IncomeCloseState::Closed => 0,
-                    IncomeCloseState::Unclosed => add(
-                        pair_openings[&pair.pair_key].functional_net,
-                        pair.income_net,
-                        "intercompany functional opening plus income",
+                    IncomeCloseState::Unclosed => sub(
+                        add(
+                            pair_openings[&pair.pair_key].functional_net,
+                            pair.income_net,
+                            "intercompany functional opening plus income",
+                        )?,
+                        closing.map_or(0, |closing| closing.closed_net),
+                        "remaining nominal intercompany contribution",
                     )?,
                 };
                 if pair.stock_net != expected {
@@ -706,6 +819,31 @@ fn translate_member(
         dividend_debit,
         "functional retained earnings after dividends",
     )?;
+    // Convert each affected current contribution once. The same exact amount
+    // supplies its stock location, its income elimination and its private carry.
+    let mut affected: Vec<_> = member
+        .intercompany
+        .iter()
+        .filter(|pair| {
+            pair.kind == fa_statements::concordat::IntercompanyPairKind::ReciprocalRevenueExpense
+                && placement.closing.affected_keys.contains(&pair.pair_key)
+        })
+        .collect();
+    affected.sort_by(|left, right| left.pair_key.cmp(&right.pair_key));
+    let mut attributed_current = BTreeMap::new();
+    for pair in affected {
+        attributed_current.insert(
+            pair.pair_key.clone(),
+            convert_contribution(
+                budget,
+                pair.income_net,
+                functional,
+                UnitId(input.reporting_unit),
+                &plan.average_rate,
+                units,
+            )?,
+        );
+    }
     let mut reporting_stock = BTreeMap::new();
     let mut reporting_income = BTreeMap::new();
     for line in &statement.lines {
@@ -732,20 +870,28 @@ fn translate_member(
     };
     let mut retained_residual = sub(0, retained_reporting, "reporting retained earnings sign")?;
     for pair in pair_openings.values() {
-        append_balance(&mut reporting_stock, retained.id, pair.reporting_net)?;
-        retained_residual = sub(
-            retained_residual,
+        let current_closed = if plan.income_close_state == IncomeCloseState::Closed {
+            attributed_current.get(&pair.pair_key).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let carried = add(
             pair.reporting_net,
-            "unattributed retained earnings",
+            current_closed,
+            "closed reporting income attribution",
         )?;
-        openings.push(OpeningIntercompanyContribution {
-            entity_id: member.entity_id,
-            pair_key: pair.pair_key.clone(),
-            source_account_id: pair.account_id,
-            carrying_account_id: retained.id,
-            counterparty_entity: pair.counterparty_entity,
-            net: pair.reporting_net,
-        });
+        append_balance(&mut reporting_stock, retained.id, carried)?;
+        retained_residual = sub(retained_residual, carried, "unattributed retained earnings")?;
+        if !placement.closing.affected_keys.contains(&pair.pair_key) {
+            placement.openings.push(OpeningIntercompanyContribution {
+                entity_id: member.entity_id,
+                pair_key: pair.pair_key.clone(),
+                source_account_id: pair.account_id,
+                carrying_account_id: retained.id,
+                counterparty_entity: pair.counterparty_entity,
+                net: pair.reporting_net,
+            });
+        }
     }
     append_balance(&mut reporting_stock, retained.id, retained_residual)?;
     let cta_digest = domain_digest(
@@ -790,37 +936,66 @@ fn translate_member(
         .sort_by(|left, right| left.pair_key.cmp(&right.pair_key));
     let mut intercompany_carry = Vec::new();
     for pair in &mut member.intercompany {
-        let rate_doc = match pair.kind {
-            fa_statements::concordat::IntercompanyPairKind::ReciprocalReceivablePayable => {
-                &plan.closing_rate
-            }
-            fa_statements::concordat::IntercompanyPairKind::ReciprocalRevenueExpense => {
-                &plan.average_rate
-            }
-        };
-        let rate = rate_doc
-            .to_rate(budget)
-            .map_err(|error| invalid(error.to_string()))?;
         let original_income = pair.income_net;
-        if pair.kind == fa_statements::concordat::IntercompanyPairKind::ReciprocalRevenueExpense {
-            pair.stock_net = if plan.income_close_state == IncomeCloseState::Closed {
-                0
-            } else {
-                pair.income_net
+        if let Some(&current) = attributed_current.get(&pair.pair_key) {
+            let opening = &pair_openings[&pair.pair_key];
+            let (nominal_net, retained_net) = match plan.income_close_state {
+                IncomeCloseState::Unclosed => (current, opening.reporting_net),
+                IncomeCloseState::Closed => (
+                    0,
+                    add(
+                        opening.reporting_net,
+                        current,
+                        "closed reporting pair stock",
+                    )?,
+                ),
             };
-        }
-        for net in [&mut pair.stock_net, &mut pair.income_net] {
-            let side = if *net >= 0 { Side::Debit } else { Side::Credit };
-            let amount = Amount::new(functional, magnitude(*net)?)
-                .convert(
-                    budget,
-                    UnitId(input.reporting_unit),
-                    &rate,
-                    rate_doc.rounding,
-                    units,
-                )
+            placement
+                .stock_attributions
+                .push(IntercompanyStockAttribution {
+                    entity_id: member.entity_id,
+                    pair_key: pair.pair_key.clone(),
+                    source_account_id: pair.account_id,
+                    retained_account_id: Some(plan.retained_earnings_account_id),
+                    counterparty_entity: pair.counterparty_entity,
+                    nominal_net,
+                    retained_net,
+                });
+            pair.stock_net = 0;
+            pair.income_net = current;
+        } else {
+            let rate_doc = match pair.kind {
+                fa_statements::concordat::IntercompanyPairKind::ReciprocalReceivablePayable => {
+                    &plan.closing_rate
+                }
+                fa_statements::concordat::IntercompanyPairKind::ReciprocalRevenueExpense => {
+                    &plan.average_rate
+                }
+            };
+            let rate = rate_doc
+                .to_rate(budget)
                 .map_err(|error| invalid(error.to_string()))?;
-            *net = translated_net(amount, side)?;
+            if pair.kind == fa_statements::concordat::IntercompanyPairKind::ReciprocalRevenueExpense
+            {
+                pair.stock_net = if plan.income_close_state == IncomeCloseState::Closed {
+                    0
+                } else {
+                    pair.income_net
+                };
+            }
+            for net in [&mut pair.stock_net, &mut pair.income_net] {
+                let side = if *net >= 0 { Side::Debit } else { Side::Credit };
+                let amount = Amount::new(functional, magnitude(*net)?)
+                    .convert(
+                        budget,
+                        UnitId(input.reporting_unit),
+                        &rate,
+                        rate_doc.rounding,
+                        units,
+                    )
+                    .map_err(|error| invalid(error.to_string()))?;
+                *net = translated_net(amount, side)?;
+            }
         }
         if pair.kind == fa_statements::concordat::IntercompanyPairKind::ReciprocalReceivablePayable
         {
@@ -860,13 +1035,8 @@ fn translate_member(
 fn intercompany_openings(
     member: &BookMemberInput,
     plan: &CurrentRateMemberTranslation,
+    closings: &closing::PreparedClosings<'_>,
 ) -> Result<BTreeMap<String, IntercompanyTranslationCarry>, ConcordatError> {
-    if plan.income_close_state == IncomeCloseState::Closed && !plan.intercompany_opening.is_empty()
-    {
-        return Err(invalid(
-            "carried income pairs need an unclosed population; aggregate Closing does not attribute each pair",
-        ));
-    }
     let mut supplied = BTreeMap::new();
     for row in &plan.intercompany_opening {
         if supplied.insert(row.pair_key.as_str(), row).is_some() {
@@ -878,7 +1048,26 @@ fn intercompany_openings(
         if pair.kind != fa_statements::concordat::IntercompanyPairKind::ReciprocalRevenueExpense {
             continue;
         }
-        let expected = if plan.income_close_state == IncomeCloseState::Closed {
+        let closing = closings.pair(member.entity_id, &pair.pair_key);
+        if plan.income_close_state == IncomeCloseState::Closed
+            && closing.is_none()
+            && supplied.contains_key(pair.pair_key.as_str())
+        {
+            return Err(invalid(
+                "carried income pairs need authenticated Closing attribution in a closed population",
+            ));
+        }
+        let expected = if let Some(closing) = closing {
+            sub(
+                add(
+                    pair.stock_net,
+                    closing.closed_net,
+                    "complete economic income contribution",
+                )?,
+                pair.income_net,
+                "intercompany prior functional attribution before Closing",
+            )?
+        } else if plan.income_close_state == IncomeCloseState::Closed {
             0
         } else {
             sub(
@@ -1193,6 +1382,51 @@ pub fn verify_translated_multi_book_run_with_adjustments(
     if replayed != *claimed {
         return Err(invalid(
             "translated run differs from its replayed group adjustments",
+        ));
+    }
+    Ok(())
+}
+
+/// Replay retained Closing placement together with original member currencies,
+/// historical rates and opaque predecessor amounts.
+pub fn verify_translated_multi_book_run_with_closing(
+    budget: &mut ArithmeticBudget<'_, impl Sized>,
+    input: &MultiBookConsolidationInput,
+    plans: &[CurrentRateMemberTranslation],
+    units: &UnitRegistry,
+    closings: &[MemberIncomeClosing],
+    claimed: &TranslatedMultiBookRun,
+) -> Result<(), ConcordatError> {
+    let replayed =
+        consolidate_multi_book_with_translation_and_closing(budget, input, plans, units, closings)?;
+    if replayed != *claimed {
+        return Err(invalid(
+            "translated run differs from its replayed Closing sources",
+        ));
+    }
+    Ok(())
+}
+
+pub fn verify_translated_multi_book_run_with_closing_and_adjustments(
+    budget: &mut ArithmeticBudget<'_, impl Sized>,
+    input: &MultiBookConsolidationInput,
+    plans: &[CurrentRateMemberTranslation],
+    units: &UnitRegistry,
+    closings: &[MemberIncomeClosing],
+    adjustments: &GroupAdjustments,
+    claimed: &TranslatedMultiBookRun,
+) -> Result<(), ConcordatError> {
+    let replayed = consolidate_multi_book_with_translation_closing_and_adjustments(
+        budget,
+        input,
+        plans,
+        units,
+        closings,
+        adjustments,
+    )?;
+    if replayed != *claimed {
+        return Err(invalid(
+            "translated run differs from its replayed Closing sources and adjustments",
         ));
     }
     Ok(())

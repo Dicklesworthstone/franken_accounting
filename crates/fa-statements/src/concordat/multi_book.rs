@@ -25,7 +25,8 @@ use fa_time::DateDay;
 use super::{
     ConcordatError, ConsolidationInput, ConsolidationRun, EntityMemberInput, IncomeInput,
     IntercompanyPairKind, MAX_ENTITIES, MAX_IC_PAIRS, MatchedIntercompanyPair,
-    OpeningIntercompanyPair, OwnershipSpec, consolidate_declared_with_openings,
+    OpeningIntercompanyPair, OwnershipSpec, StockIntercompanyEndpoint, StockIntercompanyPair,
+    consolidate_declared_with_stock_attribution,
 };
 use crate::{Account, AccountBalance};
 
@@ -34,6 +35,7 @@ pub const MULTI_BOOK_RUN_FORMAT: &[u8] = b"fa:multi-book-consolidation-run:v1";
 const GROUP_ADJUSTMENTS_FORMAT: &[u8] = b"fa:multi-book-group-adjustments:v1";
 const ADJUSTED_INPUT_FORMAT: &[u8] = b"fa:multi-book-adjusted-input:v1";
 const OPENING_INPUT_FORMAT: &[u8] = b"fa:multi-book-intercompany-openings:v1";
+const STOCK_ATTRIBUTION_FORMAT: &[u8] = b"fa:multi-book-intercompany-stock-attribution:v1";
 
 // Bound the complete request, not only each member independently. These reuse
 // the statement engine's population ceilings and additionally bound the
@@ -100,6 +102,29 @@ pub struct OpeningIntercompanyContribution {
     pub carrying_account_id: u128,
     pub counterparty_entity: Id128,
     pub net: i128,
+}
+
+/// A declared income pair's complete stock attribution at one member endpoint.
+/// Both amounts are debit-positive in the reporting currency. Account IDs are
+/// member-local: the original nominal account and, when present, a distinct
+/// earned-equity leaf holding the amount transferred by authenticated Closing
+/// or retained by the translation adapter.
+///
+/// Exactly two reciprocal endpoint rows are required per pair. Its ordinary
+/// stock contributions must both be zero; its current income contributions
+/// remain unchanged and must match exactly. These portions replace only that
+/// pair's stock elimination, never its member balances or NCI basis. An absent
+/// retained account requires a zero retained amount. Input provenance and
+/// completeness are established by the source adapter, not by this pure type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntercompanyStockAttribution {
+    pub entity_id: Id128,
+    pub pair_key: String,
+    pub source_account_id: u128,
+    pub retained_account_id: Option<u128>,
+    pub counterparty_entity: Id128,
+    pub nominal_net: i128,
+    pub retained_net: i128,
 }
 
 /// One entity's complete member-book source, before chart mapping. Gross
@@ -1058,6 +1083,211 @@ fn paired_openings(
     Ok(pairs)
 }
 
+fn paired_stock_attributions(
+    input: &MultiBookConsolidationInput,
+    sources: &PreparedSources<'_>,
+    openings: &[OpeningIntercompanyContribution],
+    attributions: &[IntercompanyStockAttribution],
+) -> Result<Vec<StockIntercompanyPair>, ConcordatError> {
+    if attributions.is_empty() {
+        return Ok(Vec::new());
+    }
+    if attributions.len() > MAX_IC_PAIRS.saturating_mul(2) {
+        return Err(invalid(
+            "intercompany stock attribution population exceeds bound",
+        ));
+    }
+    let opening_keys: BTreeSet<_> = openings.iter().map(|row| row.pair_key.as_str()).collect();
+    let gross: BTreeMap<_, _> = input
+        .members
+        .iter()
+        .flat_map(|member| {
+            member.stock.iter().map(move |row| {
+                (
+                    (member.entity_id, row.account_id),
+                    (row.debits, row.credits),
+                )
+            })
+        })
+        .collect();
+    let mut reserved = BTreeSet::new();
+    for owner in &input.ownership {
+        reserved.insert(owner.investment_account_id);
+        reserved.extend(owner.subsidiary_equity_account_ids.iter().copied());
+        reserved.extend(owner.nci_equity_account_id);
+        reserved.extend(owner.nci_income_account_id);
+    }
+    let mut consumed = BTreeMap::<(Id128, u128), (i128, i128)>::new();
+    let mut consume = |entity, account, net: i128| -> Result<(), ConcordatError> {
+        let row = consumed.entry((entity, account)).or_default();
+        let slot = if net >= 0 { &mut row.0 } else { &mut row.1 };
+        *slot = slot
+            .checked_add(net.checked_abs().ok_or(ConcordatError::Overflow(
+                "attributed stock source magnitude",
+            ))?)
+            .ok_or(ConcordatError::Overflow(
+                "attributed stock source population",
+            ))?;
+        Ok(())
+    };
+    // Reserve the union before any group adjustment can supply unrelated
+    // turnover, and before mapping can hide an overdrawn local source leaf.
+    for member in &input.members {
+        for pair in &member.intercompany {
+            consume(member.entity_id, pair.account_id, pair.stock_net)?;
+        }
+    }
+    for opening in openings {
+        consume(opening.entity_id, opening.carrying_account_id, opening.net)?;
+    }
+    let mut by_key: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+    for row in attributions {
+        bounded_text(
+            &row.pair_key,
+            MAX_IDEMPOTENCY_KEY_BYTES,
+            "stock attribution pair key",
+        )?;
+        if opening_keys.contains(row.pair_key.as_str()) {
+            return Err(invalid(
+                "an attributed stock pair cannot also have opening contributions",
+            ));
+        }
+        let endpoints = sources.pairs.get(row.pair_key.as_str()).ok_or_else(|| {
+            invalid(format!(
+                "attributed stock pair `{}` has no source association",
+                row.pair_key
+            ))
+        })?;
+        let endpoint = endpoints
+            .iter()
+            .find(|endpoint| endpoint.member.entity_id == row.entity_id)
+            .ok_or_else(|| {
+                invalid("stock attribution names an entity outside its original pair")
+            })?;
+        if endpoint.contribution.kind != IntercompanyPairKind::ReciprocalRevenueExpense
+            || endpoint.contribution.account_id != row.source_account_id
+            || endpoint.contribution.counterparty_entity != row.counterparty_entity
+            || endpoint.contribution.stock_net != 0
+        {
+            return Err(invalid(
+                "stock attribution requires its original income-pair identity and zero ordinary stock",
+            ));
+        }
+        let retained = match row.retained_account_id {
+            Some(account) => {
+                let local = endpoint
+                    .member
+                    .accounts
+                    .iter()
+                    .find(|candidate| candidate.id == account);
+                let mapped = endpoint
+                    .member
+                    .mapping
+                    .entries
+                    .iter()
+                    .find(|mapping| mapping.source_account_id == account)
+                    .map(|mapping| mapping.group_account_id);
+                if !local.is_some_and(|local| local.is_leaf && local.account_type == 3)
+                    || mapped.is_none_or(|mapped| reserved.contains(&mapped))
+                {
+                    return Err(invalid(
+                        "stock attribution requires an explicitly mapped earned-equity leaf outside capital, investment and minority accounts",
+                    ));
+                }
+                consume(row.entity_id, account, row.retained_net)?;
+                mapped
+            }
+            None if row.retained_net != 0 => {
+                return Err(invalid(
+                    "an attributed retained amount requires its carrying account",
+                ));
+            }
+            None => None,
+        };
+        consume(row.entity_id, row.source_account_id, row.nominal_net)?;
+        by_key.entry(row.pair_key.as_str()).or_default().push((
+            row,
+            StockIntercompanyEndpoint {
+                entity_id: row.entity_id,
+                source_account_id: endpoint.group_account,
+                retained_account_id: retained,
+                nominal_net: row.nominal_net,
+                retained_net: row.retained_net,
+            },
+        ));
+    }
+    for (key, (debits, credits)) in consumed {
+        let available = gross.get(&key).copied().unwrap_or_default();
+        if debits > available.0 || credits > available.1 {
+            return Err(invalid(
+                "ordinary, opening and attributed intercompany stock exceed their original member stock",
+            ));
+        }
+    }
+    let mut pairs = Vec::with_capacity(by_key.len());
+    for (key, mut endpoints) in by_key {
+        endpoints.sort_by_key(|(row, _)| row.entity_id);
+        let [(left, left_mapped), (right, right_mapped)] = endpoints.as_slice() else {
+            return Err(invalid(format!(
+                "attributed stock pair `{key}` needs exactly two source endpoints"
+            )));
+        };
+        let left_total = left
+            .nominal_net
+            .checked_add(left.retained_net)
+            .ok_or(ConcordatError::Overflow("left source stock attribution"))?;
+        let right_total = right
+            .nominal_net
+            .checked_add(right.retained_net)
+            .ok_or(ConcordatError::Overflow("right source stock attribution"))?;
+        if left.entity_id == right.entity_id
+            || left.counterparty_entity != right.entity_id
+            || right.counterparty_entity != left.entity_id
+            || left_total.checked_add(right_total) != Some(0)
+        {
+            return Err(invalid(format!(
+                "attributed stock pair `{key}` requires reciprocal identities and exactly opposite complete stock totals",
+            )));
+        }
+        pairs.push(StockIntercompanyPair {
+            pair_code: key.to_owned(),
+            unit_id: input.reporting_unit,
+            endpoints: [left_mapped.clone(), right_mapped.clone()],
+        });
+    }
+    Ok(pairs)
+}
+
+fn bind_stock_attributions(
+    original: Oid,
+    attributions: &[IntercompanyStockAttribution],
+) -> Result<Oid, ConcordatError> {
+    if attributions.is_empty() {
+        return Ok(original);
+    }
+    let mut ordered: Vec<_> = attributions.iter().collect();
+    ordered.sort_by(|left, right| {
+        (&left.pair_key, left.entity_id).cmp(&(&right.pair_key, right.entity_id))
+    });
+    let mut writer = Writer::new();
+    writer.fixed(&original.0).list(&ordered, |writer, row| {
+        writer
+            .fixed(&row.entity_id.0)
+            .str(&row.pair_key)
+            .u128(row.source_account_id)
+            .opt(row.retained_account_id.as_ref(), |writer, account| {
+                writer.u128(*account);
+            })
+            .fixed(&row.counterparty_entity.0)
+            .i128(row.nominal_net)
+            .i128(row.retained_net);
+    });
+    let bytes = writer
+        .finish()
+        .map_err(|error| invalid(error.to_string()))?;
+    Ok(Oid(domain_digest(STOCK_ATTRIBUTION_FORMAT, &[&bytes])))
+}
+
 fn bind_openings(
     original: Oid,
     openings: &[OpeningIntercompanyContribution],
@@ -1214,7 +1444,7 @@ fn apply_group_adjustments(
 pub fn consolidate_multi_book(
     input: &MultiBookConsolidationInput,
 ) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_multi_book_inner(input, None, &[])
+    consolidate_multi_book_inner(input, None, &[], &[])
 }
 
 /// Include authenticated reporting-currency group adjustments after chart
@@ -1226,7 +1456,7 @@ pub fn consolidate_multi_book_with_adjustments(
     input: &MultiBookConsolidationInput,
     adjustments: &GroupAdjustments,
 ) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_multi_book_inner(input, Some(adjustments), &[])
+    consolidate_multi_book_inner(input, Some(adjustments), &[], &[])
 }
 
 /// Include independently retained prior income-pair attribution in stock.
@@ -1236,7 +1466,7 @@ pub fn consolidate_multi_book_with_openings(
     input: &MultiBookConsolidationInput,
     openings: &[OpeningIntercompanyContribution],
 ) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_multi_book_inner(input, None, openings)
+    consolidate_multi_book_inner(input, None, openings, &[])
 }
 
 pub fn consolidate_multi_book_with_openings_and_adjustments(
@@ -1244,13 +1474,35 @@ pub fn consolidate_multi_book_with_openings_and_adjustments(
     openings: &[OpeningIntercompanyContribution],
     adjustments: &GroupAdjustments,
 ) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_multi_book_inner(input, Some(adjustments), openings)
+    consolidate_multi_book_inner(input, Some(adjustments), openings, &[])
+}
+
+/// Eliminate complete nominal/earned-equity stock portions for income pairs
+/// with authenticated Closing attribution. Existing opening contributions may
+/// accompany other pair keys. Original member stock remains unchanged, so its
+/// ownership and NCI classifications retain their original rounding behavior.
+pub fn consolidate_multi_book_with_stock_attribution(
+    input: &MultiBookConsolidationInput,
+    openings: &[OpeningIntercompanyContribution],
+    attributions: &[IntercompanyStockAttribution],
+) -> Result<MultiBookConsolidationRun, ConcordatError> {
+    consolidate_multi_book_inner(input, None, openings, attributions)
+}
+
+pub fn consolidate_multi_book_with_stock_attribution_and_adjustments(
+    input: &MultiBookConsolidationInput,
+    openings: &[OpeningIntercompanyContribution],
+    attributions: &[IntercompanyStockAttribution],
+    adjustments: &GroupAdjustments,
+) -> Result<MultiBookConsolidationRun, ConcordatError> {
+    consolidate_multi_book_inner(input, Some(adjustments), openings, attributions)
 }
 
 fn consolidate_multi_book_inner(
     input: &MultiBookConsolidationInput,
     adjustments: Option<&GroupAdjustments>,
     openings: &[OpeningIntercompanyContribution],
+    attributions: &[IntercompanyStockAttribution],
 ) -> Result<MultiBookConsolidationRun, ConcordatError> {
     let mut sources = prepare_sources(input)?;
     if input
@@ -1264,6 +1516,7 @@ fn consolidate_multi_book_inner(
     }
     let (stock_pairs, income_pairs) = paired_contributions(&sources.pairs, input.reporting_unit)?;
     let opening_pairs = paired_openings(input, &sources, openings)?;
+    let attributed_pairs = paired_stock_attributions(input, &sources, openings, attributions)?;
     if let Some(adjustments) = adjustments {
         apply_group_adjustments(input, adjustments, &mut sources)?;
     }
@@ -1274,7 +1527,7 @@ fn consolidate_multi_book_inner(
     for owner in &mut ownership {
         owner.subsidiary_equity_account_ids.sort_unstable();
     }
-    let run = consolidate_declared_with_openings(
+    let run = consolidate_declared_with_stock_attribution(
         &ConsolidationInput {
             consolidation_book_id: input.consolidation_book_id,
             branch_id: input.branch_id,
@@ -1296,15 +1549,19 @@ fn consolidate_multi_book_inner(
         &stock_pairs,
         &income_pairs,
         &opening_pairs,
+        &attributed_pairs,
     )?;
     Ok(MultiBookConsolidationRun {
         members: sources.bindings,
-        input_digest: bind_openings(
-            match adjustments {
-                Some(adjustments) => input.digest_with_adjustments(adjustments)?,
-                None => input.digest()?,
-            },
-            openings,
+        input_digest: bind_stock_attributions(
+            bind_openings(
+                match adjustments {
+                    Some(adjustments) => input.digest_with_adjustments(adjustments)?,
+                    None => input.digest()?,
+                },
+                openings,
+            )?,
+            attributions,
         )?,
         run,
     })
