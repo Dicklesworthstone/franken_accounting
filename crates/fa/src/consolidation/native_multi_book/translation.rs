@@ -157,7 +157,6 @@ struct CapitalLayer {
     entry: VId,
     entry_digest: [u8; 32],
     ordinal: u32,
-    activity_date: DateDay,
     layer: EquityTranslationLayer,
 }
 
@@ -494,13 +493,6 @@ fn native_basis<V: Vfs + Clone>(
                     "Closing lineage cannot be reclassified as contributed capital",
                 )));
             }
-            if proposal.effective_date >= source.effective_from()
-                && original.date < source.effective_from()
-            {
-                return Ok(Err(invalid(
-                    "a current-period capital reversal has a prior-period historical rate date; separate movement-date attribution is required for its CTA roll-forward",
-                )));
-            }
             let net = match leg.side {
                 Side::Debit => amount,
                 Side::Credit => amount
@@ -513,10 +505,10 @@ fn native_basis<V: Vfs + Clone>(
                 entry_digest: entry.entry_digest,
                 ordinal: u32::try_from(ordinal)
                     .map_err(|_| corrupt("equity ordinal exceeds format"))?,
-                activity_date: proposal.effective_date,
                 layer: EquityTranslationLayer {
                     account_id: account.id,
                     historical_date: original.date,
+                    activity_date: proposal.effective_date,
                     net,
                     dividend: false,
                 },
@@ -609,7 +601,7 @@ fn capital_basis_digest(
     let layers: Vec<_> = basis
         .layers
         .iter()
-        .filter(|layer| layer.activity_date <= through)
+        .filter(|layer| layer.layer.activity_date <= through)
         .collect();
     for layer in &layers {
         if !rates.contains_key(&layer.layer.historical_date) {
@@ -632,7 +624,7 @@ fn capital_basis_digest(
             .u128(layer.entry.0)
             .fixed(&layer.entry_digest)
             .u32(layer.ordinal)
-            .i32(layer.activity_date.0)
+            .i32(layer.layer.activity_date.0)
             .u128(layer.layer.account_id)
             .i32(layer.layer.historical_date.0)
             .i128(layer.layer.net)

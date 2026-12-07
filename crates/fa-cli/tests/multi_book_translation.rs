@@ -732,6 +732,102 @@ fn native_current_rate_cli_replays_history_for_exact_retained_earnings_and_cta()
 }
 
 #[test]
+fn native_current_rate_cli_attributes_a_prior_capital_reversal_to_its_movement_period() {
+    let f = Fixture::new();
+    let capital = f.post(
+        Source::Subsidiary,
+        "2026-03-01",
+        "temporary-capital",
+        &[("debit", "S100", "2000.00"), ("credit", "S300", "2000.00")],
+    );
+    let investment = f.post(
+        Source::Parent,
+        "2026-03-01",
+        "temporary-investment",
+        &[("debit", "P150", "1120.00"), ("credit", "P100", "1120.00")],
+    );
+    let mut march = f.march.clone();
+    [march.group_at, march.parent_at, march.subsidiary_at] = f.heads();
+    let first = f.report("march-added-capital.json", &march, &[]);
+    assert_group(&first, "13780.00 USD", "2100.00 USD", "1152.00 USD");
+    assert_cta(
+        translation(&first),
+        [
+            "0.00 USD",
+            "0.00 USD",
+            "60.00 USD",
+            "600.00 USD",
+            "660.00 USD",
+            "660.00 USD",
+        ],
+    );
+
+    let mut april = f.april();
+    for (book, entry, key) in [
+        (&f.subsidiary, &capital, "reverse-temporary-capital"),
+        (&f.parent, &investment, "reverse-temporary-investment"),
+    ] {
+        f.ok(
+            book,
+            &[
+                "reverse",
+                text(entry, "vid"),
+                "--reason",
+                "WrongAmount",
+                "--effective",
+                "2026-04-16",
+                "--period",
+                "FY2026-P04",
+                "--key",
+                key,
+                "--grant",
+                "read",
+            ],
+        );
+    }
+    let heads = f.heads();
+    [april.group_at, april.parent_at, april.subsidiary_at] = heads;
+    let second = f.report(
+        "april-return-capital.json",
+        &april,
+        std::slice::from_ref(&march),
+    );
+    assert_group(&second, "14480.00 USD", "2016.00 USD", "374.40 USD");
+    assert_cta(
+        translation(&second),
+        [
+            "660.00 USD",
+            "700.00 USD",
+            "12.00 USD",
+            "-200.00 USD",
+            "512.00 USD",
+            "1172.00 USD",
+        ],
+    );
+    let equity_lines: Vec<_> = rows(translation(&second), "lines")
+        .iter()
+        .filter(|line| text(line, "kind") == "contributed_equity")
+        .collect();
+    assert_eq!(equity_lines.len(), 3);
+    for line in equity_lines {
+        assert_eq!(text(line, "historical_date"), "2026-03-01");
+        assert_eq!(text(line, "rate_purpose"), "spot_close");
+    }
+    // No April 16 historical quote was supplied. Fresh processes rebuild the
+    // same March carry and the exact April movement from original entries.
+    assert_eq!(
+        f.report(
+            "april-return-capital-replay.json",
+            &april,
+            std::slice::from_ref(&march)
+        ),
+        second,
+    );
+    assert_eq!(f.report("march-before-return.json", &march, &[]), first);
+    assert_eq!(f.heads(), heads);
+}
+
+#[test]
 fn native_current_rate_cli_carries_prior_intercompany_income_through_history() {
     let f = Fixture::new();
     let parent_fee = f.post(

@@ -53,6 +53,7 @@ const MAX_TRANSLATION_LAYERS: usize = 65_536;
 const MAX_TRANSLATION_RECORDS: usize = 131_072;
 const MAX_INTERCOMPANY_OPENINGS: usize = 4096;
 const INTERCOMPANY_CARRY_FORMAT: &[u8] = b"fa:intercompany-translation-carry:v1";
+const EQUITY_MOVEMENT_FORMAT: &[u8] = b"fa:equity-translation-movement-dates:v1";
 
 /// Whether the member's selected income has already been closed to retained
 /// earnings in its stock fold. Closing entries never enter the income fold.
@@ -66,11 +67,14 @@ pub enum IncomeCloseState {
 
 /// A historical equity or dividend component, in the member's functional unit.
 /// Signed amounts are debit-positive. The adapter must authenticate the layer's
-/// historical date; the engine proves its amount against the member's stock.
+/// historical and activity dates; the engine proves its amount against the
+/// member's stock. A reversal keeps its original historical rate but changes
+/// equity in the period of its own activity date.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EquityTranslationLayer {
     pub account_id: u128,
     pub historical_date: DateDay,
+    pub activity_date: DateDay,
     pub net: i128,
     pub dividend: bool,
 }
@@ -566,6 +570,7 @@ fn translate_member(
             layer.historical_date,
             layer.dividend,
             layer.net,
+            layer.activity_date,
         )
     });
     let mut layer_nets = BTreeMap::new();
@@ -577,10 +582,13 @@ fn translate_member(
                 .is_some_and(|account| account.is_leaf && account.account_type == 3)
             || layer.net == 0
             || layer.historical_date > input.effective_through
-            || (layer.dividend && layer.historical_date < input.effective_from)
+            || layer.activity_date > input.effective_through
+            || (layer.dividend
+                && (layer.historical_date < input.effective_from
+                    || layer.activity_date != layer.historical_date))
         {
             return Err(invalid(
-                "equity layers require nonzero amounts on distinct equity leaves with applicable historical dates",
+                "equity layers require nonzero amounts on distinct equity leaves with applicable historical and activity dates; dividend dates must coincide within the period",
             ));
         }
         let net = layer_nets.entry(layer.account_id).or_insert(0);
@@ -602,7 +610,7 @@ fn translate_member(
             kind,
             layer.net,
             functional,
-            layer.historical_date >= input.effective_from,
+            layer.activity_date >= input.effective_from,
         )?;
     }
     for (&account_id, account) in &local {
@@ -937,6 +945,7 @@ fn plan_digest(
                 layer.historical_date,
                 layer.dividend,
                 layer.net,
+                layer.activity_date,
             )
         });
         w.list(&layers, |w, layer| {
@@ -980,6 +989,43 @@ fn plan_digest(
                 w.fixed(&plan.entity_id.0);
                 write_intercompany_carry(w, &plan.intercompany_opening);
             });
+    }
+    // Preserve existing plan bytes when historical and activity dates agree.
+    // A separate movement date is an explicit new input, even when both dates
+    // happen to lie in the same reporting period and totals remain unchanged.
+    let movements: Vec<_> = plans
+        .iter()
+        .filter(|plan| {
+            plan.equity_layers
+                .iter()
+                .any(|layer| layer.activity_date != layer.historical_date)
+        })
+        .collect();
+    if !movements.is_empty() {
+        w.fixed(EQUITY_MOVEMENT_FORMAT).list(&movements, |w, plan| {
+            w.fixed(&plan.entity_id.0);
+            let mut layers: Vec<_> = plan
+                .equity_layers
+                .iter()
+                .filter(|layer| layer.activity_date != layer.historical_date)
+                .collect();
+            layers.sort_by_key(|layer| {
+                (
+                    layer.account_id,
+                    layer.historical_date,
+                    layer.dividend,
+                    layer.net,
+                    layer.activity_date,
+                )
+            });
+            w.list(&layers, |w, layer| {
+                w.u128(layer.account_id)
+                    .i32(layer.historical_date.0)
+                    .i128(layer.net)
+                    .bool(layer.dividend)
+                    .i32(layer.activity_date.0);
+            });
+        });
     }
     let bytes = w.finish().map_err(|error| invalid(error.to_string()))?;
     Ok(Oid(domain_digest(TRANSLATION_PLAN_FORMAT, &[&bytes])))

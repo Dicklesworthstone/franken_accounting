@@ -193,6 +193,7 @@ fn fixture() -> (
         equity_layers: vec![EquityTranslationLayer {
             account_id: 3,
             historical_date: date(1, 1),
+            activity_date: date(1, 1),
             net: -10000,
             dividend: false,
         }],
@@ -671,12 +672,14 @@ fn incomplete_equity_history_cannot_hide_offsetting_historical_layers() {
     plan.equity_layers.push(EquityTranslationLayer {
         account_id: 3,
         historical_date: date(1, 20),
+        activity_date: date(1, 20),
         net: 100,
         dividend: false,
     });
     plan.equity_layers.push(EquityTranslationLayer {
         account_id: 3,
         historical_date: date(1, 1),
+        activity_date: date(1, 1),
         net: -100,
         dividend: false,
     });
@@ -863,6 +866,7 @@ fn dividends_use_their_historical_rate_and_reduce_retained_earnings_without_chan
     plan.equity_layers.push(EquityTranslationLayer {
         account_id: 8,
         historical_date: date(1, 20),
+        activity_date: date(1, 20),
         net: 1000,
         dividend: true,
     });
@@ -903,6 +907,10 @@ fn dividends_use_their_historical_rate_and_reduce_retained_earnings_without_chan
         1650
     );
     assert_eq!(value(&result.group.run.balance_sheet, "balance_check"), 0);
+
+    let mut different_dividend_date = plan.clone();
+    different_dividend_date.equity_layers[1].activity_date = date(1, 21);
+    assert!(run(&units, &input, &[different_dividend_date]).is_err());
 
     // Closing and average rates cannot substitute for the dividend's date.
     plan.historical_rates.pop();
@@ -1284,4 +1292,111 @@ fn closed_first_period_income_pairs_do_not_create_an_at_par_opening() {
         18970
     );
     assert_eq!(value(&output.group.run.balance_sheet, "balance_check"), 0);
+}
+
+#[test]
+fn capital_reversal_uses_its_original_rate_and_its_own_period_for_cta() {
+    let (units, mut input, mut plan) = fixture();
+    let first = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    carry_income_pair_to_february(&units, &mut input, &mut plan, &first);
+    let usd = input.reporting_unit;
+    let cad = input.members[1].functional_unit;
+    // Reverse the full CAD10,000 capital issuance in February. The parent
+    // also recovers its USD5,600 investment; the ownership law still applies.
+    input.members[0].stock[0].debits = 15600;
+    *input.members[0]
+        .stock
+        .iter_mut()
+        .find(|row| row.account_id == 2)
+        .unwrap() = row(2, usd, 5600, 5600);
+    input.members[1].stock[0].credits = 10000;
+    *input.members[1]
+        .stock
+        .iter_mut()
+        .find(|row| row.account_id == 3)
+        .unwrap() = row(3, cad, 10000, 10000);
+    plan.equity_layers.push(EquityTranslationLayer {
+        account_id: 3,
+        historical_date: date(1, 1),
+        activity_date: date(2, 16),
+        net: 10000,
+        dividend: false,
+    });
+    let second = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    let mut reordered = plan.clone();
+    reordered.equity_layers.reverse();
+    assert_eq!(run(&units, &input, &[reordered]).unwrap(), second);
+    let translated = &second.translations[0].statement;
+    assert_eq!(translated.total_contributed_equity_reporting, 0);
+    assert_eq!(translated.translated_net_income_reporting, 0);
+    assert_eq!(translated.ending_retained_earnings_reporting, 1440);
+    let cta = &translated.cta_schedule;
+    assert_eq!(cta.prior_cumulative_cta_credit, 560);
+    assert_eq!(cta.opening_net_assets_retranslation, 600);
+    assert_eq!(cta.period_net_income_spread, 0);
+    assert_eq!(cta.equity_and_dividend_spread, -1000);
+    assert_eq!(cta.delta_cta_credit, -400);
+    assert_eq!(cta.ending_cumulative_cta_credit, 160);
+    assert_eq!(value(&second.group.run.balance_sheet, "assets"), 18800);
+    assert_eq!(value(&second.group.run.balance_sheet, "liabilities"), 1600);
+    assert_eq!(
+        value(&second.group.run.balance_sheet, "total_equity"),
+        17200
+    );
+    assert_eq!(
+        second.group.run.equity_reconciliations[0].non_controlling_interest_equity,
+        320
+    );
+    assert_eq!(value(&second.group.run.balance_sheet, "balance_check"), 0);
+
+    // Reclassifying this movement into January leaves the ending capital and
+    // CTA unchanged, but would assign February's capital spread to opening
+    // retranslation. Replay must bind the complete decomposition and date.
+    let mut wrong_period = plan.clone();
+    wrong_period.equity_layers[1].activity_date = date(1, 1);
+    let wrong = run(&units, &input, std::slice::from_ref(&wrong_period)).unwrap();
+    assert_eq!(wrong.group.run, second.group.run);
+    assert_eq!(
+        wrong.translations[0]
+            .statement
+            .cta_schedule
+            .ending_cumulative_cta_credit,
+        160
+    );
+    assert_eq!(
+        wrong.translations[0]
+            .statement
+            .cta_schedule
+            .equity_and_dividend_spread,
+        0
+    );
+    assert_ne!(
+        wrong.translation_plan_digest,
+        second.translation_plan_digest
+    );
+    let cx = asupersync::Cx::detached_cancel_context();
+    let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
+    assert!(
+        verify_translated_multi_book_run(&mut budget, &input, &[wrong_period], &units, &second)
+            .is_err()
+    );
+
+    let mut future = plan;
+    future.equity_layers[1].activity_date = date(3, 1);
+    assert!(run(&units, &input, &[future]).is_err());
+}
+
+#[test]
+fn distinct_equity_activity_dates_are_bound_even_when_they_share_one_period() {
+    let (units, input, mut plan) = fixture();
+    let original = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    plan.equity_layers[0].activity_date = date(1, 2);
+    let changed = run(&units, &input, &[plan]).unwrap();
+    assert_eq!(changed.translations, original.translations);
+    assert_eq!(changed.group, original.group);
+    assert_ne!(
+        changed.translation_plan_digest,
+        original.translation_plan_digest
+    );
+    assert_ne!(changed.digest().unwrap(), original.digest().unwrap());
 }

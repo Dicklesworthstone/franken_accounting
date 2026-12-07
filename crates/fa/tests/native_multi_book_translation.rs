@@ -881,7 +881,7 @@ fn same_period_capital_reversals_keep_the_original_historical_rate_date() {
 }
 
 #[test]
-fn cross_period_capital_reversals_refuse_unsupported_movement_date_attribution() {
+fn cross_period_capital_reversals_keep_historical_rates_and_attribute_current_cta() {
     let mut fixture = Fixture::new();
     let first = fixture.january();
     let selection = fixture.february(first.translation_carry(fixture.foreign_id()));
@@ -890,10 +890,89 @@ fn cross_period_capital_reversals_refuse_unsupported_movement_date_attribution()
         "reverse-prior-capital",
         day(2, 16),
     );
+    // The parent must still recover its investment consistently with the
+    // reversed subsidiary issuance. A translated source alone cannot waive
+    // the investment/equity reconciliation.
+    let members = fixture.members(FEBRUARY, &selection, None);
+    let mismatch = fixture
+        .group
+        .book
+        .consolidate_member_books(PRINCIPAL, &cap(&["read"]), FEBRUARY, None, &members)
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        mismatch.contains("controlling share of subsidiary capital"),
+        "{mismatch}"
+    );
+    fixture
+        .parent
+        .post("recover-investment", day(2, 16), "bank", "shares", 560_000);
+    let heads = [
+        fixture.group.book.head().unwrap(),
+        fixture.parent.book.head().unwrap(),
+        fixture.subsidiary.book.head().unwrap(),
+    ];
+    let second = fixture.run(FEBRUARY, &selection);
+    let translated = &second.translations[0].result.statement;
+    assert_eq!(translated.total_contributed_equity_reporting, 0);
+    assert_eq!(translated.translated_net_income_reporting, 46_800);
+    assert_eq!(translated.ending_retained_earnings_reporting, 190_800);
+    let cta = &translated.cta_schedule;
+    assert_eq!(cta.prior_cumulative_cta_credit, 56_000);
+    assert_eq!(cta.opening_net_assets_retranslation, 60_000);
+    assert_eq!(cta.period_net_income_spread, 1_200);
+    assert_eq!(cta.equity_and_dividend_spread, -100_000);
+    assert_eq!(cta.delta_cta_credit, -38_800);
+    assert_eq!(cta.ending_cumulative_cta_credit, 17_200);
+    assert_eq!(value(&second.group.run.balance_sheet, "assets"), 1_208_000);
+    assert_eq!(
+        value(&second.group.run.balance_sheet, "total_equity"),
+        1_208_000
+    );
+    assert_eq!(
+        value(&second.group.run.income_statement, "net_income"),
+        37_440
+    );
+    assert_eq!(
+        second.group.run.equity_reconciliations[0].non_controlling_interest_equity,
+        41_600
+    );
+    assert_eq!(value(&second.group.run.balance_sheet, "balance_check"), 0);
+    // No February 16 SpotClose exists. The authentic January 1 quote values
+    // both issuance and reversal; only the CTA movement period is different.
+    assert_eq!(second.translations[0].historical_rates.len(), 1);
+    assert_eq!(fixture.run(FEBRUARY, &selection), second);
+    assert_eq!(
+        heads,
+        [
+            fixture.group.book.head().unwrap(),
+            fixture.parent.book.head().unwrap(),
+            fixture.subsidiary.book.head().unwrap(),
+        ]
+    );
+
+    let missing = NativeCurrentRateSelection {
+        opening: None,
+        ..selection.clone()
+    };
     assert!(
         fixture
             .subsidiary
-            .refuses(FEBRUARY, None, &selection)
-            .contains("separate movement-date attribution")
+            .refuses(FEBRUARY, None, &missing)
+            .contains("no prior gross posted activity")
+    );
+    let replacement = fixture
+        .subsidiary
+        .rate(3, 4, day(1, 1), FxRatePurpose::SpotClose);
+    let changed_rate = NativeCurrentRateSelection {
+        historical_rates: vec![replacement],
+        ..selection
+    };
+    assert!(
+        fixture
+            .subsidiary
+            .refuses(FEBRUARY, None, &changed_rate)
+            .contains("historical Rate basis for opening capital changed")
     );
 }
