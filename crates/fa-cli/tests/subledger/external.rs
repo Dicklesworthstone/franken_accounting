@@ -211,6 +211,325 @@ fn external_feed_batch_posts_all_reviewed_sources_at_one_sequence_or_none() {
     assert_eq!(f.head(), at.to_string());
 }
 
+fn open_scenario_source(f: &Fixture) -> fa::Book {
+    fa::Book::open_dir(
+        &f.book,
+        fa::BookKeys::load(&f.book.join("book.keys")).unwrap(),
+        fa::Entropy::production(),
+    )
+    .unwrap()
+}
+
+fn scenario_amounts(f: &Fixture, name: &str, amount: &str) {
+    let branch = format!("scenario:{name}");
+    let report = data(&f.ok(&["tb", "--period", "FY2026-P03", "--branch", &branch]));
+    for (code, side) in [("6000", "debits"), ("2000", "credits")] {
+        let row = rows(&report, "rows")
+            .iter()
+            .find(|row| text(row, "code") == code)
+            .unwrap();
+        assert_eq!(text(row, side), amount);
+    }
+}
+
+#[test]
+fn native_subledger_commands_refuse_feed_only_scenario_mode_without_writes() {
+    let f = Fixture::new();
+    f.register("AR", "1200", "receivables");
+    f.ok(&["scenario", "fork", "feed-only"]);
+    let before = f.head();
+    for mut command in [
+        vec![
+            "subledger",
+            "add",
+            "AP",
+            "--control",
+            "2000",
+            "--kind",
+            "payables",
+        ],
+        vec!["subledger", "list"],
+        vec!["subledger", "show", "AR"],
+        vec!["subledger", "verify", "AR", "--as-of", "2026-03-31"],
+    ] {
+        command.extend(["--scenario", "feed-only"]);
+        let (exit, refusal) = f.run(&command);
+        assert_eq!(exit, 2, "unsupported scenario mode: {command:?}: {refusal}");
+        assert!(
+            refusal.contains("--scenario is not an input to subledger"),
+            "{refusal}"
+        );
+        assert_eq!(
+            f.head(),
+            before,
+            "a hypothetical request must not change trunk"
+        );
+    }
+    // Registration remains available when the caller explicitly uses trunk.
+    f.register("AP", "2000", "payables");
+}
+
+#[test]
+fn external_feed_scenario_keeps_reviewed_sources_and_delivery_claims_off_trunk() {
+    let f = Fixture::new();
+    let (oid, _) = retain_daily_detail(&f, "hypothetical-delivery");
+    f.ok(&["attest", "review", &oid, "--as", "reviewer"]);
+    f.ok(&["scenario", "fork", "feed-forecast"]);
+    let source = format!("D:{oid}");
+    let args = [
+        "subledger",
+        "feed",
+        "--document",
+        &source,
+        "--date",
+        "2026-03-15",
+        "--key",
+        "hypothetical-summary",
+        "--description",
+        "Counterfactual vendor costs",
+        "--scenario",
+        "feed-forecast",
+    ];
+    let before = f.head().parse::<i128>().unwrap();
+    let trunk = data(&f.ok(&["tb", "--period", "FY2026-P03"]));
+    let planned = event_data(&f.ok(&args), "scenario_run");
+    assert_eq!(planned.get("recorded_at"), Some(&Json::Int(before + 1)));
+    assert_eq!(planned.get("ordinal"), Some(&Json::Int(1)));
+    assert_eq!(planned.get("already_recorded"), Some(&Json::Bool(false)));
+    assert_eq!(f.head(), (before + 1).to_string());
+    assert_eq!(
+        data(&f.ok(&["tb", "--period", "FY2026-P03"])).get("rows"),
+        trunk.get("rows"),
+        "a hypothetical delivery never posts its summary to trunk"
+    );
+    let vid = fgdb_types::VId(u128::from_str_radix(&text(&planned, "entry"), 16).unwrap());
+    {
+        let mut source = open_scenario_source(&f);
+        assert!(source.read_entry(vid).unwrap().is_none());
+        let materialized = source
+            .materialize_scenario("feed-forecast")
+            .unwrap()
+            .unwrap();
+        let entry = materialized.book.read_entry(vid).unwrap().unwrap().0;
+        assert_eq!(entry.proposal.legs.len(), 2);
+        assert!(
+            entry
+                .proposal
+                .legs
+                .iter()
+                .all(|leg| leg.amount.mantissa == 100)
+        );
+        assert_eq!(materialized.view.intents.len(), 1);
+    }
+    scenario_amounts(&f, "feed-forecast", "1.00 USD");
+
+    // The actual delivery remains available and may use the same posting
+    // identity after the fork. Its seal and source claim belong to trunk.
+    let actual = data(&f.ok(&args[..args.len() - 2]));
+    assert_eq!(text(&actual, "vid"), text(&planned, "entry"));
+    assert_eq!(
+        data(&f.ok(&["subledger", "verify-feed", &text(&actual, "vid")])).get("reconciled"),
+        Some(&Json::Bool(true))
+    );
+    let at = f.head();
+    let retry = event_data(&f.ok(&args), "scenario_run");
+    assert_eq!(retry.get("already_recorded"), Some(&Json::Bool(true)));
+    assert_eq!(retry.get("control_entry"), planned.get("control_entry"));
+    assert_eq!(retry.get("entry"), planned.get("entry"));
+    assert_eq!(retry.get("recorded_at"), planned.get("recorded_at"));
+    assert_eq!(f.head(), at, "retry ignores the later trunk delivery claim");
+    scenario_amounts(&f, "feed-forecast", "1.00 USD");
+}
+
+#[test]
+fn external_feed_scenario_batch_is_atomic_and_retries_its_original_source_prefix() {
+    let f = Fixture::new();
+    let (first, _) = retain_daily_detail(&f, "forecast-first");
+    let (second, _) = retain_daily_detail(&f, "forecast-second");
+    let (later, _) = retain_daily_detail(&f, "forecast-later");
+    for oid in [&first, &second, &later] {
+        f.ok(&["attest", "review", oid, "--as", "reviewer"]);
+    }
+    f.ok(&["scenario", "fork", "feed-batch"]);
+    let members = |first_description: &str, second_document: &str| {
+        format!(
+            r#"[{{"document":"D:{first}","date":"2026-03-15","key":"forecast-post-first","description":"{first_description}"}},{{"document":"D:{second_document}","date":"2026-03-15","key":"forecast-post-second"}}]"#
+        )
+    };
+    let duplicate = f.file(
+        "forecast-duplicate.json",
+        &members("Original review", &first),
+    );
+    let input = f.file(
+        "forecast-members.json",
+        &members("Original review", &second),
+    );
+    let args = [
+        "subledger",
+        "feed",
+        "--input",
+        &input,
+        "--key",
+        "forecast-group",
+        "--scenario",
+        "feed-batch",
+    ];
+    let before = f.head().parse::<i128>().unwrap();
+    let mut duplicate_args = args;
+    duplicate_args[3] = &duplicate;
+    let (exit, refusal) = f.run(&duplicate_args);
+    assert_eq!(exit, 3, "duplicate delivery must refuse: {refusal}");
+    assert!(refusal.contains("FA-REF-192"), "{refusal}");
+    assert_eq!(f.head(), before.to_string(), "no partial scenario Plan");
+    assert!(
+        open_scenario_source(&f)
+            .scenario("feed-batch")
+            .unwrap()
+            .unwrap()
+            .intents
+            .is_empty()
+    );
+
+    let original = event_data(&f.ok(&args), "scenario_batch_run");
+    assert_eq!(original.get("recorded_at"), Some(&Json::Int(before + 1)));
+    assert_eq!(original.get("ordinal"), Some(&Json::Int(1)));
+    assert_eq!(rows(&original, "members").len(), 2);
+    assert_eq!(original.get("rehearsed"), Some(&Json::Bool(true)));
+    assert_eq!(f.head(), (before + 1).to_string());
+    {
+        let mut source = open_scenario_source(&f);
+        let scenario = source.materialize_scenario("feed-batch").unwrap().unwrap();
+        assert_eq!(scenario.view.intents.len(), 2);
+        assert_eq!(
+            scenario.view.intents[0].record,
+            scenario.view.intents[1].record
+        );
+        assert_eq!(
+            scenario.view.intents[0].recorded_at,
+            scenario.view.intents[1].recorded_at
+        );
+        for member in rows(&original, "members") {
+            let vid = fgdb_types::VId(u128::from_str_radix(&text(member, "entry"), 16).unwrap());
+            assert!(source.read_entry(vid).unwrap().is_none());
+            assert!(scenario.book.read_entry(vid).unwrap().is_some());
+        }
+    }
+    scenario_amounts(&f, "feed-batch", "2.00 USD");
+    f.ok(&[
+        "subledger",
+        "feed",
+        "--document",
+        &later,
+        "--date",
+        "2026-03-15",
+        "--key",
+        "later-in-scenario",
+        "--scenario",
+        "feed-batch",
+    ]);
+    f.ok(&[
+        "subledger",
+        "feed",
+        "--document",
+        &first,
+        "--date",
+        "2026-03-15",
+        "--key",
+        "actual-first",
+    ]);
+    scenario_amounts(&f, "feed-batch", "3.00 USD");
+    let changed = f.file("forecast-changed.json", &members("Changed review", &second));
+    for discard in [false, true] {
+        if discard {
+            f.ok(&["scenario", "discard", "feed-batch"]);
+        }
+        let at = f.head();
+        let retry = event_data(&f.ok(&args), "scenario_batch_run");
+        assert_eq!(retry.get("already_recorded"), Some(&Json::Bool(true)));
+        for field in ["control_entry", "recorded_at", "ordinal", "members"] {
+            assert_eq!(retry.get(field), original.get(field), "{field}");
+        }
+        let mut changed_args = args;
+        changed_args[3] = &changed;
+        let (exit, refusal) = f.run(&changed_args);
+        assert_eq!(
+            exit, 6,
+            "changed group cannot reuse its identity: {refusal}"
+        );
+        assert_eq!(f.head(), at, "neither an exact nor changed retry appends");
+    }
+}
+
+#[test]
+fn external_feed_scenarios_refuse_sources_and_reviews_received_after_the_fork() {
+    let f = Fixture::new();
+    let (reviewed, _) = retain_daily_detail(&f, "reviewed-before-fork");
+    let (unreviewed, _) = retain_daily_detail(&f, "reviewed-after-fork");
+    f.ok(&["attest", "review", &reviewed, "--as", "reviewer"]);
+    f.ok(&["scenario", "fork", "frozen-feed"]);
+    f.ok(&["attest", "review", &unreviewed, "--as", "reviewer"]);
+    let (late, _) = retain_daily_detail(&f, "received-after-fork");
+    f.ok(&["attest", "review", &late, "--as", "reviewer"]);
+    let before = f.head();
+    for (index, (source, expected)) in [(&unreviewed, "FA-REF-192"), (&late, "FA-REF-081")]
+        .into_iter()
+        .enumerate()
+    {
+        let key = format!("frozen-source-{index}");
+        let args = [
+            "subledger",
+            "feed",
+            "--document",
+            source,
+            "--date",
+            "2026-03-15",
+            "--key",
+            &key,
+        ];
+        let mut current = args.to_vec();
+        current.push("--dry-run");
+        event_data(&f.ok(&current), "plan");
+
+        let mut hypothetical = args.to_vec();
+        hypothetical.extend(["--scenario", "frozen-feed"]);
+        let (exit, refusal) = f.run(&hypothetical);
+        assert_eq!(exit, 3, "fork-local evidence required: {refusal}");
+        assert!(refusal.contains(expected), "{refusal}");
+
+        let batch = f.file(&format!("frozen-batch-{index}.json"), &format!(
+            r#"{{"idempotency_key":"frozen-group-{index}","intents":[{{"effective_date":"2026-03-15","idempotency_key":"good-member","external_subledger":"D:{reviewed}"}},{{"effective_date":"2026-03-15","idempotency_key":"bad-member","external_subledger":"D:{source}"}}]}}"#
+        ));
+        let (exit, refusal) = f.run(&["batch", "--intent", &batch, "--scenario", "frozen-feed"]);
+        assert_eq!(
+            exit, 3,
+            "a deficient later member refuses the group: {refusal}"
+        );
+        assert!(refusal.contains(expected), "{refusal}");
+        assert_eq!(f.head(), before, "no source failure publishes a Plan");
+    }
+    assert!(
+        open_scenario_source(&f)
+            .scenario("frozen-feed")
+            .unwrap()
+            .unwrap()
+            .intents
+            .is_empty()
+    );
+    f.ok(&[
+        "subledger",
+        "feed",
+        "--document",
+        &reviewed,
+        "--date",
+        "2026-03-15",
+        "--key",
+        "supported-at-fork",
+        "--scenario",
+        "frozen-feed",
+    ]);
+    scenario_amounts(&f, "frozen-feed", "1.00 USD");
+}
+
 #[test]
 fn reviewed_parent_detects_missing_and_unexpected_deliveries_at_a_fixed_prefix() {
     let f = Fixture::new();

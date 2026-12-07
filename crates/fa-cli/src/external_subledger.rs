@@ -15,7 +15,7 @@ use crate::cli::{
 };
 use crate::json::{Json, obj, s};
 
-const HELP: &str = "fa subledger reconcile-feed <feed> --control <account> --as-of YYYY-MM-DD [--as-known-at <seq>] [--certify | --certificate-out <new-file>]; fa subledger detail --input <batch.json|-> [--out <new-file>]; retain the bytes with fa document add <detail-file> --kind Workpaper --mime application/vnd.franken.subledger-detail.v1 and obtain an independent Reviewed attestation; fa subledger feed --document D:<oid> --date YYYY-MM-DD --key K [--draft <name> | --dry-run --plan-out <new-file>]; fa subledger feed --input <members.json|-> --key <batch-key> [--draft <name> | --dry-run [--plan-out <new-file>]]; fa subledger verify-feed <entry> [--as-known-at <seq>]";
+const HELP: &str = "fa subledger reconcile-feed <feed> --control <account> --as-of YYYY-MM-DD [--as-known-at <seq>] [--certify | --certificate-out <new-file>]; fa subledger detail --input <batch.json|-> [--out <new-file>]; retain the bytes with fa document add <detail-file> --kind Workpaper --mime application/vnd.franken.subledger-detail.v1 and obtain an independent Reviewed attestation; fa subledger feed --document D:<oid> --date YYYY-MM-DD --key K [--draft <name> | --scenario <name> | --dry-run --plan-out <new-file>]; fa subledger feed --input <members.json|-> --key <batch-key> [--draft <name> | --scenario <name> | --dry-run [--plan-out <new-file>]]; fa subledger verify-feed <entry> [--as-known-at <seq>]";
 const FLAGS: &[&str] = &[
     "--input",
     "--out",
@@ -31,6 +31,7 @@ const FLAGS: &[&str] = &[
     "--as-of",
     "--certificate-out",
     "--draft",
+    "--scenario",
 ];
 
 fn options(args: &Args, allowed: &[&str], dry_run: bool) -> Result<(), Fail> {
@@ -276,7 +277,11 @@ fn feed(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         return Err(usage("subledger feed takes named inputs only", HELP));
     }
     if let Some(path) = args.flag("--input") {
-        options(args, &["--input", "--key", "--plan-out", "--draft"], true)?;
+        options(
+            args,
+            &["--input", "--key", "--plan-out", "--draft", "--scenario"],
+            true,
+        )?;
         check_post_planning_options(args)?;
         let key = args.require("--key", "stable batch idempotency key")?;
         let input = parse_json(path, &ctx.files.read_text(path)?)?;
@@ -291,6 +296,7 @@ fn feed(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "--description",
             "--plan-out",
             "--draft",
+            "--scenario",
         ],
         true,
     )?;

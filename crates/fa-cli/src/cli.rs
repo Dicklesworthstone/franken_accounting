@@ -3041,7 +3041,8 @@ pub fn bound_command_admissible(
     }
     // The typed documents (fa invoice, bill, receipt, payment) post through
     // fa post's own path, so they are trunk posts like it. So does a
-    // reclassification.
+    // reclassification or an external-feed summary.
+    let external_feed = verb == "subledger" && sub == Some("feed");
     let is_monetary_trunk_post = matches!(
         verb,
         "post"
@@ -3061,9 +3062,10 @@ pub fn bound_command_admissible(
             | "post-reserve"
             | "void-reserve"
             | "replace"
-    ) || (matches!(verb, "allocate" | "settle")
-        && sub != Some("approve")
-        && !args.switch("--approve"));
+    ) || external_feed
+        || (matches!(verb, "allocate" | "settle")
+            && sub != Some("approve")
+            && !args.switch("--approve"));
     // An Agent may rehearse a trunk post (plan §15.3): the kernel admits the
     // dry run and its plan binds the Agent's capability, so no one can commit
     // it. Allocation and settlement plans keep their own planners and
@@ -3071,7 +3073,7 @@ pub fn bound_command_admissible(
     // It may also plan the post into its draft (plan §15.2): a draft record
     // is not a trunk entry, and only a Human holding `approve` promotes it.
     // Or run it in a scenario, which never posts to trunk at all.
-    let agent_rehearsal = matches!(
+    let agent_rehearsal = (matches!(
         verb,
         "post"
             | "reverse"
@@ -3088,9 +3090,10 @@ pub fn bound_command_admissible(
             | "post-reserve"
             | "void-reserve"
             | "replace"
-    ) && (args.switch("--dry-run")
-        || args.flag("--draft").is_some()
-        || args.flag("--scenario").is_some());
+    ) || external_feed)
+        && (args.switch("--dry-run")
+            || args.flag("--draft").is_some()
+            || args.flag("--scenario").is_some());
     let agent_correction_review = (verb == "replace"
         || (verb == "reverse" && args.flag("--replace-with").is_some()))
         && (args.switch("--review-only") || args.flag("--review-out").is_some());
@@ -3274,7 +3277,7 @@ fn host_path_arguments<'a>(verb: &str, args: &'a Args) -> Vec<(&'static str, &'a
     // Flags that read a host file only under one verb (elsewhere the same
     // spelling names something else, e.g. `capability issue --template`).
     let scoped: &[&'static str] = match (verb, sub, args.positional.get(2).map(String::as_str)) {
-        ("subledger", Some("detail"), _) => &["--input"],
+        ("subledger", Some("detail" | "feed" | "manifest"), _) => &["--input"],
         ("schedule", Some("recurring"), Some("create")) => &["--template"],
         ("case", Some("rehearse"), _) => &["--certificate"],
         ("checkpoint", Some("witness"), _) => &["--key", "--previous", "--onto"],
@@ -7621,8 +7624,8 @@ pub(crate) fn plan_document_into_scenario(
         crate::fx::admit_intent_sources(book, &capability, doc)?;
         Ok(())
     })?;
-    let (built, retained) = if doc.get("fx").is_some() {
-        build_scenario_fx_request(out, &mut book, args, forced, doc, who, &capability, name)?
+    let (built, retained) = if doc.get("fx").is_some() || doc.get("external_subledger").is_some() {
+        build_scenario_source_request(out, &mut book, args, forced, doc, who, &capability, name)?
     } else if reads_target {
         let mut scenario = scenario_batch::source_book(&mut book, &capability, name)?;
         let prepared = scenario_batch::preparation_capability(&capability)?;
@@ -7688,10 +7691,12 @@ pub(crate) fn plan_document_into_scenario(
     Ok(())
 }
 
-/// Value every FX law against the scenario's original operation prefix.
-/// Even SpotClose, which has no dependent EntryRef, must use fork-local rates.
+/// Derive retained-source effects at the scenario's original operation prefix.
+/// Rate evidence, external detail and independent reviews must all exist in
+/// that isolated history. Later trunk deliveries and attestations cannot
+/// enter a frozen counterfactual or change the basis of its exact retry.
 #[allow(clippy::too_many_arguments)]
-fn build_scenario_fx_request(
+fn build_scenario_source_request(
     out: &Out,
     book: &mut Book,
     args: &Args,
@@ -8866,7 +8871,7 @@ pub(crate) fn build_scenario_invoice_intent(
     name: &str,
 ) -> Result<PostIntent, Fail> {
     let (invoice, retained) = if doc.get("fx").is_some() {
-        let (built, retained) = build_scenario_fx_request(
+        let (built, retained) = build_scenario_source_request(
             out,
             book,
             args,

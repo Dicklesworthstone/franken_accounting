@@ -171,12 +171,12 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args, name: &str, doc: &Json) -> Res
                 ),
             ));
         }
-        if member.get("external_subledger").is_some() || crate::disposal::is_batch_review(member) {
+        if crate::disposal::is_batch_review(member) {
             return Err(batch_member_fail(
                 index,
                 usage(
-                    "a generic scenario batch does not accept external-subledger or inline lot-disposal reviews",
-                    "use native or retained-rate FX entry intents here; use fa invoice --scenario for inventory sales or the dedicated scenario builder for other source-bound effects",
+                    "a generic scenario batch does not accept inline lot-disposal reviews",
+                    "use native, reviewed external-subledger or retained-rate FX entry intents here; use fa invoice --scenario for inventory sales or the dedicated scenario builder for other source-bound effects",
                 ),
             ));
         }
@@ -196,7 +196,9 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args, name: &str, doc: &Json) -> Res
         book.admit_scenario_plan(&capability)??;
         Ok(())
     })?;
-    let source_bound = members.iter().any(|member| member.get("fx").is_some());
+    let source_bound = members
+        .iter()
+        .any(|member| member.get("fx").is_some() || member.get("external_subledger").is_some());
     let (mut scenario, retained) = if source_bound {
         book.materialize_scenario_batch_source(&capability, name, key.as_bytes(), &[])??
     } else {
@@ -207,10 +209,10 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args, name: &str, doc: &Json) -> Res
     let mut intents = Vec::with_capacity(members.len());
     for (index, member) in members.iter().enumerate() {
         if source_bound && index > 0 {
-            // An FX application's carrying value depends on the invoice and
-            // every preceding application, not merely their parsed targets.
-            // Post those candidates in the native protected scratch factory
-            // before deriving this member, always at the original retry basis.
+            // A source-derived member sees every preceding effect: carrying
+            // relief for FX applications and consumed source identities for
+            // external feeds. Post those candidates in the native protected
+            // scratch factory, always at the original operation's retry basis.
             scenario = book
                 .materialize_scenario_batch_source(&capability, name, key.as_bytes(), &intents)??
                 .0;

@@ -125,6 +125,117 @@ fn external_feed_requires_read_and_post_while_reconciliation_requires_read() {
 }
 
 #[test]
+fn external_feed_scenario_calls_preserve_inline_sources_and_current_authority() {
+    let registry = fa_cli::verbs::registry().expect("verb registry");
+    let mcp = McpRegistry::embedded().expect("MCP registry");
+    let feed = mcp.tool_for("subledger", Some("feed")).unwrap();
+    let document = format!("D:{}", "ab".repeat(32));
+    let call = feed
+        .invocation(
+            &mcp,
+            registry,
+            &json!({
+                "document": document, "date": "2026-03-15", "key": "forecast-feed",
+                "scenario": "vendor-forecast"
+            }),
+        )
+        .unwrap();
+    let parsed =
+        fa_cli::args::parse(&call.argv, &registry.value_flags(), &registry.switches()).unwrap();
+    assert_eq!(parsed.flag("--scenario"), Some("vendor-forecast"));
+    assert_eq!(parsed.flag("--document"), Some(document.as_str()));
+    assert!(!parsed.switch("--dry-run"));
+    assert_eq!(
+        fa_cli::cli::bound_command_ops("subledger", &parsed)
+            .unwrap()
+            .iter()
+            .map(|op| op.name())
+            .collect::<Vec<_>>(),
+        ["read", "post"]
+    );
+
+    let authority = fa_cli::authority::LaunchAuthority::new(
+        std::path::PathBuf::from("/unused-external-book"),
+        None,
+        "feed-agent",
+        fa_cli::authority::LaunchProfile::Agent,
+        &["read", "post"],
+    )
+    .unwrap();
+    assert!(
+        fa_cli::cli::bound_command_admissible(registry, "subledger", &parsed, &authority).is_ok(),
+        "an Agent can retain a hypothetical summary in its scenario"
+    );
+    for grants in [["read"], ["post"]] {
+        let missing = fa_cli::authority::LaunchAuthority::new(
+            std::path::PathBuf::from("/unused-external-book"),
+            None,
+            "feed-agent",
+            fa_cli::authority::LaunchProfile::Agent,
+            &grants,
+        )
+        .unwrap();
+        assert!(
+            fa_cli::cli::bound_command_admissible(registry, "subledger", &parsed, &missing)
+                .is_err(),
+            "scenario source derivation requires both current read and post authority"
+        );
+    }
+    for mode in [None, Some("dry_run"), Some("draft")] {
+        let mut arguments = json!({
+            "document": document, "date": "2026-03-15", "key": "forecast-feed"
+        });
+        if let Some(mode) = mode {
+            arguments[mode] = if mode == "dry_run" {
+                json!(true)
+            } else {
+                json!("owned-draft")
+            };
+        }
+        let call = feed.invocation(&mcp, registry, &arguments).unwrap();
+        let args =
+            fa_cli::args::parse(&call.argv, &registry.value_flags(), &registry.switches()).unwrap();
+        let admission =
+            fa_cli::cli::bound_command_admissible(registry, "subledger", &args, &authority);
+        if mode.is_none() {
+            assert!(admission.unwrap_err().contains("FA-REF-013"));
+        } else {
+            assert!(admission.is_ok(), "Agent {mode:?}: {admission:?}");
+        }
+    }
+
+    let batch = mcp.tool_for("batch", None).unwrap();
+    let intent = json!({
+        "idempotency_key": "forecast-deliveries",
+        "intents": [{
+            "external_subledger": document, "effective_date": "2026-03-15",
+            "idempotency_key": "forecast-feed"
+        }]
+    });
+    let call = batch
+        .invocation(
+            &mcp,
+            registry,
+            &json!({"intent": intent.clone(), "scenario": "vendor-forecast"}),
+        )
+        .unwrap();
+    assert_eq!(batch.wire_name(), "fa_adjust_batch");
+    assert_eq!(call.stdin.as_deref(), Some(intent.to_string().as_bytes()));
+    let parsed =
+        fa_cli::args::parse(&call.argv, &registry.value_flags(), &registry.switches()).unwrap();
+    assert_eq!(parsed.flag("--scenario"), Some("vendor-forecast"));
+    assert_eq!(parsed.flag("--intent"), Some("-"));
+    for forbidden in ["as", "grant", "book", "input_file"] {
+        let mut arguments = json!({
+            "document": document, "date": "2026-03-15", "key": "forecast-feed",
+            "scenario": "vendor-forecast"
+        });
+        arguments[forbidden] = json!("caller-selected-authority-or-path");
+        assert!(feed.invocation(&mcp, registry, &arguments).is_err());
+    }
+}
+
+#[test]
 fn aggregate_feed_reconciliation_keeps_fixed_scope_and_conditional_certification_authority() {
     let registry = fa_cli::verbs::registry().expect("verb registry");
     let mcp = McpRegistry::embedded().expect("MCP registry");

@@ -58,6 +58,7 @@ pub(crate) fn subledger_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
         "--plan-out",
         "--certificate-out",
         "--draft",
+        "--scenario",
     ] {
         let values = args.flag_all(flag);
         if !values.is_empty() && !allowed.contains(&flag) {
