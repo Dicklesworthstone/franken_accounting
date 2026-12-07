@@ -12,7 +12,8 @@ use fa_journal::{
 };
 use fa_model::{
     AccountType, EntryClass, EntryOrigin, EntryPayload, EntryRef, EvidenceRef, Id128, LegPayload,
-    Oid, OwnershipPct, RelationshipKind, RelationshipSpec, account_vid, legal_entity_vid,
+    Oid, OwnershipPct, RelationshipKind, RelationshipSpec, Supersession, SupersessionKind,
+    account_vid, legal_entity_vid,
 };
 use fa_money::{Amount, RoundingLaw, Side, UnitId, UnitRegistry};
 use fa_policy::Capability;
@@ -210,6 +211,26 @@ impl Ledger {
     fn post(&mut self, key: &str, debit: &str, credit: &str, amount: i128) -> EntryRef {
         let proposal = self.proposal(key, day(1, 15), debit, credit, self.unit, amount);
         self.commit(proposal)
+    }
+
+    fn reverse(&mut self, key: &str, target: EntryRef, at: DateDay) {
+        let (entry, _) = self.book.read_entry(target.vid).unwrap().unwrap();
+        let mut proposal = entry.proposal;
+        proposal.class = EntryClass::REVERSAL;
+        proposal.effective_date = at;
+        proposal.idempotency_key = key.as_bytes().to_vec();
+        proposal.description = self.book.seal_text(key).unwrap();
+        proposal.supersession = vec![Supersession {
+            target,
+            kind: SupersessionKind::Reverses,
+            reason_code: 1,
+        }];
+        for leg in &mut proposal.legs {
+            leg.side = leg.side.flipped();
+            leg.settles.clear();
+        }
+        proposal.unit_totals = EntryPayload::fold_unit_totals(&proposal.legs).unwrap();
+        self.commit(proposal);
     }
 
     fn rate(&mut self, num: u128, den: u128, at: DateDay, purpose: FxRatePurpose) -> Oid {
@@ -664,6 +685,180 @@ fn foreign_opening_carry_binds_historical_pair_associations_and_allows_unchanged
             .translation_carry(fixture.subsidiary.book.context().book_id)
             .is_some()
     );
+}
+
+#[test]
+fn prior_foreign_income_pairs_keep_their_historical_translation_in_retained_earnings() {
+    let mut fixture = Fixture::new("CAD", false);
+    let left = fixture.parent.post("fee", "cash", "revenue", 7_200);
+    let right = fixture.subsidiary.post("fee", "expense", "cash", 10_000);
+    fixture
+        .parent
+        .post("external-sale", "cash", "revenue", 7_000);
+    fixture
+        .subsidiary
+        .post("external-sale", "cash", "revenue", 10_000);
+    fixture
+        .subsidiary
+        .post("external-cost", "expense", "cash", 4_000);
+    let selections = fixture.selections(&[fixture.pair("fee", left, 1, right, 0)]);
+    let members = fixture.members(JANUARY, &selections, [None, None]);
+    let mut january = fixture.run(JANUARY, &members);
+    assert_eq!(value(&january.group.run.balance_sheet, "assets"), 113_700);
+    assert_eq!(
+        value(&january.group.run.income_statement, "net_income"),
+        11_320
+    );
+    let original_carry = january
+        .translation_carry(fixture.subsidiary.book.context().book_id)
+        .unwrap();
+    let pair_carry = &january.translations[0].result.intercompany_carry[0];
+    assert_eq!(pair_carry.pair_key, "fee");
+    assert_eq!(pair_carry.functional_net, 10_000);
+    assert_eq!(pair_carry.reporting_net, 7_200);
+    // Public report rows cannot be edited to manufacture the private native
+    // predecessor. The carrying value must remain the January computation.
+    january.translations[0].result.intercompany_carry[0].reporting_net = 99_999;
+    assert_eq!(
+        january
+            .translation_carry(fixture.subsidiary.book.context().book_id)
+            .unwrap(),
+        original_carry,
+    );
+
+    let closing = fixture
+        .subsidiary
+        .rate(4, 5, day(2, 28), FxRatePurpose::PeriodClose);
+    let average = fixture
+        .subsidiary
+        .rate(4, 5, day(2, 28), FxRatePurpose::PeriodAverage);
+    let mut february = selections.clone();
+    let translation = february[1].translation.as_mut().unwrap();
+    translation.closing_rate = closing;
+    translation.average_rate = average;
+    translation.opening = Some(original_carry);
+    let members = fixture.members(FEBRUARY, &february, [None, None]);
+    let heads = [
+        fixture.group.book.head().unwrap(),
+        fixture.parent.book.head().unwrap(),
+        fixture.subsidiary.book.head().unwrap(),
+    ];
+    let report = fixture.run(FEBRUARY, &members);
+    assert_eq!(value(&report.group.run.balance_sheet, "assets"), 116_000);
+    assert_eq!(
+        value(&report.group.run.balance_sheet, "total_equity"),
+        116_000
+    );
+    assert_eq!(value(&report.group.run.income_statement, "revenue"), 0);
+    assert_eq!(value(&report.group.run.income_statement, "expense"), 0);
+    assert_eq!(value(&report.group.run.income_statement, "net_income"), 0);
+    let translation = &report.translations[0].result;
+    // Aggregate retained earnings is a loss of 2,880, yet the expense pair's
+    // opening debit is 7,200. Gross attribution must survive that netting.
+    assert_eq!(
+        translation.statement.prior_retained_earnings_reporting,
+        -2_880
+    );
+    assert_eq!(
+        translation
+            .statement
+            .cta_schedule
+            .ending_cumulative_cta_credit,
+        4_680
+    );
+    assert_eq!(translation.intercompany_carry[0].functional_net, 10_000);
+    assert_eq!(translation.intercompany_carry[0].reporting_net, 7_200);
+    assert!(
+        report
+            .group
+            .run
+            .eliminations
+            .iter()
+            .all(|entry| entry.is_balanced())
+    );
+    assert_eq!(
+        heads,
+        [
+            fixture.group.book.head().unwrap(),
+            fixture.parent.book.head().unwrap(),
+            fixture.subsidiary.book.head().unwrap(),
+        ],
+    );
+    let mut replay = fixture.members(FEBRUARY, &february, [Some(heads[1]), Some(heads[2])]);
+    replay.reverse();
+    assert_eq!(fixture.run(FEBRUARY, &replay), report);
+
+    let mut reassociated = february[1].clone();
+    reassociated.intercompany[0].pair_key = "same-fee-new-name".into();
+    assert!(
+        fixture
+            .subsidiary
+            .refuses(FEBRUARY, &reassociated)
+            .contains("intercompany attribution changed")
+    );
+    let mut omitted = february[1].clone();
+    omitted.intercompany.clear();
+    assert!(
+        fixture
+            .subsidiary
+            .refuses(FEBRUARY, &omitted)
+            .contains("intercompany attribution changed")
+    );
+}
+
+#[test]
+fn later_reversal_preserves_opening_pair_carry_and_refuses_a_new_fx_mismatch() {
+    let mut fixture = Fixture::new("CAD", false);
+    let left = fixture.parent.post("fee", "cash", "revenue", 7_200);
+    let right = fixture.subsidiary.post("fee", "expense", "cash", 10_000);
+    let selections = fixture.selections(&[fixture.pair("fee", left, 1, right, 0)]);
+    let members = fixture.members(JANUARY, &selections, [None, None]);
+    let january = fixture.run(JANUARY, &members);
+    fixture.parent.reverse("reverse-fee", left, day(2, 15));
+    fixture.subsidiary.reverse("reverse-fee", right, day(2, 15));
+    let closing = fixture
+        .subsidiary
+        .rate(4, 5, day(2, 28), FxRatePurpose::PeriodClose);
+    let average = fixture
+        .subsidiary
+        .rate(18, 25, day(2, 28), FxRatePurpose::PeriodAverage);
+    let mut february = selections.clone();
+    let selected = february[1].translation.as_mut().unwrap();
+    selected.closing_rate = closing;
+    selected.average_rate = average;
+    selected.opening = january.translation_carry(fixture.subsidiary.book.context().book_id);
+    let members = fixture.members(FEBRUARY, &february, [None, None]);
+    let report = fixture.run(FEBRUARY, &members);
+    assert_eq!(value(&report.group.run.balance_sheet, "assets"), 105_000);
+    assert_eq!(
+        value(&report.group.run.balance_sheet, "total_equity"),
+        105_000
+    );
+    assert_eq!(value(&report.group.run.income_statement, "net_income"), 0);
+    let carry = &report.translations[0].result.intercompany_carry;
+    assert_eq!(carry.len(), 1);
+    assert_eq!(carry[0].pair_key, "fee");
+    assert_eq!(carry[0].functional_net, 0);
+    assert_eq!(carry[0].reporting_net, 0);
+    assert_eq!(report.intercompany[0].right.stock_net, 0);
+    assert_eq!(report.intercompany[0].right.income_net, -10_000);
+
+    // The new interval's income still uses its own average. If that value
+    // differs from the counterparty's reversal, the group must refuse.
+    let changed_average = fixture
+        .subsidiary
+        .rate(4, 5, day(2, 28), FxRatePurpose::PeriodAverage);
+    february[1].translation.as_mut().unwrap().average_rate = changed_average;
+    let members = fixture.members(FEBRUARY, &february, [None, None]);
+    let head = fixture.group.book.head().unwrap();
+    let refusal = fixture
+        .group
+        .book
+        .consolidate_member_books(PRINCIPAL, &cap(&["read"]), FEBRUARY, None, &members)
+        .unwrap()
+        .unwrap_err();
+    assert!(refusal.to_string().contains("residual"), "{refusal}");
+    assert_eq!(fixture.group.book.head().unwrap(), head);
 }
 
 #[test]

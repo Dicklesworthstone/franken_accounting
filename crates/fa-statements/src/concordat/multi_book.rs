@@ -24,8 +24,8 @@ use fa_time::DateDay;
 
 use super::{
     ConcordatError, ConsolidationInput, ConsolidationRun, EntityMemberInput, IncomeInput,
-    IntercompanyPairKind, MAX_ENTITIES, MAX_IC_PAIRS, MatchedIntercompanyPair, OwnershipSpec,
-    consolidate_declared,
+    IntercompanyPairKind, MAX_ENTITIES, MAX_IC_PAIRS, MatchedIntercompanyPair,
+    OpeningIntercompanyPair, OwnershipSpec, consolidate_declared_with_openings,
 };
 use crate::{Account, AccountBalance};
 
@@ -33,6 +33,7 @@ pub const MULTI_BOOK_INPUT_FORMAT: &[u8] = b"fa:multi-book-consolidation-input:v
 pub const MULTI_BOOK_RUN_FORMAT: &[u8] = b"fa:multi-book-consolidation-run:v1";
 const GROUP_ADJUSTMENTS_FORMAT: &[u8] = b"fa:multi-book-group-adjustments:v1";
 const ADJUSTED_INPUT_FORMAT: &[u8] = b"fa:multi-book-adjusted-input:v1";
+const OPENING_INPUT_FORMAT: &[u8] = b"fa:multi-book-intercompany-openings:v1";
 
 // Bound the complete request, not only each member independently. These reuse
 // the statement engine's population ceilings and additionally bound the
@@ -82,6 +83,23 @@ pub struct MemberIntercompanyContribution {
     pub counterparty_entity: Id128,
     pub stock_net: i128,
     pub income_net: i128,
+}
+
+/// A previously earned income-pair contribution at its current stock carrying
+/// account. `source_account_id` identifies the unchanged economic endpoint;
+/// `carrying_account_id` is either that nominal account or a translated earned
+/// equity account. All amounts use the group's reporting currency.
+///
+/// This is derived source input, not an adjustment or a posting. The matching
+/// current pair must remain present, even when its current amount is zero.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpeningIntercompanyContribution {
+    pub entity_id: Id128,
+    pub pair_key: String,
+    pub source_account_id: u128,
+    pub carrying_account_id: u128,
+    pub counterparty_entity: Id128,
+    pub net: i128,
 }
 
 /// One entity's complete member-book source, before chart mapping. Gross
@@ -908,6 +926,165 @@ fn paired_contributions(
     Ok((stock_pairs, income_pairs))
 }
 
+fn paired_openings(
+    input: &MultiBookConsolidationInput,
+    sources: &PreparedSources<'_>,
+    openings: &[OpeningIntercompanyContribution],
+) -> Result<Vec<OpeningIntercompanyPair>, ConcordatError> {
+    if openings.is_empty() {
+        return Ok(Vec::new());
+    }
+    if openings.len() > MAX_IC_PAIRS.saturating_mul(2) {
+        return Err(invalid("opening intercompany population exceeds bound"));
+    }
+    // Measure against member sources before approved top-sides are merged.
+    // An unrelated adjustment cannot supply coverage for invented carry.
+    let gross: BTreeMap<_, _> = input
+        .members
+        .iter()
+        .flat_map(|member| {
+            member.stock.iter().map(move |row| {
+                (
+                    (member.entity_id, row.account_id),
+                    (row.debits, row.credits),
+                )
+            })
+        })
+        .collect();
+    let mut consumed = BTreeMap::<(Id128, u128), (i128, i128)>::new();
+    let mut consume = |entity, account, net: i128| -> Result<(), ConcordatError> {
+        let row = consumed.entry((entity, account)).or_default();
+        let slot = if net >= 0 { &mut row.0 } else { &mut row.1 };
+        *slot = slot
+            .checked_add(
+                net.checked_abs()
+                    .ok_or(ConcordatError::Overflow("opening source magnitude"))?,
+            )
+            .ok_or(ConcordatError::Overflow("opening source population"))?;
+        Ok(())
+    };
+    for member in &input.members {
+        for pair in &member.intercompany {
+            consume(member.entity_id, pair.account_id, pair.stock_net)?;
+        }
+    }
+    let mut by_key: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+    for opening in openings {
+        bounded_text(
+            &opening.pair_key,
+            MAX_IDEMPOTENCY_KEY_BYTES,
+            "opening pair key",
+        )?;
+        let endpoints = sources
+            .pairs
+            .get(opening.pair_key.as_str())
+            .ok_or_else(|| {
+                invalid(format!(
+                    "opening pair `{}` has no source association",
+                    opening.pair_key
+                ))
+            })?;
+        let endpoint = endpoints
+            .iter()
+            .find(|endpoint| endpoint.member.entity_id == opening.entity_id)
+            .ok_or_else(|| {
+                invalid("opening pair names an entity outside its original association")
+            })?;
+        if endpoint.contribution.kind != IntercompanyPairKind::ReciprocalRevenueExpense
+            || endpoint.contribution.account_id != opening.source_account_id
+            || endpoint.contribution.counterparty_entity != opening.counterparty_entity
+        {
+            return Err(invalid(
+                "opening pair changes its source account, category or counterparty",
+            ));
+        }
+        let carrying = endpoint
+            .member
+            .mapping
+            .entries
+            .iter()
+            .find(|mapping| mapping.source_account_id == opening.carrying_account_id)
+            .ok_or_else(|| invalid("opening pair carrying account is not explicitly mapped"))?
+            .group_account_id;
+        consume(opening.entity_id, opening.carrying_account_id, opening.net)?;
+        by_key.entry(&opening.pair_key).or_default().push((
+            opening,
+            endpoint.group_account,
+            carrying,
+        ));
+    }
+    for (key, (debits, credits)) in consumed {
+        let available = gross.get(&key).copied().unwrap_or_default();
+        if debits > available.0 || credits > available.1 {
+            return Err(invalid(
+                "current and opening pair contributions exceed their original member stock",
+            ));
+        }
+    }
+    let mut pairs = Vec::with_capacity(by_key.len());
+    for (key, mut endpoints) in by_key {
+        endpoints.sort_by_key(|(opening, _, _)| opening.entity_id);
+        let [
+            (left, source_left, carrying_left),
+            (right, source_right, carrying_right),
+        ] = endpoints.as_slice()
+        else {
+            return Err(invalid(format!(
+                "opening pair `{key}` needs exactly two source endpoints"
+            )));
+        };
+        if left.entity_id == right.entity_id
+            || left.counterparty_entity != right.entity_id
+            || right.counterparty_entity != left.entity_id
+            || left.net.checked_add(right.net) != Some(0)
+        {
+            return Err(invalid(format!(
+                "opening pair `{key}` does not retain exact reciprocal reporting amounts"
+            )));
+        }
+        pairs.push(OpeningIntercompanyPair {
+            pair_code: key.to_owned(),
+            unit_id: input.reporting_unit,
+            entity_a: left.entity_id,
+            source_account_a: *source_left,
+            account_a: *carrying_left,
+            entity_a_net: left.net,
+            entity_b: right.entity_id,
+            source_account_b: *source_right,
+            account_b: *carrying_right,
+            entity_b_net: right.net,
+        });
+    }
+    Ok(pairs)
+}
+
+fn bind_openings(
+    original: Oid,
+    openings: &[OpeningIntercompanyContribution],
+) -> Result<Oid, ConcordatError> {
+    if openings.is_empty() {
+        return Ok(original);
+    }
+    let mut ordered: Vec<_> = openings.iter().collect();
+    ordered.sort_by(|left, right| {
+        (&left.pair_key, left.entity_id).cmp(&(&right.pair_key, right.entity_id))
+    });
+    let mut writer = Writer::new();
+    writer.fixed(&original.0).list(&ordered, |writer, row| {
+        writer
+            .fixed(&row.entity_id.0)
+            .str(&row.pair_key)
+            .u128(row.source_account_id)
+            .u128(row.carrying_account_id)
+            .fixed(&row.counterparty_entity.0)
+            .i128(row.net);
+    });
+    let bytes = writer
+        .finish()
+        .map_err(|error| invalid(error.to_string()))?;
+    Ok(Oid(domain_digest(OPENING_INPUT_FORMAT, &[&bytes])))
+}
+
 fn merge_adjustment_rows(
     destination: &mut Vec<AccountBalance>,
     additions: Vec<AccountBalance>,
@@ -1037,7 +1214,7 @@ fn apply_group_adjustments(
 pub fn consolidate_multi_book(
     input: &MultiBookConsolidationInput,
 ) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_multi_book_inner(input, None)
+    consolidate_multi_book_inner(input, None, &[])
 }
 
 /// Include authenticated reporting-currency group adjustments after chart
@@ -1049,12 +1226,31 @@ pub fn consolidate_multi_book_with_adjustments(
     input: &MultiBookConsolidationInput,
     adjustments: &GroupAdjustments,
 ) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_multi_book_inner(input, Some(adjustments))
+    consolidate_multi_book_inner(input, Some(adjustments), &[])
+}
+
+/// Include independently retained prior income-pair attribution in stock.
+/// These derived opening eliminations are separate from current-period pairs
+/// and from independently approved group top-side adjustments.
+pub fn consolidate_multi_book_with_openings(
+    input: &MultiBookConsolidationInput,
+    openings: &[OpeningIntercompanyContribution],
+) -> Result<MultiBookConsolidationRun, ConcordatError> {
+    consolidate_multi_book_inner(input, None, openings)
+}
+
+pub fn consolidate_multi_book_with_openings_and_adjustments(
+    input: &MultiBookConsolidationInput,
+    openings: &[OpeningIntercompanyContribution],
+    adjustments: &GroupAdjustments,
+) -> Result<MultiBookConsolidationRun, ConcordatError> {
+    consolidate_multi_book_inner(input, Some(adjustments), openings)
 }
 
 fn consolidate_multi_book_inner(
     input: &MultiBookConsolidationInput,
     adjustments: Option<&GroupAdjustments>,
+    openings: &[OpeningIntercompanyContribution],
 ) -> Result<MultiBookConsolidationRun, ConcordatError> {
     let mut sources = prepare_sources(input)?;
     if input
@@ -1067,6 +1263,7 @@ fn consolidate_multi_book_inner(
         ));
     }
     let (stock_pairs, income_pairs) = paired_contributions(&sources.pairs, input.reporting_unit)?;
+    let opening_pairs = paired_openings(input, &sources, openings)?;
     if let Some(adjustments) = adjustments {
         apply_group_adjustments(input, adjustments, &mut sources)?;
     }
@@ -1077,7 +1274,7 @@ fn consolidate_multi_book_inner(
     for owner in &mut ownership {
         owner.subsidiary_equity_account_ids.sort_unstable();
     }
-    let run = consolidate_declared(
+    let run = consolidate_declared_with_openings(
         &ConsolidationInput {
             consolidation_book_id: input.consolidation_book_id,
             branch_id: input.branch_id,
@@ -1098,13 +1295,17 @@ fn consolidate_multi_book_inner(
         },
         &stock_pairs,
         &income_pairs,
+        &opening_pairs,
     )?;
     Ok(MultiBookConsolidationRun {
         members: sources.bindings,
-        input_digest: match adjustments {
-            Some(adjustments) => input.digest_with_adjustments(adjustments)?,
-            None => input.digest()?,
-        },
+        input_digest: bind_openings(
+            match adjustments {
+                Some(adjustments) => input.digest_with_adjustments(adjustments)?,
+                None => input.digest()?,
+            },
+            openings,
+        )?,
         run,
     })
 }

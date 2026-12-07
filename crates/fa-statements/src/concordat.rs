@@ -344,6 +344,25 @@ pub struct MatchedIntercompanyPair {
     pub difference_leg: Option<(u128, i128)>,
 }
 
+/// Prior income attributed to its original reciprocal pair and its present
+/// stock carrying accounts. This separate input is used by the translation
+/// adapter; ordinary declared pairs keep their original nominal-account law.
+/// A translated endpoint carries prior income in earned equity, while an
+/// unclosed at-par endpoint can still carry it in its original nominal leaf.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpeningIntercompanyPair {
+    pub pair_code: String,
+    pub unit_id: u32,
+    pub entity_a: Id128,
+    pub source_account_a: u128,
+    pub account_a: u128,
+    pub entity_a_net: i128,
+    pub entity_b: Id128,
+    pub source_account_b: u128,
+    pub account_b: u128,
+    pub entity_b_net: i128,
+}
+
 /// Ownership link from a parent entity to a consolidated subsidiary (plan §12.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnershipSpec {
@@ -1777,7 +1796,7 @@ fn balances_of(totals: Totals) -> Vec<AccountBalance> {
 ///    Statement (activity plus its eliminations) via `evaluate`, and proves consolidated equity
 ///    conservation (`FA-INV-13.core`).
 pub fn consolidate(input: &ConsolidationInput) -> Result<ConsolidationRun, ConcordatError> {
-    consolidate_inner(input, None)
+    consolidate_inner(input, None, &[])
 }
 
 /// Consolidate immutable declared pair contributions rather than consuming
@@ -1797,17 +1816,32 @@ pub fn consolidate_declared(
     stock_pairs: &[MatchedIntercompanyPair],
     income_pairs: &[MatchedIntercompanyPair],
 ) -> Result<ConsolidationRun, ConcordatError> {
+    consolidate_declared_with_openings(input, stock_pairs, income_pairs, &[])
+}
+
+/// Preserve prior income attribution separately from the selected interval.
+/// Opening eliminations affect stock only and do not change the member basis
+/// used for minority attribution. They cannot introduce a new economic pair.
+pub(crate) fn consolidate_declared_with_openings(
+    input: &ConsolidationInput,
+    stock_pairs: &[MatchedIntercompanyPair],
+    income_pairs: &[MatchedIntercompanyPair],
+    opening_pairs: &[OpeningIntercompanyPair],
+) -> Result<ConsolidationRun, ConcordatError> {
     if !input.intercompany_pairs.is_empty() {
         return Err(ConcordatError::Input(
             "aggregate pair specifications cannot accompany declared pair contributions".into(),
         ));
     }
-    if stock_pairs.len() > MAX_IC_PAIRS || income_pairs.len() > MAX_IC_PAIRS {
+    if stock_pairs.len() > MAX_IC_PAIRS
+        || income_pairs.len() > MAX_IC_PAIRS
+        || opening_pairs.len() > MAX_IC_PAIRS
+    {
         return Err(ConcordatError::Input(
             "declared intercompany pairs exceed bound".into(),
         ));
     }
-    if stock_pairs.is_empty() && income_pairs.is_empty() {
+    if stock_pairs.is_empty() && income_pairs.is_empty() && opening_pairs.is_empty() {
         return consolidate(input);
     }
     let by_key: BTreeMap<_, _> = stock_pairs
@@ -1836,7 +1870,7 @@ pub fn consolidate_declared(
             )));
         }
     }
-    consolidate_inner(input, Some((stock_pairs, income_pairs)))
+    consolidate_inner(input, Some((stock_pairs, income_pairs)), opening_pairs)
 }
 
 /// Validate the selected amounts against the member population, retaining
@@ -1973,11 +2007,156 @@ fn declared_pair_elimination(
     Ok(entry)
 }
 
+fn opening_pair_eliminations(
+    input: &ConsolidationInput,
+    stock_pairs: &[MatchedIntercompanyPair],
+    openings: &[OpeningIntercompanyPair],
+    accounts: &BTreeMap<u128, &Account>,
+    units: &[u32],
+) -> Result<Vec<EliminationEntry>, ConcordatError> {
+    if openings.is_empty() {
+        return Ok(Vec::new());
+    }
+    let anchors: BTreeMap<_, _> = stock_pairs
+        .iter()
+        .map(|pair| (pair.pair_code.as_str(), pair))
+        .collect();
+    let gross: BTreeMap<_, _> = input
+        .members
+        .iter()
+        .flat_map(|member| {
+            member.balances.iter().map(move |balance| {
+                (
+                    (member.entity_id, balance.account_id, balance.unit_id),
+                    (balance.debits, balance.credits),
+                )
+            })
+        })
+        .collect();
+    let mut reserved = BTreeSet::new();
+    for owner in &input.ownership {
+        reserved.insert(owner.investment_account_id);
+        reserved.extend(owner.subsidiary_equity_account_ids.iter().copied());
+        reserved.extend(owner.nci_equity_account_id);
+        reserved.extend(owner.nci_income_account_id);
+    }
+    let mut consumed = BTreeMap::<(Id128, u128, u32), (i128, i128)>::new();
+    let mut consume = |entity, account, unit, net: i128| -> Result<(), ConcordatError> {
+        let row = consumed.entry((entity, account, unit)).or_default();
+        let slot = if net >= 0 { &mut row.0 } else { &mut row.1 };
+        *slot = slot
+            .checked_add(
+                net.checked_abs()
+                    .ok_or(ConcordatError::Overflow("opening intercompany magnitude"))?,
+            )
+            .ok_or(ConcordatError::Overflow("opening intercompany population"))?;
+        Ok(())
+    };
+    for pair in stock_pairs {
+        consume(
+            pair.entity_a,
+            pair.account_a,
+            pair.unit_id,
+            pair.entity_a_net,
+        )?;
+        consume(
+            pair.entity_b,
+            pair.account_b,
+            pair.unit_id,
+            pair.entity_b_net,
+        )?;
+    }
+    let mut seen = BTreeSet::new();
+    let mut ordered: Vec<_> = openings.iter().collect();
+    ordered.sort_by(|left, right| left.pair_code.cmp(&right.pair_code));
+    let mut entries = Vec::new();
+    for pair in ordered {
+        let anchor = anchors.get(pair.pair_code.as_str()).ok_or_else(|| {
+            ConcordatError::Input(format!(
+                "opening pair `{}` has no original income-pair endpoints",
+                pair.pair_code
+            ))
+        })?;
+        if !seen.insert(pair.pair_code.as_str())
+            || !units.contains(&pair.unit_id)
+            || anchor.kind != IntercompanyPairKind::ReciprocalRevenueExpense
+            || anchor.unit_id != pair.unit_id
+            || anchor.entity_a != pair.entity_a
+            || anchor.entity_b != pair.entity_b
+            || anchor.account_a != pair.source_account_a
+            || anchor.account_b != pair.source_account_b
+            || pair.entity_a_net.checked_add(pair.entity_b_net) != Some(0)
+        {
+            return Err(ConcordatError::Input(format!(
+                "opening pair `{}` must retain its unique reciprocal income-pair identity and exact opposite amounts",
+                pair.pair_code
+            )));
+        }
+        let mut legs = Vec::new();
+        for (entity, source, carrying, net) in [
+            (
+                pair.entity_a,
+                pair.source_account_a,
+                pair.account_a,
+                pair.entity_a_net,
+            ),
+            (
+                pair.entity_b,
+                pair.source_account_b,
+                pair.account_b,
+                pair.entity_b_net,
+            ),
+        ] {
+            leaf_account(accounts, carrying, "opening intercompany")?;
+            if carrying != source
+                && (accounts[&carrying].account_type != 3 || reserved.contains(&carrying))
+            {
+                return Err(ConcordatError::Input(format!(
+                    "opening pair `{}` must retain its nominal account or a distinct earned-equity leaf outside capital and minority accounts",
+                    pair.pair_code
+                )));
+            }
+            consume(entity, carrying, pair.unit_id, net)?;
+            push_reversing_leg(&mut legs, entity, carrying, pair.unit_id, net);
+        }
+        if pair.entity_a_net != 0 {
+            let entry = EliminationEntry {
+                code: format!("ELIM-IC-OPENING-{}-U{}", pair.pair_code, pair.unit_id),
+                description: format!(
+                    "Prior income from reciprocal pair {} (source accounts {:032x}/{:032x}) at its retained reporting-currency carrying amounts",
+                    pair.pair_code, pair.source_account_a, pair.source_account_b
+                ),
+                unit_id: pair.unit_id,
+                legs,
+            };
+            if !entry.is_balanced() {
+                return Err(ConcordatError::Input(
+                    "opening intercompany elimination does not balance".into(),
+                ));
+            }
+            entries.push(entry);
+        }
+    }
+    for (key, (debits, credits)) in consumed {
+        let available = gross.get(&key).copied().unwrap_or_default();
+        if debits > available.0 || credits > available.1 {
+            return Err(ConcordatError::Input(format!(
+                "opening and current intercompany contributions exceed the selected member population for entity {} account {:032x} unit {}",
+                key.0.to_hex(),
+                key.1,
+                key.2
+            )));
+        }
+    }
+    Ok(entries)
+}
+
 type DeclaredPairInputs<'a> = (&'a [MatchedIntercompanyPair], &'a [MatchedIntercompanyPair]);
 
 fn consolidate_inner(
     input: &ConsolidationInput,
     declared: Option<DeclaredPairInputs<'_>>,
+    opening_pairs: &[OpeningIntercompanyPair],
 ) -> Result<ConsolidationRun, ConcordatError> {
     if input.members.is_empty() || input.members.len() > MAX_ENTITIES {
         return Err(ConcordatError::Input(
@@ -2054,8 +2233,29 @@ fn consolidate_inner(
             pair_elimination(pair, &accounts)?
         });
     }
+    if let Some((stock, _)) = declared {
+        eliminations.extend(opening_pair_eliminations(
+            input,
+            stock,
+            opening_pairs,
+            &accounts,
+            &units,
+        )?);
+    }
     let group_residual = if declared.is_some() {
-        Some(residual_pair_nets(&member_nets, &matched_pairs)?)
+        let mut residual = residual_pair_nets(&member_nets, &matched_pairs)?;
+        for pair in opening_pairs {
+            for (entity, account, net) in [
+                (pair.entity_a, pair.account_a, pair.entity_a_net),
+                (pair.entity_b, pair.account_b, pair.entity_b_net),
+            ] {
+                let slot = residual.entry((entity, account, pair.unit_id)).or_default();
+                *slot = slot
+                    .checked_sub(net)
+                    .ok_or(ConcordatError::Overflow("opening pair residual"))?;
+            }
+        }
+        Some(residual)
     } else {
         None
     };
@@ -2591,6 +2791,52 @@ mod tests {
             entity_b_net: amount.checked_neg().unwrap(),
             difference_leg: None,
         }
+    }
+
+    #[test]
+    fn prior_income_pair_openings_are_excluded_from_group_role_residuals() {
+        let mut input = disjoint_intercompany_pairs_input();
+        input.members.truncate(2);
+        input.members[0].balances = vec![bal(1000, 1, 100, 0), bal(4300, 1, 0, 100)];
+        input.members[1].balances = vec![bal(1000, 1, 0, 100), bal(5300, 1, 100, 0)];
+        input.income.members = input.members.clone();
+        for member in &mut input.income.members {
+            member.balances.clear();
+        }
+        input.intercompany_pairs.clear();
+        input.intercompany_accounts = vec![4300, 5300];
+        let pair = MatchedIntercompanyPair {
+            pair_code: "prior-fee".into(),
+            kind: IntercompanyPairKind::ReciprocalRevenueExpense,
+            unit_id: 1,
+            entity_a: Id128([1; 16]),
+            account_a: 4300,
+            entity_a_net: 0,
+            entity_b: Id128([2; 16]),
+            account_b: 5300,
+            entity_b_net: 0,
+            difference_leg: None,
+        };
+        let opening = OpeningIntercompanyPair {
+            pair_code: pair.pair_code.clone(),
+            unit_id: pair.unit_id,
+            entity_a: pair.entity_a,
+            source_account_a: pair.account_a,
+            account_a: pair.account_a,
+            entity_a_net: -100,
+            entity_b: pair.entity_b,
+            source_account_b: pair.account_b,
+            account_b: pair.account_b,
+            entity_b_net: 100,
+        };
+        let run = consolidate_declared_with_openings(&input, &[pair], &[], &[opening]).unwrap();
+        assert!(run.matched_pairs.is_empty());
+        assert_eq!(run.eliminations.len(), 1);
+        assert_eq!(run.eliminations[0].code, "ELIM-IC-OPENING-prior-fee-U1");
+        assert!(run.eliminations[0].is_balanced());
+        assert!(run.income_eliminations.is_empty());
+        assert_eq!(group_line(&run.income_statement, "net_income"), 0);
+        assert_eq!(group_line(&run.balance_sheet, "balance_check"), 0);
     }
 
     #[test]

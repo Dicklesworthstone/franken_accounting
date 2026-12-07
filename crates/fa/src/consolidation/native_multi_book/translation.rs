@@ -26,7 +26,7 @@ use fgdb_types::{CommitSeq, VId};
 
 use super::super::multi_book::{
     BookSnapshot, CurrentRateMemberTranslation, EquityTranslationLayer, IncomeCloseState,
-    MemberTranslationResult, TranslationOpening,
+    IntercompanyTranslationCarry, MemberTranslationResult, TranslationOpening,
 };
 use super::{
     NativeConsolidationMember, NativeConsolidationSelection, NativeConsolidationSource,
@@ -83,6 +83,7 @@ pub struct NativeTranslationCarry {
     retained_functional_credit: i128,
     retained_reporting_credit: i128,
     cumulative_cta_credit: i128,
+    intercompany_carry: Vec<IntercompanyTranslationCarry>,
     run_digest: Oid,
 }
 
@@ -141,6 +142,7 @@ pub(super) struct PreparedTranslation {
     average_oid: Oid,
     historical_oids: Vec<Oid>,
     opening: TranslationOpening,
+    intercompany_opening: Vec<IntercompanyTranslationCarry>,
     equity_layers: Vec<EquityTranslationLayer>,
     income_close_state: IncomeCloseState,
     closing_rate: FxRateDocument,
@@ -522,12 +524,13 @@ fn native_basis<V: Vfs + Clone>(
         }
     }
     layers.sort_by_key(|layer| (layer.recorded_at, layer.entry, layer.ordinal));
-    let income_close_state = if source.stock.iter().all(|row| {
-        !chart
-            .get(&row.account_id)
-            .is_some_and(|account| matches!(account.account_type, 4 | 5))
-            || row.debits == row.credits
-    }) {
+    let income_close_state = if !source.intercompany.has_income_pairs()
+        && source.stock.iter().all(|row| {
+            !chart
+                .get(&row.account_id)
+                .is_some_and(|account| matches!(account.account_type, 4 | 5))
+                || row.debits == row.credits
+        }) {
         IncomeCloseState::Closed
     } else {
         IncomeCloseState::Unclosed
@@ -742,6 +745,10 @@ fn finish_preparation(
         average_oid: selected.average_rate,
         historical_oids,
         opening: basis.opening,
+        intercompany_opening: selected
+            .opening
+            .as_ref()
+            .map_or_else(Vec::new, |carry| carry.intercompany_carry.clone()),
         equity_layers: basis.layers.into_iter().map(|layer| layer.layer).collect(),
         income_close_state: basis.income_close_state,
         closing_rate: closing.clone(),
@@ -807,6 +814,7 @@ pub(super) fn plan_for_member(
         cta_account_id: cta.id,
         income_close_state: prepared.income_close_state,
         opening: prepared.opening.clone(),
+        intercompany_opening: prepared.intercompany_opening.clone(),
         equity_layers: prepared.equity_layers.clone(),
         closing_rate: prepared.closing_rate.clone(),
         average_rate: prepared.average_rate.clone(),
@@ -887,6 +895,7 @@ pub(super) fn reports_and_carries(
             retained_functional_credit: result.ending_retained_earnings_functional_credit,
             retained_reporting_credit: result.statement.ending_retained_earnings_reporting,
             cumulative_cta_credit: result.statement.cta_schedule.ending_cumulative_cta_credit,
+            intercompany_carry: result.intercompany_carry.clone(),
             run_digest,
         };
         carries.insert(source.book_id(), carry);

@@ -88,7 +88,7 @@ struct Snapshot {
 impl Snapshot {
     fn members(&self) -> Json {
         json::parse(&format!(
-            r#"[{{"entity":"P","book":"parent","period":"{}","known_at":{},"mapping_version":1,"accounts":{{"P100":"1000","P150":"1500","P300":"3000"}}}},{{"entity":"S","book":"subsidiary","period":"{}","known_at":{},"mapping_version":7,"accounts":{{"S100":"1000","S300":"3000","S310":"3100","S400":"4000","S500":"5000"}},"translation":{{"cta_account":"3300","closing_rate":"D:{}","average_rate":"{}","historical_rates":["{}"]}}}}]"#,
+            r#"[{{"entity":"P","book":"parent","period":"{}","known_at":{},"mapping_version":1,"accounts":{{"P100":"1000","P150":"1500","P300":"3000","P400":"4000"}}}},{{"entity":"S","book":"subsidiary","period":"{}","known_at":{},"mapping_version":7,"accounts":{{"S100":"1000","S300":"3000","S310":"3100","S400":"4000","S500":"5000"}},"translation":{{"cta_account":"3300","closing_rate":"D:{}","average_rate":"{}","historical_rates":["{}"]}}}}]"#,
             self.period,
             self.parent_at,
             self.period,
@@ -216,7 +216,8 @@ impl Fixture {
                 r#"{"accounts":[
 {"code":"P100","name":"Parent cash","type":"Asset","unit":"USD"},
 {"code":"P150","name":"Parent investment","type":"Asset","unit":"USD"},
-{"code":"P300","name":"Parent capital","type":"Equity","unit":"USD"}]}"#,
+{"code":"P300","name":"Parent capital","type":"Equity","unit":"USD"},
+{"code":"P400","name":"Parent revenue","type":"Revenue","unit":"USD"}]}"#,
             ),
             (
                 &f.subsidiary,
@@ -374,7 +375,7 @@ impl Fixture {
         .into()
     }
 
-    fn post(&self, source: Source, date: &str, key: &str, legs: &[(&str, &str, &str)]) {
+    fn post(&self, source: Source, date: &str, key: &str, legs: &[(&str, &str, &str)]) -> Json {
         let (book, entity, unit, evidence) = match source {
             Source::Parent => (&self.parent, "LOCAL-P", "USD", &self.parent_evidence),
             Source::Subsidiary => (
@@ -390,7 +391,7 @@ impl Fixture {
         let input = self.file(&format!("{key}.json"), &format!(
             r#"{{"idempotency_key":"{key}","effective_date":"{date}","evidence":["{evidence}"],"legs":[{legs}]}}"#,
         ));
-        self.ok(book, &["post", "--intent", &input]);
+        self.ok(book, &["post", "--intent", &input])
     }
 
     fn rate(
@@ -728,6 +729,121 @@ fn native_current_rate_cli_replays_history_for_exact_retained_earnings_and_cta()
     let (exit, output) = f.consolidate("april-missing-prior-ownership.json", &april, &selected);
     assert_eq!(exit, 3, "{output}");
     assert_eq!(f.heads(), before, "history replay is also a read");
+}
+
+#[test]
+fn native_current_rate_cli_carries_prior_intercompany_income_through_history() {
+    let f = Fixture::new();
+    let parent_fee = f.post(
+        Source::Parent,
+        "2026-03-16",
+        "parent-service-fee",
+        &[("debit", "P100", "720.00"), ("credit", "P400", "720.00")],
+    );
+    let subsidiary_fee = f.post(
+        Source::Subsidiary,
+        "2026-03-16",
+        "subsidiary-service-fee",
+        &[("debit", "S500", "1000.00"), ("credit", "S100", "1000.00")],
+    );
+    let parent_id = text(&f.ok(&f.parent, &["book", "info"]), "book_id").to_owned();
+    let subsidiary_id = text(&f.ok(&f.subsidiary, &["book", "info"]), "book_id").to_owned();
+    let selector = |local: &Json, leg: u8, peer: &Json, peer_leg: u8, peer_book: &str| {
+        json::parse(&format!(
+            r#"{{"pair_key":"service-fee","entry":"{}","entry_digest":"{}","leg":{},"counterparty_book_id":"{}","counterparty_entry":"{}","counterparty_entry_digest":"{}","counterparty_leg":{}}}"#,
+            text(local, "vid"), text(local, "entry_digest"), leg, peer_book,
+            text(peer, "vid"), text(peer, "entry_digest"), peer_leg,
+        )).unwrap()
+    };
+    let paired_members = |snapshot: &Snapshot| {
+        let mut result = snapshot.members();
+        let Json::Arr(members) = &mut result else {
+            panic!("members")
+        };
+        set(
+            &mut members[0],
+            "intercompany",
+            Json::Arr(vec![selector(
+                &parent_fee,
+                1,
+                &subsidiary_fee,
+                0,
+                &subsidiary_id,
+            )]),
+        );
+        set(
+            &mut members[1],
+            "intercompany",
+            Json::Arr(vec![selector(
+                &subsidiary_fee,
+                0,
+                &parent_fee,
+                1,
+                &parent_id,
+            )]),
+        );
+        result
+    };
+    let mut march = f.march.clone();
+    [march.group_at, march.parent_at, march.subsidiary_at] = f.heads();
+    let march_input = Json::Obj(vec![("members".into(), paired_members(&march))]);
+    let (exit, output) = f.consolidate("march-paired.json", &march, &march_input);
+    assert_eq!(exit, 0, "{output}");
+    assert_group(&data(&output), "13370.00 USD", "1650.00 USD", "1296.00 USD");
+
+    let april = f.april();
+    let prior = Json::Obj(vec![
+        ("period".into(), Json::Str(march.period.into())),
+        ("known_at".into(), Json::Int(i128::from(march.group_at))),
+        ("members".into(), paired_members(&march)),
+    ]);
+    let input = Json::Obj(vec![
+        ("members".into(), paired_members(&april)),
+        ("history".into(), Json::Arr(vec![prior.clone()])),
+    ]);
+    let heads = f.heads();
+    let (exit, output) = f.consolidate("april-paired.json", &april, &input);
+    assert_eq!(exit, 0, "{output}");
+    let report = data(&output);
+    assert_group(&report, "14400.00 USD", "1856.00 USD", "374.40 USD");
+    let translated = translation(&report);
+    assert_eq!(text(translated, "prior_retained_earnings"), "720.00 USD");
+    assert_eq!(text(translated, "ending_retained_earnings"), "1188.00 USD");
+    assert_cta(
+        translated,
+        [
+            "530.00 USD",
+            "550.00 USD",
+            "12.00 USD",
+            "0.00 USD",
+            "562.00 USD",
+            "1092.00 USD",
+        ],
+    );
+    assert_eq!(f.heads(), heads);
+    let (exit, replay) = f.consolidate("april-paired-replay.json", &april, &input);
+    assert_eq!(exit, 0, "{replay}");
+    assert_eq!(data(&replay), report);
+
+    // A successful prior report without these associations cannot supply
+    // opening values for newly asserted historical pair attribution.
+    let mut wrong_prior = prior;
+    set(&mut wrong_prior, "members", march.members());
+    let wrong_history = Json::Obj(vec![
+        ("members".into(), paired_members(&april)),
+        ("history".into(), Json::Arr(vec![wrong_prior])),
+    ]);
+    let (exit, refusal) = f.consolidate("april-wrong-attribution.json", &april, &wrong_history);
+    assert_eq!(exit, 3, "{refusal}");
+    assert!(
+        refusal.contains("intercompany attribution changed"),
+        "{refusal}"
+    );
+    assert!(
+        !refusal.contains("\"event\":\"consolidation_run\""),
+        "{refusal}"
+    );
+    assert_eq!(f.heads(), heads);
 }
 
 #[test]

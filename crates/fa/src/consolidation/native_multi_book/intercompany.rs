@@ -429,6 +429,15 @@ pub(super) fn prepare(
 }
 
 impl PreparedIntercompany {
+    /// Selected income roots have already passed the aggregate Closing
+    /// refusal. A zero net from their reversal lineage is still unclosed
+    /// activity, with an independently retained per-pair carrying value.
+    pub(super) fn has_income_pairs(&self) -> bool {
+        self.pairs
+            .iter()
+            .any(|pair| pair.kind == IntercompanyPairKind::ReciprocalRevenueExpense)
+    }
+
     /// Preserve the pre-existing source digest exactly when no pairs are selected.
     pub(super) fn source_digest(&self, original: Oid) -> Result<Oid, BookError> {
         if self.pairs.is_empty() {

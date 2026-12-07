@@ -189,6 +189,7 @@ fn fixture() -> (
             retained_earnings_reporting_credit: 0,
             cumulative_cta_credit: 0,
         },
+        intercompany_opening: vec![],
         equity_layers: vec![EquityTranslationLayer {
             account_id: 3,
             historical_date: date(1, 1),
@@ -957,9 +958,11 @@ fn translated_receivable_payable_period_mismatch_refuses_even_when_stock_matches
     assert!(error.contains("750") && error.contains("675"), "{error}");
 }
 
-#[test]
-fn foreign_revenue_expense_pairs_use_average_rates_and_refuse_mismatched_or_prior_period_contributions()
- {
+fn income_pair_fixture() -> (
+    UnitRegistry,
+    MultiBookConsolidationInput,
+    CurrentRateMemberTranslation,
+) {
     let (units, mut input, plan) = fixture();
     let usd = units.lookup("USD").unwrap().0;
     let cad = units.lookup("CAD").unwrap().0;
@@ -1000,6 +1003,14 @@ fn foreign_revenue_expense_pairs_use_average_rates_and_refuse_mismatched_or_prio
         stock_net: 1000,
         income_net: 1000,
     }];
+    (units, input, plan)
+}
+
+#[test]
+fn foreign_revenue_expense_pairs_use_average_rates_and_refuse_mismatched_or_prior_period_contributions()
+ {
+    let (units, mut input, plan) = income_pair_fixture();
+    let cad = units.lookup("CAD").unwrap().0;
 
     // The CAD1,000 fee translates to USD720 at the average0.72, not USD750
     // at closing0.75. Sub's remaining external profit is CAD2,000; after its
@@ -1065,9 +1076,212 @@ fn foreign_revenue_expense_pairs_use_average_rates_and_refuse_mismatched_or_prio
 
     // A contribution carried from an earlier period cannot inherit this
     // period's average rate. Gross stock covers2,000, but the period's
-    // contribution covers only1,000; the unsupported scope must be explicit.
+    // contribution covers only1,000; the missing opening must be explicit.
     input.members[1].intercompany[0].stock_net = 2000;
     let error = run(&units, &input, &[plan]).unwrap_err().to_string();
     assert!(error.contains("service-fee"), "{error}");
-    assert!(error.contains("stock/income scopes"), "{error}");
+    assert!(
+        error.contains("retained prior-period translation attribution"),
+        "{error}"
+    );
+}
+
+fn carry_income_pair_to_february(
+    units: &UnitRegistry,
+    input: &mut MultiBookConsolidationInput,
+    plan: &mut CurrentRateMemberTranslation,
+    first: &TranslatedMultiBookRun,
+) {
+    input.period = "2026-02".into();
+    input.effective_from = date(2, 1);
+    input.effective_through = date(2, 28);
+    for member in &mut input.members {
+        member.snapshot.period.clone_from(&input.period);
+        member.snapshot.effective_from = input.effective_from;
+        member.snapshot.effective_through = input.effective_through;
+        member.income.clear();
+        for pair in &mut member.intercompany {
+            pair.income_net = 0;
+        }
+    }
+    let foreign = &first.translations[0];
+    plan.opening = TranslationOpening {
+        source_digest: first.digest().unwrap(),
+        retained_earnings_functional_credit: foreign.ending_retained_earnings_functional_credit,
+        retained_earnings_reporting_credit: foreign.statement.ending_retained_earnings_reporting,
+        cumulative_cta_credit: foreign.statement.cta_schedule.ending_cumulative_cta_credit,
+    };
+    plan.intercompany_opening = foreign.intercompany_carry.clone();
+    plan.closing_rate = rate(units, 4, 5, date(2, 28), FxRatePurpose::PeriodClose);
+    plan.average_rate = rate(units, 19, 20, date(2, 28), FxRatePurpose::PeriodAverage);
+}
+
+#[test]
+fn carried_income_pairs_eliminate_at_historical_reporting_value_without_reentering_income() {
+    let (units, mut input, mut plan) = income_pair_fixture();
+    let first = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    assert_eq!(
+        first.translations[0].intercompany_carry,
+        vec![IntercompanyTranslationCarry {
+            pair_key: "service-fee".into(),
+            account_id: 6,
+            counterparty_entity: id(1),
+            functional_net: 1000,
+            reporting_net: 720,
+        }]
+    );
+    carry_income_pair_to_february(&units, &mut input, &mut plan, &first);
+    let second = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    assert_eq!(
+        second.translations[0].intercompany_carry,
+        first.translations[0].intercompany_carry
+    );
+    assert!(second.group.run.matched_pairs.is_empty());
+    let opening_code = format!("ELIM-IC-OPENING-service-fee-U{}", input.reporting_unit);
+    let opening = second
+        .group
+        .run
+        .eliminations
+        .iter()
+        .find(|entry| entry.code == opening_code)
+        .unwrap();
+    assert_eq!(
+        opening
+            .legs
+            .iter()
+            .map(|leg| (leg.entity_id, leg.account_id, leg.debits, leg.credits))
+            .collect::<Vec<_>>(),
+        vec![(id(1), 4000, 720, 0), (id(2), 3100, 0, 720)]
+    );
+    assert!(opening.is_balanced());
+    assert!(
+        second
+            .group
+            .run
+            .income_eliminations
+            .iter()
+            .all(|entry| !entry.code.contains("service-fee"))
+    );
+    assert_eq!(value(&second.group.run.income_statement, "net_income"), 0);
+    assert_eq!(value(&second.group.run.balance_sheet, "assets"), 21120);
+    assert_eq!(value(&second.group.run.balance_sheet, "liabilities"), 1600);
+    assert_eq!(
+        value(&second.group.run.balance_sheet, "total_equity"),
+        19520
+    );
+    assert_eq!(
+        second.group.run.equity_reconciliations[0].non_controlling_interest_equity,
+        1760
+    );
+    assert_eq!(value(&second.group.run.balance_sheet, "balance_check"), 0);
+
+    // No February income uses the February average. The evidence still binds
+    // that selected rate, while January's pair retains its USD720 carrying value.
+    let mut different_average = plan.clone();
+    different_average.average_rate = rate(&units, 9, 10, date(2, 28), FxRatePurpose::PeriodAverage);
+    let alternative = run(&units, &input, &[different_average]).unwrap();
+    assert_eq!(alternative.group.run, second.group.run);
+    assert_ne!(alternative.digest().unwrap(), second.digest().unwrap());
+
+    let mut tampered = second.clone();
+    tampered.translations[0].intercompany_carry[0].reporting_net += 1;
+    assert_ne!(tampered.digest().unwrap(), second.digest().unwrap());
+    let cx = asupersync::Cx::detached_cancel_context();
+    let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
+    assert!(
+        verify_translated_multi_book_run(&mut budget, &input, &[plan], &units, &tampered).is_err()
+    );
+}
+
+#[test]
+fn carried_income_pair_identity_completeness_amount_and_closing_tampering_refuse() {
+    let (units, mut input, mut plan) = income_pair_fixture();
+    let first = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    carry_income_pair_to_february(&units, &mut input, &mut plan, &first);
+    run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+
+    for plant in 0..9 {
+        let mut wrong = plan.clone();
+        match plant {
+            0 => wrong.intercompany_opening.clear(),
+            1 => wrong
+                .intercompany_opening
+                .push(wrong.intercompany_opening[0].clone()),
+            2 => wrong.intercompany_opening[0].pair_key = "another-fee".into(),
+            3 => wrong.intercompany_opening[0].account_id = 5,
+            4 => wrong.intercompany_opening[0].counterparty_entity = id(99),
+            5 => wrong.intercompany_opening[0].functional_net += 1,
+            6 => wrong.intercompany_opening[0].reporting_net += 1,
+            7 => wrong.intercompany_opening[0].reporting_net = i128::MIN,
+            8 => wrong.income_close_state = IncomeCloseState::Closed,
+            _ => unreachable!(),
+        }
+        assert!(
+            run(&units, &input, &[wrong]).is_err(),
+            "accepted carry mutation {plant}"
+        );
+    }
+}
+
+#[test]
+fn closed_first_period_income_pairs_do_not_create_an_at_par_opening() {
+    let (units, mut input, mut plan) = income_pair_fixture();
+    let usd = input.reporting_unit;
+    let cad = input.members[1].functional_unit;
+    input.members[0].accounts.push(account(4, "Retained", 3));
+    input.members[0].mapping.entries.push(AccountMapping {
+        source_account_id: 4,
+        group_account_id: 3100,
+    });
+    input.members[0].stock.push(row(4, usd, 0, 720));
+    input.members[0]
+        .stock
+        .iter_mut()
+        .find(|row| row.account_id == 8)
+        .unwrap()
+        .debits = 720;
+    input.members[1].stock.push(row(4, cad, 0, 1000));
+    input.members[1]
+        .stock
+        .iter_mut()
+        .find(|row| row.account_id == 5)
+        .unwrap()
+        .debits = 3000;
+    input.members[1]
+        .stock
+        .iter_mut()
+        .find(|row| row.account_id == 6)
+        .unwrap()
+        .credits = 2000;
+    for member in &mut input.members {
+        member.intercompany[0].stock_net = 0;
+    }
+    plan.income_close_state = IncomeCloseState::Closed;
+    let output = run(&units, &input, &[plan]).unwrap();
+    assert!(output.group.run.matched_pairs.is_empty());
+    assert!(
+        output
+            .group
+            .run
+            .eliminations
+            .iter()
+            .all(|entry| !entry.code.starts_with("ELIM-IC-OPENING-"))
+    );
+    assert!(
+        output
+            .group
+            .run
+            .income_eliminations
+            .iter()
+            .any(|entry| entry.code.contains("service-fee"))
+    );
+    assert_eq!(
+        value(&output.group.run.income_statement, "net_income"),
+        1296
+    );
+    assert_eq!(
+        value(&output.group.run.balance_sheet, "total_equity"),
+        18970
+    );
+    assert_eq!(value(&output.group.run.balance_sheet, "balance_check"), 0);
 }
