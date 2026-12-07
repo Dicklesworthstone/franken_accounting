@@ -189,7 +189,7 @@ mod tests {
         );
         assert_eq!(
             roles.listing(),
-            "suspense, intercompany, receivable, payable, fixed_asset, accrued_expense, inventory, cash, investor_capital, investor_transfer, payroll, intercompany_activity, investment_in_subsidiary, contributed_capital, noncontrolling_interest, noncontrolling_interest_income, retained_earnings"
+            "suspense, intercompany, receivable, payable, fixed_asset, accrued_expense, inventory, cash, investor_capital, investor_transfer, payroll, intercompany_activity, investment_in_subsidiary, contributed_capital, noncontrolling_interest, noncontrolling_interest_income, retained_earnings, dividends"
         );
         assert!(roles.get("payable").is_some_and(|r| !r.admits("Asset")));
         assert_eq!(
@@ -219,6 +219,10 @@ mod tests {
         let retained = roles.get("retained_earnings").expect("retained earnings");
         assert!(retained.admits("Equity") && !retained.admits("Revenue"));
         assert_eq!(retained.verbs, vec!["case"]);
+        let dividends = roles.get("dividends").expect("dividends");
+        assert!(dividends.admits("Equity"));
+        assert!(!dividends.admits("Revenue") && !dividends.admits("Expense"));
+        assert!(dividends.consumers.is_empty() && dividends.verbs == vec!["consolidate"]);
     }
 
     #[test]

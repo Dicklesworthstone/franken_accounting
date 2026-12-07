@@ -203,6 +203,39 @@ fn fixture() -> (
     };
     (units, input, plan)
 }
+fn dividend_fixture() -> (
+    UnitRegistry,
+    MultiBookConsolidationInput,
+    CurrentRateMemberTranslation,
+) {
+    let (units, mut input, mut plan) = fixture();
+    let cad = units.lookup("CAD").unwrap().0;
+    input.members[1].stock[0].debits = 13000;
+    input.members[1].stock.push(row(8, cad, 1000, 0));
+    plan.equity_layers.push(EquityTranslationLayer {
+        account_id: 8,
+        historical_date: date(1, 20),
+        activity_date: date(1, 20),
+        net: 1000,
+        dividend: true,
+    });
+    plan.historical_rates
+        .push(rate(&units, 37, 50, date(1, 20), FxRatePurpose::SpotClose));
+    (units, input, plan)
+}
+
+fn select_period(input: &mut MultiBookConsolidationInput, month: u8, last_day: u8) {
+    input.period = format!("2026-{month:02}");
+    input.effective_from = date(month, 1);
+    input.effective_through = date(month, last_day);
+    for member in &mut input.members {
+        member.snapshot.period = input.period.clone();
+        member.snapshot.effective_from = input.effective_from;
+        member.snapshot.effective_through = input.effective_through;
+        member.snapshot.known_at += 1;
+    }
+}
+
 fn run(
     units: &UnitRegistry,
     input: &MultiBookConsolidationInput,
@@ -859,19 +892,7 @@ fn foreign_unmapped_gross_activity_cannot_disappear_when_normalization_nets_it_t
 
 #[test]
 fn dividends_use_their_historical_rate_and_reduce_retained_earnings_without_changing_income() {
-    let (units, mut input, mut plan) = fixture();
-    let cad = units.lookup("CAD").unwrap().0;
-    input.members[1].stock[0].debits = 13000;
-    input.members[1].stock.push(row(8, cad, 1000, 0));
-    plan.equity_layers.push(EquityTranslationLayer {
-        account_id: 8,
-        historical_date: date(1, 20),
-        activity_date: date(1, 20),
-        net: 1000,
-        dividend: true,
-    });
-    plan.historical_rates
-        .push(rate(&units, 37, 50, date(1, 20), FxRatePurpose::SpotClose));
+    let (units, input, mut plan) = dividend_fixture();
 
     // Functional net assets are CAD11,000: USD8,250 at closing. Historical
     // capital is USD7,000, income USD1,440, dividend USD740. Hence retained
@@ -908,13 +929,306 @@ fn dividends_use_their_historical_rate_and_reduce_retained_earnings_without_chan
     );
     assert_eq!(value(&result.group.run.balance_sheet, "balance_check"), 0);
 
+    // A distinct movement date is authenticated by the adapter and bound by
+    // the plan even when it remains in the same period as the declaration.
     let mut different_dividend_date = plan.clone();
     different_dividend_date.equity_layers[1].activity_date = date(1, 21);
+    let moved = run(
+        &units,
+        &input,
+        std::slice::from_ref(&different_dividend_date),
+    )
+    .unwrap();
+    assert_eq!(moved.translations, result.translations);
+    assert_ne!(
+        moved.translation_plan_digest,
+        result.translation_plan_digest
+    );
+    different_dividend_date.equity_layers[1].activity_date = date(2, 1);
     assert!(run(&units, &input, &[different_dividend_date]).is_err());
 
     // Closing and average rates cannot substitute for the dividend's date.
     plan.historical_rates.pop();
     assert!(run(&units, &input, &[plan]).is_err());
+}
+
+#[test]
+fn historical_dividends_carry_once_across_closed_and_unclosed_income() {
+    let (units, mut input, mut plan) = dividend_fixture();
+    let first = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    let cad = units.lookup("CAD").unwrap().0;
+    select_period(&mut input, 2, 28);
+    input.members[1].stock = vec![
+        row(1, cad, 13600, 0),
+        row(2, cad, 0, 2000),
+        row(3, cad, 0, 10000),
+        row(5, cad, 0, 4000),
+        row(6, cad, 1400, 0),
+        row(8, cad, 1000, 0),
+    ];
+    input.members[1].income = vec![row(5, cad, 0, 1000), row(6, cad, 400, 0)];
+    plan.opening = TranslationOpening {
+        source_digest: first.digest().unwrap(),
+        retained_earnings_functional_credit: first.translations[0]
+            .ending_retained_earnings_functional_credit,
+        retained_earnings_reporting_credit: first.translations[0]
+            .statement
+            .ending_retained_earnings_reporting,
+        cumulative_cta_credit: first.translations[0]
+            .statement
+            .cta_schedule
+            .ending_cumulative_cta_credit,
+    };
+    plan.closing_rate = rate(&units, 4, 5, date(2, 28), FxRatePurpose::PeriodClose);
+    plan.average_rate = rate(&units, 39, 50, date(2, 28), FxRatePurpose::PeriodAverage);
+
+    let second = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    let foreign = &second.translations[0];
+    // January's USD740 distribution is already in the USD700 opening.
+    // February adds CAD600 * .78 = USD468, without translating it again.
+    assert_eq!(foreign.ending_retained_earnings_functional_credit, 1600);
+    assert_eq!(foreign.statement.prior_retained_earnings_reporting, 700);
+    assert_eq!(foreign.statement.ending_retained_earnings_reporting, 1168);
+    assert_eq!(foreign.statement.total_dividends_reporting, 0);
+    assert_eq!(foreign.statement.translated_net_income_reporting, 468);
+    assert!(!foreign.statement.lines.iter().any(|line| {
+        matches!(
+            line.kind,
+            fa_registers::TranslationItemKind::Dividend { .. }
+        )
+    }));
+    let cta = &foreign.statement.cta_schedule;
+    assert_eq!(cta.ending_cumulative_cta_credit, 1112);
+    assert_eq!(cta.delta_cta_credit, 562);
+    assert_eq!(cta.opening_net_assets_retranslation, 550);
+    assert_eq!(cta.period_net_income_spread, 12);
+    assert_eq!(cta.equity_and_dividend_spread, 0);
+    assert_eq!(
+        value(&second.group.run.balance_sheet, "total_equity"),
+        19280
+    );
+    assert_eq!(value(&second.group.run.balance_sheet, "balance_check"), 0);
+    assert_eq!(
+        second.group.run.equity_reconciliations[0].non_controlling_interest_equity,
+        1856
+    );
+
+    // Closing income into retained earnings leaves the historical dividend
+    // equity account intact and must preserve the exact translated economics.
+    let mut closed_input = input.clone();
+    closed_input.members[1].stock = vec![
+        row(1, cad, 13600, 0),
+        row(2, cad, 0, 2000),
+        row(3, cad, 0, 10000),
+        row(4, cad, 0, 2600),
+        row(5, cad, 4000, 4000),
+        row(6, cad, 1400, 1400),
+        row(8, cad, 1000, 0),
+    ];
+    let mut closed_plan = plan.clone();
+    closed_plan.income_close_state = IncomeCloseState::Closed;
+    let closed = run(&units, &closed_input, &[closed_plan]).unwrap();
+    assert_eq!(closed.translations, second.translations);
+    assert_eq!(
+        closed.group.run.income_statement,
+        second.group.run.income_statement
+    );
+    assert_eq!(
+        value(&closed.group.run.balance_sheet, "total_equity"),
+        value(&second.group.run.balance_sheet, "total_equity")
+    );
+    assert_eq!(value(&closed.group.run.balance_sheet, "balance_check"), 0);
+
+    let mut missing_rate = plan.clone();
+    missing_rate
+        .historical_rates
+        .retain(|rate| rate.as_of != date(1, 20));
+    assert!(
+        run(&units, &input, &[missing_rate])
+            .unwrap_err()
+            .to_string()
+            .contains("prior dividend layers require their historical SpotClose")
+    );
+    let mut omitted = plan.clone();
+    omitted.equity_layers.retain(|layer| !layer.dividend);
+    assert!(
+        run(&units, &input, &[omitted])
+            .unwrap_err()
+            .to_string()
+            .contains("historical equity layers do not cover stock")
+    );
+    let mut wrong_opening = plan.clone();
+    wrong_opening.opening.retained_earnings_functional_credit = 2000;
+    assert!(
+        run(&units, &input, &[wrong_opening])
+            .unwrap_err()
+            .to_string()
+            .contains("do not reconcile to the opening carry")
+    );
+    let mut unmapped = input.clone();
+    unmapped.members[1]
+        .mapping
+        .entries
+        .retain(|entry| entry.source_account_id != 8);
+    assert!(
+        run(&units, &unmapped, &[plan])
+            .unwrap_err()
+            .to_string()
+            .contains("unmapped")
+    );
+}
+
+#[test]
+fn dividend_reversals_keep_the_declaration_rate_and_their_movement_period() {
+    let (units, mut input, mut plan) = dividend_fixture();
+    let first = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    let cad = units.lookup("CAD").unwrap().0;
+    select_period(&mut input, 2, 28);
+    input.members[1].stock = vec![
+        row(1, cad, 14600, 0),
+        row(2, cad, 0, 2000),
+        row(3, cad, 0, 10000),
+        row(5, cad, 0, 4000),
+        row(6, cad, 1400, 0),
+        row(8, cad, 1000, 1000),
+    ];
+    input.members[1].income = vec![row(5, cad, 0, 1000), row(6, cad, 400, 0)];
+    plan.opening = TranslationOpening {
+        source_digest: first.digest().unwrap(),
+        retained_earnings_functional_credit: 1000,
+        retained_earnings_reporting_credit: 700,
+        cumulative_cta_credit: 550,
+    };
+    plan.equity_layers.push(EquityTranslationLayer {
+        account_id: 8,
+        historical_date: date(1, 20),
+        activity_date: date(2, 15),
+        net: -1000,
+        dividend: true,
+    });
+    plan.closing_rate = rate(&units, 4, 5, date(2, 28), FxRatePurpose::PeriodClose);
+    plan.average_rate = rate(&units, 39, 50, date(2, 28), FxRatePurpose::PeriodAverage);
+    let second = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    let foreign = &second.translations[0];
+    assert_eq!(foreign.statement.total_dividends_reporting, -740);
+    assert_eq!(foreign.statement.translated_net_income_reporting, 468);
+    assert_eq!(foreign.ending_retained_earnings_functional_credit, 2600);
+    assert_eq!(foreign.statement.ending_retained_earnings_reporting, 1908);
+    let dividends: Vec<_> = foreign
+        .statement
+        .lines
+        .iter()
+        .filter(|line| {
+            matches!(
+                line.kind,
+                fa_registers::TranslationItemKind::Dividend { .. }
+            )
+        })
+        .collect();
+    assert_eq!(dividends.len(), 1, "only February's reversal is translated");
+    assert_eq!(
+        dividends[0].kind,
+        fa_registers::TranslationItemKind::Dividend {
+            declaration_date: date(1, 20)
+        }
+    );
+    assert_eq!(dividends[0].side, fa_money::Side::Credit);
+    assert_eq!(dividends[0].functional_amount.mantissa, 1000);
+    assert_eq!(dividends[0].reporting_amount.mantissa, 740);
+    let cta = &foreign.statement.cta_schedule;
+    assert_eq!(cta.ending_cumulative_cta_credit, 1172);
+    assert_eq!(cta.delta_cta_credit, 622);
+    assert_eq!(cta.opening_net_assets_retranslation, 550);
+    assert_eq!(cta.period_net_income_spread, 12);
+    assert_eq!(cta.equity_and_dividend_spread, 60);
+    assert_eq!(value(&second.group.run.balance_sheet, "balance_check"), 0);
+
+    let mut moved = plan.clone();
+    moved.equity_layers[2].activity_date = date(2, 16);
+    let replay = run(&units, &input, &[moved]).unwrap();
+    assert_eq!(replay.translations, second.translations);
+    assert_ne!(
+        replay.translation_plan_digest,
+        second.translation_plan_digest
+    );
+    let mut redated = plan.clone();
+    redated.equity_layers[2].historical_date = date(2, 15);
+    assert!(run(&units, &input, &[redated]).is_err());
+
+    // In March both original and reversal are historical: gross source remains
+    // necessary, but neither is translated again. Net-zero layers cannot vanish.
+    select_period(&mut input, 3, 31);
+    input.members[1].income.clear();
+    plan.opening = TranslationOpening {
+        source_digest: second.digest().unwrap(),
+        retained_earnings_functional_credit: foreign.ending_retained_earnings_functional_credit,
+        retained_earnings_reporting_credit: foreign.statement.ending_retained_earnings_reporting,
+        cumulative_cta_credit: cta.ending_cumulative_cta_credit,
+    };
+    plan.closing_rate = rate(&units, 17, 20, date(3, 31), FxRatePurpose::PeriodClose);
+    plan.average_rate = rate(&units, 83, 100, date(3, 31), FxRatePurpose::PeriodAverage);
+    let third = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    let ending = &third.translations[0].statement;
+    assert_eq!(ending.total_dividends_reporting, 0);
+    assert_eq!(ending.translated_net_income_reporting, 0);
+    assert_eq!(ending.ending_retained_earnings_reporting, 1908);
+    assert_eq!(ending.cta_schedule.ending_cumulative_cta_credit, 1802);
+    assert_eq!(ending.cta_schedule.opening_net_assets_retranslation, 630);
+    assert_eq!(ending.cta_schedule.equity_and_dividend_spread, 0);
+    assert_eq!(value(&third.group.run.balance_sheet, "balance_check"), 0);
+
+    plan.equity_layers.retain(|layer| !layer.dividend);
+    assert!(
+        run(&units, &input, &[plan])
+            .unwrap_err()
+            .to_string()
+            .contains("complete gross stock population")
+    );
+}
+
+#[test]
+fn same_period_dividend_reversals_preserve_both_gross_historical_layers() {
+    let (units, mut input, mut plan) = dividend_fixture();
+    let cad = units.lookup("CAD").unwrap().0;
+    input.members[1].stock[0].debits = 14000;
+    *input.members[1]
+        .stock
+        .iter_mut()
+        .find(|row| row.account_id == 8)
+        .unwrap() = row(8, cad, 1000, 1000);
+    plan.equity_layers.push(EquityTranslationLayer {
+        account_id: 8,
+        historical_date: date(1, 20),
+        activity_date: date(1, 25),
+        net: -1000,
+        dividend: true,
+    });
+    let result = run(&units, &input, std::slice::from_ref(&plan)).unwrap();
+    let translated = &result.translations[0].statement;
+    assert_eq!(translated.total_dividends_reporting, 0);
+    assert_eq!(translated.ending_retained_earnings_reporting, 1440);
+    assert_eq!(translated.cta_schedule.ending_cumulative_cta_credit, 560);
+    assert_eq!(translated.cta_schedule.equity_and_dividend_spread, 500);
+    assert_eq!(
+        translated
+            .lines
+            .iter()
+            .filter(|line| {
+                matches!(
+                    line.kind,
+                    fa_registers::TranslationItemKind::Dividend { .. }
+                )
+            })
+            .count(),
+        2
+    );
+    plan.equity_layers.retain(|layer| !layer.dividend);
+    assert!(
+        run(&units, &input, &[plan])
+            .unwrap_err()
+            .to_string()
+            .contains("complete gross stock population")
+    );
 }
 
 #[test]

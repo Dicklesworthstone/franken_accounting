@@ -4912,6 +4912,7 @@ mod tests {
         for assigned in [true, false] {
             for (role, relevant) in [
                 ("contributed_capital", true),
+                ("dividends", true),
                 ("intercompany", true),
                 ("intercompany_activity", true),
                 ("investment_in_subsidiary", true),

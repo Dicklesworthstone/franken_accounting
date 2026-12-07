@@ -65,6 +65,7 @@ pub const CONSOLIDATION_REFUSED: &str = "FA-REF-194";
 /// role registry rows that name the `consolidate` verb.
 pub const CONSOLIDATION_ROLES: &[&str] = &[
     "contributed_capital",
+    "dividends",
     "intercompany",
     "intercompany_activity",
     "investment_in_subsidiary",

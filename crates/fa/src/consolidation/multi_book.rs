@@ -21,6 +21,11 @@
 //! carried at its previously translated amount and eliminated in earned equity.
 //! A reporting-currency peer retains its original nominal carrying account.
 //! Aggregate closing attribution remains unsupported for carried pairs.
+//!
+//! Historical dividend layers remain part of the complete gross equity source.
+//! Only current dividend movements are translated; prior distributions are
+//! already included in the retained earnings opening. Dividend-income
+//! eliminations between group members require their own supported pair basis.
 
 #![deny(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
 
@@ -69,7 +74,9 @@ pub enum IncomeCloseState {
 /// Signed amounts are debit-positive. The adapter must authenticate the layer's
 /// historical and activity dates; the engine proves its amount against the
 /// member's stock. A reversal keeps its original historical rate but changes
-/// equity in the period of its own activity date.
+/// equity in the period of its own activity date. Prior dividend movements are
+/// retained for source coverage, while their translated effect is carried in
+/// opening retained earnings instead of being translated a second time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EquityTranslationLayer {
     pub account_id: u128,
@@ -486,6 +493,7 @@ fn translate_member(
     let mut income_credit = 0;
     let mut stock_earnings_credit = 0;
     let mut dividend_debit = 0;
+    let mut prior_dividend_debit = 0;
     let mut pairs: Vec<_> = member.intercompany.iter().collect();
     pairs.sort_by(|a, b| a.pair_key.cmp(&b.pair_key));
     let mut pairs_by_account: BTreeMap<u128, Vec<_>> = BTreeMap::new();
@@ -575,6 +583,11 @@ fn translate_member(
     });
     let mut layer_nets = BTreeMap::new();
     let mut layer_gross = BTreeMap::<u128, (i128, i128)>::new();
+    let historical_dates: BTreeSet<_> = plan
+        .historical_rates
+        .iter()
+        .map(|rate| rate.as_of)
+        .collect();
     for layer in layers {
         if layer.account_id == retained.id
             || !local
@@ -583,17 +596,27 @@ fn translate_member(
             || layer.net == 0
             || layer.historical_date > input.effective_through
             || layer.activity_date > input.effective_through
-            || (layer.dividend
-                && (layer.historical_date < input.effective_from
-                    || layer.activity_date != layer.historical_date))
         {
             return Err(invalid(
-                "equity layers require nonzero amounts on distinct equity leaves with applicable historical and activity dates; dividend dates must coincide within the period",
+                "equity layers require nonzero amounts on distinct equity leaves with applicable historical and activity dates",
             ));
         }
         let net = layer_nets.entry(layer.account_id).or_insert(0);
         *net = add(*net, layer.net, "historical equity layers")?;
         append_balance(&mut layer_gross, layer.account_id, layer.net)?;
+        if layer.dividend && layer.activity_date < input.effective_from {
+            if !historical_dates.contains(&layer.historical_date) {
+                return Err(invalid(
+                    "prior dividend layers require their historical SpotClose Rate evidence",
+                ));
+            }
+            prior_dividend_debit = add(
+                prior_dividend_debit,
+                layer.net,
+                "functional prior dividends",
+            )?;
+            continue;
+        }
         let kind = if layer.dividend {
             dividend_debit = add(dividend_debit, layer.net, "functional dividends")?;
             TranslationItemKind::Dividend {
@@ -641,13 +664,17 @@ fn translate_member(
         "functional retained earnings sign",
     )?;
     let derived_opening_credit = sub(
-        add(
-            stock_retained_credit,
-            stock_earnings_credit,
-            "functional earned equity",
+        sub(
+            add(
+                stock_retained_credit,
+                stock_earnings_credit,
+                "functional earned equity",
+            )?,
+            income_credit,
+            "functional opening earned equity",
         )?,
-        income_credit,
-        "functional opening earned equity",
+        prior_dividend_debit,
+        "functional opening retained earnings after prior dividends",
     )?;
     if derived_opening_credit != plan.opening.retained_earnings_functional_credit {
         return Err(invalid(

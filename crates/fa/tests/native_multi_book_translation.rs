@@ -311,6 +311,7 @@ impl Fixture {
                 ("Investment", AccountType::ASSET),
                 ("Capital", AccountType::EQUITY),
                 ("Retained", AccountType::EQUITY),
+                ("Dividends", AccountType::EQUITY),
                 ("CTA", AccountType::EQUITY),
                 ("NCI", AccountType::EQUITY),
                 ("Sales", AccountType::REVENUE),
@@ -402,6 +403,26 @@ impl Fixture {
         }
     }
 
+    fn january_dividend(&mut self) -> EntryRef {
+        self.subsidiary.role("399", "dividends");
+        let entry = self
+            .subsidiary
+            .post("january-dividend", day(1, 20), "399", "101", 100_000);
+        let spot = self
+            .subsidiary
+            .rate(37, 50, day(1, 20), FxRatePurpose::SpotClose);
+        self.january.historical_rates.push(spot);
+        entry
+    }
+
+    fn heads(&self) -> [CommitSeq; 3] {
+        [
+            self.group.book.head().unwrap(),
+            self.parent.book.head().unwrap(),
+            self.subsidiary.book.head().unwrap(),
+        ]
+    }
+
     fn members(
         &mut self,
         period: &str,
@@ -437,6 +458,7 @@ impl Fixture {
                     ("101", "Cash"),
                     ("301", "Capital"),
                     ("310", "Retained"),
+                    ("399", "Dividends"),
                     ("401", "Sales"),
                     ("501", "Costs"),
                 ]
@@ -975,4 +997,396 @@ fn cross_period_capital_reversals_keep_historical_rates_and_attribute_current_ct
             .refuses(FEBRUARY, None, &changed_rate)
             .contains("historical Rate basis for opening capital changed")
     );
+}
+
+#[test]
+fn native_dividend_declarations_use_spot_rates_and_carry_without_retranslation() {
+    let mut fixture = Fixture::new();
+    fixture.january_dividend();
+    let january_at = fixture.subsidiary.book.head().unwrap();
+    let january_heads = fixture.heads();
+    let first = fixture.january();
+    let translated = &first.translations[0].result;
+    assert_eq!(
+        translated.ending_retained_earnings_functional_credit,
+        100_000
+    );
+    assert_eq!(translated.statement.total_dividends_reporting, 74_000);
+    assert_eq!(
+        translated.statement.translated_net_income_reporting,
+        144_000
+    );
+    assert_eq!(
+        translated.statement.ending_retained_earnings_reporting,
+        70_000
+    );
+    let cta = &translated.statement.cta_schedule;
+    assert_eq!(cta.period_net_income_spread, 6_000);
+    assert_eq!(cta.equity_and_dividend_spread, 49_000);
+    assert_eq!(cta.ending_cumulative_cta_credit, 55_000);
+    assert_eq!(value(&first.group.run.balance_sheet, "assets"), 1_265_000);
+    assert_eq!(
+        value(&first.group.run.balance_sheet, "total_equity"),
+        1_265_000
+    );
+    assert_eq!(value(&first.group.run.balance_sheet, "balance_check"), 0);
+    assert_eq!(
+        value(&first.group.run.income_statement, "net_income"),
+        115_200
+    );
+    assert_eq!(
+        first.group.run.equity_reconciliations[0].non_controlling_interest_equity,
+        165_000
+    );
+    assert_eq!(january_heads, fixture.heads());
+
+    // Carry is authenticated native state, not the caller-editable rendering.
+    let carry = first.translation_carry(fixture.foreign_id()).unwrap();
+    let mut displayed = first.clone();
+    displayed.translations[0]
+        .result
+        .statement
+        .total_dividends_reporting = 1;
+    displayed.translations[0]
+        .result
+        .statement
+        .ending_retained_earnings_reporting = 2;
+    assert_eq!(
+        displayed.translation_carry(fixture.foreign_id()),
+        Some(carry)
+    );
+    let selection = fixture.february(displayed.translation_carry(fixture.foreign_id()));
+    let heads = fixture.heads();
+    let second = fixture.run(FEBRUARY, &selection);
+    let translated = &second.translations[0].result;
+    assert_eq!(
+        translated.ending_retained_earnings_functional_credit,
+        160_000
+    );
+    assert_eq!(
+        translated.statement.prior_retained_earnings_reporting,
+        70_000
+    );
+    assert_eq!(translated.statement.translated_net_income_reporting, 46_800);
+    assert_eq!(translated.statement.total_dividends_reporting, 0);
+    assert_eq!(
+        translated.statement.ending_retained_earnings_reporting,
+        116_800
+    );
+    let cta = &translated.statement.cta_schedule;
+    assert_eq!(cta.prior_cumulative_cta_credit, 55_000);
+    assert_eq!(cta.opening_net_assets_retranslation, 55_000);
+    assert_eq!(cta.period_net_income_spread, 1_200);
+    assert_eq!(cta.equity_and_dividend_spread, 0);
+    assert_eq!(cta.delta_cta_credit, 56_200);
+    assert_eq!(cta.ending_cumulative_cta_credit, 111_200);
+    assert_eq!(value(&second.group.run.balance_sheet, "assets"), 1_368_000);
+    assert_eq!(
+        value(&second.group.run.balance_sheet, "total_equity"),
+        1_368_000
+    );
+    assert_eq!(value(&second.group.run.balance_sheet, "balance_check"), 0);
+    assert_eq!(
+        value(&second.group.run.income_statement, "net_income"),
+        37_440
+    );
+    assert_eq!(
+        second.group.run.equity_reconciliations[0].non_controlling_interest_equity,
+        185_600
+    );
+    // The original dividend rate remains evidence even though its reduction
+    // is now carried inside opening retained earnings.
+    assert_eq!(second.translations[0].historical_rates.len(), 2);
+    assert_eq!(fixture.run(FEBRUARY, &selection), second);
+    let members = fixture.members(JANUARY, &fixture.january.clone(), Some(january_at));
+    let replay = fixture
+        .group
+        .book
+        .consolidate_member_books(PRINCIPAL, &cap(&["read"]), JANUARY, None, &members)
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay, first);
+    assert_eq!(heads, fixture.heads());
+}
+
+#[test]
+fn native_dividend_reversals_keep_the_declaration_rate_and_current_movement_cta() {
+    let mut fixture = Fixture::new();
+    let declaration = fixture.january_dividend();
+    let first = fixture.january();
+    let selection = fixture.february(first.translation_carry(fixture.foreign_id()));
+    let before_reversal_at = fixture.subsidiary.book.head().unwrap();
+    let before_reversal = fixture.run(FEBRUARY, &selection);
+    fixture
+        .subsidiary
+        .reverse(declaration, "reverse-january-dividend", day(2, 16));
+    let heads = fixture.heads();
+    let second = fixture.run(FEBRUARY, &selection);
+    let translated = &second.translations[0].result;
+    assert_eq!(
+        translated.ending_retained_earnings_functional_credit,
+        260_000
+    );
+    assert_eq!(
+        translated.statement.prior_retained_earnings_reporting,
+        70_000
+    );
+    assert_eq!(translated.statement.total_dividends_reporting, -74_000);
+    assert_eq!(translated.statement.translated_net_income_reporting, 46_800);
+    assert_eq!(
+        translated.statement.ending_retained_earnings_reporting,
+        190_800
+    );
+    let cta = &translated.statement.cta_schedule;
+    assert_eq!(cta.prior_cumulative_cta_credit, 55_000);
+    assert_eq!(cta.opening_net_assets_retranslation, 55_000);
+    assert_eq!(cta.period_net_income_spread, 1_200);
+    assert_eq!(cta.equity_and_dividend_spread, 6_000);
+    assert_eq!(cta.delta_cta_credit, 62_200);
+    assert_eq!(cta.ending_cumulative_cta_credit, 117_200);
+    assert_eq!(value(&second.group.run.balance_sheet, "assets"), 1_448_000);
+    assert_eq!(
+        value(&second.group.run.balance_sheet, "total_equity"),
+        1_448_000
+    );
+    assert_eq!(value(&second.group.run.balance_sheet, "balance_check"), 0);
+    assert_eq!(
+        value(&second.group.run.income_statement, "net_income"),
+        37_440
+    );
+    assert_eq!(
+        second.group.run.equity_reconciliations[0].non_controlling_interest_equity,
+        201_600
+    );
+    // There is no February 16 SpotClose. The original January 20 quote
+    // values the reversal; the February movement contributes to current CTA.
+    assert_eq!(second.translations[0].historical_rates.len(), 2);
+    assert_ne!(second.input_digest, before_reversal.input_digest);
+    assert_ne!(second.run_digest, before_reversal.run_digest);
+    assert_eq!(fixture.run(FEBRUARY, &selection), second);
+    let members = fixture.members(FEBRUARY, &selection, Some(before_reversal_at));
+    let replay = fixture
+        .group
+        .book
+        .consolidate_member_books(PRINCIPAL, &cap(&["read"]), FEBRUARY, None, &members)
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay, before_reversal);
+    assert_eq!(heads, fixture.heads());
+}
+
+#[test]
+fn native_dividend_translation_requires_classified_visible_historical_evidence() {
+    let mut fixture = Fixture::new();
+    fixture
+        .subsidiary
+        .post("unclassified-dividend", day(1, 20), "399", "101", 100_000);
+    let heads = fixture.heads();
+    assert!(
+        fixture
+            .subsidiary
+            .refuses(JANUARY, None, &fixture.january)
+            .contains("without contributed_capital classification")
+    );
+    assert_eq!(heads, fixture.heads());
+
+    for account in ["301", "310"] {
+        let mut fixture = Fixture::new();
+        fixture.subsidiary.role(account, "dividends");
+        let heads = fixture.heads();
+        assert!(
+            fixture
+                .subsidiary
+                .refuses(JANUARY, None, &fixture.january)
+                .contains("must name distinct source accounts")
+        );
+        assert_eq!(heads, fixture.heads());
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.subsidiary.role("399", "dividends");
+    fixture
+        .subsidiary
+        .post("dividend-before-rate", day(1, 20), "399", "101", 100_000);
+    let before_spot = fixture.subsidiary.book.head().unwrap();
+    let spot = fixture
+        .subsidiary
+        .rate(37, 50, day(1, 20), FxRatePurpose::SpotClose);
+    let wrong_date = fixture
+        .subsidiary
+        .rate(37, 50, day(1, 21), FxRatePurpose::SpotClose);
+    let wrong_purpose = fixture
+        .subsidiary
+        .rate(37, 50, day(1, 20), FxRatePurpose::PeriodAverage);
+    let capital_spot = fixture.january.historical_rates[0];
+    let selected = NativeCurrentRateSelection {
+        historical_rates: vec![capital_spot, spot],
+        ..fixture.january.clone()
+    };
+    let heads = fixture.heads();
+    assert!(
+        fixture
+            .subsidiary
+            .refuses(JANUARY, Some(before_spot), &selected)
+            .contains("not retained at the selected member prefix")
+    );
+    for historical_rates in [vec![capital_spot], vec![capital_spot, wrong_date]] {
+        let missing = NativeCurrentRateSelection {
+            historical_rates,
+            ..fixture.january.clone()
+        };
+        let refusal = fixture.subsidiary.refuses(JANUARY, None, &missing);
+        assert!(
+            refusal.contains("missing historical SpotClose Rate for dividend"),
+            "{refusal}"
+        );
+    }
+    let wrong = NativeCurrentRateSelection {
+        historical_rates: vec![capital_spot, wrong_purpose],
+        ..fixture.january.clone()
+    };
+    assert!(
+        fixture
+            .subsidiary
+            .refuses(JANUARY, None, &wrong)
+            .contains("SpotClose purpose")
+    );
+    let valid = fixture.run(JANUARY, &selected);
+    assert_eq!(
+        valid.translations[0]
+            .result
+            .statement
+            .total_dividends_reporting,
+        74_000
+    );
+    assert_eq!(heads, fixture.heads());
+}
+
+#[test]
+fn native_dividend_carry_rejects_substituted_rates_and_backdated_gross_history() {
+    let mut fixture = Fixture::new();
+    fixture.january_dividend();
+    let january_at = fixture.subsidiary.book.head().unwrap();
+    let first = fixture.january();
+    let selection = fixture.february(first.translation_carry(fixture.foreign_id()));
+    // Identical economics do not authorize replacing the rate document
+    // authenticated by the predecessor's dividend basis.
+    let replacement = FxRateDocument::new(
+        FxRateTerms {
+            base_unit: fixture.group.unit,
+            quote_unit: fixture.subsidiary.unit,
+            rate_num: 37,
+            rate_den: 50,
+            rounding: RoundingLaw::HalfEven,
+        },
+        day(1, 20),
+        1,
+        FxRatePurpose::SpotClose,
+        "replacement-dividend-source",
+    )
+    .unwrap();
+    let replacement = fixture
+        .subsidiary
+        .book
+        .upload_fx_rate(&cap(&["read", "post"]), &replacement)
+        .unwrap()
+        .unwrap()
+        .oid;
+    assert_ne!(replacement, fixture.january.historical_rates[1]);
+    let changed = NativeCurrentRateSelection {
+        historical_rates: vec![fixture.january.historical_rates[0], replacement],
+        ..selection.clone()
+    };
+    let heads = fixture.heads();
+    assert!(
+        fixture
+            .subsidiary
+            .refuses(FEBRUARY, None, &changed)
+            .contains("historical Rate basis for opening capital changed")
+    );
+    let valid = fixture.run(FEBRUARY, &selection);
+    assert_eq!(
+        valid.translations[0]
+            .result
+            .statement
+            .prior_retained_earnings_reporting,
+        70_000
+    );
+    assert_eq!(heads, fixture.heads());
+
+    // A zero-net backdated pair preserves ending balances but still changes
+    // the predecessor's authenticated gross opening population.
+    fixture
+        .subsidiary
+        .post("late-dividend-out", day(1, 20), "399", "101", 1_000);
+    fixture
+        .subsidiary
+        .post("late-dividend-back", day(1, 20), "101", "399", 1_000);
+    let heads = fixture.heads();
+    assert!(
+        fixture
+            .subsidiary
+            .refuses(FEBRUARY, None, &selection)
+            .contains("posted opening history changed")
+    );
+    let members = fixture.members(JANUARY, &fixture.january.clone(), Some(january_at));
+    let replay = fixture
+        .group
+        .book
+        .consolidate_member_books(PRINCIPAL, &cap(&["read"]), JANUARY, None, &members)
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay, first);
+    assert_eq!(heads, fixture.heads());
+}
+
+#[test]
+fn native_dividend_carry_binds_classification_even_when_gross_activity_nets_to_zero() {
+    let mut fixture = Fixture::new();
+    let declaration = fixture.january_dividend();
+    fixture
+        .subsidiary
+        .reverse(declaration, "same-period-dividend-reversal", day(1, 21));
+    let january_at = fixture.subsidiary.book.head().unwrap();
+    let first = fixture.january();
+    assert_eq!(
+        first.translations[0]
+            .result
+            .statement
+            .total_dividends_reporting,
+        0
+    );
+    let selection = fixture.february(first.translation_carry(fixture.foreign_id()));
+    let account = account_vid(fixture.foreign_id(), "399");
+    fixture
+        .subsidiary
+        .book
+        .record_account_role(
+            &fa::account_role::AccountRoleSpec {
+                account,
+                role: "dividends".into(),
+                assigned: false,
+            },
+            PRINCIPAL,
+            b"unassign-dividend-role",
+            &cap(&["read", "schema_change"]),
+        )
+        .unwrap()
+        .unwrap();
+    fixture.subsidiary.role("399", "contributed_capital");
+    let heads = fixture.heads();
+    let refusal = fixture.subsidiary.refuses(FEBRUARY, None, &selection);
+    assert!(
+        refusal.contains("historical Rate basis for opening capital changed"),
+        "{refusal}"
+    );
+    let members = fixture.members(JANUARY, &fixture.january.clone(), Some(january_at));
+    let replay = fixture
+        .group
+        .book
+        .consolidate_member_books(PRINCIPAL, &cap(&["read"]), JANUARY, None, &members)
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay, first);
+    assert_eq!(heads, fixture.heads());
 }

@@ -88,7 +88,7 @@ struct Snapshot {
 impl Snapshot {
     fn members(&self) -> Json {
         json::parse(&format!(
-            r#"[{{"entity":"P","book":"parent","period":"{}","known_at":{},"mapping_version":1,"accounts":{{"P100":"1000","P150":"1500","P300":"3000","P400":"4000"}}}},{{"entity":"S","book":"subsidiary","period":"{}","known_at":{},"mapping_version":7,"accounts":{{"S100":"1000","S300":"3000","S310":"3100","S400":"4000","S500":"5000"}},"translation":{{"cta_account":"3300","closing_rate":"D:{}","average_rate":"{}","historical_rates":["{}"]}}}}]"#,
+            r#"[{{"entity":"P","book":"parent","period":"{}","known_at":{},"mapping_version":1,"accounts":{{"P100":"1000","P150":"1500","P300":"3000","P400":"4000"}}}},{{"entity":"S","book":"subsidiary","period":"{}","known_at":{},"mapping_version":7,"accounts":{{"S100":"1000","S300":"3000","S310":"3100","S320":"3400","S400":"4000","S500":"5000"}},"translation":{{"cta_account":"3300","closing_rate":"D:{}","average_rate":"{}","historical_rates":["{}"]}}}}]"#,
             self.period,
             self.parent_at,
             self.period,
@@ -121,6 +121,25 @@ fn manifest(current: &Snapshot, history: &[Snapshot]) -> Json {
         ));
     }
     Json::Obj(fields)
+}
+
+fn dividend_manifest(current: &Snapshot, history: &[Snapshot], historical_rate: &str) -> Json {
+    let mut input = manifest(current, history);
+    let add_rate = |value: &mut Json| {
+        let translation = translation_input(value);
+        let mut rates = rows(translation, "historical_rates").to_vec();
+        rates.push(Json::Str(historical_rate.into()));
+        set(translation, "historical_rates", Json::Arr(rates));
+    };
+    add_rate(&mut input);
+    if !history.is_empty() {
+        let mut prior = rows(&input, "history").to_vec();
+        for period in &mut prior {
+            add_rate(period);
+        }
+        set(&mut input, "history", Json::Arr(prior));
+    }
+    input
 }
 
 enum Source {
@@ -206,6 +225,7 @@ impl Fixture {
 {"code":"3100","name":"Retained earnings","type":"Equity","unit":"USD","roles":["retained_earnings"]},
 {"code":"3200","name":"NCI","type":"Equity","unit":"USD","roles":["noncontrolling_interest"]},
 {"code":"3300","name":"Translation adjustment","type":"Equity","unit":"USD"},
+{"code":"3400","name":"Dividends","type":"Equity","unit":"USD"},
 {"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"},
 {"code":"5000","name":"Expense","type":"Expense","unit":"USD"},
 {"code":"5900","name":"NCI income","type":"Expense","unit":"USD","roles":["noncontrolling_interest_income"]}]}"#,
@@ -226,6 +246,7 @@ impl Fixture {
 {"code":"S100","name":"Subsidiary cash","type":"Asset","unit":"CAD"},
 {"code":"S300","name":"Subsidiary capital","type":"Equity","unit":"CAD","roles":["contributed_capital"]},
 {"code":"S310","name":"Subsidiary retained earnings","type":"Equity","unit":"CAD","roles":["retained_earnings"]},
+{"code":"S320","name":"Subsidiary dividends","type":"Equity","unit":"CAD","roles":["dividends"]},
 {"code":"S400","name":"Subsidiary revenue","type":"Revenue","unit":"CAD"},
 {"code":"S500","name":"Subsidiary expense","type":"Expense","unit":"CAD"}]}"#,
             ),
@@ -825,6 +846,167 @@ fn native_current_rate_cli_attributes_a_prior_capital_reversal_to_its_movement_p
     );
     assert_eq!(f.report("march-before-return.json", &march, &[]), first);
     assert_eq!(f.heads(), heads);
+}
+
+#[test]
+fn native_current_rate_cli_carries_historical_dividends_without_retranslating_them() {
+    let mut f = Fixture::new();
+    f.post(
+        Source::Subsidiary,
+        "2026-03-20",
+        "march-dividend",
+        &[("debit", "S320", "1000.00"), ("credit", "S100", "1000.00")],
+    );
+    let dividend_rate = f.rate("dividend-spot", "spot_close", "2026-03-20", "37", "50");
+    [f.march.group_at, f.march.parent_at, f.march.subsidiary_at] = f.heads();
+    let first_input = dividend_manifest(&f.march, &[], &dividend_rate);
+    let (exit, output) = f.consolidate("march-dividend.json", &f.march, &first_input);
+    assert_eq!(exit, 0, "{output}");
+    let first = data(&output);
+    assert_group(&first, "12650.00 USD", "1650.00 USD", "1152.00 USD");
+    let member = translation(&first);
+    assert_eq!(text(member, "ending_retained_earnings"), "700.00 USD");
+    let dividends: Vec<_> = rows(member, "lines")
+        .iter()
+        .filter(|line| text(line, "kind") == "dividend")
+        .collect();
+    assert_eq!(dividends.len(), 1);
+    assert_eq!(text(dividends[0], "side"), "debit");
+    assert_eq!(text(dividends[0], "functional_amount"), "1000.00 CAD");
+    assert_eq!(text(dividends[0], "reporting_amount"), "740.00 USD");
+    assert_eq!(text(dividends[0], "historical_date"), "2026-03-20");
+    assert_eq!(text(dividends[0], "rate_purpose"), "spot_close");
+    assert_cta(
+        member,
+        [
+            "0.00 USD",
+            "0.00 USD",
+            "60.00 USD",
+            "490.00 USD",
+            "550.00 USD",
+            "550.00 USD",
+        ],
+    );
+
+    let april = f.april();
+    let before = f.heads();
+    let second_input = dividend_manifest(&april, std::slice::from_ref(&f.march), &dividend_rate);
+    let (exit, output) = f.consolidate("april-after-dividend.json", &april, &second_input);
+    assert_eq!(exit, 0, "{output}");
+    let second = data(&output);
+    assert_group(&second, "13680.00 USD", "1856.00 USD", "374.40 USD");
+    let member = translation(&second);
+    assert_eq!(text(member, "translated_net_income"), "468.00 USD");
+    assert_eq!(text(member, "prior_retained_earnings"), "700.00 USD");
+    assert_eq!(text(member, "ending_retained_earnings"), "1168.00 USD");
+    assert!(
+        rows(member, "lines")
+            .iter()
+            .all(|line| text(line, "kind") != "dividend"),
+        "a prior distribution is already included in carried retained earnings",
+    );
+    assert_cta(
+        member,
+        [
+            "550.00 USD",
+            "550.00 USD",
+            "12.00 USD",
+            "0.00 USD",
+            "562.00 USD",
+            "1112.00 USD",
+        ],
+    );
+
+    // The April source still contains the March distribution. Its original
+    // retained Rate evidence remains mandatory even with no new dividend.
+    let mut omitted = second_input.clone();
+    set(
+        translation_input(&mut omitted),
+        "historical_rates",
+        Json::Arr(vec![Json::Str(f.march.historical.clone())]),
+    );
+    let (exit, output) = f.consolidate("omitted-dividend-basis.json", &april, &omitted);
+    assert_eq!(exit, 3, "{output}");
+    assert!(output.contains("historical"), "{output}");
+
+    let (exit, output) = f.consolidate("april-after-dividend-replay.json", &april, &second_input);
+    assert_eq!(exit, 0, "{output}");
+    assert_eq!(data(&output), second);
+    let (exit, output) = f.consolidate("march-dividend-replay.json", &f.march, &first_input);
+    assert_eq!(exit, 0, "{output}");
+    assert_eq!(data(&output), first);
+    assert_eq!(
+        f.heads(),
+        before,
+        "translation and history replay are reads"
+    );
+}
+
+#[test]
+fn native_current_rate_cli_reverses_a_prior_dividend_at_its_original_rate() {
+    let mut f = Fixture::new();
+    let dividend = f.post(
+        Source::Subsidiary,
+        "2026-03-20",
+        "reversible-dividend",
+        &[("debit", "S320", "1000.00"), ("credit", "S100", "1000.00")],
+    );
+    let dividend_rate = f.rate("dividend-spot", "spot_close", "2026-03-20", "37", "50");
+    [f.march.group_at, f.march.parent_at, f.march.subsidiary_at] = f.heads();
+    let mut april = f.april();
+    f.ok(
+        &f.subsidiary,
+        &[
+            "reverse",
+            text(&dividend, "vid"),
+            "--reason",
+            "WrongAmount",
+            "--effective",
+            "2026-04-16",
+            "--period",
+            "FY2026-P04",
+            "--key",
+            "reverse-prior-dividend",
+            "--grant",
+            "read",
+        ],
+    );
+    let before = f.heads();
+    [april.group_at, april.parent_at, april.subsidiary_at] = before;
+    let input = dividend_manifest(&april, std::slice::from_ref(&f.march), &dividend_rate);
+    let (exit, output) = f.consolidate("april-dividend-reversal.json", &april, &input);
+    assert_eq!(exit, 0, "{output}");
+    let report = data(&output);
+    assert_group(&report, "14480.00 USD", "2016.00 USD", "374.40 USD");
+    let member = translation(&report);
+    assert_eq!(text(member, "prior_retained_earnings"), "700.00 USD");
+    assert_eq!(text(member, "ending_retained_earnings"), "1908.00 USD");
+    let dividends: Vec<_> = rows(member, "lines")
+        .iter()
+        .filter(|line| text(line, "kind") == "dividend")
+        .collect();
+    assert_eq!(dividends.len(), 1);
+    assert_eq!(text(dividends[0], "side"), "credit");
+    assert_eq!(text(dividends[0], "functional_amount"), "1000.00 CAD");
+    assert_eq!(text(dividends[0], "reporting_amount"), "740.00 USD");
+    assert_eq!(text(dividends[0], "historical_date"), "2026-03-20");
+    assert_cta(
+        member,
+        [
+            "550.00 USD",
+            "550.00 USD",
+            "12.00 USD",
+            "60.00 USD",
+            "622.00 USD",
+            "1172.00 USD",
+        ],
+    );
+    // No April 16 SpotClose document exists: reversal lineage supplies the
+    // original declaration date, while the current period receives its CTA.
+    let (exit, output) = f.consolidate("april-dividend-reversal-replay.json", &april, &input);
+    assert_eq!(exit, 0, "{output}");
+    assert_eq!(data(&output), report);
+    assert_eq!(f.heads(), before);
 }
 
 #[test]

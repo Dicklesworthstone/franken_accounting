@@ -2,7 +2,10 @@
 //!
 //! No request supplies monetary openings or equity balances. The first run
 //! proves an empty posted opening; later runs use an opaque predecessor and
-//! recheck its posted history and historical capital-rate basis.
+//! recheck its posted history and historical equity-rate basis. A dedicated
+//! dividends role attributes distributions and authenticated reversals at the
+//! original declaration's rate, carrying prior distributions in retained
+//! earnings. It grants no intragroup dividend-income elimination.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,6 +40,7 @@ use crate::{AsyncBook, BookError, Outcome};
 const POSTED_HISTORY_DOMAIN: &[u8] = b"fa:native-translation-posted-history:v1";
 const OPENING_DOMAIN: &[u8] = b"fa:native-translation-inception:v1";
 const CAPITAL_BASIS_DOMAIN: &[u8] = b"fa:native-translation-capital-basis:v1";
+const DIVIDEND_BASIS_FORMAT: &[u8] = b"fa:native-translation-dividend-basis:v1";
 const EVIDENCE_DOMAIN: &[u8] = b"fa:native-translation-evidence:v1";
 const MAX_HISTORICAL_RATES: usize = 65_536;
 
@@ -172,7 +176,7 @@ struct NativeBasis {
 fn invalid(message: impl Into<String>) -> Refusal {
     super::super::refusal(
         message,
-        "select this member's retained PeriodClose, PeriodAverage and historical SpotClose Rate documents; replay contiguous prior native translations for opening carry; classify equity with contributed_capital and retained_earnings roles",
+        "select this member's retained PeriodClose, PeriodAverage and historical SpotClose Rate documents; replay contiguous prior native translations for opening carry; classify distinct equity accounts with contributed_capital, retained_earnings and dividends roles",
     )
 }
 
@@ -308,9 +312,9 @@ fn native_basis<V: Vfs + Clone>(
             )));
         }
     };
-    if roles.holds(retained, "contributed_capital") {
+    if roles.holds(retained, "contributed_capital") || roles.holds(retained, "dividends") {
         return Ok(Err(invalid(
-            "retained_earnings and contributed_capital must name distinct source accounts",
+            "retained_earnings, contributed_capital and dividends must name distinct source accounts",
         )));
     }
     let Some(retained_account) = source
@@ -477,20 +481,27 @@ fn native_basis<V: Vfs + Clone>(
             if account.id == retained.0 {
                 if original.class != EntryClass::CLOSING {
                     return Ok(Err(invalid(
-                        "gross retained-earnings activity must come from authenticated Closing lineage; dividends, imported openings and direct equity adjustments require a distinct native translation basis",
+                        "gross retained-earnings activity must come from authenticated Closing lineage; record dividends on a distinct dividends equity account; imported openings and direct equity adjustments require a distinct native translation basis",
                     )));
                 }
                 continue;
             }
-            if !roles.holds(leg.account_ref, "contributed_capital") {
+            let capital = roles.holds(leg.account_ref, "contributed_capital");
+            let dividend = roles.holds(leg.account_ref, "dividends");
+            if capital && dividend {
+                return Ok(Err(invalid(
+                    "contributed_capital and dividends must name distinct source accounts",
+                )));
+            }
+            if !capital && !dividend {
                 return Ok(Err(invalid(format!(
-                    "equity account {} has gross activity without contributed_capital classification; dividends and other equity reserves require a native historical basis",
+                    "equity account {} has gross activity without contributed_capital classification or a dedicated dividends role; other equity reserves require a native historical basis",
                     account.code,
                 ))));
             }
             if original.class == EntryClass::CLOSING {
                 return Ok(Err(invalid(
-                    "Closing lineage cannot be reclassified as contributed capital",
+                    "Closing lineage cannot be reclassified as contributed capital or dividends",
                 )));
             }
             let net = match leg.side {
@@ -510,7 +521,7 @@ fn native_basis<V: Vfs + Clone>(
                     historical_date: original.date,
                     activity_date: proposal.effective_date,
                     net,
-                    dividend: false,
+                    dividend,
                 },
             });
         }
@@ -606,7 +617,12 @@ fn capital_basis_digest(
     for layer in &layers {
         if !rates.contains_key(&layer.layer.historical_date) {
             return Ok(Err(invalid(format!(
-                "missing historical SpotClose Rate for capital originating on {}",
+                "missing historical SpotClose Rate for {} originating on {}",
+                if layer.layer.dividend {
+                    "dividend"
+                } else {
+                    "capital"
+                },
                 layer.layer.historical_date.render()
             ))));
         }
@@ -630,6 +646,22 @@ fn capital_basis_digest(
             .i128(layer.layer.net)
             .fixed(&rates[&layer.layer.historical_date].0);
     });
+    // The original capital-only transcript remains byte-identical. Bind the
+    // identity of every dividend leg separately so a later role reassignment
+    // cannot reinterpret an authenticated opening, including net-zero gross
+    // declarations and reversals.
+    let dividends: Vec<_> = layers.iter().filter(|layer| layer.layer.dividend).collect();
+    if !dividends.is_empty() {
+        writer
+            .fixed(DIVIDEND_BASIS_FORMAT)
+            .list(&dividends, |writer, layer| {
+                writer
+                    .u64(layer.recorded_at.0)
+                    .u128(layer.entry.0)
+                    .fixed(&layer.entry_digest)
+                    .u32(layer.ordinal);
+            });
+    }
     Ok(Ok(Oid(domain_digest(
         CAPITAL_BASIS_DOMAIN,
         &[&writer.finish().map_err(encoding)?],
@@ -696,7 +728,7 @@ fn finish_preparation(
             };
         if actual != expected {
             return Ok(Err(invalid(
-                "historical Rate basis for opening capital changed; replay the predecessor with the newly selected historical evidence",
+                "historical Rate basis for opening capital changed or the dividend basis differs; replay the predecessor with the newly selected historical evidence and equity classification",
             )));
         }
     }

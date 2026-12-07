@@ -28,6 +28,7 @@ const PARAMETERS_SOURCE: &str =
 const ROLE_FORMAT: &[u8] = b"fa:account-role:v1";
 const ROLES: &[&str] = &[
     "contributed_capital",
+    "dividends",
     "intercompany",
     "intercompany_activity",
     "investment_in_subsidiary",
