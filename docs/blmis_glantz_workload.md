@@ -157,6 +157,37 @@ verifying and extracting the original. Without `FA_BLMIS_GLANTZ_PDF`,
 the new full-source comparator tests explicitly skip their unavailable source;
 those skips are not evidence that extraction or native replay passed.
 
+### Verify a received ADS package offline
+
+Obtain the checkpoint public key and exact signed checkpoint OID through your
+trusted channel. The original PDF, the complete ADS directory and `fa-verify`
+are sufficient inputs alongside Python and `pdftotext`. The comparison opens
+no book and makes no network requests.
+
+```bash
+python3 -B scripts/blmis_replay.py verify-ads --account all \
+  --pdf /path/to/original-glantz.pdf --package /path/to/received-ads \
+  --key "$trusted_public_key" --expect-checkpoint "$selected_checkpoint_oid" \
+  --fa-verify /path/to/fa-verify
+```
+
+Choose `--account 1ZA192` for the complete B-2 replay package, or `--account all`
+for the linked six-account replay package. The command re-extracts the pinned
+original and selects its final effective date, 2008-10-30. The signed result
+must cover the complete replay book at the requested checkpoint. It then
+compares each monetary entry, in recorded order, to the source projection.
+One B-2 observation and seven six-account observations have zero principal
+movement and produce no journal entry.
+
+The native verifier authenticates the money, dates, accounts and dimension
+identities. The source comparison checks that each principal account has a
+consistent, distinct party value in the selected book. It checks descriptions,
+page-and-line references and empty migration provenance as displayed text.
+The recipient also computes the original PDF's native document commitment and
+checks that every matched entry cites it in the authenticated journal. A missing
+citation reports the first affected recorded sequence. Exit 0 with `PASS`
+requires the native proof, the complete source comparison and the PDF citations.
+
 ### Observed native validation (2026-11-03)
 
 The complete PDF-first six-account command **exited 0 with `PASS`** after
@@ -727,10 +758,16 @@ A successful run must complete all of these checks:
   actual verifier with exit 8. The party mutation leaves every monetary and
   text field unchanged.
 
-The verifier is given the signing key of the fresh local analysis book as an
-explicit caller-trusted input. This tests the book's internal commitments and
-the standalone verifier; it does not authenticate the source as a trustee- or
-court-signed ledger.
+Both Glantz modes pin CSV and ADS to the recorded sequence represented by the
+same checkpoint. The standalone verifier also checks the last source date and
+the checkpoint identity captured before export. The `ads_recipient_selection`
+in `report.json` records the scope and the captured checkpoint. A recipient
+can verify the package with an independently trusted key and checkpoint using
+the [ADS command](public_ledger.md#preserve-attribution-through-csv-ads-and-offline-accumulator-proof-verification).
+Pass the chosen effective day as days since January 1, 1970.
+
+The fresh local analysis book's checkpoint public key is the explicit trust
+anchor for its signed commitments.
 
 `report.json` is written with `status: PASS` only after all real native commands
 and comparisons succeed. It includes source pins, binary and driver SHA-256

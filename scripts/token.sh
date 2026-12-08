@@ -14,7 +14,11 @@
 
 set -uo pipefail
 
-DIR="${FA_TOKEN_DIR:-${FGDB_TOKEN_DIR:-${TMPDIR:-/tmp}/fa_swarm/tokens}}"
+TOKEN_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)" || exit 1
+# shellcheck source=lib/landing_lease.sh
+. "$TOKEN_SCRIPT_DIR/lib/landing_lease.sh" || exit 1
+
+DIR="$FA_TOKEN_DIR"
 mkdir -p "$DIR"
 
 cmd="${1:-status}"
@@ -27,17 +31,6 @@ lock="$DIR/$tok.lock"
 meta="$lock/holder"
 
 now() { date +%s; }
-
-pid_starttime() {
-  local pid="$1" stat rest
-  [ -r "/proc/$pid/stat" ] || return 1
-  stat="$(cat "/proc/$pid/stat" 2>/dev/null)" || return 1
-  rest="${stat##*) }"
-  # shellcheck disable=SC2086
-  set -- $rest
-  [ "$#" -ge 20 ] || return 1
-  printf '%s\n' "${20}"
-}
 
 read_meta() {
   M_WHO="$(sed -n 1p "$meta" 2>/dev/null)"
@@ -55,7 +48,7 @@ write_meta() {
   local tmp
   tmp="$meta.$$.tmp"
   if ! printf '%s\n%s\n%s\n%s\n%s\n' \
-      "$who" "$(now)" "$ttl" "$holder_pid" "$(pid_starttime "$holder_pid")" \
+      "$who" "$(now)" "$ttl" "$holder_pid" "$(landing_process_start "$holder_pid")" \
       >"$tmp" 2>/dev/null; then
     rm -f "$tmp"
     return 1
@@ -81,30 +74,9 @@ publish_or_release() {
 }
 
 verdict() {
-  case "$M_PID" in
-    ''|*[!0-9]*)
-      LIVENESS=indeterminate
-      EVIDENCE="no holder pid recorded, so the liveness test cannot run"
-      return 0
-      ;;
-  esac
-  if [ ! -d "/proc/$M_PID" ]; then
-    LIVENESS=dead
-    EVIDENCE="/proc/$M_PID does not exist: the holder's process is gone"
-    return 0
-  fi
-  if [ -n "$M_START" ]; then
-    local cur
-    cur="$(pid_starttime "$M_PID" 2>/dev/null)"
-    if [ -n "$cur" ] && [ "$cur" != "$M_START" ]; then
-      LIVENESS=dead
-      EVIDENCE="pid $M_PID exists but its start time is $cur, not the recorded $M_START — the pid was REUSED"
-      return 0
-    fi
-  fi
-  LIVENESS=alive
-  EVIDENCE="/proc/$M_PID exists (ownership-independent) and its start time matches the recording"
-  return 0
+  landing_holder_liveness "$M_PID" "$M_START"
+  LIVENESS="$LANDING_LIVENESS"
+  EVIDENCE="$LANDING_EVIDENCE"
 }
 
 hold_line() {

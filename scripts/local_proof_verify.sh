@@ -110,8 +110,9 @@ if [ -n "$note_arg" ]; then
   target_script_blob="$(git -C "$repo_for_note" rev-parse --verify "${target_commit}:scripts/check.sh" 2>/dev/null || echo "")"
   note_blob="$(git -C "$repo_for_note" notes --ref=fa-verdict list "$target_commit" 2>/dev/null | awk '{print $1}' || true)"
   [ -n "$note_blob" ] || fail "missing refs/notes/fa-verdict note for $target_commit"
-  python3 -B - "$target_commit" "$target_tree" "$target_script_blob" "$note_blob" \
-    "$repo_for_note" "$proof_arg" "${BASH_SOURCE[0]}" "$for_close" <<'PY' || exit 1
+  # Some Bash versions block writing large here-documents before Python starts.
+  # Only the fixed program goes on argv. Python reads notes and proofs separately.
+  python3 -B -c '
 import hashlib
 import json
 import pathlib
@@ -136,9 +137,9 @@ def strict_object(pairs):
 
 kv = {}
 steps = []
-# Read the immutable blob selected above, independently of the Python program's
-# stdin. Full inventories exceed per-argument limits; neither argv nor the
-# environment carries note data. The subprocess context closes its pipe on any
+# Read the immutable blob selected above. Full inventories exceed per-argument
+# limits, so neither argv nor the environment carries note data.
+# The subprocess context closes its pipe on any
 # semantic refusal before waiting, so a large rejected note cannot strand Git.
 require(re.fullmatch(r"[0-9a-f]{40}", note_blob), "invalid selected note blob")
 try:
@@ -168,8 +169,9 @@ with note_reader:
     require(note_reader.wait() == 0, "cannot read selected verdict note blob")
 
 require(kv.get("format_version") == "3", "note format_version must be 3")
-require(kv.get("commit") == target_commit, f"note commit {kv.get('commit')} != {target_commit}")
-require(kv.get("tree") == target_tree, f"note tree {kv.get('tree')} != {target_tree}")
+note_commit, note_tree = kv.get("commit"), kv.get("tree")
+require(note_commit == target_commit, f"note commit {note_commit} != {target_commit}")
+require(note_tree == target_tree, f"note tree {note_tree} != {target_tree}")
 require(kv.get("check_script_path") == "scripts/check.sh", "unexpected check_script_path in note")
 if target_script_blob:
     require(kv.get("check_script_blob") == target_script_blob, "note check_script_blob mismatch")
@@ -224,7 +226,7 @@ checked = subprocess.run(command, text=True, capture_output=True)
 if checked.returncode:
     print(checked.stdout, end="")
     print(checked.stderr, end="", file=sys.stderr)
-    require(False, "note's retained proof failed verification")
+    require(False, "note\x27s retained proof failed verification")
 checked_fields = dict(line.split("=", 1) for line in checked.stdout.splitlines() if "=" in line)
 if "scope" in kv:
     require(kv["scope"] == checked_fields["scope"], "note/retained scope mismatch")
@@ -276,7 +278,8 @@ for rec, origin in zip(steps, records):
             f"{name}: note test witness differs from retained log")
 print(checked.stdout, end="")
 print(f"note_id={note_blob}")
-PY
+' "$target_commit" "$target_tree" "$target_script_blob" "$note_blob" \
+    "$repo_for_note" "$proof_arg" "${BASH_SOURCE[0]}" "$for_close" || exit 1
   exit 0
 fi
 
@@ -362,9 +365,11 @@ if [ "$format_version" = 3 ]; then
   expected_files+=(./step-verdicts.jsonl)
   # Only step evidence and checksum-addressed source bundles extend the base
   # inventory. Every byte, including nested proof sums, is covered below.
+  retained_inventory="$(cd "$proof" && find . -type f -print | LC_ALL=C sort)" \
+    || fail "could not enumerate proof inventory"
   while IFS= read -r file; do
     case "$file" in ./steps/*|./sources/*) expected_files+=("$file") ;; esac
-  done <<< "$(cd "$proof" && find . -type f -print | LC_ALL=C sort)"
+  done < <(printf '%s\n' "$retained_inventory")
 fi
 expected_inventory="$(printf '%s\n' "${expected_files[@]}" | LC_ALL=C sort)"
 actual_inventory="$(cd "$proof" && find . -type f -print | LC_ALL=C sort)"
@@ -484,8 +489,8 @@ if [ "$for_genesis" -eq 1 ]; then
 fi
 if [ "$format_version" = 3 ]; then
   command -v python3 >/dev/null 2>&1 || fail "v3 step verification requires python3"
-  step_validation="$(python3 -B - "$proof" "$tree" "$script_blob" "$verdict" "$for_resume" \
-      "$repository" "$commit" "$for_close" "$for_genesis" <<'PY'
+  # Use the same fixed-program transport as note verification above.
+  step_validation="$(python3 -B -c '
 import collections
 import datetime
 import hashlib
@@ -546,7 +551,7 @@ def genesis_results(criterion_rows, test_status, test_log):
             section = re.fullmatch(r"---- (\S+) stdout ----", line)
             if section:
                 failure = (target, section[1])
-            elif failure and line.startswith('Error: "UNRUN '):
+            elif failure and line.startswith("Error: \"UNRUN "):
                 interruptions.add(failure)
 
     ids = [f"GEN-{number:02}" for number in range(1, 12)]
@@ -705,10 +710,10 @@ try:
 except (OSError, ValueError, KeyError, TypeError, ImportError, subprocess.CalledProcessError) as error:
     print(f"local-proof-verify: {error}", file=sys.stderr)
     sys.exit(1)
-PY
-)" || fail "v3 step evidence is invalid"
-  proof_scope="$(awk -F= '$1 == "scope" { print $2 }' <<< "$step_validation")"
-  source_ids="$(awk -F= '$1 == "source" { print $2 }' <<< "$step_validation")"
+' "$proof" "$tree" "$script_blob" "$verdict" "$for_resume" \
+    "$repository" "$commit" "$for_close" "$for_genesis")" || fail "v3 step evidence is invalid"
+  proof_scope="$(printf '%s\n' "$step_validation" | awk -F= '$1 == "scope" { print $2 }')"
+  source_ids="$(printf '%s\n' "$step_validation" | awk -F= '$1 == "source" { print $2 }')"
   depth="${FA_PROOF_VERIFY_DEPTH:-0}"
   [[ "$depth" =~ ^[0-9]+$ ]] && [ "$depth" -lt 16 ] || fail "source proof nesting exceeds 16"
   while IFS= read -r source_id; do
@@ -720,7 +725,7 @@ PY
       FA_PROOF_VERIFY_DEPTH="$((depth + 1))" bash "${BASH_SOURCE[0]}" "$proof/sources/$source_id" \
         >/dev/null || fail "retained source proof failed independent verification: $source_id"
     fi
-  done <<< "$source_ids"
+  done < <(printf '%s\n' "$source_ids")
 fi
 
 if [ "$for_resume" -eq 1 ]; then
@@ -742,7 +747,7 @@ printf 'verdict=%s\n' "$verdict"
 printf 'scope=%s\n' "$proof_scope"
 if [ "$for_genesis" -eq 1 ]; then
   printf '%s\n' "$step_validation" | sed -n '/^genesis[_=]/p'
-  case "$(awk -F= '$1 == "genesis" { print $2 }' <<< "$step_validation")" in
+  case "$(printf '%s\n' "$step_validation" | awk -F= '$1 == "genesis" { print $2 }')" in
     PASS) exit 0 ;;
     FAIL) exit 1 ;;
     UNRUN) exit 2 ;;

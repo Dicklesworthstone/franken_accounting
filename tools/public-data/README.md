@@ -389,7 +389,11 @@ frontier, and performs finalization, export, certification and outsider
 verification through direct invocations. Source-document readback and preparation
 also use direct reopens. The retained result records which transport was used
 and the SHA-256 of every executable. Daemon logs and limited fixture token files
-remain in the new execution directory alongside the book.
+remain in the new execution directory alongside the book. Daemon commands run
+from that directory with `--book book`, which keeps the socket address short
+even when the execution directory is deeply nested. The transcript records the
+working directory for those commands. `fa` and `fad` should come from the same
+build so issued-token clients preserve that relative socket address.
 
 Two named **fixture reviewer roles** exercise approval separation. These are
 test identities controlled by the same harness, not independent human review

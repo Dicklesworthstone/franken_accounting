@@ -16,6 +16,12 @@
 
 set -uo pipefail
 
+# Use file-backed here-documents on macOS Bash 5.1 and later. A pipe-backed
+# write can stall before the Python evaluator or its fixture reader starts.
+if [[ "$OSTYPE" == darwin* ]] && (( BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1 )); then
+  export BASH_COMPAT=5.0
+fi
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=lib/gate_verdict.sh
 source "$ROOT/scripts/lib/gate_verdict.sh"
@@ -196,7 +202,8 @@ if [ "$#" -eq 0 ]; then
   fi
 fi
 
-EVAL_LINES="$(python3 - "$TARGET_ROOT" <<'PY'
+evaluate_docs() {
+  python3 - "$TARGET_ROOT" <<'PY'
 import datetime
 import pathlib
 import re
@@ -471,7 +478,9 @@ else:
         f"PASS\tcheck-steps-sync\tAGENTS.md:{agents_steps_line} and scripts/check.sh:{check_steps_line} agree on all {len(check_steps)} steps"
     )
 PY
-)"
+}
+
+EVAL_LINES="$(evaluate_docs)"
 eval_rc=$?
 if [ "$eval_rc" -ne 0 ]; then
   gate_fail "docs-sync" "Python evaluation failed (exit $eval_rc); no complete evaluation"

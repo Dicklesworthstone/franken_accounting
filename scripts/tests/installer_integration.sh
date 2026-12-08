@@ -37,16 +37,15 @@ new_case() {
   local bin
   for bin in "${BINS[@]}"; do
     printf 'preserve original %s\n' "$bin" >"$DEST/$bin"
-    cat >"$SRC/$bin" <<'FIXTURE'
-#!/usr/bin/env bash
+    printf '%s\n' '#!/usr/bin/env bash
 set -eu
 bin="${0##*/}"
 flag=--version
 [ "$bin" != fa-verify ] || flag=--help
 [ "$#" -eq 1 ] && [ "$1" = "$flag" ] || exit 2
-printf '%s %s\n' "$bin" "$1" >>"$INSTALLER_TEST_PROBES"
-printf 'installer fixture %s %s\n' "$bin" "$1"
-FIXTURE
+printf "%s %s\n" "$bin" "$1" >>"$INSTALLER_TEST_PROBES"
+printf "installer fixture %s %s\n" "$bin" "$1"
+' >"$SRC/$bin"
     chmod 0755 "$SRC/$bin"
   done
   printf 'keep unrelated file\n' >"$DEST/unrelated"
@@ -71,6 +70,8 @@ destination_snapshot() {
       printf '%s symlink %s\n' "$bin" "$(readlink "$DEST/$bin")"
     elif [ -d "$DEST/$bin" ]; then
       printf '%s directory\n' "$bin"
+    elif [ ! -e "$DEST/$bin" ]; then
+      printf '%s absent\n' "$bin"
     else
       printf '%s %s\n' "$bin" "$(hash_file "$DEST/$bin")"
     fi
@@ -98,8 +99,7 @@ prepare_download() {
   ARCHIVE="franken_accounting-$os-$arch.tar.gz"
   tar -czf "$DOWNLOADS/$ARCHIVE" -C "$SRC" "${BINS[@]}"
   printf '%s  %s\n' "$(hash_file "$DOWNLOADS/$ARCHIVE")" "$ARCHIVE" >"$DOWNLOADS/SHA256SUMS"
-  cat >"$CASE/transport/curl" <<'TRANSPORT'
-#!/usr/bin/env bash
+  printf '%s\n' '#!/usr/bin/env bash
 set -eu
 agent= output= url=
 while [ "$#" -gt 0 ]; do
@@ -111,11 +111,11 @@ while [ "$#" -gt 0 ]; do
     *) exit 2 ;;
   esac
 done
-[ "$agent" = 'franken_accounting-installer (+https://github.com/Dicklesworthstone/franken_accounting)' ] || exit 3
+[ "$agent" = "franken_accounting-installer (+https://github.com/Dicklesworthstone/franken_accounting)" ] || exit 3
 case "$url" in "$INSTALLER_TEST_URL"/*) ;; *) exit 4 ;; esac
-printf '%s %s\n' "$agent" "$url" >>"$INSTALLER_TEST_REQUESTS"
+printf "%s %s\n" "$agent" "$url" >>"$INSTALLER_TEST_REQUESTS"
 cp "$INSTALLER_TEST_DOWNLOADS/${url##*/}" "$output"
-TRANSPORT
+' >"$CASE/transport/curl"
   chmod 0755 "$CASE/transport/curl"
 }
 
@@ -139,38 +139,49 @@ prepare_source() {
   for bin in "${BINS[@]}"; do
     cp "$SRC/$bin" "$SOURCE_ROOT/target/release/$bin"
   done
-  cat >"$CASE/build-tool/cargo" <<'BUILD'
-#!/usr/bin/env bash
-set -eu
-case "$*" in
-  'build --release --locked --bins --message-format=json-render-diagnostics'|\
-  'build --release --locked --bins --message-format=json-render-diagnostics --offline') ;;
-  *) exit 2 ;;
-esac
-printf '%s\n' "$*" >>"$INSTALLER_TEST_BUILD_REQUESTS"
-[ "${INSTALLER_TEST_BUILD_EXIT:-0}" -eq 0 ] || exit "$INSTALLER_TEST_BUILD_EXIT"
-python3 -B - <<'PY'
-import json, os, pathlib, shutil
+  printf '%s\n' '#!/usr/bin/env python3
+import json
+import os
+import pathlib
+import shutil
+import sys
+
+arguments = sys.argv[1:]
+build = ["build", "--release", "--locked", "--bins", "--message-format=json-render-diagnostics"]
+if arguments != build and arguments != [*build, "--offline"]:
+    raise SystemExit(2)
+with open(os.environ["INSTALLER_TEST_BUILD_REQUESTS"], "a", encoding="utf-8") as requests:
+    print(" ".join(arguments), file=requests)
+exit_code = int(os.environ.get("INSTALLER_TEST_BUILD_EXIT", "0"))
+if exit_code:
+    raise SystemExit(exit_code)
+
 root = pathlib.Path.cwd()
-target = pathlib.Path(os.environ.get('INSTALLER_TEST_CONFIG_TARGET') or os.environ.get('CARGO_TARGET_DIR') or root / 'target') / 'release'
+target = pathlib.Path(os.environ.get("INSTALLER_TEST_CONFIG_TARGET")
+                      or os.environ.get("CARGO_TARGET_DIR") or root / "target") / "release"
 target = target.resolve()
 target.mkdir(parents=True, exist_ok=True)
-mode = os.environ.get('INSTALLER_TEST_BUILD_MODE', '')
-for name, package in {'fa':'fa-cli', 'fad':'fad', 'fa-mcp':'fa-mcp', 'fa-verify':'fa-verify'}.items():
-    if mode == 'missing-member' and name == 'fa-verify':
+mode = os.environ.get("INSTALLER_TEST_BUILD_MODE", "")
+for name, package in {"fa": "fa-cli", "fad": "fad", "fa-mcp": "fa-mcp", "fa-verify": "fa-verify"}.items():
+    if mode == "missing-member" and name == "fa-verify":
         continue
     path = target / name
-    shutil.copy2(pathlib.Path(os.environ['INSTALLER_TEST_SOURCE_ARTIFACTS']) / name, path)
-    message = {'reason':'compiler-artifact', 'manifest_path':str(root / 'crates' / package / 'Cargo.toml'),
-               'target':{'name':name, 'kind':['bin']}, 'profile':{'test':False}, 'executable':str(path), 'fresh': mode == 'fresh'}
-    if mode == 'wrong-package' and name == 'fa': message['manifest_path'] = str(root / 'other/Cargo.toml')
-    if mode == 'missing-executable' and name == 'fa': message['executable'] = str(target / 'absent-fa')
+    shutil.copy2(pathlib.Path(os.environ["INSTALLER_TEST_SOURCE_ARTIFACTS"]) / name, path)
+    message = {"reason": "compiler-artifact", "manifest_path": str(root / "crates" / package / "Cargo.toml"),
+               "target": {"name": name, "kind": ["bin"]}, "profile": {"test": False},
+               "executable": str(path), "fresh": mode == "fresh"}
+    if mode == "wrong-package" and name == "fa":
+        message["manifest_path"] = str(root / "other/Cargo.toml")
+    if mode == "missing-executable" and name == "fa":
+        message["executable"] = str(target / "absent-fa")
     print(json.dumps(message))
-    if mode == 'duplicate' and name == 'fa': print(json.dumps(message))
-if mode == 'malformed': print('{broken')
-if mode != 'missing-finished': print(json.dumps({'reason':'build-finished', 'success':mode != 'failed-finished'}))
-PY
-BUILD
+    if mode == "duplicate" and name == "fa":
+        print(json.dumps(message))
+if mode == "malformed":
+    print("{broken")
+if mode != "missing-finished":
+    print(json.dumps({"reason": "build-finished", "success": mode != "failed-finished"}))
+' >"$CASE/build-tool/cargo"
   chmod 0755 "$CASE/build-tool/cargo"
 }
 
@@ -292,6 +303,69 @@ ln -s "$CASE/retained-old-fa" "$DEST/fa"
 destination_snapshot >"$CASE/before"
 run_install --verify
 expect_refusal 'destination_symlink_refuses' 'destination member is not a writable regular file:'
+
+new_case destination-lock
+mkdir "$DEST/.fa-install-lock"
+printf 'another installer owns this directory\n' >"$DEST/.fa-install-lock/owner"
+run_install --verify
+expect_refusal 'contending_installer_preserves_destination' 'cannot acquire destination lock:'
+if grep -Fxq 'another installer owns this directory' "$DEST/.fa-install-lock/owner"; then
+  gate_pass 'contender_preserves_the_other_installers_lock'
+else
+  gate_fail 'contender_preserves_the_other_installers_lock'
+fi
+
+new_case destination-staging-failure
+mkdir "$CASE/tools"
+printf '%s\n' '#!/usr/bin/env bash
+case "${4:-}" in
+  */new/fa-mcp) printf "fixture destination storage refusal\n" >&2; exit 73 ;;
+esac
+exec "$INSTALLER_TEST_REAL_INSTALL" "$@"
+' >"$CASE/tools/install"
+chmod 0755 "$CASE/tools/install"
+INSTALLER_TEST_REAL_INSTALL="$(command -v install)" PATH="$CASE/tools:$PATH" run_install --verify
+expect_refusal 'late_staging_failure_preserves_the_entire_destination' 'could not stage destination executable: fa-mcp'
+
+run_late_rename_failure() {
+  mkdir "$CASE/tools"
+  printf '%s\n' '#!/usr/bin/env bash
+case "${2:-}" in
+  */new/fad)
+    cmp -s "$INSTALLER_TEST_ARTIFACTS/fa" "$INSTALLER_TEST_DESTINATION/fa" || exit 72
+    printf "fixture rename refusal after replacement of fa\n" >&2
+    exit 73
+    ;;
+esac
+exec "$INSTALLER_TEST_REAL_MOVE" "$@"
+' >"$CASE/tools/mv"
+  chmod 0755 "$CASE/tools/mv"
+  INSTALLER_TEST_REAL_MOVE="$(command -v mv)" INSTALLER_TEST_ARTIFACTS="$SRC" \
+    INSTALLER_TEST_DESTINATION="$DEST" PATH="$CASE/tools:$PATH" run_install --verify
+}
+
+new_case late-rename-failure
+run_late_rename_failure
+expect_refusal 'late_rename_failure_restores_existing_executable' 'fixture rename refusal after replacement of fa'
+
+new_case late-rename-failure-with-absent-member
+mv "$DEST/fa" "$CASE/retained-old-fa"
+destination_snapshot >"$CASE/before"
+run_late_rename_failure
+expect_refusal 'late_rename_failure_restores_an_initially_absent_path' 'fixture rename refusal after replacement of fa'
+
+new_case installed-probe-failure
+printf '%s\n' '#!/usr/bin/env bash
+set -eu
+[ "$#" -eq 1 ] && [ "$1" = --help ]
+if [ "$0" = "$INSTALLER_TEST_INSTALLED_VERIFIER" ]; then
+  exit 42
+fi
+printf "fa-verify %s\n" "$1" >>"$INSTALLER_TEST_PROBES"
+' >"$SRC/fa-verify"
+manifest
+INSTALLER_TEST_INSTALLED_VERIFIER="$(cd "$DEST" && pwd -P)/fa-verify" run_install --verify
+expect_refusal 'failed_installed_probe_restores_the_complete_previous_set' 'executable probe failed: fa-verify --help'
 
 new_case verified-complete
 run_install --verify

@@ -505,7 +505,7 @@ fn cutoff_at(
 
 /// The four tables of an ADS package, in the order `fa export ads` writes
 /// them into its directory.
-const ADS_FILES: [&str; 4] = [
+pub(crate) const ADS_FILES: [&str; 4] = [
     "Chart_of_Accounts.txt",
     "GL_Detail.txt",
     "Trial_Balance.txt",
@@ -1251,8 +1251,8 @@ pub(crate) fn verify_export(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
     }
     ctx.books.admit_current_before_input(args, &capability)?;
     let contents = if format == "ads" {
-        // Host-path containment judged the package directory; its tables
-        // must be regular files in it, never links that lead elsewhere.
+        // Host-path containment admits only the named package files. Require
+        // regular files even when direct mode has no configured files root.
         for name in ADS_FILES {
             let inner = format!("{path}/{name}");
             let regular = std::fs::symlink_metadata(ctx.files.resolve(&inner))

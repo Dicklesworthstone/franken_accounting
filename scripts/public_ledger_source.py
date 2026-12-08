@@ -129,6 +129,11 @@ class _SourceRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, fp, code, message, headers, new_url):
         # Check before urllib opens a redirect target, not only after receipt.
         _validate_source_url(new_url)
+        parsed = urllib.parse.urlsplit(new_url)
+        if parsed.netloc.lower() == "s3.amazonaws.com:443":
+            # The publisher signs the default HTTPS host without a port.
+            # urllib otherwise sends the explicit port in the signed Host.
+            new_url = urllib.parse.urlunsplit(parsed._replace(netloc="s3.amazonaws.com"))
         return super().redirect_request(request, fp, code, message, headers, new_url)
 
 

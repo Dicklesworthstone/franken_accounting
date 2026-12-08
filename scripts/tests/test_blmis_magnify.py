@@ -334,6 +334,27 @@ class MagnifySourceTests(unittest.TestCase):
             self.assertTrue(stderr.getvalue().startswith("UNRUN "))
             retained.assert_not_called()
 
+    def test_alternate_renderer_must_reproduce_the_entire_reviewed_page(self):
+        pages = [f"page {number}\n".encode() for number in source.PDF_PAGES]
+        expected = [source.digest(page) for page in pages]
+        reviewed = b"\f".join([*pages, b""])
+        primary = reviewed.replace(b"page 134\n", b"merged header on page 134\n")
+        alternate = reviewed.replace(b"page 162\n", b"missing header on page 162\n")
+        self.assertEqual(source.select_reviewed_pages(primary, alternate, expected), (reviewed, [134]))
+        self.assertEqual(source.select_reviewed_pages(alternate, primary, expected), (reviewed, [162]))
+        with self.assertRaisesRegex(source.SourceError, "neither renderer reproduced reviewed Magnify PDF page 134"):
+            source.select_reviewed_pages(primary, alternate.replace(b"page 134\n", b"page 134 $1\n"), expected)
+        with self.assertRaisesRegex(source.SourceError, "fifty-one form-feed-terminated"):
+            source.select_reviewed_pages(primary, alternate.rstrip(b"\f"), expected)
+
+    def test_alternate_renderer_requires_an_absolute_path_before_launch(self):
+        with patch.dict(source.os.environ, {source.ALTERNATE_RENDERER: "relative/pdftotext"}), \
+             patch.object(source, "verify_pdf", return_value=b"verified complete source"), \
+             patch.object(source, "render_pdf", return_value=b"unreviewed layout") as render:
+            with self.assertRaisesRegex(source.SourceError, "absolute executable path"):
+                source.extract_pdf(Path("pinned.pdf"))
+            render.assert_called_once_with(b"verified complete source", ["pdftotext", *source.PDFTOTEXT_FLAGS])
+
     def test_offline_prepare_is_deterministic_and_preserves_existing_outputs(self):
         directory = self.directory()
         with patch.object(source.request, "build_opener", side_effect=AssertionError("unexpected network")), \

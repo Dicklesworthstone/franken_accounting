@@ -61,6 +61,27 @@ manifest preserves the failed job conclusion separately from these successful
 real-data executions. This example makes no runtime claim about later FWC or
 CAMT changes.
 
+## Compare with the original source
+
+After extracting the three proof files above, use the same trusted key and
+certificate to check the recipient's selected department against the original
+CSV. The command verifies the signed report, checks that all 27 bound Entries
+cite the exact agency CSV, and independently folds exact cents from all 1,055
+published rows for the selected agency.
+
+```bash
+python3 -B scripts/public_ledger_portable_proof.py verify \
+  --artifacts "$fa_example_out" --fa-verify target/debug/fa-verify \
+  --key c1b4180137fe89d5539e0eb40dd620ffb38a35b6c6bbfa0af2e924d17823c13c \
+  --expect 538f44d7cf22fe3f0b39ffd88db708ec22de4036c40f044abfe90f5e56567044 \
+  --source crates/fa-oracles/fixtures/public_ledger/omes-fy2024-q4-66000.csv \
+  --agency 66000 --period FY2024-P12 --dimension department --value 1000001 --known-at 270
+```
+
+With `b3sum` on `PATH`, add `--check-postings` to compare all 1,051 authenticated
+posting legs against the original CSV's normalized rows. The report files
+already contain the journal prefix needed for that check.
+
 ## Source and trust scope
 
 The data is attributed to the **State of Oklahoma, Office of Management and

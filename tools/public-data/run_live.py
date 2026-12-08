@@ -785,22 +785,27 @@ class Native:
     def execute(self, args: list[str], *, verifier: bool = False,
                 expected_exit: int = 0, token: Path | None = None,
                 daemon_control: bool = False, request_bytes: bytes | None = None) -> list[dict[str, Any]]:
+        # Keep the socket address relative to the execution directory. The
+        # absolute path to the same book may exceed the Unix socket limit.
+        via_daemon = not verifier and self.daemon is not None
+        cwd = self.out if daemon_control or via_daemon else None
+        book_arg = self.book.name if cwd is not None else str(self.book)
         if daemon_control:
             require(self.fad is not None and token is None and not verifier, "invalid daemon control request")
             executable = "fad"
-            command = [str(self.fad), *args, "--book", str(self.book), "--json"]
+            command = [str(self.fad.absolute()), *args, "--book", book_arg, "--json"]
         elif verifier:
             require(token is None, "standalone verifier cannot receive a book token")
             executable = "fa_verify"
             command = [str(self.verifier), *args, "--json"]
         else:
             executable = "fa"
-            command = [str(self.fa), "--book", str(self.book)]
-            if self.daemon is not None:
+            command = [str(self.fa.absolute()), "--book", book_arg]
+            if via_daemon:
                 require(self.daemon.poll() is None, "native daemon exited during the bulk import")
                 command += ["--via", "fad"]
             if token is not None:
-                command += ["--token", str(token)]
+                command += ["--token", str(token.absolute())]
             command += args + ["--json"]
         self.check_executable(executable)
         self.calls += 1
@@ -811,12 +816,14 @@ class Native:
             write_new(input_path, request_bytes)
         with (self.out / "commands.jsonl").open("a", encoding="utf-8") as log:
             request = {"call": self.calls, "argv": command, "state": "started"}
+            if cwd is not None:
+                request["cwd"] = str(cwd)
             if request_bytes is not None:
                 request.update(stdin_sha256=digest(request_bytes), stdin_bytes=len(request_bytes),
                                stdin_path=str(input_path.relative_to(self.out)))
             log.write(json.dumps(request) + "\n")
         try:
-            completed = subprocess.run(command, input=request_bytes, capture_output=True,
+            completed = subprocess.run(command, cwd=cwd, input=request_bytes, capture_output=True,
                                        env=self.env, timeout=self.timeout, check=False)
         except subprocess.TimeoutExpired as error:
             write_new(self.out / "transcript" / f"{stem}.stdout.jsonl", error.stdout or b"")
@@ -954,13 +961,14 @@ class Native:
         stem = f"{self.calls:05d}"
         stdout = self.out / "transcript" / f"{stem}.stdout.jsonl"
         stderr = self.out / "transcript" / f"{stem}.stderr.txt"
-        command = [str(self.fad), "serve", "--book", str(self.book), "--json"]
+        command = [str(self.fad.absolute()), "serve", "--book", self.book.name, "--json"]
         with (self.out / "commands.jsonl").open("a", encoding="utf-8") as log:
-            log.write(json.dumps({"call": self.calls, "argv": command, "state": "started"}) + "\n")
+            log.write(json.dumps({"call": self.calls, "argv": command, "cwd": str(self.out), "state": "started"}) + "\n")
         self.daemon_streams = [stdout.open("xb"), stderr.open("xb")]
         self.daemon_record = {"call": self.calls, "started": time.monotonic(), "stdout": stdout, "stderr": stderr}
         try:
-            self.daemon = subprocess.Popen(command, stdout=self.daemon_streams[0], stderr=self.daemon_streams[1], env=self.env)
+            self.daemon = subprocess.Popen(command, cwd=self.out, stdout=self.daemon_streams[0],
+                                           stderr=self.daemon_streams[1], env=self.env)
         except OSError:
             for stream in self.daemon_streams:
                 stream.close()

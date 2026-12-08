@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+from struct import pack
 import sys
 import tempfile
 import unittest
@@ -370,6 +371,67 @@ class BlmisReplayTests(unittest.TestCase):
                 self.assertEqual(report, {"format": format_name, "rows": 148, "tagged_rows": 74,
                                           "untagged_rows": 74, "dimension_encoding": "fa-dimension-ids-v1",
                                           "party": "BLMIS-1ZA192"})
+
+    def test_recipient_matches_source_in_recorded_order_even_when_export_groups_are_reordered(self):
+        path = Path(self.directory.name) / "recipient-reordered" / "GL_Detail.txt"
+
+        def move_first_entry_last(records):
+            records[:] = records[2:] + records[:2]
+
+        export_test_input(self.originals, path, "ads", move_first_entry_last)
+        legs = list(replay.ledger.exported_rows(path, "ads"))
+        self.assertGreater(int(legs[0]["recorded_seq"]), int(legs[-1]["recorded_seq"]))
+        report = replay.verify_recipient_rows(self.rows, legs, absent_provenance=r"\N")
+        self.assertEqual(report["source_observations"], 75)
+        self.assertEqual(report["zero_movement_observations"], 1)
+        self.assertEqual(report["entries"], 74)
+        self.assertEqual(report["monetary_and_dimension_legs"], 148)
+        self.assertEqual(report["displayed_text_legs_compared"], 148)
+        self.assertEqual(report["observed_party_values_by_source_account"], {"1ZA192": "a" * 32})
+
+    def test_recipient_refuses_a_population_or_recording_order_that_differs_from_the_exhibit(self):
+        path = Path(self.directory.name) / "recipient-wrong-projection" / "GL_Detail.txt"
+        export_test_input(self.originals, path, "ads")
+        legs = list(replay.ledger.exported_rows(path, "ads"))
+        with self.assertRaisesRegex(replay.ledger.ReplayError, "posting count differs"):
+            replay.verify_recipient_rows(self.rows[2:], legs, absent_provenance=r"\N")
+        source_order = [self.rows[1], self.rows[0], *self.rows[2:]]
+        with self.assertRaisesRegex(replay.ledger.ReplayError, "source monetary fields"):
+            replay.verify_recipient_rows(source_order, legs, absent_provenance=r"\N")
+
+    def test_recipient_citations_must_cover_the_exact_selected_postings(self):
+        # Exercise the reader after native verification using a framing input.
+        # The signed-bundle check is exercised separately with the native CLI.
+        def blob(data):
+            return pack("<I", len(data)) + data
+
+        book, branch, checkpoint = b"b" * 16, b"\0" * 16, b"c" * 32
+        commit = b"d" * 32
+        envelopes = b"".join(blob(pack("<B32sQI32sH", 1, book + branch, seq, 0, b"e" * 32, cls))
+                             for seq, cls in ((10, 2), (12, 1), (13, 1), (14, 1)))
+        coordinate = book + branch + pack("<QQ", 15, 4)
+        prefix = blob(b"fa:acc-prefix-proof:v1") + coordinate + b"r" * 32 + pack("<I", 4) + envelopes
+        bundle = (blob(b"fa:bundle:v1") + pack("<HH", 1, 0) + coordinate + checkpoint
+                  + pack("<BBQQ", 1, 1, 0, 4) + blob(b"checkpoint framing") + blob(prefix))
+
+        def commitment_at(leaf):
+            return {"check": "public_commitment", "result": "pass",
+                    "detail": {"subject": f"document {commit.hex()} of leaf {leaf} (not included)"}}
+
+        report = {"checks": [
+            {"check": "bundle", "result": "pass", "detail": {
+                "scope": "prefix", "completeness": "seq_range_complete", "format": "1.0",
+                "book_id": book.hex(), "branch_id": branch.hex(), "checkpoint_oid": checkpoint.hex(),
+                "through_seq": 15, "leaf_count": 4}},
+            {"check": "closure", "result": "pass", "detail": {"subject": "leaf 1"}},
+            {"check": "closure", "result": "pass", "detail": {"subject": "leaf 2"}},
+            commitment_at(1), commitment_at(3),
+        ]}
+        with self.assertRaisesRegex(replay.ledger.ReplayError, "cited by 1 of 2"):
+            replay.verify_original_pdf_citations(bundle, report, {12, 13}, commit)
+        report["checks"].append(commitment_at(2))
+        self.assertEqual(replay.verify_original_pdf_citations(bundle, report, {12, 13}, commit),
+                         {"document_commit": commit.hex(), "entries_citing_original_pdf": 2})
 
     def test_export_comparator_refuses_changed_party_tags_with_all_money_unchanged(self):
         for format_name in ("csv-gl", "ads"):

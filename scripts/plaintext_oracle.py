@@ -195,8 +195,8 @@ def metadata_hex(value: str) -> str:
         raise OracleError("hex metadata is not valid UTF-8") from error
 
 
-def read_reference(text: str) -> Reference:
-    """Read only the native CSV wire and derive integer controls independently."""
+def read_native_csv(text: str) -> tuple[dict[str, str], dict[str, str], dict[str, str], list[dict[str, str]]]:
+    """Parse the native CSV-GL coordinate, chart metadata and posting records."""
     stream = io.StringIO(text, newline="")
     escaped = False
     coordinate = None
@@ -255,6 +255,12 @@ def read_reference(text: str) -> Reference:
     require(coordinate is not None and bool(accounts), "native CSV lacks coordinate or chart")
     columns = CSV_COLUMNS + (("dimension_set_v1",) if "dimension_encoding" in coordinate else ())
     records = rows(header + "\n" + stream.read(), columns, "native CSV")
+    return coordinate, accounts, normal_sides, records
+
+
+def read_reference(text: str) -> Reference:
+    """Read only the native CSV wire and derive integer controls independently."""
+    coordinate, accounts, normal_sides, records = read_native_csv(text)
     base, _, scale = coordinate["base"].rpartition("@")
     reference = Reference(coordinate, accounts, {base: int(scale)}, normal_sides)
     seen_entries: dict[str, tuple[str, str, str]] = {}

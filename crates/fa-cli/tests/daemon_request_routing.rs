@@ -5,6 +5,7 @@
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ use fa_journal::exit;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-fn socket_peer() -> (PathBuf, thread::JoinHandle<Request>) {
+fn fixture_dir() -> PathBuf {
     // The real socket must fit sockaddr_un.sun_path even when the harness
     // supplies an arbitrarily long TMPDIR (as RCH clean snapshots do).
     let dir = Path::new("/tmp").join(format!(
@@ -27,12 +28,16 @@ fn socket_peer() -> (PathBuf, thread::JoinHandle<Request>) {
         NEXT.fetch_add(1, Ordering::Relaxed),
     ));
     std::fs::create_dir(&dir).unwrap();
+    dir.canonicalize().unwrap()
+}
+
+fn socket_peer(dir: &Path) -> thread::JoinHandle<Request> {
     let daemon = verbs::registry().unwrap().daemon.clone();
     let socket = dir.join(&daemon.socket);
     assert!(socket.as_os_str().len() < 104, "{}", socket.display());
     let listener = UnixListener::bind(socket).unwrap();
     listener.set_nonblocking(true).unwrap();
-    let peer = thread::spawn(move || {
+    thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut stream = loop {
             match listener.accept() {
@@ -73,12 +78,12 @@ fn socket_peer() -> (PathBuf, thread::JoinHandle<Request>) {
             .unwrap();
         stream.flush().unwrap();
         request
-    });
-    (dir, peer)
+    })
 }
 
 fn roundtrip(words: &[&str], files: Files) -> (PathBuf, Request) {
-    let (dir, peer) = socket_peer();
+    let dir = fixture_dir();
+    let peer = socket_peer(&dir);
     // Put transport flags before the user's possible terminator.
     let mut argv = vec!["--via=fad".into(), format!("--book={}", dir.display())];
     argv.extend(words.iter().map(|word| (*word).to_string()));
@@ -93,6 +98,93 @@ fn roundtrip(words: &[&str], files: Files) -> (PathBuf, Request) {
     assert_eq!(parsed.flag_all("--book"), vec![dir.to_str().unwrap()]);
     assert!(parsed.flag_all("--via").is_empty());
     (dir, request)
+}
+
+#[test]
+fn issued_token_uses_the_callers_short_book_for_the_socket() {
+    let dir = fixture_dir();
+    let caller = dir.join("deep-public-ledger-execution-".repeat(5));
+    std::fs::create_dir(&caller).unwrap();
+    let book = caller.join("book");
+    assert!(book.join("fad.sock").as_os_str().as_encoded_bytes().len() > 108);
+    let invoke = |words: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_fa"))
+            .args(words)
+            .current_dir(&caller)
+            .env_remove("FA_TOKEN")
+            .output()
+            .expect("run fa in its own working directory")
+    };
+    for words in [
+        &[
+            "book",
+            "create",
+            "--book",
+            "book",
+            "--name",
+            "Deep ledger",
+            "--json",
+        ][..],
+        &[
+            "capability",
+            "issue",
+            "--book",
+            "book",
+            "--holder",
+            "deep-reader",
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+            "--out",
+            "reader.token",
+            "--json",
+        ],
+    ] {
+        let output = invoke(words);
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    // The test peer has no process-wide chdir. Bind its listener through a
+    // short spelling of the exact directory the child calls "book".
+    let short = dir.join("b");
+    std::os::unix::fs::symlink(&book, &short).unwrap();
+    let peer = socket_peer(&short);
+    let output = invoke(&[
+        "--book",
+        "book",
+        "--via",
+        "fad",
+        "--token",
+        "reader.token",
+        "book",
+        "info",
+        "--json",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(i32::from(exit::CONFLICT)),
+        "{output:?}"
+    );
+    assert_eq!(output.stdout, b"unchanged daemon output\n");
+    assert_eq!(output.stderr, b"unchanged diagnostic\n");
+    let request = peer.join().unwrap();
+    assert_eq!(request.op, Op::Run);
+    assert_eq!(request.cwd.as_deref(), caller.to_str());
+    assert_eq!(
+        request.token,
+        Some(std::fs::read(caller.join("reader.token")).unwrap())
+    );
+    let reg = verbs::registry().unwrap();
+    let parsed = args::parse(&request.argv, &reg.value_flags(), &reg.switches()).unwrap();
+    assert_eq!(parsed.positional, vec!["book", "info"]);
+    for flag in ["--book", "--token", "--via"] {
+        assert!(parsed.flag(flag).is_none(), "forwarded {flag}");
+    }
 }
 
 #[test]

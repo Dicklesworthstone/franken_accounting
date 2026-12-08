@@ -62,6 +62,10 @@ The verification helper requires the completed replay's actual `PASS` report,
 checksummed recovery pins and original book identity, the original pinned
 source manifest, matching driver and normalizer bytes, and the exact same
 executable hashes. It checks these inputs again before declaring success.
+For a completed replay produced by an earlier revision, pass
+`--replay-source-dir` with the original `public_ledger.py` and
+`public_ledger_source.py` files. The verifier hashes these files against the
+recovery pins and uses the current helper to validate the report.
 
 For canonical replays, the helper inherits bound or unbound mode from the
 original recovery contract. An explicit `--source-bound` or `--unbound` must
@@ -109,6 +113,32 @@ These commands are reproducible selections, not a claim that every dimension
 has completed a native run. This agency has no published project
 values. The original source's fund/class balances remain separately visible;
 the monthly grouping does not invent balancing entries or discard rows.
+
+## Verify as a recipient
+
+The `verify` subcommand checks an existing public bundle, checkpoint and
+receipt using the standalone verifier. Supply the trusted checkpoint key,
+certificate digest and recorded sequence independently of the delivered
+files. Supply the full pinned OMES distribution or the complete pinned
+agency CSV. The command uses `fa-verify doc-commit` on the exact agency
+bytes and checks that every bound migration Entry has a `Source` citation
+to that commitment at the report's recorded sequence. It rebuilds the
+normalized CSVs from the selected original rows and compares each file's native
+document commitment, monetary row count and Entry count with the authenticated
+migration witnesses. The JSON reports the matching balance boundary and each
+import. Supply `--balance-boundary fund-class` or `--balance-boundary agency-period`
+to require a particular boundary. The command also compares exact net and gross
+cells for the selected agency, fiscal period and dimension code.
+
+Add `--check-postings` and put `b3sum` on `PATH` to compare every authenticated
+migration leg in the report's journal prefix with the regenerated agency CSV.
+The check matches each ordered group to its signed import and checks the fiscal
+period, modeled dates, account, debit or credit side, exact USD cents, and
+department, project, product and fund identities. The receipt counts the
+matched entries, legs and tagged legs under `normalization.source_postings`.
+This check uses the same three public proof files. OMES publishes monthly
+aggregates, so the comparison covers the reconstructed activity groups.
+[Run the shipped university example](../examples/public_ledger/university_source_bound/README.md#compare-with-the-original-source).
 
 ## What the verifier checks
 

@@ -20,13 +20,13 @@ import argparse
 from collections.abc import Callable
 from datetime import datetime, timezone
 import hashlib
-import importlib
 import json
 from pathlib import Path, PurePosixPath
 import re
 import shutil
 import sys
 import time
+from types import ModuleType
 
 
 PROFILE = "fa-blmis-magnify-exact-retry-continuation-v1"
@@ -35,8 +35,8 @@ BINARY_PINS = {
     "fa": "8a4e8ccaabd72a3a4644c73459e7fc98ece73c3fb419c4a7a51ce4317e72be2f",
     "fa_verify": "b1f3b63ffb92058075ef158ff9c14f05454e018c6914fb8d51ee5cd3e16c6f05",
 }
-# This recovery profile deliberately refuses later adapters or interpretations.
-# A new profile needs its own review; changing these is not a resume workaround.
+# Load in dependency order so the frozen modules resolve each other by name.
+# A new recovery profile needs its own review and pins.
 MODULE_PINS = {
     "blmis_source.py": "9e3b6ae3882cf88cff90e826907f4f0f5446646ceff46c65544cfedd5ba60df2",
     "blmis_magnify.py": "876362a7872e5f447c5eef10d3310fb6ec3004f8ce8a78053dcd3064ac2382d5",
@@ -78,21 +78,32 @@ def write_json(path: Path, value: object) -> None:
         stream.write("\n")
 
 
-def dependencies(binary: Path, verifier: Path) -> tuple[object, dict]:
-    directory = Path(__file__).resolve().parent
+def dependency_pins(directory: Path, binary: Path, verifier: Path) -> dict:
     modules = {name: pinned(directory / name, expected) for name, expected in MODULE_PINS.items()}
     executables = {name: pinned(path, BINARY_PINS[name])
                    for name, path in (("fa", binary), ("fa_verify", verifier))}
-    # Hash the source before importing it. Run this command in a fresh Python
-    # process; the command's own before/after identity is retained as well.
-    workload = importlib.import_module("blmis_magnify_replay")
-    for name, before in modules.items():
-        loaded = sys.modules[name.removesuffix(".py")]
-        require(Path(loaded.__file__).resolve() == directory / name,
-                f"another module was imported for {name}")
-        require(fingerprint(directory / name) == before, f"module changed while loading: {name}")
-    return workload, {"modules": modules, "binaries": executables,
-                      "continuation": fingerprint(Path(__file__).resolve())}
+    return {"module_directory": str(directory), "modules": modules, "binaries": executables,
+            "continuation": fingerprint(Path(__file__).resolve())}
+
+
+def load_pinned_workload(directory: Path) -> ModuleType:
+    sources = {}
+    for filename, expected in MODULE_PINS.items():
+        path = directory / filename
+        require(path.is_file() and not path.is_symlink(), f"not a regular retained file: {path}")
+        contents = path.read_bytes()
+        require(hashlib.sha256(contents).hexdigest() == expected, f"retained bytes changed: {path}")
+        name = path.stem
+        require(name not in sys.modules, f"run recovery in a fresh Python process: {name} is already loaded")
+        sources[name] = (path, contents)
+    # Bind execution to the exact bytes checked above. The archive never joins
+    # sys.path, so its unrelated files and bytecode caches cannot resolve imports.
+    for name, (path, contents) in sources.items():
+        module = ModuleType(name)
+        module.__file__ = str(path)
+        sys.modules[name] = module
+        exec(compile(contents, str(path), "exec", dont_inherit=True), vars(module))
+    return sys.modules["blmis_magnify_replay"]
 
 
 def file_inventory(directory: Path) -> dict[str, dict]:
@@ -365,7 +376,11 @@ def prepare(args: argparse.Namespace, *, on_created: Callable[[], None] | None =
     require(not output.exists() and not args.out.is_symlink()
             and not output.is_relative_to(prior) and not output.is_relative_to(copied),
             "continuation output must be new and outside both preserved runs")
-    workload, pins = dependencies(args.fa.resolve(strict=True), args.fa_verify.resolve(strict=True))
+    directory = args.replay_source_dir.resolve(strict=True)
+    pins = dependency_pins(directory, args.fa.resolve(strict=True), args.fa_verify.resolve(strict=True))
+    workload = load_pinned_workload(directory)
+    for name, before in pins["modules"].items():
+        require(fingerprint(directory / name) == before, f"module changed while loading: {name}")
     files, copy_record = copy_guard(prior, copied, args.inventory.resolve(strict=True), args.inventory_sha256)
     records, tail, log_identity = transcript(prior / "commands.jsonl", args.transcript_sha256)
     pinned(Path(records[0]["command"][0]), BINARY_PINS["fa"])
@@ -525,6 +540,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--fa", type=Path, required=True)
     parser.add_argument("--fa-verify", type=Path, required=True)
+    parser.add_argument("--replay-source-dir", type=Path, default=Path(__file__).resolve().parent,
+                        help="directory containing the eight pinned historical Python source files")
     args = parser.parse_args(argv)
     invocation = list(sys.orig_argv) if argv is None else [sys.executable, str(Path(__file__).resolve()), *argv]
     started, utc = time.monotonic(), datetime.now(timezone.utc).isoformat()
@@ -557,7 +574,8 @@ def main(argv: list[str] | None = None) -> int:
                            "source_party_identity_census", "complete_original_pdf_cold_readback",
                            "no_publication_during_native_preflight"]})
             finished = complete(native, workload, state, rows, observations, manifest, controls)
-            _, after = dependencies(args.fa.resolve(strict=True), args.fa_verify.resolve(strict=True))
+            after = dependency_pins(args.replay_source_dir.resolve(strict=True),
+                                    args.fa.resolve(strict=True), args.fa_verify.resolve(strict=True))
             require(after == before, "source helper or executable changed during continuation")
             require(file_inventory(Path(state["prior"])) == state["original_files"],
                     "original interrupted run changed during continuation")

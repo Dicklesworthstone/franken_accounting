@@ -31,6 +31,8 @@ tools:
       - darwin/arm64
       - darwin/amd64
       - windows/amd64
+    required_checks:
+      - python3 -B scripts/release_work_graph.py HEAD
     checks:
       - bash scripts/doctrine_check.sh
       - bash scripts/check_reproducible_verify.sh

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 import csv
 import io
 import json
@@ -101,18 +102,27 @@ def check_prepared(package: dict, prepared: Path, expected: dict) -> None:
 
 
 def check_export(path: Path, prepared: Path, expected: dict) -> dict:
+    return check_export_rows(live.export_rows(path), legacy_rows(prepared), expected)
+
+
+def check_export_rows(exported: Iterable[dict], originals: Iterable[dict], expected: dict, *,
+                      recorded_entries: dict[str, tuple[str, int]] | None = None) -> dict:
     """Require exact source lineage, dates, text and signed amounts for every leg."""
     source_legs, actual_legs = Counter(), Counter()
     ordinals, native_entries = Counter(), {}
-    for row in legacy_rows(prepared):
+    for row in originals:
         identity = expected["source_system"] + ":" + row["entry_id"]
         ordinals[identity] += 1
         source_legs[(identity, ordinals[identity], row["effective_date"], row["account_code"],
                      row["side"], ledger.source.amount_cents(row["amount"]), row["description"], row["memo"])] += 1
-    for row in live.export_rows(path):
+    for row in exported:
         live.require(row["currency"] == "USD" and row["unit_scale"] == "2" and row["entry_class"] == "12",
                      "export changed the migration class, unit or exact scale")
         live.require(row.get("dimension_set_v1", "") == "", "export added undeclared source dimensions")
+        if recorded_entries is not None:
+            recorded = recorded_entries.get(row["migrated_from"])
+            live.require(recorded is not None and (row["entry_id"], row["recorded_seq"]) == (recorded[0], str(recorded[1])),
+                         "House CSV journal Entry VID or recorded sequence differs from the signed report")
         actual_legs[(row["migrated_from"], int(row["line_no"]), row["effective_date"], row["account_code"],
                      row["side"], ledger.source.amount_cents(row["amount"]), row["description"], row["memo"])] += 1
         prior = native_entries.setdefault(row["entry_id"], row["migrated_from"])

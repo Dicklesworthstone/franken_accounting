@@ -367,24 +367,17 @@ def run_native(binary: Path, verifier: Path, output: Path, pdf: Path | None, *,
                        and document["doc_commit"] == intake["doc_commit"]
                        and document["recorded_at"] == intake["intake_recorded_at"],
                        "review or posting changed original document custody")
-    native.call("checkpoint", "create", "--grant", "witness")
-    native.call("verify", "accumulator")
-    csv_export = output / "gl.csv"
-    native.call("export", "csv-gl", "--as-of", rows[-1]["date"], "--out", csv_export)
-    native.call("verify", "export", "csv-gl", csv_export)
-    exported = native.call("export", "ads", "--as-of", rows[-1]["date"], "--out", output / "ads", "--with-proofs")
-    native.call("verify", "export", "ads", output / "ads")
+    selection = ledger.export_checkpointed_audit(native, output, rows[-1]["date"])
     exports = [replay.verify_source_export(path, format_name, rows, posted, parties, source_id=source.SOURCE_ID)
-               for path, format_name in ((csv_export, "csv-gl"), (output / "ads/GL_Detail.txt", "ads"))]
-    key = exported["data"]["proof"]["checkpoint_public_key"]
-    verified = native.execute([str(native.verifier), "ads", str(output / "ads"), "--key", key, "--json"])
-    ledger.require_ads_dimension_proof(verified, manifest["normalized_legs"])
+               for path, format_name in ((output / "gl.csv", "csv-gl"), (output / "ads/GL_Detail.txt", "ads"))]
+    verified = ledger.verify_checkpointed_ads(native, output / "ads", selection)
+    ledger.require_ads_recipient_proof(verified, manifest["normalized_legs"], selection=selection)
     tamper_results = {}
     for name, mutate in (("amount", ledger.tamper_ads_amount), ("party", ledger.tamper_ads_dimension)):
         directory = output / f"ads-{name}-tampered"
         shutil.copytree(output / "ads", directory)
         mutation = mutate(directory / "GL_Detail.txt")
-        refusal = native.execute([str(native.verifier), "ads", str(directory), "--key", key, "--json"], expect=8)
+        refusal = ledger.verify_checkpointed_ads(native, directory, selection, expect=8)
         tamper_results[name] = {"mutation": mutation, "refusal": refusal}
     return {"status": "PASS", "scope": source.SCOPE, "source_sha256": source.SOURCE_SHA256,
             "source_rows_sha256": source.ROWS_SHA256, "source_extraction": manifest["source_extraction"],
@@ -397,14 +390,15 @@ def run_native(binary: Path, verifier: Path, output: Path, pdf: Path | None, *,
             "record_silent_analytics": record_silent_analytics,
             "document_custody": native.document_custody, "original_document_readback": original_readback,
             "verified_register_periods": periods,
-            "export_source_oracles": exports, "independent_verification": verified, "tamper_refusals": tamper_results,
+            "export_source_oracles": exports, "ads_recipient_selection": selection,
+            "independent_verification": verified, "tamper_refusals": tamper_results,
             "commands": native.commands,
             "binaries": {"fa_sha256": ledger.sha256(native.binary), "fa_verify_sha256": ledger.sha256(native.verifier)},
             "driver_sha256": ledger.sha256(Path(__file__)),
             "result_scope": "PASS means exact agreement with independently folded published movements, with every printed discrepancy retained. It does not assert that printed source balances are exact.",
             "principal_scope": "Analysis of the trustee's published principal inputs and explicit withholding-refund exclusion; no dated refund reconstruction or legal net-equity conclusion. All 58 transfer credits remain source oracle inputs.",
             "review_scope": ledger.REVIEW_SCOPE,
-            "trust_scope": "Caller-trusted key of a fresh local analysis book; no court or trustee signing-key claim",
+            "trust_scope": "Caller-selected checkpoint and cutoff of a fresh local analysis book",
             "checks": ["complete_original_pdf_extracted_and_intaken_this_run", "complete_28_9_mb_original_cold_readback",
                        "all_2364_source_observations_and_six_accounts",
                        "independent_decimal_raw_literal_fold", "all_717_tax_stars_have_scoped_footnote_premises",
@@ -416,6 +410,7 @@ def run_native(binary: Path, verifier: Path, output: Path, pdf: Path | None, *,
                        "native_transfer_event_34_dollar_gap_retained", "all_posting_month_registers",
                        "native_projections", "unchanged_complete_original_document_custody", "signed_accumulator_checkpoint",
                        "every_exported_leg_text_and_party_dimension_vs_source", "independent_ads_proofs",
+                       "recipient_selected_checkpoint_and_cutoff",
                        "one_cent_tamper_rejected", "party_only_tamper_rejected"]}
 
 

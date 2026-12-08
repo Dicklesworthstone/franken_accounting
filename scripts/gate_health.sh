@@ -34,7 +34,7 @@ if [ "$git_env_rc" -ne 0 ]; then
 fi
 while IFS= read -r git_variable; do
   [ -z "$git_variable" ] || unset "$git_variable"
-done <<<"$git_local_env"
+done < <(printf '%s\n' "$git_local_env")
 # shellcheck source=lib/gate_verdict.sh
 source "$ROOT/scripts/lib/gate_verdict.sh"
 if [ -r "$ROOT/scripts/gate_workers.conf" ]; then
@@ -100,26 +100,16 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "$PRINT_JANITOR_PLAN" -eq 1 ]; then
-  cat <<EOF
-GATE_DISK_BUDGET_POLICY
-canonical_gate_worktree=${FA_GATE_WORKTREE:-/data/projects/franken_accounting-gate}
-watch_worktree=${FA_WATCH_WORKTREE:-/data/projects/franken_accounting-watch}
-designated_workers=${WORKERS_CSV}
-min_free_gb=${MIN_FREE_GB}
-min_free_pct=${MIN_FREE_PCT}
-pool_retention_policy=retain canonical gate and watch pools; sweep ad-hoc .rch-target-* pools older than 7 days via cargo clean --offline when disk_free_gb < ${MIN_FREE_GB}
-EOF
+  printf '%s\n' GATE_DISK_BUDGET_POLICY \
+    "canonical_gate_worktree=${FA_GATE_WORKTREE:-/data/projects/franken_accounting-gate}" \
+    "watch_worktree=${FA_WATCH_WORKTREE:-/data/projects/franken_accounting-watch}" \
+    "designated_workers=$WORKERS_CSV" \
+    "min_free_gb=$MIN_FREE_GB" \
+    "min_free_pct=$MIN_FREE_PCT" \
+    "pool_retention_policy=retain canonical gate and watch pools; sweep ad-hoc .rch-target-* pools older than 7 days via cargo clean --offline when disk_free_gb < $MIN_FREE_GB"
 fi
 
 gate_init "gate-health"
-
-TMP_STATUS=""
-cleanup() {
-  if [ -n "$TMP_STATUS" ] && [ -f "$TMP_STATUS" ]; then
-    rm -f "$TMP_STATUS"
-  fi
-}
-trap cleanup EXIT
 
 if [ -n "$STATUS_JSON_FILE" ]; then
   if [ ! -r "$STATUS_JSON_FILE" ]; then
@@ -127,24 +117,15 @@ if [ -n "$STATUS_JSON_FILE" ]; then
     gate_verdict
     exit $?
   fi
-else
-  if ! command -v rch >/dev/null 2>&1; then
-    gate_unrun "rch-status" "rch binary not found in PATH"
-    gate_verdict
-    exit $?
-  fi
-  TMP_STATUS="$(mktemp "${TMPDIR:-/tmp}/fa-gate-health-status.XXXXXX")"
-  rch status --json >"$TMP_STATUS"
-  rc=$?
-  if [ "$rc" -ne 0 ] || [ ! -s "$TMP_STATUS" ]; then
-    gate_unrun "rch-status" "rch status --json failed (rc=$rc)"
-    gate_verdict
-    exit $?
-  fi
-  STATUS_JSON_FILE="$TMP_STATUS"
+elif ! command -v rch >/dev/null 2>&1; then
+  gate_unrun "rch-status" "rch binary not found in PATH"
+  gate_verdict
+  exit $?
 fi
 
-EVAL_OUT="$(python3 - "$STATUS_JSON_FILE" "$REPO_PATH" "$WORKERS_CSV" "$MIN_FREE_GB" "$MIN_FREE_PCT" "$MIN_ADMISSIBLE_SLOTS" <<'PY'
+# Pass the fixed program as an argument and keep telemetry in the evaluator.
+EVAL_OUT="$(python3 -B -c '
+import io
 import json
 from datetime import datetime
 import math
@@ -191,16 +172,38 @@ def git_out(args):
     p = subprocess.run(["git", "-C", repo_path] + args, capture_output=True, text=True)
     return p.stdout.strip() if p.returncode == 0 else ""
 
+def note_bodies(ref):
+    rows = [line.split() for line in git_out(["notes", f"--ref={ref}", "list"]).splitlines()]
+    notes = [row for row in rows if len(row) == 2]
+    if not notes:
+        return
+    # Read all listed note blobs in one Git process. Spawning a notes-show
+    # process for every historical receipt makes telemetry scale with process starts.
+    requested = "".join(f"{blob}\n" for blob, _ in notes).encode("ascii")
+    batch = subprocess.run(["git", "-C", repo_path, "cat-file", "--batch"],
+                           input=requested, stdout=subprocess.PIPE, check=True)
+    response = io.BytesIO(batch.stdout)
+    for blob, commit in notes:
+        header = response.readline().split()
+        expected = blob.encode("ascii")
+        if header == [expected, b"missing"]:
+            continue
+        if len(header) != 3 or header[0] != expected:
+            raise ValueError(f"invalid Git note batch header for {blob}")
+        size = int(header[2])
+        if size < 0:
+            raise ValueError(f"invalid Git note size for {blob}")
+        content = response.read(size)
+        if len(content) != size or response.read(1) != b"\n":
+            raise ValueError(f"incomplete Git note batch result for {blob}")
+        if header[1] == b"blob":
+            yield commit, content.decode("utf-8").strip()
+
 def latest_pass_note(ref, time_field):
     # Git lists notes by object ID, not execution time. These are recorded
     # metadata summaries, not independent verification of their proof bundles.
     latest = None
-    for row in git_out(["notes", f"--ref={ref}", "list"]).splitlines():
-        parts = row.split()
-        if len(parts) != 2:
-            continue
-        commit = parts[1]
-        body = git_out(["notes", f"--ref={ref}", "show", commit])
+    for commit, body in note_bodies(ref):
         fields = dict(line.split("=", 1) for line in body.splitlines() if "=" in line)
         if fields.get("verdict", "").lower() != "pass":
             continue
@@ -241,10 +244,23 @@ def duration_text(value):
 def invalid_json_constant(value):
     raise ValueError(f"nonfinite JSON number {value}")
 
+if not status_file:
+    try:
+        status = subprocess.run(["rch", "status", "--json"], stdout=subprocess.PIPE)
+    except OSError as exc:
+        print(f"UNRUN\trch-status\tcould not run rch status --json: {exc}")
+        sys.exit(0)
+    if status.returncode != 0 or not status.stdout:
+        print(f"UNRUN\trch-status\trch status --json failed (rc={status.returncode})")
+        sys.exit(0)
+
 try:
-    with open(status_file, "r", encoding="utf-8") as stream:
-        raw = json.load(stream, parse_constant=invalid_json_constant)
-except Exception as exc:
+    if status_file:
+        with open(status_file, "r", encoding="utf-8") as stream:
+            raw = json.load(stream, parse_constant=invalid_json_constant)
+    else:
+        raw = json.loads(status.stdout.decode("utf-8"), parse_constant=invalid_json_constant)
+except (OSError, UnicodeError, ValueError) as exc:
     print(f"UNRUN\trch-status\tinvalid status JSON: {exc}")
     sys.exit(0)
 
@@ -353,9 +369,10 @@ for wid in designated:
     })
 
 if estimated_slots < min_slots:
+    designated_names = ",".join(designated)
     print(
         f"FAIL\tgate-capacity\testimated_admissible_slots={estimated_slots} below min_admissible_slots={min_slots} "
-        f"across designated workers ({','.join(designated)})"
+        f"across designated workers ({designated_names})"
     )
 else:
     print(
@@ -382,13 +399,12 @@ summary = {
     "workers": summary_workers,
 }
 print("LOG\tGATE_HEALTH_SUMMARY=" + json.dumps(summary, separators=(",", ":"), sort_keys=True, allow_nan=False))
-PY
-)"
+' "$STATUS_JSON_FILE" "$REPO_PATH" "$WORKERS_CSV" "$MIN_FREE_GB" "$MIN_FREE_PCT" "$MIN_ADMISSIBLE_SLOTS")"
 eval_rc=$?
 if [ "$eval_rc" -ne 0 ]; then
   while IFS= read -r diagnostic; do
     printf 'GATE_HEALTH_EVALUATOR_DIAGNOSTIC %s\n' "$diagnostic"
-  done <<<"$EVAL_OUT"
+  done < <(printf '%s\n' "$EVAL_OUT")
   gate_unrun "health-evaluator" "metadata evaluation failed (rc=$eval_rc); partial output is not a verdict"
   gate_verdict
   exit $?
@@ -410,6 +426,6 @@ while IFS=$'\t' read -r kind step detail; do
       gate_unrun "$step" "$detail"
       ;;
   esac
-done <<<"$EVAL_OUT"
+done < <(printf '%s\n' "$EVAL_OUT")
 
 gate_verdict

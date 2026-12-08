@@ -21,6 +21,7 @@
 //! byte-identical across the two hosts by construction.
 
 use core::cell::RefCell;
+use std::borrow::Cow;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -3218,12 +3219,13 @@ enum HostPath {
     /// An input file of `fa document import run`.
     ImportRun,
     /// An input file: a positional chart, account, party, instrument, entity,
-    /// statement, document, certificate, rule or export (a file, or an ADS
-    /// package directory), a saved-certificate source flag
+    /// statement, document, certificate, rule or export, a saved-certificate source flag
     /// (`--before-certificate`, `--after-certificate`, `--from-diff`,
     /// `--from-source`, `--aging-certificate`, `--control-certificate`), or a
     /// rule's golden corpus (`--golden`, a file or directory).
     Input,
+    /// One of the fixed files read by `verify export ads`.
+    AdsMember,
 }
 
 /// Every host path a command line names, in argument order within each kind.
@@ -3232,14 +3234,17 @@ enum HostPath {
 /// confined on one route and read unconfined on the other. Stdin (`-`), a
 /// review given as inline hex and a retained `C:<oid>` are not paths and are
 /// left out; an output flag is listed whatever its value.
-fn host_path_arguments<'a>(verb: &str, args: &'a Args) -> Vec<(&'static str, &'a str, HostPath)> {
+fn host_path_arguments<'a>(
+    verb: &str,
+    args: &'a Args,
+) -> Vec<(&'static str, Cow<'a, str>, HostPath)> {
     let mut paths = Vec::new();
     if verb == "close"
         && let Some(value) = args.flag("--tasks")
         && value != "-"
         && !value.trim_start().starts_with('[')
     {
-        paths.push(("--tasks", value, HostPath::Content));
+        paths.push(("--tasks", value.into(), HostPath::Content));
     }
     for flag in [
         "--plan-out",
@@ -3254,7 +3259,7 @@ fn host_path_arguments<'a>(verb: &str, args: &'a Args) -> Vec<(&'static str, &'a
         "--applications-csv-out",
     ] {
         if let Some(value) = args.flag(flag) {
-            paths.push((flag, value, HostPath::Output));
+            paths.push((flag, value.into(), HostPath::Output));
         }
     }
     for flag in [
@@ -3271,7 +3276,7 @@ fn host_path_arguments<'a>(verb: &str, args: &'a Args) -> Vec<(&'static str, &'a
     ] {
         for value in args.flag_all(flag) {
             if value != "-" {
-                paths.push((flag, value, HostPath::Content));
+                paths.push((flag, value.into(), HostPath::Content));
             }
         }
     }
@@ -3288,7 +3293,7 @@ fn host_path_arguments<'a>(verb: &str, args: &'a Args) -> Vec<(&'static str, &'a
             let digits = value.strip_prefix("C:").unwrap_or(value);
             let retained = digits.len() == 64 && digits.bytes().all(|b| b.is_ascii_hexdigit());
             if value != "-" && !retained {
-                paths.push((flag, value, HostPath::Input));
+                paths.push((flag, value.into(), HostPath::Input));
             }
         }
     }
@@ -3297,13 +3302,14 @@ fn host_path_arguments<'a>(verb: &str, args: &'a Args) -> Vec<(&'static str, &'a
             && value.len() % 2 == 0
             && value.bytes().all(|b| b.is_ascii_hexdigit());
         if value != "-" && !is_hex {
-            paths.push(("--review", value, HostPath::Review));
+            paths.push(("--review", value.into(), HostPath::Review));
         }
     }
     let sub = args.positional.get(1).map(String::as_str);
+    let detail = args.positional.get(2).map(String::as_str);
     // Flags that read a host file only under one verb (elsewhere the same
     // spelling names something else, e.g. `capability issue --template`).
-    let scoped: &[&'static str] = match (verb, sub, args.positional.get(2).map(String::as_str)) {
+    let scoped: &[&'static str] = match (verb, sub, detail) {
         ("subledger", Some("detail"), _) => &["--input"],
         ("schedule", Some("recurring"), Some("create")) => &["--template"],
         ("case", Some("rehearse"), _) => &["--certificate"],
@@ -3313,7 +3319,7 @@ fn host_path_arguments<'a>(verb: &str, args: &'a Args) -> Vec<(&'static str, &'a
     for &flag in scoped {
         for value in args.flag_all(flag) {
             if value != "-" {
-                paths.push((flag, value, HostPath::Input));
+                paths.push((flag, value.into(), HostPath::Input));
             }
         }
     }
@@ -3324,15 +3330,12 @@ fn host_path_arguments<'a>(verb: &str, args: &'a Args) -> Vec<(&'static str, &'a
         && let Some(value) = args.flag("--periods")
         && value != "-"
     {
-        paths.push(("--periods", value, HostPath::Content));
+        paths.push(("--periods", value.into(), HostPath::Content));
     }
-    if verb == "document"
-        && sub == Some("import")
-        && args.positional.get(2).map(String::as_str) == Some("run")
-    {
+    if (verb, sub, detail) == ("document", Some("import"), Some("run")) {
         for p in args.positional.iter().skip(3) {
             if p != "-" {
-                paths.push(("file", p.as_str(), HostPath::ImportRun));
+                paths.push(("file", p.as_str().into(), HostPath::ImportRun));
             }
         }
     }
@@ -3349,7 +3352,6 @@ fn host_path_arguments<'a>(verb: &str, args: &'a Args) -> Vec<(&'static str, &'a
             args.positional.get(2)
         }
         ("replay", _) => args.positional.get(1),
-        // The exported file, or the ADS package directory.
         ("verify", Some("export")) => args.positional.get(3),
         _ => None,
     };
@@ -3359,7 +3361,17 @@ fn host_path_arguments<'a>(verb: &str, args: &'a Args) -> Vec<(&'static str, &'a
             && digits.len() == 64
             && digits.bytes().all(|byte| byte.is_ascii_hexdigit());
         if input != "-" && !retained {
-            paths.push(("file", input.as_str(), HostPath::Input));
+            if (verb, sub, detail) == ("verify", Some("export"), Some("ads")) {
+                for name in crate::export::ADS_FILES {
+                    paths.push((
+                        "ADS package file",
+                        format!("{input}/{name}").into(),
+                        HostPath::AdsMember,
+                    ));
+                }
+            } else {
+                paths.push(("file", input.as_str().into(), HostPath::Input));
+            }
         }
     }
     paths
@@ -3407,8 +3419,9 @@ fn admit_bound_files(ctx: &Ctx<'_>, verb: &Verb, args: &Args) -> Result<(), Fail
             HostPath::Input => {
                 "forward the complete input on stdin with -; report replay also accepts a retained C:<oid>. MCP uses inline chart, text, or certificate properties (fa-yha)"
             }
+            HostPath::AdsMember => "place the ADS package under a configured --files root (fa-yha)",
         };
-        check_path(argument, value, kind == HostPath::Output, fix)?;
+        check_path(argument, &value, kind == HostPath::Output, fix)?;
     }
     Ok(())
 }
@@ -3480,8 +3493,9 @@ fn admit_daemon_files(ctx: &Ctx<'_>, verb: &Verb, args: &Args) -> Result<(), Fai
             HostPath::Input => {
                 "forward the complete input on stdin with -; report replay also accepts a retained C:<oid>"
             }
+            HostPath::AdsMember => "place the ADS package under the daemon's configured files root",
         };
-        check_path(argument, value, kind == HostPath::Output, fix)?;
+        check_path(argument, &value, kind == HostPath::Output, fix)?;
     }
     Ok(())
 }

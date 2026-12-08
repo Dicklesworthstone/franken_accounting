@@ -879,6 +879,50 @@ class ReplayRefusalTests(unittest.TestCase):
         result = replay.verify_staged_group(retried, package, "run", retry=True)
         self.assertEqual([row["recorded_at"] for row in result], [30, 31])
 
+    def test_source_attachment_requires_every_ordered_native_receipt(self):
+        staged = [{"entry_vid": digit * 32, "recorded_at": sequence}
+                  for digit, sequence in (("1", 10), ("2", 11))]
+        citations = {("a" * 64, "c" * 64, "Source"), ("b" * 64, "d" * 64, "Source")}
+        book, principal = "3" * 32, "operator"
+        events = [{
+            "event": "evidence_attached", "book": book, "authority": {"principal": principal},
+            "coordinate": {"branch": "trunk", "known_at": 12 + index},
+            "data": {"entry": target["entry_vid"], "entry_digest": "6" * 64, "body_digest": "7" * 64,
+                     "supplement_vid": str(8 + index) * 32, "recorded_at": 12 + index,
+                     "already_recorded": False, "documents": [
+                         {"document_oid": oid, "doc_commit": commit, "role": role}
+                         for oid, commit, role in sorted(citations)
+                     ]},
+        } for index, target in enumerate(staged)]
+
+        def verify(values, *, recovering=False):
+            replay.verify_source_attachment_group(values, staged, citations, book_id=book,
+                                                  principal=principal, recovering=recovering)
+
+        verify(events)
+        changes = {
+            "missing": lambda values: values.pop(),
+            "reordered": lambda values: values.reverse(),
+            "wrong book": lambda values: values[0].update(book="4" * 32),
+            "wrong principal": lambda values: values[0]["authority"].update(principal="someone-else"),
+            "reused supplement": lambda values: values[1]["data"].update(supplement_vid="8" * 32),
+            "sequence before staged Entry": lambda values: values[1]["data"].update(recorded_at=10),
+            "future publication": lambda values: values[1]["data"].update(recorded_at=14),
+            "wrong original bytes": lambda values: values[0]["data"]["documents"][0].update(doc_commit="e" * 64),
+            "wrong citation role": lambda values: values[0]["data"]["documents"][0].update(role="Support"),
+        }
+        for label, change in changes.items():
+            with self.subTest(label):
+                wrong = deepcopy(events)
+                change(wrong)
+                with self.assertRaises(replay.ReplayError):
+                    verify(wrong)
+        resumed = deepcopy(events)
+        resumed[0]["data"]["already_recorded"] = True
+        with self.assertRaisesRegex(replay.ReplayError, "fresh source attachment returned an existing supplement"):
+            verify(resumed)
+        verify(resumed, recovering=True)
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
@@ -1147,19 +1191,19 @@ class ReplayRefusalTests(unittest.TestCase):
         raw = '{"event":"trial_balance","data":{}}\n{"event":"report_certificate","data":{}}\n'
         result = replay.subprocess.CompletedProcess(["fa"], 0, stdout=raw, stderr="")
         with mock.patch.object(replay.subprocess, "run", return_value=result):
-            events, observed = native.execute_events(["fa", "tb", "--certify"])
+            events, observed = native.execute_events(native.command("tb", "--certify"))
             self.assertEqual(observed, raw)
             self.assertEqual([event["event"] for event in events], ["trial_balance", "report_certificate"])
             with self.assertRaisesRegex(replay.ReplayError, "one robot envelope"):
-                native.execute(["fa", "book", "info"])
+                native.execute(native.command("book", "info"))
         result = replay.subprocess.CompletedProcess(["fa"], 8, stdout=raw, stderr="verification failed")
         with mock.patch.object(replay.subprocess, "run", return_value=result):
             with self.assertRaisesRegex(replay.ReplayError, "exited 8, expected 0"):
-                native.execute_events(["fa", "replay"])
+                native.execute_events(native.command("replay"))
         result = replay.subprocess.CompletedProcess(["fa"], 0, stdout='{"event":"trial_balance"}\nnot-json\n', stderr="")
         with mock.patch.object(replay.subprocess, "run", return_value=result):
             with self.assertRaisesRegex(replay.ReplayError, "invalid native JSON"):
-                native.execute_events(["fa", "tb", "--certify"])
+                native.execute_events(native.command("tb", "--certify"))
 
     def test_money_round_trip_above_binary_float_exact_integer_range(self):
         self.assertEqual(replay.money(2**53 + 1), "90071992547409.93")
@@ -1222,6 +1266,34 @@ class ReplayRefusalTests(unittest.TestCase):
                     changed["verdict"] = "unverified"
                 with self.assertRaises(replay.ReplayError):
                     replay.require_ads_dimension_proof(changed, 131)
+
+    def test_a_valid_ads_extract_still_requires_the_recipient_checkpoint_and_cutoff(self):
+        scope = {"account_scope": None, "effective_through": "2024-06-30", "checkpoint_oid": "a" * 64}
+        selection = {**scope, "through_seq": 151, "state_oid": "b" * 64, "checkpoint_public_key": "c" * 64}
+        extract = {"check": "ads_extract", "result": "pass", "detail": {
+            "rows": 121, "dimension_rows": 121, "known_at_seq": 151,
+            "effective_through": selection["effective_through"], "account_scope": None,
+        }}
+        selected = {"check": "recipient_selection", "result": "pass", "detail": dict(scope)}
+        verified = {"tool": "fa-verify", "command": "ads", "verdict": "verified", "checks": [extract, selected]}
+        replay.require_ads_recipient_proof(verified, 121, selection=selection)
+        wrong_selection = {
+            "missing check": [],
+            "duplicate check": [selected, selected],
+            "unrun check": [{**selected, "result": "unrun"}],
+            "different checkpoint": [{**selected, "detail": {**scope, "checkpoint_oid": "b" * 64}}],
+            "different cutoff": [{**selected, "detail": {**scope, "effective_through": "2024-05-31"}}],
+            "one account": [{**selected, "detail": {**scope, "account_scope": "100000"}}],
+        }
+        for label, receipts in wrong_selection.items():
+            with self.subTest(label=label), self.assertRaisesRegex(replay.ReplayError, "recipient scope and checkpoint"):
+                replay.require_ads_recipient_proof({**verified, "checks": [extract, *receipts]}, 121,
+                                                   selection=selection)
+        for changes in ({"known_at_seq": 152}, {"effective_through": "2024-05-31"}, {"account_scope": "100000"}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(replay.ReplayError, "effective or recorded coordinate"):
+                different_extract = {**extract, "detail": {**extract["detail"], **changes}}
+                replay.require_ads_recipient_proof({**verified, "checks": [different_extract, selected]}, 121,
+                                                   selection=selection)
 
     def test_ads_dimension_tamper_preserves_money_other_tags_text_and_newlines(self):
         header = "|".join(replay.ADS_GL_COLUMNS) + "\r\n"
@@ -1618,6 +1690,74 @@ class ReplayRecoveryTests(unittest.TestCase):
                                         self.binary, self.binary, resume=True)
         self.addCleanup(resumed.close)
         self.assertTrue(resumed.resumed)
+
+    def test_executable_replaced_after_admission_refuses_before_native_preflight(self):
+        binary = self.root / "fa"
+        binary.write_bytes(b"admitted CLI")
+        recovery = replay.ReplayRecovery(self.root / "run", self.fixture, "31500",
+                                         binary, self.binary, resume=False)
+        self.addCleanup(recovery.close)
+        before = self.files(recovery.output)
+        original = binary.rename(self.root / "original-fa")
+        binary.write_bytes(b"rebuild with different bytes")
+        with mock.patch.object(replay, "preflight_recovery") as preflight:
+            with self.assertRaisesRegex(replay.ReplayError, "pinned runtime file changed"):
+                replay.run_native(binary, self.binary, recovery.output,
+                                  recovery.manifest, recovery=recovery)
+            preflight.assert_not_called()
+        self.assertEqual(self.files(recovery.output), before)
+        recovery.close()
+        resumed = replay.ReplayRecovery(recovery.output, self.fixture, "31500",
+                                        original, self.binary, resume=True)
+        self.addCleanup(resumed.close)
+        self.assertEqual(resumed.runtime["fa"].digest, recovery.runtime["fa"].digest)
+        self.assertEqual(resumed.runtime["fa"].path, original.resolve(strict=True))
+
+    def test_native_call_refuses_verifier_replacement_and_retains_observed_result(self):
+        verifier = self.root / "fa-verify"
+        verifier.write_bytes(b"admitted verifier")
+        native = replay.Native(self.binary, verifier, self.root)
+        command = [str(native.verifier), "report", "example.fab", "--json"]
+        stdout = '{"verdict":"verified"}\n'
+
+        def rebuild(*args, **kwargs):
+            verifier.rename(self.root / "original-verifier")
+            verifier.write_bytes(b"replacement verifier")
+            return replay.subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="retained diagnostic")
+
+        with mock.patch.object(replay.subprocess, "run", side_effect=rebuild) as process:
+            with self.assertRaisesRegex(replay.ReplayError, "pinned runtime file changed"):
+                native.execute(command)
+            with self.assertRaisesRegex(replay.ReplayError, "pinned runtime file changed"):
+                native.execute(command)
+            process.assert_called_once()
+        log = json.loads(native.log_path.read_text())
+        self.assertEqual(log, {"command": command, "exit": 0, "stdout": stdout,
+                               "stderr": "retained diagnostic"})
+
+    def test_runtime_change_after_native_checks_prevents_report_publication(self):
+        binary = self.root / "fa"
+        binary.write_bytes(b"admitted CLI")
+        out = self.root / "run"
+        receipt = {"status": "PASS", "agency": "31500", "source_rows": 1, "monetary_rows": 1,
+                   "account_count": 1, "migration_entries": 1, "commands": 1}
+
+        def observed(*args, recovery):
+            recovery.begin_attempt()
+            binary.rename(self.root / "original-fa")
+            return receipt
+
+        with mock.patch.object(replay, "run_native", side_effect=observed), \
+                redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(replay.main(["run", "--agency", "31500", "--source", str(self.fixture),
+                                          "--fa", str(binary), "--fa-verify", str(self.binary),
+                                          "--out", str(out)]), 1)
+        self.assertEqual(output.getvalue(), "")
+        self.assertIn("pinned runtime file became unavailable", errors.getvalue())
+        self.assertFalse((out / "report.json").exists())
+        attempt = out / "attempts/000001"
+        self.assertFalse((attempt / "report.json").exists())
+        self.assertEqual(json.loads((attempt / "failure.json").read_text())["status"], "FAIL")
 
     def test_incomplete_publication_keeps_temporary_and_never_exposes_a_partial_checkpoint(self):
         target = self.root / "durable.json"

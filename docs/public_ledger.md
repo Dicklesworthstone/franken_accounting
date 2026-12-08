@@ -96,6 +96,14 @@ the final command total includes recovery preflight calls made before its
 transcript was opened. This tests a controlled stop after a real committed
 command, not a torn transaction or abrupt process kill.
 
+The current driver attaches the original CSV and source manifest once per
+complete staging group through [native grouped attachment](evidence_groups.md).
+The native command still records a separate supplement for every Entry. The
+replay checks the receipt order, book, caller, recorded sequence and both
+native document commitments before finalization. A resumed replay requests
+the same citations for the same Entries and accepts the original receipts
+returned by a native retry.
+
 The record binds these results to the downloaded artifact, its source commit,
 Cargo.lock identity, both executable hashes, frozen helpers, original source
 hashes, process timestamps, reports and command transcripts. The earlier
@@ -473,6 +481,12 @@ separate process, and records its arguments, exit status, stdout and stderr in
 `commands.jsonl`. Environment `FA_BOOK` and `FA_TOKEN` settings are removed from
 the child process so an unrelated configured book or credential cannot redirect
 the exercise.
+
+The driver checks the pinned executable files before and after each native
+call and checks the runtime files again before publishing a completed report.
+If a file changes, the attempt stops and retains its command results and any
+native receipts already published. Resume with the original executable and
+helper bytes recorded in `recovery/pins.json`.
 
 Within each migration run, the driver obtains a separate approval pair for
 every source chunk and sends one retained selection to `migrate import --action
@@ -870,8 +884,50 @@ public-ledger run requires the number to equal the complete agency's monetary
 row count before it can produce `PASS`; monetary verification alone does not
 satisfy that condition.
 
-The output retains the accepted `gl.csv` and `ads/` package, plus two independent
-negative controls. `ads-tampered/` changes one cent.
+The replay selects both CSV and ADS through June 30 at the exact recorded
+sequence represented by the newly captured checkpoint. The standalone verifier
+uses the cutoff from the source quarter and the key and digest from the
+separate checkpoint receipt. `report.json` retains the expected selection and
+the native `recipient_selection` result. A second signed checkpoint can have
+identical accounting rows while answering a different recorded-time question.
+
+Verify a received `ads/` directory with a separately trusted checkpoint key
+and digest. Here `19904` is the inclusive effective day, June 30, 2024, as
+days since January 1, 1970.
+
+```bash
+fa-verify ads /path/to/received/ads --key "$TRUSTED_CHECKPOINT_KEY" \
+  --through 19904 --expect-checkpoint "$EXPECTED_CHECKPOINT_OID" --json
+```
+
+### Compare a received ADS package with the original CSV
+
+For a source-bound replay, give the recipient helper the complete pinned
+distribution or the checked-in complete agency selection. Supply the business
+unit, the replay's normalization boundary, and the key and signed checkpoint
+OID you obtained independently. Put `b3sum` on `PATH` to derive the native
+dimension identities from the authenticated book and original chartfield codes.
+
+```bash
+python3 -B scripts/public_ledger_portable_proof.py verify-ads \
+  --package /path/to/received/ads --fa-verify /path/to/fa-verify \
+  --source crates/fa-oracles/fixtures/public_ledger/omes-fy2024-q4-20400.csv \
+  --agency 20400 --balance-boundary fund-class \
+  --key "$TRUSTED_CHECKPOINT_KEY" --expect-checkpoint "$EXPECTED_CHECKPOINT_OID"
+```
+
+Use `--balance-boundary agency-period` for an export produced with that
+selection. The helper verifies the signed June 30 cutoff, checks the original
+CSV citation on each migration entry, and regenerates every normalized import
+commitment from the publication. It joins displayed legacy labels to checked
+journal IDs, recorded sequences and source-run commitments before comparing
+every posting's amount, account, date, position and complete dimensions.
+The receipt counts the original zero-amount observations separately. The
+comparison runs offline using the received package, original CSV and local
+verifier tools.
+
+The producer replay retains the accepted `gl.csv` and `ads/` package, plus two
+independent negative controls. `ads-tampered/` changes one cent.
 `ads-dimension-tampered/` changes one native value VID in a tagged row, preserving
 all 13 monetary and text fields, every other dimension, and the original line
 ending. The actual `fa-verify ads` process must reject each with exit 8.

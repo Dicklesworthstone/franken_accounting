@@ -26,7 +26,7 @@ use fa_model::limits::{
 use fa_model::symbols::{label, property, relation};
 use fa_model::{ControlPayload, Entry, EntryClass, Id128, Reader, Writer, domain_digest};
 use fa_money::UnitId;
-use fgdb::{Database, VertexRow, WriteBatch, WriteMismatchPolicy};
+use fgdb::{Database, WriteBatch, WriteMismatchPolicy};
 use fgdb_delta_types::{DeltaRow, ElementId, IndexError};
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CanonicalScalar, CommitSeq, ObjectId, QueryCx, VId};
@@ -36,7 +36,7 @@ use super::{
     add_functional_entry, digest_of, fold_functional_entry_contributions,
     literal_period_functional_state,
 };
-use crate::RegisterError;
+use crate::{JournalInventory, RegisterError, compare_journal_inventories, journal_inventory};
 
 const FORMAT: &[u8] = b"fa:register-functional-period-checkpoint:v1";
 const POINTER_FORMAT: &[u8] = b"fa:register-functional-period-pointer:v1";
@@ -1224,107 +1224,27 @@ pub fn verify_each<V: Vfs + Clone>(
         .collect()
 }
 
-struct EntryInventory {
-    entries: BTreeMap<VId, VertexRow>,
-    fragments: BTreeMap<VId, VertexRow>,
-}
-
-fn entry_inventory<V: Vfs + Clone>(
-    db: &Database<V>,
-    cx: &QueryCx,
-    at: CommitSeq,
-) -> Result<EntryInventory, RegisterError> {
-    let mut entries = BTreeMap::new();
-    let mut fragments = BTreeMap::new();
-    for row in fa_journal::op_witness::vertices_at(db, at)? {
-        context(cx)?;
-        if row.labels.contains(&label::ENTRY) {
-            entries.insert(row.vid, row.clone());
-        }
-        if row.labels.contains(&label::ENTRY_FRAGMENT) {
-            fragments.insert(row.vid, row);
-        }
-    }
-    Ok(EntryInventory { entries, fragments })
-}
-
-fn entry_row_mutated(before: &VertexRow, current: Option<&VertexRow>) -> bool {
-    current.is_none_or(|now| {
-        now.created_at != before.created_at
-            || now.labels != before.labels
-            || now.props != before.props
-    })
-}
-
 fn entry_lag<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &QueryCx,
     through: Option<CommitSeq>,
     at: CommitSeq,
-    current: &mut Option<EntryInventory>,
+    current: &mut Option<JournalInventory>,
 ) -> Result<(usize, Vec<String>), RegisterError> {
     if current.is_none() {
-        *current = Some(entry_inventory(db, cx, at)?);
+        *current = Some(journal_inventory(db, Some(cx), at)?);
     }
     let current = current
         .as_ref()
         .ok_or_else(|| drift("the selected Entry inventory was not loaded"))?;
-    let mut lag = if through.is_none() {
-        current.entries.len()
-    } else {
-        0
-    };
-    let mut findings = Vec::new();
-    if let Some(basis) = through.filter(|basis| *basis < at) {
-        let before = entry_inventory(db, cx, basis)?;
-        for (vid, row) in &before.entries {
-            context(cx)?;
-            if entry_row_mutated(row, current.entries.get(vid)) {
-                findings.push(format!(
-                    "journal entry {:032x} changed or disappeared after the checked prefix",
-                    vid.0
-                ));
-            }
+    match through {
+        None => Ok((current.entry_count, Vec::new())),
+        Some(basis) if basis < at => {
+            let before = journal_inventory(db, Some(cx), basis)?;
+            compare_journal_inventories(Some(cx), &before, current, basis)
         }
-        for row in current.entries.values() {
-            context(cx)?;
-            // A new content version of an existing Entry is drift, not a
-            // birth. Only identities absent from the checked prefix add lag.
-            if before.entries.contains_key(&row.vid) {
-                continue;
-            }
-            if row.created_at > basis {
-                lag = lag.checked_add(1).ok_or(RegisterError::Overflow)?;
-            } else {
-                findings.push(format!(
-                    "journal entry {:032x} appeared with a creation sequence inside the checked prefix",
-                    row.vid.0
-                ));
-            }
-        }
-        for (vid, row) in &before.fragments {
-            context(cx)?;
-            if entry_row_mutated(row, current.fragments.get(vid)) {
-                findings.push(format!(
-                    "journal entry fragment {:032x} changed or disappeared after the checked prefix",
-                    vid.0
-                ));
-            }
-        }
-        for row in current.fragments.values() {
-            context(cx)?;
-            if before.fragments.contains_key(&row.vid) {
-                continue;
-            }
-            if row.created_at <= basis {
-                findings.push(format!(
-                    "journal entry fragment {:032x} appeared with a creation sequence inside the checked prefix",
-                    row.vid.0
-                ));
-            }
-        }
+        Some(_) => Ok((0, Vec::new())),
     }
-    Ok((lag, findings))
 }
 
 fn verify_at<V: Vfs + Clone>(
@@ -1333,7 +1253,7 @@ fn verify_at<V: Vfs + Clone>(
     book: &BookContext,
     period: &str,
     at: CommitSeq,
-    current: &mut Option<EntryInventory>,
+    current: &mut Option<JournalInventory>,
 ) -> Result<Verification, RegisterError> {
     context(cx)?;
     crate::period_at(db, book, period, at)?;

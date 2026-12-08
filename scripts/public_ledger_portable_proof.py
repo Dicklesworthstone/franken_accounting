@@ -1,30 +1,51 @@
 #!/usr/bin/env python3
-"""Independently verify a retained public-ledger dimension report.
+"""Produce and verify portable public-ledger reports.
 
-Run after public_ledger.py (or its source-bound companion) has completed.
-The native producer and fa-verify establish acceptance. The framing inspection
-only describes and checks the expected storage profile; it is not a verifier.
+Export a completed public_ledger.py replay or verify a received report or ADS
+package against the original publication. The standalone fa-verify authenticates
+the package and computes document commitments. This helper checks source
+citations and compares report cells or posting legs.
 """
 from __future__ import annotations
 
 import argparse
 import base64
+from collections import defaultdict
+from collections.abc import Iterable
+import csv
+from dataclasses import dataclass
 import datetime as dt
 import gzip
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
+import tomllib
 
-from public_ledger import DIMENSION_COLUMNS, PERIODS, period_end, read_fact
+from public_ledger import (
+    ADS_ESCAPED_FORMATS, DIMENSION_COLUMNS, PERIODS, SOURCE_SYSTEM, ReplayError, RuntimeFile, dimension_code,
+    dimension_oracle, exported_rows, input_provenance, original_bytes, period_end, preparation_artifacts,
+    read_fact, require_ads_dimension_proof, require_ads_recipient_proof, source_leg_dimensions, verify_exported_legs,
+)
+from public_ledger_source import BALANCE_BOUNDARIES, SourceError, amount_cents, read_agency
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_FILES = ("report.fab", "checkpoint.bin", "report.receipt")
+HOUSE_PUBLIC_FILES = ("quarter.fab", "report.checkpoint", "quarter.receipt")
+ADS_PUBLIC_FILES = ("ADS_Proof.fab", "ADS_Proof.receipt", "ADS_Coordinate_Certificate.toml",
+                    "GL_Detail.txt", "Chart_of_Accounts.txt", "Trial_Balance.txt")
 MAX_PUBLIC_COMPRESSED_BYTES = 2 * 1024 * 1024
 NATIVE_REPORT_REGISTRIES = ("account_types", "entry_classes", "units", "foundations")
+SPREADSHEET_KIND = 18
+SOURCE_ROLE = 1
+ENTRY_LEAF = 1
+SUPPLEMENTAL_EVIDENCE_LEAF = 5
+MIGRATION_CLASS = 12
 
 
 def require(condition: bool, message: str) -> None:
@@ -39,6 +60,11 @@ def sha(path: Path) -> str:
 
 def utc() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def run_native_command(command: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(command, cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True,
+                          encoding="utf-8", timeout=600, check=False)
 
 
 def source_binding_mode(report: dict, retained: dict, requested: bool | None) -> tuple[bool, str]:
@@ -122,6 +148,27 @@ def select_dimension_report(report: dict, dimension: str, value: str | None) -> 
     return by_code[selected]
 
 
+def cumulative_dimension_cells(activity: dict, period_end: str, value: str) -> dict:
+    controls = {"account_nets": {}, "gross_cents": {}}
+    for period in PERIODS:
+        if period > period_end:
+            continue
+        require(isinstance(activity[period], dict), "invalid source-period dimension controls")
+        cells = activity[period].get(value, {})
+        require(isinstance(cells, dict), "invalid source-value dimension controls")
+        for name in controls:
+            current = cells.get(name, {})
+            require(isinstance(current, dict)
+                    and all(isinstance(key, str) and bool(key) and type(amount) is int
+                            for key, amount in current.items()),
+                    "source controls must be exact integer-cent cells")
+            require(name != "gross_cents" or all(amount >= 0 for amount in current.values()),
+                    "source gross controls cannot be negative")
+            for key, amount in current.items():
+                controls[name][key] = controls[name].get(key, 0) + amount
+    return controls
+
+
 def original_source_control(manifest: dict, report: dict, selected: dict, dimension: str) -> dict:
     """Recover cumulative cells from the immutable original-source manifest.
 
@@ -142,23 +189,7 @@ def original_source_control(manifest: dict, report: dict, selected: dict, dimens
             and sum(isinstance(value, dict) and value.get("code") == selected[dimension]
                     for value in values) == 1,
             "selected dimension does not identify one original source value")
-    controls = {"account_nets": {}, "gross_cents": {}}
-    for period in PERIODS:
-        if period > selected["period"]:
-            continue
-        require(isinstance(activity[period], dict), "invalid source-period dimension controls")
-        cells = activity[period].get(selected[dimension], {})
-        require(isinstance(cells, dict), "invalid source-value dimension controls")
-        for name in controls:
-            current = cells.get(name, {})
-            require(isinstance(current, dict)
-                    and all(isinstance(key, str) and bool(key) and type(amount) is int
-                            for key, amount in current.items()),
-                    "source controls must be exact integer-cent cells")
-            require(name != "gross_cents" or all(amount >= 0 for amount in current.values()),
-                    "source gross controls cannot be negative")
-            for key, amount in current.items():
-                controls[name][key] = controls[name].get(key, 0) + amount
+    controls = cumulative_dimension_cells(activity, selected["period"], selected[dimension])
     for name, actual in controls.items():
         expected = selected[name]
         require({key: amount for key, amount in actual.items() if amount}
@@ -188,13 +219,101 @@ class Reader:
         require(self.pos == len(self.value), "unexpected trailing framing bytes")
 
 
-def inspect_output(value: bytes) -> dict:
-    """Read exact cells after fa-verify has authenticated and recomputed them.
+def authenticated_ads_prefix(bundle: bytes, report: dict) -> tuple[dict, Reader, Reader]:
+    """Read the complete prefix header from the exact bundle fa-verify accepted."""
+    manifests = [check["detail"] for check in report["checks"]
+                 if check["check"] == "bundle" and check["result"] == "pass"]
+    require(len(manifests) == 1, "native ADS verifier did not identify one verified evidence bundle")
+    manifest = manifests[0]
+    require(manifest["scope"] == "prefix" and manifest["completeness"] == "seq_range_complete",
+            "source citations require a verified complete journal prefix")
 
-    This is a source-control comparison, not another cryptographic verifier.
-    The wire is DimensionTrialBalance::canonical_bytes and TrialBalance::
-    canonical_bytes; unsupported shapes refuse rather than lose attribution.
+    body = Reader(bundle)
+    require(body.blob() == b"fa:bundle:v1", "unexpected ADS evidence bundle domain")
+    major, minor = body.number(2), body.number(2)
+    require(major == 1 and minor in (0, 1, 2) and manifest["format"] == f"{major}.{minor}",
+            "unexpected ADS evidence bundle version")
+    book_branch = body.take(32)
+    through_seq, leaf_count = body.number(8), body.number(8)
+    checkpoint = body.take(32).hex()
+    require(book_branch.hex() == manifest["book_id"] + manifest["branch_id"]
+            and (through_seq, leaf_count, checkpoint)
+            == (manifest["through_seq"], manifest["leaf_count"], manifest["checkpoint_oid"]),
+            "ADS bundle framing differs from the native verifier's manifest")
+    scope, completeness = body.number(1), body.number(1)
+    first, end = body.number(8), body.number(8)
+    require(scope == completeness == 1 and first == 0 and end == leaf_count,
+            "ADS evidence bundle does not cover the complete prefix")
+    body.blob()  # Signed checkpoint, authenticated by fa-verify.
+    prefix = Reader(body.blob())
+    require(prefix.blob() == b"fa:acc-prefix-proof:v1" and prefix.take(32) == book_branch
+            and (prefix.number(8), prefix.number(8)) == (through_seq, leaf_count),
+            "ADS prefix belongs to another journal coordinate")
+    prefix.take(32)  # Root, authenticated by fa-verify.
+    require(prefix.number(4) == leaf_count, "ADS prefix leaf census differs from the verified manifest")
+    return manifest, body, prefix
+
+
+def ads_migration_witnesses(body: Reader, prefix: bytes, leaves: int) -> tuple[list[tuple[int, bytes]], list[bytes]]:
+    """Read source witnesses from the native-verified V4 balance proofs.
+
+    Each proof carries the complete record prefix and the manifests for its
+    selected runs. Across the account cells the same witness can recur.
     """
+    for _ in range(body.number(4)):
+        body.take(12)  # Leaf index and proposal length.
+        body.blob()  # Verified bundle record.
+        for _ in range(body.number(4)):
+            body.take(73)  # Document commitment, kind, length and chunk root.
+            inline = body.number(1)
+            require(inline in (0, 1), "invalid ADS inline-document option")
+            if inline:
+                body.blob()
+
+    expected = Reader(prefix)
+    expected.blob()
+    checkpoint = expected.take(80)
+    records = []
+    manifests = {}
+    for _ in range(body.number(4)):
+        body.blob()  # Fold domain, authenticated by fa-verify.
+        body.number(2)  # Fold version.
+        balance = Reader(body.blob())
+        if balance.blob() != b"fa:acc-balance-proof:v4":
+            continue
+        require(balance.take(80) == checkpoint, "ADS balance witness belongs to another prefix")
+        balance.take(20)  # Account and unit selector.
+        has_cutoff = balance.number(1)
+        require(has_cutoff in (0, 1), "invalid ADS balance cutoff option")
+        if has_cutoff:
+            balance.take(4)
+        balance.take(32)  # Debit and credit claim.
+        require(balance.number(4) == leaves, "ADS balance witness has another leaf census")
+        for _ in range(leaves):
+            balance.blob()
+        require(balance.number(4) == leaves, "ADS balance witness lacks complete prefix payloads")
+        if records:
+            for _ in range(leaves):
+                balance.take(12)
+                balance.blob()
+        else:
+            for index in range(leaves):
+                require(balance.number(8) == index, "ADS balance witness reorders journal payloads")
+                records.append((balance.number(4), balance.blob()))
+        for _ in range(balance.number(4)):
+            balance.take(8)  # Run Open leaf index.
+            balance.blob()
+        for _ in range(balance.number(4)):
+            index, witness = balance.number(8), balance.blob()
+            require(index < leaves and manifests.setdefault(index, witness) == witness,
+                    "ADS balance proofs disagree on an authenticated source witness")
+        balance.finish()
+    require(bool(records) and bool(manifests), "ADS package lacks native source-bound migration witnesses")
+    return records, list(manifests.values())
+
+
+def inspect_output(value: bytes) -> dict:
+    """Read a dimension selection and its authenticated stock cells."""
     outer = Reader(value)
     domain = b"fa:dimension-trial-balance:v1"
     require(outer.take(len(domain)) == domain, "unexpected dimension output domain")
@@ -202,8 +321,15 @@ def inspect_output(value: bytes) -> dict:
     count = outer.number(4)
     require(count <= len(outer.value) // 4, "impossible dimension-value count")
     values = [outer.blob().decode("utf-8") for _ in range(count)]
-    tb = Reader(outer.blob())
+    trial_balance = outer.blob()
     outer.finish()
+    return {"dimension": dimension, "value": code, "values": values,
+            **inspect_trial_balance(trial_balance)}
+
+
+def inspect_trial_balance(value: bytes, *, include_account_codes: bool = False) -> dict:
+    """Read exact USD stock or activity cells after standalone verification."""
+    tb = Reader(value)
     domain = b"fa:trial-balance:v1"
     require(tb.take(len(domain)) == domain, "unexpected trial-balance output domain")
     count = tb.number(4)
@@ -217,10 +343,10 @@ def inspect_output(value: bytes) -> dict:
     require(activity in (0, 1), "invalid output activity flag")
     count = tb.number(4)
     require(count <= len(tb.value) // 93, "impossible output-account count")
-    nets, gross, accounts = {}, {}, set()
+    nets, gross, accounts = {}, {}, {}
     debit_total, credit_total = 0, 0
     for _ in range(count):
-        account = tb.take(16)
+        account = tb.take(16).hex()
         account_code = tb.blob().decode("utf-8")
         tb.blob().decode("utf-8")  # Name is authenticated by fa-verify.
         account_type, unit = tb.number(1), tb.number(4)
@@ -231,7 +357,7 @@ def inspect_output(value: bytes) -> dict:
                 "portable output is outside the declared USD activity-book chart")
         require(debits >= 0 and credits >= 0 and pending_debits == pending_credits == 0,
                 "portable output has negative gross amounts or pending activity")
-        accounts.add(account)
+        accounts[account] = account_code
         nets[account_code] = debits - credits
         gross[f"{account_code}:debit"] = debits
         gross[f"{account_code}:credit"] = credits
@@ -250,10 +376,13 @@ def inspect_output(value: bytes) -> dict:
     tb.finish()
     require(totals[0].get(0, (0, 0)) == (debit_total, credit_total)
             and totals[1].get(0, (0, 0)) == (0, 0), "portable output totals differ from its exact rows")
-    return {"dimension": dimension, "value": code, "values": values, "periods": periods,
-            "known_at": known_at, "effective_through": effective_through, "activity": bool(activity),
-            "account_nets": nets, "gross_cents": gross, "account_rows": len(accounts),
-            "unit_id": 0, "unit_code": "USD", "unit_scale": 2}
+    result = {"periods": periods, "known_at": known_at,
+              "effective_through": effective_through, "activity": bool(activity),
+              "account_nets": nets, "gross_cents": gross, "account_rows": len(accounts),
+              "unit_id": 0, "unit_code": "USD", "unit_scale": 2}
+    if include_account_codes:
+        result["account_codes"] = accounts
+    return result
 
 
 def reconcile_source_output(closure: dict, selected: dict, dimension: str) -> dict:
@@ -264,11 +393,20 @@ def reconcile_source_output(closure: dict, selected: dict, dimension: str) -> di
     # end at period.end - 1; source FY2024 periods 10/11/12 declare these exact
     # inclusive civil dates, not merely a matching label or any non-null cutoff.
     expected_date = dt.date.fromisoformat(period_end(int(selected["period"].rsplit("-P", 1)[1])))
-    expected_day = (expected_date - dt.date(1970, 1, 1)).days
     require(closure["dimension"] == output["dimension"] == dimension
             and closure["dimension_value"] == output["value"] == selected[dimension]
             and output["values"] == [selected[dimension]],
             "portable dimension scope differs from the retained source report")
+    compared = reconcile_stock_cells(closure, selected, expected_date)
+    return {"status": "PASS", "dimension": dimension, "value": selected[dimension],
+            "period": selected["period"], "effective_through": expected_date.isoformat(),
+            "nonzero_cells_compared": compared,
+            "scope": "Verified native output compared with the completed replay's original-source oracle; no publisher-signature claim."}
+
+
+def reconcile_stock_cells(closure: dict, selected: dict, effective_through: dt.date) -> dict[str, int]:
+    output = closure["output"]
+    expected_day = (effective_through - dt.date(1970, 1, 1)).days
     require(closure["selected"] == output["periods"] == [selected["period"]]
             and closure["known_at"] == output["known_at"]
             and not output["activity"] and type(output["effective_through"]) is int
@@ -280,35 +418,229 @@ def reconcile_source_output(closure: dict, selected: dict, dimension: str) -> di
         expected = {key: amount for key, amount in selected[name].items() if amount}
         require(actual == expected, f"portable {name} differ from the original-source control cells")
         compared[name] = len(expected)
-    return {"status": "PASS", "dimension": dimension, "value": selected[dimension],
-            "period": selected["period"], "effective_through": expected_date.isoformat(),
-            "nonzero_cells_compared": compared,
-            "scope": "Verified native output compared with the completed replay's original-source oracle; no publisher-signature claim."}
+    return compared
 
 
-def inspect(bundle: bytes, *, source_bound: bool, require_fragments: bool) -> dict:
-    """Describe independently verified v8 reports in their v1 or v2 transport.
+@dataclass(frozen=True)
+class SourcePosting:
+    entry_vid: bytes
+    recorded_at: int
+    proposal_len: int
+    payload: bytes
+
+
+def original_source_citations(
+    prefix: bytes, records: list[tuple[int, bytes]], manifests: list[bytes], book: bytes,
+    known_at: int, documents: dict[str, bytes], *, normalized_source: tuple[bytes, int, int] | None = None,
+) -> tuple[dict, list[tuple[bytes, int, int]], dict[tuple[bytes, int], bytes], dict[bytes, list[SourcePosting]]]:
+    """Read citations from the already authenticated report closure."""
+    checkpoint = Reader(prefix)
+    require(checkpoint.blob() == b"fa:acc-prefix-proof:v1", "unexpected report prefix format")
+    require(checkpoint.take(16) == book, "source citations belong to another book")
+    checkpoint.take(64)  # Rest of the fixed checkpoint.
+    require(checkpoint.number(4) == len(records), "report record and prefix counts differ")
+    entries = {}
+    proposals = {}
+    cited_at = {commit: {} for commit in documents.values()}
+    for proposal_len, payload in records:
+        leaf = Reader(checkpoint.blob())
+        kind = leaf.number(1)
+        leaf.take(32)  # Book and branch are authenticated by fa-verify.
+        sequence = leaf.number(8)
+        leaf.take(4)  # Commit ordinal.
+        digest = leaf.take(32)
+        entry_class = leaf.number(2)
+        if sequence > known_at:
+            continue
+        if kind == ENTRY_LEAF and entry_class == MIGRATION_CLASS:
+            require(len(payload) >= proposal_len + 64 and payload[-32:] == digest,
+                    "migration record framing differs from the verified prefix")
+            proposal_digest = payload[-64:-32]
+            require(proposal_digest not in entries, "report repeats a migration proposal digest")
+            entries[proposal_digest] = (digest, sequence)
+            proposals[proposal_digest] = (proposal_len, payload)
+        elif kind == SUPPLEMENTAL_EVIDENCE_LEAF:
+            evidence = Reader(payload[:proposal_len])
+            require(evidence.number(2) == 1 and evidence.take(16) == book,
+                    "unexpected supplemental evidence version or book")
+            entry_vid, entry_digest = evidence.take(16), evidence.take(32)
+            for _ in range(evidence.number(4)):
+                evidence.take(32)  # Document OID.
+                commitment, role = evidence.take(32), evidence.number(1)
+                if role == SOURCE_ROLE and commitment in cited_at:
+                    cited_at[commitment][entry_vid, entry_digest] = sequence
+            evidence.take(16)  # Attaching principal.
+            evidence.finish()
+    checkpoint.finish()
+
+    members = {}
+    source_witnesses = []
+    if normalized_source is not None:
+        require(len(manifests) == 1, "expected a single native migration source witness")
+    for body in manifests:
+        manifest = Reader(body)
+        magic = b"FA-MIGRATION-SOURCE\x00"
+        require(manifest.take(len(magic)) == magic and manifest.number(2) == 1
+                and manifest.take(16) == book, "unexpected migration source manifest version or book")
+        manifest.take(16 + 2 * 32)  # Run, run-body digest and source document OID.
+        source_commit = manifest.take(32)
+        manifest.take(2 * 32)  # Prepared package OID and commitment.
+        row_count, member_count = manifest.number(8), manifest.number(4)
+        source_witness = (source_commit, row_count, member_count)
+        source_witnesses.append(source_witness)
+        require(normalized_source is None or source_witness == normalized_source,
+                "native migration source witness differs from the original publication normalization or census")
+        for _ in range(member_count):
+            entry_vid, proposal_digest = manifest.take(16), manifest.take(32)
+            require(entry_vid not in members, "source manifests repeat an Entry identity")
+            members[entry_vid] = (proposal_digest, source_commit)
+        manifest.finish()
+    require(bool(members) and set(entries) == {digest for digest, _ in members.values()} and len(entries) == len(members),
+            "verified prefix and source manifests differ in their migration Entry population")
+    observed = {}
+    for name, commit in documents.items():
+        matched = 0
+        for entry_vid, (proposal_digest, _) in members.items():
+            digest, recorded_at = entries[proposal_digest]
+            if cited_at[commit].get((entry_vid, digest), 0) > recorded_at:
+                matched += 1
+        require(matched == len(members),
+                f"{name} commitment is cited as Source by {matched} of {len(members)} bound Entries")
+        observed[name] = {"document_commit": commit.hex(), "role": "Source", "entries_citing_source": matched}
+    recorded_imports = {}
+    by_source = defaultdict(list)
+    for vid, (digest, commit) in members.items():
+        sequence = entries[digest][1]
+        recorded_imports[vid, sequence] = commit
+        by_source[commit].append(SourcePosting(vid, sequence, *proposals[digest]))
+    return observed, source_witnesses, recorded_imports, dict(by_source)
+
+
+def skip_sealed_text(proposal: Reader) -> None:
+    proposal.take(32)  # Salted field digest.
+    subject = proposal.number(1)
+    require(subject in (0, 1), "unexpected sealed field subject option")
+    if subject:
+        proposal.take(16)
+    proposal.take(24)  # Nonce.
+    proposal.blob()
+
+
+def read_source_posting(proposal: Reader, source_system: str, *, source_memos: bool) -> tuple:
+    """Project a native-verified FullDetail entry's public posting fields."""
+    require(proposal.number(2) == 1, "unsupported source posting schema")
+    proposal.number(2)  # Additive schema minor.
+    proposal.take(32)  # Book and branch, verified by fa-verify.
+    require(proposal.number(2) == MIGRATION_CLASS, "source posting has the wrong entry class")
+    day = proposal.number(4, signed=True)
+    require(proposal.number(1) == 1 and proposal.number(4, signed=True) == day,
+            "migration document date differs from its modeled effective date")
+    skip_sealed_text(proposal)  # Description.
+    require(proposal.number(1) == 1 and proposal.blob() == b"fiscal", "unexpected source fiscal calendar")
+    period = proposal.blob().decode("ascii")
+    count = proposal.number(4)
+    require(0 < count <= (len(proposal.value) - proposal.pos) // 47, "impossible source posting leg count")
+    legs = []
+    for _ in range(count):
+        side = proposal.number(1)
+        account = proposal.take(16)
+        unit = proposal.number(4)
+        amount = proposal.number(16, signed=True)
+        require(side in (0, 1) and unit == 0 and amount > 0, "source posting has an invalid side, unit or amount")
+        require(proposal.number(1) == 0, "source posting has an undeclared base conversion")
+        dimension_count = proposal.number(4)
+        require(dimension_count <= 64, "source posting exceeds the dimension bound")
+        dimensions = tuple((proposal.number(4), proposal.take(16)) for _ in range(dimension_count))
+        require(proposal.number(1) == int(source_memos), "source posting has an unexpected sealed memo field")
+        if source_memos:
+            skip_sealed_text(proposal)
+        require(proposal.number(4) == 0, "source posting has an undeclared settlement")
+        legs.append((account, -amount if side else amount, dimensions))
+    require(proposal.number(1) == 0 and proposal.number(4) == 1 and proposal.number(4) == 0,
+            "source posting must be monetary activity in the single USD unit")
+    proposal.take(32)  # USD debit and credit totals, verified by fa-verify.
+    require(proposal.number(1) == 0, "source posting has undeclared base totals")
+    key = proposal.blob()
+    require(proposal.number(1) == 2, "source posting lacks its migration origin")
+    proposal.take(16)  # Run identity, verified against the source manifest.
+    require(proposal.blob() == source_system.encode("utf-8"), "posting refers to another source system")
+    return key, day, period, legs
+
+
+def reconcile_house_postings(proposals: list[SourcePosting], account_codes: dict[str, str],
+                             normalized_csv: bytes, source_system: str) -> tuple[dict[str, int], dict[str, tuple[str, int]]]:
+    """Compare every ordered monetary leg of each authenticated source group."""
+    epoch = dt.date(1970, 1, 1)
+    accounts = {code: bytes.fromhex(vid) for vid, code in account_codes.items()}
+    groups = {}
+    for row in csv.DictReader(io.StringIO(normalized_csv.decode("utf-8"), newline=""), strict=True):
+        source_id = row["entry_id"]
+        date = dt.date.fromisoformat(row["effective_date"])
+        source_day, legs = groups.setdefault(source_id, (date, []))
+        require(source_day == date and row["currency"] == "USD" and row["side"] in ("D", "C"),
+                f"invalid original posting date, unit or side in {source_id}")
+        account = accounts.get(row["account_code"])
+        require(account is not None, "authenticated House chart lacks an original account")
+        amount = amount_cents(row["amount"])
+        legs.append((account, amount if row["side"] == "D" else -amount, ()))
+    # The native FullDetail importer numbers source groups in first-seen CSV order.
+    expected = {f"legacy-full-detail:v1:{index}".encode("ascii"): (source_id, date, legs)
+                for index, (source_id, (date, legs)) in enumerate(groups.items())}
+    require(len(proposals) == len(expected) and bool(expected), "House posting group census differs from the originals")
+    matched = 0
+    recorded_entries = {}
+    for posting in proposals:
+        proposal = Reader(posting.payload[:posting.proposal_len])
+        key, day, period, actual = read_source_posting(proposal, source_system, source_memos=True)
+        require(key in expected, "House posting repeats or is outside the original source groups")
+        source_id, date, legs = expected.pop(key)
+        require(day == (date - epoch).days and period == f"FY{date.year}-P{date.month:02}",
+                f"authenticated effective date or period differs for House source group {source_id}")
+        require(actual == legs, f"authenticated ordered posting legs differ for House source group {source_id}")
+        # Native CSV renders the little-endian wire VID as a hexadecimal integer.
+        recorded_entries[f"{source_system}:{source_id}"] = (posting.entry_vid[::-1].hex(), posting.recorded_at)
+        matched += len(actual)
+    return {"entries": len(proposals), "legs": matched}, recorded_entries
+
+
+def inspect(bundle: bytes, *, source_bound: bool, require_fragments: bool,
+            stock: bool = False, original_documents: dict[str, bytes] | None = None,
+            normalized_source: tuple[bytes, int, int] | None = None,
+            house_normalization: tuple[bytes, str] | None = None,
+            include_source_postings: bool = False) -> dict:
+    """Describe independently verified stock or dimension reports.
 
     Version 2 adds the complete authenticated native-report registry closure.
     Its certificate and source-selection wire remain unchanged. Authentication
-    and registry semantics belong to the preceding fa-verify invocation; this
-    reader enforces the exact dimension-report framing and inventory only.
+    and registry semantics belong to the preceding fa-verify invocation. With
+    recipient document commitments, this reader also checks the authenticated
+    source citation inventory at the report's recorded sequence.
     """
+    require(house_normalization is None or (stock and original_documents and normalized_source is not None),
+            "House posting checks require a source-bound stock report")
+    require(not include_source_postings or original_documents, "posting records require original source citations")
     container = Reader(bundle)
     require(container.blob() == b"fa:report-bundle:v1", "unexpected bundle domain")
     major, minor = container.number(2), container.number(2)
-    require(major in (1, 2), "this helper supports version-1 and version-2 native dimension report bundles")
+    if stock:
+        require(major == 1, "this helper supports version-1 native stock report bundles")
+    else:
+        require(major in (1, 2), "this helper supports version-1 and version-2 native dimension report bundles")
     require(minor == int(source_bound), "bundle source profile differs from request")
     certificate = Reader(container.blob())
     fmt = certificate.take(24).decode("ascii")
-    require(fmt == "fa:report-certificate:v8", "expected native dimension certificate")
+    expected_format = "fa:report-certificate:v1" if stock else "fa:report-certificate:v8"
+    require(fmt == expected_format, "unexpected native report certificate format")
     require(certificate.blob() == b"fa-fold-over-prefix", "unexpected certificate scope")
     require(certificate.blob() == b"embedded-owner", "unexpected certificate authority")
-    require(certificate.blob() == b"fa:dimension-trial-balance:v1", "unexpected output format")
+    output_format = b"fa:trial-balance:v1" if stock else b"fa:dimension-trial-balance:v1"
+    require(certificate.blob() == output_format, "unexpected output format")
     book, branch = certificate.take(16).hex(), certificate.take(16).hex()
     known_at = certificate.number(8)
-    require(certificate.number(1) == 6, "expected dimension selector")
+    if not stock:
+        require(certificate.number(1) == 6, "expected dimension selector")
     selector = certificate.number(1)
+    require(not stock or selector == 0, "expected a stock report selected by period")
     if selector in (0, 2):
         count = certificate.number(4)
         require(0 < count <= 1024, "invalid period count")
@@ -316,11 +648,13 @@ def inspect(bundle: bytes, *, source_bound: bool, require_fragments: bool) -> di
     else:
         require(selector == 1, "unsupported period selector")
         selected = [int.from_bytes(certificate.take(4), "little", signed=True)]
-    dimension, value = certificate.blob().decode("utf-8"), certificate.blob().decode("utf-8")
+    dimension, value = (None, None) if stock else (certificate.blob().decode("utf-8"),
+                                                    certificate.blob().decode("utf-8"))
     certificate.take(64)  # Registry and journal commitments: checked by fa-verify.
     leaves = certificate.number(8)
     native_count = certificate.number(4)
-    require(8 <= native_count <= 12, "invalid dimension native-input count")
+    base_inputs = 7 if stock else 8
+    require(base_inputs <= native_count <= base_inputs + 4, "invalid report native-input count")
     native = []
     for _ in range(native_count):
         payload = Reader(certificate.blob())
@@ -336,7 +670,7 @@ def inspect(bundle: bytes, *, source_bound: bool, require_fragments: bool) -> di
         native.append({"statement": statement, "facade": facade, "snapshot": snapshot,
                        "trailing_bytes": len(payload.value) - payload.pos})
     labels = []
-    for item in native[8:]:
+    for item in native[base_inputs:]:
         match = re.match(r"MATCH \(n:([A-Za-z]+)\)", item["statement"])
         require(match is not None, "unrecognized additive storage selector")
         labels.append(match.group(1))
@@ -348,35 +682,43 @@ def inspect(bundle: bytes, *, source_bound: bool, require_fragments: bool) -> di
     if entry_fragments:
         expected += ["EntryFragment"]
     require(labels == expected, "additive storage selectors are missing, extra or reordered")
-    for item, label in zip(native[8:], expected):
+    for item, label in zip(native[base_inputs:], expected):
         statement = (f"MATCH (n:{label}) FOR SYSTEM_TIME AS OF SEQ {known_at} "
                      "RETURN n,n._fa_payload,n._fa_digest,n.book_id ORDER BY n")
         require(item["statement"] == statement and item["facade"] == 4
                 and item["trailing_bytes"] == 0, "storage selector differs from fixed native profile")
     if require_fragments:
         require(run_fragments and entry_fragments, "required real storage-fragment closure is absent")
-        require(native_count == (12 if source_bound else 10), "fragment storage-input count differs")
-    output = inspect_output(certificate.blob())
+        require(native_count == base_inputs + (4 if source_bound else 2), "fragment storage-input count differs")
+    output_bytes = certificate.blob()
+    output = (inspect_trial_balance(output_bytes, include_account_codes=house_normalization is not None)
+              if stock else inspect_output(output_bytes))
     certificate.take(32)
-    require(certificate.number(1) == 0, "expected sequence-selected driver certificate")
+    if not stock:
+        require(certificate.number(1) == 0, "expected sequence-selected driver certificate")
     digest = certificate.take(32).hex()
     certificate.finish()
     container.blob()  # Signed checkpoint.
-    container.blob()  # Authenticated prefix.
+    prefix = container.blob()
     records = container.number(4)
+    record_bytes = []
     for _ in range(records):
-        container.number(4)
-        container.blob()
+        proposal_len, payload = container.number(4), container.blob()
+        if original_documents is not None:
+            record_bytes.append((proposal_len, payload))
     run_bodies = container.number(4)
     for _ in range(run_bodies):
         container.number(8)
         container.blob()
     witnesses = 0
+    manifests = []
     if source_bound:
         witnesses = container.number(4)
         for _ in range(witnesses):
             container.number(8)
-            container.blob()
+            body = container.blob()
+            if original_documents is not None:
+                manifests.append(body)
         require(witnesses > 0, "source-bound profile has no source witnesses")
     require(run_bodies > 0, "public-ledger report has no canonical migration bodies")
     registries = []
@@ -393,7 +735,7 @@ def inspect(bundle: bytes, *, source_bound: bool, require_fragments: bool) -> di
             registries.append({"name": expected, "bytes": len(canonical),
                                "sha256": hashlib.sha256(canonical).hexdigest()})
     container.finish()
-    return {"bundle_major": major, "bundle_minor": minor, "certificate_format": fmt,
+    closure = {"bundle_major": major, "bundle_minor": minor, "certificate_format": fmt,
             "book": book, "branch": branch, "known_at": known_at, "selected": selected,
             "dimension": dimension, "dimension_value": value, "journal_leaves": leaves,
             "native_input_count": native_count, "native_inputs": native,
@@ -403,15 +745,491 @@ def inspect(bundle: bytes, *, source_bound: bool, require_fragments: bool) -> di
             "registry_closure": registries,
             "output": output,
             "scope": "Descriptive framing only; separate fa-verify establishes authentication."}
+    if original_documents is not None:
+        citations, source_witnesses, _, proposals = original_source_citations(
+            prefix, record_bytes, manifests, bytes.fromhex(book), known_at, original_documents,
+            normalized_source=normalized_source,
+        )
+        closure["original_source_citations"] = citations
+        closure["normalized_source_witnesses"] = source_witnesses
+        if include_source_postings:
+            closure["migration_postings"] = proposals
+        if house_normalization is not None:
+            closure["source_postings"], closure["house_recorded_entries"] = reconcile_house_postings(
+                next(iter(proposals.values())), output.pop("account_codes"), *house_normalization,
+            )
+    return closure
 
 
-def proof_file_snapshot(out: Path, *, expected: dict | None = None) -> dict:
+def proof_file_snapshot(out: Path, *, names: tuple[str, ...] = PUBLIC_FILES, expected: dict | None = None) -> dict:
     """Bind acceptance to the exact three files submitted to fa-verify."""
     current = {name: {"bytes": (out / name).stat().st_size, "sha256": sha(out / name)}
-               for name in PUBLIC_FILES}
+               for name in names}
     require(expected is None or current == expected,
             "produced proof files changed from the bytes submitted for native verification")
     return current
+
+
+def recipient_source_control(source: RuntimeFile, agency: str, period: str,
+                             dimension: str, value: str) -> tuple[dict, dict]:
+    require(re.fullmatch(r"[0-9]{5}", agency, re.ASCII) is not None,
+            "agency must be the five-digit original source code")
+    require(period in PERIODS, "report period is outside the pinned source quarter")
+    require(dimension_code(value, dimension) is not None, "recipient dimension code must be nonblank")
+    provenance, records = input_provenance(source.path, agency)
+    require(provenance["sha256"] == source.digest, "original source changed during admission")
+    rows = read_agency(source.path, agency, source_records=records)["rows"]
+    source.check()
+    activity = dimension_oracle(rows, dimension)
+    require(any(value in cells for cells in activity.values()),
+            f"source agency {agency} has no {dimension} code {value!r}")
+    controls = cumulative_dimension_cells(activity, period, value)
+    return {"period": period, dimension: value, **controls}, {
+        "agency": agency, "profile": provenance["kind"], "sha256": source.digest, "rows": len(rows),
+    }
+
+
+def run_recipient_verifier(verifier: RuntimeFile, command: list[str]) -> dict:
+    result = run_native_command([str(verifier.path), *command, "--json"])
+    verifier.check()
+    label = command[0]
+    try:
+        accepted = json.loads(result.stdout)
+    except ValueError as error:
+        raise ValueError(f"native {label} verifier returned no valid JSON (exit {result.returncode})") from error
+    require(isinstance(accepted, dict), f"native {label} verifier returned an invalid report")
+    if result.returncode != 0:
+        reason = next((check["reason"] for check in accepted.get("checks", [])
+                       if check.get("result") == "fail" and check.get("reason")),
+                      accepted.get("error") or result.stderr.strip())
+        raise ValueError(f"native {label} verifier exited {result.returncode}: {reason}")
+    require(accepted.get("command") == label
+            and accepted.get("verdict") == "verified"
+            and isinstance(accepted.get("checks"), list) and bool(accepted["checks"]),
+            f"native {label} verifier did not accept")
+    return accepted
+
+
+def document_commit(verifier: RuntimeFile, source_path: Path, *, kind: int) -> bytes:
+    checked = run_recipient_verifier(verifier, ["doc-commit", str(source_path), "--kind", str(kind)])
+    checks = checked["checks"]
+    require(len(checks) == 1 and isinstance(checks[0], dict)
+            and checks[0].get("check") == "doc_commit" and checks[0].get("result") == "pass",
+            "native document commitment check is absent")
+    detail = checks[0].get("detail")
+    require(isinstance(detail, dict) and detail.get("kind") == kind
+            and detail.get("length") == source_path.stat().st_size,
+            "native document commitment has the wrong kind or byte length")
+    commit = detail.get("doc_commit")
+    require(isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{64}", commit, re.ASCII) is not None,
+            "native document commitment is invalid")
+    return bytes.fromhex(commit)
+
+
+def csv_bytes_commit(verifier: RuntimeFile, content: bytes) -> bytes:
+    with tempfile.NamedTemporaryFile(suffix=".csv") as csv_file:
+        csv_file.write(content)
+        csv_file.flush()
+        return document_commit(verifier, Path(csv_file.name), kind=SPREADSHEET_KIND)
+
+
+def recipient_document_commit(verifier: RuntimeFile, source: RuntimeFile, identity: dict) -> bytes:
+    source.check()
+    if identity["profile"] == "complete_distribution":
+        # The original upload contains only this agency's exact records, even
+        # when the input was the statewide publisher distribution.
+        commitment = csv_bytes_commit(verifier, original_bytes(source.path, identity["agency"]))
+    else:
+        commitment = document_commit(verifier, source.path, kind=SPREADSHEET_KIND)
+    source.check()
+    return commitment
+
+
+def normalized_imports(verifier: RuntimeFile, runs: list[dict], artifacts: dict[str, bytes],
+                       witnesses: list[tuple[bytes, int, int]]) -> list[dict] | None:
+    observed = sorted(witnesses)
+    observed_census = sorted((rows, entries) for _, rows, entries in observed)
+    if sorted((run["rows"], len(run["entry_ids"])) for run in runs) != observed_census:
+        return None
+    expected = [(csv_bytes_commit(verifier, artifacts[run["source"]]), run["rows"], len(run["entry_ids"]))
+                for run in runs]
+    if sorted(expected) != observed:
+        return None
+    return [{"run": run["name"], "document_commit": commitment.hex(), "rows": rows, "entries": entries}
+            for run, (commitment, rows, entries) in zip(runs, expected, strict=True)]
+
+
+def recipient_normalization(verifier: RuntimeFile, source: RuntimeFile, agency: str,
+                            witnesses: list[tuple[bytes, int, int]], boundary: str | None,
+                            *, posting_scope: tuple[bytes, dict] | None = None) -> dict:
+    """Compare complete prepared CSV populations with the verified migration witnesses."""
+    for candidate in (boundary,) if boundary is not None else BALANCE_BOUNDARIES:
+        # An agency-period preparation has one quarter-wide import.
+        if candidate == "agency-period" and len(witnesses) != 1:
+            continue
+        source.check()
+        try:
+            manifest, artifacts = preparation_artifacts(source.path, agency, balance_boundary=candidate)
+        except (ReplayError, SourceError):
+            if boundary is not None:
+                raise
+            source.check()
+            continue
+        source.check()
+        imports = normalized_imports(verifier, manifest["runs"], artifacts, witnesses)
+        if imports is not None:
+            result = {"balance_boundary": candidate, "imports": imports}
+            if posting_scope is not None:
+                book, postings = posting_scope
+                accounts = {code: source_vid(b"fa:vid:account:v1", book, code.encode("utf-8"))
+                            for code in sorted({row["account"] for row in manifest["row_mapping"]})}
+                dimensions = source_dimension_identities(manifest["dimensions"], book)
+                result["source_postings"] = reconcile_omes_postings(manifest, imports, postings, accounts, dimensions)
+            return result
+    raise ValueError("native migration source witnesses differ from the original CSV normalization or census")
+
+
+def source_vid(domain: bytes, *parts: bytes) -> bytes:
+    """Apply the native length-framed identity law and return wire-order bytes."""
+    framed = bytearray(domain)
+    for part in parts:
+        framed.extend(len(part).to_bytes(4, "little"))
+        framed.extend(part)
+    try:
+        digest = subprocess.run(["b3sum", "--no-names"], input=bytes(framed),
+                                capture_output=True, timeout=30, check=False)
+    except FileNotFoundError as error:
+        raise ValueError("source posting identity checks require b3sum on PATH") from error
+    hex_digest = digest.stdout.strip()
+    require(digest.returncode == 0 and re.fullmatch(rb"[0-9a-f]{64}", hex_digest) is not None,
+            "b3sum did not produce a native source identity")
+    return bytes.fromhex(hex_digest[:32].decode("ascii"))
+
+
+def source_dimension_identities(source_dimensions: dict, book: bytes) -> dict:
+    """Derive native VIDs from the authenticated book ID and original chartfield codes."""
+    dimensions = {}
+    for kind, values in source_dimensions.items():
+        dimensions[kind] = {}
+        for spec in values:
+            code = spec["code"]
+            key = source_vid(b"fa:vid:dimension-value:v1", book, kind.encode("utf-8"), code.encode("utf-8"))
+            value = key[::-1].hex()
+            dimensions[kind][code] = {"dimension": DIMENSION_COLUMNS[kind][2], "value": value}
+    return dimensions
+
+
+def reconcile_omes_postings(manifest: dict, imports: list[dict], postings: dict[bytes, list[SourcePosting]],
+                            accounts: dict[str, bytes], dimension_values: dict) -> dict[str, int]:
+    """Match native FullDetail groups within each independently matched import."""
+    groups = defaultdict(list)
+    for row in manifest["row_mapping"]:
+        group = groups[row["run"], row["entry_id"]]
+        require(row["leg"] == len(group) + 1, "invalid source posting ordinal in OMES preparation")
+        values = source_leg_dimensions(row, dimension_values)
+        dimensions = tuple(sorted((value["dimension"], bytes.fromhex(value["value"])[::-1]) for value in values))
+        group.append((accounts[row["account"]], row["cents"], dimensions))
+
+    commits = {item["run"]: bytes.fromhex(item["document_commit"]) for item in imports}
+    require(set(commits.values()) == postings.keys() and len(commits) == len(postings),
+            "OMES posting groups differ from the selected source imports")
+    epoch = dt.date(1970, 1, 1)
+    entries = legs = tagged = 0
+    for run in manifest["runs"]:
+        proposals = postings[commits[run["name"]]]
+        remaining = {f"legacy-full-detail:v1:{index}".encode("ascii"): entry_id
+                     for index, entry_id in enumerate(run["entry_ids"])}
+        require(len(proposals) == len(remaining), "OMES posting group census differs from the original source")
+        for posting in proposals:
+            proposal = Reader(posting.payload[:posting.proposal_len])
+            key, day, period, actual = read_source_posting(proposal, SOURCE_SYSTEM, source_memos=False)
+            require(key in remaining, "OMES posting repeats or is outside the selected source groups")
+            entry_id = remaining.pop(key)
+            month = int(entry_id.split(":")[3])
+            expected_day = (dt.date.fromisoformat(period_end(month)) - epoch).days
+            require(day == expected_day and period == f"FY2024-P{month:02}",
+                    f"authenticated effective date or period differs for OMES source group {entry_id}")
+            require(actual == groups[run["name"], entry_id],
+                    f"authenticated ordered posting legs differ for OMES source group {entry_id}")
+            entries += 1
+            legs += len(actual)
+            tagged += sum(bool(dimensions) for _, _, dimensions in actual)
+    return {"entries": entries, "legs": legs, "tagged_legs": tagged}
+
+
+def ads_source_entry_ids(manifest: dict, rows: Iterable[dict], *, escaped: bool) -> dict[str, str]:
+    """Resolve the displayed migration labels before comparing every proven leg."""
+    expected = {f"{SOURCE_SYSTEM}:{entry}": entry for run in manifest["runs"] for entry in run["entry_ids"]}
+    if escaped:
+        escapes = {code: f"\\u{code:04x}" for code in (*range(32), *range(127, 160))}
+        escapes.update(str.maketrans({"\\": r"\\", "|": r"\p", "\n": r"\n", "\r": r"\r"}))
+        expected = {label.translate(escapes): entry for label, entry in expected.items()}
+    identities = {}
+    for row in rows:
+        label = row["migrated_from"]
+        identity = row["entry_id"]
+        require(label in expected and re.fullmatch(r"[0-9a-f]{32}", identity) is not None,
+                "ADS displays a migration label or journal identity outside the original source preparation")
+        require(identities.setdefault(expected[label], identity) == identity,
+                f"ADS divides source group {expected[label]} across journal entries")
+    require(identities.keys() == set(expected.values()) and len(set(identities.values())) == len(identities),
+            "ADS migration labels do not identify every prepared source entry exactly once")
+    return identities
+
+
+def verify_omes_ads(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Verify a complete OMES ADS package against its original CSV.",
+                                     allow_abbrev=False)
+    parser.add_argument("--package", type=Path, required=True, help="received signed ADS directory")
+    parser.add_argument("--source", type=Path, required=True, help="pinned distribution or complete agency CSV")
+    parser.add_argument("--agency", required=True, help="five-digit OMES business-unit code")
+    parser.add_argument("--balance-boundary", choices=BALANCE_BOUNDARIES, default="fund-class")
+    parser.add_argument("--fa-verify", type=Path, required=True)
+    parser.add_argument("--key", required=True, help="independently trusted checkpoint public key")
+    parser.add_argument("--expect-checkpoint", required=True, help="independently selected signed checkpoint OID")
+    args = parser.parse_args(argv)
+    try:
+        for name, value in (("trusted public key", args.key), ("expected checkpoint OID", args.expect_checkpoint)):
+            require(re.fullmatch(r"[0-9a-f]{64}", value) is not None, f"{name} must be 64 lowercase hex digits")
+        require(re.fullmatch(r"[0-9]{5}", args.agency) is not None, "agency must be a five-digit OMES business-unit code")
+        directory = args.package.resolve(strict=True)
+        submitted = proof_file_snapshot(directory, names=ADS_PUBLIC_FILES)
+        bundle = (directory / "ADS_Proof.fab").read_bytes()
+        require(hashlib.sha256(bundle).hexdigest() == submitted["ADS_Proof.fab"]["sha256"],
+                "ADS proof bundle changed during admission")
+        verifier = RuntimeFile.capture(args.fa_verify)
+        cutoff = period_end(12)
+        day = (dt.date.fromisoformat(cutoff) - dt.date(1970, 1, 1)).days
+        native = run_recipient_verifier(verifier, ["ads", str(directory), "--key", args.key,
+                                        "--through", str(day), "--expect-checkpoint", args.expect_checkpoint])
+        source = RuntimeFile.capture(args.source)
+        prepared, artifacts = preparation_artifacts(source.path, args.agency, balance_boundary=args.balance_boundary)
+        extract = require_ads_dimension_proof(native, prepared["monetary_rows"])
+        selection = {"account_scope": None, "effective_through": cutoff, "checkpoint_oid": args.expect_checkpoint,
+                     "through_seq": extract["known_at_seq"]}
+        require_ads_recipient_proof(native, prepared["monetary_rows"], selection=selection)
+        bundle_manifest, body, prefix = authenticated_ads_prefix(bundle, native)
+        require(bundle_manifest["branch_id"] == "0" * 32 and bundle_manifest["through_seq"] == selection["through_seq"],
+                "OMES ADS must cover the selected trunk prefix")
+        book = bytes.fromhex(bundle_manifest["book_id"])
+        records, witnesses = ads_migration_witnesses(body, prefix.value, bundle_manifest["leaf_count"])
+        commitment = csv_bytes_commit(verifier, artifacts["original-agency.csv"])
+        citations, observed, recorded_imports, _ = original_source_citations(
+            prefix.value, records, witnesses, book, selection["through_seq"], {"original CSV": commitment},
+        )
+        imports = normalized_imports(verifier, prepared["runs"], artifacts, observed)
+        require(imports is not None, "native migration source witnesses differ from the selected CSV normalization or census")
+        entry_count = sum(len(run["entry_ids"]) for run in prepared["runs"])
+        require(extract["entries"] == citations["original CSV"]["entries_citing_source"] == entry_count,
+                "proven ADS entries, original CSV citations and prepared source entries differ")
+
+        detail = directory / "GL_Detail.txt"
+        exported = list(exported_rows(detail, "ads"))
+        coordinate = tomllib.loads((directory / "ADS_Coordinate_Certificate.toml").read_text(encoding="utf-8"))
+        entry_ids = ads_source_entry_ids(prepared, exported, escaped=coordinate["format"] in ADS_ESCAPED_FORMATS)
+        commits_by_entry = {entry_ids[entry]: bytes.fromhex(witness["document_commit"])
+                            for run, witness in zip(prepared["runs"], imports, strict=True)
+                            for entry in run["entry_ids"]}
+        displayed_imports = {(bytes.fromhex(row["entry_id"])[::-1], int(row["recorded_seq"])):
+                             commits_by_entry[row["entry_id"]] for row in exported}
+        require(displayed_imports == recorded_imports, "ADS journal IDs and recorded sequences do not match their verified source runs")
+        dimensions = source_dimension_identities(prepared["dimensions"], book)
+        comparison = verify_exported_legs(prepared, entry_ids, dimensions, detail, "ads")
+        require(prepared["input_sha256"] == source.digest, "original source CSV changed during verification")
+        source.check()
+        proof_file_snapshot(directory, names=ADS_PUBLIC_FILES, expected=submitted)
+        verifier.check()
+    except (OSError, ValueError, KeyError, ReplayError, SourceError, subprocess.SubprocessError) as error:
+        print(json.dumps({"status": "FAIL", "error": str(error)}, sort_keys=True), file=sys.stderr)
+        return 1
+    print(json.dumps({"status": "PASS", "agency": args.agency, "balance_boundary": args.balance_boundary,
+                      "source_observations": prepared["source_rows"], "zero_observations": len(prepared["zero_rows"]),
+                      "source_input_sha256": source.digest, "agency_csv_sha256": prepared["original_selection_sha256"],
+                      "proof_bundle_sha256": submitted["ADS_Proof.fab"]["sha256"], "verifier_sha256": verifier.digest,
+                      "native_verifier_checks": len(native["checks"]), "entries": entry_count,
+                      "recipient_selection": selection, "original_source_citations": citations["original CSV"],
+                      "normalized_imports": imports, "export_comparison": comparison}, sort_keys=True))
+    return 0
+
+
+def verify_existing(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog=f"{Path(sys.argv[0]).name} verify", allow_abbrev=False,
+        description="Verify a source-bound OMES dimension report, its original CSV citations and exact cells.",
+    )
+    parser.add_argument("--artifacts", type=Path, required=True, help="directory with the three public proof files")
+    parser.add_argument("--fa-verify", type=Path, required=True)
+    parser.add_argument("--key", required=True, help="independently trusted checkpoint public key")
+    parser.add_argument("--expect", required=True, help="independently retained report certificate digest")
+    parser.add_argument("--source", type=Path, required=True, help="pinned distribution or complete agency CSV")
+    parser.add_argument("--agency", required=True)
+    parser.add_argument("--balance-boundary", choices=BALANCE_BOUNDARIES,
+                        help="require this exact normalization boundary; otherwise check the documented profiles")
+    parser.add_argument("--period", choices=PERIODS, required=True)
+    parser.add_argument("--dimension", choices=tuple(DIMENSION_COLUMNS), required=True)
+    parser.add_argument("--value", required=True, help="exact original dimension code")
+    parser.add_argument("--known-at", type=int, required=True, help="expected recorded sequence")
+    parser.add_argument("--check-postings", action="store_true",
+                        help="reconcile every authenticated OMES migration leg; requires b3sum on PATH")
+    args = parser.parse_args(argv)
+    record = {"status": "FAIL"}
+    try:
+        for name, value in (("trusted public key", args.key), ("expected certificate", args.expect)):
+            require(re.fullmatch(r"[0-9a-f]{64}", value, re.ASCII) is not None,
+                    f"{name} must be 64 lowercase hex digits")
+        require(0 <= args.known_at < 2**64, "expected recorded sequence is outside the native range")
+        source = RuntimeFile.capture(args.source)
+        selected, source_identity = recipient_source_control(source, args.agency, args.period,
+                                                             args.dimension, args.value)
+        directory = args.artifacts.resolve(strict=True)
+        submitted = proof_file_snapshot(directory)
+        bundle = directory / "report.fab"
+        bundle_bytes = bundle.read_bytes()
+        require({"bytes": len(bundle_bytes), "sha256": hashlib.sha256(bundle_bytes).hexdigest()}
+                == submitted["report.fab"], "report bundle changed before native verification")
+        verifier = RuntimeFile.capture(args.fa_verify)
+        accepted = run_recipient_verifier(
+            verifier, ["report", str(bundle), "--key", args.key,
+             "--checkpoint", str(directory / "checkpoint.bin"), "--receipt", str(directory / "report.receipt"),
+             "--expect", args.expect],
+        )
+        record.update(native_verdict=accepted["verdict"], native_checks=len(accepted["checks"]))
+        doc_commit = recipient_document_commit(verifier, source, source_identity)
+        closure = inspect(bundle_bytes, source_bound=True, require_fragments=False,
+                          original_documents={"original CSV": doc_commit}, include_source_postings=args.check_postings)
+        require(closure["certificate_digest"] == args.expect, "authenticated certificate differs from the request")
+        require(closure["known_at"] == args.known_at, "authenticated recorded sequence differs from the request")
+        comparison = reconcile_source_output(closure, selected, args.dimension)
+        comparison["scope"] = "Exact report cells compared with the recipient's pinned original-source controls."
+        posting_scope = None
+        if args.check_postings:
+            require(closure["branch"] == "0" * 32, "OMES posting comparison requires a trunk report")
+            posting_scope = bytes.fromhex(closure["book"]), closure["migration_postings"]
+        normalization = recipient_normalization(verifier, source, args.agency, closure["normalized_source_witnesses"],
+                                                args.balance_boundary, posting_scope=posting_scope)
+        source.check()
+        proof_file_snapshot(directory, expected=submitted)
+        record.update(status="PASS", book=closure["book"], certificate=args.expect, known_at=args.known_at,
+                      source=source_identity, source_comparison=comparison,
+                      original_source_citations=closure["original_source_citations"]["original CSV"],
+                      migration_source_witnesses=closure["migration_source_witnesses"],
+                      normalization=normalization,
+                      proof_files=submitted, verifier_sha256=verifier.digest)
+    except (OSError, ValueError, ReplayError, subprocess.SubprocessError) as error:
+        record["error"] = str(error)
+        print(json.dumps(record, sort_keys=True), file=sys.stderr)
+        return 1
+    print(json.dumps(record, sort_keys=True))
+    return 0
+
+
+def verify_house_journal(journal: RuntimeFile, normalized_csv: bytes, expected: dict,
+                         recorded_entries: dict[str, tuple[str, int]], *,
+                         known_at: int, cutoff: dt.date) -> dict:
+    """Match the optional plaintext journal to the verified House report and source rows."""
+    from house_disbursements_replay import check_export_rows
+    from plaintext_oracle import read_native_csv
+    from run_live import CheckError
+
+    content = journal.path.read_bytes()
+    require(hashlib.sha256(content).hexdigest() == journal.digest, "House CSV changed before comparison")
+    coordinate, _, _, rows = read_native_csv(content.decode("utf-8"))
+    require(coordinate["base"] == "USD@2" and coordinate["effective_through"] == cutoff.isoformat()
+            and int(coordinate["known_at"]) == known_at and int(coordinate["entries"]) == expected["entry_count"],
+            "House CSV journal coordinate differs from the signed report or source census")
+    originals = csv.DictReader(io.StringIO(normalized_csv.decode("utf-8"), newline=""), strict=True)
+    try:
+        counts = check_export_rows(rows, originals, expected, recorded_entries=recorded_entries)
+    except CheckError as error:
+        raise ValueError(str(error)) from error
+    journal.check()
+    return {"sha256": journal.digest, **counts}
+
+
+def verify_house(argv: list[str]) -> int:
+    """Verify the complete selected office's published quarter without its book."""
+    sys.path.insert(0, str(ROOT / "tools/public-data"))
+    import house_disbursements as house
+
+    parser = argparse.ArgumentParser(description=verify_house.__doc__)
+    parser.add_argument("--artifacts", type=Path, required=True, help="directory with the three public House proof files")
+    parser.add_argument("--fa-verify", type=Path, required=True)
+    parser.add_argument("--key", required=True, help="independently trusted checkpoint public key")
+    parser.add_argument("--expect", required=True, help="independently retained report certificate digest")
+    parser.add_argument("--known-at", type=int, required=True, help="expected recorded sequence")
+    parser.add_argument("--detail", type=Path, required=True, help="complete original pinned House detail CSV")
+    parser.add_argument("--summary", type=Path, required=True, help="complete original pinned House summary CSV")
+    parser.add_argument("--organization", required=True, help="exact publisher organization label")
+    parser.add_argument("--journal", type=Path, help="optional native CSV-GL journal from the same signed snapshot")
+    args = parser.parse_args(argv)
+    record = {"status": "FAIL"}
+    try:
+        for name, value in (("trusted public key", args.key), ("expected certificate", args.expect)):
+            require(re.fullmatch(r"[0-9a-f]{64}", value, re.ASCII) is not None,
+                    f"{name} must be 64 lowercase hex digits")
+        require(0 <= args.known_at < 2**64, "expected recorded sequence is outside the native range")
+        directory = args.artifacts.resolve(strict=True)
+        bundle, checkpoint, receipt = (directory / name for name in HOUSE_PUBLIC_FILES)
+        submitted = proof_file_snapshot(directory, names=HOUSE_PUBLIC_FILES)
+        require(0 < submitted[bundle.name]["bytes"] <= 64 * 1024 * 1024, "House report bundle exceeds its native bound")
+        bundle_bytes = bundle.read_bytes()
+        require({"bytes": len(bundle_bytes), "sha256": hashlib.sha256(bundle_bytes).hexdigest()}
+                == submitted[bundle.name], "report bundle changed before native verification")
+        verifier = RuntimeFile.capture(args.fa_verify)
+        accepted = run_recipient_verifier(verifier, ["report", str(bundle), "--key", args.key,
+                                           "--checkpoint", str(checkpoint), "--receipt", str(receipt),
+                                           "--expect", args.expect])
+        record.update(native_verdict=accepted["verdict"], native_checks=len(accepted["checks"]))
+
+        spec = house.load_spec()
+        sources = {kind: RuntimeFile.capture(path) for kind, path in (("detail", args.detail), ("summary", args.summary))}
+        detail, summary = (house.acquire_source(kind, spec, sources[kind].path) for kind in sources)
+        prepared = house.build_bundle(detail, summary, args.organization, spec=spec)
+        expected = json.loads(prepared["expected_tb.json"])
+        documents = {name: document_commit(verifier, source.path, kind=SPREADSHEET_KIND)
+                     for name, source in sources.items()}
+        source_commit = csv_bytes_commit(verifier, prepared["legacy.csv"])
+        closure = inspect(bundle_bytes, source_bound=True, require_fragments=False, stock=True,
+                          original_documents=documents,
+                          normalized_source=(source_commit, expected["leg_count"], expected["entry_count"]),
+                          house_normalization=(prepared["legacy.csv"], expected["source_system"]))
+        require(closure["certificate_digest"] == args.expect, "authenticated certificate differs from the request")
+        require(closure["known_at"] == args.known_at and closure["branch"] == "0" * 32,
+                "authenticated recorded sequence or branch differs from the requested trunk report")
+
+        cutoff = dt.date.fromisoformat(spec["period_end"]) - dt.timedelta(days=1)
+        control = next((row for row in expected["controls"] if row["at_date"] == cutoff.isoformat()), None)
+        require(control is not None, "original House publications contain no quarter-end control")
+        selected = {"period": control["period"], "account_nets": {}, "gross_cents": {}}
+        for account in control["accounts"]:
+            code = account["account"]
+            selected["account_nets"][code] = int(account["signed_minor"])
+            selected["gross_cents"][f"{code}:debit"] = int(account["debit_minor"])
+            selected["gross_cents"][f"{code}:credit"] = int(account["credit_minor"])
+        compared = reconcile_stock_cells(closure, selected, cutoff)
+        if args.journal is not None:
+            record["journal"] = verify_house_journal(RuntimeFile.capture(args.journal), prepared["legacy.csv"], expected,
+                                                     closure["house_recorded_entries"], known_at=closure["known_at"],
+                                                     cutoff=cutoff)
+        for source in sources.values():
+            source.check()
+        proof_file_snapshot(directory, names=HOUSE_PUBLIC_FILES, expected=submitted)
+        record.update(status="PASS", organization=args.organization, book=closure["book"], certificate=args.expect,
+                      known_at=args.known_at, period=control["period"], effective_through=cutoff.isoformat(),
+                      source_sha256={kind: source.digest for kind, source in sources.items()},
+                      source_stats=expected["source_stats"], source_cells=compared,
+                      source_postings=closure["source_postings"],
+                      normalized_source={"document_commit": source_commit.hex(), "entries": expected["entry_count"],
+                                         "rows": expected["leg_count"]},
+                      original_source_citations=closure["original_source_citations"],
+                      verifier_sha256=verifier.digest, proof_files=submitted,
+                      scope="Complete selected House organization under the published expenditure analysis model and caller-trusted checkpoint key.")
+    except (OSError, ValueError, ReplayError, subprocess.SubprocessError) as error:
+        record["error"] = str(error)
+        print(json.dumps(record, sort_keys=True), file=sys.stderr)
+        return 1
+    print(json.dumps(record, sort_keys=True))
+    return 0
 
 
 def public_example(out: Path, key: str, certificate: str, source_bound: bool,
@@ -441,11 +1259,20 @@ def public_example(out: Path, key: str, certificate: str, source_bound: bool,
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["verify"]:
+        return verify_existing(argv[1:])
+    if argv[:1] == ["verify-house"]:
+        return verify_house(argv[1:])
+    if argv[:1] == ["verify-ads"]:
+        return verify_omes_ads(argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Use verify, verify-house or verify-ads to check a received package.")
     parser.add_argument("--run", required=True, type=Path, help="completed public-ledger output")
     parser.add_argument("--out", required=True, type=Path, help="new sibling proof directory")
     parser.add_argument("--fa", required=True, type=Path)
     parser.add_argument("--fa-verify", required=True, type=Path)
+    parser.add_argument("--replay-source-dir", type=Path, default=ROOT / "scripts",
+                        help="directory with the original pinned public_ledger.py and public_ledger_source.py")
     binding = parser.add_mutually_exclusive_group()
     binding.add_argument("--source-bound", dest="source_bound", action="store_true", default=None,
                          help="require source binding; canonical replay pins are inherited when omitted")
@@ -495,8 +1322,8 @@ def main(argv: list[str] | None = None) -> int:
                    "original_book": book_path,
                    "source_manifest": manifest_path,
                    "fa": binary, "fa_verify": verifier, "helper": Path(__file__).resolve(),
-                   "driver": ROOT / "scripts/public_ledger.py",
-                   "normalizer": ROOT / "scripts/public_ledger_source.py"}
+                   "driver": args.replay_source_dir / "public_ledger.py",
+                   "normalizer": args.replay_source_dir / "public_ledger_source.py"}
         pins = {name: sha(path) for name, path in watched.items()}
         require(pins["original_book"] == original_book_sha,
                 "original recovery book identity changed during admission")
@@ -524,7 +1351,7 @@ def main(argv: list[str] | None = None) -> int:
             command += arguments + ["--json"]
             item = {"command": command}
             try:
-                result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=600)
+                result = run_native_command(command)
                 item.update(exit=result.returncode, stdout=result.stdout, stderr=result.stderr)
             except subprocess.TimeoutExpired as error:
                 def text(value: str | bytes | None) -> str:

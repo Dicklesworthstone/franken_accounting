@@ -167,6 +167,40 @@ probe_binaries() {
   done
 }
 
+restore_previous_set() {
+  local bin restored=0
+  for bin in "${BINS[@]}"; do
+    # Preparing the complete set precedes publication. A successful rename
+    # consumes its staged file, even if a signal arrived immediately after it.
+    [ ! -e "$PUBLICATION/new/$bin" ] || continue
+    if [ -f "$PUBLICATION/previous/$bin" ]; then
+      mv -f "$PUBLICATION/previous/$bin" "$INSTALL_DESTINATION/$bin" || restored=1
+    else
+      mv -f "$INSTALL_DESTINATION/$bin" "$PUBLICATION/unpublished/$bin" || restored=1
+    fi
+  done
+  return "$restored"
+}
+
+finish_publication() {
+  local status=$?
+  trap - EXIT
+  trap '' INT TERM
+  if [ "$PUBLISH_STARTED" -eq 1 ] && [ "$PUBLISH_DONE" -eq 0 ]; then
+    if restore_previous_set; then
+      printf '[fa-install] restored the previous executable set\n' >&2
+    else
+      printf '[fa-install] error: could not finish restoring the previous set; recovery files at %s\n' "$PUBLICATION" >&2
+      status=1
+    fi
+  fi
+  if ! mv -f "$PUBLICATION_LOCK" "$PUBLICATION/released-lock"; then
+    printf '[fa-install] error: could not release destination lock: %s\n' "$PUBLICATION_LOCK" >&2
+    status=1
+  fi
+  exit "$status"
+}
+
 if [ -n "$ARTIFACT_DIR" ]; then
   [ -d "$ARTIFACT_DIR" ] || err "artifact directory does not exist: $ARTIFACT_DIR"
   stage_binaries "$ARTIFACT_DIR"
@@ -190,7 +224,7 @@ elif [ "$FROM_SOURCE" -eq 1 ]; then
   # Cargo reports the executable selected by THIS invocation, including fresh
   # cache hits, configured targets and CARGO_TARGET_DIR. Never guess a path or
   # fall back to possibly stale repo-local binaries. Retain the whole stream.
-  python3 -B - "$ROOT" "$WORK/cargo-build.jsonl" "$STAGE" <<'PY'
+  python3 -B -c '
 import json
 import pathlib
 import shutil
@@ -211,7 +245,7 @@ def strict_object(pairs):
 
 try:
     for line in messages.read_text().splitlines():
-        # Other build tools can write diagnostics to Cargo's stdout. JSON-looking
+        # Other build tools can write diagnostics to stdout. JSON-looking
         # lines must parse; plain diagnostics are retained but never evidence.
         if not line.lstrip().startswith("{"):
             continue
@@ -252,7 +286,7 @@ try:
 except (OSError, ValueError, TypeError, AttributeError) as error:
     print(f"[fa-install] ERROR: source artifact selection: {error}", file=sys.stderr)
     sys.exit(1)
-PY
+' "$ROOT" "$WORK/cargo-build.jsonl" "$STAGE"
 else
   OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
   case "$OS" in linux|darwin) ;; *) err "unsupported operating system: $OS" ;; esac
@@ -287,25 +321,54 @@ if [ "$SKIP_HASH_CHECK" -eq 1 ]; then
 fi
 probe_binaries "$STAGE" candidate
 
-# Preflight the whole destination before replacing any member. Publication is
-# four ordinary installs, not an atomic multi-file upgrade or rollback.
+# Serialize publication within this destination and reserve every replacement
+# on its filesystem before changing any existing executable.
 if [ -e "$DEST" ] || [ -L "$DEST" ]; then
   [ -d "$DEST" ] && [ -w "$DEST" ] || err "destination is not a writable directory: $DEST"
 fi
-for bin in "${BINS[@]}"; do
-  if [ -e "$DEST/$bin" ] || [ -L "$DEST/$bin" ]; then
-    [ -f "$DEST/$bin" ] && [ ! -L "$DEST/$bin" ] && [ -w "$DEST/$bin" ] \
-      || err "destination member is not a writable regular file: $DEST/$bin"
-  fi
-done
 mkdir -p "$DEST"
+INSTALL_DESTINATION="$(cd "$DEST" && pwd -P)"
+PUBLICATION="$(mktemp -d "$INSTALL_DESTINATION/.fa-install.XXXXXX")"
+PUBLICATION_LOCK="$INSTALL_DESTINATION/.fa-install-lock"
+PUBLISH_STARTED=0
+PUBLISH_DONE=0
+mkdir "$PUBLICATION_LOCK" || err "cannot acquire destination lock: $PUBLICATION_LOCK"
+trap finish_publication EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir "$PUBLICATION/new" "$PUBLICATION/previous" "$PUBLICATION/unpublished"
+log "destination recovery files retained at $PUBLICATION"
+
 for bin in "${BINS[@]}"; do
-  install -m 0755 "$STAGE/$bin" "$DEST/$bin"
+  current="$INSTALL_DESTINATION/$bin"
+  if [ -e "$current" ] || [ -L "$current" ]; then
+    [ -f "$current" ] && [ ! -L "$current" ] && [ -w "$current" ] \
+      || err "destination member is not a writable regular file: $current"
+    # A link keeps the original inode and metadata available for restoration.
+    # Fall back to a metadata-preserving copy on filesystems without links.
+    if ! ln "$current" "$PUBLICATION/previous/$bin" 2>"$PUBLICATION/link-$bin.stderr"; then
+      cp -p "$current" "$PUBLICATION/previous/$bin" || err "could not retain previous executable: $current"
+    fi
+  fi
+  install -m 0755 "$STAGE/$bin" "$PUBLICATION/new/$bin" || err "could not stage destination executable: $bin"
+  staged_digest="$(digest "$STAGE/$bin")"
+  prepared_digest="$(digest "$PUBLICATION/new/$bin")"
+  [ "$staged_digest" = "$prepared_digest" ] || err "destination staging bytes differ for $bin"
+done
+
+PUBLISH_STARTED=1
+for bin in "${BINS[@]}"; do
+  mv -f "$PUBLICATION/new/$bin" "$INSTALL_DESTINATION/$bin" || err "could not publish destination executable: $bin"
+done
+if [ "$RUN_VERIFY" -eq 1 ]; then
+  probe_binaries "$INSTALL_DESTINATION" installed
+fi
+PUBLISH_DONE=1
+for bin in "${BINS[@]}"; do
   log "installed $DEST/$bin"
 done
 
 if [ "$RUN_VERIFY" -eq 1 ]; then
-  probe_binaries "$DEST" installed
   if [ "$SKIP_HASH_CHECK" -eq 1 ]; then
     log "UNVERIFIED installation: all four executable probes passed; checksums were skipped"
   elif [ "$FROM_SOURCE" -eq 1 ]; then

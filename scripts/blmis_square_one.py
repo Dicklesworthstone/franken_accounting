@@ -356,9 +356,7 @@ def verify_rows(rows: list[dict], metadata: dict) -> dict:
     return diagnostics(rows, metadata)
 
 
-def load_fixture(directory: Path = FIXTURE_DIR) -> tuple[list[dict], dict]:
-    raw = (directory / "rows.csv").read_bytes()
-    meta = (directory / "source.json").read_bytes()
+def _decode_fixture_bytes(raw: bytes, meta: bytes) -> tuple[list[dict], dict]:
     require(digest(raw) == ROWS_SHA256, "source rows SHA-256 differs from the committed pin")
     require(digest(meta) == METADATA_SHA256, "source metadata SHA-256 differs from the committed pin")
     reader = csv.DictReader(io.StringIO(raw.decode("utf-8"), newline=""), strict=True)
@@ -367,6 +365,10 @@ def load_fixture(directory: Path = FIXTURE_DIR) -> tuple[list[dict], dict]:
     metadata = json.loads(meta)
     verify_rows(rows, metadata)
     return rows, metadata
+
+
+def load_fixture(directory: Path = FIXTURE_DIR) -> tuple[list[dict], dict]:
+    return _decode_fixture_bytes((directory / "rows.csv").read_bytes(), (directory / "source.json").read_bytes())
 
 
 def verify_pdf(path: Path) -> bytes:
@@ -414,6 +416,12 @@ def extract_pdf(path: Path, *, layout_out: Path | None = None) -> tuple[bytes, b
     require(digest(raw) == ROWS_SHA256 and digest(meta) == METADATA_SHA256,
             "PDF extraction differs from the reviewed fixture; investigate drift, never regenerate pins automatically")
     return raw, meta
+
+
+def read_pdf_rows(path: Path) -> list[dict]:
+    """Decode and validate the independently pinned original PDF extraction."""
+    rows, _ = _decode_fixture_bytes(*extract_pdf(path))
+    return rows
 
 
 def package_payloads(directory: Path) -> tuple[dict, dict[str, bytes]]:

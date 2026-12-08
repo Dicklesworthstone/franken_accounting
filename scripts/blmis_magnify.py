@@ -14,6 +14,7 @@ from collections.abc import Callable
 import csv
 import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -40,6 +41,8 @@ SOURCE_SHA256 = "25055acd72befe051e8939b528ebcf47be996edcbaa04c712efeb3ebb8dba8e
 ROWS_SHA256 = "f10a7bc474512a0f4db4b457d4865a4ff7909053f28f24e3dfa023afb60cf697"
 METADATA_SHA256 = "7350a15658dfc63da0386f8b17ca19acc09c454938df5abf94ca78e96e89fc80"
 PDF_PAGES = tuple(range(112, 163))
+PDFTOTEXT_FLAGS = ("-layout", "-f", "112", "-l", "162", "-", "-")
+ALTERNATE_RENDERER = "FA_BLMIS_MAGNIFY_ALT_PDFTOTEXT"
 CASH_ACCOUNT = "BLMIS-CASH"
 TRANSFER_ACCOUNT = "BLMIS-TRANSFER"
 ACCOUNTS = {
@@ -448,8 +451,7 @@ def verify_rows(rows: list[dict], metadata: dict) -> dict:
     return diagnostics(rows, metadata)
 
 
-def load_fixture(directory: Path = FIXTURE_DIR) -> tuple[list[dict], dict]:
-    raw, meta = (directory / "rows.csv").read_bytes(), (directory / "source.json").read_bytes()
+def _decode_fixture_bytes(raw: bytes, meta: bytes) -> tuple[list[dict], dict]:
     require(digest(raw) == ROWS_SHA256, "source rows SHA-256 differs from the committed pin")
     require(digest(meta) == METADATA_SHA256, "source metadata SHA-256 differs from the committed pin")
     reader = csv.DictReader(io.StringIO(raw.decode("utf-8"), newline=""), strict=True)
@@ -457,6 +459,10 @@ def load_fixture(directory: Path = FIXTURE_DIR) -> tuple[list[dict], dict]:
     rows, metadata = [row_values(row) for row in reader], json.loads(meta)
     verify_rows(rows, metadata)
     return rows, metadata
+
+
+def load_fixture(directory: Path = FIXTURE_DIR) -> tuple[list[dict], dict]:
+    return _decode_fixture_bytes((directory / "rows.csv").read_bytes(), (directory / "source.json").read_bytes())
 
 
 def computation_order(rows: list[dict]) -> list[dict]:
@@ -484,22 +490,67 @@ def fetch(output: Path) -> None:
         stream.write(raw)
 
 
-def extract_pdf(path: Path, *, layout_out: Path | None = None) -> tuple[bytes, bytes]:
-    original = verify_pdf(path)
+def render_pdf(original: bytes, command: list[str]) -> bytes:
     try:
-        result = subprocess.run(["pdftotext", "-layout", "-f", "112", "-l", "162", "-", "-"],
-                                input=original, capture_output=True, timeout=30, check=False)
+        result = subprocess.run(command, input=original, capture_output=True, timeout=30, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise EnvironmentError(f"pdftotext unavailable: {exc}; install Poppler; no retained-row fallback") from exc
-    require(result.returncode == 0, "pdftotext could not extract the pinned source")
-    if layout_out is not None:
-        with layout_out.open("xb") as stream:
-            stream.write(result.stdout)
-    rows, metadata = parse_layout(result.stdout.decode("utf-8", errors="strict"))
+        raise EnvironmentError(f"{command[0]} unavailable: {exc}; install Poppler; no retained-row fallback") from exc
+    require(result.returncode == 0, f"{command[0]} could not extract the pinned source")
+    require(len(result.stdout) <= 2_000_000, "unexpectedly large Magnify table extraction")
+    return result.stdout
+
+
+def select_reviewed_pages(primary: bytes, alternate: bytes, page_hashes: list[str]) -> tuple[bytes, list[int]]:
+    candidates = [layout.split(b"\f") for layout in (primary, alternate)]
+    require(all(len(pages) == len(PDF_PAGES) + 1 and not pages[-1] for pages in candidates),
+            "expected exactly fifty-one form-feed-terminated Magnify table pages from each renderer")
+    selected, alternate_pages = [], []
+    for number, first, second, expected in zip(PDF_PAGES, candidates[0][:-1], candidates[1][:-1],
+                                               page_hashes, strict=True):
+        if digest(first) == expected:
+            selected.append(first)
+        else:
+            require(digest(second) == expected, f"neither renderer reproduced reviewed Magnify PDF page {number}")
+            selected.append(second)
+            alternate_pages.append(number)
+    return b"\f".join([*selected, b""]), alternate_pages
+
+
+def extract_pdf(path: Path, *, layout_out: Path | None = None) -> tuple[bytes, bytes, dict | None]:
+    original = verify_pdf(path)
+    layout = render_pdf(original, ["pdftotext", *PDFTOTEXT_FLAGS])
+    raw_metadata = (FIXTURE_DIR / "source.json").read_bytes()
+    require(digest(raw_metadata) == METADATA_SHA256, "source metadata SHA-256 differs from the committed pin")
+    reviewed = json.loads(raw_metadata)["extraction"]
+    primary_digest = digest(layout)
+    alternate_rendering = None
+    if primary_digest != reviewed["utf8_sha256"]:
+        alternate = os.environ.get(ALTERNATE_RENDERER)
+        if not alternate:
+            raise SourceError(f"pdftotext layout differs from reviewed Magnify source; set {ALTERNATE_RENDERER} "
+                              "to another pdftotext executable that reproduces the affected pages")
+        require(Path(alternate).is_absolute(), f"{ALTERNATE_RENDERER} must name an absolute executable path")
+        command = [alternate, *PDFTOTEXT_FLAGS]
+        other = render_pdf(original, command)
+        layout, pages = select_reviewed_pages(layout, other, reviewed["page_utf8_sha256"])
+        require(digest(layout) == reviewed["utf8_sha256"], "selected Magnify layout differs from the reviewed SHA-256")
+        alternate_rendering = {"command": command, "pdf_pages": pages, "primary_layout_sha256": primary_digest,
+                               "alternate_layout_sha256": digest(other)}
+    rows, metadata = parse_layout(layout.decode("utf-8", errors="strict"))
     raw, meta = csv_bytes(ROW_COLUMNS, rows), json_bytes(metadata)
     require(digest(raw) == ROWS_SHA256 and digest(meta) == METADATA_SHA256,
             "extraction differs from reviewed source pins; investigate drift, never regenerate pins automatically")
-    return raw, meta
+    if layout_out is not None:
+        with layout_out.open("xb") as stream:
+            stream.write(layout)
+    return raw, meta, alternate_rendering
+
+
+def read_pdf_rows(path: Path) -> list[dict]:
+    """Verify the original PDF and return its complete posting-order population."""
+    raw, meta, _ = extract_pdf(path)
+    rows, _ = _decode_fixture_bytes(raw, meta)
+    return computation_order(rows)
 
 
 def package_payloads(directory: Path) -> tuple[dict, dict[str, bytes]]:
@@ -586,7 +637,7 @@ def prepare_pdf(output: Path, pdf: Path | None = None, *, on_created: Callable[[
     extracted = output / "extracted-source"
     extracted.mkdir()
     layout = extracted / "layout.txt"
-    raw, meta = extract_pdf(original, layout_out=layout)
+    raw, meta, alternate_rendering = extract_pdf(original, layout_out=layout)
     for name, value in (("rows.csv", raw), ("source.json", meta)):
         with (extracted / name).open("xb") as stream:
             stream.write(value)
@@ -597,10 +648,12 @@ def prepare_pdf(output: Path, pdf: Path | None = None, *, on_created: Callable[[
         retained[path.relative_to(output).as_posix()] = {"bytes": len(value), "sha256": digest(value)}
     extraction = {"format": "fa-blmis-magnify-pdf-extraction-v1", "mode": "original_pdf_extracted_this_run",
                   "source_url": SOURCE_URL, "source_sha256": SOURCE_SHA256,
-                  "command": ["pdftotext", "-layout", "-f", "112", "-l", "162", "-", "-"],
+                  "command": ["pdftotext", *PDFTOTEXT_FLAGS],
                   "stdin": "The complete verified original PDF bytes, not an excerpt or reconstructed PDF.",
                   "pdf_pages": list(PDF_PAGES), "source_rows": manifest["source_rows"],
                   "reviewed_rows_sha256": ROWS_SHA256, "reviewed_metadata_sha256": METADATA_SHA256, "retained": retained}
+    if alternate_rendering is not None:
+        extraction["alternate_rendering"] = alternate_rendering
     manifest["source_extraction"] = extraction
     payloads["extraction.json"] = json_bytes(extraction)
     manifest["outputs"].update(retained)
@@ -634,7 +687,7 @@ def main(argv: list[str] | None = None) -> int:
             result = {"source_bytes": SOURCE_BYTES, "source_sha256": SOURCE_SHA256}
         elif args.command == "extract":
             require(not args.out.exists(), "extraction destination already exists")
-            raw, meta = extract_pdf(args.pdf)
+            raw, meta, _ = extract_pdf(args.pdf)
             args.out.mkdir(parents=True, exist_ok=False)
             for name, value in (("rows.csv", raw), ("source.json", meta)):
                 with (args.out / name).open("xb") as stream:

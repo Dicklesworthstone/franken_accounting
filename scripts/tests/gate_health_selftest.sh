@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # =============================================================================
 # scripts/tests/gate_health_selftest.sh — Self-test for scripts/gate_health.sh
-# (bead fa-abhg)
+# (beads fa-abhg, fa-abhg.1)
 #
 # Acceptance test cases:
 #   - scripts/tests/gate_health_selftest.sh::healthy_workers_pass
 #   - scripts/tests/gate_health_selftest.sh::low_disk_is_fail
 #   - scripts/tests/gate_health_selftest.sh::insufficient_slots_is_fail
+#   - scripts/tests/gate_health_selftest.sh::live_status_success
+#   - scripts/tests/gate_health_selftest.sh::live_status_nonzero_is_unrun
 # =============================================================================
 
 set -uo pipefail
@@ -23,24 +25,23 @@ if [ "$git_env_rc" -ne 0 ]; then
 fi
 while IFS= read -r git_variable; do
   [ -z "$git_variable" ] || unset "$git_variable"
-done <<<"$git_local_env"
+done < <(printf '%s\n' "$git_local_env")
 # shellcheck source=../lib/gate_verdict.sh
 source "$ROOT/scripts/lib/gate_verdict.sh"
 
 GATE_HEALTH="$ROOT/scripts/gate_health.sh"
 gate_init "gate-health-selftest"
 
-WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/fa-gate-health-selftest.XXXXXX")"
-cleanup() {
-  rm -rf "$WORK_DIR"
-}
-trap cleanup EXIT
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/fa-gate-health-selftest.XXXXXX")" || exit 2
+printf 'fixtures=%s\n' "$WORK_DIR"
+# Nested checks judge the fixture input and explicitly selected Git history.
+# The outer verdict still covers the repository tree that owns this test.
+cd "$WORK_DIR" || exit 2
 
 # -----------------------------------------------------------------------------
 # Case 1: healthy_workers_pass
 # -----------------------------------------------------------------------------
-cat >"$WORK_DIR/healthy.json" <<'EOF'
-{
+printf '%s\n' '{
   "api_version": "1.0",
   "data": {
     "daemon": {
@@ -70,16 +71,15 @@ cat >"$WORK_DIR/healthy.json" <<'EOF'
       ]
     }
   }
-}
-EOF
+}' >"$WORK_DIR/healthy.json"
 
-out_healthy="$(bash "$GATE_HEALTH" --status-json "$WORK_DIR/healthy.json" --workers "hz2,vmi1152480" --min-free-gb 15.0 --min-free-pct 5.0 2>&1)"
+out_healthy="$(bash "$GATE_HEALTH" --status-json "$WORK_DIR/healthy.json" --repo "$WORK_DIR" --workers "hz2,vmi1152480" --min-free-gb 15.0 --min-free-pct 5.0 2>&1)"
 rc_healthy=$?
 if [ "$rc_healthy" -eq 0 ] \
-  && grep -q '^PASS worker-hz2 ' <<<"$out_healthy" \
-  && grep -q '^PASS worker-vmi1152480 ' <<<"$out_healthy" \
-  && grep -q '^PASS gate-capacity ' <<<"$out_healthy" \
-  && grep -q '^GATE_HEALTH_SUMMARY=' <<<"$out_healthy"; then
+  && grep -q '^PASS worker-hz2 ' < <(printf '%s\n' "$out_healthy") \
+  && grep -q '^PASS worker-vmi1152480 ' < <(printf '%s\n' "$out_healthy") \
+  && grep -q '^PASS gate-capacity ' < <(printf '%s\n' "$out_healthy") \
+  && grep -q '^GATE_HEALTH_SUMMARY=' < <(printf '%s\n' "$out_healthy"); then
   gate_pass "healthy_workers_pass" "healthy designated workers pass with slots and disk headroom logged"
 else
   gate_fail "healthy_workers_pass" "rc=$rc_healthy out=$out_healthy"
@@ -88,8 +88,7 @@ fi
 # -----------------------------------------------------------------------------
 # Case 2: low_disk_is_fail
 # -----------------------------------------------------------------------------
-cat >"$WORK_DIR/low_disk.json" <<'EOF'
-{
+printf '%s\n' '{
   "api_version": "1.0",
   "data": {
     "daemon": {
@@ -119,12 +118,12 @@ cat >"$WORK_DIR/low_disk.json" <<'EOF'
       ]
     }
   }
-}
-EOF
+}' >"$WORK_DIR/low_disk.json"
 
-out_low_disk="$(bash "$GATE_HEALTH" --status-json "$WORK_DIR/low_disk.json" --workers "hz2,vmi1152480" --min-free-gb 15.0 --min-free-pct 5.0 2>&1)"
+out_low_disk="$(bash "$GATE_HEALTH" --status-json "$WORK_DIR/low_disk.json" --repo "$WORK_DIR" --workers "hz2,vmi1152480" --min-free-gb 15.0 --min-free-pct 5.0 2>&1)"
 rc_low_disk=$?
-if [ "$rc_low_disk" -ne 0 ] && grep -q '^FAIL worker-vmi1152480-disk ' <<<"$out_low_disk"; then
+if [ "$rc_low_disk" -ne 0 ] \
+  && grep -q '^FAIL worker-vmi1152480-disk ' < <(printf '%s\n' "$out_low_disk"); then
   gate_pass "low_disk_is_fail" "below-threshold disk on vmi1152480 emitted anchored FAIL line and exited non-zero (rc=$rc_low_disk)"
 else
   gate_fail "low_disk_is_fail" "expected non-zero exit and FAIL worker-vmi1152480-disk (rc=$rc_low_disk out=$out_low_disk)"
@@ -133,8 +132,7 @@ fi
 # -----------------------------------------------------------------------------
 # Case 3: insufficient_slots_is_fail
 # -----------------------------------------------------------------------------
-cat >"$WORK_DIR/busy.json" <<'EOF'
-{
+printf '%s\n' '{
   "api_version": "1.0",
   "data": {
     "daemon": {
@@ -164,14 +162,13 @@ cat >"$WORK_DIR/busy.json" <<'EOF'
       ]
     }
   }
-}
-EOF
+}' >"$WORK_DIR/busy.json"
 
-out_busy="$(bash "$GATE_HEALTH" --status-json "$WORK_DIR/busy.json" --workers "hz2,vmi1152480" --min-admissible-slots 1 2>&1)"
+out_busy="$(bash "$GATE_HEALTH" --status-json "$WORK_DIR/busy.json" --repo "$WORK_DIR" --workers "hz2,vmi1152480" --min-admissible-slots 1 2>&1)"
 rc_busy=$?
 if [ "$rc_busy" -ne 0 ] \
-  && grep -q '^FAIL worker-vmi1152480-health ' <<<"$out_busy" \
-  && grep -q '^FAIL gate-capacity ' <<<"$out_busy"; then
+  && grep -q '^FAIL worker-vmi1152480-health ' < <(printf '%s\n' "$out_busy") \
+  && grep -q '^FAIL gate-capacity ' < <(printf '%s\n' "$out_busy"); then
   gate_pass "insufficient_slots_is_fail" "0 admissible slots and unreachable worker emitted FAIL lines (rc=$rc_busy)"
 else
   gate_fail "insufficient_slots_is_fail" "expected FAIL gate-capacity (rc=$rc_busy out=$out_busy)"
@@ -179,7 +176,7 @@ fi
 
 # Real Git notes, with object order deliberately different from time order.
 # These are isolated metadata controls, not repository verification proofs.
-python3 - "$WORK_DIR" <<'PY'
+python3 -B -c '
 import json
 from pathlib import Path
 import subprocess
@@ -215,10 +212,10 @@ note(repo, "fa-tier0", older,
 note(repo, "fa-tier0", latest,
      "verdict=pass\nrecorded_utc=2026-11-10T10:00:00Z\nfmt_seconds=8\ncheck_seconds=19")
 note(repo, "fa-verdict", older,
-     'verdict=pass\nfinished_utc=2026-10-26T11:00:00Z\nstep_verdict={"duration_ms":9000}')
+     "verdict=pass\nfinished_utc=2026-10-26T11:00:00Z\nstep_verdict={\"duration_ms\":9000}")
 note(repo, "fa-verdict", latest,
-     'verdict=pass\nfinished_utc=2026-11-10T11:00:00Z\n'
-     'step_verdict={"duration_ms":500}\nstep_verdict={"duration_ms":1200}')
+     "verdict=pass\nfinished_utc=2026-11-10T11:00:00Z\n"
+     "step_verdict={\"duration_ms\":500}\nstep_verdict={\"duration_ms\":1200}")
 expected("history_chronology", last_tier0_commit=latest[:12],
          last_tier0_utc="2026-11-10T10:00:00Z", last_tier0_duration_ms=27000,
          last_tier1_commit=latest[:12], last_tier1_utc="2026-11-10T11:00:00Z",
@@ -236,15 +233,15 @@ repo, (passed, _, _) = fixture("current_duration")
 note(repo, "fa-tier0", passed,
      "verdict=pass\nrecorded_utc=2026-11-10T12:00:00Z\nfmt_seconds=8\ncheck_seconds=19")
 note(repo, "fa-verdict", passed,
-     'verdict=pass\nfinished_utc=2026-11-10T12:00:00Z\n'
-     'step_verdict={"duration_ms":500}\nstep_verdict={"duration_ms":1200}')
+     "verdict=pass\nfinished_utc=2026-11-10T12:00:00Z\n"
+     "step_verdict={\"duration_ms\":500}\nstep_verdict={\"duration_ms\":1200}")
 expected("current_duration", last_tier0_duration_ms=27000, last_tier1_duration_ms=1700)
 
 repo, (passed, _, _) = fixture("legacy_duration")
 note(repo, "fa-tier0", passed,
      "verdict=pass\nrecorded_utc=2026-11-10T12:00:00Z\nduration_ms=123456")
 note(repo, "fa-verdict", passed,
-     'verdict=pass\nfinished_utc=2026-11-10T12:00:00Z\nstep_verdict={"duration_ms":30}')
+     "verdict=pass\nfinished_utc=2026-11-10T12:00:00Z\nstep_verdict={\"duration_ms\":30}")
 expected("legacy_duration", last_tier0_duration_ms=123456, last_tier1_duration_ms=30)
 
 repo, (passed, _, _) = fixture("unknown_duration")
@@ -257,7 +254,7 @@ repo, (passed, _, _) = fixture("zero_duration")
 note(repo, "fa-tier0", passed,
      "verdict=pass\nrecorded_utc=2026-11-10T12:00:00Z\nfmt_seconds=0\ncheck_seconds=0")
 note(repo, "fa-verdict", passed,
-     'verdict=pass\nfinished_utc=2026-11-10T12:00:00Z\nstep_verdict={"duration_ms":0}')
+     "verdict=pass\nfinished_utc=2026-11-10T12:00:00Z\nstep_verdict={\"duration_ms\":0}")
 expected("zero_duration", last_tier0_duration_ms=0, last_tier1_duration_ms=0)
 
 repo, (red, _, _) = fixture("only_red_history")
@@ -266,7 +263,7 @@ note(repo, "fa-verdict", red, "verdict=red\nfinished_utc=2026-11-10T12:00:00Z")
 expected("only_red_history", last_tier0_commit="none", last_tier1_commit="none",
          last_tier0_utc="none", last_tier1_utc="none",
          last_tier0_duration_ms=None, last_tier1_duration_ms=None)
-PY
+' "$WORK_DIR"
 rc_note_setup=$?
 if [ "$rc_note_setup" -ne 0 ]; then
   gate_fail "note_fixture_setup" "isolated Git note setup failed (rc=$rc_note_setup)"
@@ -277,7 +274,7 @@ fi
 for note_case in history_chronology red_is_not_success current_duration legacy_duration unknown_duration zero_duration only_red_history; do
   out_note="$(bash "$GATE_HEALTH" --status-json "$WORK_DIR/healthy.json" --repo "$WORK_DIR/$note_case" --workers "hz2,vmi1152480" 2>&1)"
   rc_note=$?
-  python3 - "$out_note" "$WORK_DIR/$note_case.expected.json" <<'PY'
+  python3 -B -c '
 import json
 from pathlib import Path
 import sys
@@ -291,7 +288,7 @@ assert "admissible_slots" not in actual, "slot estimate must not retain an unqua
 assert all("metadata_healthy" in row and "admissible" not in row for row in actual["workers"])
 for key, value in expected.items():
     assert key in actual and actual[key] == value, f"{key}: expected {value!r}, got {actual.get(key)!r}"
-PY
+' "$out_note" "$WORK_DIR/$note_case.expected.json"
   rc_note_summary=$?
   if [ "$rc_note" -eq 0 ] && [ "$rc_note_summary" -eq 0 ]; then
     gate_pass "$note_case" "recorded PASS metadata matches independent history and timing controls"
@@ -300,7 +297,36 @@ PY
   fi
 done
 
-python3 - "$GATE_HEALTH" "$WORK_DIR" <<'PY'
+mkdir "$WORK_DIR/bin" || exit 2
+printf '%s\n' '#!/bin/sh
+[ "$#" -eq 2 ] && [ "$1" = status ] && [ "$2" = --json ] || exit 64
+cat "$FA_GATE_TEST_STATUS" || exit 65
+exit "$FA_GATE_TEST_STATUS_EXIT"' >"$WORK_DIR/bin/rch"
+chmod +x "$WORK_DIR/bin/rch" || exit 2
+
+out_live="$(PATH="$WORK_DIR/bin:$PATH" FA_GATE_TEST_STATUS="$WORK_DIR/healthy.json" \
+  FA_GATE_TEST_STATUS_EXIT=0 bash "$GATE_HEALTH" --repo "$WORK_DIR/history_chronology" \
+  --workers hz2,vmi1152480 2>&1)"
+rc_live=$?
+if [ "$rc_live" -eq 0 ] && [[ "$out_live" == *"PASS gate-capacity "* ]]; then
+  gate_pass "live_status_success" "zero-exit rch status supplied the real evaluator input"
+else
+  gate_fail "live_status_success" "rc=$rc_live out=$out_live"
+fi
+
+out_live_error="$(PATH="$WORK_DIR/bin:$PATH" FA_GATE_TEST_STATUS="$WORK_DIR/healthy.json" \
+  FA_GATE_TEST_STATUS_EXIT=43 bash "$GATE_HEALTH" --repo "$WORK_DIR/history_chronology" \
+  --workers hz2,vmi1152480 2>&1)"
+rc_live_error=$?
+if [ "$rc_live_error" -eq 2 ] \
+  && [[ "$out_live_error" == *"UNRUN rch-status "*"failed (rc=43)"* ]] \
+  && [[ "$out_live_error" != *"PASS worker-"* && "$out_live_error" != *"PASS gate-capacity "* ]]; then
+  gate_pass "live_status_nonzero_is_unrun" "healthy JSON with a failed rch exit never admitted a worker"
+else
+  gate_fail "live_status_nonzero_is_unrun" "rc=$rc_live_error out=$out_live_error"
+fi
+
+python3 -B -c '
 import copy
 import json
 import os
@@ -379,8 +405,9 @@ foreign_git.update(GIT_DIR=str(root / "only_red_history" / ".git"),
                    GIT_WORK_TREE=str(root / "only_red_history"),
                    GIT_INDEX_FILE=str(root / "only_red_history" / ".git" / "redirected-index"))
 history = json.loads((root / "history_chronology.expected.json").read_text())
+expected_tier0 = "last_tier0={last_tier0_commit}@{last_tier0_utc}".format(**history)
 check("explicit-repo-ignores-inherited-git-context", base, 0,
-      f"last_tier0={history['last_tier0_commit']}@{history['last_tier0_utc']}", env=foreign_git)
+      expected_tier0, env=foreign_git)
 
 pressure_status = copy.deepcopy(healthy)
 pressure_worker = pressure_status["data"]["daemon"]["workers"][0]
@@ -410,7 +437,7 @@ if (
 if failures:
     print(f"CONTROL_FAILURES {failures}")
     raise SystemExit(1)
-PY
+' "$GATE_HEALTH" "$WORK_DIR"
 rc_input_controls=$?
 if [ "$rc_input_controls" -eq 0 ]; then
   gate_pass "input_validation" "malformed metrics, thresholds and missing values refuse without partial green or hangs"

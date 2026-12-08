@@ -232,7 +232,7 @@ fn fa_with_token(
     // Host paths are confined to the working directory the holder runs
     // `fa` in (relative paths only, fa-yha's containment rule): the session
     // reads and writes no file the same OS user could not already reach.
-    let authority = match LaunchAuthority::from_operator_token(dir, keys, &token)
+    let authority = match LaunchAuthority::from_operator_token(dir.clone(), keys, &token)
         .and_then(|authority| authority.with_files(std::env::current_dir().ok()))
     {
         Ok(authority) => authority,
@@ -256,10 +256,13 @@ fn fa_with_token(
         && let Ok(bound_parsed) = args::parse(&bound_argv, &reg.value_flags(), &reg.switches())
     {
         if parsed.flag("--via") == Some("fad") {
+            // Preserve the caller's book spelling for the socket operation.
+            // The launch authority still stores the absolute book path. A
+            // relative address may fit sockaddr_un where that path does not.
             return through_daemon(
                 &bound_argv,
                 &bound_parsed,
-                authority.book(),
+                &dir,
                 None,
                 authority.token(),
                 &files,

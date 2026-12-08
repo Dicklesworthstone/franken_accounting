@@ -416,14 +416,19 @@ class CompleteSevenSource(unittest.TestCase):
 class DualOriginalPreparation(unittest.TestCase):
     def test_both_actual_originals_are_freshly_extracted_and_every_retained_source_row_is_accounted_for(self):
         observed, created = [], []
+        rendered_layouts = {}
+        alternate = os.environ.get("FA_BLMIS_MAGNIFY_ALT_PDFTOTEXT")
         real_run = subprocess.run
 
         def observed_run(command, *args, **kwargs):
-            if Path(command[0]).name == "pdftotext":
+            result = real_run(command, *args, **kwargs)
+            if Path(command[0]).name == "pdftotext" or command[0] == alternate:
                 original = kwargs.get("input")
                 self.assertIsInstance(original, bytes)
-                observed.append((tuple(command), hashlib.sha256(original).hexdigest()))
-            return real_run(command, *args, **kwargs)
+                record = (tuple(command), hashlib.sha256(original).hexdigest())
+                observed.append(record)
+                rendered_layouts[record] = result.stdout
+            return result
 
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "prepared"
@@ -432,12 +437,38 @@ class DualOriginalPreparation(unittest.TestCase):
                                                     magnify_pdf=Path(MAGNIFY_PDF),
                                                     on_created=lambda: created.append(output.is_dir()))
             self.assertEqual(created, [True])
+            magnify_extract = (("pdftotext", "-layout", "-f", "112", "-l", "162", "-", "-"), MAGNIFY_SHA256)
             expected_extracts = {
                 (("pdftotext", "-layout", "-f", "27", "-l", "40", "-", "-"), GLANTZ_SHA256),
-                (("pdftotext", "-layout", "-f", "112", "-l", "162", "-", "-"), MAGNIFY_SHA256),
+                magnify_extract,
             }
+            receipt = json.loads((output / "magnify-source/extraction.json").read_text())
+            selected_layout = (output / "magnify-source/extracted-source/layout.txt").read_bytes()
+            reviewed_layout_sha256 = "2528f349bc87df810e36b54f61179cd78118720d5ec21140ebb498d7052544ec"
+            self.assertEqual(hashlib.sha256(selected_layout).hexdigest(), reviewed_layout_sha256)
+            primary_layout = rendered_layouts[magnify_extract]
+            if primary_layout != selected_layout:
+                self.assertTrue(alternate)
+                alternate_extract = ((alternate, *magnify_extract[0][1:]), MAGNIFY_SHA256)
+                expected_extracts.add(alternate_extract)
+                rendering = receipt["alternate_rendering"]
+                self.assertEqual(tuple(rendering["command"]), alternate_extract[0])
+                alternate_layout = rendered_layouts[alternate_extract]
+                self.assertEqual(rendering["primary_layout_sha256"], hashlib.sha256(primary_layout).hexdigest())
+                self.assertEqual(rendering["alternate_layout_sha256"], hashlib.sha256(alternate_layout).hexdigest())
+                pages = zip(primary_layout.split(b"\f"), alternate_layout.split(b"\f"),
+                            selected_layout.split(b"\f"), strict=True)
+                selected_pages = []
+                for number, (first, second, chosen) in enumerate(pages, 112):
+                    if first != chosen:
+                        self.assertEqual(second, chosen)
+                        selected_pages.append(number)
+                self.assertEqual(rendering["pdf_pages"], selected_pages)
+            else:
+                self.assertNotIn("alternate_rendering", receipt)
+            # Glantz re-extracts the original again when validating its prepared package.
             self.assertEqual(set(observed), expected_extracts)
-            self.assertGreaterEqual(len(observed), 2)
+            self.assertGreaterEqual(len(observed), len(expected_extracts))
             originals = [("source", GLANTZ_SHA256, 379), ("magnify-source", MAGNIFY_SHA256, 2364)]
             for name, digest, count in originals:
                 self.assertEqual(hashlib.sha256((output / name / "source.pdf").read_bytes()).hexdigest(), digest)

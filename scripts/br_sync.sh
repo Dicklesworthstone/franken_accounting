@@ -45,10 +45,8 @@ format_id_set() {
   if [ -z "$1" ]; then
     printf '    (none)\n'
   else
-    local id
-    while IFS= read -r id; do
-      printf '    %s\n' "$id"
-    done <<<"$1"
+    # Bash can block while preparing a large here-string on macOS.
+    print_id_set "$1" | sed 's/^/    /'
   fi
 }
 

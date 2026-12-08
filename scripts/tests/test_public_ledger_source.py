@@ -237,11 +237,13 @@ class DownloadTests(unittest.TestCase):
 
     def test_official_https_redirects_download_exact_pinned_bytes(self):
         targets = [
-            "https://data.ok.gov/retained-resource.csv",
-            "https://s3.amazonaws.com/oklahoma/ledger.csv?signature=example",
-            "https://s3.amazonaws.com:443/oklahoma/ledger.csv?signature=example",
+            ("https://data.ok.gov/retained-resource.csv", "https://data.ok.gov/retained-resource.csv"),
+            ("https://s3.amazonaws.com/oklahoma/ledger.csv?signature=example",
+             "https://s3.amazonaws.com/oklahoma/ledger.csv?signature=example"),
+            ("https://s3.amazonaws.com:443/oklahoma/ledger.csv?signature=example%2Fvalue&signed=host",
+             "https://s3.amazonaws.com/oklahoma/ledger.csv?signature=example%2Fvalue&signed=host"),
         ]
-        for index, target in enumerate(targets):
+        for index, (target, expected) in enumerate(targets):
             with self.subTest(target=target):
                 requests = []
 
@@ -255,7 +257,7 @@ class DownloadTests(unittest.TestCase):
                 destination = self.path.with_name(f"allowed-{index}.csv")
                 with mock.patch.object(source.urllib.request.HTTPSHandler, "https_open", side_effect=transport):
                     self.assertEqual(source.fetch_source(destination), destination)
-                self.assertEqual([r.full_url for r in requests], [source.SOURCE_URL, target])
+                self.assertEqual([r.full_url for r in requests], [source.SOURCE_URL, expected])
                 self.assertTrue(all(r.get_header("User-agent") == source.USER_AGENT for r in requests))
                 self.assertEqual(destination.read_bytes(), self.body)
 

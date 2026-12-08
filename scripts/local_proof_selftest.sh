@@ -4,6 +4,13 @@
 
 set -euo pipefail
 
+# Bash 5 on macOS can block writing fixture here-documents before their readers
+# start. Use Bash's file-backed redirections for fixture generation. The bounded
+# verifier probes below exercise the native mode without this setting.
+if [[ "$OSTYPE" == darwin* ]] && (( BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1 )); then
+  export BASH_COMPAT=5.0
+fi
+
 fail() {
   printf 'local-proof-selftest: %s\n' "$*" >&2
   exit 1
@@ -201,6 +208,14 @@ expect_red() {
   fi
 }
 
+observe_pass_note() {
+  local commit="$1" note_file="$2"
+  # Read the whole Git response before grep can close its input. Under
+  # pipefail, a short read otherwise turns successful publication into 141.
+  git notes --ref=fa-verdict show "$commit" >"$note_file" || return $?
+  grep -Fxq 'verdict=pass' "$note_file"
+}
+
 make_v1_proof() {
   local source="$1" target="$2"
   mkdir "$target"
@@ -245,7 +260,7 @@ pass_proof="$base/pass"
 FAKE_PROOF_MODE=pass bash scripts/local_proof.sh --output "$pass_proof" --publish-note >/dev/null
 bash scripts/local_proof_verify.sh --repository "$fixture" "$pass_proof" >/dev/null
 grep -Fxq 'format_version=3' "$pass_proof/manifest.txt" || fail "producer did not emit v3"
-git notes --ref=fa-verdict show "$commit_a" | grep -Fxq 'verdict=pass' \
+observe_pass_note "$commit_a" "$base/pass-note.txt" \
   || fail "--publish-note did not record refs/notes/fa-verdict on commit"
 bash scripts/local_proof_verify.sh --repository "$fixture" --note "$commit_a" >/dev/null \
   || fail "local_proof_verify.sh --note did not validate published refs/notes/fa-verdict note"
@@ -313,17 +328,34 @@ FAKE_PROOF_MODE=compile-controls FAKE_PROOF_INVENTORY_SIZE=20000 \
 large_note_blob="$(git notes --ref=fa-verdict list "$commit_a" | awk '{print $1}')"
 
 large_note_inventory_uses_bounded_input_transport() {
-  bash scripts/local_proof_verify.sh --repository "$fixture" --for-close --note "$commit_a" \
-    >"$base/large-note.stdout" 2>"$base/large-note.stderr"
-  bash scripts/local_proof_verify.sh --repository "$fixture" --note "$commit_a" "$large_proof" \
-    >"$base/large-relocated.stdout" 2>"$base/large-relocated.stderr"
-  bash scripts/local_proof_verify.sh --repository "$fixture" "$commit_a" \
-    >"$base/large-commit.stdout" 2>"$base/large-commit.stderr"
-  bash scripts/local_proof_verify.sh --repository "$fixture" --for-resume "$large_proof" \
-    >"$base/large-resume.stdout" 2>"$base/large-resume.stderr"
-  python3 -B - "$large_proof" "$large_note_blob" <<'PY'
-import hashlib, json, pathlib, re, subprocess, sys
-root, blob = pathlib.Path(sys.argv[1]), sys.argv[2]
+  python3 -B - "$fixture" "$commit_a" "$large_proof" "$large_note_blob" "$base" <<'PY'
+import hashlib, json, os, pathlib, re, signal, subprocess, sys
+
+repository, commit, proof, blob, scratch = sys.argv[1:]
+root = pathlib.Path(proof)
+native_env = os.environ.copy()
+native_env.pop('BASH_COMPAT', None)
+for label, args in [
+    ('note', ['--for-close', '--note', commit]),
+    ('relocated', ['--note', commit, proof]),
+    ('commit', [commit]),
+    ('resume', ['--for-resume', proof]),
+]:
+    output = pathlib.Path(scratch, f'large-{label}.stdout')
+    errors = pathlib.Path(scratch, f'large-{label}.stderr')
+    with output.open('wb') as stdout, errors.open('wb') as stderr:
+        command = ['bash', 'scripts/local_proof_verify.sh', '--repository', repository, *args]
+        child = subprocess.Popen(command, stdout=stdout, stderr=stderr,
+                                 start_new_session=True, env=native_env)
+        try:
+            rc = child.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.wait()
+            sys.exit(f'large {label} verification timed out after 30s; see {output} and {errors}')
+    if rc or 'scope=full' not in output.read_text().splitlines():
+        sys.exit(f'large {label} verification did not prove full scope (exit {rc}); see {output} and {errors}')
+
 body = subprocess.check_output(['git', 'cat-file', 'blob', blob])
 assert len(body) > 473204, len(body)
 records = [json.loads(line.removeprefix('step_verdict='))
@@ -335,6 +367,12 @@ assert witness['passed_test_names'] == expected
 assert witness['passed_tests'] == 20000 and not witness.get('failed_test_names')
 print(f'large-note bytes={len(body)} sha256={hashlib.sha256(body).hexdigest()} inventory={len(expected)} synthetic=true')
 PY
+  observe_pass_note "$commit_a" "$base/large-pass-note.txt" \
+    || fail "large published PASS note was unreadable or omitted verdict=pass"
+  git cat-file blob "$large_note_blob" >"$base/large-pass-note.expected"
+  cmp -s "$base/large-pass-note.expected" "$base/large-pass-note.txt" \
+    || fail "large published PASS note was not read to completion"
+  printf 'PASS local_proof_selftest::v3_verification_is_bounded_on_supported_shell_lanes\n'
   printf 'PASS local_proof_selftest::large_note_inventory_uses_bounded_input_transport\n'
 }
 
@@ -416,6 +454,11 @@ large_red_note_remains_ineligible_for_close() {
   bash scripts/local_proof_verify.sh --repository "$fixture" --note "$commit_a" \
     >"$base/large-red.stdout" 2>"$base/large-red.stderr"
   grep -Fxq 'verdict=red' "$base/large-red.stdout" || fail "large RED note lost its verdict"
+  if observe_pass_note "$commit_a" "$base/large-red-note.txt"; then
+    fail "large RED note satisfied the PASS observation"
+  fi
+  grep -Fxq 'verdict=red' "$base/large-red-note.txt" \
+    || fail "large RED observation failed before reading the note"
   if bash scripts/local_proof_verify.sh --repository "$fixture" --for-close --note "$commit_a" \
       >"$base/large-red-close.stdout" 2>"$base/large-red-close.stderr"; then
     fail "large RED note authorized closure"
@@ -584,6 +627,21 @@ printf 'second tree\n' >> tracked.txt
 git add tracked.txt
 git commit -q -m "second change (fa-test-2)"
 commit_b="$(git rev-parse HEAD)"
+missing_note_rc=0
+git notes --ref=fa-verdict show "$commit_b" \
+  >"$base/missing-note.git.stdout" 2>"$base/missing-note.git.stderr" || missing_note_rc=$?
+[ "$missing_note_rc" -ne 0 ] || fail "missing-note fixture unexpectedly has a note"
+observed_missing_rc=0
+(
+  set +x
+  observe_pass_note "$commit_b" "$base/missing-note.txt" 2>"$base/missing-note.stderr"
+) \
+  || observed_missing_rc=$?
+[ "$observed_missing_rc" -eq "$missing_note_rc" ] \
+  || fail "PASS observation lost the missing-note Git exit"
+cmp -s "$base/missing-note.git.stderr" "$base/missing-note.stderr" \
+  || fail "PASS observation lost the missing-note Git diagnostic"
+printf 'PASS local_proof_selftest::positive_note_observation_does_not_close_the_pipe_early\n'
 if FA_CLOSE_BEAD_DRY_RUN=1 bash scripts/close_bead.sh fa-test-2 \
     --manifest "$compile_proof" --commit "$commit_b" --repository "$fixture" --reason "wrong tree" \
     >"$base/close-wrong-tree.stdout" 2>"$base/close-wrong-tree.stderr"; then

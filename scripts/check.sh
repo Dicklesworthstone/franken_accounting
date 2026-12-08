@@ -14,8 +14,8 @@
 #
 # STEPS (37 in full mode):
 # CANONICAL_STEPS: bench-smoke, fmt, public-ledger-unit, check, clippy, test-list, test, gate-evidence, invariants, invariants-negative, robot-schema, fuzz-smoke, conformance-mutation, deny, installer-integration, ubs, shellcheck, gate-evidence-negative, local-proof-selftest, tier0-selftest, check-classify, merge-train-selftest, owner-watch-selftest, close-bead-selftest, gate-health-selftest, docs-sync, registries, registry-check, reachability, forbidden-deps, foundations, foundations-negative, doctrine, doctrine-negative, reference-boundary, topology, topology-negative
-#   fmt, public-ledger-unit (existing Python publisher/protocol/orchestration
-#   and oracle parser tests; not native replay or cryptographic verification),
+#   fmt, public-ledger-unit (Python publisher, protocol, forensic replay driver,
+#   source oracle and custody tests; not native replay or cryptographic verification),
 #   check, clippy (-D warnings),
 #   test-list + test (one rch command per
 #   package or test target, each under the worker cap, fa-0hs4.2), gate-evidence
@@ -138,7 +138,7 @@ try_reuse_step() {
   [ -n "${CHECK_RESUME_FROM:-}" ] || return 1
   # Admission verified the entire bundle. Recheck the selected bytes at copy
   # time, retain the execution record, and name its immediate source proof.
-  python3 -B - "$CHECK_RESUME_FROM" "$label" "$log_dest" "$STEP_MANIFEST" <<'PY'
+  python3 -B -c '
 import hashlib
 import json
 import pathlib
@@ -169,7 +169,7 @@ try:
 except (OSError, ValueError, KeyError, TypeError) as error:
     print(f"resume {label}: {error}", file=sys.stderr)
     sys.exit(2)
-PY
+' "$CHECK_RESUME_FROM" "$label" "$log_dest" "$STEP_MANIFEST"
   local rc=$?
   if [ "$rc" -eq 0 ]; then
     gate_pass "$label (reused from verified split-run for tree ${CHECK_TREE_HASH:0:12})"
@@ -441,7 +441,8 @@ CHECK_ISOLATED_TIMEOUT_SEC="${CHECK_ISOLATED_TIMEOUT_SEC:-10800}"
 
 # list_test_jobs: one "<label>\t<cargo test arguments>" line per job.
 list_test_jobs() {
-  python3 -B - "$ROOT" "$TEST_SPLIT_PACKAGES" "${TEST_ISOLATED[@]}" <<'PY'
+  # Darwin Bash can block while filling a here-document before Python starts.
+  python3 -B -c '
 import glob
 import os
 import sys
@@ -500,7 +501,7 @@ for directory in members:
 unplaced = [f"{p} {s} {t}" for (p, s), tests in isolated.items() for t in tests if (p, s, t) not in placed]
 if unplaced:
     sys.exit("TEST_ISOLATED names no target of a split package: " + "; ".join(unplaced))
-PY
+' "$ROOT" "$TEST_SPLIT_PACKAGES" "${TEST_ISOLATED[@]}"
 }
 
 # cargo_test_jobs: the `test` step (see above). Job logs go to
@@ -511,7 +512,7 @@ PY
 # breaking ties, so a given job list and worker list always assign alike.
 assign_test_workers() {
   # shellcheck disable=SC2086  # the worker list splits into arguments.
-  python3 -B - "$ROOT" "$1" $CHECK_TEST_WORKERS <<'PY'
+  python3 -B -c '
 import glob
 import os
 import sys
@@ -537,7 +538,7 @@ for package in sorted(order, key=lambda p: (-weight[p], order.index(p))):
     worker = min(workers, key=lambda w: (load[w], workers.index(w)))
     load[worker] += weight[package]
     print(f"{package}\t{worker}")
-PY
+' "$ROOT" "$1" $CHECK_TEST_WORKERS
 }
 
 cargo_test_jobs() {
@@ -831,6 +832,14 @@ public_ledger_unit() {
   local rc
   python3 -B -m unittest discover \
     -s "$ROOT/scripts/tests" -p 'test_public_ledger*.py'
+  rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+  python3 -B -m unittest discover \
+    -s "$ROOT/scripts/tests" -p 'test_blmis*.py'
+  rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+  python3 -B -m unittest discover \
+    -s "$ROOT/scripts/tests" -p 'test_native_document_readback.py'
   rc=$?
   [ "$rc" -eq 0 ] || return "$rc"
   python3 -B -m unittest discover \

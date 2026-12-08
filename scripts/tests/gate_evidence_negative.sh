@@ -305,4 +305,10 @@ if [ -d "$REPO_ROOT/crates" ]; then
   fi
 fi
 
+if TMPDIR="$WORK" python3 -B "$ROOT/scripts/tests/test_release_work_graph.py"; then
+  gate_pass "gate-evidence-negative — release graph controls"
+else
+  gate_fail "gate-evidence-negative — release graph controls failed"
+fi
+
 gate_verdict

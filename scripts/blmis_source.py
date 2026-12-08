@@ -411,10 +411,7 @@ def verify_rows(rows: list[dict], metadata: dict) -> dict:
     return report
 
 
-def load_fixture(directory: Path = FIXTURE_DIR) -> tuple[list[dict], dict]:
-    """Trust code-owned pins, never a caller-supplied checksum sidecar."""
-    raw = (directory / "rows.csv").read_bytes()
-    metadata_raw = (directory / "source.json").read_bytes()
+def _decode_fixture_bytes(raw: bytes, metadata_raw: bytes) -> tuple[list[dict], dict]:
     require(digest(raw) == ROWS_SHA256, "source rows SHA-256 differs from the committed pin")
     require(digest(metadata_raw) == METADATA_SHA256, "source metadata SHA-256 differs from the committed pin")
     reader = csv.DictReader(io.StringIO(raw.decode("utf-8"), newline=""), strict=True)
@@ -425,6 +422,11 @@ def load_fixture(directory: Path = FIXTURE_DIR) -> tuple[list[dict], dict]:
             "metadata binds another original document")
     verify_rows(rows, metadata)
     return rows, metadata
+
+
+def load_fixture(directory: Path = FIXTURE_DIR) -> tuple[list[dict], dict]:
+    """Trust code-owned pins, never a caller-supplied checksum sidecar."""
+    return _decode_fixture_bytes((directory / "rows.csv").read_bytes(), (directory / "source.json").read_bytes())
 
 
 def verify_pdf(path: Path) -> bytes:
@@ -1088,6 +1090,15 @@ def _extract_glantz_pdf(path: Path, *, layout_out: Path | None = None) -> tuple[
 def extract_glantz_pdf(path: Path, *, layout_out: Path | None = None) -> tuple[bytes, bytes]:
     raw, meta, _ = _extract_glantz_pdf(path, layout_out=layout_out)
     return raw, meta
+
+
+def read_glantz_pdf_rows(path: Path, *, all_accounts: bool) -> list[dict]:
+    """Read the selected original exhibit population without materializing a fixture."""
+    if all_accounts:
+        rows, _ = _decode_glantz_bytes(*extract_glantz_pdf(path))
+        return glantz_computation_order(rows)
+    rows, _ = _decode_fixture_bytes(*extract_pdf(path))
+    return rows
 
 
 def _glantz_payloads(raw: bytes, meta: bytes, original: bytes, layout: bytes) -> tuple[dict[str, bytes], dict]:

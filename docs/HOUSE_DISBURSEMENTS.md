@@ -262,6 +262,46 @@ native report; the source adapter separately reconciles the 3,855 original
 publisher observations to the House's printed controls. `fa-verify` does not
 independently parse the House's CSV publication format.
 
+## Verify a received House report offline
+
+Copy `quarter.fab`, `report.checkpoint` and `quarter.receipt` to a recipient
+directory. Obtain the expected certificate digest, recorded sequence and
+trusted checkpoint public key independently of that directory. Use the two
+complete original publisher files acquired with the pinned House adapter.
+
+```bash
+python3 -B scripts/public_ledger_portable_proof.py verify-house \
+  --artifacts /path/to/received-house-proof --fa-verify /path/to/fa-verify \
+  --key "$TRUSTED_CHECKPOINT_KEY" --expect "$EXPECTED_REPORT_CERTIFICATE" \
+  --known-at "$EXPECTED_RECORDED_SEQUENCE" \
+  --detail /path/to/publisher/raw-detail.csv --summary /path/to/publisher/raw-summary.csv \
+  --organization 'FISCAL YEAR 2026 CHIEF ADMIN OFCR OF THE HOUSE'
+```
+
+The helper runs the standalone verifier and requires the selected office's
+quarter-end trunk stock report. It rebuilds the exact normalization, compares
+its commitment and row census with the native migration witness, and requires
+every bound Entry to cite both original publications as `Source`. It compares
+gross amounts with the original dated detail and nets with the separately
+published quarterly summary. It also matches every authenticated migration
+group to the corresponding normalized source group and checks the modeled
+effective date, fiscal period, and every leg's position, account, side, and
+exact USD cents. The receipt records the input hashes, exact cell and posting
+counts, and both citation counts. Descriptions, source IDs and leg memos remain
+sealed in the public proof. The report covers the documented expenditure analysis
+model under the recipient's supplied checkpoint key.
+
+To check the plaintext handoff as well, include `--journal /path/to/native.csv`.
+The CSV must name the signed report's recorded sequence and effective cutoff,
+the original entry count, and `USD@2`. Each row must carry the authenticated
+Entry ID and recorded sequence and match the source group, leg ordinal, date,
+account, side, amount, description and memo regenerated from the originals.
+The receipt adds the checked CSV's SHA-256, entry count and leg count. Use
+`fa verify export csv-gl` separately to validate the CSV's export certificate
+and file metadata.
+
+## Compare the native exports with independent accounting engines
+
 Install the real external tools as described in the
 [plaintext comparison guide](conformance/plaintext-external-oracle.md),
 then compare the three untouched, same-coordinate native exports:

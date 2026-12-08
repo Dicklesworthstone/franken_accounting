@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from types import ModuleType
 import unittest
 from unittest.mock import patch
 
@@ -262,6 +263,54 @@ class FailureRecordingGuards(unittest.TestCase):
         self.assertEqual(result["error"], "original native failure")
         self.assertIn("No space left", result["failure_record_error"])
         self.assertEqual((self.output / "continuation-failure.json").read_bytes(), b'{"status":')
+
+
+class ArchivedHelperGuards(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="magnify-archived-helpers-")
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+
+    def write_sources(self, files):
+        for name, contents in files.items():
+            (self.directory / name).write_bytes(contents)
+        return {name: hashlib.sha256(contents).hexdigest() for name, contents in files.items()}
+
+    def test_pinned_archive_loads_without_importing_unlisted_files(self):
+        pins = self.write_sources({
+            "magnify_test_dependency.py": b"coordinate = 247\n",
+            "blmis_magnify_replay.py": b"from magnify_test_dependency import coordinate\n",
+        })
+        (self.directory / "unlisted.py").write_text("raise AssertionError('unlisted file executed')\n")
+        search_path = list(sys.path)
+        with patch.object(recovery, "MODULE_PINS", pins), patch.dict(sys.modules):
+            sys.modules.pop("blmis_magnify_replay", None)
+            workload = recovery.load_pinned_workload(self.directory)
+            self.assertEqual(workload.coordinate, 247)
+            self.assertEqual(Path(workload.__file__), self.directory / "blmis_magnify_replay.py")
+            self.assertNotIn("unlisted", sys.modules)
+            self.assertEqual(sys.path, search_path)
+
+    def test_later_helper_drift_refuses_before_any_module_is_executed(self):
+        pins = self.write_sources({
+            "magnify_test_dependency.py": b"raise AssertionError('executed before validating all inputs')\n",
+            "blmis_magnify_replay.py": b"coordinate = 247\n",
+        })
+        pins["blmis_magnify_replay.py"] = hashlib.sha256(b"coordinate = 248\n").hexdigest()
+        with patch.object(recovery, "MODULE_PINS", pins), patch.dict(sys.modules):
+            sys.modules.pop("blmis_magnify_replay", None)
+            with self.assertRaisesRegex(recovery.ContinuationError, "retained bytes changed"):
+                recovery.load_pinned_workload(self.directory)
+            self.assertNotIn("magnify_test_dependency", sys.modules)
+
+    def test_preloaded_module_cannot_substitute_for_pinned_archive_bytes(self):
+        pins = self.write_sources({"blmis_magnify_replay.py": b"coordinate = 247\n"})
+        other = ModuleType("blmis_magnify_replay")
+        other.__file__ = str(self.directory / "blmis_magnify_replay.py")
+        with patch.object(recovery, "MODULE_PINS", pins), patch.dict(sys.modules, {other.__name__: other}):
+            with self.assertRaisesRegex(recovery.ContinuationError, "fresh Python process"):
+                recovery.load_pinned_workload(self.directory)
+            self.assertIs(sys.modules[other.__name__], other)
 
 
 if __name__ == "__main__":

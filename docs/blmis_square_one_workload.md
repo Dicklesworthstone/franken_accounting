@@ -256,6 +256,9 @@ The run additionally checks:
   descriptions, page-and-line citations and party dimensions.
 - Independent ADS accumulator proof verification by `fa-verify`, followed by actual
   refusals of a one-cent amount mutation and a party-dimension-only mutation.
+  Both formats use the captured checkpoint's recorded sequence and the last
+  source date. The verifier tests that exact checkpoint and cutoff. The
+  `ads_recipient_selection` in `report.json` records the accepted selection.
 
 `report.json` is written with `PASS` only after all these checks finish. It
 retains all 1,050 source/native comparisons, every printed discrepancy,
@@ -311,3 +314,23 @@ principal-history workload. It does not certify the trustee's legal conclusion,
 erase the source arithmetic differences, or substitute for the unrun
 whole-workspace and release gates. No wider case-harness bead is closed by this
 execution record.
+
+## Verify a received ADS package offline
+
+A recipient can use the shared offline verifier with the original Square One
+PDF, the complete signed ADS directory, and an independently trusted key and
+checkpoint OID.
+
+```bash
+python3 -B scripts/blmis_replay.py verify-ads --account 1FR048 \
+  --pdf /path/to/original-square-one.pdf --package /path/to/received-ads \
+  --key "$trusted_public_key" --expect-checkpoint "$selected_checkpoint_oid" \
+  --fa-verify /path/to/fa-verify
+```
+
+This compares 680 authenticated monetary legs across 340 entries through
+2008-12-03. The original has 1,050 observations, including 710 with zero
+principal movement. The 709 starred withholding exclusions keep their pinned
+footnote premise. The recipient verifies that every matched entry cites the
+exact original PDF and checks the displayed descriptions and page-and-line
+references. See the [recipient guide](blmis_glantz_workload.md#verify-a-received-ads-package-offline).

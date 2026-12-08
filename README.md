@@ -3236,6 +3236,13 @@ Run Cargo from the checkout so it loads the pinned nightly's binary-artifact
 configuration. From outside the checkout, pass `-Z bindeps` when invoking
 Cargo with this workspace's `--manifest-path`.
 
+The installer stages all four replacements on the destination filesystem and
+locks that destination during publication. If a replacement or installed
+probe fails, it restores the previous executable set and reports any
+restoration errors. It prints the retained recovery directory. If an
+interruption leaves `.fa-install-lock` in place, inspect that directory and
+confirm the installer has stopped before moving the lock and retrying.
+
 Releases will ship through the suite's self-releaser (`dsr`), never GitHub Actions.
 
 ---

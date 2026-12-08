@@ -2991,11 +2991,11 @@ fn register_advance_consumes_only_new_entries_and_refuses_damaged_cache() -> std
     use asupersync::runtime::RuntimeBuilder;
     use asupersync::types::Budget;
     use fa::{Book, BookKeys, Entropy};
-    use fa_journal::{BookSpec, Capability};
+    use fa_journal::BookSpec;
     use fa_model::Id128;
     use fa_model::symbols::{property, relation};
     use fgdb::{Database, DatabaseKeys, WriteBatch};
-    use fgdb_types::{CanonicalScalar, CommitSeq, VId};
+    use fgdb_types::CanonicalScalar;
     use fgdb_types::context::PurposeContexts;
     use fgdb_types::ids::DatabaseSecurityNamespaceId;
 
@@ -19491,14 +19491,14 @@ fn directory_reopen_refuses_changed_or_missing_unit_facts_through_facade_and_cli
     use asupersync::runtime::RuntimeBuilder;
     use asupersync::types::Budget;
     use fa::{Book, BookKeys, Entropy};
-    use fa_journal::BookSpec;
+    use fa_journal::{BookSpec, Capability};
     use fa_model::Id128;
     use fa_model::symbols::{property, relation};
     use fa_money::{RoundingLaw, UnitKind, UnitRegistry};
     use fgdb::{Database, DatabaseKeys, WriteBatch};
-    use fgdb_types::CanonicalScalar;
     use fgdb_types::context::PurposeContexts;
     use fgdb_types::ids::DatabaseSecurityNamespaceId;
+    use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 
     for damage in [
         "kind",

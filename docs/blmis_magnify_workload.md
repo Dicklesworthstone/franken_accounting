@@ -186,6 +186,15 @@ The helper uses only the Python standard library. Install Poppler's
 `pdftotext` on `PATH` for original-PDF extraction. The reviewed extraction used
 version 24.02.0; another version must reproduce the fixture pins exactly.
 
+Some builds lay out the overlaid court header differently. If the primary
+renderer differs from the reviewed text, set `FA_BLMIS_MAGNIFY_ALT_PDFTOTEXT`
+to the absolute path of a second `pdftotext`. On macOS, 26.04.0 on `PATH` and
+a separate 24.02.0 binary together reproduce all 51 reviewed pages. The helper
+renders the same authenticated original with both executables and selects
+whole pages by their reviewed SHA-256. It then checks the complete layout, row
+CSV and metadata against the existing pins. `extraction.json` records the
+alternate command, raw layout digests and page numbers when both are used.
+
 Download, authenticate, extract and prepare all accounts:
 
 ```bash
@@ -348,9 +357,12 @@ The full run also requires these completed native checks before it emits
   projection verification, a signed checkpoint and accumulator verification.
 - Full cold-process readback of the original PDF, with unchanged original
   custody and exact file and robot-payload hashes.
-- Full CSV and ADS exports compared leg by leg against the source, including
-  original text and native party dimension identities, followed by independent
-  ADS accumulator proof verification with the caller-trusted local book key.
+- Full CSV and ADS exports at the recorded prefix represented by the signed
+  checkpoint and at the same effective cutoff. Both exports are compared leg
+  by leg against the source, including original text and native party identities.
+  The standalone ADS verifier requires the caller's independently selected
+  checkpoint, cutoff and trusted local book key. The replay retains this selection
+  in `ads_recipient_selection`.
 - Independent refusal of an exported one-cent amount mutation and a party-only
   dimension mutation. The original export stays intact in a separate directory.
 
@@ -454,6 +466,27 @@ footnote-based withholding exclusions. It does not turn those premises or the
 printed balances into a legal net-equity determination, reconstruct dated IRS
 refunds, or claim a complete original BLMIS general ledger.
 
+## Verify a received ADS package offline
+
+Use the complete original Magnify PDF, the received ADS directory, and the
+trusted public key and signed checkpoint OID obtained through your own channel.
+
+```bash
+python3 -B scripts/blmis_replay.py verify-ads --account magnify \
+  --pdf /path/to/original-magnify.pdf --package /path/to/received-ads \
+  --key "$trusted_public_key" --expect-checkpoint "$selected_checkpoint_oid" \
+  --fa-verify /path/to/fa-verify
+```
+
+If the primary `pdftotext` layout differs, set `FA_BLMIS_MAGNIFY_ALT_PDFTOTEXT`
+to the absolute path of a second renderer. The extractor checks all 51 pages
+against the reviewed page and layout digests. The command compares 3,172
+authenticated posting legs across 1,586 entries through 2008-12-03. Every
+matched entry must cite the original PDF in the authenticated journal. The
+source census retains all 2,364 observations, including 778 with zero
+principal movement and 717 starred withholding exclusions. See the
+[recipient guide](blmis_glantz_workload.md#verify-a-received-ads-package-offline).
+
 ## Continue the preserved exact-retry interruption
 
 The later seven-procedure execution encountered a real `ENOSPC` while appending
@@ -471,6 +504,25 @@ transcript hashes. Changed source bytes, missing postings, gapped or altered
 retries, another book, another native head and interruptions in later phases
 are refused. It preserves the incomplete transcript and reconstructs expected
 commands itself; it never executes commands obtained from that transcript.
+
+Supply the pinned historical helpers separately so the normal recovery command
+can run after the main checkout changes. Git revision `ec3d3706696ea4bcda3219283da69e3103891eb7`
+contains all eight exact source files. Extract them into a new directory:
+
+```bash
+mkdir -p artifacts/magnify-recovery-source
+git archive ec3d3706696ea4bcda3219283da69e3103891eb7 \
+  scripts/blmis_source.py scripts/blmis_magnify.py \
+  scripts/public_ledger_source.py scripts/public_ledger.py \
+  scripts/blmis_analytics.py scripts/blmis_replay.py \
+  scripts/native_document_readback.py scripts/blmis_magnify_replay.py \
+  | tar -xf - -C artifacts/magnify-recovery-source
+```
+
+The continuation verifies each file's SHA-256 before loading any of the helpers.
+The archive does not join Python's import path. Its pinned historical verifier
+authenticates ADS with the trusted key. The checkpoint and cutoff options above
+apply to the current fresh replay.
 
 Create the separate copy only after the interrupted process has exited. The
 following code preserves every original file, verifies both complete inventories
@@ -515,6 +567,7 @@ python3 -B scripts/blmis_magnify_continue.py check \
   --inventory artifacts/magnify-copy-inventory.json \
   --inventory-sha256 "$MAGNIFY_INVENTORY_SHA256" \
   --transcript-sha256 "$MAGNIFY_TRANSCRIPT_SHA256" \
+  --replay-source-dir artifacts/magnify-recovery-source/scripts \
   --out artifacts/magnify-continuation-check \
   --fa /path/to/pinned/fa --fa-verify /path/to/pinned/fa-verify
 ```

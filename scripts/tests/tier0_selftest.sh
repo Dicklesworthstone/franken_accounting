@@ -12,6 +12,7 @@
 #   - scripts/tests/tier0_selftest.sh::unrun_refuses_to_fold_without_ejecting
 #   - scripts/tests/tier0_selftest.sh::forced_color_preserves_completion_and_forwarded_inputs
 #   - scripts/tests/tier0_selftest.sh::unconfirmed_remote_completion_never_replays_locally
+#   - scripts/tests/tier0_selftest.sh::landing_lease_binds_live_holder
 # =============================================================================
 
 set -uo pipefail
@@ -848,7 +849,93 @@ fetch_preserves_unpublished_verification_notes() {
   gate_pass "fetch_preserves_unpublished_verification_notes"
 }
 
-setup_fixture_repo
+assert_landing_state() (
+  local fixture="$1" state="$2" liveness="$3" status_text="$4" output
+  export FA_TOKEN_DIR="$fixture"
+  # shellcheck source=../lib/landing_lease.sh
+  . "$SOURCE_ROOT/scripts/lib/landing_lease.sh"
+  landing_lease_state
+  output="$("$FA_TOKEN_SH" status landing)"
+  printf '%s\n' "$output"
+  [ "$LANDING_STATE" = "$state" ] && [ "$LANDING_LIVENESS" = "$liveness" ] &&
+    [[ "$output" == *"$status_text"* ]]
+)
+
+landing_lease_binds_live_holder() {
+  local rc
+  (
+    set -eCuo pipefail
+    export FA_TOKEN_DIR="$base/lease-live"
+    export FA_TOKEN_SH="$SOURCE_ROOT/scripts/token.sh"
+    export FA_LANDING_LIB="$SOURCE_ROOT/scripts/lib/landing_lease.sh"
+    # shellcheck source=../lib/landing_lease.sh
+    . "$SOURCE_ROOT/scripts/lib/landing_lease.sh"
+    landing_lease_acquire tier0-selftest 1
+    cp "$LANDING_META" "$base/live-holder.before"
+    [ "$(sed -n '4p' "$LANDING_META")" = "$$" ]
+    assert_landing_state "$FA_TOKEN_DIR" BINDING alive ' alive'
+    witness="$(sed -n '5p' "$LANDING_META")"
+    case "$(uname -s)" in
+      Darwin) [[ "$witness" =~ ^darwin:[0-9]+$ ]] ;;
+      Linux)  [[ "$witness" =~ ^[0-9]+$ ]] ;;
+    esac
+    contender_rc=0
+    "$FA_TOKEN_SH" acquire landing contender 1 || contender_rc=$?
+    [ "$contender_rc" -eq 1 ]
+    cmp "$LANDING_META" "$base/live-holder.before"
+
+    lease_repo="$base/lease-export-repo"
+    git init -qb main "$lease_repo"
+    git -C "$lease_repo" -c user.name=Selftest -c user.email=selftest@example.invalid \
+      commit -qm 'lease fixture' --allow-empty
+    export_rc=0
+    (cd "$lease_repo" && bash -C "$SOURCE_ROOT/scripts/br_sync.sh" fa-lease-selftest) \
+      >"$base/lease-export.out" 2>&1 || export_rc=$?
+    cat "$base/lease-export.out"
+    [ "$export_rc" -eq 75 ]
+    grep -q '^DEFERRED BEADS EXPORT' "$base/lease-export.out"
+    cmp "$LANDING_META" "$base/live-holder.before"
+    [ ! -e "$lease_repo/.beads/issues.jsonl" ]
+    git -C "$lease_repo" diff --cached --quiet
+
+    mkdir -p "$base/lease-legacy/landing.lock" "$base/lease-retired/landing.lock" \
+      "$base/lease-reused/landing.lock"
+    epoch="$(date +%s)"
+    printf '%s\n' fixture-legacy "$epoch" 1 "$$" '' >"$base/lease-legacy/landing.lock/holder"
+    assert_landing_state "$base/lease-legacy" BINDING alive ' alive'
+
+    retired_pid="$(sh -c 'printf "%s\n" "$$"')"
+    printf '%s\n' fixture-retired "$epoch" 1 "$retired_pid" '' >"$base/lease-retired/landing.lock/holder"
+    assert_landing_state "$base/lease-retired" BREAKABLE dead ' DEAD '
+
+    case "$witness" in
+      darwin:*) wrong_witness="darwin:1${witness#darwin:}" ;;
+      *) wrong_witness="1$witness" ;;
+    esac
+    printf '%s\n' fixture-reused "$epoch" 1 "$$" "$wrong_witness" >"$base/lease-reused/landing.lock/holder"
+    assert_landing_state "$base/lease-reused" BREAKABLE dead 'different process start time'
+
+    if [ "$(uname -s)" = Darwin ]; then
+      mkdir "$base/ps-unavailable"
+      printf '%s\n' '#!/bin/sh' 'exit 1' >"$base/ps-unavailable/ps"
+      chmod +x "$base/ps-unavailable/ps"
+      PATH="$base/ps-unavailable:$PATH" assert_landing_state "$FA_TOKEN_DIR" BINDING \
+        indeterminate 'liveness indeterminate'
+      cmp "$LANDING_META" "$base/live-holder.before"
+    fi
+  ) >"$base/landing-lease.out" 2>&1
+  rc=$?
+  cat "$base/landing-lease.out"
+  if [ "$rc" -eq 0 ]; then
+    gate_pass "landing_lease_binds_live_holder (token and exporter preserve the live gate holder)"
+  else
+    gate_fail "landing_lease_binds_live_holder (exit $rc)"
+  fi
+}
+
+if [ "$#" -ne 1 ] || [ "$1" != landing_lease_binds_live_holder ]; then
+  setup_fixture_repo
+fi
 
 if [ "$#" -gt 0 ]; then
   for fn in "$@"; do
@@ -865,6 +952,7 @@ if [ "$#" -gt 0 ]; then
       unrun_refuses_to_fold_without_ejecting|\
       publishes_note_after_the_remote_notes_ref_moved|\
       rch_shim_bypass_refusal_under_require_remote_is_unrun_not_red|\
+      landing_lease_binds_live_holder|\
       local_fallback_resolves_real_cargo_only_when_permitted)
         "$fn"
         ;;
@@ -887,6 +975,7 @@ else
   publishes_note_after_the_remote_notes_ref_moved
   rch_shim_bypass_refusal_under_require_remote_is_unrun_not_red
   local_fallback_resolves_real_cargo_only_when_permitted
+  landing_lease_binds_live_holder
 fi
 
 gate_verdict

@@ -12,6 +12,8 @@ import argparse
 import calendar
 from collections import defaultdict
 import csv
+from dataclasses import dataclass
+from datetime import date
 import hashlib
 import io
 import json
@@ -64,6 +66,7 @@ ADS_GL_COLUMNS = (
     "GL_Account_Number", "Debit_Credit_Indicator", "Amount", "Transaction_Currency", "Unit_Scale",
     "JE_Header_Description", "Migrated_From", "Line_Description", "FA_Dimension_Set_V1",
 )
+ADS_ESCAPED_FORMATS = ("aicpa_ads_gl_v3", "aicpa_ads_gl_v4")
 COLUMN_MAP = '''[columns]
 source_system = "oklahoma-omes-period-activity-v1"
 entry_id_column = "entry_id"
@@ -99,6 +102,33 @@ def require(condition: bool, message: str) -> None:
 def sha256(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def runtime_fingerprint(path: Path) -> tuple[int, int, int, int, int]:
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@dataclass(frozen=True)
+class RuntimeFile:
+    path: Path
+    digest: str
+    fingerprint: tuple[int, int, int, int, int]
+
+    @classmethod
+    def capture(cls, path: Path) -> RuntimeFile:
+        path = path.resolve(strict=True)
+        before = runtime_fingerprint(path)
+        pinned = cls(path, sha256(path), before)
+        pinned.check()
+        return pinned
+
+    def check(self) -> None:
+        try:
+            observed = runtime_fingerprint(self.path)
+        except OSError as error:
+            raise ReplayError(f"pinned runtime file became unavailable: {self.path}") from error
+        require(observed == self.fingerprint, f"pinned runtime file changed during replay: {self.path}")
 
 
 def write_json(path: Path, value: object) -> None:
@@ -168,15 +198,17 @@ class ReplayRecovery:
         self.attempt: Path | None = None
         self.lock = None
         self.manifest, self.artifacts = preparation_artifacts(path, agency, balance_boundary=balance_boundary)
+        self.runtime = {name: RuntimeFile.capture(artifact) for name, artifact in {
+            "fa": binary, "fa_verify": verifier, "driver": Path(__file__),
+            "normalizer": Path(source.__file__),
+        }.items()}
         pins = {
             "format": "fa-public-ledger-recovery-v1", "agency": agency,
             "input_sha256": sha256(path),
             "artifacts": {name: hashlib.sha256(content).hexdigest()
                           for name, content in sorted(self.artifacts.items())},
             "runtime": {
-                "fa_sha256": sha256(binary), "fa_verify_sha256": sha256(verifier),
-                "driver_sha256": sha256(Path(__file__)),
-                "normalizer_sha256": sha256(Path(source.__file__)),
+                **{f"{name}_sha256": artifact.digest for name, artifact in self.runtime.items()},
                 "python_version": list(sys.version_info[:3]),
             },
         }
@@ -204,8 +236,8 @@ class ReplayRecovery:
                 on_created()
             self.directory.mkdir()
             self.save("pins", {**pins, "source_path": str(path.resolve(strict=True)),
-                               "fa_path": str(binary.resolve(strict=True)),
-                               "fa_verify_path": str(verifier.resolve(strict=True))})
+                               "fa_path": str(self.runtime["fa"].path),
+                               "fa_verify_path": str(self.runtime["fa_verify"].path)})
         # Lock a pre-existing immutable file, so refusal never creates a lock
         # file in another run. A process death releases the advisory lock.
         self.lock = (self.directory / "pins.json").open("rb")
@@ -229,6 +261,10 @@ class ReplayRecovery:
         except BaseException:
             self.close()
             raise
+
+    def check_runtime(self) -> None:
+        for artifact in self.runtime.values():
+            artifact.check()
 
     def close(self) -> None:
         if self.lock is not None:
@@ -621,9 +657,10 @@ def normalize(path: Path, agency: str, output: Path, *,
 
 
 class Native:
-    def __init__(self, binary: Path, verifier: Path, output: Path):
-        self.binary = binary.resolve(strict=True)
-        self.verifier = verifier.resolve(strict=True)
+    def __init__(self, binary: Path | RuntimeFile, verifier: Path | RuntimeFile, output: Path):
+        self.fa_file = binary if isinstance(binary, RuntimeFile) else RuntimeFile.capture(binary)
+        self.verifier_file = verifier if isinstance(verifier, RuntimeFile) else RuntimeFile.capture(verifier)
+        self.binary, self.verifier = self.fa_file.path, self.verifier_file.path
         self.output = output
         self.book = output / "book"
         self.commands = 0
@@ -636,6 +673,11 @@ class Native:
 
     def execute_events(self, command: list[str], expect: int | tuple[int, ...] = 0,
                        *, input_text: str | None = None) -> tuple[list[dict], str]:
+        require(command and command[0] in (str(self.binary), str(self.verifier)),
+                "native command does not select a pinned executable")
+        # File metadata detects ordinary rebuilds without hashing both binaries on every call.
+        self.fa_file.check()
+        self.verifier_file.check()
         self.commands += 1
         result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
                                 input=input_text, env=self.environment, timeout=600, check=False)
@@ -643,6 +685,8 @@ class Native:
             with self.log_path.open("a", encoding="utf-8") as log:
                 log.write(json.dumps({"command": command, "exit": result.returncode,
                                       "stdout": result.stdout, "stderr": result.stderr}, ensure_ascii=False) + "\n")
+        self.fa_file.check()
+        self.verifier_file.check()
         accepted = (expect,) if isinstance(expect, int) else expect
         require(result.returncode in accepted,
                 f"native command exited {result.returncode}, expected {expect}: {command!r}\n{result.stdout}\n{result.stderr}")
@@ -702,6 +746,25 @@ class Native:
             "review_recorded_at": review["recorded_at"],
         })
         return oid
+
+    def attach_source_group(self, staged: list[dict], documents: tuple[str, str],
+                            *, book_info: dict, recovering: bool) -> None:
+        entries = [receipt["entry_vid"] for receipt in staged]
+        # Each prepared OMES run has at most one Entry per fiscal period.
+        # Keeping the small request inline retains its exact targets in the log.
+        require(0 < len(entries) <= len(PERIODS) and len(set(entries)) == len(entries),
+                "OMES source attachment needs one distinct staged Entry per fiscal period or fewer")
+        citations = {(row["oid"], row["doc_commit"], "Source")
+                     for row in self.document_custody if row["oid"] in documents}
+        require(len(citations) == len(documents) and {oid for oid, _, _ in citations} == set(documents)
+                and all(isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{64}", commit)
+                        for _, commit, _ in citations),
+                "source attachment is missing the original native upload commitments")
+        command = self.command("document", "attach", "--entries", json.dumps(entries, separators=(",", ":")),
+                               "--evidence", documents[0], "--evidence", documents[1])
+        events, _ = self.execute_events(command)
+        verify_source_attachment_group(events, staged, citations, book_id=book_info["data"]["book_id"],
+                                       principal=book_info["authority"]["principal"], recovering=recovering)
 
     def head(self) -> int:
         return self.call("book", "info")["coordinate"]["known_at"]
@@ -853,7 +916,7 @@ def exported_rows(path: Path, format_name: str):
             certificate = tomllib.loads((path.parent / "ADS_Coordinate_Certificate.toml").read_text(encoding="utf-8"))
             require(certificate.get("dimension_encoding") == DIMENSION_ENCODING,
                     "ADS export does not declare native dimension identities")
-            require(certificate.get("format") in ("aicpa_ads_gl_v2", "aicpa_ads_gl_v3"),
+            require(certificate.get("format") in ("aicpa_ads_gl_v2", *ADS_ESCAPED_FORMATS),
                     "ADS export uses an unknown text encoding")
             require(stream.readline().rstrip("\r\n").split("|") == list(ADS_GL_COLUMNS),
                     "ADS export lacks its complete dimension-bearing schema")
@@ -929,7 +992,7 @@ def verify_exported_legs(manifest: dict, entry_ids: dict[str, str], dimension_va
             "untagged_rows": len(seen) - tagged, "dimension_encoding": DIMENSION_ENCODING}
 
 
-def require_ads_dimension_proof(report: dict, rows: int) -> None:
+def require_ads_dimension_proof(report: dict, rows: int) -> dict:
     require(report.get("tool") == "fa-verify" and report.get("command") == "ads"
             and report.get("verdict") == "verified", "ADS verification did not succeed")
     checks = [check for check in report.get("checks", []) if check.get("check") == "ads_extract"]
@@ -939,6 +1002,47 @@ def require_ads_dimension_proof(report: dict, rows: int) -> None:
     coverage = detail.get("dimension_rows")
     require(type(coverage) is int and coverage == rows and detail.get("rows") == rows,
             "ADS verifier did not authenticate dimensions on every exported source row")
+    return detail
+
+
+def require_ads_recipient_proof(report: dict, rows: int, *, selection: dict) -> None:
+    extract = require_ads_dimension_proof(report, rows)
+    scope = {key: selection[key] for key in ("account_scope", "effective_through", "checkpoint_oid")}
+    checks = [check for check in report["checks"] if check.get("check") == "recipient_selection"]
+    require(len(checks) == 1 and checks[0].get("result") == "pass" and checks[0].get("detail") == scope,
+            "ADS verifier did not prove the requested recipient scope and checkpoint")
+    require(extract.get("known_at_seq") == selection["through_seq"]
+            and extract.get("effective_through") == selection["effective_through"]
+            and extract.get("account_scope") == selection["account_scope"],
+            "ADS verified extract differs from the requested effective or recorded coordinate")
+
+
+def export_checkpointed_audit(native: Native, output: Path, cutoff: str) -> dict:
+    """Export both formats at the prefix represented by the captured checkpoint."""
+    checkpoint = native.call("checkpoint", "create", "--grant", "witness")["data"]
+    native.call("verify", "accumulator")
+    known_at = checkpoint["through_seq"]
+    csv_export, ads_export = output / "gl.csv", output / "ads"
+    csv_receipt = native.call("export", "csv-gl", "--as-of", cutoff, "--as-known-at", known_at,
+                              "--out", csv_export)["data"]
+    native.call("verify", "export", "csv-gl", csv_export)
+    ads_receipt = native.call("export", "ads", "--as-of", cutoff, "--state", checkpoint["oid"],
+                              "--out", ads_export, "--with-proofs")["data"]
+    require(ads_receipt["proof"]["state"] == checkpoint["oid"] and ads_receipt["proof"]["through_seq"] == known_at
+            and all(receipt["known_at"] == known_at and receipt["effective_through"] == cutoff
+                    for receipt in (csv_receipt, ads_receipt)),
+            "CSV and ADS exports did not select the represented checkpoint coordinate")
+    native.call("verify", "export", "ads", ads_export)
+    return {"account_scope": None, "effective_through": cutoff, "checkpoint_oid": checkpoint["checkpoint_oid"],
+            "through_seq": known_at, "state_oid": checkpoint["oid"], "checkpoint_public_key": checkpoint["public_key"]}
+
+
+def verify_checkpointed_ads(native: Native, package: Path, selection: dict, *, expect: int = 0) -> dict:
+    """Run the native recipient selection against the separately captured checkpoint."""
+    day = (date.fromisoformat(selection["effective_through"]) - date(1970, 1, 1)).days
+    return native.execute([str(native.verifier), "ads", str(package), "--key", selection["checkpoint_public_key"],
+                           "--through", str(day), "--expect-checkpoint", selection["checkpoint_oid"], "--json"],
+                          expect=expect)
 
 
 def tamper_ads_amount(path: Path) -> dict:
@@ -1039,6 +1143,46 @@ def verify_staged_group(event: dict, package: dict, run_vid: str, *,
             require(type(previous) is int and seq == previous,
                     "recovered group changed an original native publication sequence")
     return receipts
+
+
+def verify_source_attachment_group(events: list[dict], staged: list[dict],
+                                   citations: set[tuple[str, str, str]], *, book_id: str,
+                                   principal: str, recovering: bool) -> None:
+    require(len(events) == len(staged), "native source attachment group omitted or added receipts")
+    last_publication = max(receipt["recorded_at"] for receipt in staged)
+    sequences, supplements = set(), set()
+    for event, entry in zip(events, staged, strict=True):
+        authority, coordinate, receipt = (event.get(key) for key in ("authority", "coordinate", "data"))
+        require(event.get("event") == "evidence_attached" and event.get("book") == book_id
+                and isinstance(authority, dict) and authority.get("principal") == principal
+                and isinstance(receipt, dict) and receipt.get("entry") == entry["entry_vid"],
+                "native source attachment changed the book, principal or staged Entry order")
+        for key, width in (("supplement_vid", 32), ("entry_digest", 64), ("body_digest", 64)):
+            value = receipt.get(key)
+            require(isinstance(value, str) and re.fullmatch(rf"[0-9a-f]{{{width}}}", value),
+                    f"native source attachment has an invalid {key}")
+        sequence, supplement = receipt.get("recorded_at"), receipt["supplement_vid"]
+        require(isinstance(coordinate, dict) and coordinate.get("branch") == "trunk"
+                and type(coordinate.get("known_at")) is int and type(sequence) is int
+                and entry["recorded_at"] < sequence <= coordinate["known_at"],
+                "native source attachment is outside its staged Entry's recorded history")
+        require(sequence not in sequences and supplement not in supplements,
+                "native source attachments repeat a publication or supplement")
+        sequences.add(sequence)
+        supplements.add(supplement)
+        retry = receipt.get("already_recorded")
+        require(type(retry) is bool and (recovering or not retry),
+                "fresh source attachment returned an existing supplement")
+        if not retry:
+            require(sequence > last_publication, "new source attachments are outside their staging order")
+            last_publication = sequence
+        observed = receipt.get("documents")
+        require(isinstance(observed, list) and len(observed) == len(citations)
+                and all(isinstance(doc, dict)
+                        and all(isinstance(doc.get(key), str) for key in ("document_oid", "doc_commit", "role"))
+                        for doc in observed)
+                and {(doc["document_oid"], doc["doc_commit"], doc["role"]) for doc in observed} == citations,
+                "native source attachment changed the original source commitments or roles")
 
 
 def verify_department_balances(native: Native, manifest: dict, before_finalize: int) -> list[dict]:
@@ -1467,7 +1611,11 @@ def run_native(binary: Path, verifier: Path, output: Path, manifest: dict,
                *, recovery: ReplayRecovery) -> dict:
     require(manifest == recovery.manifest and output == recovery.output,
             "native replay differs from its pinned recovery inputs")
-    native = Native(binary, verifier, output)
+    fa_file, verifier_file = recovery.runtime["fa"], recovery.runtime["fa_verify"]
+    require(binary.resolve(strict=True) == fa_file.path and verifier.resolve(strict=True) == verifier_file.path,
+            "native executable path differs from its pinned recovery input")
+    recovery.check_runtime()
+    native = Native(fa_file, verifier_file, output)
     native.log_path = None
     recovered = preflight_recovery(native, recovery)
     recovery.restore_inputs()
@@ -1478,7 +1626,8 @@ def run_native(binary: Path, verifier: Path, output: Path, manifest: dict,
                     "--base-unit", "USD", "--calendar", "monthly", "--year-start-month", "7",
                     "--opening-date", "2024-07-01")
     # Persist identity before the first schema, document or monetary mutation.
-    recovery.remember_book(native.call("book", "info")["data"])
+    book_info = native.call("book", "info")
+    recovery.remember_book(book_info["data"])
     accounts = json.loads((output / "chart.json").read_text())["accounts"]
     for index in range(0, len(accounts), 32):
         chart_file = recovery.input_json(f"chart-{index:03}.json", {"accounts": accounts[index:index + 32]})
@@ -1558,8 +1707,7 @@ def run_native(binary: Path, verifier: Path, output: Path, manifest: dict,
         command = ["migrate", "import", "--action", "stage", "--package", package_oid,
                    "--intent", selection_path]
         receipts = verify_staged_group(native.call(*command), package, run_vid, recover=True)
-        for staged in receipts:
-            native.call("document", "attach", staged["entry_vid"], "--evidence", raw_oid, "--evidence", manifest_oid)
+        native.attach_source_group(receipts, (raw_oid, manifest_oid), book_info=book_info, recovering=recovery.resumed)
         retries.append((command, receipts, package, run_vid))
         shown = native.call("migrate", "import", "--action", "show", "--package", package_oid)["data"]
         require(shown["ties_out"] and shown["recorded_count"] == package["chunk_count"], "staged source does not tie out")
@@ -1567,7 +1715,8 @@ def run_native(binary: Path, verifier: Path, output: Path, manifest: dict,
         verify_source_binding(recovery, source_run, shown)
         require(package_identity(shown) == package_identity(package), "staging changed native package membership")
         run["package"] = shown
-    checks.append("native_source_binding_mode_matches_recovery_pins")
+    checks.extend(["native_source_binding_mode_matches_recovery_pins",
+                   "grouped_source_attachments_bind_every_staged_entry"])
     if recovery.bind_source:
         checks.extend(["native_source_binding_matches_complete_normalized_population",
                        "all_bound_source_members_staged_exactly_once"])
@@ -1623,38 +1772,28 @@ def run_native(binary: Path, verifier: Path, output: Path, manifest: dict,
                 and current["recorded_at"] == intake["intake_recorded_at"],
                 "review or migration changed the original document custody")
     checks.append("native_upload_custody_preserved_and_fixture_reviews_recorded")
-    native.call("checkpoint", "create", "--grant", "witness")
-    native.call("verify", "accumulator")
+    recipient_selection = export_checkpointed_audit(native, attempt, period_end(12))
     checks.extend(["native_projections_match_payloads", "signed_accumulator_checkpoint"])
-    csv_export = attempt / "gl.csv"
-    native.call("export", "csv-gl", "--as-of", "2024-06-30", "--out", csv_export)
-    native.call("verify", "export", "csv-gl", csv_export)
-    exported = native.call("export", "ads", "--as-of", "2024-06-30", "--out", attempt / "ads", "--with-proofs")
-    native.call("verify", "export", "ads", attempt / "ads")
     export_oracles = [
-        verify_exported_legs(manifest, entry_ids, dimension_values, csv_export, "csv-gl"),
+        verify_exported_legs(manifest, entry_ids, dimension_values, attempt / "gl.csv", "csv-gl"),
         verify_exported_legs(manifest, entry_ids, dimension_values, attempt / "ads/GL_Detail.txt", "ads"),
     ]
     checks.extend(["native_csv_and_ads_reread_certificates", "every_exported_leg_preserves_source_department_or_absence"])
     checks.append("every_exported_leg_preserves_complete_declared_source_dimensions")
-    trusted_key = exported["data"]["proof"]["checkpoint_public_key"]
-    # This is the caller's just-created test book's trusted key, not a key read
-    # from an untrusted incoming bundle. Production recipients need their own
-    # separately authenticated anchor; this harness does not establish one.
-    verification = native.execute([str(native.verifier), "ads", str(attempt / "ads"), "--key", trusted_key, "--json"])
-    require_ads_dimension_proof(verification, manifest["monetary_rows"])
-    checks.extend(["independent_fa_verify_ads_proof", "independent_fa_verify_authenticates_every_exported_dimension_set"])
+    verification = verify_checkpointed_ads(native, attempt / "ads", recipient_selection)
+    require_ads_recipient_proof(verification, manifest["monetary_rows"], selection=recipient_selection)
+    checks.extend(["independent_fa_verify_ads_proof", "independent_fa_verify_authenticates_every_exported_dimension_set",
+                   "csv_and_ads_match_the_independently_selected_checkpoint_and_cutoff"])
     # Mutate a COPY, leaving the accepted evidence and production book intact.
     tampered = attempt / "ads-tampered"
     shutil.copytree(attempt / "ads", tampered)
     mutation = tamper_ads_amount(tampered / "GL_Detail.txt")
-    rejected = native.execute([str(native.verifier), "ads", str(tampered), "--key", trusted_key, "--json"], expect=8)
+    rejected = verify_checkpointed_ads(native, tampered, recipient_selection, expect=8)
     checks.append("independent_verifier_rejects_tampered_extract")
     dimension_tampered = attempt / "ads-dimension-tampered"
     shutil.copytree(attempt / "ads", dimension_tampered)
     dimension_mutation = tamper_ads_dimension(dimension_tampered / "GL_Detail.txt")
-    dimension_rejected = native.execute([str(native.verifier), "ads", str(dimension_tampered),
-                                         "--key", trusted_key, "--json"], expect=8)
+    dimension_rejected = verify_checkpointed_ads(native, dimension_tampered, recipient_selection, expect=8)
     checks.append("independent_verifier_rejects_dimension_only_tampering")
     dimension_tamper_controls = {}
     for kind, (_, _, dimension_id) in DIMENSION_COLUMNS.items():
@@ -1666,8 +1805,7 @@ def run_native(binary: Path, verifier: Path, output: Path, manifest: dict,
             target = attempt / f"ads-{kind}-tampered"
             shutil.copytree(attempt / "ads", target)
             changed = tamper_ads_dimension(target / "GL_Detail.txt", dimension_id=dimension_id)
-            refusal = native.execute([str(native.verifier), "ads", str(target),
-                                      "--key", trusted_key, "--json"], expect=8)
+            refusal = verify_checkpointed_ads(native, target, recipient_selection, expect=8)
         dimension_tamper_controls[kind] = {"mutation": changed, "refusal": refusal}
     checks.append("independent_verifier_rejects_each_source_dimension_kind_tamper")
     checks.extend(["resume_inputs_and_native_book_identity_pinned",
@@ -1698,6 +1836,7 @@ def run_native(binary: Path, verifier: Path, output: Path, manifest: dict,
             "dimension_certificates": dimension_certificates,
             "dimension_scope": manifest["dimension_policy"],
             "independent_verification": verification, "tamper_refusal": rejected,
+            "ads_recipient_selection": recipient_selection,
             "tamper_mutation": mutation,
             "export_source_oracles": export_oracles,
             "dimension_tamper_refusal": dimension_rejected, "dimension_tamper_mutation": dimension_mutation,
@@ -1769,6 +1908,7 @@ def main(argv: list[str] | None = None) -> int:
                 report = run_native(binary, verifier, args.out, manifest, recovery=recovery)
                 report["elapsed_seconds"] = round(time.monotonic() - started, 3)
                 require(recovery.attempt is not None, "native run has no validation attempt")
+                recovery.check_runtime()
                 publish_bytes(recovery.attempt / "report.json", json_bytes(report))
                 publish_bytes(args.out / "report.json", json_bytes(report))
                 print(json.dumps({key: report[key] for key in ("status", "agency", "source_rows", "monetary_rows", "account_count", "migration_entries", "commands", "elapsed_seconds")}))

@@ -1565,6 +1565,80 @@ fn fad_confinement_refuses_host_file_paths_without_files_root_and_rejects_escape
     assert_eq!(exit, 0);
 }
 
+#[test]
+fn token_session_verifies_ads_from_the_daemon_files_root() {
+    let dir = tmp("ads-session");
+    let (book, _) = book(&dir);
+    let b = book.display().to_string();
+    let token = dir.join("auditor.token").display().to_string();
+    ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "ads-auditor",
+        "--profile",
+        "human",
+        "--op",
+        "read",
+        "--op",
+        "verify",
+        "--out",
+        &token,
+        "--grant",
+        "issue_capability",
+        "--grant",
+        "read",
+        "--grant",
+        "verify",
+        "--book",
+        &b,
+        "--json",
+    ]);
+    let package = dir.join("ads").display().to_string();
+    ok(&[
+        "export",
+        "ads",
+        "--as-of",
+        "2026-03-31",
+        "--out",
+        &package,
+        "--book",
+        &b,
+        "--json",
+    ]);
+    std::fs::create_dir(dir.join("incomplete")).expect("create incomplete package");
+    let verify = |package: &str| {
+        fa(&[
+            "--via", "fad", "--token", &token, "--book", &b, "verify", "export", "ads", package,
+            "--json",
+        ])
+    };
+
+    let daemon = start(&book);
+    let accepted = verify("ads");
+    let incomplete = verify("incomplete");
+    let (code, stopped, _) = fad(&["stop", "--book", &b, "--json"]);
+    assert_eq!(code, 0, "{stopped}");
+    assert_eq!(daemon.finish().0, 0);
+
+    let (code, out, err) = accepted;
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(field(&out, "event"), Some("export_verified"), "{out}");
+    assert_eq!(field(&out, "principal"), Some("ads-auditor"), "{out}");
+    assert_eq!(field(&out, "entries"), Some("1"), "{out}");
+    assert_eq!(field(&out, "legs"), Some("2"), "{out}");
+    assert_eq!(
+        field(&out, "effective_through"),
+        Some("2026-03-31"),
+        "{out}"
+    );
+
+    let (code, out, _) = incomplete;
+    assert_eq!(code, 2, "{out}");
+    assert_eq!(field(&out, "event"), Some("error"), "{out}");
+    assert!(out.contains("incomplete/Chart_of_Accounts.txt"), "{out}");
+}
+
 /// fa-r3q: `fa --token <file>` sessions through a running fad. Two holders
 /// with their own issued Agent tokens work through one daemon; each request
 /// is bound to its token's principal and journaled capability (the envelope

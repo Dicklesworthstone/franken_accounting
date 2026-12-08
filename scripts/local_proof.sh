@@ -231,7 +231,7 @@ fi
   while IFS= read -r file; do
     "${hash_command[@]}" "$file" >> SHA256SUMS \
       || fail "could not checksum proof file: $file"
-  done <<< "$inventory"
+  done < <(printf '%s\n' "$inventory")
 )
 
 # A successful check exit cannot publish a proof whose own retained evidence
@@ -241,7 +241,8 @@ bash scripts/local_proof_verify.sh --repository "$root" "$output" \
 
 note_id=""
 if [ "$publish_note" -eq 1 ]; then
-  note_body="$(python3 -B - "$output" <<'PY'
+  # Keep the fixed program separate from the proof data without a Bash here-document.
+  note_body="$(python3 -B -c '
 import hashlib
 import json
 import pathlib
@@ -317,8 +318,7 @@ if step_file.is_file():
         out.append("step_verdict=" + json.dumps(rec, separators=(",", ":")))
 
 print("\n".join(out))
-PY
-)"
+' "$output")"
   printf '%s\n' "$note_body" | git notes --ref=fa-verdict add -f -F - "$before_commit" \
     || fail "could not write refs/notes/fa-verdict note for $before_commit"
   note_id="$(git notes --ref=fa-verdict list "$before_commit" | awk '{print $1}')" \

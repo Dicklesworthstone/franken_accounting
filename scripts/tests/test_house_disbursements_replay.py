@@ -9,9 +9,63 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import house_disbursements_replay as replay
+
+
+class ReplayDaemonTransport(unittest.TestCase):
+    def test_daemon_lifecycle_and_token_commands_share_the_short_book_path(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            out = directory / ("deep-public-execution-" * 6)
+            out.mkdir()
+            fa, verifier, fad = (directory / binary for binary in ("fa", "fa-verify", "fad"))
+            for path in (fa, verifier, fad):
+                path.write_bytes(b"unit test executable identity")
+            native = replay.live.Native(fa, verifier, out, 10, fad)
+            self.assertGreater(len(bytes(out / "book/fad.sock")), 108)
+
+            process = mock.Mock(returncode=None)
+            process.poll.side_effect = lambda: process.returncode
+
+            def wait_for_stop(*, timeout):
+                process.returncode = 0
+                return 0
+
+            process.wait.side_effect = wait_for_stop
+
+            def serve(_command, *, stdout, **_kwargs):
+                stdout.write(b'{"event":"fad_serving"}\n')
+                stdout.flush()
+                return process
+
+            completed = replay.live.subprocess.CompletedProcess([], 0, b'{"event":"test"}\n', b"")
+            with mock.patch.object(replay.live.subprocess, "Popen", side_effect=serve) as start, \
+                    mock.patch.object(replay.live.subprocess, "run", return_value=completed) as run:
+                native.start_bulk()
+                token = native.reviewer_tokens[0]
+                native.one(["book", "info"], token=token)
+                native.stop_bulk()
+                native.execute(["help"], verifier=True)
+
+            self.assertEqual(start.call_args.args[0], [str(fad), "serve", "--book", "book", "--json"])
+            self.assertEqual(start.call_args.kwargs["cwd"], out)
+            first_issue, second_issue, token_call, stop, verify = run.call_args_list
+            for issue in (first_issue, second_issue):
+                self.assertEqual(issue.args[0][:3], [str(fa), "--book", str(out / "book")])
+                self.assertIsNone(issue.kwargs["cwd"])
+            self.assertEqual(token_call.args[0], [str(fa), "--book", "book", "--via", "fad",
+                                                  "--token", str(token), "book", "info", "--json"])
+            self.assertEqual(stop.args[0], [str(fad), "stop", "--book", "book", "--json"])
+            self.assertEqual([token_call.kwargs["cwd"], stop.kwargs["cwd"]], [out, out])
+            self.assertEqual(verify.args[0], [str(verifier), "help", "--json"])
+            self.assertIsNone(verify.kwargs["cwd"])
+            starts = [record for line in (out / "commands.jsonl").read_text().splitlines()
+                      if (record := json.loads(line))["state"] == "started"]
+            self.assertEqual([record.get("cwd") for record in starts],
+                             [None, None, str(out), str(out), str(out), None])
 
 
 class HouseReplayControls(unittest.TestCase):
