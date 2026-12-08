@@ -50,6 +50,171 @@ fn issue(fixture: &Fixture, reference: &str) {
 }
 
 #[test]
+fn functional_trial_balance_reported_views_replay_the_issued_prefix_after_later_postings() {
+    let fixture = Fixture::create(Some(0xd1));
+    fixture.post("tb-issued-january", "2026-01-05", "100.00", 11);
+    fixture.post("tb-issued-february", "2026-02-05", "200.00", 12);
+    let statement = ok_many(
+        &fixture.book,
+        &[
+            "statement",
+            "income-statement",
+            "--functional",
+            "--for",
+            "FY2026-P02",
+            "--certify",
+        ],
+    );
+    let reference = format!("C:{}", text(event(&statement, "report_certificate"), "oid"));
+    issue(&fixture, &reference);
+
+    let mut originals = Vec::new();
+    for (activity, expected) in [(false, "350.00 USD"), (true, "240.00 USD")] {
+        let path = fixture.dir.join(format!("reported-tb-{activity}.cert"));
+        let mut args = vec![
+            "tb",
+            "--functional",
+            "--period",
+            "FY2026-P02",
+            "--as-originally-reported",
+            "--certificate-out",
+            path.to_str().unwrap(),
+        ];
+        if activity {
+            args.push("--activity");
+        }
+        let output = ok_many(&fixture.book, &args);
+        let event_name = if activity {
+            "functional_trial_balance"
+        } else {
+            "functional_stock_balance"
+        };
+        let saved = event(&output, event_name).clone();
+        assert_eq!(text(saved.get("totals").unwrap(), "debits"), expected);
+        let bytes = std::fs::read(&path).unwrap();
+        let certificate = fa::ReportCertificate::decode(&bytes).unwrap();
+        originals.push((activity, event_name, saved, bytes, certificate));
+    }
+
+    // This new February entry increases the currently stated carrying value
+    // by EUR50 * 1.3 = USD65. An unused quote must not reprice either view.
+    fixture.post("tb-later-february", "2026-02-05", "50.00", 13);
+    fixture.rate("tb-unused-later-rate", "2026-02-05", 99);
+    fixture.compact(0xd1);
+    for (activity, event_name, saved, bytes, certificate) in originals {
+        let mut current_args = vec![
+            "tb",
+            "--functional",
+            "--period",
+            "FY2026-P02",
+            "--as-currently-stated",
+        ];
+        if activity {
+            current_args.push("--activity");
+        }
+        let current = ok(&fixture.book, &current_args);
+        assert_eq!(
+            total_debits(&current),
+            if activity { "305.00 USD" } else { "415.00 USD" }
+        );
+        let before = head(&fixture.book);
+        for (index, view) in [
+            vec!["--as-originally-reported"],
+            vec!["--as-issued-to", "board"],
+            vec!["--as-reported-in", &reference],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = fixture
+                .dir
+                .join(format!("reported-tb-{activity}-{index}.cert"));
+            let mut args = vec![
+                "tb",
+                "--functional",
+                "--period",
+                "FY2026-P02",
+                "--certificate-out",
+                path.to_str().unwrap(),
+            ];
+            if activity {
+                args.push("--activity");
+            }
+            args.extend(view);
+            let output = ok_many(&fixture.book, &args);
+            assert_eq!(event(&output, event_name), &saved);
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+            assert_eq!(
+                integer(event(&output, event_name), "known_at"),
+                i128::from(certificate.known_at.0)
+            );
+        }
+        assert_eq!(
+            head(&fixture.book),
+            before,
+            "reusing the historical certificate is read-only"
+        );
+        let replay_path = fixture
+            .dir
+            .join(format!("reported-tb-replay-{activity}.cert"));
+        std::fs::write(&replay_path, bytes).unwrap();
+        let replay = ok_many(&fixture.book, &["replay", replay_path.to_str().unwrap()]);
+        assert_eq!(event(&replay, event_name), &saved);
+    }
+}
+
+#[test]
+fn functional_trial_balance_reported_views_require_one_period_and_an_unambiguous_coordinate() {
+    let fixture = Fixture::new();
+    let before = head(&fixture.book);
+    for selection in [
+        vec!["--as-of", "2026-02-28", "--as-originally-reported"],
+        vec![
+            "--period",
+            "FY2026-P02",
+            "--as-currently-stated",
+            "--as-known-at",
+            "HEAD",
+        ],
+        vec![
+            "--period",
+            "FY2026-P02",
+            "--as-originally-reported",
+            "--as-issued-to",
+            "board",
+        ],
+        vec![
+            "--period",
+            "FY2026-P01",
+            "--period",
+            "FY2026-P02",
+            "--as-originally-reported",
+        ],
+    ] {
+        let mut args = vec!["tb", "--functional"];
+        args.extend(selection);
+        let (status, output) = run(&fixture.book, &args);
+        assert_eq!(status, 2, "{}", output.render());
+        assert_eq!(head(&fixture.book), before);
+    }
+    for view in [
+        vec!["--as-originally-reported"],
+        vec!["--as-issued-to", "board"],
+    ] {
+        let mut args = vec!["tb", "--functional", "--period", "FY2026-P02"];
+        args.extend(view);
+        let (status, output) = run(&fixture.book, &args);
+        assert_ne!(
+            status,
+            0,
+            "an unissued period must not fall back to HEAD: {}",
+            output.render()
+        );
+        assert_eq!(head(&fixture.book), before);
+    }
+}
+
+#[test]
 fn functional_issued_statements_preserve_carrying_values_comparatives_and_portable_proof() {
     for (mode, line, original_amount, corrected_amount, native_amount, seed) in [
         (

@@ -1,13 +1,16 @@
 //! `fa consolidate --period <code> [--as-known-at HEAD|<seq>|<RFC3339>]`
+//! or an uncertified `--branch draft:<name>|scenario:<name>` review.
 //! (plan §12.3): the consolidated balance sheet and income statement of a
 //! multi-entity book's legal entities, with every elimination derived from
-//! the journaled `OWNS` edges and the account roles, the noncontrolling
-//! interest, and the proof that consolidated equity equals the members'
-//! equity plus the eliminations and the NCI. Nothing is posted.
+//! journaled intercompany declarations, `OWNS` edges and account roles, the
+//! noncontrolling interest, and the proof that consolidated equity equals the
+//! members' equity plus the eliminations and the NCI. Nothing is posted.
 //!
 //! It reads every entity's stock, so it is admitted as a whole-book read
 //! before anything is observed: a token carrying any scope caveat is
 //! refused, never filtered.
+
+mod multi_book;
 
 use std::borrow::Cow;
 
@@ -22,9 +25,12 @@ use crate::cli::{
 };
 use crate::json::{Json, obj, s};
 
-const EXAMPLE: &str = "fa consolidate --period FY2026-P03 [--functional] [--as-known-at HEAD|<seq>|<RFC3339>] [--certify] [--certificate-out <new-file>] --book <dir> --json";
+const EXAMPLE: &str = "fa consolidate --period FY2026-P03 [--functional] [--branch trunk|draft:<name>|scenario:<name>] [--as-known-at HEAD|<seq>|<RFC3339>] [--certify] [--certificate-out <new-file>] --book <dir> --json";
 
 pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    if args.flag("--input").is_some() {
+        return multi_book::command(ctx, args);
+    }
     if args.positional.len() != 1 {
         return Err(usage(
             "fa consolidate takes no positional argument",
@@ -55,7 +61,7 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
             &["read"]
         },
     )?;
-    let mut known_at = None;
+    let mut requested = None;
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         if certify {
@@ -69,18 +75,10 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
             )?;
         }
         let scope = book.read_scope(who, &capability)??;
-        let (seq, requested_utc_ns) = known_at_read_flag(args, book, out, &capability)?;
+        let resolved = known_at_read_flag(args, book, out, &capability)?;
+        let (seq, _) = resolved;
         if !certify {
             scope.admit_whole_book(seq)??;
-        }
-        if certify && requested_utc_ns.is_some() {
-            return Err(usage(
-                "a consolidation certificate binds a recorded sequence; an instant's TimeEvidence is not part of its format",
-                format!(
-                    "use --as-known-at {} to certify this consolidation",
-                    seq.map_or_else(|| "HEAD".to_string(), |seq| seq.0.to_string())
-                ),
-            ));
         }
         if let Some(seq) = seq {
             let head = book.head()?;
@@ -94,27 +92,45 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
                 )));
             }
         }
-        known_at = Some(seq);
+        requested = Some(resolved);
         Ok(())
     })?;
-    let known_at = known_at.flatten();
+    let (known_at, requested_utc_ns) = requested
+        .ok_or_else(|| Fail::Internal("consolidation known-at selector is missing".into()))?;
     if let Some(seq) = known_at {
         ctx.out.at_prefix(&book, seq);
     }
+    // Both native reads and certificates may need saved commit history on a
+    // reopened book. A functional report prepares its valuation sources below.
+    if !functional {
+        book.prepare_report_history(who, &capability, known_at)??;
+    }
     let (group, functional_unit, certificate) = if certify {
         let certified = if functional {
-            book.certify_functional_consolidation(who, &capability, &period, known_at)??
+            match requested_utc_ns {
+                Some(instant) => book.certify_functional_consolidation_at_instant(
+                    who,
+                    &capability,
+                    &period,
+                    instant,
+                )??,
+                None => {
+                    book.certify_functional_consolidation(who, &capability, &period, known_at)??
+                }
+            }
         } else {
-            // Admission precedes loading, and the requested prefix (not merely
-            // HEAD) decides whether cold retained native history is required.
-            book.prepare_report_history(who, &capability, known_at)??;
-            let selection = fa::ReportSelection::Consolidation {
+            let selection = fa::ReportSelection::DeclaredConsolidation {
                 period: period.clone(),
             };
             book.read_scope(who, &capability)??
                 .admit_report(&selection, known_at)??;
-            book.certify_report(selection, known_at)??
+            match requested_utc_ns {
+                Some(instant) => book.certify_report_at_instant(selection, instant)??,
+                None => book.certify_report(selection, known_at)??,
+            }
         };
+        ctx.out
+            .time_selection(certified.certificate.time_selection.as_ref());
         match certified.report {
             fa::ReportOutput::Consolidation(group) if !functional => {
                 (*group, None, Some(certified.certificate))
@@ -195,6 +211,38 @@ fn render_consolidation_basis(
     certificate: Option<&str>,
     functional_unit: Option<UnitId>,
 ) -> Result<(), Fail> {
+    render_consolidation_view(out, book, group, certificate, functional_unit, None, None)
+}
+
+/// Native member sources are loaded under each book's current authority.
+/// This review reports their exact snapshot vector and mappings; it is not
+/// represented as the single-book certificate or as permission to post.
+pub(crate) fn render_native_multi_book(
+    out: &Out,
+    book: &Book,
+    report: &fa::consolidation::native_multi_book::NativeMultiBookConsolidation,
+    member_times: &std::collections::BTreeMap<fa_model::Id128, fa::InstantSelection>,
+) -> Result<(), Fail> {
+    render_consolidation_view(
+        out,
+        book,
+        &report.group,
+        None,
+        Some(report.base_unit),
+        Some(report),
+        Some(member_times),
+    )
+}
+
+fn render_consolidation_view(
+    out: &Out,
+    book: &Book,
+    group: &Consolidation,
+    certificate: Option<&str>,
+    functional_unit: Option<UnitId>,
+    native: Option<&fa::consolidation::native_multi_book::NativeMultiBookConsolidation>,
+    member_times: Option<&std::collections::BTreeMap<fa_model::Id128, fa::InstantSelection>>,
+) -> Result<(), Fail> {
     out.at_prefix(book, group.known_at);
     let units = &book.context().units;
     let money =
@@ -206,6 +254,8 @@ fn render_consolidation_basis(
             .map_or_else(|| format!("{id:032x}"), |(code, _)| code.clone())
     };
     let entity_code = |id| group.entity_codes.get(&id).cloned().unwrap_or_default();
+    let run_digest = native.map_or(&group.run_digest, |report| &report.run_digest.0);
+    let translated = native.is_some_and(|report| !report.translations.is_empty());
 
     let mut human = vec![format!(
         "consolidation of {} entities for {} through {} at sequence {} (NCI under {}; run {})",
@@ -214,7 +264,7 @@ fn render_consolidation_basis(
         group.effective_through.render(),
         group.known_at.0,
         group.rounding_law.name(),
-        hex(&group.run_digest),
+        hex(run_digest),
     )];
     let members: Vec<Json> = group
         .members
@@ -332,12 +382,17 @@ fn render_consolidation_basis(
             .map(|(key, value)| match key {
                 "scope" => (
                     key,
-                    s(if functional_unit.is_some() {
+                    s(if translated {
+                        "multi-book-current-rate-consolidated"
+                    } else if native.is_some() {
+                        "multi-book-functional-consolidated"
+                    } else if functional_unit.is_some() {
                         "multi-entity-book-functional-consolidated"
                     } else {
                         "multi-entity-book-consolidated"
                     }),
                 ),
+                "valuation_basis" if translated => (key, s("retained-current-rate")),
                 _ => (key, value),
             })
             .collect()))
@@ -350,7 +405,7 @@ fn render_consolidation_basis(
         ("known_at", Json::Int(i128::from(group.known_at.0))),
         ("effective_through", s(group.effective_through.render())),
         ("rounding_law", s(group.rounding_law.name())),
-        ("run_digest", s(hex(&group.run_digest))),
+        ("run_digest", s(hex(run_digest))),
         ("members", Json::Arr(members)),
         ("eliminations", eliminations),
         ("income_eliminations", income_eliminations),
@@ -364,7 +419,14 @@ fn render_consolidation_basis(
         Some(base_unit) => fields.extend([
             ("functional", Json::Bool(true)),
             ("base_unit", s(registered_unit_code(base_unit, units)?)),
-            ("valuation_basis", s("retained-base-amounts")),
+            (
+                "valuation_basis",
+                s(if translated {
+                    "retained-current-rate"
+                } else {
+                    "retained-base-amounts"
+                }),
+            ),
         ]),
         None => fields.extend([
             ("functional", Json::Bool(false)),
@@ -372,8 +434,390 @@ fn render_consolidation_basis(
             ("valuation_basis", s("native-amounts")),
         ]),
     }
+    let member_sources = if let Some(report) = native {
+        let mut bindings: Vec<_> = report.members.iter().collect();
+        bindings.sort_by_key(|binding| entity_code(binding.entity_id));
+        Json::Arr(
+            bindings
+                .into_iter()
+                .map(|binding| {
+                    let snapshot = &binding.snapshot;
+                    let entity = entity_code(binding.entity_id);
+                    human.push(format!(
+                        "  source {entity}: book {} at {} for {} (mapping v{}; source {})",
+                        snapshot.book_id.to_hex(),
+                        snapshot.known_at,
+                        snapshot.period,
+                        binding.mapping.version,
+                        hex(&snapshot.source_digest.0),
+                    ));
+                    let time = member_times.and_then(|times| times.get(&snapshot.book_id));
+                    if let Some(time) = time {
+                        human.push(format!(
+                            "    as known at {} ({}; {})",
+                            fa_time::UtcInstant::from_unix_ns(time.resolution.requested_utc_ns),
+                            time.resolution.precision_grade(),
+                            time.resolution.source_grade(),
+                        ));
+                    }
+                    let mut mapping: Vec<_> = binding.mapping.entries.iter().collect();
+                    mapping.sort_by_key(|entry| entry.source_account_id);
+                    obj(vec![
+                        ("entity", s(entity)),
+                        ("book_id", s(snapshot.book_id.to_hex())),
+                        ("branch_id", s(snapshot.branch_id.to_hex())),
+                        ("known_at", Json::Int(i128::from(snapshot.known_at))),
+                        (
+                            "time_evidence",
+                            time.map_or(Json::Null, crate::cli::time_selection_json),
+                        ),
+                        ("period", s(&snapshot.period)),
+                        ("effective_from", s(snapshot.effective_from.render())),
+                        ("effective_through", s(snapshot.effective_through.render())),
+                        ("source_digest", s(hex(&snapshot.source_digest.0))),
+                        (
+                            "mapping_version",
+                            Json::Int(i128::from(binding.mapping.version)),
+                        ),
+                        (
+                            "account_mapping",
+                            Json::Arr(
+                                mapping
+                                    .into_iter()
+                                    .map(|entry| {
+                                        obj(vec![
+                                            (
+                                                "source_account",
+                                                s(format!("{:032x}", entry.source_account_id)),
+                                            ),
+                                            (
+                                                "group_account",
+                                                s(format!("{:032x}", entry.group_account_id)),
+                                            ),
+                                        ])
+                                    })
+                                    .collect(),
+                            ),
+                        ),
+                    ])
+                })
+                .collect(),
+        )
+    } else {
+        Json::Null
+    };
+    let group_adjustments = native
+        .and_then(|report| report.group_adjustments.as_ref())
+        .map_or(Json::Null, |snapshot| {
+            human.push(format!(
+                "  approved group adjustments: book {} at {} for {} (source {})",
+                snapshot.book_id.to_hex(),
+                snapshot.known_at,
+                snapshot.period,
+                hex(&snapshot.source_digest.0),
+            ));
+            obj(vec![
+                ("book_id", s(snapshot.book_id.to_hex())),
+                ("branch_id", s(snapshot.branch_id.to_hex())),
+                ("known_at", Json::Int(i128::from(snapshot.known_at))),
+                ("period", s(&snapshot.period)),
+                ("effective_from", s(snapshot.effective_from.render())),
+                ("effective_through", s(snapshot.effective_through.render())),
+                ("source_digest", s(hex(&snapshot.source_digest.0))),
+            ])
+        });
+    let member_translations = if let Some(report) = native {
+        let (translations, descriptions) = native_translation_presentation(book, report)?;
+        human.extend(descriptions);
+        translations
+    } else {
+        Json::Null
+    };
+    let intercompany_pairs = native_intercompany_presentation(book, native, &mut human)?;
+    let ownership_bindings = native.map_or(Json::Null, |report| {
+        Json::Arr(
+            report
+                .ownership
+                .iter()
+                .map(|binding| {
+                    human.push(format!(
+                        "  investment binding: {} -> {} ({} bps) uses {}",
+                        binding.parent,
+                        binding.subsidiary,
+                        binding.ownership_bps,
+                        binding.investment_account,
+                    ));
+                    obj(vec![
+                        ("parent", s(&binding.parent)),
+                        ("subsidiary", s(&binding.subsidiary)),
+                        (
+                            "ownership_bps",
+                            Json::Int(i128::from(binding.ownership_bps)),
+                        ),
+                        ("investment_account", s(&binding.investment_account)),
+                    ])
+                })
+                .collect(),
+        )
+    });
+    fields.extend([
+        ("multi_book", Json::Bool(native.is_some())),
+        (
+            "input_digest",
+            native.map_or(Json::Null, |report| s(hex(&report.input_digest.0))),
+        ),
+        ("member_sources", member_sources),
+        ("group_adjustments", group_adjustments),
+        ("member_translations", member_translations),
+        ("intercompany_pairs", intercompany_pairs),
+        ("ownership_bindings", ownership_bindings),
+    ]);
     out.event_with_certificate("consolidation_run", fields, &human.join("\n"), certificate);
     Ok(())
+}
+
+fn native_intercompany_presentation(
+    book: &Book,
+    native: Option<&fa::consolidation::native_multi_book::NativeMultiBookConsolidation>,
+    human: &mut Vec<String>,
+) -> Result<Json, Fail> {
+    let Some(report) = native else {
+        return Ok(Json::Null);
+    };
+    let units = &book.context().units;
+    let mut pairs = Vec::with_capacity(report.intercompany.len());
+    for pair in &report.intercompany {
+        let kind = match pair.kind {
+            fa::consolidation::native_multi_book::IntercompanyPairKind::ReciprocalReceivablePayable => {
+                "receivable_payable"
+            }
+            fa::consolidation::native_multi_book::IntercompanyPairKind::ReciprocalRevenueExpense => {
+                "revenue_expense"
+            }
+        };
+        human.push(format!(
+            "intercompany selection {} ({kind}):",
+            pair.pair_key
+        ));
+        let mut endpoint =
+            |side: &str,
+             contribution: &fa::consolidation::native_multi_book::NativeIntercompanyContribution|
+             -> Result<Json, Fail> {
+                let stock = render_amount(
+                    Amount::new(contribution.functional_unit, contribution.stock_net),
+                    units,
+                )?;
+                let activity = render_amount(
+                    Amount::new(contribution.functional_unit, contribution.income_net),
+                    units,
+                )?;
+                let entry = format!("{:032x}", contribution.entry.vid.0);
+                human.push(format!(
+                    "  {side}: {} {} entry {} leg {}; ending stock {}; period activity {}",
+                    contribution.entity_code,
+                    contribution.account_code,
+                    entry,
+                    contribution.leg_ordinal,
+                    stock,
+                    activity,
+                ));
+                human.push(format!(
+                    "    book {}; entry digest {}; source {}",
+                    contribution.book_id.to_hex(),
+                    hex(&contribution.entry.entry_digest),
+                    hex(&contribution.source_digest.0),
+                ));
+                let closing = match &contribution.closing {
+                    Some(closing) => {
+                        let closed = render_amount(
+                            Amount::new(contribution.functional_unit, closing.closed_net),
+                            units,
+                        )?;
+                        let current = render_amount(
+                            Amount::new(contribution.functional_unit, closing.current_closed_net),
+                            units,
+                        )?;
+                        human.push(format!(
+                            "    carried in retained earnings {}: {}; current income closed {}",
+                            closing.retained_earnings_account, closed, current,
+                        ));
+                        obj(vec![
+                            ("retained_earnings_account", s(&closing.retained_earnings_account)),
+                            ("closed_net", s(closed)),
+                            ("current_closed_net", s(current)),
+                        ])
+                    }
+                    None => Json::Null,
+                };
+                Ok(obj(vec![
+                    ("book_id", s(contribution.book_id.to_hex())),
+                    ("entity", s(&contribution.entity_code)),
+                    ("entry", s(entry)),
+                    ("entry_digest", s(hex(&contribution.entry.entry_digest))),
+                    ("leg", Json::Int(i128::from(contribution.leg_ordinal))),
+                    ("account", s(&contribution.account_code)),
+                    (
+                        "functional_unit",
+                        s(registered_unit_code(contribution.functional_unit, units)?),
+                    ),
+                    ("stock_net", s(stock)),
+                    ("income_net", s(activity)),
+                    ("closing", closing),
+                    ("source_digest", s(hex(&contribution.source_digest.0))),
+                ]))
+            };
+        let left = endpoint("left", &pair.left)?;
+        let right = endpoint("right", &pair.right)?;
+        pairs.push(obj(vec![
+            ("pair_key", s(&pair.pair_key)),
+            ("kind", s(kind)),
+            ("left", left),
+            ("right", right),
+        ]));
+    }
+    Ok(Json::Arr(pairs))
+}
+
+fn native_translation_presentation(
+    book: &Book,
+    report: &fa::consolidation::native_multi_book::NativeMultiBookConsolidation,
+) -> Result<(Json, Vec<String>), Fail> {
+    use fa_registers::TranslationItemKind;
+
+    let units = &book.context().units;
+    let mut translations: Vec<_> = report.translations.iter().collect();
+    translations.sort_by(|left, right| left.entity_code.cmp(&right.entity_code));
+    let mut rows = Vec::with_capacity(translations.len());
+    let mut human = Vec::new();
+    for translation in translations {
+        let statement = &translation.result.statement;
+        let money = |amount| render_amount(Amount::new(statement.reporting_unit, amount), units);
+        let functional_unit = registered_unit_code(statement.functional_unit, units)?;
+        let reporting_unit = registered_unit_code(statement.reporting_unit, units)?;
+        let schedule = &statement.cta_schedule;
+        human.push(format!(
+            "  translation {}: {functional_unit} to {reporting_unit}; income {}; retained earnings {} -> {}; CTA {} -> {}",
+            translation.entity_code,
+            money(statement.translated_net_income_reporting)?,
+            money(statement.prior_retained_earnings_reporting)?,
+            money(statement.ending_retained_earnings_reporting)?,
+            money(schedule.prior_cumulative_cta_credit)?,
+            money(schedule.ending_cumulative_cta_credit)?,
+        ));
+        human.push(format!(
+            "    CTA movement {} = opening net assets {} + income spread {} + equity/dividend spread {}; close {}; average {}",
+            money(schedule.delta_cta_credit)?,
+            money(schedule.opening_net_assets_retranslation)?,
+            money(schedule.period_net_income_spread)?,
+            money(schedule.equity_and_dividend_spread)?,
+            hex(&translation.closing_rate.0),
+            hex(&translation.average_rate.0),
+        ));
+        let mut lines = Vec::with_capacity(statement.lines.len());
+        for line in &statement.lines {
+            let (kind, historical_date) = match line.kind {
+                TranslationItemKind::Asset => ("asset", None),
+                TranslationItemKind::Liability => ("liability", None),
+                TranslationItemKind::ContributedEquity { originating_date } => {
+                    ("contributed_equity", Some(originating_date))
+                }
+                TranslationItemKind::Revenue => ("revenue", None),
+                TranslationItemKind::Expense => ("expense", None),
+                TranslationItemKind::Dividend { declaration_date } => {
+                    ("dividend", Some(declaration_date))
+                }
+            };
+            lines.push(obj(vec![
+                ("account", s(format!("{:032x}", line.account.0))),
+                ("kind", s(kind)),
+                (
+                    "side",
+                    s(match line.side {
+                        fa_money::Side::Debit => "debit",
+                        fa_money::Side::Credit => "credit",
+                    }),
+                ),
+                (
+                    "historical_date",
+                    historical_date.map_or(Json::Null, |date| s(date.render())),
+                ),
+                (
+                    "functional_amount",
+                    s(render_amount(line.functional_amount, units)?),
+                ),
+                (
+                    "reporting_amount",
+                    s(render_amount(line.reporting_amount, units)?),
+                ),
+                ("rate_doc_commit", s(hex(&line.rate_doc_commit))),
+                ("rate_purpose", s(line.rate_purpose.as_str())),
+            ]));
+        }
+        rows.push(obj(vec![
+            ("entity", s(&translation.entity_code)),
+            ("book_id", s(translation.book_id.to_hex())),
+            ("functional_unit", s(functional_unit)),
+            ("reporting_unit", s(reporting_unit)),
+            (
+                "retained_earnings_account",
+                s(&translation.retained_earnings_account),
+            ),
+            ("cta_account", s(&translation.cta_account)),
+            ("closing_rate", s(hex(&translation.closing_rate.0))),
+            ("average_rate", s(hex(&translation.average_rate.0))),
+            (
+                "historical_rates",
+                Json::Arr(
+                    translation
+                        .historical_rates
+                        .iter()
+                        .map(|oid| s(hex(&oid.0)))
+                        .collect(),
+                ),
+            ),
+            ("translation_digest", s(hex(&statement.certificate_digest))),
+            (
+                "translated_net_income",
+                s(money(statement.translated_net_income_reporting)?),
+            ),
+            (
+                "prior_retained_earnings",
+                s(money(statement.prior_retained_earnings_reporting)?),
+            ),
+            (
+                "ending_retained_earnings",
+                s(money(statement.ending_retained_earnings_reporting)?),
+            ),
+            ("lines", Json::Arr(lines)),
+            (
+                "cta",
+                obj(vec![
+                    (
+                        "prior_cumulative_cta_credit",
+                        s(money(schedule.prior_cumulative_cta_credit)?),
+                    ),
+                    (
+                        "opening_net_assets_retranslation",
+                        s(money(schedule.opening_net_assets_retranslation)?),
+                    ),
+                    (
+                        "period_net_income_spread",
+                        s(money(schedule.period_net_income_spread)?),
+                    ),
+                    (
+                        "equity_and_dividend_spread",
+                        s(money(schedule.equity_and_dividend_spread)?),
+                    ),
+                    ("delta_cta_credit", s(money(schedule.delta_cta_credit)?)),
+                    (
+                        "ending_cumulative_cta_credit",
+                        s(money(schedule.ending_cumulative_cta_credit)?),
+                    ),
+                ]),
+            ),
+        ]));
+    }
+    Ok((Json::Arr(rows), human))
 }
 
 // ---------------------------------------------------------------------------

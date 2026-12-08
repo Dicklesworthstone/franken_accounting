@@ -1532,7 +1532,70 @@ fn consolidation_roles(doc: &Document) -> Result<BTreeMap<String, Vec<u8>>, Repo
             )));
         }
     }
+    if roles
+        .get("dividends")
+        .is_some_and(|types| types.as_slice() != [3])
+    {
+        return Err(invalid(
+            "unsupported consolidation role semantics: dividends",
+        ));
+    }
     Ok(roles)
+}
+
+#[test]
+fn consolidation_roles_preserve_legacy_documents_and_require_equity_for_dividends() {
+    let row = |name: &str, types: &[&str]| {
+        BTreeMap::from([
+            ("name".into(), Value::Text(name.into())),
+            (
+                "meaning".into(),
+                Value::Text("Retained role meaning".into()),
+            ),
+            ("consumers".into(), Value::Array(Vec::new())),
+            (
+                "account_types".into(),
+                Value::Array(
+                    types
+                        .iter()
+                        .map(|kind| Value::Text((*kind).into()))
+                        .collect(),
+                ),
+            ),
+        ])
+    };
+    let mut archived = Document {
+        root: BTreeMap::from([("schema_version".into(), Value::Int(1))]),
+        named_tables: 0,
+        tables: BTreeMap::new(),
+        arrays: BTreeMap::from([(
+            "role".into(),
+            vec![
+                row("intercompany", &["Asset", "Liability"]),
+                row("intercompany_activity", &["Revenue", "Expense"]),
+                row("investment_in_subsidiary", &["Asset"]),
+                row("contributed_capital", &["Equity"]),
+                row("noncontrolling_interest", &["Equity"]),
+                row("noncontrolling_interest_income", &["Expense"]),
+            ],
+        )]),
+    };
+    assert!(
+        !consolidation_roles(&archived)
+            .unwrap()
+            .contains_key("dividends")
+    );
+    archived
+        .arrays
+        .get_mut("role")
+        .unwrap()
+        .push(row("dividends", &["Equity"]));
+    assert_eq!(
+        consolidation_roles(&archived).unwrap()["dividends"],
+        vec![3]
+    );
+    *archived.arrays.get_mut("role").unwrap().last_mut().unwrap() = row("dividends", &["Expense"]);
+    assert!(consolidation_roles(&archived).is_err());
 }
 
 pub(super) fn verify_consolidation(

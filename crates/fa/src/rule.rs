@@ -46,9 +46,9 @@ pub use fa_canon::{
 };
 pub use fa_journal::refusal::code::CANON_RULE;
 pub use fa_journal::rule::{
-    RULE_ACTIVATION_PLAN_DOMAIN, RuleActivated, RuleActivationPlan, RuleBinding, RuleBindings,
-    RuleDerivation, RuleNameRow, RuleVersionRecorded, RuleVersionRow, RuleVersionSpec,
-    derived_legs, evaluation_refusal, rule_derived_proposal, rule_refusal,
+    RULE_ACTIVATION_PLAN_DOMAIN, RuleActivated, RuleActivationPlan, RuleBatchInputs, RuleBinding,
+    RuleBindings, RuleDerivation, RuleNameRow, RuleVersionRecorded, RuleVersionRow,
+    RuleVersionSpec, derived_legs, evaluation_refusal, rule_derived_proposal, rule_refusal,
 };
 
 /// Compile `source` against this book's registered units.
@@ -76,7 +76,7 @@ pub struct RuleBatchMember {
     pub ir_digest: [u8; 32],
 }
 
-/// Every applicable input-free rule over one recorded event, prepared at
+/// Every applicable rule over one recorded event with its exact inputs, prepared at
 /// one admitted book prefix. No entry has been published. Pass `batch` to
 /// native batch planning or posting; the kernel rechecks complete selection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -495,6 +495,26 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         name: &str,
         event: VId,
     ) -> Outcome<fa_intents::PostBatch> {
+        self.prepare_rule_batch_with_inputs_in_draft(
+            cx,
+            capability,
+            name,
+            event,
+            &RuleBatchInputs::new(),
+        )
+    }
+
+    /// Prepare the complete automatic group with explicit inputs scoped by
+    /// rule name. Source declarations remain private; unknown scopes, missing
+    /// values or any inadmissible member refuse the entire group.
+    pub fn prepare_rule_batch_with_inputs_in_draft(
+        &self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        name: &str,
+        event: VId,
+        inputs: &RuleBatchInputs,
+    ) -> Outcome<fa_intents::PostBatch> {
         let admission = match self.query(cx, |db, book| {
             Ok(fa_journal::draft::admit_sources(
                 db, book, capability, name,
@@ -505,13 +525,16 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         };
         let description = self.seal_text(cx, "Automatic rule derivation for draft review")?;
         self.query(cx, |db, book| {
-            Ok(fa_journal::rule::prepare_automatic_rules_in_draft(
-                db,
-                book,
-                &admission,
-                event,
-                description,
-            )?)
+            Ok(
+                fa_journal::rule::prepare_automatic_rules_with_inputs_in_draft(
+                    db,
+                    book,
+                    &admission,
+                    event,
+                    inputs,
+                    description,
+                )?,
+            )
         })
     }
 
@@ -525,26 +548,58 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         capability: &Capability,
         event: VId,
     ) -> Outcome<PreparedRuleBatch> {
+        self.prepare_rule_batch_selected(cx, capability, event, None)
+    }
+
+    /// Prepare the complete active selection with exact per-rule inputs.
+    /// Every selected rule must receive all its declared values, and inputs
+    /// for unselected rules are refused. The retained members bind these
+    /// inputs for native planning, posting and subsequent offline replay.
+    pub fn prepare_rule_batch_with_inputs(
+        &self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        event: VId,
+        inputs: &RuleBatchInputs,
+    ) -> Outcome<PreparedRuleBatch> {
+        self.prepare_rule_batch_selected(cx, capability, event, Some(inputs))
+    }
+
+    fn prepare_rule_batch_selected(
+        &self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        event: VId,
+        supplied: Option<&RuleBatchInputs>,
+    ) -> Outcome<PreparedRuleBatch> {
         let selected = self.query(cx, |db, book| {
             let at = match crate::subledger::admitted_at(db, book, capability, None)? {
                 Ok(at) => at,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-            Ok(fa_journal::rule::automatic_rules_at(
-                db, book, capability, event, at,
-            )?)
+            match supplied {
+                Some(inputs) => Ok(fa_journal::rule::automatic_rules_with_inputs_at(
+                    db, book, capability, event, inputs, at,
+                )?),
+                None => Ok(fa_journal::rule::automatic_rules_at(
+                    db, book, capability, event, at,
+                )?),
+            }
         })?;
         let selected = match selected {
             Ok(selected) => selected,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let inputs = Inputs::new();
+        let empty = Inputs::new();
         let mut members = Vec::with_capacity(selected.versions.len());
         let mut rules = Vec::with_capacity(selected.versions.len());
         let mut key_material = Vec::new();
         for version in &selected.versions {
             let rule = &version.rule;
-            let key = match default_derivation_key(rule, selected.event.vid, &inputs) {
+            let inputs = supplied
+                .and_then(|inputs| inputs.get(rule.name()))
+                .unwrap_or(&empty);
+            let key = match default_derivation_key(rule, selected.event.vid, inputs) {
                 Ok(key) => key,
                 Err(error) => {
                     return Ok(Err(evaluation_refusal(
@@ -559,7 +614,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 capability,
                 rule,
                 &selected.event,
-                &inputs,
+                inputs,
                 key.as_bytes(),
             )? {
                 Ok(intent) => intent,

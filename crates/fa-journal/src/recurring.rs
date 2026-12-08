@@ -2199,7 +2199,7 @@ pub(crate) fn witness<V: Vfs + Clone>(
     let Some(tick_row) = txn.vertex(db, token.tick.entry)? else {
         return Err(corrupt("executing tick vanished"));
     };
-    if !crate::sweep::tick_corroborated(&tick_row)? {
+    if !crate::sweep::tick_corroborated(&tick_row, token.tick)? {
         return Ok(Err(crate::sweep::uncorroborated(token.tick)));
     }
     let time_policy =

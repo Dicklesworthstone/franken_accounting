@@ -53,6 +53,12 @@ enum ScenarioReplay {
     LegacyCertificateV1,
 }
 
+#[derive(Clone, Copy)]
+enum ScenarioSourceKey<'a> {
+    Intent(&'a [u8]),
+    Batch(&'a [u8]),
+}
+
 /// A scenario's materialization: a scratch replay of its trunk prefix plus
 /// its intents.
 pub struct ScenarioBook {
@@ -71,6 +77,15 @@ pub struct ScenarioRun {
     pub rehearsed: Option<VId>,
     /// The intent's position in the scenario, from 1.
     pub ordinal: usize,
+}
+
+/// One atomic ordered scenario operation. Every member shares the recorded
+/// control; an exact retry returns its first ordinal and no new rehearsals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScenarioBatchRun {
+    pub recorded: ScenarioRecorded,
+    pub ordinal: usize,
+    pub rehearsed: Vec<VId>,
 }
 
 /// One (account, unit) whose balance the scenario changes.
@@ -157,6 +172,250 @@ impl Book {
             .and_then(|view| view.ok_or_else(|| unknown(name))))
     }
 
+    /// Derive a disposal solely from this scenario's fork and prior intents.
+    /// Submit its proposal with [`Book::run_in_scenario`]; trunk refuses it.
+    pub fn prepare_lot_disposal_in_scenario(
+        &mut self,
+        capability: &fa_journal::Capability,
+        name: &str,
+        request: &crate::LotDisposalPostRequest,
+        template: fa_model::EntryPayload,
+    ) -> Outcome<crate::PreparedLotDisposal> {
+        self.prepare_scenario_disposal(capability, name, request, None, template, &[])
+    }
+
+    /// Resolve SpecificId selectors in the isolated history, including lots
+    /// acquired only by earlier scenario intents. Never reads trunk lots.
+    pub fn prepare_lot_disposal_targets_in_scenario(
+        &mut self,
+        capability: &fa_journal::Capability,
+        name: &str,
+        request: &crate::LotDisposalPostRequest,
+        targets: &[(VId, u16)],
+        template: fa_model::EntryPayload,
+    ) -> Outcome<crate::PreparedLotDisposal> {
+        self.prepare_scenario_disposal(capability, name, request, Some(targets), template, &[])
+    }
+
+    /// Derive the next member of an atomic scenario operation after its
+    /// preceding candidates have passed every posting law in scratch.
+    /// Exact retries use the member's original position and source prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_lot_disposal_targets_in_scenario_after(
+        &mut self,
+        capability: &fa_journal::Capability,
+        name: &str,
+        request: &crate::LotDisposalPostRequest,
+        targets: &[(VId, u16)],
+        template: fa_model::EntryPayload,
+        preceding: &[fa_journal::PostIntent],
+    ) -> Outcome<crate::PreparedLotDisposal> {
+        self.prepare_scenario_disposal(
+            capability,
+            name,
+            request,
+            Some(targets),
+            template,
+            preceding,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_scenario_disposal(
+        &mut self,
+        capability: &fa_journal::Capability,
+        name: &str,
+        request: &crate::LotDisposalPostRequest,
+        targets: Option<&[(VId, u16)]>,
+        mut template: fa_model::EntryPayload,
+        preceding: &[fa_journal::PostIntent],
+    ) -> Outcome<crate::PreparedLotDisposal> {
+        use fa_model::{EntryOrigin, EntryRef, Id128};
+        use fa_policy::{Op, Reach};
+
+        let book_id = self.context().book_id;
+        // Current authority and the explicit effect precede scenario lookup
+        // and full fork-history materialization.
+        if let Err(denial) = fa_policy::admit_read(capability, template.principal_ref, book_id)
+            .and_then(|()| fa_policy::reach(capability, &Reach::whole_book(true), None))
+            .and_then(|()| {
+                fa_policy::admit_base_for_plan(
+                    capability,
+                    &fa_policy::Intent {
+                        principal: template.principal_ref,
+                        trunk: true,
+                        op: Op::Post,
+                        book: book_id,
+                        legs: &[(request.quantity.unit, request.quantity.mantissa)],
+                    },
+                )
+            })
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        if let Err(refusal) = self.admit_current(capability)? {
+            return Ok(Err(refusal));
+        }
+        let invalid = |message: &str| {
+            Refusal::new(
+                code::SETTLE_SHAPE,
+                exit::REFUSAL,
+                message,
+                "plan §6.5 / §15.2 (scenario-bound lot relief)",
+                "prepare a disposal in your open scenario and run it with the same --scenario name",
+            )
+        };
+        if template.book_id != book_id
+            || template.branch_id != Id128::TRUNK
+            || template.idempotency_key.is_empty()
+            || template.idempotency_key.len() > fa_model::limits::MAX_IDEMPOTENCY_KEY_BYTES
+            || request.specific_ids.len() > fa_model::lot_disposal::MAX_SPECIFIC_LOTS
+            || targets
+                .is_some_and(|targets| targets.len() > fa_model::lot_disposal::MAX_SPECIFIC_LOTS)
+            || !matches!(template.origin, EntryOrigin::Intent { .. })
+        {
+            return Ok(Err(invalid(
+                "invalid scenario disposal template or idempotency key",
+            )));
+        }
+        if let Err(refusal) = self.admit_scenario_candidates(name, preceding, capability)? {
+            return Ok(Err(refusal));
+        }
+        let view = match self.scenario_for_read(capability, name)? {
+            Ok(view) => view,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if view.body.owner != capability.holder() {
+            return Ok(Err(invalid(
+                "only the scenario's owner may derive its lot relief",
+            )));
+        }
+        if view
+            .body
+            .from
+            .is_some_and(|from| template.effective_date < from)
+        {
+            return Ok(Err(invalid(
+                "the disposal precedes the scenario's counterfactual start",
+            )));
+        }
+        // Each scenario owns an idempotency namespace. Reusing a user key on
+        // trunk or in a second scenario cannot select this hypothetical entry.
+        template.idempotency_key = domain_digest(
+            b"fa:scenario-lot-key:v1",
+            &[&view.vid.0.to_le_bytes(), &template.idempotency_key],
+        )
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()
+        .into_bytes();
+        if let EntryOrigin::Intent { intent_oid, .. } = &mut template.origin {
+            *intent_oid = Oid(domain_digest(
+                b"fa:intent:v1",
+                &[
+                    &book_id.0,
+                    &template.principal_ref.0.to_le_bytes(),
+                    &template.idempotency_key,
+                ],
+            ));
+        }
+        let prior = view.intents.iter().position(|planned| {
+            planned.intent.proposal().idempotency_key == template.idempotency_key
+        });
+        if prior.is_none()
+            && (view.state != fa_journal::scenario::ScenarioState::Open
+                || view
+                    .intents
+                    .len()
+                    .checked_add(preceding.len())
+                    .is_none_or(|length| length >= fa_model::limits::MAX_BATCH_ENTRIES))
+        {
+            return Ok(Err(invalid(
+                "the scenario is closed or its intent bound is exhausted",
+            )));
+        }
+        let ordinal = prior.unwrap_or(view.intents.len() + preceding.len()) + 1;
+        let scope = fa_model::lot_disposal::LotDisposalScenario {
+            scenario: view.vid,
+            body_digest: view.body.digest()?,
+            fork_at: view.body.fork_at,
+            ordinal: u32::try_from(ordinal).map_err(|_| {
+                BookError::Kernel(fa_journal::KernelError::Corrupt(
+                    "scenario ordinal overflow".into(),
+                ))
+            })?,
+        };
+        // A retry derives at its original position. Subsequent scenario
+        // activity never reprices the previously recorded intent.
+        let through = prior.unwrap_or(view.intents.len());
+        let mut candidates = Vec::new();
+        if prior.is_none() {
+            for (index, intent) in preceding.iter().enumerate() {
+                match scratch_request(intent.clone(), capability)? {
+                    Ok(request) => candidates.push(request),
+                    Err(refusal) => {
+                        return Ok(Err(in_scenario(
+                            name,
+                            view.body.fork_at,
+                            through + index + 1,
+                            refusal,
+                        )));
+                    }
+                }
+            }
+        }
+        let mut scenario =
+            match self.materialize_with(view, through, ScenarioReplay::Protected, candidates)? {
+                Ok(scenario) => scenario,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+        let mut request = request.clone();
+        if let Some(targets) = targets {
+            request.specific_ids.clear();
+            for &(vid, ordinal) in targets {
+                let Some((entry, _)) = scenario.book.read_entry(vid)? else {
+                    return Ok(Err(invalid(
+                        "a selected lot is absent from the scenario's isolated history",
+                    )));
+                };
+                request.specific_ids.push((
+                    EntryRef {
+                        vid,
+                        entry_digest: entry.entry_digest,
+                    },
+                    ordinal,
+                ));
+            }
+        }
+        // Current planner authority was admitted on source. As in scenario
+        // replay, the isolated store uses an embedded rehearsal capability;
+        // a delegation issued after the fork need not exist in old history.
+        let scratch_capability = scratch_capability(capability, &[Op::Read, Op::Post])?;
+        let prepared =
+            match scenario
+                .book
+                .prepare_lot_disposal(&scratch_capability, &request, template)?
+            {
+                Ok(prepared) => prepared,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+        let prepared = prepared.bind_scenario(scope).map_err(|error| {
+            fa_journal::KernelError::Corrupt(format!("scenario disposal encoding: {error}"))
+        })?;
+        let intent = fa_journal::PostIntent::new(prepared.proposal().clone(), Vec::new())
+            .map_err(|error| fa_journal::KernelError::Corrupt(error.to_string()))?;
+        if preceding.is_empty() {
+            if let Err(refusal) = self.admit_scenario_intent(name, &intent, capability)? {
+                return Ok(Err(refusal));
+            }
+        } else if let Err(refusal) =
+            self.admit_scenario_candidates(name, std::slice::from_ref(&intent), capability)?
+        {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(prepared))
+    }
+
     /// With current whole-book Read authority, materialize the scenario
     /// `name` (plan §15.2): replay the trunk prefix
     /// at its fork sequence into a scratch book, then post its intents in
@@ -176,6 +435,152 @@ impl Book {
         self.materialize(view, through)
     }
 
+    /// Prepare a source-derived intent at its original scenario position.
+    /// A retry excludes its own effects and every subsequent intent, so an
+    /// exhausted open item can still reproduce its original carrying relief.
+    /// The retained intent is returned only for semantic retry comparison;
+    /// publication must still pass [`Book::run_in_scenario`].
+    pub fn materialize_scenario_intent_source(
+        &mut self,
+        capability: &fa_journal::Capability,
+        name: &str,
+        key: &[u8],
+    ) -> Outcome<(ScenarioBook, Option<fa_journal::PostIntent>)> {
+        Ok(self
+            .materialize_scenario_source(capability, name, ScenarioSourceKey::Intent(key), &[])?
+            .map(|(scenario, mut retained)| (scenario, retained.pop())))
+    }
+
+    /// Prepare the next source-derived member of a complete scenario batch.
+    /// Retained groups select their original pre-group prefix; new groups
+    /// select the current scenario prefix. The supplied predecessors are
+    /// admitted on source and posted through the protected scratch factory
+    /// before the caller derives the next member. Nothing is journaled here.
+    pub fn materialize_scenario_batch_source(
+        &mut self,
+        capability: &fa_journal::Capability,
+        name: &str,
+        key: &[u8],
+        preceding: &[fa_journal::PostIntent],
+    ) -> Outcome<(ScenarioBook, Vec<fa_journal::PostIntent>)> {
+        self.materialize_scenario_source(capability, name, ScenarioSourceKey::Batch(key), preceding)
+    }
+
+    fn materialize_scenario_source(
+        &mut self,
+        capability: &fa_journal::Capability,
+        name: &str,
+        selected: ScenarioSourceKey<'_>,
+        preceding: &[fa_journal::PostIntent],
+    ) -> Outcome<(ScenarioBook, Vec<fa_journal::PostIntent>)> {
+        use fa_policy::{Op, Reach};
+
+        if let Err(denial) =
+            fa_policy::admit_read(capability, capability.holder(), self.context().book_id)
+                .and_then(|()| {
+                    fa_policy::require(capability, Op::Post, "preparing a scenario source")
+                })
+                .and_then(|()| fa_policy::reach(capability, &Reach::whole_book(true), None))
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        if let Err(refusal) = self.admit_current(capability)? {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = self.admit_scenario_plan(capability)? {
+            return Ok(Err(refusal));
+        }
+        let (ScenarioSourceKey::Intent(key) | ScenarioSourceKey::Batch(key)) = selected;
+        if key.is_empty() || key.len() > fa_model::limits::MAX_IDEMPOTENCY_KEY_BYTES {
+            return Ok(Err(Refusal::new(
+                code::STRUCTURE,
+                exit::USAGE,
+                "scenario source preparation requires a bounded nonempty intent or batch key",
+                "plan §5.9 / §15.2 (source preparation retains the operation's identity)",
+                "supply the original idempotency_key or use a distinct key for a new operation",
+            )));
+        }
+        if let Err(refusal) = self.admit_scenario_candidates(name, preceding, capability)? {
+            return Ok(Err(refusal));
+        }
+        let view = match self.scenario_for_read(capability, name)? {
+            Ok(view) => view,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if view.body.owner != capability.holder() {
+            return Ok(Err(fa_journal::policy::refusal(
+                &fa_policy::Denial::NotHolder {
+                    holder: view.body.owner,
+                    principal: capability.holder(),
+                },
+            )));
+        }
+        let prior = match selected {
+            ScenarioSourceKey::Intent(key) => view
+                .intents
+                .iter()
+                .position(|planned| planned.intent.proposal().idempotency_key == key),
+            ScenarioSourceKey::Batch(key) => {
+                let record = fa_journal::scenario::batch_record_vid(
+                    self.context().book_id,
+                    view.body.owner,
+                    view.vid,
+                    key,
+                );
+                view.intents
+                    .iter()
+                    .position(|planned| planned.record == record)
+            }
+        };
+        if prior.is_none() && view.state != fa_journal::scenario::ScenarioState::Open {
+            return Ok(Err(Refusal::new(
+                code::SCENARIO_NOT_OPEN,
+                exit::REFUSAL,
+                format!("scenario `{name}` is discarded: it takes no further records"),
+                "plan §15.2 (a discarded scenario is closed; its history is immutable)",
+                "fork a new scenario with `fa scenario fork <name>` and run its intents there",
+            )));
+        }
+        let through = prior.unwrap_or(view.intents.len());
+        let retained = prior.map_or_else(Vec::new, |position| match selected {
+            ScenarioSourceKey::Intent(_) => vec![view.intents[position].intent.clone()],
+            ScenarioSourceKey::Batch(_) => view.intents[position..]
+                .iter()
+                .take_while(|planned| planned.record == view.intents[position].record)
+                .map(|planned| planned.intent.clone())
+                .collect(),
+        });
+        if through
+            .checked_add(preceding.len())
+            .is_none_or(|length| length > fa_model::limits::MAX_BATCH_ENTRIES)
+        {
+            return Ok(Err(Refusal::new(
+                code::STRUCTURE,
+                exit::USAGE,
+                "scenario source preparation exceeds max_batch_entries",
+                "plan §5.8 / §15.2 (bounded complete scenario history)",
+                "fork another scenario for this complete counterfactual operation",
+            )));
+        }
+        let mut candidates = Vec::with_capacity(preceding.len());
+        for (index, intent) in preceding.iter().enumerate() {
+            match scratch_request(intent.clone(), capability)? {
+                Ok(request) => candidates.push(request),
+                Err(refusal) => {
+                    return Ok(Err(in_scenario(
+                        name,
+                        view.body.fork_at,
+                        through + index + 1,
+                        refusal,
+                    )));
+                }
+            }
+        }
+        Ok(self
+            .materialize_with(view, through, ScenarioReplay::Protected, candidates)?
+            .map(|scenario| (scenario, retained)))
+    }
+
     /// The scratch replay at the fork plus the scenario's first `through`
     /// intents, in planning order (all of them except when a certificate
     /// replays the prefix it covered).
@@ -189,18 +594,18 @@ impl Book {
         through: usize,
         replay: ScenarioReplay,
     ) -> Outcome<ScenarioBook> {
-        self.materialize_with(view, through, replay, None)
+        self.materialize_with(view, through, replay, Vec::new())
     }
 
     /// The materialization, through fa-journal's factory (so a case-bound
     /// class rehearses in scratch and nowhere else), plus `candidate` as
-    /// the last request when given: its entry is then `entries`' last.
+    /// the final requests when given, preserving their declared order.
     fn materialize_with(
         &mut self,
         view: ScenarioView,
         through: usize,
         replay: ScenarioReplay,
-        candidate: Option<PostRequest>,
+        candidates: Vec<PostRequest>,
     ) -> Outcome<ScenarioBook> {
         let mut requests = Vec::with_capacity(through.min(view.intents.len()));
         for (i, planned) in view.intents.iter().take(through).enumerate() {
@@ -216,9 +621,12 @@ impl Book {
                 }
             }
         }
-        requests.extend(candidate);
+        requests.extend(candidates);
         let coordinates = match replay {
-            ScenarioReplay::Protected => Coordinates::Protected,
+            ScenarioReplay::Protected => Coordinates::ProtectedScenario {
+                scenario: view.vid,
+                body_digest: view.body.digest()?,
+            },
             ScenarioReplay::LegacyCertificateV1 => Coordinates::LegacyV1,
         };
         let fork_at = view.body.fork_at;
@@ -285,7 +693,7 @@ impl Book {
             view,
             through,
             ScenarioReplay::Protected,
-            Some(candidate),
+            vec![candidate],
         )? {
             Ok(scenario) => scenario,
             Err(refusal) => return Ok(Err(refusal)),
@@ -300,6 +708,80 @@ impl Book {
             .map(|recorded| ScenarioRun {
                 ordinal,
                 rehearsed: (!recorded.already_recorded).then_some(rehearsed),
+                recorded,
+            }))
+    }
+
+    /// Rehearse every batch member against the same ordered scenario history,
+    /// then retain all members in one immutable Plan control. A late refusal
+    /// publishes neither the invoice nor any of its inventory relief.
+    pub fn run_batch_in_scenario(
+        &mut self,
+        capability: fa_journal::Capability,
+        name: &str,
+        batch: fa_journal::PostBatch,
+    ) -> Outcome<ScenarioBatchRun> {
+        let retry = match self.admit_scenario_batch(name, &batch, &capability)? {
+            Ok(retry) => retry,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let Some(view) = self.scenario_internal(name)? else {
+            return Ok(Err(unknown(name)));
+        };
+        if let Some(recorded) = retry {
+            let ordinal = view
+                .intents
+                .iter()
+                .position(|member| member.record == recorded.control_entry)
+                .ok_or_else(|| {
+                    fa_journal::KernelError::Corrupt(
+                        "a recorded scenario batch is absent from its history".into(),
+                    )
+                })?
+                + 1;
+            return Ok(Ok(ScenarioBatchRun {
+                recorded,
+                ordinal,
+                rehearsed: Vec::new(),
+            }));
+        }
+        let through = view.intents.len();
+        let ordinal = through + 1;
+        let mut candidates = Vec::with_capacity(batch.members().len());
+        for (index, member) in batch.members().iter().enumerate() {
+            match scratch_request(member.clone(), &capability)? {
+                Ok(request) => candidates.push(request),
+                Err(refusal) => {
+                    return Ok(Err(in_scenario(
+                        name,
+                        view.body.fork_at,
+                        ordinal + index,
+                        refusal,
+                    )));
+                }
+            }
+        }
+        let scenario =
+            match self.materialize_with(view, through, ScenarioReplay::Protected, candidates)? {
+                Ok(scenario) => scenario,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+        let rehearsed = scenario.entries[through..].to_vec();
+        if rehearsed.len() != batch.members().len() {
+            return Err(fa_journal::KernelError::Corrupt(
+                "a scenario batch rehearsal did not post every member".into(),
+            )
+            .into());
+        }
+        Ok(self
+            .record_scenario_batch(capability, name, batch)?
+            .map(|recorded| ScenarioBatchRun {
+                ordinal,
+                rehearsed: if recorded.already_recorded {
+                    Vec::new()
+                } else {
+                    rehearsed
+                },
                 recorded,
             }))
     }
@@ -411,20 +893,22 @@ impl Book {
 /// intent was recorded, as a dry run of it is. The scratch book is the
 /// scenario's review copy, where an Agent's trunk-write denial (a rule about
 /// the real trunk) does not apply; every posting law does, and the intent's
-/// own approvals are evaluated there. Not re-applied: profile-dependent
-/// separation of duties (an Agent preparer's extra Human approver on
-/// trunk), since the embedded capability is a Human one.
+/// own approvals are evaluated there, including the original preparer's
+/// profile-dependent separation of duties and an Agent's extra Human
+/// approver requirement.
 fn scratch_request(
     intent: fa_journal::PostIntent,
     planner: &fa_journal::Capability,
 ) -> Outcome<PostRequest> {
     let principal = intent.proposal().principal_ref;
     let observes_roles = intent.proposal().class == fa_model::EntryClass::CLOSING
-        || intent
-            .proposal()
-            .extensions
-            .iter()
-            .any(|(tag, _)| *tag == fa_model::entry::PRIOR_PERIOD_ADJUSTMENT_EXTENSION);
+        || intent.proposal().extensions.iter().any(|(tag, _)| {
+            matches!(
+                *tag,
+                fa_model::entry::PRIOR_PERIOD_ADJUSTMENT_EXTENSION
+                    | fa_model::entry::LOT_DISPOSAL_EXTENSION
+            )
+        });
     if observes_roles
         && let Err(denial) = fa_policy::admit_read(planner, principal, intent.proposal().book_id)
             .and_then(|()| fa_policy::reach(planner, &fa_policy::Reach::whole_book(true), None))
@@ -435,7 +919,7 @@ fn scratch_request(
     // posting classes and a Revision case's Revision entries (`restate`).
     // A dedicated Closing scenario is a Locked-period case rehearsal. It
     // retains Read/Restate, never Close or permission to publish on trunk.
-    let mut ops: Vec<&str> = [
+    let mut ops: Vec<fa_policy::Op> = [
         fa_policy::Op::Post,
         fa_policy::Op::PostSoftclosed,
         fa_policy::Op::PostClosed,
@@ -444,13 +928,11 @@ fn scratch_request(
     ]
     .into_iter()
     .filter(|op| planner.ops().contains(op))
-    .map(fa_policy::Op::name)
     .collect();
     if observes_roles {
-        ops.push(fa_policy::Op::Read.name());
+        ops.push(fa_policy::Op::Read);
     }
-    let capability = fa_journal::Capability::embedded(principal, &ops)
-        .map_err(|e| BookError::Kernel(fa_journal::KernelError::Corrupt(e.to_string())))?;
+    let capability = scratch_capability(planner, &ops)?;
     let approvals = intent.approvals().to_vec();
     Ok(Ok(PostRequest {
         proposal: intent.proposal().clone(),
@@ -458,6 +940,30 @@ fn scratch_request(
         capability,
         plan_certificate: None,
     }))
+}
+
+/// Rehearse authority already admitted on the source book without losing
+/// the preparer's identity for separation of duties. An Agent may write
+/// only this isolated store under a Human capability with an Agent operator;
+/// its effective SoD profile remains Agent. System capabilities keep their
+/// own profile and operations.
+fn scratch_capability(
+    planner: &fa_journal::Capability,
+    ops: &[fa_policy::Op],
+) -> Result<fa_journal::Capability, fa_journal::KernelError> {
+    let profile = match planner.profile() {
+        fa_policy::Profile::Agent => fa_policy::Profile::Human,
+        profile => profile,
+    };
+    fa_journal::Capability::new(planner.holder(), profile, ops, planner.holder())
+        .and_then(|capability| {
+            if profile == fa_policy::Profile::Human {
+                capability.with_operator_kind(planner.operator_kind())
+            } else {
+                Ok(capability)
+            }
+        })
+        .map_err(|error| fa_journal::KernelError::Corrupt(error.to_string()))
 }
 
 /// Every (account, unit) whose debits or credits differ, by account code

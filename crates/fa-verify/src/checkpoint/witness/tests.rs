@@ -252,3 +252,4 @@ fn oversized_truncated_trailing_and_tampered_frames_never_return_a_quorum_report
 }
 
 mod advance;
+mod rotation;

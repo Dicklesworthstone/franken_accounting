@@ -505,7 +505,8 @@ fn definition_body(
 ) -> Outcome<CloseRunBody> {
     if definition.tasks.is_empty() || definition.tasks.len() > MAX_TASKS {
         return Ok(Err(invalid(format!(
-            "a close run needs 1..={MAX_TASKS} tasks"
+            "a close run needs 1..={MAX_TASKS} tasks (max_close_run_tasks={MAX_TASKS}); received {}",
+            definition.tasks.len(),
         ))));
     }
     let mut tasks = Vec::with_capacity(definition.tasks.len());
@@ -627,6 +628,19 @@ fn definition_body(
         tasks,
     };
     if let Err(error) = body.validate() {
+        if let fa_model::canon::Reason::TooLong { max, actual } = error.reason
+            && error.what == "close_run.bytes"
+        {
+            return Ok(Err(Refusal::new(
+                code::STRUCTURE,
+                exit::USAGE,
+                format!(
+                    "close graph needs {actual} canonical bytes, exceeding max_close_run_bytes={max}; no tasks were recorded",
+                ),
+                "plan §7.5 / registries/limits.toml (independent close graph byte bound)",
+                "shorten task IDs or remove redundant dependency edges while preserving the same prerequisite ordering; if still over the bound, split the reviewed work into separately named runs",
+            )));
+        }
         return Ok(Err(invalid(format!("invalid close graph: {error}"))));
     }
     Ok(Ok(body))

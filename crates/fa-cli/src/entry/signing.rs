@@ -172,7 +172,6 @@ pub(super) fn approve(
     files: &Files,
     mut send: impl FnMut(&Args) -> Result<Response, Fail>,
 ) -> Result<Response, Fail> {
-    let digest = principal::single_approval_digest(parsed)?;
     if parsed.flag_all("--sign-key").len() != 1
         || parsed.flag("--approval-signature").is_some()
         || parsed.switch("--prepare-signature")
@@ -186,7 +185,40 @@ pub(super) fn approve(
     // client intended to approve. Bind that identity independently to the
     // holder's issued, single-book token before asking for or signing a body.
     let (capability, expected_book) = signing_authority(token)?;
-    let (prepare, mut commit) = signing_arguments(parsed, "--prepare-signature");
+    if parsed.flag("--review").is_some()
+        && (!capability.holds(Op::Read) || !capability.holds(Op::Approve))
+    {
+        return Err(usage(
+            "a delegated entry reviewer needs both read and approve",
+            APPROVAL_SIGNING_EXAMPLE,
+        ));
+    }
+    let (mut prepare, mut commit) = signing_arguments(parsed, "--prepare-signature");
+    let digest = match principal::signing_target(parsed, files, false)? {
+        principal::SigningTarget::Digest(digest) => digest,
+        principal::SigningTarget::Entry(review) => {
+            if review.proposal().book_id != expected_book {
+                return Err(usage(
+                    "the reviewed entry belongs to a different book than the issued approval token",
+                    APPROVAL_SIGNING_EXAMPLE,
+                ));
+            }
+            // Freeze one canonical copy for both requests. The server receives
+            // neither a client path nor a second read of a file or stream.
+            let bytes = review
+                .canonical_bytes()
+                .map_err(|error| invalid(error.to_string()))?;
+            let encoded = hex(&bytes);
+            prepare
+                .flags
+                .insert("--review".into(), vec![encoded.clone()]);
+            commit.flags.insert("--review".into(), vec![encoded]);
+            review
+                .proposal()
+                .proposal_digest()
+                .map_err(|error| invalid(error.to_string()))?
+        }
+    };
     let response = send(&prepare)?;
     if response.exit != 0 {
         // An admission refusal never reads a key or submits an approval.

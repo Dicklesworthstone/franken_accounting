@@ -27,6 +27,10 @@ mod principal_key;
 mod proportional_post;
 #[path = "cli/rule_drafts.rs"]
 mod rule_drafts;
+#[path = "cli/scenario_batch.rs"]
+mod scenario_batch;
+#[path = "cli/scenario_fx.rs"]
+mod scenario_fx;
 #[path = "cli/scenario_math.rs"]
 mod scenario_math;
 
@@ -7749,6 +7753,7 @@ fn law_and_unit_listings_name_every_registered_law_and_unit() {
         ("allocation", "LargestRemainder"),
         ("proportional-post", "BalancedLargestRemainder"),
         ("fx", "SpotClose"),
+        ("commodity", "CommodityLotMark"),
     ] {
         assert!(
             rows.iter()
@@ -7761,6 +7766,7 @@ fn law_and_unit_listings_name_every_registered_law_and_unit() {
         families,
         [
             "allocation",
+            "commodity",
             "conversion",
             "fx",
             "lot",
@@ -16201,10 +16207,12 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
         "lots-assets-chart.json",
         r#"{"accounts":[
         {"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
+        {"code":"1100","name":"Receivables","type":"Asset","unit":"USD"},
         {"code":"1400","name":"Inventory","type":"Asset","unit":"any"},
         {"code":"1499","name":"Quantity offset","type":"Equity","unit":"SHARE"},
         {"code":"1500","name":"Equipment","type":"Asset","unit":"USD"},
         {"code":"1590","name":"Accumulated cost","type":"Asset","normal_balance":"credit","unit":"USD"},
+        {"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"},
         {"code":"5100","name":"Cost of goods sold","type":"Expense","unit":"USD"},
         {"code":"6100","name":"Depreciation","type":"Expense","unit":"USD"}
     ]}"#,
@@ -16243,6 +16251,40 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
     ]}"#,
     );
     run_assets(&["post", "--intent", &lots, "--evidence", &assets_evidence]);
+    let scenario_customer = write(
+        &dir,
+        "scenario-invoice-customer.json",
+        r#"{"code":"SCENARIO-CUSTOMER","kind":"Customer","name":"Counterfactual customer"}"#,
+    );
+    run_assets(&["party", "add", &scenario_customer]);
+    run_assets(&["scenario", "fork", "inventory-invoice-events"]);
+    let scenario_invoice = run_assets(&[
+        "invoice",
+        "--scenario",
+        "inventory-invoice-events",
+        "--party",
+        "SCENARIO-CUSTOMER",
+        "--number",
+        "SCENARIO-EVENT-1",
+        "--date",
+        "2026-01-15",
+        "--receivable",
+        "1100",
+        "--revenue",
+        "4000",
+        "--line",
+        "qty=3 unit_price=\"25.00 USD\" inventory=1400 quantity_unit=SHARE quantity_offset=1499 cost_offset=5100 lot_law=FIFO",
+        "--evidence",
+        &assets_evidence,
+    ]);
+    assert_eq!(
+        field(&scenario_invoice, "event"),
+        Some("scenario_batch_run")
+    );
+    let scenario_invoice = doc(&scenario_invoice);
+    assert_eq!(int(&scenario_invoice, "ordinal"), Some(1));
+    assert_eq!(arr(&scenario_invoice, "members").len(), 2);
+    assert_eq!(scenario_invoice.get("rehearsed"), Some(&Json::Bool(true)));
     run_assets(&[
         "dispose",
         "--account",
@@ -29223,7 +29265,7 @@ fn consolidate_eliminates_a_groups_intercompany_and_investments_and_allocates_th
     let original = format!("{}\n", lines[0]);
     let cert = format!("C:{oid}");
     let bytes = std::fs::read(&file)?;
-    assert!(bytes.starts_with(fa::certificate::CONSOLIDATION_CERTIFICATE_FORMAT));
+    assert!(bytes.starts_with(fa::certificate::DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT));
     assert_consolidation_certificate_replay_laws(&book, &bytes);
     let (code, replayed) = run(&["replay", &cert]);
     assert_eq!(code, 0, "{replayed}");
@@ -29253,7 +29295,7 @@ fn consolidate_eliminates_a_groups_intercompany_and_investments_and_allocates_th
     let (code, status) = run(&["certificate", "status", &cert]);
     assert_eq!(code, 0, "{status}");
     assert_eq!(text(&doc(&status), "status"), "Current", "{status}");
-    // Planted: an instant selector cannot be certified by this format.
+    // Without a retained clock observation the instant must refuse.
     let (code, out) = run(&[
         "consolidate",
         "--period",
@@ -29262,7 +29304,8 @@ fn consolidate_eliminates_a_groups_intercompany_and_investments_and_allocates_th
         "2026-03-31T00:00:00Z",
         "--certify",
     ]);
-    assert_ne!(code, 0, "{out}");
+    assert_eq!(code, 3, "{out}");
+    assert_eq!(text(&doc(&out), "refusal_id"), "FA-REF-151");
 
     // A reader can inspect the group, but publishing a certificate needs
     // Produce. The token session confines host files to its working directory.
@@ -29387,7 +29430,21 @@ fn consolidate_eliminates_a_groups_intercompany_and_investments_and_allocates_th
     let (code, replayed) = run(&["replay", &cert]);
     assert_eq!(code, 0, "{replayed}");
     assert_eq!(replayed, original);
-    // The prefix before it still consolidates, to the same run.
+    // Reopen with the delta window retired. The old prefix still consolidates
+    // to the original group even though the new charge prevents a HEAD report.
+    {
+        use fa::{Book, BookKeys, Entropy};
+        let keys = BookKeys::load(&book.join("book.keys")).unwrap();
+        let selected = fgdb_types::CommitSeq(u64::try_from(at).unwrap());
+        let mut handle = Book::open_dir(&book, keys.clone(), Entropy::production()).unwrap();
+        let head = handle.head().unwrap();
+        assert!(selected < head);
+        handle.compact_storage().unwrap();
+        drop(handle);
+        let reopened = Book::open_dir(&book, keys, Entropy::production()).unwrap();
+        assert!(!reopened.has_delta_since(selected).unwrap());
+        assert_eq!(reopened.head().unwrap(), head);
+    }
     let (code, out) = run(&[
         "consolidate",
         "--period",
@@ -29528,7 +29585,7 @@ fn consolidate_eliminates_a_groups_intercompany_and_investments_and_allocates_th
     Ok(())
 }
 
-/// The native v6 artifact must refold the whole group, even when a supplied
+/// The native v14 artifact must refold the whole group, even when a supplied
 /// certificate's hashes have been recomputed after changing its claims.
 fn assert_consolidation_certificate_replay_laws(path: &Path, bytes: &[u8]) {
     use fa::{ReportArtifactExpectation, ReportCertificate, ReportOutput, ReportSelection};
@@ -29538,7 +29595,7 @@ fn assert_consolidation_certificate_replay_laws(path: &Path, bytes: &[u8]) {
     assert_eq!(certificate.canonical_bytes().unwrap(), bytes);
     assert_eq!(
         certificate.selection,
-        ReportSelection::Consolidation {
+        ReportSelection::DeclaredConsolidation {
             period: "FY2026-P03".to_string()
         }
     );
@@ -29570,6 +29627,31 @@ fn assert_consolidation_certificate_replay_laws(path: &Path, bytes: &[u8]) {
     assert_eq!(repeated.report, historical);
     assert_eq!(repeated.certificate.canonical_bytes().unwrap(), bytes);
     assert_eq!(book.head().unwrap(), head, "certification is a read");
+
+    // Existing v6 artifacts retain their original role-aggregate computation.
+    // This fixture has no declarations, so the residual role law still agrees
+    // with it while the selected algorithm and certificate identity differ.
+    let legacy = book
+        .certify_report(
+            ReportSelection::Consolidation {
+                period: "FY2026-P03".to_string(),
+            },
+            Some(certificate.known_at),
+        )
+        .unwrap()
+        .unwrap();
+    let legacy_bytes = legacy.certificate.canonical_bytes().unwrap();
+    assert!(legacy_bytes.starts_with(fa::certificate::CONSOLIDATION_CERTIFICATE_FORMAT));
+    assert_ne!(legacy_bytes, bytes);
+    assert_eq!(legacy.certificate.output, certificate.output);
+    assert_eq!(
+        book.replay_report(&ReportCertificate::decode(&legacy_bytes).unwrap())
+            .unwrap()
+            .unwrap()
+            .canonical_bytes()
+            .unwrap(),
+        legacy.certificate.output
+    );
 
     for authority in [
         fa_policy::Capability::embedded(principal, &["produce"]).unwrap(),
@@ -29609,7 +29691,7 @@ fn assert_consolidation_certificate_replay_laws(path: &Path, bytes: &[u8]) {
         forged.output_digest = hash_parts(b"fa:report-output:v1", &[&forged.output]);
         let encoded = forged.canonical_bytes().unwrap();
         forged.digest = hash_parts(
-            fa::certificate::CONSOLIDATION_CERTIFICATE_FORMAT,
+            fa::certificate::DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT,
             &[&encoded[..encoded.len() - 32]],
         );
         forged.canonical_bytes().unwrap()
@@ -29634,7 +29716,7 @@ fn assert_consolidation_certificate_replay_laws(path: &Path, bytes: &[u8]) {
         .expect("the real 108.00 NCI equity is encoded exactly");
     false_nci.output[amount..amount + 16].copy_from_slice(&10_801_i128.to_le_bytes());
     let mut false_period = certificate.clone();
-    false_period.selection = ReportSelection::Consolidation {
+    false_period.selection = ReportSelection::DeclaredConsolidation {
         period: "FY2026-P02".to_string(),
     };
     for forged in [false_member, false_nci, false_period] {
@@ -32691,3 +32773,6 @@ fn large_canon_rule_survives_reopen_activation_posting_and_certified_replay() ->
     );
     Ok(())
 }
+
+#[path = "cli/service_recognition.rs"]
+mod service_recognition;

@@ -137,11 +137,13 @@ pub mod upload;
 mod period_history_tests;
 
 pub use close_rehearsal::{
-    BankInstrumentCoverageItem, CLOSE_RUN_REHEARSAL_CERTIFICATE_FORMAT,
-    CLOSE_RUN_REHEARSAL_OUTPUT_FORMAT, CLOSE_RUN_STATEMENT_REHEARSAL_OUTPUT_FORMAT,
-    CertifiedCloseRunRehearsal, CloseRunRehearsal, CloseRunRehearsalCertificate,
-    CloseStatementRehearsal, CloseTaskRehearsal, CloseTaskRehearsalOutcome,
-    MAX_CLOSE_REHEARSAL_STATEMENTS, MAX_CLOSE_RUN_REHEARSAL_CERTIFICATE_BYTES,
+    BankInstrumentCoverageItem, CLOSE_RUN_FINANCIAL_REHEARSAL_OUTPUT_FORMAT,
+    CLOSE_RUN_REHEARSAL_CERTIFICATE_FORMAT, CLOSE_RUN_REHEARSAL_OUTPUT_FORMAT,
+    CLOSE_RUN_STATEMENT_REHEARSAL_OUTPUT_FORMAT, CertifiedCloseRunRehearsal,
+    CloseFinancialStatementRehearsal, CloseRunRehearsal, CloseRunRehearsalCertificate,
+    CloseStatementRehearsal, CloseStatementSelection, CloseTaskRehearsal,
+    CloseTaskRehearsalOutcome, MAX_CLOSE_REHEARSAL_STATEMENTS,
+    MAX_CLOSE_RUN_REHEARSAL_CERTIFICATE_BYTES,
 };
 pub use close_run::{
     CloseRunExecution, CloseRunStop, CloseRunTransition, ReviewedCloseAction, ReviewedCloseTask,
@@ -311,8 +313,9 @@ pub use fa_statements::custom::{
 };
 pub use fa_statements::markdown::{
     OpenItemIrRow, OpenItemsIrInput, RegisterIrInput, RegisterIrRow, StatementMarkdownIr,
-    TrialBalanceIrInput, TrialBalanceIrRow, UnitFormatSpec, render_open_items_ir,
-    render_register_ir, render_restatement_diff_ir, render_statement_ir, render_trial_balance_ir,
+    StatementRenderDefinition, TrialBalanceIrInput, TrialBalanceIrRow, UnitFormatSpec,
+    render_open_items_ir, render_register_ir, render_restatement_diff_ir, render_statement_ir,
+    render_trial_balance_ir,
 };
 pub use fa_statements::regulatory::{
     RegulatoryEditSet, RegulatoryScheduleDefinition, regulatory_edit_set, regulatory_edits,
@@ -411,8 +414,8 @@ pub use scenario::{
     CertifiedScenarioDiff, LEGACY_SCENARIO_DIFF_CERTIFICATE_FORMAT,
     NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD, NATIVE_ORIGINAL_ADDITIVE_METHOD,
     SCENARIO_DIFF_CERTIFICATE_FORMAT, SCENARIO_DIFF_OUTPUT_FORMAT,
-    SCENARIO_DIMENSION_HISTORY_FORMAT, SCENARIO_MATH_BUNDLE_FORMAT, ScenarioBook, ScenarioDiff,
-    ScenarioDiffCertificate, ScenarioDiffRow, ScenarioRun, scenario_math_request,
+    SCENARIO_DIMENSION_HISTORY_FORMAT, SCENARIO_MATH_BUNDLE_FORMAT, ScenarioBatchRun, ScenarioBook,
+    ScenarioDiff, ScenarioDiffCertificate, ScenarioDiffRow, ScenarioRun, scenario_math_request,
     scenario_math_request_for_method,
 };
 pub use search::{SearchResults, SearchVerification, document_search_text};

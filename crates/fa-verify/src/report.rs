@@ -113,6 +113,11 @@
 //! cutoff before grouping accounts with the historically assigned suspense
 //! role. Capitalization v2 uses historical fixed-asset and accrued-expense
 //! roles and account types to identify matching debit/credit postings.
+//! Cash-flow solvency v6 reconstructs either the unscheduled as-of liquidity
+//! screen or the complete live inline contractual schedule, including exact
+//! installment relief, disputed obligations and original document intake
+//! commitments. Unit/entity partitions remain separate; source-document
+//! contents, external terms truth and legal insolvency are not established.
 //! Relative-size factor and threshold splitting v1 additionally reconstruct
 //! native-unit debit subsets, original per-leg party grouping, exact wide ratios
 //! and complete inclusive date windows. Their thresholds retain full i128
@@ -178,7 +183,7 @@ pub use cash_flow_split::{
 };
 pub use consolidation::{
     ConsolidationElimination, ConsolidationEquity, ConsolidationLeg, ConsolidationMember,
-    VerifiedConsolidation,
+    ConsolidationPair, ConsolidationPairKind, VerifiedConsolidation,
 };
 pub use custom_statement::{
     PresentedStatementLine, VerifiedCustomActivation, VerifiedCustomStatement,
@@ -201,9 +206,9 @@ pub use explain::{
     ExplanationEvidence, ExplanationSupersession, VerifiedBalanceExplanation,
 };
 pub use external_feed::{
-    ExternalFeedRequest, VerifiedExternalFeed, VerifiedExternalFeedBatch,
+    ExternalFeedManifest, ExternalFeedRequest, VerifiedExternalFeed, VerifiedExternalFeedBatch,
     VerifiedExternalFeedContribution, VerifiedExternalFeedLeg, VerifiedExternalFeedRow,
-    VerifiedExternalFeedSummaryLeg, VerifiedExternalFeedTotal,
+    VerifiedExternalFeedSummaryLeg, VerifiedExternalFeedTotal, VerifiedManifestReview,
 };
 pub use functional::{
     VerifiedFunctionalCell, VerifiedFunctionalStatement, VerifiedFunctionalTrialBalance,
@@ -215,7 +220,7 @@ pub use indirect_cash_flow::{
     VerifiedIndirectCashFlow,
 };
 pub use lots::{VerifiedLot, VerifiedLotAmount, VerifiedLotRelief, VerifiedLots};
-pub(crate) use metadata::{DeclaredAccount, declared_chart};
+pub(crate) use metadata::{DeclaredAccount, declared_chart, extract_entry_id};
 pub use native_subledger::{
     NativeSubledgerRequest, VerifiedNativeSubledger, VerifiedNativeSubledgerRow,
     VerifiedNativeSubledgerTotal,
@@ -273,6 +278,9 @@ const STATEMENT_CERTIFICATE_FORMAT: &[u8; 24] = b"fa:report-certificate:v4";
 const FUNCTIONAL_STATEMENT_CERTIFICATE_FORMAT: &[u8; 24] = b"fa:report-certificate:v5";
 const CONSOLIDATION_CERTIFICATE_FORMAT: &[u8; 24] = b"fa:report-certificate:v6";
 const FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT: &[u8; 24] = b"fa:report-certificate:v7";
+const DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT: &[u8; 25] = b"fa:report-certificate:v14";
+const DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT: &[u8; 25] =
+    b"fa:report-certificate:v15";
 const DIMENSION_CERTIFICATE_FORMAT: &[u8; 24] = b"fa:report-certificate:v8";
 const DIMENSION_OUTPUT_FORMAT: &[u8] = b"fa:dimension-trial-balance:v1";
 const FUNCTIONAL_CERTIFICATE_FORMAT: &[u8; 25] = b"fa:report-certificate:v10";
@@ -420,6 +428,7 @@ enum Selection {
     CustomStatement(Box<custom_statement::Selection>),
     RegulatorySchedule(Box<regulatory::Selection>),
     Consolidation(String),
+    DeclaredConsolidation(String),
     OpenItems(Option<u128>),
     ExplainBalance { account: u128, period: String },
 }
@@ -520,17 +529,21 @@ fn certificate(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> {
         bytes.starts_with(FUNCTIONAL_CERTIFICATE_FORMAT) || functional_dimension;
     let custom_statement = bytes.starts_with(CUSTOM_STATEMENT_CERTIFICATE_FORMAT)
         || bytes.starts_with(FUNCTIONAL_CUSTOM_STATEMENT_CERTIFICATE_FORMAT);
-    let format = if functional_trial_balance || custom_statement {
+    let declared_consolidation = bytes.starts_with(DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT)
+        || bytes.starts_with(DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT);
+    let format = if functional_trial_balance || custom_statement || declared_consolidation {
         r.fixed::<25>("certificate.format")?.to_vec()
     } else {
         r.fixed::<24>("certificate.format")?.to_vec()
     };
     let functional_statement = format.as_slice() == FUNCTIONAL_STATEMENT_CERTIFICATE_FORMAT;
-    let functional_consolidation = format.as_slice() == FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT;
+    let functional_consolidation = format.as_slice() == FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT
+        || format.as_slice() == DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT;
     let functional_custom_statement =
         format.as_slice() == FUNCTIONAL_CUSTOM_STATEMENT_CERTIFICATE_FORMAT;
-    let consolidation =
-        format.as_slice() == CONSOLIDATION_CERTIFICATE_FORMAT || functional_consolidation;
+    let consolidation = format.as_slice() == CONSOLIDATION_CERTIFICATE_FORMAT
+        || functional_consolidation
+        || declared_consolidation;
     let functional = functional_trial_balance
         || functional_statement
         || functional_consolidation
@@ -552,7 +565,7 @@ fn certificate(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> {
     {
         return Err(failed(
             "supported_report",
-            "expected a native v1/v2 trial balance, v3 OpenItems/ExplainBalance, v4 statement, v5 functional statement, v6/v7 consolidation, v8 dimension trial balance, v9 regulatory schedule, v10 functional trial balance, v11/v12 custom statement, or v13 functional dimension trial balance",
+            "expected a native v1/v2 trial balance, v3 OpenItems/ExplainBalance, v4 statement, v5 functional statement, v6/v7 or v14/v15 consolidation, v8 dimension trial balance, v9 regulatory schedule, v10 functional trial balance, v11/v12 custom statement, or v13 functional dimension trial balance",
         ));
     }
     for (field, expected) in [
@@ -611,17 +624,27 @@ fn certificate(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> {
             functional_custom_statement,
         )?))
     } else if consolidation {
-        if selector != if functional_consolidation { 5 } else { 4 } {
+        let expected_selector = match (declared_consolidation, functional_consolidation) {
+            (false, false) => 4,
+            (false, true) => 5,
+            (true, false) => 12,
+            (true, true) => 13,
+        };
+        if selector != expected_selector {
             return Err(failed(
                 "supported_report",
-                "v6/v7 requires its native/functional consolidation selector",
+                "consolidation requires the native/functional selector bound to its method version",
             ));
         }
         let period = text(&mut r, 128, "certificate.period")?.to_string();
         if period.is_empty() {
             return Err(failed("report_selector", "consolidation period is empty"));
         }
-        Selection::Consolidation(period)
+        if declared_consolidation {
+            Selection::DeclaredConsolidation(period)
+        } else {
+            Selection::Consolidation(period)
+        }
     } else if statement {
         if selector != if functional_statement { 3 } else { 2 } {
             return Err(failed(
@@ -667,8 +690,10 @@ fn certificate(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> {
         }
     };
     let expected_format = match &selection {
-        Selection::Consolidation(_) if functional => "fa:functional-consolidation:v1",
-        Selection::Consolidation(_) => "fa:consolidation:v1",
+        Selection::Consolidation(_) | Selection::DeclaredConsolidation(_) if functional => {
+            "fa:functional-consolidation:v1"
+        }
+        Selection::Consolidation(_) | Selection::DeclaredConsolidation(_) => "fa:consolidation:v1",
         Selection::ExplainBalance { .. } => "fa:balance-explanation:v1",
         Selection::OpenItems(_) => "fa:open-items:v1",
         Selection::Statement(_) if functional => "fa:functional-statement:v1",
@@ -963,7 +988,33 @@ pub fn verify_report_external_feed_expected(
         None,
         None,
         None,
-        Some(expected),
+        Some((expected, None)),
+        verify_checkpoint,
+    )
+}
+
+/// Verify the exact recipient-declared population, its parent Workpaper's original
+/// intake and its distinct recorded reviewer at the report's known-at.
+pub fn verify_report_external_feed_with_reviewed_manifest(
+    bundle: &[u8],
+    trusted_keys: &[[u8; 32]],
+    expected_checkpoint: Option<&Checkpoint>,
+    receipt: Option<&[u8]>,
+    expected: &ExternalFeedRequest,
+    expected_certificate: Option<&[u8; 32]>,
+    manifest: &ExternalFeedManifest,
+) -> Result<VerifiedReport, ReportError> {
+    verify_report_with_subledger_inputs(
+        bundle,
+        trusted_keys,
+        expected_checkpoint,
+        receipt,
+        expected_certificate,
+        None,
+        None,
+        None,
+        None,
+        Some((expected, Some(manifest))),
         verify_checkpoint,
     )
 }
@@ -1143,7 +1194,7 @@ fn verify_report_with_subledger_inputs(
     recipient_base_unit: Option<u32>,
     recipient_equity_diff: Option<&EquityRollForwardDiffRequest>,
     recipient_native_subledger: Option<&NativeSubledgerRequest>,
-    recipient_external_feed: Option<&ExternalFeedRequest>,
+    recipient_external_feed: Option<(&ExternalFeedRequest, Option<&ExternalFeedManifest>)>,
     authenticate: impl FnOnce(&[u8], &[[u8; 32]]) -> Result<SignedCheckpoint, VerifyError>,
 ) -> Result<VerifiedReport, ReportError> {
     if let Some(units) = recipient_units {
@@ -1174,7 +1225,9 @@ fn verify_report_with_subledger_inputs(
         None
     };
     match (&external_feed, recipient_external_feed) {
-        (Some(certificate), Some(expected)) => external_feed::bind_request(certificate, expected)?,
+        (Some(certificate), Some((expected, _))) => {
+            external_feed::bind_request(certificate, expected)?
+        }
         (None, None) => {}
         _ => {
             return Err(failed(
@@ -1467,11 +1520,14 @@ fn verify_report_with_subledger_inputs(
         .or_else(|| native_subledger.as_ref().map(|value| value.digest))
         .or_else(|| external_feed.as_ref().map(|value| value.digest))
         .unwrap_or(cert.digest);
-    let is_consolidation = matches!(cert.selection, Selection::Consolidation(_));
+    let is_consolidation = matches!(
+        cert.selection,
+        Selection::Consolidation(_) | Selection::DeclaredConsolidation(_)
+    );
     if (cert.functional || is_consolidation) != (major == 3) {
         return Err(failed(
             "supported_report",
-            "functional v5/v10/v12/v13 and consolidation v6/v7 certificates require version-3 bundles; v1/v2 report semantics are unchanged",
+            "functional v5/v10/v12/v13 and consolidation v6/v7/v14/v15 certificates require version-3 bundles; v1/v2 report semantics are unchanged",
         ));
     }
     let is_statement = matches!(cert.selection, Selection::Statement(_));
@@ -1767,13 +1823,9 @@ fn verify_report_with_subledger_inputs(
         .as_ref()
         .map(|selection| dimension_history.select(selection))
         .transpose()?;
-    if let Selection::Consolidation(period) = &cert.selection {
-        if cert.time_selection.is_some() {
-            return Err(failed(
-                "supported_report",
-                "consolidation requires a sequence-selected trunk report",
-            ));
-        }
+    if let Selection::Consolidation(period) | Selection::DeclaredConsolidation(period) =
+        &cert.selection
+    {
         let definitions = consolidation_registry
             .as_ref()
             .ok_or_else(|| failed("registry_closure", "missing consolidation registries"))?;
@@ -1829,7 +1881,7 @@ fn verify_report_with_subledger_inputs(
             output_digest: cert.output_digest,
             checkpoint: signed,
             known_at: cert.known_at,
-            time_selection: None,
+            time_selection: cert.time_selection,
             effective_through: Some(through),
             activity: false,
             periods: vec![period.clone()],
@@ -2386,25 +2438,6 @@ fn verify_report_with_subledger_inputs(
             ));
         }
         let (verified_procedure, output) = if let Some(request) = &procedure {
-            if matches!(
-                request.parameters,
-                procedure::VerifiedProcedureParameters::BalanceSheetSolvency { .. }
-            ) {
-                // Inspect the complete original known-at population, before
-                // migration visibility, effective cutoff or liveness pruning.
-                // Later checkpoint records are deliberately absent from infos.
-                for &index in infos.keys() {
-                    let (length, payload) = records[index];
-                    if metadata::entry_source_shape(&payload[..length], &envelopes[index])?
-                        .valuation_adjustment
-                    {
-                        return Err(failed(
-                            "procedure_profile",
-                            "portable balance-sheet solvency supports signed book basis only; inline valuation adjustments are not authenticated by this profile",
-                        ));
-                    }
-                }
-            }
             let period_transitions = if matches!(
                 request.parameters,
                 procedure::VerifiedProcedureParameters::PostClosing
@@ -2418,6 +2451,45 @@ fn verify_report_with_subledger_inputs(
                 .parameters
                 .is_intercompany()
                 .then(procedure::intercompany::Context::default);
+            let cash_flow = if matches!(
+                request.parameters,
+                procedure::VerifiedProcedureParameters::CashFlowSolvency { .. }
+            ) {
+                Some(procedure::cash_flow_solvency::Context::from_source(
+                    cert.book,
+                    cert.known_at,
+                    envelopes,
+                    &records,
+                )?)
+            } else {
+                None
+            };
+            let valuations = if matches!(
+                request.parameters,
+                procedure::VerifiedProcedureParameters::BalanceSheetSolvency { .. }
+            ) {
+                let mut context = procedure::valuation::Context::from_source(
+                    cert.book,
+                    cert.known_at,
+                    &schema,
+                    envelopes,
+                    &records,
+                )?;
+                // Decode the complete original recorded prefix, before
+                // migration visibility, effective cutoffs or liveness pruning.
+                // A later checkpoint declaration cannot change this frontier.
+                for info in infos.values() {
+                    context.capture(
+                        info.identity,
+                        info.principal,
+                        info.valuation_terms,
+                        &info.evidence,
+                    )?;
+                }
+                Some(context)
+            } else {
+                None
+            };
             let mut tracing =
                 request
                     .parameters
@@ -2437,6 +2509,8 @@ fn verify_report_with_subledger_inputs(
                             .parameters
                             .is_party_graph()
                             .then(procedure::party_graph::Context::default),
+                        cash_flow,
+                        valuations,
                     });
             if let Some(investors) = tracing
                 .as_mut()
@@ -2574,6 +2648,11 @@ fn verify_report_with_subledger_inputs(
                         )?;
                     }
                     if let Some(context) = &mut tracing {
+                        if let Some(maturity) = &mut context.cash_flow {
+                            maturity.capture(
+                                info.identity, info.obligation_maturity, &details, &info.evidence,
+                            )?;
+                        }
                         if let Some(parties) = &mut context.paid {
                             parties.legs.insert(
                                 info.identity,
@@ -3751,6 +3830,7 @@ fn verify_report_with_subledger_inputs(
             &visible_migrations,
             &resolved,
             &rows,
+            recipient_external_feed.and_then(|(_, manifest)| manifest),
         )?;
         (Some(report), output)
     } else {

@@ -66,18 +66,8 @@ fn entry_vid(entry: &Entry) -> Result<VId, Fail> {
     proposal_vid(&entry.proposal)
 }
 
-/// Resolve unpublished targets from the owner's retained reviewed entries.
-/// A capped request's original amount is not its admitted Entry: only the
-/// retained native entries supply digests and legs for dependent requests.
-/// Those targets survive discard or availability drift for exact retries;
-/// the kernel still revalidates the complete draft before any new append.
-/// Published targets need no draft lookup, preserving post-promotion retries.
-pub(super) fn draft_entries(
-    book: &mut Book,
-    capability: &Capability,
-    name: &str,
-    doc: &Json,
-) -> Result<PriorEntries, Fail> {
+/// Immutable entry identities a posting must resolve on its branch.
+pub(super) fn dependency_targets(doc: &Json) -> Result<Vec<VId>, Fail> {
     let mut targets = Vec::new();
     for field in [
         "reverses",
@@ -101,6 +91,22 @@ pub(super) fn draft_entries(
             }
         }
     }
+    Ok(targets)
+}
+
+/// Resolve unpublished targets from the owner's retained reviewed entries.
+/// A capped request's original amount is not its admitted Entry: only the
+/// retained native entries supply digests and legs for dependent requests.
+/// Those targets survive discard or availability drift for exact retries;
+/// the kernel still revalidates the complete draft before any new append.
+/// Published targets need no draft lookup, preserving post-promotion retries.
+pub(super) fn draft_entries(
+    book: &mut Book,
+    capability: &Capability,
+    name: &str,
+    doc: &Json,
+) -> Result<PriorEntries, Fail> {
+    let targets = dependency_targets(doc)?;
     if targets.is_empty() {
         return Ok(PriorEntries::new());
     }

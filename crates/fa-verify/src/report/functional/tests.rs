@@ -5,9 +5,11 @@ mod consolidation;
 mod custom_statement;
 mod dimension;
 mod migration;
+mod multi_period;
 mod revaluation;
 mod settlement;
 mod statements;
+mod temporal;
 
 use super::super::{
     FUNCTIONAL_CERTIFICATE_FORMAT, FUNCTIONAL_DIMENSION_CERTIFICATE_FORMAT, REPORT_BUNDLE_FORMAT,

@@ -16,6 +16,8 @@ use fgdb_delta_types::DeltaRow;
 
 #[path = "rule_authority/automatic_drafts.rs"]
 mod automatic_drafts;
+#[path = "rule_authority/automatic_inputs.rs"]
+mod automatic_inputs;
 #[path = "rule_authority/drafts.rs"]
 mod drafts;
 #[path = "rule_authority/outcome_keys.rs"]
@@ -1360,7 +1362,7 @@ fn automatic_rule_selection_requires_read_and_refuses_empty_or_input_dependent_p
         .unwrap_err();
     assert_eq!(refused.code, code::CANON_RULE);
     assert!(
-        refused.message.contains("requires explicit inputs"),
+        refused.message.contains("complete activated selection"),
         "{refused:?}"
     );
     assert_eq!(h.db.frontier().unwrap(), at);

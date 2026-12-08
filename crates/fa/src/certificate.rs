@@ -88,6 +88,13 @@ pub const FUNCTIONAL_DIMENSION_TRIAL_BALANCE_CERTIFICATE_FORMAT: &[u8] =
     b"fa:report-certificate:v13";
 pub const FUNCTIONAL_DIMENSION_TRIAL_BALANCE_OUTPUT_FORMAT: &str =
     "fa:functional-dimension-trial-balance:v1";
+/// Consolidation using the journal's declared intercompany endpoints and
+/// reversal history. V6 continues to replay the original aggregate matcher.
+pub const DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT: &[u8] = b"fa:report-certificate:v14";
+/// The declared-pair method over independently verified retained base amounts.
+/// V7 keeps its aggregate matching and historical valuation semantics.
+pub const DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT: &[u8] =
+    b"fa:report-certificate:v15";
 pub const REPLAY_SCOPE: &str = "fa-fold-over-prefix";
 pub const AUTHORITY: &str = "embedded-owner";
 pub const OUTPUT_FORMAT: &str = "fa:trial-balance:v1";
@@ -131,7 +138,7 @@ pub enum TrialBalanceSelection {
 }
 
 impl TrialBalanceSelection {
-    fn is_canonical(&self) -> bool {
+    pub(crate) fn is_canonical(&self) -> bool {
         match self {
             Self::Periods(periods) | Self::Activity(periods) => {
                 !periods.is_empty()
@@ -145,7 +152,7 @@ impl TrialBalanceSelection {
         }
     }
 
-    fn normalize(mut self) -> Self {
+    pub(crate) fn normalize(mut self) -> Self {
         if let Self::Periods(periods) | Self::Activity(periods) = &mut self {
             periods.sort();
             periods.dedup();
@@ -238,6 +245,15 @@ pub enum ReportSelection {
     FunctionalConsolidation {
         period: String,
     },
+    /// Group stock and activity with elimination pairs resolved from retained
+    /// declarations, plus residual role accounts not covered by those pairs.
+    DeclaredConsolidation {
+        period: String,
+    },
+    /// Declared intercompany endpoints valued in the shared functional unit.
+    DeclaredFunctionalConsolidation {
+        period: String,
+    },
     /// `selection` over only the legs tagged with `dimension`'s `value` or
     /// a value under it (`fa tb --dimension`); the other legs of a tagged
     /// entry are left out, so it need not balance.
@@ -328,7 +344,10 @@ impl ReportSelection {
             Self::Statement(selection) | Self::FunctionalStatement(selection) => {
                 selection.is_canonical()
             }
-            Self::Consolidation { period } | Self::FunctionalConsolidation { period } => {
+            Self::Consolidation { period }
+            | Self::FunctionalConsolidation { period }
+            | Self::DeclaredConsolidation { period }
+            | Self::DeclaredFunctionalConsolidation { period } => {
                 !period.is_empty() && period.len() <= 128
             }
             Self::DimensionTrialBalance {
@@ -424,6 +443,7 @@ impl ReportSelection {
         match self {
             Self::FunctionalStatement(_)
             | Self::FunctionalConsolidation { .. }
+            | Self::DeclaredFunctionalConsolidation { .. }
             | Self::FunctionalTrialBalance(_)
             | Self::FunctionalDimensionTrialBalance { .. } => true,
             Self::CustomStatement(selection) => selection.functional,
@@ -440,8 +460,12 @@ impl ReportSelection {
             Self::OpenItems { .. } => "fa:open-items:v1",
             Self::Statement(_) => "fa:statement:v1",
             Self::FunctionalStatement(_) => FUNCTIONAL_STATEMENT_OUTPUT_FORMAT,
-            Self::Consolidation { .. } => CONSOLIDATION_OUTPUT_FORMAT,
-            Self::FunctionalConsolidation { .. } => FUNCTIONAL_CONSOLIDATION_OUTPUT_FORMAT,
+            Self::Consolidation { .. } | Self::DeclaredConsolidation { .. } => {
+                CONSOLIDATION_OUTPUT_FORMAT
+            }
+            Self::FunctionalConsolidation { .. } | Self::DeclaredFunctionalConsolidation { .. } => {
+                FUNCTIONAL_CONSOLIDATION_OUTPUT_FORMAT
+            }
             Self::DimensionTrialBalance { .. } => DIMENSION_TRIAL_BALANCE_OUTPUT_FORMAT,
             Self::FunctionalDimensionTrialBalance { .. } => {
                 FUNCTIONAL_DIMENSION_TRIAL_BALANCE_OUTPUT_FORMAT
@@ -496,6 +520,12 @@ impl ReportSelection {
             Self::FunctionalConsolidation { period } => {
                 w.u8(5).str(period);
             }
+            Self::DeclaredConsolidation { period } => {
+                w.u8(12).str(period);
+            }
+            Self::DeclaredFunctionalConsolidation { period } => {
+                w.u8(13).str(period);
+            }
             Self::DimensionTrialBalance {
                 selection,
                 dimension,
@@ -549,6 +579,14 @@ impl ReportSelection {
             }),
             5 if version == 7 => Ok(Self::FunctionalConsolidation {
                 period: r.str(128, "functional consolidation period")?.to_string(),
+            }),
+            12 if version == 14 => Ok(Self::DeclaredConsolidation {
+                period: r.str(128, "declared consolidation period")?.to_string(),
+            }),
+            13 if version == 15 => Ok(Self::DeclaredFunctionalConsolidation {
+                period: r
+                    .str(128, "declared functional consolidation period")?
+                    .to_string(),
             }),
             6 if version == 8 => Ok(Self::DimensionTrialBalance {
                 selection: TrialBalanceSelection::read(r)?,
@@ -630,6 +668,14 @@ impl ReportSelection {
             }
             Self::FunctionalConsolidation { period } => Ok(
                 crate::consolidation::consolidate_functional_at(db, book, period, at)?
+                    .map(|run| ReportOutput::FunctionalConsolidation(Box::new(run))),
+            ),
+            Self::DeclaredConsolidation { period } => Ok(
+                crate::consolidation::declared_consolidation_at(db, book, period, at)?
+                    .map(|run| ReportOutput::Consolidation(Box::new(run))),
+            ),
+            Self::DeclaredFunctionalConsolidation { period } => Ok(
+                crate::consolidation::declared_functional_consolidation_at(db, book, period, at)?
                     .map(|run| ReportOutput::FunctionalConsolidation(Box::new(run))),
             ),
             Self::DimensionTrialBalance {
@@ -893,13 +939,19 @@ const LEGACY_REPORT_REGISTRIES: &[(&str, &str)] = &[
         "entry_classes",
         include_str!("../../../registries/entry_classes.toml"),
     ),
-    ("limits", include_str!("../../../registries/limits.toml")),
+    // Raw v1 and canonical v2 report certificates committed this entire
+    // document before report-specific registry profiles were introduced.
+    // New close-run admission limits do not change those historical folds.
+    (
+        "limits",
+        include_str!("certificate/legacy_report_limits.toml"),
+    ),
     (
         "rounding_laws",
         include_str!("../../../registries/rounding_laws.toml"),
     ),
     ("symbols", include_str!("../../../registries/symbols.toml")),
-    ("units", include_str!("../../../registries/units.toml")),
+    ("units", GENESIS_UNITS_SOURCE),
     ("foundations", include_str!("../../../franken-stack.lock")),
 ];
 /// Balance-explanation rendering resolves committed supersession reason codes
@@ -941,7 +993,10 @@ fn report_registries(selection: &ReportSelection) -> Vec<(&'static str, &'static
     // registered law.
     if matches!(
         selection,
-        ReportSelection::Consolidation { .. } | ReportSelection::FunctionalConsolidation { .. }
+        ReportSelection::Consolidation { .. }
+            | ReportSelection::FunctionalConsolidation { .. }
+            | ReportSelection::DeclaredConsolidation { .. }
+            | ReportSelection::DeclaredFunctionalConsolidation { .. }
     ) {
         sources.push((
             "account_roles",
@@ -956,6 +1011,42 @@ fn report_registries(selection: &ReportSelection) -> Vec<(&'static str, &'static
         ));
     }
     sources
+}
+
+// The table journaled at genesis defines the unit universe in a report. Keep
+// the exact source for books created before the resource units were appended.
+const GENESIS_UNITS_SOURCE: &str = include_str!("certificate/units_genesis.toml");
+
+fn uses_original_units(units: &fa_money::UnitRegistry) -> bool {
+    // Bind the genesis table first: its iterator borrows it, and a temporary
+    // in the tail expression would be dropped while that borrow is live.
+    let genesis = fa_money::UnitRegistry::with_defaults();
+    units.len() == 13 && units.iter().eq(genesis.iter())
+}
+
+fn report_registries_for_book(
+    selection: &ReportSelection,
+    units: &fa_money::UnitRegistry,
+) -> Vec<(&'static str, &'static str)> {
+    let mut sources = report_registries(selection);
+    if uses_original_units(units) {
+        for (name, source) in &mut sources {
+            if *name == "units" {
+                *source = GENESIS_UNITS_SOURCE;
+            }
+        }
+    }
+    sources
+}
+
+fn book_report_registry_digest(
+    selection: &ReportSelection,
+    units: &fa_money::UnitRegistry,
+) -> Result<[u8; 32], Refusal> {
+    canonical_closure(
+        b"fa:report-registry-closure:v2",
+        &report_registries_for_book(selection, units),
+    )
 }
 
 fn legacy_report_registries(selection: &ReportSelection) -> Vec<(&'static str, &'static str)> {
@@ -1051,18 +1142,22 @@ fn offline_registry_profile(certificate: &ReportCertificate) -> bool {
             | ReportSelection::OpenItems { .. }
             | ReportSelection::ExplainBalance { .. }
     ) || (certificate.branch_id == Id128::TRUNK
-        && certificate.time_selection.is_none()
-        && matches!(
+        && (matches!(
             &certificate.selection,
-            ReportSelection::TrialBalance(_)
+            ReportSelection::Consolidation { .. }
+                | ReportSelection::FunctionalConsolidation { .. }
+                | ReportSelection::DeclaredConsolidation { .. }
+                | ReportSelection::DeclaredFunctionalConsolidation { .. }
                 | ReportSelection::FunctionalTrialBalance(_)
                 | ReportSelection::FunctionalDimensionTrialBalance { .. }
                 | ReportSelection::FunctionalStatement(_)
-                | ReportSelection::CustomStatement(_)
-                | ReportSelection::RegulatorySchedule(_)
-                | ReportSelection::Consolidation { .. }
-                | ReportSelection::FunctionalConsolidation { .. }
-        ))
+        ) || (certificate.time_selection.is_none()
+            && matches!(
+                &certificate.selection,
+                ReportSelection::TrialBalance(_)
+                    | ReportSelection::CustomStatement(_)
+                    | ReportSelection::RegulatorySchedule(_)
+            ))))
 }
 
 /// Canonical registry inputs carried by native statements, dimension slices,
@@ -1077,11 +1172,11 @@ pub(crate) fn offline_report_registries(
 ) -> Result<Vec<(String, Vec<u8>)>, Refusal> {
     if !offline_registry_profile(certificate) {
         return Err(invalid(
-            "portable report registries require a native statement, dimension-filtered trial-balance, open-item, balance-explanation, sequence-selected native or functional trial-balance, functional, custom or regulatory statement, or one-book consolidation certificate",
+            "portable report registries require a native statement, dimension-filtered trial-balance, open-item, balance-explanation, sequence-selected native trial-balance, functional trial-balance or statement, sequence-selected custom or regulatory statement, or one-book consolidation certificate",
         ));
     }
-    let sources = report_registries(&certificate.selection);
-    let current = registry_digest(&certificate.selection)?;
+    let sources = report_registries_for_book(&certificate.selection, units);
+    let current = canonical_closure(b"fa:report-registry-closure:v2", &sources)?;
     if certificate.registry_digest != current {
         return Err(registry_unavailable(
             "offline report certificate",
@@ -1092,7 +1187,7 @@ pub(crate) fn offline_report_registries(
     }
     let declared = fa_money::UnitRegistry::embedded()
         .map_err(|error| invalid(format!("embedded unit registry cannot be loaded: {error}")))?;
-    if !units.iter().eq(declared.iter()) {
+    if !units.iter().eq(declared.iter()) && !uses_original_units(units) {
         return Err(Refusal::new(
             fa_notary::code::SCOPE_UNSUPPORTED,
             exit::REFUSAL,
@@ -1123,7 +1218,7 @@ pub(crate) fn offline_report_registries_at<V: Vfs + Clone>(
 ) -> Outcome<Vec<(String, Vec<u8>)>> {
     if !offline_registry_profile(certificate) {
         return Ok(Err(invalid(
-            "portable report registries require a native statement, dimension-filtered trial-balance, open-item, balance-explanation, sequence-selected native or functional trial-balance, functional, custom or regulatory statement, or one-book consolidation certificate",
+            "portable report registries require a native statement, dimension-filtered trial-balance, open-item, balance-explanation, sequence-selected native trial-balance, functional trial-balance or statement, sequence-selected custom or regulatory statement, or one-book consolidation certificate",
         )));
     }
     match registry_epoch::resolve(db, cx, book, certificate)? {
@@ -1178,6 +1273,9 @@ fn pre_carrying_registry_digest(selection: &ReportSelection) -> Result<[u8; 32],
     let leaves = report_registries(selection)
         .into_iter()
         .map(|(name, text)| {
+            if name == "units" {
+                return Ok((name, canonical_registry_digest(name, GENESIS_UNITS_SOURCE)?));
+            }
             if name != "fx_laws" {
                 return Ok((name, canonical_registry_digest(name, text)?));
             }
@@ -1448,15 +1546,6 @@ fn write_observation(w: &mut Writer, tick: &fa_time::TimeObservation) {
         .bool(tick.monotonic_ok);
 }
 
-fn read_observation(r: &mut Reader<'_>) -> Result<fa_time::TimeObservation, fa_model::DecodeError> {
-    Ok(fa_time::TimeObservation {
-        recorded_at: r.u64("tick sequence")?,
-        observed_utc_ns: r.u64("tick observed UTC nanoseconds")?,
-        source: r.u8("tick source")?,
-        monotonic_ok: r.bool("tick monotonic corroboration")?,
-    })
-}
-
 fn write_time_selection(w: &mut Writer, time: &fa_journal::InstantSelection) {
     let resolution = &time.resolution;
     w.u64(resolution.requested_utc_ns)
@@ -1468,29 +1557,6 @@ fn write_time_selection(w: &mut Writer, time: &fa_journal::InstantSelection) {
         .opt(time.upper_entry.as_ref(), |w, vid| {
             w.u128(vid.0);
         });
-}
-
-fn read_time_selection(
-    r: &mut Reader<'_>,
-) -> Result<fa_journal::InstantSelection, fa_model::DecodeError> {
-    let requested_utc_ns = r.u64("requested UTC nanoseconds")?;
-    let frontier = r.u64("TimeEvidence frontier")?;
-    let resolved_seq = r.u64("resolved known-at")?;
-    let lower = read_observation(r)?;
-    let upper = r.opt("upper tick", read_observation)?;
-    let lower_entry = VId(r.u128("lower tick entry")?);
-    let upper_entry = r.opt("upper tick entry", |r| Ok(VId(r.u128("upper tick entry")?)))?;
-    Ok(fa_journal::InstantSelection {
-        resolution: fa_time::InstantResolution {
-            requested_utc_ns,
-            frontier,
-            resolved_seq,
-            lower,
-            upper,
-        },
-        lower_entry,
-        upper_entry,
-    })
 }
 
 impl ReportCertificate {
@@ -1508,6 +1574,12 @@ impl ReportCertificate {
             ReportSelection::Consolidation { .. } => CONSOLIDATION_CERTIFICATE_FORMAT,
             ReportSelection::FunctionalConsolidation { .. } => {
                 FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT
+            }
+            ReportSelection::DeclaredConsolidation { .. } => {
+                DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT
+            }
+            ReportSelection::DeclaredFunctionalConsolidation { .. } => {
+                DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT
             }
             ReportSelection::DimensionTrialBalance { .. } => {
                 DIMENSION_TRIAL_BALANCE_CERTIFICATE_FORMAT
@@ -1558,6 +1630,8 @@ impl ReportCertificate {
             || self.format() == CUSTOM_STATEMENT_CERTIFICATE_FORMAT
             || self.format() == FUNCTIONAL_CUSTOM_STATEMENT_CERTIFICATE_FORMAT
             || self.format() == FUNCTIONAL_DIMENSION_TRIAL_BALANCE_CERTIFICATE_FORMAT
+            || self.format() == DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT
+            || self.format() == DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT
         {
             w.opt(self.time_selection.as_ref(), write_time_selection);
         } else if let Some(time) = &self.time_selection {
@@ -1582,49 +1656,59 @@ impl ReportCertificate {
             let mut r = Reader::new(bytes);
             // V10 is the first two-digit version. Preserve every earlier wire
             // header and consume its exact length before reading framed fields.
-            let version =
-                if bytes.starts_with(FUNCTIONAL_DIMENSION_TRIAL_BALANCE_CERTIFICATE_FORMAT) {
-                    r.fixed::<{ FUNCTIONAL_DIMENSION_TRIAL_BALANCE_CERTIFICATE_FORMAT.len() }>(
-                        "certificate format",
-                    )?;
-                    13
-                } else if bytes.starts_with(FUNCTIONAL_CUSTOM_STATEMENT_CERTIFICATE_FORMAT) {
-                    r.fixed::<{ FUNCTIONAL_CUSTOM_STATEMENT_CERTIFICATE_FORMAT.len() }>(
-                        "certificate format",
-                    )?;
-                    12
-                } else if bytes.starts_with(CUSTOM_STATEMENT_CERTIFICATE_FORMAT) {
-                    r.fixed::<{ CUSTOM_STATEMENT_CERTIFICATE_FORMAT.len() }>("certificate format")?;
-                    11
-                } else if bytes.starts_with(FUNCTIONAL_TRIAL_BALANCE_CERTIFICATE_FORMAT) {
-                    r.fixed::<{ FUNCTIONAL_TRIAL_BALANCE_CERTIFICATE_FORMAT.len() }>(
-                        "certificate format",
-                    )?;
-                    10
+            let version = if bytes.starts_with(DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT)
+            {
+                r.fixed::<{ DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT.len() }>(
+                    "certificate format",
+                )?;
+                15
+            } else if bytes.starts_with(DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT) {
+                r.fixed::<{ DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT.len() }>(
+                    "certificate format",
+                )?;
+                14
+            } else if bytes.starts_with(FUNCTIONAL_DIMENSION_TRIAL_BALANCE_CERTIFICATE_FORMAT) {
+                r.fixed::<{ FUNCTIONAL_DIMENSION_TRIAL_BALANCE_CERTIFICATE_FORMAT.len() }>(
+                    "certificate format",
+                )?;
+                13
+            } else if bytes.starts_with(FUNCTIONAL_CUSTOM_STATEMENT_CERTIFICATE_FORMAT) {
+                r.fixed::<{ FUNCTIONAL_CUSTOM_STATEMENT_CERTIFICATE_FORMAT.len() }>(
+                    "certificate format",
+                )?;
+                12
+            } else if bytes.starts_with(CUSTOM_STATEMENT_CERTIFICATE_FORMAT) {
+                r.fixed::<{ CUSTOM_STATEMENT_CERTIFICATE_FORMAT.len() }>("certificate format")?;
+                11
+            } else if bytes.starts_with(FUNCTIONAL_TRIAL_BALANCE_CERTIFICATE_FORMAT) {
+                r.fixed::<{ FUNCTIONAL_TRIAL_BALANCE_CERTIFICATE_FORMAT.len() }>(
+                    "certificate format",
+                )?;
+                10
+            } else {
+                let format = r.fixed::<{ CERTIFICATE_FORMAT.len() }>("certificate format")?;
+                if format == CERTIFICATE_FORMAT {
+                    1
+                } else if format == INSTANT_CERTIFICATE_FORMAT {
+                    2
+                } else if format == REPORT_CERTIFICATE_FORMAT {
+                    3
+                } else if format == STATEMENT_CERTIFICATE_FORMAT {
+                    4
+                } else if format == FUNCTIONAL_STATEMENT_CERTIFICATE_FORMAT {
+                    5
+                } else if format == CONSOLIDATION_CERTIFICATE_FORMAT {
+                    6
+                } else if format == FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT {
+                    7
+                } else if format == DIMENSION_TRIAL_BALANCE_CERTIFICATE_FORMAT {
+                    8
+                } else if format == REGULATORY_SCHEDULE_CERTIFICATE_FORMAT {
+                    9
                 } else {
-                    let format = r.fixed::<{ CERTIFICATE_FORMAT.len() }>("certificate format")?;
-                    if format == CERTIFICATE_FORMAT {
-                        1
-                    } else if format == INSTANT_CERTIFICATE_FORMAT {
-                        2
-                    } else if format == REPORT_CERTIFICATE_FORMAT {
-                        3
-                    } else if format == STATEMENT_CERTIFICATE_FORMAT {
-                        4
-                    } else if format == FUNCTIONAL_STATEMENT_CERTIFICATE_FORMAT {
-                        5
-                    } else if format == CONSOLIDATION_CERTIFICATE_FORMAT {
-                        6
-                    } else if format == FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT {
-                        7
-                    } else if format == DIMENSION_TRIAL_BALANCE_CERTIFICATE_FORMAT {
-                        8
-                    } else if format == REGULATORY_SCHEDULE_CERTIFICATE_FORMAT {
-                        9
-                    } else {
-                        return Err(r.invalid("report certificate format"));
-                    }
-                };
+                    return Err(r.invalid("report certificate format"));
+                }
+            };
             for (name, expected) in [("replay scope", REPLAY_SCOPE), ("authority", AUTHORITY)] {
                 if r.str(64, name)? != expected {
                     return Err(r.invalid(name));
@@ -1662,8 +1746,8 @@ impl ReportCertificate {
             let output_digest = r.fixed("output digest")?;
             let time_selection = match version {
                 1 => None,
-                2 => Some(read_time_selection(&mut r)?),
-                _ => r.opt("TimeEvidence selection", read_time_selection)?,
+                2 => Some(fa_journal::InstantSelection::read(&mut r)?),
+                _ => r.opt("TimeEvidence selection", fa_journal::InstantSelection::read)?,
             };
             let digest = r.fixed("certificate digest")?;
             r.finish()?;
@@ -2091,7 +2175,7 @@ fn certify_selected<V: Vfs + Clone>(
         branch_id: Id128::TRUNK,
         known_at: at,
         time_selection,
-        registry_digest: match registry_digest(&selection) {
+        registry_digest: match book_report_registry_digest(&selection, &book.units) {
             Ok(closure) => closure,
             Err(refusal) => return Ok(Err(refusal)),
         },
@@ -2201,7 +2285,7 @@ pub(crate) fn replay_report<V: Vfs + Clone>(
             "native input closure omits canonical entry or migration storage at the certified prefix",
         )));
     }
-    let current = match registry_digest(&certificate.selection) {
+    let current = match book_report_registry_digest(&certificate.selection, &book.units) {
         Ok(closure) => closure,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -2239,6 +2323,8 @@ pub(crate) fn replay_report<V: Vfs + Clone>(
                 | ReportSelection::FunctionalDimensionTrialBalance { .. }
                 | ReportSelection::Consolidation { .. }
                 | ReportSelection::FunctionalConsolidation { .. }
+                | ReportSelection::DeclaredConsolidation { .. }
+                | ReportSelection::DeclaredFunctionalConsolidation { .. }
                 | ReportSelection::DimensionTrialBalance { .. }
                 | ReportSelection::RegulatorySchedule(_)
                 | ReportSelection::CustomStatement(_)
@@ -3232,15 +3318,18 @@ pub(crate) fn selected(
     // and the account roles those schema controls journal.
     if entry.proposal.legs.is_empty() || fa_notary::journal::is_undated(entry.proposal.class) {
         return match (selection, report) {
-            (ReportSelection::Consolidation { .. }, ReportOutput::Consolidation(report)) => {
-                consolidation_control_selected(
-                    report.effective_through,
-                    &report.entity_codes,
-                    entry.proposal.control.as_ref(),
-                )
-            }
             (
-                ReportSelection::FunctionalConsolidation { .. },
+                ReportSelection::Consolidation { .. }
+                | ReportSelection::DeclaredConsolidation { .. },
+                ReportOutput::Consolidation(report),
+            ) => consolidation_control_selected(
+                report.effective_through,
+                &report.entity_codes,
+                entry.proposal.control.as_ref(),
+            ),
+            (
+                ReportSelection::FunctionalConsolidation { .. }
+                | ReportSelection::DeclaredFunctionalConsolidation { .. },
                 ReportOutput::FunctionalConsolidation(report),
             ) => consolidation_control_selected(
                 report.group.effective_through,
@@ -3280,12 +3369,16 @@ pub(crate) fn selected(
     match (selection, report) {
         // Every member's posted stock through the period's last day, of
         // which the period's activity is part.
-        (ReportSelection::Consolidation { .. }, ReportOutput::Consolidation(report)) => {
+        (
+            ReportSelection::Consolidation { .. } | ReportSelection::DeclaredConsolidation { .. },
+            ReportOutput::Consolidation(report),
+        ) => {
             return Ok(entry.proposal.class != EntryClass::PENDING
                 && entry.proposal.effective_date <= report.effective_through);
         }
         (
-            ReportSelection::FunctionalConsolidation { .. },
+            ReportSelection::FunctionalConsolidation { .. }
+            | ReportSelection::DeclaredFunctionalConsolidation { .. },
             ReportOutput::FunctionalConsolidation(report),
         ) => {
             return Ok(entry.proposal.class != EntryClass::PENDING
@@ -3698,7 +3791,10 @@ mod tests {
         assert_eq!(certificate.body_bytes().unwrap(), expected);
         assert_eq!(certificate.format(), INSTANT_CERTIFICATE_FORMAT);
         let mut reader = Reader::new(&time_bytes);
-        assert_eq!(read_time_selection(&mut reader).unwrap(), time);
+        assert_eq!(
+            fa_journal::InstantSelection::read(&mut reader).unwrap(),
+            time
+        );
         reader.finish().unwrap();
 
         certificate.selection = ReportSelection::OpenItems {
@@ -3709,7 +3805,12 @@ mod tests {
         let time_offset = with_time.len() - time_bytes.len() - 1;
         assert_eq!(with_time[time_offset], 1);
         let mut reader = Reader::new(&with_time[time_offset..]);
-        assert_eq!(reader.opt("time", read_time_selection).unwrap(), Some(time));
+        assert_eq!(
+            reader
+                .opt("time", fa_journal::InstantSelection::read)
+                .unwrap(),
+            Some(time)
+        );
         reader.finish().unwrap();
         certificate.time_selection = None;
         let without_time = certificate.body_bytes().unwrap();
@@ -3931,6 +4032,29 @@ mod tests {
             selection.comparative = vec!["FY2024-P03".into()];
         }
         assert_ne!(changed.body_bytes().unwrap(), original);
+    }
+
+    #[test]
+    fn books_with_genesis_units_retain_their_original_portable_registry_closure() {
+        let units = fa_money::UnitRegistry::with_defaults();
+        let selection = ReportSelection::from(crate::StatementSelection {
+            definition: crate::StatementDefinition::embedded("balance-sheet").unwrap(),
+            periods: vec!["FY2026-P03".into()],
+            comparative: Vec::new(),
+        });
+        let mut cert = wire_fixture(selection, None);
+        cert.registry_digest = book_report_registry_digest(&cert.selection, &units).unwrap();
+        assert_ne!(
+            cert.registry_digest,
+            registry_digest(&cert.selection).unwrap()
+        );
+        let sources = offline_report_registries(&cert, &units).unwrap();
+        let expected = fa_registry::toml::parse(GENESIS_UNITS_SOURCE).unwrap();
+        assert_eq!(expected.arrays["unit"].len(), units.len());
+        assert_eq!(sources[2], ("units".into(), expected.canonical_bytes()));
+        assert!(
+            offline_report_registries(&cert, &fa_money::UnitRegistry::embedded().unwrap()).is_err()
+        );
     }
 
     #[test]
@@ -4246,6 +4370,65 @@ mod tests {
             FUNCTIONAL_CONSOLIDATION_OUTPUT_FORMAT
         );
         assert_eq!(certificate.body_bytes().unwrap().last(), Some(&0));
+    }
+
+    #[test]
+    fn declared_consolidation_versions_bind_the_method_without_reinterpreting_legacy_selectors() {
+        let period = "FY2026-P03".to_string();
+        for (selection, legacy, version, tag, format) in [
+            (
+                ReportSelection::DeclaredConsolidation {
+                    period: period.clone(),
+                },
+                ReportSelection::Consolidation {
+                    period: period.clone(),
+                },
+                14,
+                12,
+                DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT,
+            ),
+            (
+                ReportSelection::DeclaredFunctionalConsolidation {
+                    period: period.clone(),
+                },
+                ReportSelection::FunctionalConsolidation { period },
+                15,
+                13,
+                DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT,
+            ),
+        ] {
+            let mut writer = Writer::new();
+            selection.write(&mut writer).unwrap();
+            let bytes = writer.finish().unwrap();
+            assert_eq!(bytes[0], tag);
+            let mut reader = Reader::new(&bytes);
+            assert_eq!(
+                ReportSelection::read(&mut reader, version).unwrap(),
+                selection
+            );
+            reader.finish().unwrap();
+            for other in (1..=15).filter(|other| *other != version) {
+                assert!(ReportSelection::read(&mut Reader::new(&bytes), other).is_err());
+            }
+            // Native inputs and registry laws are the same; the certificate
+            // selects how those authenticated journal declarations are used.
+            assert_eq!(
+                statements(CommitSeq(7), &selection),
+                statements(CommitSeq(7), &legacy)
+            );
+            assert_eq!(
+                registry_digest(&selection).unwrap(),
+                registry_digest(&legacy).unwrap()
+            );
+            assert_eq!(selection.output_format(), legacy.output_format());
+            let certificate = wire_fixture(selection, None);
+            assert_eq!(certificate.format(), format);
+            assert_ne!(
+                certificate.body_bytes().unwrap(),
+                wire_fixture(legacy, None).body_bytes().unwrap()
+            );
+            assert_eq!(certificate.body_bytes().unwrap().last(), Some(&0));
+        }
     }
 
     #[test]
@@ -4736,6 +4919,7 @@ mod tests {
         for assigned in [true, false] {
             for (role, relevant) in [
                 ("contributed_capital", true),
+                ("dividends", true),
                 ("intercompany", true),
                 ("intercompany_activity", true),
                 ("investment_in_subsidiary", true),

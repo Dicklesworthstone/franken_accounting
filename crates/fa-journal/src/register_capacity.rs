@@ -813,8 +813,10 @@ fn carry<V: asupersync::fs::Vfs + Clone>(
                         elem: ElementId::Vertex(vid),
                         ..
                     } => {
-                        // A committed entry or object fragment is immutable; a
-                        // change to one is beyond what the summary stands for.
+                        // Gross columns depend on the immutable root and all
+                        // of its fragments (entry and migration-run). Even
+                        // restoring identical fragment bytes changes their
+                        // birth coordinate, beyond what the summary stands for.
                         if db.vertex_at(*vid, at)?.is_some_and(|row| {
                             row.labels.contains(&label::ENTRY)
                                 || row.labels.contains(&label::ENTRY_FRAGMENT)

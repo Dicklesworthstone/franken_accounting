@@ -268,6 +268,217 @@ fn verify(
 }
 
 #[test]
+fn scenario_scratch_preserves_human_agent_and_system_sod_identity() {
+    use fa_policy::{Op, OperatorKind, Party, Profile};
+
+    let f = Fixture::new();
+    let human = cap(&["read", "post", "post_closed", "restate"]);
+    let agent_operator = cap(&["read", "post", "post_closed"])
+        .with_operator_kind(OperatorKind::Agent)
+        .unwrap();
+    let agent_profile =
+        Capability::new(PRINCIPAL, Profile::Agent, &[Op::Read, Op::Post], PRINCIPAL).unwrap();
+    let system = Capability::new(
+        PRINCIPAL,
+        Profile::System,
+        &[Op::Read, Op::Post, Op::PostClosed, Op::Restate],
+        PRINCIPAL,
+    )
+    .unwrap();
+    let intent = fa_intents::PostIntent::new(
+        f.proposal("profile", day(1, 10), "1000", "4000", f.usd, 100),
+        Vec::new(),
+    )
+    .unwrap();
+    for planner in [human, agent_operator, agent_profile, system] {
+        let request = crate::scenario::scratch_request(intent.clone(), &planner)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            Party::for_capability(PRINCIPAL, &request.capability),
+            Party::for_capability(PRINCIPAL, &planner),
+            "scratch preparation must retain the profile the SoD evaluator uses"
+        );
+        assert_eq!(request.capability.operator_kind(), planner.operator_kind());
+        assert!(request.capability.ops().is_subset(planner.ops()));
+        assert_eq!(
+            request.capability.profile(),
+            if planner.profile() == Profile::Agent {
+                Profile::Human
+            } else {
+                planner.profile()
+            },
+            "only source-trunk confinement is relaxed inside the isolated scratch store"
+        );
+    }
+}
+
+#[test]
+fn closed_period_scenario_reversal_keeps_agent_preparer_approval_requirement() {
+    let mut f = Fixture::new();
+    let source_vid = fa_model::entry_vid(BOOK, &PRINCIPAL.0.to_le_bytes(), b"source-sale");
+    let (source, _) = f.book.read_entry(source_vid).unwrap().unwrap();
+    let source_ref = fa_model::EntryRef {
+        vid: source_vid,
+        entry_digest: source.entry_digest,
+    };
+    let mut proposal = source.proposal.clone();
+    proposal.class = EntryClass::REVERSAL;
+    proposal.effective_date = day(1, 15);
+    proposal.idempotency_key = b"assumed-reversal".to_vec();
+    proposal.supersession = vec![fa_model::Supersession {
+        target: source_ref,
+        kind: fa_model::SupersessionKind::Reverses,
+        reason_code: 1,
+    }];
+    for leg in &mut proposal.legs {
+        leg.side = match leg.side {
+            Side::Debit => Side::Credit,
+            Side::Credit => Side::Debit,
+        };
+    }
+    proposal.unit_totals = EntryPayload::fold_unit_totals(&proposal.legs).unwrap();
+    let approval = f
+        .book
+        .approve(
+            Capability::embedded(VId(PRINCIPAL.0 + 1), &["approve"]).unwrap(),
+            proposal.proposal_digest().unwrap(),
+        )
+        .unwrap()
+        .unwrap()
+        .approval();
+    f.book
+        .transition_period(
+            JAN,
+            PeriodTransition::Close,
+            PRINCIPAL,
+            1,
+            b"closed-for-scenario",
+            &cap(&["close"]),
+        )
+        .unwrap()
+        .unwrap();
+    let fork_at = f.book.head().unwrap();
+    let human = cap(&["post", "post_closed"]);
+    let agent = human
+        .clone()
+        .with_operator_kind(fa_policy::OperatorKind::Agent)
+        .unwrap();
+    assert_eq!(agent.sod_profile(), fa_policy::Profile::Agent);
+    let original_fold = f.book.fold_period(JAN).unwrap();
+    for (name, planner) in [("human-reversal", human.clone()), (NAME, agent.clone())] {
+        f.book
+            .open_scenario(
+                planner,
+                name,
+                ScenarioFork {
+                    at: Some(fork_at),
+                    from: Some(day(1, 10)),
+                    assumptions: vec![f.assumption.oid()],
+                },
+                day(1, 10),
+                "Assume the source receipt is reversed",
+            )
+            .unwrap()
+            .unwrap();
+    }
+    let without_approval = fa_intents::PostIntent::new(proposal.clone(), Vec::new()).unwrap();
+    let before = f.book.head().unwrap();
+    let refused = f
+        .book
+        .run_in_scenario(agent.clone(), NAME, without_approval.clone())
+        .unwrap()
+        .expect_err("scratch rehearsal must not turn an AI preparer into a Human");
+    assert_eq!(refused.code, "FA-REF-008", "{refused:?}");
+    assert_eq!(f.book.head().unwrap(), before);
+    assert!(
+        f.book
+            .scenario(&cap(&["read"]), NAME)
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .intents
+            .is_empty()
+    );
+    assert_eq!(f.book.fold_period(JAN).unwrap().cells, original_fold.cells);
+
+    // The registered Closed reversal rule permits a Human's own posting,
+    // while an AI-prepared posting needs the independent Human approval.
+    let human_run = f
+        .book
+        .run_in_scenario(human, "human-reversal", without_approval)
+        .unwrap()
+        .unwrap();
+    assert!(human_run.rehearsed.is_some());
+    let approved_intent = fa_intents::PostIntent::new(proposal, vec![approval]).unwrap();
+    let agent_run = f
+        .book
+        .run_in_scenario(agent.clone(), NAME, approved_intent.clone())
+        .unwrap()
+        .unwrap();
+    assert!(agent_run.rehearsed.is_some());
+    assert_eq!(f.book.fold_period(JAN).unwrap().cells, original_fold.cells);
+    let certified = f.certify(false);
+    let replayed = f
+        .book
+        .replay_scenario_diff(
+            PRINCIPAL,
+            &cap(&["read", "produce"]),
+            &certified.certificate,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        output_bytes(&replayed).unwrap(),
+        output_bytes(&certified.report).unwrap()
+    );
+    let before_retry = f.book.head().unwrap();
+    let retry = f
+        .book
+        .run_in_scenario(agent, NAME, approved_intent)
+        .unwrap()
+        .unwrap();
+    assert!(retry.recorded.already_recorded);
+    assert!(retry.rehearsed.is_none());
+    assert_eq!(
+        retry.recorded.control_entry,
+        agent_run.recorded.control_entry
+    );
+    assert_eq!(f.book.head().unwrap(), before_retry);
+}
+
+#[test]
+fn signed_scenario_checks_declared_planner_scope_even_outside_report_period() {
+    let mut f = Fixture::new();
+    f.open();
+    let planner = cap(&["post"])
+        .for_books(&[BOOK])
+        .unwrap()
+        .for_classes(&[EntryClass::ORIGINAL, EntryClass::SCENARIO_CONTROL])
+        .unwrap();
+    let commitment = planner.commitment().unwrap();
+    let proposal = f.proposal("feb-assumption", day(2, 5), "6000", "1000", f.usd, 40);
+    let intent = fa_intents::PostIntent::new(proposal, Vec::new()).unwrap();
+    f.book
+        .run_in_scenario(planner, NAME, intent)
+        .unwrap()
+        .unwrap();
+    let certified = f.certify(true);
+    let expected = question(&certified.report);
+    let produced = f.produce(&certified.certificate);
+    let key = f.book.checkpoint_public_key();
+    drop(f);
+    let verified = verify(&produced, key, &expected, certified.certificate.digest());
+    assert!(verified.rows.is_empty());
+    assert_eq!(verified.planner_declarations.len(), 1);
+    let declaration = &verified.planner_declarations[0];
+    assert_eq!(declaration.capability_commitment, commitment);
+    assert_eq!(declaration.fork_period_state, "Open");
+    assert_eq!(declaration.checked_effect_scopes, ["books", "classes"]);
+    assert_eq!(verified.historical_admission, "not_judged");
+}
+
+#[test]
 fn signed_additive_scenario_replays_all_gross_columns_units_and_pinned_plans_without_book() {
     let mut f = Fixture::new();
     f.open();
@@ -375,6 +586,187 @@ fn signed_additive_scenario_replays_all_gross_columns_units_and_pinned_plans_wit
             .unwrap_err()
             .predicate,
         "scenario_input_authority"
+    );
+}
+
+#[test]
+fn atomic_scenario_group_replays_and_verifies_complete_assumptions_offline() {
+    let mut f = Fixture::new();
+    f.open();
+    let before = f.book.fold_period(JAN).unwrap().cells;
+    let members = [
+        f.proposal("group-sale", day(1, 15), "1000", "4000", f.usd, 500),
+        f.proposal("group-cost", day(1, 15), "6000", "1000", f.usd, 120),
+    ]
+    .into_iter()
+    .map(|proposal| fa_intents::PostIntent::new(proposal, Vec::new()).unwrap())
+    .collect();
+    let batch = fa_intents::PostBatch::new(b"atomic-sale".to_vec(), members).unwrap();
+    let run = f
+        .book
+        .run_batch_in_scenario(cap(&["post"]), NAME, batch.clone())
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.ordinal, 1);
+    assert_eq!(run.rehearsed.len(), 2);
+    assert!(!run.recorded.already_recorded);
+    assert_eq!(f.book.fold_period(JAN).unwrap().cells, before);
+    let view = f
+        .book
+        .scenario(&cap(&["read"]), NAME)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.intents.len(), 2);
+    assert!(view.intents.iter().all(|member| {
+        member.record == run.recorded.control_entry
+            && member.recorded_at == run.recorded.recorded_at
+    }));
+    assert_eq!(
+        view.intents[0].intent.proposal().idempotency_key,
+        b"group-sale"
+    );
+    assert_eq!(
+        view.intents[1].intent.proposal().idempotency_key,
+        b"group-cost"
+    );
+    let certified = f.certify(false);
+    assert_eq!(
+        certified.certificate.intents(),
+        &[run.recorded.control_entry, run.recorded.control_entry]
+    );
+    let expected = question(&certified.report);
+    f.plan("later-scenario-sale", day(1, 16), "1000", "4000", f.usd, 99);
+    f.post("later-trunk-sale", day(1, 16), "1000", "4000", 999);
+    let head = f.book.head().unwrap();
+    let retry = f
+        .book
+        .run_batch_in_scenario(cap(&["post"]), NAME, batch)
+        .unwrap()
+        .unwrap();
+    assert!(retry.recorded.already_recorded);
+    assert!(retry.rehearsed.is_empty());
+    assert_eq!(retry.ordinal, 1);
+    assert_eq!(retry.recorded.control_entry, run.recorded.control_entry);
+    assert_eq!(f.book.head().unwrap(), head);
+    let replayed = f
+        .book
+        .replay_scenario_diff(PRINCIPAL, &cap(&["read"]), &certified.certificate)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        output_bytes(&replayed).unwrap(),
+        certified.certificate.output()
+    );
+    let produced = f.produce(&certified.certificate);
+    let key = f.book.checkpoint_public_key();
+    drop(f);
+    let verified = verify(&produced, key, &expected, certified.certificate.digest());
+    assert_eq!(verified.output, certified.certificate.output());
+    assert_eq!(verified.checked_intents, 2);
+    assert_eq!(verified.planner_declarations.len(), 2);
+    assert!(verified.planner_declarations.iter().all(|declaration| {
+        declaration.plan_record == run.recorded.control_entry.0
+            && declaration.recorded_at == run.recorded.recorded_at.0
+    }));
+    let cash = verified.rows.iter().find(|row| row.code == "1000").unwrap();
+    assert_eq!(
+        (
+            cash.trunk_debits,
+            cash.trunk_credits,
+            cash.scenario_debits,
+            cash.scenario_credits,
+            cash.delta,
+        ),
+        (1000, 200, 1500, 320, 380)
+    );
+    assert_eq!(verified.historical_admission, "not_judged");
+    assert_eq!(verified.native_marker_membership, "not_judged");
+}
+
+#[test]
+fn portable_scenario_prefix_cannot_split_repeat_or_reorder_an_atomic_record() {
+    let mut f = Fixture::new();
+    f.open();
+    let members = [
+        f.proposal("group-sale", day(1, 12), "1000", "4000", f.usd, 30),
+        f.proposal("group-cost", day(1, 13), "6000", "1000", f.usd, 7),
+    ]
+    .into_iter()
+    .map(|proposal| fa_intents::PostIntent::new(proposal, Vec::new()).unwrap())
+    .collect();
+    f.book
+        .run_batch_in_scenario(
+            cap(&["post"]),
+            NAME,
+            fa_intents::PostBatch::new(b"atomic-prefix".to_vec(), members).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    f.plan("later-singleton", day(1, 14), "1000", "4000", f.usd, 11);
+    let certified = f.certify(true);
+    let produced = f.produce(&certified.certificate);
+    let key = f.book.checkpoint_public_key();
+    let expected = question(&certified.report);
+    assert_eq!(
+        verify(&produced, key, &expected, certified.certificate.digest()).checked_intents,
+        3
+    );
+    let mut partial = certified.certificate.clone();
+    partial.intents.truncate(1);
+    partial.digest = domain_digest(DIGEST_DOMAIN, &[&partial.body().unwrap()]);
+    assert!(
+        f.book
+            .replay_scenario_diff(PRINCIPAL, &cap(&["read"]), &partial)
+            .unwrap()
+            .is_err()
+    );
+    assert!(
+        f.book
+            .produce_scenario_math_bundle(PRINCIPAL, &cap(&["read", "produce"]), None, &partial,)
+            .unwrap()
+            .is_err()
+    );
+    drop(f);
+    let reject = |body: &Parts, pin: &[u8; 32]| {
+        // Select the attacker's new certificate and question deliberately:
+        // authenticated journal grouping, not only input pinning, must reject.
+        let certificate = ScenarioDiffCertificate::decode(&body.certificate).unwrap();
+        let mut selected = expected.clone();
+        selected.intents = certificate.intents.len() as u64;
+        let ids: Vec<[u8; 16]> = certificate
+            .intents
+            .iter()
+            .map(|record| record.0.to_le_bytes())
+            .collect();
+        let refs: Vec<&[u8]> = ids.iter().map(<[u8; 16]>::as_slice).collect();
+        selected.intents_digest = domain_digest(b"fa:scenario-intents:v1", &refs);
+        verify_scenario_math_expected(&body.bundle(), &[key], None, None, &selected, Some(pin))
+            .unwrap_err()
+    };
+    let mut split = parts(&produced.bundle.bytes);
+    let pin = split.reseal(|certificate| certificate.intents.truncate(1));
+    assert_eq!(reject(&split, &pin).predicate, "scenario_intents");
+    let mut omitted = parts(&produced.bundle.bytes);
+    let pin = omitted.reseal(|certificate| {
+        certificate.intents.remove(1);
+    });
+    assert_eq!(reject(&omitted, &pin).predicate, "scenario_intents");
+    let mut repeated = parts(&produced.bundle.bytes);
+    let pin = repeated.reseal(|certificate| {
+        certificate.intents.insert(0, certificate.intents[0]);
+    });
+    assert_eq!(reject(&repeated, &pin).predicate, "scenario_intents");
+    let mut reordered = parts(&produced.bundle.bytes);
+    let pin = reordered.reseal(|certificate| certificate.intents.rotate_right(1));
+    assert_eq!(reject(&reordered, &pin).predicate, "scenario_intents");
+    let mut repeated_singleton = parts(&produced.bundle.bytes);
+    let pin = repeated_singleton.reseal(|certificate| {
+        certificate.intents.push(certificate.intents[2]);
+    });
+    assert_eq!(
+        reject(&repeated_singleton, &pin).predicate,
+        "scenario_intents"
     );
 }
 

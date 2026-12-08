@@ -552,6 +552,83 @@ mod tests {
         assert!(CloseRunBody::decode(&vec![0; MAX_CLOSE_RUN_BYTES + 1]).is_err());
     }
 
+    fn checkpoint_chain(count: usize, id_bytes: usize) -> CloseRunBody {
+        let ids: Vec<_> = (0..count)
+            .map(|index| format!("t{index:03}{}", "x".repeat(id_bytes - 4)))
+            .collect();
+        let mut graph = body();
+        graph.tasks = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| CloseTaskBody {
+                id: id.clone(),
+                depends_on: if index == 0 {
+                    Vec::new()
+                } else {
+                    vec![ids[index - 1].clone()]
+                },
+                action: if index + 1 == count {
+                    CloseTaskBodyAction::PeriodTransition { to: 3 }
+                } else {
+                    CloseTaskBodyAction::RequireCurrentStatementIssuance {
+                        ordinal: u32::try_from(index + 1).unwrap(),
+                    }
+                },
+            })
+            .collect();
+        graph
+    }
+
+    #[test]
+    fn expanded_close_graph_capacity_round_trips_and_keeps_independent_byte_bound() {
+        for count in [127, 128] {
+            let graph = checkpoint_chain(count, 4);
+            graph.validate().unwrap();
+            let bytes = graph.canonical_bytes().unwrap();
+            assert!(bytes.len() < MAX_CLOSE_RUN_BYTES);
+            assert_eq!(CloseRunBody::decode(&bytes).unwrap(), graph);
+        }
+        let over_count = checkpoint_chain(129, 4);
+        assert_eq!(over_count.validate().unwrap_err().what, "close_run.tasks");
+        assert!(CloseRunBody::decode(&over_count.canonical_bytes().unwrap()).is_err());
+
+        let over_bytes = checkpoint_chain(128, MAX_CLOSE_RUN_TEXT_BYTES);
+        let bytes = over_bytes.canonical_bytes().unwrap();
+        assert!(bytes.len() > MAX_CLOSE_RUN_BYTES);
+        let error = over_bytes.validate().unwrap_err();
+        assert_eq!(error.what, "close_run.bytes");
+        assert_eq!(
+            error.reason,
+            Reason::TooLong {
+                max: MAX_CLOSE_RUN_BYTES,
+                actual: bytes.len(),
+            }
+        );
+        assert!(CloseRunBody::decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn expanded_close_graph_preserves_dependency_and_terminal_laws() {
+        let graph = checkpoint_chain(128, 4);
+        let mut cycle = graph.clone();
+        cycle.tasks[0].depends_on = vec![cycle.tasks[127].id.clone()];
+        let mut missing = graph.clone();
+        missing.tasks[127].depends_on = vec!["absent".into()];
+        let mut premature = graph;
+        premature.tasks[127].depends_on = vec![premature.tasks[125].id.clone()];
+        for (graph, expected) in [
+            (cycle, "close_run.cycle"),
+            (missing, "close_run.unknown_dependency"),
+            (
+                premature,
+                "close_run.final_transition_must_follow_all_tasks",
+            ),
+        ] {
+            assert_eq!(graph.validate().unwrap_err().what, expected);
+            assert!(CloseRunBody::decode(&graph.canonical_bytes().unwrap()).is_err());
+        }
+    }
+
     #[test]
     fn invalid_or_ambiguous_task_graphs_do_not_decode() {
         let original = body();

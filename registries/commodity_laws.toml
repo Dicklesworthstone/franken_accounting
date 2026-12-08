@@ -1,0 +1,12 @@
+# Registered valuation methods for quoted non-currency quantities.
+schema_version = 1
+
+[[law]]
+id = 1
+name = "CommodityLotMark"
+version = 1
+scope = "one open debit acquisition lot at the quote effective date"
+price = "signed functional currency per whole registered commodity unit"
+rounding = "HalfEven"
+value = "round(open quantity * quoted price, functional currency scale)"
+difference = "market value minus remaining native acquisition cost"

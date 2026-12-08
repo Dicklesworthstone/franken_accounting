@@ -79,6 +79,11 @@ pub(super) fn dimension_id(code: &str) -> Option<u32> {
         "fund" => Some(7),
         "grant" => Some(8),
         "segment" => Some(9),
+        "site" => Some(13),
+        "cell" => Some(14),
+        "route" => Some(15),
+        "contract" => Some(16),
+        "vintage" => Some(17),
         _ => None,
     }
 }
@@ -425,7 +430,7 @@ pub(super) fn selected_legs(
             // selected subtree. Otherwise a forged tag could disappear into
             // an apparently empty filtered report. Entity and party tags
             // belong to their separate metadata profiles.
-            if (2..=9).contains(&kind) {
+            if matches!(kind, 2..=9 | 13..=17) {
                 if filter.declared.get(&value) != Some(&kind) {
                     return Err(failed(
                         "dimension_tags",
@@ -586,6 +591,11 @@ mod tests {
             ("fund", 7),
             ("grant", 8),
             ("segment", 9),
+            ("site", 13),
+            ("cell", 14),
+            ("route", 15),
+            ("contract", 16),
+            ("vintage", 17),
         ] {
             assert_eq!(dimension_id(dimension), Some(expected_id));
             ids.insert(value_vid(&BOOK, dimension, "root"));
@@ -604,7 +614,7 @@ mod tests {
                 ["root"],
             );
         }
-        assert_eq!(ids.len(), 8);
+        assert_eq!(ids.len(), 13);
         assert_ne!(
             value_vid(&BOOK, "cost_center", "root"),
             value_vid(&[9; 16], "cost_center", "root"),

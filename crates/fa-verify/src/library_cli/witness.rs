@@ -4,6 +4,7 @@
 mod bundle;
 mod index;
 mod recorded;
+mod rotation;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -25,6 +26,7 @@ pub(super) const HELP: &str = "Recipient-owned checkpoint witness quorum:
 
 To bind a production to this trust decision: fa-verify witness bundle --help
 To verify an index from a retained baseline and suffix: fa-verify witness index --help
+To change a recipient trust policy with both quorums: fa-verify witness rotate --help
 
 Obtain ALL expected identifiers, keys and the quorum independently. HEX32
 and HEX64 mean exactly 32 and 64 ASCII hex digits, respectively. The input
@@ -310,6 +312,9 @@ fn authenticate(request: &Request) -> Result<(WitnessedCheckpoint, Option<Contin
 }
 
 pub(super) fn run(args: &[OsString]) -> Output {
+    if args.get(1).is_some_and(|arg| arg == "rotate") {
+        return rotation::run(&args[1..]);
+    }
     if args.get(1).is_some_and(|arg| arg == "index") {
         return index::run(&args[1..]);
     }

@@ -71,9 +71,10 @@ pub use fx::{
     fold_functional_stock, fold_functional_stock_tagged, fold_period_functional,
     fold_period_functional_excluding_classes, fold_period_functional_tagged,
     fold_periods_functional_excluding_classes, fold_periods_functional_excluding_classes_counted,
-    plan_cta_deconsolidation_recycling, plan_remeasurement_entry, remeasure_temporal,
-    translate_current_rate, verify_functional_fold, verify_functional_fold_excluding_classes,
-    verify_functional_stock, verify_remeasurement_certificate, verify_translation_certificate,
+    fold_periods_functional_tagged, plan_cta_deconsolidation_recycling, plan_remeasurement_entry,
+    remeasure_temporal, translate_current_rate, verify_functional_fold,
+    verify_functional_fold_excluding_classes, verify_functional_stock,
+    verify_remeasurement_certificate, verify_translation_certificate,
 };
 pub use lots::{
     LotDisposalPlan, LotDisposalRequest, LotDisposalSlice, LotItem, LotReliefEdge, LotsReport,
@@ -1548,6 +1549,7 @@ pub(crate) struct Reads<'a, V: asupersync::fs::Vfs + Clone> {
     vertices: Option<RegisterRows>,
     memberships: Option<Memberships>,
     entry_rows: BTreeMap<CommitSeq, JournalInventory>,
+    retained_lags: RetainedEntryLags,
     projection_work: ProjectionReadWork,
 }
 
@@ -1561,6 +1563,7 @@ impl<'a, V: asupersync::fs::Vfs + Clone> Reads<'a, V> {
             vertices: None,
             memberships: None,
             entry_rows: BTreeMap::new(),
+            retained_lags: RetainedEntryLags::default(),
             projection_work: ProjectionReadWork::default(),
         }
     }
@@ -1624,8 +1627,9 @@ impl<'a, V: asupersync::fs::Vfs + Clone> Reads<'a, V> {
         }
     }
 
-    /// Retain the Entry roots and fragments at the head and at most one
-    /// other prefix. A book's periods usually share a basis.
+    /// Read and retain the Entry roots and immutable backing fragments at `seq`
+    /// unless they are held. Rows are the book's size, so at most the head's
+    /// and one other prefix's are held: a book's periods usually share one basis.
     fn load_entry_rows(
         &mut self,
         cx: Option<&QueryCx>,
@@ -1648,81 +1652,6 @@ impl<'a, V: asupersync::fs::Vfs + Clone> Reads<'a, V> {
             KernelError::Corrupt("a prefix's entry rows were not read".into()).into()
         })
     }
-}
-
-/// Entry roots account for lag. Their immutable backing fragments participate
-/// in the same integrity check.
-struct JournalInventory {
-    rows: BTreeMap<VId, VertexRow>,
-    entry_count: usize,
-}
-
-fn journal_inventory<V: asupersync::fs::Vfs + Clone>(
-    db: &Database<V>,
-    cx: Option<&QueryCx>,
-    at: CommitSeq,
-) -> Result<JournalInventory, RegisterError> {
-    let mut rows = BTreeMap::new();
-    let mut entry_count = 0usize;
-    for row in fa_journal::op_witness::vertices_at(db, at)? {
-        report_checkpoint(cx)?;
-        let is_entry = row.labels.contains(&label::ENTRY);
-        if is_entry {
-            entry_count = entry_count.checked_add(1).ok_or(RegisterError::Overflow)?;
-        }
-        if is_entry || row.labels.contains(&label::ENTRY_FRAGMENT) {
-            rows.insert(row.vid, row);
-        }
-    }
-    Ok(JournalInventory { rows, entry_count })
-}
-
-fn compare_journal_inventories(
-    cx: Option<&QueryCx>,
-    before: &JournalInventory,
-    current: &JournalInventory,
-    basis: CommitSeq,
-) -> Result<(usize, Vec<String>), RegisterError> {
-    let mut findings = Vec::new();
-    let mut lag = 0usize;
-    for (vid, row) in &before.rows {
-        report_checkpoint(cx)?;
-        if current.rows.get(vid).is_none_or(|now| {
-            now.created_at != row.created_at || now.labels != row.labels || now.props != row.props
-        }) {
-            let kind = if row.labels.contains(&label::ENTRY_FRAGMENT) {
-                "entry fragment"
-            } else {
-                "entry"
-            };
-            findings.push(format!(
-                "journal {kind} {:032x} changed or disappeared after the checked prefix",
-                vid.0
-            ));
-        }
-    }
-    for row in current.rows.values() {
-        report_checkpoint(cx)?;
-        // A changed version of an existing identity is drift. Only a new
-        // Entry identity increases lag.
-        if before.rows.contains_key(&row.vid) {
-            continue;
-        }
-        if row.created_at <= basis {
-            let kind = if row.labels.contains(&label::ENTRY_FRAGMENT) {
-                "entry fragment"
-            } else {
-                "entry"
-            };
-            findings.push(format!(
-                "journal {kind} {:032x} appeared with a creation sequence inside the checked prefix",
-                row.vid.0
-            ));
-        } else if row.labels.contains(&label::ENTRY) {
-            lag = lag.checked_add(1).ok_or(RegisterError::Overflow)?;
-        }
-    }
-    Ok((lag, findings))
 }
 
 fn verify_period_in<V: asupersync::fs::Vfs + Clone>(
@@ -1769,7 +1698,14 @@ fn verify_period_in<V: asupersync::fs::Vfs + Clone>(
             u32::try_from(folded_legs).unwrap_or(u32::MAX),
         );
     }
-    if basis < head {
+    let retained_lag = if basis < head {
+        reads.retained_lags.count(db, cx, basis, head)?
+    } else {
+        None
+    };
+    if let Some(lag) = retained_lag {
+        result.lag_entries = lag;
+    } else if basis < head {
         reads.load_entry_rows(cx, basis, head)?;
         reads.load_entry_rows(cx, head, head)?;
         let before = reads.entry_rows(basis)?;
@@ -1788,6 +1724,199 @@ fn verify_period_in<V: asupersync::fs::Vfs + Clone>(
         CacheStatus::Corrupt
     };
     Ok(result)
+}
+
+/// Immutable Entry roots and their backing rows at one selected snapshot.
+/// Storage fragments participate in prefix integrity but never add Entry lag.
+struct JournalInventory {
+    rows: BTreeMap<VId, VertexRow>,
+    entry_count: usize,
+}
+
+fn is_entry_storage(row: &VertexRow) -> bool {
+    row.labels.contains(&label::ENTRY) || row.labels.contains(&label::ENTRY_FRAGMENT)
+}
+
+fn same_entry_storage(before: &VertexRow, now: &VertexRow) -> bool {
+    now.created_at == before.created_at && now.labels == before.labels && now.props == before.props
+}
+
+fn journal_inventory<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    cx: Option<&QueryCx>,
+    at: CommitSeq,
+) -> Result<JournalInventory, RegisterError> {
+    let mut rows = BTreeMap::new();
+    let mut entry_count = 0usize;
+    for row in fa_journal::op_witness::vertices_at(db, at)? {
+        report_checkpoint(cx)?;
+        if is_entry_storage(&row) {
+            if row.labels.contains(&label::ENTRY) {
+                entry_count = entry_count.checked_add(1).ok_or(RegisterError::Overflow)?;
+            }
+            rows.insert(row.vid, row);
+        }
+    }
+    Ok(JournalInventory { rows, entry_count })
+}
+
+fn push_entry_storage_findings(findings: &mut Vec<String>, row: &VertexRow, detail: &str) {
+    if row.labels.contains(&label::ENTRY) {
+        findings.push(format!("journal entry {:032x} {detail}", row.vid.0));
+    }
+    if row.labels.contains(&label::ENTRY_FRAGMENT) {
+        findings.push(format!(
+            "journal entry fragment {:032x} {detail}",
+            row.vid.0
+        ));
+    }
+}
+
+fn compare_journal_inventories(
+    cx: Option<&QueryCx>,
+    before: &JournalInventory,
+    current: &JournalInventory,
+    basis: CommitSeq,
+) -> Result<(usize, Vec<String>), RegisterError> {
+    let mut findings = Vec::new();
+    let mut lag = 0usize;
+    for (vid, row) in &before.rows {
+        report_checkpoint(cx)?;
+        if current
+            .rows
+            .get(vid)
+            .is_none_or(|now| !same_entry_storage(row, now))
+        {
+            push_entry_storage_findings(
+                &mut findings,
+                row,
+                "changed or disappeared after the checked prefix",
+            );
+        }
+    }
+    for row in current.rows.values() {
+        report_checkpoint(cx)?;
+        // A changed version of an existing identity is drift. Only a new
+        // Entry identity increases lag.
+        if before.rows.contains_key(&row.vid) {
+            continue;
+        }
+        if row.created_at <= basis {
+            push_entry_storage_findings(
+                &mut findings,
+                row,
+                "appeared with a creation sequence inside the checked prefix",
+            );
+        } else if row.labels.contains(&label::ENTRY) {
+            lag = lag.checked_add(1).ok_or(RegisterError::Overflow)?;
+        }
+    }
+    Ok((lag, findings))
+}
+
+/// A cohort shares one immutable database observation. Book-wide birth counts
+/// depend on the two frontiers, so periods with the same processed cursor can
+/// reuse the result. Cache an unavailable suffix too, without caching errors.
+#[derive(Default)]
+struct RetainedEntryLags(BTreeMap<(CommitSeq, CommitSeq), Option<usize>>);
+
+impl RetainedEntryLags {
+    fn count<V: asupersync::fs::Vfs + Clone>(
+        &mut self,
+        db: &Database<V>,
+        cx: Option<&QueryCx>,
+        from: CommitSeq,
+        at: CommitSeq,
+    ) -> Result<Option<usize>, RegisterError> {
+        report_checkpoint(cx)?;
+        match self.0.entry((from, at)) {
+            btree_map::Entry::Occupied(entry) => Ok(*entry.get()),
+            btree_map::Entry::Vacant(entry) => {
+                Ok(*entry.insert(retained_entry_lag(db, cx, from, at)?))
+            }
+        }
+    }
+}
+
+/// Both register verifiers count book-wide Entry births, including controls
+/// and staged migration entries. A contiguous native delta enumerates every
+/// identity whose Entry membership or version could have changed. Compare
+/// those identities at the two selected snapshots. A rewritten/disappeared
+/// prefix Entry, unfamiliar delta or unavailable suffix leaves the full
+/// inventory comparison responsible for the original diagnostic.
+fn retained_entry_lag<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    cx: Option<&QueryCx>,
+    from: CommitSeq,
+    at: CommitSeq,
+) -> Result<Option<usize>, RegisterError> {
+    use fgdb_delta_types::{DeltaRow, ElementId};
+
+    if from == at {
+        return Ok(Some(0));
+    }
+    let batches = match db.delta_since(from) {
+        Ok(batches) => batches,
+        Err(fgdb::ReadError::DeltaCursorRetired { .. }) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut cursor = from;
+    let mut touched = BTreeSet::new();
+    for batch in batches.take_while(|batch| batch.commit_seq() <= at) {
+        if cursor.0.checked_add(1) != Some(batch.commit_seq().0) {
+            return Ok(None);
+        }
+        for coordinate in batch.coordinate_entries() {
+            for row in &coordinate.rows {
+                report_checkpoint(cx)?;
+                match row {
+                    DeltaRow::CreateVertex { vid, labels, .. } => {
+                        if labels.contains(&label::ENTRY) || labels.contains(&label::ENTRY_FRAGMENT)
+                        {
+                            touched.insert(*vid);
+                        }
+                    }
+                    DeltaRow::Property {
+                        elem: ElementId::Vertex(vid),
+                        ..
+                    }
+                    | DeltaRow::LabelMembership { vid, .. }
+                    | DeltaRow::DeleteVertex { vid, .. } => {
+                        touched.insert(*vid);
+                    }
+                    DeltaRow::CreateEdge { .. }
+                    | DeltaRow::DeleteEdge { .. }
+                    | DeltaRow::Property {
+                        elem: ElementId::Edge(_),
+                        ..
+                    } => {}
+                    _ => return Ok(None),
+                }
+            }
+        }
+        cursor = batch.commit_seq();
+    }
+    if cursor != at {
+        return Ok(None);
+    }
+    let mut lag = 0usize;
+    for vid in touched {
+        report_checkpoint(cx)?;
+        let entry_at = |seq| {
+            fa_journal::op_witness::vertex_at(db, vid, seq).map(|row| row.filter(is_entry_storage))
+        };
+        match (entry_at(from)?, entry_at(at)?) {
+            (Some(before), Some(now)) if same_entry_storage(&before, &now) => {}
+            (None, Some(now)) if now.created_at > from => {
+                if now.labels.contains(&label::ENTRY) {
+                    lag = lag.checked_add(1).ok_or(RegisterError::Overflow)?;
+                }
+            }
+            (None, None) => {}
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(lag))
 }
 
 /// Verify the maintained cells and every checkpoint reachable from their
@@ -2751,6 +2880,91 @@ pub fn balance_as_of_with_context<V: asupersync::fs::Vfs + Clone>(
     balance_as_of_filtered(db, Some(cx), book, day, known_at, None)
 }
 
+/// Two independent inception-to-date stock folds and their visible journal
+/// entries, all at one recorded prefix. The opening stock is absent only when
+/// the inclusive interval starts at the first representable civil day.
+pub struct StockWindow {
+    pub opening: Option<TrialBalance>,
+    pub closing: TrialBalance,
+    pub entries: Vec<(VId, Entry, CommitSeq)>,
+}
+
+/// Select and authenticate the native prefix once for a movement report.
+/// Its stock folds retain the same pending-release, migration and overflow
+/// laws as [`balance_as_of`]. Callers independently reconcile their movements.
+pub fn stock_window<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    cx: &QueryCx,
+    book: &BookContext,
+    from: DateDay,
+    through: DateDay,
+    at: CommitSeq,
+) -> Result<StockWindow, RegisterError> {
+    if from > through {
+        return Err(RegisterError::InvalidSelection(
+            "stock window starts after its closing day".into(),
+        ));
+    }
+    report_checkpoint(Some(cx))?;
+    let seq = resolve_known_at(db, Some(at))?;
+    let mut periods = Vec::new();
+    let mut entries = Vec::new();
+    let mut runs = BTreeMap::new();
+    for row in fa_journal::op_witness::vertices_at(db, seq)? {
+        report_checkpoint(Some(cx))?;
+        if row.labels.contains(&label::PERIOD) {
+            let period = PeriodRow::decode(&row)?;
+            if period.calendar_id == book.calendar.id && period.start <= through {
+                periods.push((period.start, period.code));
+            }
+        }
+        let Some(entry) = entry_from_row(db, &row, book, seq)? else {
+            continue;
+        };
+        if row.created_at.0 == 0 || row.created_at > seq {
+            return Err(KernelError::Corrupt(
+                "stock window entry has an invalid recorded sequence".into(),
+            )
+            .into());
+        }
+        if fa_journal::migration::visible_at(db, &entry, seq, &mut runs)? {
+            entries.push((row.vid, entry, row.created_at));
+        }
+    }
+    entries.sort_by_key(|(vid, _, recorded)| (*recorded, vid.0));
+    let fold = |day| {
+        report_checkpoint(Some(cx))?;
+        let selected: BTreeSet<_> = periods
+            .iter()
+            .filter(|(start, _)| *start <= day)
+            .map(|(_, code)| code.clone())
+            .collect();
+        report_from_entries(
+            db,
+            Some(cx),
+            book,
+            selected.into_iter().collect(),
+            seq,
+            None,
+            Some(day),
+            &[],
+            None,
+            &entries,
+        )
+    };
+    let opening = from
+        .0
+        .checked_sub(1)
+        .map(|day| fold(DateDay(day)))
+        .transpose()?;
+    let closing = fold(through)?;
+    Ok(StockWindow {
+        opening,
+        closing,
+        entries,
+    })
+}
+
 /// Read a civil-date stock position from complete maintained periods at one
 /// recorded frontier. A cutoff inside any selected period or an unusable
 /// register falls back to the literal date predicate. Admit the whole book
@@ -3066,10 +3280,37 @@ fn report_at<V: asupersync::fs::Vfs + Clone>(
     filter: Option<&DimensionFilter>,
 ) -> Result<TrialBalance, RegisterError> {
     report_checkpoint(cx)?;
-    let mut sums: BTreeMap<(VId, u32), [i128; 4]> = BTreeMap::new();
     let entries =
         entries_at_counted_with_context(db, cx, book, seq, &mut EntryReadCount::default())?;
-    let resolved = resolutions(&entries)?;
+    report_from_entries(
+        db,
+        cx,
+        book,
+        periods,
+        seq,
+        effective_start,
+        through,
+        excluded_classes,
+        filter,
+        &entries,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn report_from_entries<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    cx: Option<&QueryCx>,
+    book: &BookContext,
+    periods: Vec<String>,
+    seq: CommitSeq,
+    effective_start: Option<DateDay>,
+    through: Option<DateDay>,
+    excluded_classes: &[EntryClass],
+    filter: Option<&DimensionFilter>,
+    entries: &[(VId, Entry, CommitSeq)],
+) -> Result<TrialBalance, RegisterError> {
+    let mut sums: BTreeMap<(VId, u32), [i128; 4]> = BTreeMap::new();
+    let resolved = resolutions(entries)?;
     let by_id: BTreeMap<_, _> = if excluded_classes.is_empty() {
         BTreeMap::new()
     } else {
@@ -3078,7 +3319,7 @@ fn report_at<V: asupersync::fs::Vfs + Clone>(
             .map(|(vid, entry, at)| (*vid, (entry, *at)))
             .collect()
     };
-    for (vid, entry, recorded_at) in &entries {
+    for (vid, entry, recorded_at) in entries {
         report_checkpoint(cx)?;
         if entry.proposal.legs.is_empty() {
             continue;

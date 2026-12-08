@@ -5,6 +5,9 @@ use crate::rule::{CompiledRule, InputValue, Inputs, RuleIntentKind};
 use fa_journal::refusal::code;
 use fa_policy::{Op, Profile};
 
+#[path = "rule_drafts/automatic_inputs.rs"]
+mod automatic_inputs;
+
 const NAME: &str = "private-rule-review";
 const OWNER: VId = VId(41);
 const RULE: &str = r#"rule confidential_accrual v1 for event Sale produces Adjusting {

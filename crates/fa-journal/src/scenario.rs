@@ -20,6 +20,9 @@
 //!   start date, under a key no other intent in the scenario holds. The
 //!   facade rehearses it on the scenario's materialization before recording
 //!   it, and every materialization posts it again under every posting law.
+//!   Version 2 retains an ordered batch of complete version-1 members in
+//!   one Plan control. Publication, retry and certified prefixes preserve
+//!   the complete group; only scratch replay flattens its members.
 //! - **Discard** (`Open → Discarded`) closes the scenario; nothing is
 //!   deleted.
 //!
@@ -33,7 +36,7 @@
 
 use std::collections::BTreeMap;
 
-use fa_intents::PostIntent;
+use fa_intents::{PostBatch, PostIntent};
 use fa_model::symbols::{label, property, relation};
 use fa_model::{
     ControlKind, ControlPayload, EntryClass, EntryOrigin, EntryPayload, Erasable, Id128, Oid,
@@ -68,6 +71,9 @@ pub const MAX_SCENARIO_ASSUMPTIONS: usize = 256;
 const SCENARIO_BODY_DOMAIN: &[u8] = b"fa:scenario-body:v1";
 const RECORD_KEY_DOMAIN: &[u8] = b"fa:scenario-record-key:v1";
 const CITE: &str = "plan §15.2, Appendix B ForkScenario (bead fa-k07b)";
+
+mod batch;
+pub use batch::{admit_scenario_batch, plan_batch_into_scenario};
 
 /// The `state` projection of a `Scenario` (lifecycle-by-transition).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -321,13 +327,14 @@ enum Kind {
     Open,
     Plan,
     Discard,
+    PlanBatch,
 }
 
 impl Kind {
     fn transition(self) -> &'static str {
         match self {
             Self::Open => "Open",
-            Self::Plan => "Plan",
+            Self::Plan | Self::PlanBatch => "Plan",
             Self::Discard => "Discard",
         }
     }
@@ -337,13 +344,14 @@ impl Kind {
             Self::Open => 0,
             Self::Plan => 1,
             Self::Discard => 2,
+            Self::PlanBatch => 3,
         }
     }
 
     fn states(self) -> (u8, ScenarioState) {
         match self {
             Self::Open => (0, ScenarioState::Open),
-            Self::Plan => (ScenarioState::Open.tag(), ScenarioState::Open),
+            Self::Plan | Self::PlanBatch => (ScenarioState::Open.tag(), ScenarioState::Open),
             Self::Discard => (ScenarioState::Open.tag(), ScenarioState::Discarded),
         }
     }
@@ -357,6 +365,18 @@ fn record_key(kind: Kind, scenario: VId, discriminator: &[u8]) -> Vec<u8> {
         &[&[kind.tag()], &scenario.0.to_le_bytes(), discriminator],
     )
     .to_vec()
+}
+
+/// The immutable Plan record for one complete scenario batch. Source
+/// preparation uses the same identity as publication to find the original
+/// pre-batch history on a retry, without decoding an independent key format.
+#[must_use]
+pub fn batch_record_vid(book: Id128, owner: VId, scenario: VId, key: &[u8]) -> VId {
+    entry_vid(
+        book,
+        &owner.0.to_le_bytes(),
+        &record_key(Kind::PlanBatch, scenario, key),
+    )
 }
 
 fn record_vid(book: &BookContext, proposal: &EntryPayload) -> VId {
@@ -480,18 +500,19 @@ pub(crate) fn is_lifecycle_control(entry: &fa_model::Entry, vid: VId) -> bool {
             (Kind::Open, Vec::new())
         }
         (1, 1, [(fa_model::entry::SCENARIO_INTENT_EXTENSION, bytes)], []) => {
-            let Ok((intent, capability)) = decode_intent(bytes) else {
+            let Ok(record) = batch::decode_plan_record(bytes) else {
                 return false;
             };
-            let inner = intent.proposal();
-            if capability.holder() != p.principal_ref
-                || inner.principal_ref != p.principal_ref
-                || inner.book_id != p.book_id
-                || inner.branch_id != Id128::TRUNK
-            {
+            if record.members.iter().any(|(intent, capability)| {
+                let inner = intent.proposal();
+                capability.holder() != p.principal_ref
+                    || inner.principal_ref != p.principal_ref
+                    || inner.book_id != p.book_id
+                    || inner.branch_id != Id128::TRUNK
+            }) {
                 return false;
             }
-            (Kind::Plan, inner.idempotency_key.clone())
+            (record.kind, record.discriminator)
         }
         (1, 2, [], []) => (Kind::Discard, Vec::new()),
         _ => return false,
@@ -712,6 +733,33 @@ fn witness_open<V: asupersync::fs::Vfs + Clone>(
         return Ok(Err(not_open(&body, state)));
     }
     Ok(Ok(body))
+}
+
+/// Open state does not change when another Plan is appended. Witness the
+/// complete prior membership so no concurrent append can move a reviewed
+/// disposal's source prefix or its bound position.
+fn witness_membership<V: asupersync::fs::Vfs + Clone>(
+    txn: &WriteTxn,
+    db: &Database<V>,
+    book: &BookContext,
+    view: &ScenarioView,
+) -> Outcome<()> {
+    let open = entry_vid(
+        book.book_id,
+        &view.body.owner.0.to_le_bytes(),
+        &record_key(Kind::Open, view.vid, &[]),
+    );
+    let expected: std::collections::BTreeSet<_> = std::iter::once(open)
+        .chain(view.intents.iter().map(|member| member.record))
+        .collect();
+    let actual: std::collections::BTreeSet<_> = txn
+        .in_neighbours(db, view.vid, relation::IN_CASE)?
+        .into_iter()
+        .collect();
+    if actual != expected {
+        return Ok(Err(fcw("the scenario's planned membership changed")));
+    }
+    Ok(Ok(()))
 }
 
 fn fcw(detail: &str) -> Refusal {
@@ -1005,13 +1053,13 @@ enum Checked {
 /// scenario and its owner; an identical retry, whose recorded outcome stands
 /// whatever the scenario's state is now (FA-INV-09); then the scenario's
 /// state, start date and intent cap.
-fn check_plan<V: asupersync::fs::Vfs + Clone>(
+fn check_plan_authority<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
     name: &str,
     intent: &PostIntent,
     capability: &Capability,
-) -> Outcome<Checked> {
+) -> Outcome<()> {
     if let Err(r) = check_name(name) {
         return Ok(Err(r));
     }
@@ -1080,6 +1128,45 @@ fn check_plan<V: asupersync::fs::Vfs + Clone>(
             "plan Original, Adjusting, Reversal, Pending or Resolution entries, a case's Revision or Restatement entries, or one reviewed Locked-period Closing in a dedicated case scenario",
         )));
     }
+    Ok(Ok(()))
+}
+
+/// Check candidate authority before a facade constructs an isolated scratch
+/// prefix. This does not admit a position or authorize a Plan publication:
+/// the complete single-intent or batch writer performs those checks again.
+pub fn admit_scenario_candidates<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    name: &str,
+    intents: &[PostIntent],
+    capability: &Capability,
+) -> Outcome<()> {
+    if intents.len() > fa_model::limits::MAX_BATCH_ENTRIES {
+        return Ok(Err(usage(
+            "scenario candidates exceed max_batch_entries",
+            "prepare a bounded complete counterfactual operation",
+        )));
+    }
+    for (index, intent) in intents.iter().enumerate() {
+        if let Err(refusal) = check_plan_authority(db, book, name, intent, capability)? {
+            return Ok(Err(refusal.at("member", index)));
+        }
+    }
+    Ok(Ok(()))
+}
+
+fn check_plan<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    name: &str,
+    intent: &PostIntent,
+    capability: &Capability,
+) -> Outcome<Checked> {
+    if let Err(refusal) = check_plan_authority(db, book, name, intent, capability)? {
+        return Ok(Err(refusal));
+    }
+    let p = intent.proposal();
+    let closing = p.class == EntryClass::CLOSING;
     let Some(view) = read_scenario(db, book, name)? else {
         return Ok(Err(unknown(name)));
     };
@@ -1095,6 +1182,15 @@ fn check_plan<V: asupersync::fs::Vfs + Clone>(
             "fork your own scenario with `fa scenario fork <name>`",
         )));
     }
+    let ordinal = view
+        .intents
+        .iter()
+        .position(|planned| planned.intent.proposal().idempotency_key == p.idempotency_key)
+        .unwrap_or(view.intents.len())
+        + 1;
+    if let Err(refusal) = check_lot_scope(&view, intent, ordinal)? {
+        return Ok(Err(refusal));
+    }
     // A recorded identity is this Plan's retry, or another intent under the
     // same key, judged by the kernel's retry law (plan §4.9), never by the
     // record's bytes: a resubmitted intent reseals its text with fresh salts.
@@ -1103,7 +1199,17 @@ fn check_plan<V: asupersync::fs::Vfs + Clone>(
         &view.body.owner.0.to_le_bytes(),
         &record_key(Kind::Plan, view.body.vid(), &p.idempotency_key),
     );
-    if let Some(planned) = view.intents.iter().find(|i| i.record == evid) {
+    if let Some(planned) = view
+        .intents
+        .iter()
+        .find(|planned| planned.intent.proposal().idempotency_key == p.idempotency_key)
+    {
+        if planned.record != evid {
+            let row = db.vertex(planned.record)?.ok_or_else(|| {
+                KernelError::Corrupt("a scenario batch member's record vanished".into())
+            })?;
+            return Ok(Err(conflict_with(&row)));
+        }
         let same = planned.capability == *capability
             && planned.intent.approvals() == intent.approvals()
             && match (
@@ -1184,10 +1290,56 @@ fn check_plan<V: asupersync::fs::Vfs + Clone>(
     Ok(Ok(Checked::Admitted(view)))
 }
 
+fn check_lot_scope(view: &ScenarioView, intent: &PostIntent, ordinal: usize) -> Outcome<()> {
+    let p = intent.proposal();
+    if crate::disposal::has_basis(p) {
+        let basis = p
+            .lot_disposal_basis()
+            .map_err(|error| KernelError::Corrupt(error.to_string()))?
+            .ok_or_else(|| KernelError::Corrupt("scenario disposal lost its basis".into()))?;
+        if basis.scenario.as_ref().is_none_or(|scope| {
+            scope.scenario != view.vid
+                || scope.fork_at != view.body.fork_at
+                || usize::try_from(scope.ordinal).ok() != Some(ordinal)
+        }) || basis.scenario.as_ref().is_some_and(|scope| {
+            view.body
+                .digest()
+                .map_or(true, |digest| scope.body_digest != digest)
+        }) {
+            return Ok(Err(usage(
+                "the disposal does not bind this scenario, fork and intent position",
+                "derive it with fa dispose --scenario <name>; ordinary trunk reviews and another scenario's reviews cannot be imported",
+            )));
+        }
+    }
+    Ok(Ok(()))
+}
+
 /// The token only [`materialize_into`] makes: one Plan record of a
 /// scenario, posted into the scenario's own scratch replay.
 #[derive(Clone, Copy, Debug)]
-pub struct Rehearsing(());
+pub struct Rehearsing {
+    lot_scope: Option<LotScope>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LotScope {
+    scenario: VId,
+    body_digest: [u8; 32],
+    fork_at: CommitSeq,
+    ordinal: u32,
+}
+
+impl Rehearsing {
+    pub(crate) fn admits_lot(&self, scope: &fa_model::lot_disposal::LotDisposalScenario) -> bool {
+        self.lot_scope.is_some_and(|expected| {
+            expected.scenario == scope.scenario
+                && expected.body_digest == scope.body_digest
+                && expected.fork_at == scope.fork_at
+                && expected.ordinal == scope.ordinal
+        })
+    }
+}
 
 /// How [`materialize_into`] numbers the replayed prefix: the protected
 /// native coordinates every new materialization uses, or an older v1
@@ -1196,6 +1348,11 @@ pub struct Rehearsing(());
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Coordinates {
     Protected,
+    /// The immutable scenario body that source-bound intents must retain.
+    ProtectedScenario {
+        scenario: VId,
+        body_digest: [u8; 32],
+    },
     LegacyV1,
 }
 
@@ -1247,8 +1404,30 @@ pub async fn materialize_into<V: asupersync::fs::Vfs + Clone>(
             crate::closing::case_scope_refusal(),
         )));
     }
+    let scenario_scope = match coordinates {
+        Coordinates::ProtectedScenario {
+            scenario,
+            body_digest,
+        } => {
+            let Some(row) = source.vertex(scenario)? else {
+                return Ok(Err(MaterializeRefusal::Replay(usage(
+                    "the scenario materialization has no retained body",
+                    "select an existing scenario",
+                ))));
+            };
+            let body = scenario_row_body(&row)?;
+            if body.vid() != scenario || body.digest()? != body_digest || body.fork_at != fork_at {
+                return Ok(Err(MaterializeRefusal::Replay(usage(
+                    "the scenario materialization differs from its retained body or fork",
+                    "replay the scenario at its original fork coordinate",
+                ))));
+            }
+            Some((scenario, body_digest))
+        }
+        Coordinates::Protected | Coordinates::LegacyV1 => None,
+    };
     let replayed = match coordinates {
-        Coordinates::Protected => {
+        Coordinates::Protected | Coordinates::ProtectedScenario { .. } => {
             crate::scratch::replay_into(source, &mut target, ctx, book, Some(fork_at)).await?
         }
         Coordinates::LegacyV1 => {
@@ -1273,13 +1452,21 @@ pub async fn materialize_into<V: asupersync::fs::Vfs + Clone>(
         // factory until a case derives the committed PPA member.
         let admission = if crate::case::case_bound(req.proposal.class)
             || req.proposal.class == fa_model::EntryClass::CLOSING
+            || crate::disposal::has_basis(&req.proposal)
             || req
                 .proposal
                 .extensions
                 .iter()
                 .any(|(tag, _)| *tag == fa_model::entry::PRIOR_PERIOD_ADJUSTMENT_EXTENSION)
         {
-            crate::post::Admission::ScratchScenario(Rehearsing(()))
+            crate::post::Admission::ScratchScenario(Rehearsing {
+                lot_scope: scenario_scope.map(|(scenario, body_digest)| LotScope {
+                    scenario,
+                    body_digest,
+                    fork_at,
+                    ordinal: u32::try_from(i + 1).unwrap_or(u32::MAX),
+                }),
+            })
         } else {
             crate::post::Admission::Commit
         };
@@ -1346,13 +1533,25 @@ pub async fn plan_into_scenario<V: asupersync::fs::Vfs + Clone>(
             "run the intent with `fa scenario run <name> --intent <file>`",
         )));
     }
+    append_plan_record(db, ctx, book, name, &view, proposal, &req.capability).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn append_plan_record<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    name: &str,
+    view: &ScenarioView,
+    proposal: EntryPayload,
+    capability: &Capability,
+) -> Outcome<ScenarioRecorded> {
     let scenario = view.vid;
     let evid = record_vid(book, &proposal);
-    let txn_cx = ctx.txn();
-    let mut txn = db.begin(&txn_cx)?;
-    if let Err(r) = capability_witness(&txn, db, book, &req.capability)? {
+    let mut txn = db.begin(&ctx.txn())?;
+    if let Err(refusal) = capability_witness(&txn, db, book, capability)? {
         txn.abort();
-        return Ok(Err(r));
+        return Ok(Err(refusal));
     }
     let recorded = match witness_record(&mut txn, db, ctx, book, &proposal, evid).await? {
         Ok(recorded) => recorded,
@@ -1366,9 +1565,13 @@ pub async fn plan_into_scenario<V: asupersync::fs::Vfs + Clone>(
         return Ok(recorded_or_conflict(db, book, &row, &proposal)?
             .map(|recorded_at| ScenarioRecorded::new(scenario, evid, recorded_at, true)));
     }
-    if let Err(r) = witness_open(&txn, db, book, name)? {
+    if let Err(refusal) = witness_open(&txn, db, book, name)? {
         txn.abort();
-        return Ok(Err(r));
+        return Ok(Err(refusal));
+    }
+    if let Err(refusal) = witness_membership(&txn, db, book, view)? {
+        txn.abort();
+        return Ok(Err(refusal));
     }
     let entry = proposal.clone().seal(Vec::new(), None)?;
     let mut in_case = WriteBatch::new(relation::IN_CASE);
@@ -1386,17 +1589,7 @@ pub async fn plan_into_scenario<V: asupersync::fs::Vfs + Clone>(
         vec![],
     );
     txn.write(db, in_case)?;
-    finish(
-        db,
-        ctx,
-        book,
-        txn,
-        &req.capability,
-        &proposal,
-        scenario,
-        evid,
-    )
-    .await
+    finish(db, ctx, book, txn, capability, &proposal, scenario, evid).await
 }
 
 /// Discard the open scenario `name`: its owner, or a reviewer holding
@@ -1654,16 +1847,18 @@ fn view_from_memberships<'a, V: asupersync::fs::Vfs + Clone>(
                         e.src.0
                     )));
                 };
-                let (intent, capability) = decode_intent(ext)?;
-                intents.push(PlannedIntent {
-                    record: e.src,
-                    recorded_at,
-                    intent,
-                    capability,
-                    resolved_entry_digest: None,
-                    resolved_entry: None,
-                    balance_source: None,
-                });
+                let record = batch::decode_plan_record(ext)?;
+                for (intent, capability) in record.members {
+                    intents.push(PlannedIntent {
+                        record: e.src,
+                        recorded_at,
+                        intent,
+                        capability,
+                        resolved_entry_digest: None,
+                        resolved_entry: None,
+                        balance_source: None,
+                    });
+                }
             }
             (f, t) if f == open && t == ScenarioState::Discarded.tag() => {
                 discarded = Some(ScenarioClosure {
@@ -1686,7 +1881,18 @@ fn view_from_memberships<'a, V: asupersync::fs::Vfs + Clone>(
             scenario.0
         )));
     };
+    // Stable sorting preserves the encoded order within one atomic record.
     intents.sort_by_key(|i| (i.recorded_at, i.record.0));
+    let mut keys = std::collections::BTreeSet::new();
+    if intents.len() > fa_model::limits::MAX_BATCH_ENTRIES
+        || intents
+            .iter()
+            .any(|member| !keys.insert(member.intent.proposal().idempotency_key.clone()))
+    {
+        return Err(KernelError::Corrupt(
+            "scenario history exceeds its bound or repeats an intent key".into(),
+        ));
+    }
     Ok(ScenarioView {
         vid: scenario,
         body,

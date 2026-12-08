@@ -37,6 +37,15 @@ checks current issuance, scope and amount authority before the CLI reads the
 signing-key file; the approval transaction checks them again before publication.
 Complete review hex may also be passed directly to `--review`.
 
+When `fad` holds the book's writer lease, add `--via fad` to the same
+command and use an issued token confined to that one book with `--book-scope`.
+The CLI checks the independently retained review digest, derives the proposal
+digest locally and sends the complete canonical entry for admission. It signs
+only a matching public transcript with the reviewer's current registered key.
+The daemon receives the same entry and its detached signature at publication.
+The review may come from a client file, stdin or complete hex. The client reads
+it once, and the signing key and its path stay with the client.
+
 The original preparer then supplies the returned `approval_vid` when posting the
 unchanged review. For example, a closed-period adjustment also requires the
 preparer's `post_closed` authority and explicit confirmation:

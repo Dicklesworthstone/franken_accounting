@@ -198,7 +198,7 @@ pub(crate) fn judge<V: Vfs + Clone>(
             "budget tick is not the retained, strictly preceding observation",
         )));
     }
-    if !crate::sweep::tick_corroborated(&tick_row)? {
+    if !crate::sweep::tick_corroborated(&tick_row, tick)? {
         return Ok(Err(crate::sweep::uncorroborated(tick)));
     }
     let day = time_zone.civil_date(tick.observed_utc_ns);

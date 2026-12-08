@@ -74,7 +74,9 @@ these source-bound entries without receiving general book-read authority. An
 independent authorized principal reviews and promotes the draft; promotion
 checks the retained source history and publishes the unchanged entries together.
 Stock movement that changes a reviewed source makes promotion refuse atomically.
-Inventory invoices do not support counterfactual `--scenario` disposal.
+Inventory invoices also accept `--scenario <name>`. Their complete revenue and
+lot-relief group is retained by one ordered scenario Plan record after every
+member has rehearsed successfully. See the counterfactual workflow below.
 
 The invoice retains its normal `invoice:[<entity>:]<number>` key, or the explicit
 `--key`. Separate domain-separated, bounded keys identify the batch and each
@@ -89,3 +91,91 @@ after their successful publication.
 
 The executable regression scenarios are in
 `crates/fa-cli/tests/cli/lot_disposal/invoice.rs`.
+
+## Counterfactual inventory invoices
+
+Use the same invoice fields with `--scenario <name>` to model a complete sale:
+
+```sh
+fa scenario fork stocking-policy --book ./books/myco --json
+fa invoice --book ./books/myco --scenario stocking-policy \
+  --party CUSTOMER --number FORECAST-1 --date 2026-03-15 \
+  --receivable 1200 --revenue 4000 \
+  --line 'qty=3 unit_price="25.00 USD" inventory=1400 quantity_unit=SHARE quantity_offset=1499 cost_offset=5100 lot_law=FIFO' \
+  --evidence D:<retained-document-oid> --json
+fa scenario diff stocking-policy --book ./books/myco \
+  --period FY2026-P03 --certify --json
+```
+
+The invoice is rehearsed first, then each source account's lot relief is derived
+and rehearsed in the same isolated accounting history. That history contains
+the original trunk fork and earlier scenario intents, including counterfactual
+acquisitions. The source policy and SpecificId selectors resolve there. Later
+trunk purchases, disposals or policy changes cannot reprice hypothetical COGS.
+
+A single `scenario_batch_run` event returns the common control record and
+recorded sequence, the first intent position, and every member's entry identity
+and position. The retained control contains the complete ordered group; a failed
+member leaves the scenario unchanged. The recorded members are hypothetical
+intents, and no revenue, receivable or inventory entry is posted to trunk.
+
+Current whole-book Read and Post authority and ownership of the scenario are
+required. This mode does not combine with `--draft`, `--dry-run` or
+`--plan-out`. Use scenario diff and its retained certificate for review.
+A scenario invoice's key is scoped to that scenario, so the same document number
+may appear in a real sale or another scenario without selecting its outcome.
+Stock and service-only invoices share that identity: changing a retained
+invoice's line type refuses instead of recording another sale. Existing
+ordinary scenario invoices with legacy raw keys continue to select their
+original records on retry.
+An unchanged retry returns the original complete group after later scenario
+activity or discard, with `already_recorded: true`; it does not relieve stock
+again. Changed invoice or cost inputs under the same key refuse.
+
+Foreign-currency sale prices accept `--fx-rate D:<oid>` and optional
+`--fx-law SpotClose|PeriodAverage` (default `SpotClose`). The invoice's functional
+amounts are derived from retained Rate evidence; inventory relief still uses
+the source's native carrying cost. In a scenario, that Rate must exist at the
+fork. The invoice is valued at its original scenario position before any later
+applications, and its exact retained identity is restored on an unchanged
+retry before preparing the disposal members. The revenue and relief remain one
+atomic group. See [foreign-currency scenarios](foreign_currency_scenarios.md)
+for invoice and settlement examples.
+
+## Standalone counterfactual lot disposal
+
+`fa dispose --scenario <name>` derives relief from the scenario's isolated
+history: the trunk prefix at the fork, followed by its earlier counterfactual
+acquisitions and disposals. It uses the lot policy retained at that fork. Later
+trunk acquisitions, disposals and policy changes cannot alter the scenario.
+
+```sh
+fa scenario fork stocking-policy --book ./books/myco --json
+fa dispose --book ./books/myco --scenario stocking-policy \
+  --account 1400 --quantity "15.000000 SHARE" \
+  --quantity-offset 1499 --cost-offset 5100 \
+  --date 2026-03-15 --key scenario-sale \
+  --evidence D:<retained-document-oid> --review-out scenario-sale.review --json
+fa dispose --book ./books/myco --scenario stocking-policy \
+  --review scenario-sale.review --digest <review-digest> --json
+fa scenario diff stocking-policy --book ./books/myco \
+  --period FY2026-P03 --certify --json
+```
+
+`--review-only` or `--review-out` derives and reviews without appending an intent.
+Scenario relief uses these options instead of a native `--dry-run`/`--plan-out`.
+The review binds the scenario identity, immutable body, fork and intent position;
+trunk, drafts and other scenarios refuse it. `SpecificId --target` selectors are
+resolved in the isolated history and may name scenario-only acquisitions.
+
+Each scenario owns a separate disposal idempotency namespace. An unchanged retry
+reuses its original intent position even after later scenario activity; changed
+quantity, sources or evidence under that key refuses. The ordinary lot laws
+reject over-relief and absent fork-time accounts or policies. Source preparation
+requires current whole-book `read` and `post` authority and the scenario's owner;
+a draft-confined capability does not grant access to scenario sources.
+
+The existing in-book `fa scenario diff --certify` and `fa replay` reproduce these
+counterfactual inventory and COGS effects. This does not extend the standalone
+verifier's additive-scenario profile to source-bound lot admission. The process
+regressions are in `crates/fa-cli/tests/cli/lot_disposal/scenario.rs`.

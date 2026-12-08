@@ -302,7 +302,7 @@ fn verify_binding(bytes: &[u8], issuance: &IssuanceRecord) -> Result<(), Refusal
         return Err(invalid());
     }
     if let Some(time) = r
-        .opt("statement TimeEvidence", read_time_selection)
+        .opt("statement TimeEvidence", crate::InstantSelection::read)
         .map_err(bad)?
         && (!time.is_canonical() || time.resolution.resolved_seq != source.certified_at.0)
     {
@@ -310,29 +310,4 @@ fn verify_binding(bytes: &[u8], issuance: &IssuanceRecord) -> Result<(), Refusal
     }
     r.finish().map_err(bad)?;
     Ok(())
-}
-
-fn read_observation(r: &mut Reader<'_>) -> Result<fa_time::TimeObservation, fa_model::DecodeError> {
-    Ok(fa_time::TimeObservation {
-        recorded_at: r.u64("tick sequence")?,
-        observed_utc_ns: r.u64("tick observed UTC nanoseconds")?,
-        source: r.u8("tick source")?,
-        monotonic_ok: r.bool("tick monotonic corroboration")?,
-    })
-}
-
-fn read_time_selection(
-    r: &mut Reader<'_>,
-) -> Result<crate::InstantSelection, fa_model::DecodeError> {
-    Ok(crate::InstantSelection {
-        resolution: fa_time::InstantResolution {
-            requested_utc_ns: r.u64("requested UTC nanoseconds")?,
-            frontier: r.u64("TimeEvidence frontier")?,
-            resolved_seq: r.u64("resolved known-at")?,
-            lower: read_observation(r)?,
-            upper: r.opt("upper tick", read_observation)?,
-        },
-        lower_entry: VId(r.u128("lower tick entry")?),
-        upper_entry: r.opt("upper tick entry", |r| Ok(VId(r.u128("upper tick entry")?)))?,
-    })
 }

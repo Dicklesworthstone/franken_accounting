@@ -187,6 +187,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::named("Portable proof fixture")
+    }
+
+    fn named(name: &str) -> Self {
         let dir = temp_dir();
         let book = dir.join("book");
         let units = fa_money::UnitRegistry::embedded().expect("units");
@@ -196,7 +200,7 @@ impl Fixture {
             keys.clone(),
             BookSpec {
                 book_id: BOOK_ID,
-                name: "Portable proof fixture".into(),
+                name: name.into(),
                 base_unit: units.lookup("USD").expect("USD"),
                 calendar: fa_time::FiscalCalendar::monthly("fiscal", 1, 1).expect("calendar"),
                 time_zone_policy: None,
@@ -1698,7 +1702,7 @@ fn an_ads_extract_with_proofs_is_exactly_its_proven_selection_offline() {
 
     // `fa-verify ads <dir>` reads the package by its names: exit 0 on the
     // export as written, 8 when GL_Detail is altered, 2 with no key.
-    let cli = |gl_detail: &str, with_key: bool| {
+    let cli = |gl_detail: &str, trial_balance: &str, with_key: bool, definitions: &[&str]| {
         let mut args = vec![
             "ads".to_string(),
             dir.to_str().unwrap().to_string(),
@@ -1710,16 +1714,21 @@ fn an_ads_extract_with_proofs_is_exactly_its_proven_selection_offline() {
                 text(proof, "checkpoint_public_key").to_string(),
             ]);
         }
+        for definition in definitions {
+            args.extend(["--unit-definition".into(), (*definition).to_owned()]);
+        }
         let read = |path: &str| {
             if path.ends_with("/GL_Detail.txt") {
                 Ok(gl_detail.as_bytes().to_vec())
+            } else if path.ends_with("/Trial_Balance.txt") {
+                Ok(trial_balance.as_bytes().to_vec())
             } else {
                 std::fs::read(path)
             }
         };
         fa_verify::cli::run(&args, &read)
     };
-    let verified = cli(&gl, true);
+    let verified = cli(&gl, &tb, true, &[]);
     assert_eq!(verified.exit, 0, "{}{}", verified.stdout, verified.stderr);
     let report = json::parse(verified.stdout.trim()).expect("one JSON report");
     assert_eq!(text(&report, "verdict"), "verified");
@@ -1736,8 +1745,23 @@ fn an_ads_extract_with_proofs_is_exactly_its_proven_selection_offline() {
         text(get(extract, "detail"), "chart_coverage"),
         "authenticated_declarations"
     );
-    assert_eq!(cli(&without, true).exit, 8);
-    assert_eq!(cli(&gl, false).exit, 2);
+    assert_eq!(cli(&without, &tb, true, &[]).exit, 8);
+    assert_eq!(cli(&gl, &tb, false, &[]).exit, 2);
+
+    let definitions = ["0:USD:2", "1:EUR:2"];
+    let correct = cli(&gl, &tb, true, &definitions);
+    assert_eq!(correct.exit, 0, "{}", correct.stdout);
+    assert!(correct.stdout.contains(r#""denomination_rows":4"#));
+    let relabeled = (gl.replace("|USD|", "|EUR|"), tb.replace("|USD|", "|EUR|"));
+    let shifted = (
+        gl.replace("12.34|USD|2", "1.234|USD|3")
+            .replace("2.00|USD|2", "0.200|USD|3"),
+        tb.replace("14.34|USD|2", "1.434|USD|3"),
+    );
+    for (gl, tb) in [relabeled, shifted] {
+        assert_eq!(cli(&gl, &tb, true, &[]).exit, 0);
+        assert_eq!(cli(&gl, &tb, true, &definitions).exit, 8);
+    }
 }
 
 /// Plan §13.1 (fa-2q91): one account's month, `fa export ads --account 1000
@@ -2093,7 +2117,7 @@ fn a_saft_extract_with_proofs_is_exactly_its_proven_selection_offline() {
     let evidence = f.chart_and_evidence();
     f.post("saft-1", "2026-03-10", "12.34", &evidence);
     f.post("saft-2", "2026-03-20", "2.00", &evidence);
-    f.checkpoint();
+    let checkpoint = f.checkpoint();
     // Recorded after the state: not in the extract.
     f.post("saft-3", "2026-03-25", "5.00", &evidence);
     let dir = f.dir.join("saft");
@@ -2181,7 +2205,7 @@ fn a_saft_extract_with_proofs_is_exactly_its_proven_selection_offline() {
 
     // `fa-verify saft <dir>` reads the package by its names: exit 0 as
     // written, 8 when a transaction is dropped, 2 with no key.
-    let cli = |xml_text: &str, with_key: bool| {
+    let cli = |xml_text: &str, with_key: bool, selection: &[&str]| {
         let mut args = vec![
             "saft".to_string(),
             dir.to_str().unwrap().to_string(),
@@ -2193,6 +2217,7 @@ fn a_saft_extract_with_proofs_is_exactly_its_proven_selection_offline() {
                 text(proof, "checkpoint_public_key").to_string(),
             ]);
         }
+        args.extend(selection.iter().map(|s| (*s).to_owned()));
         let read = |path: &str| {
             if path.ends_with("/SAF-T.xml") {
                 Ok(xml_text.as_bytes().to_vec())
@@ -2202,7 +2227,74 @@ fn a_saft_extract_with_proofs_is_exactly_its_proven_selection_offline() {
         };
         fa_verify::cli::run(&args, &read)
     };
-    let verified = cli(&xml, true);
+    let definitions = [
+        "--unit-definition",
+        "0:USD:2",
+        "--unit-definition",
+        "1:EUR:2",
+    ];
+    let correct = cli(&xml, true, &definitions);
+    assert_eq!(correct.exit, 0, "{}", correct.stdout);
+    assert!(correct.stdout.contains(r#""denomination_rows":4"#));
+    let strict = ["--require-entry-ids"];
+    let identified = cli(&xml, true, &strict);
+    assert_eq!(identified.exit, 0, "{}", identified.stdout);
+    assert!(identified.stdout.contains(r#""authenticated_entry_ids":2"#));
+
+    // Change one printed identity to a different valid 32-hex label.
+    // Every amount, coordinate, checkpoint and signed bundle byte stays put.
+    let (_, first) = xml.split_once("<TransactionID>").unwrap();
+    let (id, _) = first.split_once("</TransactionID>").unwrap();
+    let replacement = (0..=2)
+        .map(|i| format!("<TransactionID>{i:032x}</TransactionID>"))
+        .find(|candidate| !xml.contains(candidate.as_str()))
+        .expect("two transactions cannot use all three labels");
+    let relabeled = xml.replacen(
+        &format!("<TransactionID>{id}</TransactionID>"),
+        &replacement,
+        1,
+    );
+    let ordinary = cli(&relabeled, true, &[]);
+    assert_eq!(ordinary.exit, 0, "{}", ordinary.stdout);
+    assert!(
+        ordinary
+            .stdout
+            .contains(r#""authenticated_entry_ids":null"#)
+    );
+    let rejected = cli(&relabeled, true, &strict);
+    assert_eq!(rejected.exit, 8, "{}", rejected.stdout);
+    assert!(
+        rejected.stdout.contains("is no proven entry"),
+        "{}",
+        rejected.stdout
+    );
+
+    // Change the assertion dates too, so the XML still agrees with itself.
+    let invalid_cutoff = xml.replace("2026-03-31", "2026-03-32");
+    let rejected = cli(&invalid_cutoff, true, &strict);
+    assert_eq!(rejected.exit, 8, "{}", rejected.stdout);
+    assert!(
+        rejected.stdout.contains("invalid effective_through date"),
+        "{}",
+        rejected.stdout
+    );
+    // The two original transactions also comprise this complete signed
+    // prefix at a much later effective cutoff. Compare calendar days
+    // numerically across the four-to-five-digit year boundary.
+    let future_cutoff = xml.replace("2026-03-31", "10000-03-31");
+    let future = cli(&future_cutoff, true, &strict);
+    assert_eq!(future.exit, 0, "{}", future.stdout);
+    assert!(future.stdout.contains(r#""authenticated_entry_ids":2"#));
+    for altered in [
+        xml.replace(">USD<", ">EUR<"),
+        xml.replace(">12.34<", ">1.234<")
+            .replace(">2.00<", ">0.200<")
+            .replace(">14.34<", ">1.434<"),
+    ] {
+        assert_eq!(cli(&altered, true, &[]).exit, 0);
+        assert_eq!(cli(&altered, true, &definitions).exit, 8);
+    }
+    let verified = cli(&xml, true, &[]);
     assert_eq!(verified.exit, 0, "{}{}", verified.stdout, verified.stderr);
     let parsed = json::parse(verified.stdout.trim()).expect("one JSON report");
     let Json::Arr(checks) = get(&parsed, "checks") else {
@@ -2217,8 +2309,34 @@ fn a_saft_extract_with_proofs_is_exactly_its_proven_selection_offline() {
         get(get(extract, "detail"), "oecd_xsd_validated"),
         &Json::Bool(false)
     );
-    assert_eq!(cli(&dropped, true).exit, 8);
-    assert_eq!(cli(&xml, false).exit, 2);
+    assert_eq!(cli(&dropped, true, &[]).exit, 8);
+    assert_eq!(cli(&xml, false, &[]).exit, 2);
+
+    let pin = text(&checkpoint, "checkpoint_oid");
+    let other_pin = "ff".repeat(32);
+    for (file, day, requested, exit, result) in [
+        (&xml, "20543", pin, 0, "pass"),
+        (&xml, "20542", pin, 8, "fail"),
+        (&xml, "20543", other_pin.as_str(), 8, "fail"),
+        (&dropped, "20543", pin, 8, "unrun"),
+    ] {
+        let reply = cli(
+            file,
+            true,
+            &["--through", day, "--expect-checkpoint", requested],
+        );
+        assert_eq!(reply.exit, exit, "{}", reply.stdout);
+        let parsed = json::parse(reply.stdout.trim()).unwrap();
+        let Json::Arr(checks) = get(&parsed, "checks") else {
+            panic!("missing checks")
+        };
+        let recipient = checks
+            .iter()
+            .find(|c| text(c, "check") == "recipient_selection")
+            .unwrap();
+        assert_eq!(text(recipient, "result"), result);
+        assert_eq!(text(recipient, "scope"), "saft_extract");
+    }
 }
 
 /// fa-mv0f: a migrated book's extracts verify offline. Every demo book holds
@@ -2724,6 +2842,67 @@ fn witnesses_cosign_an_extending_history_and_refuse_a_rewritten_one() {
         refused.render()
     );
     assert!(!f.dir.join("x4.cp").exists());
+}
+
+/// The accounting MMR excludes the genesis BookSpec. Both books have genuine
+/// signatures and the same empty accounting statement, yet the substrate chain
+/// binds different genesis bytes. This must fail both on retry and on advance.
+#[test]
+fn witness_requires_the_complete_signed_body_on_the_selected_chain() {
+    let original = Fixture::new();
+    let fork = Fixture::named("Different genesis");
+    let first = original.checkpoint();
+    let other = fork.checkpoint();
+    assert_eq!(text(&first, "public_key"), text(&other, "public_key"));
+    assert_eq!(
+        integer(&first, "through_seq"),
+        integer(&other, "through_seq")
+    );
+    assert_eq!(integer(&first, "leaf_count"), 0);
+    assert_eq!(text(&first, "root"), text(&other, "root"));
+    assert_ne!(
+        text(&first, "checkpoint_oid"),
+        text(&other, "checkpoint_oid")
+    );
+
+    let path = |name: &str| original.dir.join(name).display().to_string();
+    let key = path("witness.key");
+    let previous = path("previous.cp");
+    ok(
+        &original.book,
+        &["checkpoint", "witness-key", "--out", &key],
+    );
+    let witness = |book: &Path, file: &str, extra: &[&str]| {
+        let mut args = vec![
+            "checkpoint",
+            "witness",
+            "--grant",
+            "witness",
+            "--key",
+            key.as_str(),
+            "--out",
+            file,
+        ];
+        args.extend_from_slice(extra);
+        run(book, &args)
+    };
+    assert_eq!(witness(&original.book, &previous, &[]).0, 0);
+    let retained = std::fs::read(&previous).unwrap();
+    let extension = ["--previous", previous.as_str()];
+    let retry = path("retry.cp");
+    assert_eq!(witness(&original.book, &retry, &extension).0, 0);
+    assert_eq!(std::fs::read(&retry).unwrap(), retained);
+    let assert_diverged = |name: &str| {
+        let out = path(name);
+        let (code, refused) = witness(&fork.book, &out, &extension);
+        assert_eq!(code, 8, "{}", refused.render());
+        assert_eq!(text(&refused, "refusal_id"), "FA-REF-124");
+        assert!(!Path::new(&out).exists());
+    };
+    assert_diverged("fork-retry.cp");
+    fork.checkpoint();
+    assert_diverged("fork-advance.cp");
+    assert_eq!(std::fs::read(&previous).unwrap(), retained);
 }
 
 /// FA-INV-14.witnessed, the negative (planted): a witness that signed a

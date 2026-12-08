@@ -11,8 +11,8 @@ use fa_time::DateDay;
 use fgdb_types::VId;
 
 use crate::{
-    BenefitInterval, DecisionCandidate, DecisionCard, DecisionFeature, DecisionReplayError,
-    amounts_preserved, decide_bank_match,
+    BenefitInterval, DecisionCandidate, DecisionCard, DecisionFeature, DecisionKind,
+    DecisionReplayError, amounts_preserved, decide_bank_match,
 };
 
 pub const BANK_LINE_DOC_DOMAIN: &[u8] = b"fa:bank-line-doc:v1";
@@ -328,6 +328,11 @@ impl ReconciliationMatch {
     ) -> Result<Oid, ReconciliationError> {
         self.decision_card.validate_fallback()?;
         self.decision_card.verify_replay(enforced_policy_epoch)?;
+        if self.decision_card.decision_kind != DecisionKind::BankMatchHeuristic {
+            return Err(ReconciliationError::InvalidField(
+                "bank match decision kind",
+            ));
+        }
 
         if self.bank_line_ids.is_empty() {
             return Err(ReconciliationError::InvalidField("bank_line_ids"));
@@ -348,6 +353,9 @@ impl ReconciliationMatch {
             if line.amount.mantissa <= 0 {
                 return Err(ReconciliationError::InvalidField("bank line amount"));
             }
+            if line.oid()? != *id {
+                return Err(ReconciliationError::InvalidField("bank line identity"));
+            }
             if let Some(u) = expected_unit {
                 if line.amount.unit != u {
                     return Err(ReconciliationError::UnitMismatch {
@@ -364,12 +372,12 @@ impl ReconciliationMatch {
         }
 
         let committed_cash_delta = |reference: &EntryRef| {
-            let Some(entry) = book_entries_by_ref
-                .get(reference)
-                .filter(|entry| entry.entry_ref == *reference)
-            else {
+            let Some(entry) = book_entries_by_ref.get(reference) else {
                 return Err(ReconciliationError::InvalidField("unknown book_entry_ref"));
             };
+            if entry.entry_ref != *reference {
+                return Err(ReconciliationError::InvalidField("cash leg identity"));
+            }
             if entry.amount.mantissa <= 0 {
                 return Err(ReconciliationError::InvalidField("book entry amount"));
             }
@@ -396,14 +404,39 @@ impl ReconciliationMatch {
                 .checked_add(committed_cash_delta(reference)?)
                 .ok_or(ReconciliationError::InvalidField("book_net overflow"))?;
         }
+        let single_leg = match self.book_entry_refs.as_slice() {
+            [reference] => book_entries_by_ref.get(reference),
+            _ => None,
+        };
+        if let Some(ordinal) = self.matched_entry_ordinal
+            && single_leg.is_none_or(|leg| leg.entry_ordinal != ordinal)
+        {
+            return Err(ReconciliationError::InvalidField(
+                "matched cash leg ordinal",
+            ));
+        }
+        if let [id] = self.bank_line_ids.as_slice() {
+            if self.decision_card.state.as_slice() != id.0 {
+                return Err(ReconciliationError::InvalidField(
+                    "bank match decision subject",
+                ));
+            }
+            // A grouped match or explicitly posted difference has its own
+            // conservation check. An explicit superseding unmatch releases
+            // the old claim even when the original candidate still exists.
+            if self.book_entry_refs.len() <= 1
+                && self.residual.is_none()
+                && !(single_leg.is_none() && self.supersedes_match_id.is_some())
+            {
+                self.verify_single_selection(&bank_lines_by_id[id], single_leg)?;
+            }
+        }
 
         let residual_delta = if let Some(res) = &self.residual {
             if res.law_id.trim().is_empty() {
                 return Err(ReconciliationError::MissingResidualLaw);
             }
-            if self.book_entry_refs.is_empty()
-                || self.book_entry_refs.contains(&res.residual_entry_ref)
-            {
+            if seen_book_refs.is_empty() || seen_book_refs.contains(&res.residual_entry_ref) {
                 return Err(ReconciliationError::InvalidField("residual cash entry"));
             }
             let actual = committed_cash_delta(&res.residual_entry_ref)?;
@@ -432,6 +465,85 @@ impl ReconciliationMatch {
         }
 
         self.oid()
+    }
+
+    /// Generic card replay verifies the policy's choice. For a pinned card
+    /// that choice is the fallback *action*; its cash leg is the lowest
+    /// recorded reference-compatible ordinal. Bind that decision and its
+    /// analytic features to the identified source leg before clearing it.
+    fn verify_single_selection(
+        &self,
+        line: &BankStatementLine,
+        leg: Option<&BookCandidateEntry>,
+    ) -> Result<(), ReconciliationError> {
+        let card = &self.decision_card;
+        let feature = |ordinal: u64, field: &str| {
+            let name = format!("cand.{ordinal}.{field}");
+            let index = card.features.partition_point(|f| f.name < name);
+            let value = card
+                .features
+                .get(index)
+                .filter(|f| f.name == name && !f.advisory);
+            if card
+                .features
+                .get(index.saturating_add(1))
+                .is_some_and(|f| f.name == name)
+            {
+                return Err(ReconciliationError::InvalidField(
+                    "duplicate bank candidate feature",
+                ));
+            }
+            value
+                .map(|f| f.value)
+                .ok_or(ReconciliationError::InvalidField(
+                    "missing bank candidate feature",
+                ))
+        };
+        let reference = normalize_reference(&line.reference);
+        let expected = if card.used_fallback() {
+            let mut winner = None;
+            for candidate in &card.candidates {
+                let ordinal = u64::try_from(candidate.parameter)
+                    .map_err(|_| ReconciliationError::InvalidField("bank candidate ordinal"))?;
+                if candidate.action != "match_entry_ordinal" {
+                    return Err(ReconciliationError::InvalidField("bank candidate action"));
+                }
+                if reference.is_empty() || feature(ordinal, "ref_exact")? == 1 {
+                    winner = Some(winner.map_or(ordinal, |prior: u64| prior.min(ordinal)));
+                }
+            }
+            winner
+        } else {
+            if card.chosen.action != "match_entry_ordinal" {
+                return Err(ReconciliationError::InvalidField("bank candidate action"));
+            }
+            Some(
+                u64::try_from(card.chosen.parameter)
+                    .map_err(|_| ReconciliationError::InvalidField("bank candidate ordinal"))?,
+            )
+        };
+        if expected != leg.map(|entry| entry.entry_ordinal) {
+            return Err(ReconciliationError::InvalidField(
+                "bank match decision winner",
+            ));
+        }
+        if let Some(leg) = leg {
+            let ordinal = leg.entry_ordinal;
+            let ref_exact =
+                !reference.is_empty() && normalize_reference(&leg.reference) == reference;
+            let party = normalize_counterparty(&line.counterparty);
+            let cp_exact = !party.is_empty() && normalize_counterparty(&leg.counterparty) == party;
+            let days = (i64::from(line.booking_date.0) - i64::from(leg.effective_date.0)).abs();
+            if feature(ordinal, "ref_exact")? != i128::from(ref_exact)
+                || feature(ordinal, "cp_exact")? != i128::from(cp_exact)
+                || feature(ordinal, "date_delta_days")? != i128::from(days)
+            {
+                return Err(ReconciliationError::InvalidField(
+                    "bank match source features",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, ReconciliationError> {
@@ -1023,14 +1135,21 @@ mod tests {
             (book_200.entry_ref, book_200.clone()),
         ]);
 
-        let base = match_bank_lines(&[bank_100], &[], &config, VId(71))
+        let base = match_bank_lines(core::slice::from_ref(&bank_100), &[], &config, VId(71))
             .unwrap()
             .pop()
             .unwrap();
 
-        // Positive control: distinct 1-to-1 match validates cleanly.
-        let mut valid = base.clone();
-        valid.book_entry_refs = vec![book_100.entry_ref];
+        // Positive control: distinct, source-bound 1-to-1 match validates cleanly.
+        let valid = match_bank_lines(
+            core::slice::from_ref(&bank_100),
+            core::slice::from_ref(&book_100),
+            &config,
+            VId(71),
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
         assert_eq!(
             valid.validate(config.enforced_policy_epoch, &bank, &book),
             valid.oid()

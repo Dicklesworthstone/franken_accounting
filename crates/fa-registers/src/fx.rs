@@ -744,6 +744,39 @@ pub fn fold_periods_functional_excluding_classes_counted<V: asupersync::fs::Vfs 
     excluded_classes: &[EntryClass],
     work: &mut FunctionalFoldWork,
 ) -> Result<Vec<FunctionalFold>, RegisterError> {
+    fold_periods_functional_filtered(db, book, periods, known_at, excluded_classes, None, work)
+}
+
+/// Dimension-selected functional activity over several periods, from one
+/// authenticated entry selection. Each result is identical to the existing
+/// single-period tagged fold, including its dimension-bound source digest.
+pub fn fold_periods_functional_tagged<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    periods: &[&str],
+    known_at: Option<CommitSeq>,
+    filter: &DimensionFilter,
+) -> Result<Vec<FunctionalFold>, RegisterError> {
+    fold_periods_functional_filtered(
+        db,
+        book,
+        periods,
+        known_at,
+        &[],
+        Some(filter),
+        &mut FunctionalFoldWork::default(),
+    )
+}
+
+fn fold_periods_functional_filtered<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    periods: &[&str],
+    known_at: Option<CommitSeq>,
+    excluded_classes: &[EntryClass],
+    filter: Option<&DimensionFilter>,
+    work: &mut FunctionalFoldWork,
+) -> Result<Vec<FunctionalFold>, RegisterError> {
     if periods.is_empty() {
         return Ok(Vec::new());
     }
@@ -788,6 +821,11 @@ pub fn fold_periods_functional_excluding_classes_counted<V: asupersync::fs::Vfs 
             let Some(fold) = folds.get_mut(period) else {
                 continue;
             };
+            if filter
+                .is_some_and(|filter| !entry.proposal.legs.iter().any(|leg| filter.admits(leg)))
+            {
+                continue;
+            }
             if !accounting_class_included(db, book, seq, (*vid, entry), &by_id, excluded_classes)? {
                 continue;
             }
@@ -804,7 +842,7 @@ pub fn fold_periods_functional_excluding_classes_counted<V: asupersync::fs::Vfs 
                         entry,
                         period,
                         (*created_at, seq),
-                        None,
+                        filter,
                     )?;
                     let hold_digest = fold_functional_entry_contributions(
                         [0u8; 32],
@@ -812,7 +850,7 @@ pub fn fold_periods_functional_excluding_classes_counted<V: asupersync::fs::Vfs 
                         *created_at,
                         *vid,
                         entry,
-                        None,
+                        filter,
                     )?;
                     fold.pending_holds.insert((*created_at, *vid), hold_digest);
                 }
@@ -824,7 +862,7 @@ pub fn fold_periods_functional_excluding_classes_counted<V: asupersync::fs::Vfs 
                     entry,
                     period,
                     (*created_at, seq),
-                    None,
+                    filter,
                 )?;
                 fold.posted_legs_digest = fold_functional_entry_contributions(
                     fold.posted_legs_digest,
@@ -832,14 +870,18 @@ pub fn fold_periods_functional_excluding_classes_counted<V: asupersync::fs::Vfs 
                     *created_at,
                     *vid,
                     entry,
-                    None,
+                    filter,
                 )?;
                 fold.entries = fold.entries.checked_add(1).ok_or(RegisterError::Overflow)?;
             }
             if entry.proposal.class != EntryClass::PENDING || !resolved.contains_key(vid) {
-                work.legs_folded = work
-                    .legs_folded
-                    .saturating_add(entry.proposal.legs.len() as u64);
+                let legs = entry
+                    .proposal
+                    .legs
+                    .iter()
+                    .filter(|leg| filter.is_none_or(|filter| filter.admits(leg)))
+                    .count();
+                work.legs_folded = work.legs_folded.saturating_add(legs as u64);
             }
         }
         folds
@@ -882,7 +924,7 @@ pub fn fold_periods_functional_excluding_classes_counted<V: asupersync::fs::Vfs 
                         pending,
                         watermark: fold.watermark,
                         entries: fold.entries,
-                        fold_digest,
+                        fold_digest: dimension_digest(fold_digest, filter)?,
                     },
                 ))
             })
@@ -901,7 +943,15 @@ pub fn fold_periods_functional_excluding_classes_counted<V: asupersync::fs::Vfs 
             .iter()
             .map(|period| {
                 work.literal_fallbacks = work.literal_fallbacks.saturating_add(1);
-                literal_period_functional(db, book, period, Some(seq), excluded_classes, None, work)
+                literal_period_functional(
+                    db,
+                    book,
+                    period,
+                    Some(seq),
+                    excluded_classes,
+                    filter,
+                    work,
+                )
             })
             .collect(),
     }
@@ -1433,9 +1483,8 @@ pub fn translate_current_rate(
             "functional_unit and reporting_unit must be distinct currencies",
         ));
     }
-    if lines.is_empty() {
-        return Err(fx_refusal("translation input lines must not be empty"));
-    }
+    // An inactive member has an empty population. Its rate evidence and
+    // opening carry still undergo the same validation and balance checks.
     if closing_rate_doc.base_unit != reporting_unit
         || closing_rate_doc.quote_unit != functional_unit
         || closing_rate_doc.purpose != FxRatePurpose::PeriodClose
@@ -2752,6 +2801,26 @@ mod tests {
         assert_eq!(refusal.exit, exit::REFUSAL);
         assert!(refusal.cite.contains("FA-INV-06"));
         assert!(refusal.message.contains(accumulator), "{refusal}");
+    }
+
+    #[test]
+    fn inactive_translation_preserves_rate_and_opening_balance_validation() {
+        let mut fixture = FxFixture::new(1);
+        let inactive = fixture.translate(&[], 0).unwrap();
+        assert!(inactive.lines.is_empty());
+        assert_eq!(inactive.total_assets_reporting, 0);
+        assert_eq!(inactive.total_liabilities_reporting, 0);
+        assert_eq!(inactive.translated_net_income_reporting, 0);
+        assert_eq!(inactive.ending_retained_earnings_reporting, 0);
+        assert_eq!(inactive.cta_schedule.ending_cumulative_cta_credit, 0);
+        assert_ne!(inactive.certificate_digest, [0; 32]);
+        assert_eq!(
+            fixture.translate(&[], 1).unwrap_err().code,
+            code::UNBALANCED
+        );
+
+        fixture.close.as_of = DateDay::from_ymd(2026, 1, 30).unwrap();
+        assert_eq!(fixture.translate(&[], 0).unwrap_err().code, code::STRUCTURE);
     }
 
     #[test]

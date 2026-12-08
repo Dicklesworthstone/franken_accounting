@@ -68,7 +68,7 @@ use crate::checkpoint::{
     CheckpointBody, SignError, TransparencyCheckpoint, checkpoint_oid, checkpoint_vid,
 };
 use crate::journal::{Journal, JournalReadWork, Leaf, LeafKinds, Record, protected_record_row};
-use crate::scope::{ScopeIndex, ScopeRequest};
+use crate::scope::{ScopeRequest, checkpoint_scope_root};
 use crate::sign::CheckpointSigner;
 use crate::tree::Digest;
 use crate::{Statement, code};
@@ -326,14 +326,24 @@ pub struct StoredCheckpoint {
 }
 
 /// The substrate's chain commitment at `at`: the Chronicle marker-chain
-/// hash a certified read at that sequence names (`snapshot_identity`). The
-/// read itself is a fixed count; only its certificate is used.
+/// hash a certified read at that sequence names (`snapshot_identity`).
+/// Chronicle assigns that chain hash as the committed marker's object ID.
+/// Read the exact retained marker without running a graph aggregate. Origin
+/// and unloaded/retired windows still use the native certified snapshot.
 fn chain_commitment<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     ctx: &PurposeContexts,
     book: &BookContext,
     at: CommitSeq,
 ) -> Result<Digest, KernelError> {
+    ctx.query()
+        .checkpoint()
+        .map_err(WriteTxnError::Interrupted)?;
+    match fa_journal::rows::marker_at(db, at) {
+        Ok(Some(marker)) => return Ok(marker.marker_oid.0),
+        Ok(None) | Err(KernelError::Read(fgdb::ReadError::DeltaCursorRetired { .. })) => {}
+        Err(error) => return Err(error),
+    }
     const READ: &str = "MATCH (n:Entry) FOR SYSTEM_TIME AS OF SEQ $at RETURN COUNT(*) AS c";
     let refused = |what: String| {
         KernelError::Corrupt(format!("the chain-commitment read at {}: {what}", at.0))
@@ -349,35 +359,80 @@ fn chain_commitment<V: asupersync::fs::Vfs + Clone>(
     }
 }
 
-/// A prefix already authenticated under the checkpoint's marker, with its
-/// latest validated TimeEvidence. The default starts at the first leaf.
-#[derive(Clone, Copy, Debug, Default)]
-struct TimeEvidencePrefix {
-    leaf_count: usize,
-    latest: Option<Oid>,
+/// Derived facts about the verified leaves of the last publication. Reuse
+/// requires the same marker and an audited suffix, just like the carried tree.
+/// The signed `TimeEvidence` reference is the complete Entry envelope's content
+/// digest, not its mutable root mirror or a caller-supplied clock reading; an
+/// uncorroborated observation stays uncorroborated and must not be replaced by
+/// an older, more favorable observation.
+#[derive(Clone, Copy, Debug)]
+struct PrefixSummary {
+    leaves: usize,
+    kinds: LeafKinds,
+    scope_root: Digest,
+    latest_time: Option<Oid>,
 }
 
-/// The latest TimeEvidence actually contained in this retained prefix. The
-/// signed reference is the complete Entry envelope's content digest, not its
-/// mutable root mirror or a caller-supplied clock reading. An uncorroborated
-/// observation remains uncorroborated in that authenticated payload; it must
-/// not be silently replaced by an older, more favorable observation. Every
-/// time candidate must be valid: a newer tick cannot hide a malformed earlier
-/// one, and a TimeTick payload under another class must never be skipped.
-fn prefix_time_evidence(
-    journal: &Journal,
-    prefix: TimeEvidencePrefix,
-) -> Result<Option<Oid>, KernelError> {
-    let mut latest = prefix.latest;
-    for leaf in journal.leaves[prefix.leaf_count..]
-        .iter()
-        .filter(|leaf| leaf.envelope.is_entry())
-    {
-        if let Some(oid) = leaf_time_evidence(journal, leaf)? {
-            latest = Some(oid);
+impl PrefixSummary {
+    fn derive(
+        journal: &Journal,
+        previous: Option<Self>,
+        bind_time: bool,
+        work: &mut AccumulatorReadWork,
+    ) -> Result<Self, KernelError> {
+        let suffix = &journal.leaves[previous.map_or(0, |p| p.leaves)..];
+        let mut kinds = previous.map_or_else(LeafKinds::default, |p| p.kinds);
+        let mut latest_time = previous.and_then(|p| p.latest_time);
+        let mut new_scope_tuples = false;
+        for leaf in suffix {
+            kinds.observe(&leaf.envelope);
+            new_scope_tuples |=
+                leaf.envelope.effective_day.is_some() && !leaf.envelope.account_vids.is_empty();
+            // Inspect every new entry: a TimeTick under the wrong class must
+            // not be skipped, and a later valid tick cannot mask a bad one.
+            if bind_time && leaf.envelope.is_entry() {
+                work.publication_time_entries = work.publication_time_entries.saturating_add(1);
+                if let Some(oid) = leaf_time_evidence(journal, leaf)? {
+                    latest_time = Some(oid);
+                }
+            }
         }
+        let scope_root = match previous {
+            Some(p) if !new_scope_tuples => p.scope_root,
+            _ => {
+                work.publication_scope_rebuilds += 1;
+                checkpoint_scope_root(journal.book_id, journal.branch_id, &journal.leaves)
+            }
+        };
+        Ok(Self {
+            leaves: journal.leaves.len(),
+            kinds,
+            scope_root,
+            latest_time,
+        })
     }
-    Ok(latest)
+
+    fn checkpoint<V: asupersync::fs::Vfs + Clone>(
+        &self,
+        db: &Database<V>,
+        ctx: &PurposeContexts,
+        book: &BookContext,
+        journal: &Journal,
+        state_oid: &Oid,
+        signer: &dyn CheckpointSigner,
+    ) -> Result<TransparencyCheckpoint, KernelError> {
+        sign_checkpoint(
+            CheckpointBody {
+                statement: journal.statement(),
+                state_oid: *state_oid,
+                scope_index_root: self.scope_root,
+                substrate_chain_commitment: chain_commitment(db, ctx, book, journal.through_seq)?,
+                witness_policy_oid: None,
+                time_evidence_oid: self.latest_time,
+            },
+            signer,
+        )
+    }
 }
 
 fn leaf_time_evidence(journal: &Journal, leaf: &Leaf) -> Result<Option<Oid>, KernelError> {
@@ -438,21 +493,16 @@ fn expected_checkpoint<V: asupersync::fs::Vfs + Clone>(
     book: &BookContext,
     journal: &Journal,
     state_oid: &Oid,
-    time_evidence_prefix: Option<TimeEvidencePrefix>,
+    bind_time_evidence: bool,
     signer: &dyn CheckpointSigner,
 ) -> Result<TransparencyCheckpoint, KernelError> {
-    let body = CheckpointBody {
-        statement: journal.statement(),
-        state_oid: *state_oid,
-        scope_index_root: ScopeIndex::of(journal).root(),
-        substrate_chain_commitment: chain_commitment(db, ctx, book, journal.through_seq)?,
-        witness_policy_oid: None,
-        time_evidence_oid: match time_evidence_prefix {
-            Some(prefix) => prefix_time_evidence(journal, prefix)?,
-            None => None,
-        },
-    };
-    sign_checkpoint(body, signer)
+    PrefixSummary::derive(
+        journal,
+        None,
+        bind_time_evidence,
+        &mut AccumulatorReadWork::default(),
+    )?
+    .checkpoint(db, ctx, book, journal, state_oid, signer)
 }
 
 fn sign_checkpoint(
@@ -508,6 +558,19 @@ fn load_checkpoint<V: asupersync::fs::Vfs + Clone>(
         })),
         Err(e) => Ok(Err(format!("checkpoint {:032x}: {e}", vid.0))),
     }
+}
+
+/// Compare the full checkpoint body at the original publication to a witness's
+/// retained body. The caller verifies the chain and selects the ancestor first.
+pub fn matches_published_body<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    state: &StoredState,
+    body: &CheckpointBody,
+) -> Result<bool, KernelError> {
+    Ok(matches!(
+        load_checkpoint(db, &state.oid, state.recorded_at)?,
+        Ok(published) if published.checkpoint.body == *body
+    ))
 }
 
 /// A checkpoint is published beside its state once. In particular, accepting
@@ -591,12 +654,7 @@ fn checkpoint_for_journal<V: asupersync::fs::Vfs + Clone>(
         book,
         journal,
         &state.oid,
-        stored
-            .checkpoint
-            .body
-            .time_evidence_oid
-            .is_some()
-            .then(TimeEvidencePrefix::default),
+        stored.checkpoint.body.time_evidence_oid.is_some(),
         signer,
     )?;
     if stored.checkpoint != expected {
@@ -650,7 +708,8 @@ fn walk<V: asupersync::fs::Vfs + Clone>(
             other => Err(other),
         }
     }
-    let mut out: Vec<StoredState> = Vec::new();
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
     let root = fa_journal::op_witness::vertex_at(db, book_root(), at)?
         .ok_or_else(|| KernelError::Corrupt("the book root vertex is missing".into()))?;
     let mut next = match head_of(&root) {
@@ -658,7 +717,7 @@ fn walk<V: asupersync::fs::Vfs + Clone>(
         Err(e) => return Ok((out, Some(content(e)?))),
     };
     while let Some(oid) = next {
-        if out.iter().any(|o| o.oid == oid) {
+        if !seen.insert(oid) {
             return Ok((out, Some("the accumulator chain has a cycle".into())));
         }
         match load(db, &oid, at) {
@@ -739,13 +798,7 @@ struct CarriedState {
     signer_public_key: [u8; 32],
     journal: Journal,
     protected: BTreeSet<VId>,
-    time_evidence_oid: Option<Oid>,
-}
-
-struct JournalPrefix {
-    journal: Journal,
-    protected: BTreeSet<VId>,
-    time_evidence: TimeEvidencePrefix,
+    summary: PrefixSummary,
 }
 
 /// Recompute the accumulator over the whole journal at the head and journal
@@ -814,12 +867,12 @@ fn extend_carried_journal<V: asupersync::fs::Vfs + Clone>(
     book: &BookContext,
     signer: &dyn CheckpointSigner,
     stored_prev: &StoredState,
-    carried: &CarriedState,
+    mut carried: CarriedState,
     through: CommitSeq,
     boundary: CommitSeq,
     access_boundary: CommitSeq,
     work: &mut AccumulatorReadWork,
-) -> Result<Option<JournalPrefix>, KernelError> {
+) -> Result<Option<CarriedState>, KernelError> {
     let prev = &stored_prev.state;
     if carried.book_id != book.book_id
         || carried.state_oid != stored_prev.oid
@@ -869,11 +922,14 @@ fn extend_carried_journal<V: asupersync::fs::Vfs + Clone>(
                         if valid_time.is_some() || carried.protected.contains(vid) {
                             return Ok(None);
                         }
-                        if (labels.contains(&label::ACCUMULATOR_STATE)
+                        // Another publication after the memo's marker needs a
+                        // fresh head check, even if the pointer was restored.
+                        if labels.contains(&label::ACCUMULATOR_STATE)
                             || labels.contains(&label::TRANSPARENCY_CHECKPOINT)
-                            || labels.contains(&label::ENTRY_FRAGMENT))
-                            && !new_protected.insert(*vid)
                         {
+                            return Ok(None);
+                        }
+                        if labels.contains(&label::ENTRY_FRAGMENT) && !new_protected.insert(*vid) {
                             return Ok(None);
                         }
                         if crate::journal::has_record_labels(labels) {
@@ -956,7 +1012,7 @@ fn extend_carried_journal<V: asupersync::fs::Vfs + Clone>(
     if cursor != through {
         return Ok(None);
     }
-    let mut journal = carried.journal.clone();
+    let journal = &mut carried.journal;
     if journal.extend_with_records(through, new_records).is_err() {
         return Ok(None);
     }
@@ -965,18 +1021,8 @@ fn extend_carried_journal<V: asupersync::fs::Vfs + Clone>(
     {
         return Ok(None);
     }
-    let mut protected = carried.protected.clone();
-    protected.extend(new_protected);
-    Ok(Some(JournalPrefix {
-        journal,
-        protected,
-        // Only the suffix still needs validation. The marker and delta
-        // checks above proved that the previously validated leaves persist.
-        time_evidence: TimeEvidencePrefix {
-            leaf_count: carried.journal.leaves.len(),
-            latest: carried.time_evidence_oid,
-        },
-    }))
+    carried.protected.extend(new_protected);
+    Ok(Some(carried))
 }
 
 async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
@@ -1039,9 +1085,10 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
     };
     let boundary = chained_boundary(prev.as_ref().map(|p| &p.state));
     let access_boundary = chained_access_boundary(prev.as_ref().map(|p| &p.state));
-    let carried_hit = if let (Some(stored_prev), Some(memo_ref)) = (prev.as_ref(), memo.as_deref())
-        && let Some(carried) = memo_ref.state.as_ref()
-    {
+    // Consume the disposable memo. On any failure the next call rebuilds; a
+    // partially extended journal is never installed or exposed to readers.
+    let previous_memo = memo.as_deref_mut().and_then(|m| m.state.take());
+    let carried_hit = if let (Some(stored_prev), Some(carried)) = (prev.as_ref(), previous_memo) {
         match extend_carried_journal(
             db,
             ctx,
@@ -1065,17 +1112,10 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
         None
     };
 
-    let JournalPrefix {
-        journal,
-        protected,
-        time_evidence,
-    } = if let Some(prefix) = carried_hit {
+    let (journal, protected, previous_summary) = if let Some(carried) = carried_hit {
         work.shared_prefixes = work.shared_prefixes.saturating_add(1);
-        prefix
+        (carried.journal, carried.protected, Some(carried.summary))
     } else {
-        if let Some(m) = memo.as_deref_mut() {
-            m.state = None;
-        }
         let mut jwork = JournalReadWork {
             full_reads: 1,
             ..JournalReadWork::default()
@@ -1088,6 +1128,27 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
                 return Err(error.into());
             }
         };
+        // The root pointer is a projection. A well-formed pointer to an
+        // earlier publication (or a cleared pointer) cannot authorize a fork
+        // past a state or checkpoint already present in this snapshot.
+        if let Some(later) = rows.iter().find(|row| {
+            (row.labels.contains(&label::ACCUMULATOR_STATE)
+                || row.labels.contains(&label::TRANSPARENCY_CHECKPOINT))
+                && prev
+                    .as_ref()
+                    .is_none_or(|head| row.created_at > head.recorded_at)
+        }) {
+            jwork.vertices_read = rows.len();
+            work.accumulate(jwork);
+            txn.abort();
+            return Ok((
+                Err(drift(format!(
+                    "accumulator_head omits the notary publication at sequence {}",
+                    later.created_at.0
+                ))),
+                work,
+            ));
+        }
         let protected: BTreeSet<_> = rows
             .iter()
             .filter(|row| {
@@ -1198,12 +1259,7 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
                             book,
                             &prev_journal,
                             &stored_prev.oid,
-                            stored_cp
-                                .checkpoint
-                                .body
-                                .time_evidence_oid
-                                .is_some()
-                                .then(TimeEvidencePrefix::default),
+                            stored_cp.checkpoint.body.time_evidence_oid.is_some(),
                             signer,
                         )?;
                         (stored_cp.checkpoint != expected).then(|| {
@@ -1233,11 +1289,7 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
                 }
             }
         }
-        JournalPrefix {
-            journal,
-            protected,
-            time_evidence: TimeEvidencePrefix::default(),
-        }
+        (journal, protected, None)
     };
     let prev_oid = prev.map(|p| p.oid);
 
@@ -1281,7 +1333,8 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
     }
 
     // The signed checkpoint beside the state, in the same transaction.
-    let cp = expected_checkpoint(db, ctx, book, &journal, &oid, Some(time_evidence), signer)?;
+    let summary = PrefixSummary::derive(&journal, previous_summary, true, &mut work)?;
+    let cp = summary.checkpoint(db, ctx, book, &journal, &oid, signer)?;
     let cp_bytes = cp.canonical_bytes().map_err(fa_model::EntryError::Encode)?;
     let cp_oid = checkpoint_oid(&cp_bytes);
     let cvid = checkpoint_vid(&oid);
@@ -1310,7 +1363,6 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
     txn.write_ordered(db, vec![batch, checkpoints])?;
     match txn.commit(db, &ctx.commit()).await {
         Ok(seq) => {
-            let leaf_kinds = journal.leaf_kinds();
             if let Some(memo) = memo {
                 // This commit already succeeded. Without a retained marker for
                 // its immediate successor to the verified prefix, leave the next
@@ -1330,7 +1382,7 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
                                 signer_public_key: signer.public_key(),
                                 journal,
                                 protected,
-                                time_evidence_oid: cp.body.time_evidence_oid,
+                                summary,
                             }
                         })
                 } else {
@@ -1352,7 +1404,7 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
                         checkpoint: cp,
                         bytes: cp_bytes,
                     },
-                    leaf_kinds,
+                    leaf_kinds: summary.kinds,
                 }),
                 work,
             ))
@@ -1442,12 +1494,11 @@ fn shared_predecessor_check<V: asupersync::fs::Vfs + Clone>(
     let body = CheckpointBody {
         statement: expected.statement(),
         state_oid: stored_prev.oid,
-        scope_index_root: ScopeIndex::of_leaves(
+        scope_index_root: checkpoint_scope_root(
             journal.book_id,
             journal.branch_id,
             &journal.leaves[..count],
-        )
-        .root(),
+        ),
         substrate_chain_commitment: chain_commitment(db, ctx, book, prev.through_seq)?,
         witness_policy_oid: None,
         time_evidence_oid: stored_cp.checkpoint.body.time_evidence_oid.and(latest_time),
@@ -1499,6 +1550,10 @@ pub struct AccumulatorReadWork {
     pub journal_records_decoded: usize,
     pub immutability_point_reads: usize,
     pub delta_rows_examined: usize,
+    /// Entry payloads authenticated for TimeEvidence in the new signed body.
+    pub publication_time_entries: usize,
+    /// Full scope-index constructions for the new signed body.
+    pub publication_scope_rebuilds: usize,
     /// States successfully recomputed over borrowed slices of one journal.
     pub shared_prefixes: usize,
     /// States processed by the original per-prefix verifier.
@@ -1885,12 +1940,11 @@ fn shared_state_checks<V: asupersync::fs::Vfs + Clone>(
         let body = CheckpointBody {
             statement: expected.statement(),
             state_oid: stored.oid,
-            scope_index_root: ScopeIndex::of_leaves(
+            scope_index_root: checkpoint_scope_root(
                 journal.book_id,
                 journal.branch_id,
                 &journal.leaves[..count],
-            )
-            .root(),
+            ),
             substrate_chain_commitment: chain_commitment(db, ctx, book, state.through_seq)?,
             witness_policy_oid: None,
             time_evidence_oid: stored_cp.checkpoint.body.time_evidence_oid.and(latest_time),
@@ -1970,12 +2024,7 @@ fn literal_state_checks<V: asupersync::fs::Vfs + Clone>(
                                         book,
                                         &journal,
                                         &s.oid,
-                                        stored_cp
-                                            .checkpoint
-                                            .body
-                                            .time_evidence_oid
-                                            .is_some()
-                                            .then(TimeEvidencePrefix::default),
+                                        stored_cp.checkpoint.body.time_evidence_oid.is_some(),
                                         signer,
                                     )?;
                                     (stored_cp.checkpoint != expected).then(|| {

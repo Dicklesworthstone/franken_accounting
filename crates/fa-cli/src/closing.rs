@@ -70,9 +70,14 @@ const SWITCHES: &[&str] = &[
     "--review-only",
     "--case-review",
     "--certify",
+    "--functional",
     "--allocate-open-items",
     "--include-recurring",
 ];
+
+pub(crate) fn inline_task_input(value: &str) -> bool {
+    value.trim_start().starts_with(['[', '{'])
+}
 
 fn close_subcommand(args: &Args) -> Result<&str, Fail> {
     let [_, subcommand] = args.positional.as_slice() else {

@@ -220,6 +220,7 @@ fn dimension_bundle_with_registries(
         | Selection::CustomStatement(_)
         | Selection::RegulatorySchedule(_)
         | Selection::Consolidation(_)
+        | Selection::DeclaredConsolidation(_)
         | Selection::OpenItems(_)
         | Selection::ExplainBalance { .. } => {
             panic!("dimension selection must be a trial balance")
@@ -759,6 +760,8 @@ fn registered_dimension_tags_require_their_authenticated_kind_and_value() {
         (2, value_vid(&BOOK, "department", "child")),
         (3, value_vid(&BOOK, "cost_center", "child")),
         (2, value_vid(&BOOK, "cost_center", "unknown")),
+        (13, value_vid(&BOOK, "cell", "child")),
+        (14, value_vid(&BOOK, "site", "child")),
         (99, value_vid(&BOOK, "cost_center", "child")),
     ] {
         let mut records = dimensions();

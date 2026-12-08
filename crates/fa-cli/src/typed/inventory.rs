@@ -366,17 +366,7 @@ fn retained_disposal(
         .map_err(|error| Fail::Internal(format!("retained invoice disposal: {error}")))
 }
 
-/// Compose a native-cost sales invoice. The caller has built its ordinary
-/// invoice through the existing parser; publication and current generated
-/// effect admission remain with the existing batch/plan/draft entry points.
-pub(super) fn prepare(
-    book: &mut Book,
-    capability: &Capability,
-    draft: Option<&str>,
-    invoice: &PostIntent,
-    relief: &[LineRelief],
-) -> Result<PostBatch, Fail> {
-    book.admit_current(capability)??;
+fn check_invoice(book: &Book, capability: &Capability, invoice: &PostIntent) -> Result<(), Fail> {
     let original = invoice.proposal();
     if original.book_id != book.context().book_id
         || original.principal_ref != capability.holder()
@@ -393,6 +383,22 @@ pub(super) fn prepare(
             EXAMPLE,
         ));
     }
+    Ok(())
+}
+
+/// Compose a native-cost sales invoice. The caller has built its ordinary
+/// invoice through the existing parser; publication and current generated
+/// effect admission remain with the existing batch/plan/draft entry points.
+pub(super) fn prepare(
+    book: &mut Book,
+    capability: &Capability,
+    draft: Option<&str>,
+    invoice: &PostIntent,
+    relief: &[LineRelief],
+) -> Result<PostBatch, Fail> {
+    book.admit_current(capability)??;
+    check_invoice(book, capability, invoice)?;
+    let original = invoice.proposal();
     let retained = match draft {
         Some(name) => book.draft_entries(capability, name)??,
         None => Vec::new(),
@@ -471,6 +477,139 @@ pub(super) fn prepare(
     }
     PostBatch::new(derived_key(original, None), members)
         .map_err(|error| usage(format!("inventory invoice batch: {error}"), EXAMPLE))
+}
+
+/// Stock and service invoices share one scenario identity. Older service
+/// invoices retained the caller's raw key; keep selecting that key when it
+/// already exists so retries and stock/service changes cannot create a second
+/// sale. New invoices use the scenario namespace regardless of line shape.
+pub(crate) fn scope_scenario_invoice(
+    book: &Book,
+    capability: &Capability,
+    name: &str,
+    invoice: &PostIntent,
+) -> Result<PostIntent, Fail> {
+    book.admit_scenario_candidates(name, std::slice::from_ref(invoice), capability)??;
+    let mut proposal = invoice.proposal().clone();
+    let key = scope_scenario_invoice_key(book, capability, name, &proposal.idempotency_key)?;
+    if key == proposal.idempotency_key {
+        return Ok(invoice.clone());
+    }
+    proposal.idempotency_key = key;
+    if let EntryOrigin::Intent { intent_oid, .. } = &mut proposal.origin {
+        *intent_oid = Oid(fa_model::domain_digest(
+            b"fa:intent:v1",
+            &[
+                &proposal.book_id.0,
+                &proposal.principal_ref.0.to_le_bytes(),
+                &proposal.idempotency_key,
+            ],
+        ));
+    }
+    PostIntent::new(proposal, invoice.approvals().to_vec())
+        .map_err(|error| usage(format!("scenario invoice: {error}"), EXAMPLE))
+}
+
+/// Select the same stable identity before source-derived valuation. This lets
+/// a retry prepare at the invoice's original position, before its applications.
+pub(crate) fn scope_scenario_invoice_key(
+    book: &Book,
+    capability: &Capability,
+    name: &str,
+    key: &[u8],
+) -> Result<Vec<u8>, Fail> {
+    book.admit_scenario_plan(capability)??;
+    let view = book.scenario(capability, name)??.ok_or_else(|| {
+        fa_journal::Refusal::new(
+            fa_journal::refusal::code::SCENARIO_UNKNOWN,
+            fa_journal::exit::REFUSAL,
+            format!("this book has no scenario named `{name}`"),
+            "plan §15.2 (counterfactual invoices)",
+            "select an existing owned scenario with --scenario <name>",
+        )
+    })?;
+    if view.body.owner != capability.holder() {
+        return Err(fa_journal::Refusal::new(
+            fa_journal::refusal::code::CAPABILITY,
+            fa_journal::exit::SAFETY,
+            "only the scenario's owner may prepare its invoices",
+            "plan §15.2 (a scenario is its owner's counterfactual intent log)",
+            "fork your own scenario with fa scenario fork <name>",
+        )
+        .into());
+    }
+    if view
+        .intents
+        .iter()
+        .any(|planned| planned.intent.proposal().idempotency_key == key)
+    {
+        return Ok(key.to_vec());
+    }
+    // A hypothetical invoice never collides with the real invoice or the
+    // same external number in a different scenario. Native disposal keys
+    // are subsequently confined by their existing scenario namespace.
+    Ok(hex(&fa_model::domain_digest(
+        b"fa:scenario-invoice-key:v1",
+        &[&view.vid.0.to_le_bytes(), key],
+    ))
+    .into_bytes())
+}
+
+/// Compose the complete counterfactual sale in an isolated scenario history.
+/// The caller has already bound the invoice to its stable scenario identity.
+/// Each relief is derived after the invoice and the earlier members have
+/// rehearsed. Preparation records nothing; the facade appends the complete
+/// ordered batch only after every member has passed its native posting laws.
+pub(super) fn prepare_in_scenario(
+    book: &mut Book,
+    capability: &Capability,
+    name: &str,
+    invoice: &PostIntent,
+    relief: &[LineRelief],
+) -> Result<PostBatch, Fail> {
+    book.admit_current(capability)??;
+    book.admit_scenario_plan(capability)??;
+    check_invoice(book, capability, invoice)?;
+    fa_policy::admit_read(capability, capability.holder(), book.context().book_id)
+        .and_then(|()| fa_policy::require(capability, Op::Post, "preparing inventory invoices"))
+        .and_then(|()| fa_policy::reach(capability, &Reach::whole_book(true), None))
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    book.read_scope(capability.holder(), capability)??
+        .admit_whole_book(None)??;
+    let proposal = invoice.proposal();
+    let groups = group_lines(book, proposal, relief)?;
+    let key = derived_key(proposal, None);
+    let mut members = vec![invoice.clone()];
+    for group in groups {
+        let prepared = book.prepare_lot_disposal_targets_in_scenario_after(
+            capability,
+            name,
+            &group.request,
+            &group.targets,
+            template(proposal, group.request.account),
+            &members,
+        )??;
+        if prepared.basis().law != group.law {
+            return Err(usage(
+                format!(
+                    "invoice lot_law={} differs from the scenario's retained account policy {}",
+                    group.law.name(),
+                    prepared.basis().law.name()
+                ),
+                "select the account's retained lot law at this scenario's fork",
+            ));
+        }
+        members.push(
+            PostIntent::new(prepared.into_proposal(), Vec::new())
+                .map_err(|error| usage(format!("scenario invoice lot relief: {error}"), EXAMPLE))?,
+        );
+    }
+    PostBatch::new(key, members).map_err(|error| {
+        usage(
+            format!("scenario inventory invoice batch: {error}"),
+            EXAMPLE,
+        )
+    })
 }
 
 #[cfg(test)]

@@ -26,14 +26,15 @@ use fa_registers::TrialBalance;
 use fgdb_types::{CommitSeq, VId};
 
 use crate::{
-    Book, CertificateStatus, DraftDiff, DraftDiffCertificate, DraftDiffRow, Outcome,
-    RehearsalCertificateStatus, ReportArtifactFamily, ReportCertificate, ReportOutput,
-    ReportSelection, Statement, StatementSelection, TrialBalanceSelection,
+    Book, CertificateStatus, CustomStatementSelection, DraftDiff, DraftDiffCertificate,
+    DraftDiffRow, Outcome, RehearsalCertificateStatus, ReportArtifactFamily, ReportCertificate,
+    ReportOutput, ReportSelection, Statement, StatementSelection, TrialBalanceSelection,
 };
 
 pub const CLOSE_RUN_REHEARSAL_CERTIFICATE_FORMAT: &[u8] = b"fa:close-run-rehearsal-certificate:v1";
 pub const CLOSE_RUN_REHEARSAL_OUTPUT_FORMAT: &str = "fa:close-run-rehearsal:v1";
 pub const CLOSE_RUN_STATEMENT_REHEARSAL_OUTPUT_FORMAT: &str = "fa:close-run-rehearsal:v2";
+pub const CLOSE_RUN_FINANCIAL_REHEARSAL_OUTPUT_FORMAT: &str = "fa:close-run-rehearsal:v3";
 pub const MAX_CLOSE_REHEARSAL_STATEMENTS: usize = 16;
 pub const MAX_CLOSE_RUN_REHEARSAL_CERTIFICATE_BYTES: usize =
     crate::certificate::MAX_CERTIFICATE_BYTES;
@@ -112,6 +113,117 @@ pub struct CloseStatementRehearsal {
     pub after: Statement,
 }
 
+/// A complete financial question for the combined close. Company layouts bind
+/// their approved activation and any presentation law; functional questions
+/// preserve committed base valuations instead of selecting a current FX rate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloseStatementSelection {
+    Native(StatementSelection),
+    Functional(StatementSelection),
+    Custom(CustomStatementSelection),
+}
+
+impl CloseStatementSelection {
+    pub fn is_functional(&self) -> bool {
+        match self {
+            Self::Native(_) => false,
+            Self::Functional(_) => true,
+            Self::Custom(selection) => selection.functional,
+        }
+    }
+
+    pub(crate) fn report_selection(&self) -> ReportSelection {
+        match self {
+            Self::Native(selection) => ReportSelection::Statement(Box::new(selection.clone())),
+            Self::Functional(selection) => {
+                ReportSelection::FunctionalStatement(Box::new(selection.clone()))
+            }
+            Self::Custom(selection) => {
+                ReportSelection::CustomStatement(Box::new(selection.clone()))
+            }
+        }
+    }
+
+    fn normalize(self) -> Self {
+        match self {
+            Self::Native(selection) => Self::Native(selection.normalize()),
+            Self::Functional(selection) => Self::Functional(selection.normalize()),
+            Self::Custom(selection) => Self::Custom(selection.normalize()),
+        }
+    }
+
+    fn columns(&self) -> (&[String], &[String]) {
+        match self {
+            Self::Native(selection) | Self::Functional(selection) => {
+                (&selection.periods, &selection.comparative)
+            }
+            Self::Custom(selection) => (&selection.periods, &selection.comparative),
+        }
+    }
+
+    fn is_canonical(&self) -> bool {
+        match self {
+            Self::Native(selection) | Self::Functional(selection) => selection.is_canonical(),
+            Self::Custom(selection) => selection.is_canonical(),
+        }
+    }
+
+    fn write(&self, w: &mut Writer) -> Result<(), fa_model::EncodeError> {
+        match self {
+            Self::Native(selection) => {
+                w.u8(0);
+                selection.write(w)
+            }
+            Self::Functional(selection) => {
+                w.u8(1);
+                selection.write(w)
+            }
+            Self::Custom(selection) => {
+                w.u8(if selection.functional { 3 } else { 2 });
+                selection.write(w)
+            }
+        }
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, fa_model::DecodeError> {
+        match r.u8("close statement basis")? {
+            0 => StatementSelection::read(r).map(Self::Native),
+            1 => StatementSelection::read(r).map(Self::Functional),
+            2 => CustomStatementSelection::read(r, false).map(Self::Custom),
+            3 => CustomStatementSelection::read(r, true).map(Self::Custom),
+            _ => Err(r.invalid("close statement basis")),
+        }
+    }
+}
+
+/// Typed exact results for a functional or approved-company close preview.
+/// The native-only collection above remains unchanged for v2 callers. A v3
+/// review uses this collection for every selected question, including any
+/// native built-ins selected alongside its functional or company statements.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloseFinancialStatementRehearsal {
+    pub selection: CloseStatementSelection,
+    pub before: ReportOutput,
+    pub after: ReportOutput,
+}
+
+impl CloseFinancialStatementRehearsal {
+    pub(crate) fn normalize_known_at(&mut self, original: &Self) {
+        fn set(output: &mut ReportOutput, at: CommitSeq) {
+            match output {
+                ReportOutput::Statement(statement)
+                | ReportOutput::FunctionalStatement(statement) => {
+                    statement.known_at = at.0;
+                }
+                ReportOutput::CustomStatement(statement) => statement.set_known_at(at),
+                _ => {}
+            }
+        }
+        set(&mut self.before, original.before.known_at());
+        set(&mut self.after, original.after.known_at());
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloseRunRehearsal {
     pub name: String,
@@ -135,6 +247,9 @@ pub struct CloseRunRehearsal {
     /// Optional financial statements evaluated in the same combined scratch.
     /// An empty list preserves the original v1 output bytes exactly.
     pub statements: Vec<CloseStatementRehearsal>,
+    /// Functional and approved-company questions use v3. It is never mixed
+    /// with the legacy native-only collection in one report.
+    pub financial_statements: Vec<CloseFinancialStatementRehearsal>,
 }
 
 /// The complete original graph and retained draft reviews, bound to the native
@@ -207,6 +322,89 @@ fn statement_selections(
     Ok(ordered.into_values().collect())
 }
 
+fn financial_statement_selections(
+    period: &str,
+    selections: &[CloseStatementSelection],
+) -> Result<Vec<CloseStatementSelection>, Refusal> {
+    if selections.len() > MAX_CLOSE_REHEARSAL_STATEMENTS {
+        return Err(invalid(
+            "a close review accepts at most 16 financial statements",
+        ));
+    }
+    let mut ordered = BTreeMap::new();
+    for selection in selections {
+        let selection = selection.clone().normalize();
+        let (periods, _) = selection.columns();
+        if !selection.is_canonical() || periods.len() != 1 || periods[0] != period {
+            return Err(invalid(
+                "each close statement must select exactly the run's primary period and canonical comparative periods",
+            ));
+        }
+        let mut w = Writer::new();
+        selection.write(&mut w).map_err(encoded)?;
+        if ordered
+            .insert(w.finish().map_err(encoded)?, selection)
+            .is_some()
+        {
+            return Err(invalid(
+                "a close review cannot repeat a financial statement selection",
+            ));
+        }
+    }
+    Ok(ordered.into_values().collect())
+}
+
+/// A typed question can only carry its own report family. Company reports
+/// retain the approved activation and every exact presentation result.
+fn financial_statement<'a>(
+    selection: &CloseStatementSelection,
+    output: &'a ReportOutput,
+) -> Result<&'a Statement, Refusal> {
+    match (selection, output) {
+        (CloseStatementSelection::Native(_), ReportOutput::Statement(statement))
+        | (CloseStatementSelection::Functional(_), ReportOutput::FunctionalStatement(statement)) => {
+            Ok(statement)
+        }
+        (CloseStatementSelection::Custom(selection), ReportOutput::CustomStatement(report)) => {
+            if report.activation != selection.activation
+                || report.functional_unit.is_some() != selection.functional
+                || report.functional_unit.is_some_and(|unit| {
+                    report
+                        .statement
+                        .lines
+                        .iter()
+                        .any(|line| line.unit_id != unit.0)
+                })
+            {
+                return Err(invalid(
+                    "a company close statement changed its activation or valuation basis",
+                ));
+            }
+            let expected = selection
+                .presentation
+                .as_ref()
+                .map(|spec| {
+                    fa_statements::custom::apply_presentation_rounding(
+                        &report.statement,
+                        &selection.definition,
+                        spec,
+                    )
+                    .map_err(encoded)
+                })
+                .transpose()?;
+            if report.presented != expected {
+                return Err(invalid(
+                    "a company close statement changed its declared presentation",
+                ));
+            }
+            Ok(&report.statement)
+        }
+        _ => Err(invalid(
+            "a close statement result differs from its selected report family",
+        )),
+    }
+}
+
 /// The request lives inside the digest-bound output extension. The native
 /// close envelope remains unchanged and never claims statement arithmetic.
 /// Statement frames remain opaque until full native replay recomputes them.
@@ -270,6 +468,86 @@ fn output_statement_selections(
     if statement_selections(period, &selections)? != selections {
         return Err(invalid(
             "close statement selections are not canonically ordered",
+        ));
+    }
+    Ok(selections)
+}
+
+fn output_financial_statement_selections(
+    output: &[u8],
+    period: &str,
+) -> Result<Vec<CloseStatementSelection>, Refusal> {
+    if output.len() > MAX_CLOSE_RUN_REHEARSAL_CERTIFICATE_BYTES {
+        return Err(invalid("the complete close output exceeds 64 MiB"));
+    }
+    let mut r = Reader::new(output);
+    match r.str(64, "close output format").map_err(encoded)? {
+        CLOSE_RUN_REHEARSAL_OUTPUT_FORMAT => return Ok(Vec::new()),
+        CLOSE_RUN_STATEMENT_REHEARSAL_OUTPUT_FORMAT => {
+            return output_statement_selections(output, period).map(|selections| {
+                selections
+                    .into_iter()
+                    .map(CloseStatementSelection::Native)
+                    .collect()
+            });
+        }
+        CLOSE_RUN_FINANCIAL_REHEARSAL_OUTPUT_FORMAT => {}
+        _ => return Err(invalid("unsupported close rehearsal output format")),
+    }
+    let count = r
+        .count(MAX_CLOSE_REHEARSAL_STATEMENTS, "close financial statements")
+        .map_err(encoded)?;
+    if count == 0 {
+        return Err(invalid(
+            "the financial close review must contain a statement",
+        ));
+    }
+    let mut selections = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut request = Reader::new(
+            r.bytes(
+                MAX_CLOSE_RUN_REHEARSAL_CERTIFICATE_BYTES,
+                "close financial statement selection",
+            )
+            .map_err(encoded)?,
+        );
+        selections.push(CloseStatementSelection::read(&mut request).map_err(encoded)?);
+        request.finish().map_err(encoded)?;
+        for field in [
+            "close financial statement before",
+            "close financial statement after",
+        ] {
+            if r.bytes(MAX_CLOSE_RUN_REHEARSAL_CERTIFICATE_BYTES, field)
+                .map_err(encoded)?
+                .is_empty()
+            {
+                return Err(invalid("a close financial statement output frame is empty"));
+            }
+        }
+    }
+    let legacy = r
+        .bytes(
+            MAX_CLOSE_RUN_REHEARSAL_CERTIFICATE_BYTES,
+            "close task output",
+        )
+        .map_err(encoded)?;
+    if Reader::new(legacy)
+        .str(64, "close task output format")
+        .map_err(encoded)?
+        != CLOSE_RUN_REHEARSAL_OUTPUT_FORMAT
+    {
+        return Err(invalid(
+            "the financial review does not contain the original close output",
+        ));
+    }
+    r.finish().map_err(encoded)?;
+    if selections
+        .iter()
+        .all(|selection| matches!(selection, CloseStatementSelection::Native(_)))
+        || financial_statement_selections(period, &selections)? != selections
+    {
+        return Err(invalid(
+            "financial close selections must be canonical and require the v3 profile",
         ));
     }
     Ok(selections)
@@ -356,7 +634,9 @@ fn check_review(
 impl CloseRunRehearsal {
     #[must_use]
     pub fn output_format(&self) -> &'static str {
-        if self.statements.is_empty() {
+        if !self.financial_statements.is_empty() {
+            CLOSE_RUN_FINANCIAL_REHEARSAL_OUTPUT_FORMAT
+        } else if self.statements.is_empty() {
             CLOSE_RUN_REHEARSAL_OUTPUT_FORMAT
         } else {
             CLOSE_RUN_STATEMENT_REHEARSAL_OUTPUT_FORMAT
@@ -365,6 +645,9 @@ impl CloseRunRehearsal {
 
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, Refusal> {
         let legacy = self.legacy_canonical_bytes()?;
+        if !self.financial_statements.is_empty() {
+            return self.financial_canonical_bytes(&legacy);
+        }
         if self.statements.is_empty() {
             return Ok(legacy);
         }
@@ -434,6 +717,97 @@ impl CloseRunRehearsal {
             w.bytes(&request).bytes(&before).bytes(&after);
         }
         w.bytes(&legacy);
+        w.finish().map_err(encoded)
+    }
+
+    fn financial_canonical_bytes(&self, legacy: &[u8]) -> Result<Vec<u8>, Refusal> {
+        if !self.statements.is_empty() {
+            return Err(invalid(
+                "a close review cannot mix legacy and v3 statement collections",
+            ));
+        }
+        let requests: Vec<_> = self
+            .financial_statements
+            .iter()
+            .map(|statement| statement.selection.clone())
+            .collect();
+        if requests
+            .iter()
+            .all(|selection| matches!(selection, CloseStatementSelection::Native(_)))
+            || financial_statement_selections(&self.period, &requests)? != requests
+        {
+            return Err(invalid(
+                "financial close selections must be canonical and require the v3 profile",
+            ));
+        }
+        let mut w = Writer::new();
+        w.str(CLOSE_RUN_FINANCIAL_REHEARSAL_OUTPUT_FORMAT)
+            .u32(u32::try_from(requests.len()).map_err(encoded)?);
+        for preview in &self.financial_statements {
+            let selection = &preview.selection;
+            let before = financial_statement(selection, &preview.before)?;
+            let after = financial_statement(selection, &preview.after)?;
+            let question = selection.report_selection();
+            let metadata = question
+                .statement_metadata()
+                .map_err(encoded)?
+                .ok_or_else(|| invalid("a financial close question is not a statement"))?;
+            let definition = match selection {
+                CloseStatementSelection::Native(selection)
+                | CloseStatementSelection::Functional(selection) => {
+                    selection.definition.canonical_bytes().map_err(encoded)?
+                }
+                CloseStatementSelection::Custom(selection) => {
+                    selection.definition.canonical_bytes().map_err(encoded)?
+                }
+            };
+            let mut columns = vec![metadata.periods];
+            if !metadata.comparative.is_empty() {
+                columns.push(metadata.comparative);
+            }
+            if before.book_id != after.book_id
+                || before.branch_id != Id128::TRUNK
+                || after.branch_id != Id128::TRUNK
+                || before.known_at != self.source_known_at.0
+                || after.known_at != self.rehearsal_known_at.0
+                || before.columns != after.columns
+                || before
+                    .columns
+                    .iter()
+                    .map(|column| column.periods.as_slice())
+                    .ne(columns.iter().copied())
+                || [before, after].iter().any(|report| {
+                    report.definition_bytes != definition
+                        || report.definition_digest != metadata.definition_digest
+                        || report.definition_name != metadata.definition_name
+                        || report.definition_version != metadata.definition_version
+                        || report
+                            .lines
+                            .iter()
+                            .any(|line| line.amounts.len() != columns.len())
+                })
+            {
+                return Err(invalid(
+                    "a financial close statement differs from its selected definition or coordinates",
+                ));
+            }
+            let mut request = Writer::new();
+            selection.write(&mut request).map_err(encoded)?;
+            let request = request.finish().map_err(encoded)?;
+            let before = preview.before.canonical_bytes().map_err(encoded)?;
+            let after = preview.after.canonical_bytes().map_err(encoded)?;
+            if [request.len(), before.len(), after.len(), legacy.len(), 16]
+                .into_iter()
+                .fold(w.len(), usize::saturating_add)
+                > MAX_CLOSE_RUN_REHEARSAL_CERTIFICATE_BYTES
+            {
+                return Err(invalid(
+                    "the complete financial close output exceeds 64 MiB",
+                ));
+            }
+            w.bytes(&request).bytes(&before).bytes(&after);
+        }
+        w.bytes(legacy);
         w.finish().map_err(encoded)
     }
 
@@ -743,7 +1117,7 @@ impl CloseRunRehearsalCertificate {
 
     fn validate(&self) -> Result<(), Refusal> {
         self.body.validate().map_err(encoded)?;
-        output_statement_selections(&self.output, &self.body.period)?;
+        output_financial_statement_selections(&self.output, &self.body.period)?;
         if self.body.book_id != self.trunk.book_id
             || self.trunk.branch_id != Id128::TRUNK
             || self.trunk.time_selection.is_some()
@@ -898,20 +1272,30 @@ impl CloseRunRehearsalCertificate {
     pub fn output(&self) -> &[u8] {
         &self.output
     }
-    /// The optional, fully bound statement questions selected by this review.
+    /// The legacy native-only questions. A v3 review must be read through
+    /// `financial_statement_selections`; its valuation basis is never erased.
     pub fn statement_selections(&self) -> Result<Vec<StatementSelection>, Refusal> {
         output_statement_selections(&self.output, &self.body.period)
     }
+
+    /// Every bound financial question, including native v1/v2 predecessors.
+    pub fn financial_statement_selections(&self) -> Result<Vec<CloseStatementSelection>, Refusal> {
+        output_financial_statement_selections(&self.output, &self.body.period)
+    }
+
     #[must_use]
     pub fn output_format(&self) -> &'static str {
-        if Reader::new(&self.output)
+        match Reader::new(&self.output)
             .str(64, "close output format")
             .ok()
-            == Some(CLOSE_RUN_STATEMENT_REHEARSAL_OUTPUT_FORMAT)
         {
-            CLOSE_RUN_STATEMENT_REHEARSAL_OUTPUT_FORMAT
-        } else {
-            CLOSE_RUN_REHEARSAL_OUTPUT_FORMAT
+            Some(CLOSE_RUN_FINANCIAL_REHEARSAL_OUTPUT_FORMAT) => {
+                CLOSE_RUN_FINANCIAL_REHEARSAL_OUTPUT_FORMAT
+            }
+            Some(CLOSE_RUN_STATEMENT_REHEARSAL_OUTPUT_FORMAT) => {
+                CLOSE_RUN_STATEMENT_REHEARSAL_OUTPUT_FORMAT
+            }
+            _ => CLOSE_RUN_REHEARSAL_OUTPUT_FORMAT,
         }
     }
     #[must_use]
@@ -1058,10 +1442,10 @@ impl Book {
         trunk: &TrialBalance,
         reviews: &[(DraftDiffCertificate, DraftDiff)],
         purpose: RehearsalPurpose,
-        selections: &[StatementSelection],
+        selections: &[CloseStatementSelection],
     ) -> Outcome<CloseRunRehearsal> {
         let source_at = trunk.known_at;
-        let selections = match statement_selections(&view.body.period, selections) {
+        let selections = match financial_statement_selections(&view.body.period, selections) {
             Ok(selections) => selections,
             Err(refusal) => return Ok(Err(refusal)),
         };
@@ -1411,20 +1795,64 @@ impl Book {
             Ok(rows) => rows,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let mut statements = Vec::with_capacity(selections.len());
+        let extended = selections
+            .iter()
+            .any(|selection| !matches!(selection, CloseStatementSelection::Native(_)));
+        let mut statements = Vec::new();
+        let mut financial_statements = Vec::new();
         for selection in selections {
-            let before = match self.statement(selection.clone(), Some(source_at))? {
-                Ok(statement) => statement,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
-            let after = match scratch.as_ref() {
-                Some(scratch) => match scratch.statement(selection.clone(), Some(rehearsal_at))? {
+            if !extended {
+                let CloseStatementSelection::Native(selection) = selection else {
+                    return Ok(Err(invalid(
+                        "a native-only close contains a different statement basis",
+                    )));
+                };
+                let before = match self.statement(selection.clone(), Some(source_at))? {
                     Ok(statement) => statement,
                     Err(refusal) => return Ok(Err(refusal)),
-                },
+                };
+                let after = match scratch.as_ref() {
+                    Some(scratch) => {
+                        match scratch.statement(selection.clone(), Some(rehearsal_at))? {
+                            Ok(statement) => statement,
+                            Err(refusal) => return Ok(Err(refusal)),
+                        }
+                    }
+                    None => before.clone(),
+                };
+                statements.push(CloseStatementRehearsal {
+                    selection,
+                    before,
+                    after,
+                });
+                continue;
+            }
+            let before = {
+                let scope = match self.read_scope(principal, capability)? {
+                    Ok(scope) => scope,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                match scope.close_statement(&selection, Some(source_at))? {
+                    Ok(statement) => statement,
+                    Err(refusal) => return Ok(Err(refusal)),
+                }
+            };
+            let after = match scratch.as_ref() {
+                Some(scratch) => {
+                    // Authority remains on the current source, even when this
+                    // historical scratch predates the reader's issued token.
+                    let scope = match self.read_scope_for_replay(scratch, principal, capability)? {
+                        Ok(scope) => scope,
+                        Err(refusal) => return Ok(Err(refusal)),
+                    };
+                    match scope.close_statement(&selection, Some(rehearsal_at))? {
+                        Ok(statement) => statement,
+                        Err(refusal) => return Ok(Err(refusal)),
+                    }
+                }
                 None => before.clone(),
             };
-            statements.push(CloseStatementRehearsal {
+            financial_statements.push(CloseFinancialStatementRehearsal {
                 selection,
                 before,
                 after,
@@ -1447,6 +1875,7 @@ impl Book {
             tasks,
             rows,
             statements,
+            financial_statements,
         };
         Ok(report.canonical_bytes().map(|_| report))
     }
@@ -1472,6 +1901,26 @@ impl Book {
         name: &str,
         selections: Vec<StatementSelection>,
     ) -> Outcome<CloseRunRehearsal> {
+        self.close_run_rehearsal_with_financial_statements(
+            principal,
+            capability,
+            name,
+            selections
+                .into_iter()
+                .map(CloseStatementSelection::Native)
+                .collect(),
+        )
+    }
+
+    /// Preview native, functional and approved company statements over the
+    /// same combined close. This issues no statement and publishes no effects.
+    pub fn close_run_rehearsal_with_financial_statements(
+        &mut self,
+        principal: VId,
+        capability: &Capability,
+        name: &str,
+        selections: Vec<CloseStatementSelection>,
+    ) -> Outcome<CloseRunRehearsal> {
         self.close_run_rehearsal_at_head(principal, capability, name, &selections)
     }
 
@@ -1480,7 +1929,7 @@ impl Book {
         principal: VId,
         capability: &Capability,
         name: &str,
-        selections: &[StatementSelection],
+        selections: &[CloseStatementSelection],
     ) -> Outcome<CloseRunRehearsal> {
         self.close_run_rehearsal_at_head_with_reviews(
             principal,
@@ -1498,7 +1947,7 @@ impl Book {
         capability: &Capability,
         name: &str,
         purpose: RehearsalPurpose,
-        selections: &[StatementSelection],
+        selections: &[CloseStatementSelection],
         preverified_reviews: Option<(&CloseRunBody, &[(DraftDiffCertificate, DraftDiff)])>,
     ) -> Outcome<CloseRunRehearsal> {
         if let Err(refusal) = authorize(self, principal, capability, false)? {
@@ -1545,6 +1994,26 @@ impl Book {
         capability: &Capability,
         name: &str,
         selections: Vec<StatementSelection>,
+    ) -> Outcome<CertifiedCloseRunRehearsal> {
+        self.certify_close_run_rehearsal_with_financial_statements(
+            principal,
+            capability,
+            name,
+            selections
+                .into_iter()
+                .map(CloseStatementSelection::Native)
+                .collect(),
+        )
+    }
+
+    /// Bind each valuation basis, approved definition and exact result into a
+    /// v3 review. Native-only selections retain the original v2 output bytes.
+    pub fn certify_close_run_rehearsal_with_financial_statements(
+        &mut self,
+        principal: VId,
+        capability: &Capability,
+        name: &str,
+        selections: Vec<CloseStatementSelection>,
     ) -> Outcome<CertifiedCloseRunRehearsal> {
         if let Err(refusal) = authorize(self, principal, capability, true)? {
             return Ok(Err(refusal));
@@ -1692,7 +2161,7 @@ impl Book {
             Ok(reviews) => reviews,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let selections = match certificate.statement_selections() {
+        let selections = match certificate.financial_statement_selections() {
             Ok(selections) => selections,
             Err(refusal) => return Ok(Err(refusal)),
         };
@@ -1780,7 +2249,7 @@ impl Book {
             Ok(false) => return Ok(Ok(false)),
             Err(refusal) => return Ok(Err(refusal)),
         }
-        let selections = match certificate.statement_selections() {
+        let selections = match certificate.financial_statement_selections() {
             Ok(selections) => selections,
             Err(refusal) => return Ok(Err(refusal)),
         };
@@ -1791,10 +2260,9 @@ impl Book {
         // Reconstructing this historical certificate is a read; it retains
         // nothing and requires only the already-admitted reviewer's scope.
         for selection in &selections {
-            let statement = match self.certify_report(
-                ReportSelection::from(selection.clone()),
-                Some(certificate.known_at()),
-            )? {
+            let statement = match self
+                .certify_report(selection.report_selection(), Some(certificate.known_at()))?
+            {
                 Ok(statement) => statement,
                 Err(refusal) => return Ok(Err(refusal)),
             };

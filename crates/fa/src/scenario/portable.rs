@@ -190,6 +190,16 @@ impl Book {
         if view.intents.len() < through {
             return Ok(Err(refused("selected scenario Plan prefix is unavailable")));
         }
+        if through > 0
+            && view
+                .intents
+                .get(through)
+                .is_some_and(|next| next.record == view.intents[through - 1].record)
+        {
+            return Ok(Err(refused(
+                "selected scenario prefix splits an atomic Plan record",
+            )));
+        }
         let dimensioned = view.intents.iter().take(through).any(|planned| {
             planned
                 .intent

@@ -2493,6 +2493,393 @@ fn current_read<V: asupersync::fs::Vfs + Clone>(
     Ok(Ok(()))
 }
 
+/// Read one whole entry at the current trunk head under a scoped capability
+/// (plan §14.2). An absent, excluded or canonically corrupt entry has the same
+/// answer, `None`; entries are never returned with individual legs removed.
+/// Holder, operation, book, current issuance ancestry, revocation and expiry
+/// are checked before observing the target. Account descendants are compiled
+/// only after that admission, and period membership uses the journaled calendar.
+///
+/// The current substrate's scalar-only projections belong to a transaction
+/// at HEAD. Consequently a `known_at` pin or a non-trunk branch refuses this
+/// operation; historical scoped reads must not silently fall back to HEAD.
+/// The transaction stages nothing and is explicitly aborted on every result.
+/// Storage failures and interruption remain errors; canonical target failures
+/// never disclose existence, even when damaged mirrors permitted decoding.
+/// Whole-book reads continue to require [`admit_reads`].
+pub fn read_entry_scoped_at_head<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    principal: VId,
+    capability: &Capability,
+    vid: VId,
+) -> Outcome<Option<(Entry, CommitSeq)>> {
+    Ok(
+        read_selected_entry_at_head(db, ctx, book, principal, capability, EntryRead::Vid(vid))?
+            .map(|selected| selected.map(|(_, entry, at)| (entry, at))),
+    )
+}
+
+enum EntryRead<'a> {
+    Vid(VId),
+    PostingKey(VId, &'a [u8]),
+}
+
+/// Recover a committed monetary entry under the reader's current authority.
+/// The posting principal is a namespace selector. Its privilege is never used.
+/// A batch key, an invisible entry or a missing claim for a target-derived
+/// legacy posting all leave the publication outcome unknown.
+pub fn lookup_posted_entry_at_head<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    reader: VId,
+    capability: &Capability,
+    posting_principal: VId,
+    key: &[u8],
+) -> Outcome<Option<(VId, Entry, CommitSeq)>> {
+    read_selected_entry_at_head(
+        db,
+        ctx,
+        book,
+        reader,
+        capability,
+        EntryRead::PostingKey(posting_principal, key),
+    )
+}
+
+fn read_selected_entry_at_head<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    principal: VId,
+    capability: &Capability,
+    selector: EntryRead<'_>,
+) -> Outcome<Option<(VId, Entry, CommitSeq)>> {
+    if let Err(d) = fa_policy::admit_read(capability, principal, book.book_id) {
+        return Ok(Err(refusal(&d)));
+    }
+    if capability
+        .branch()
+        .is_some_and(|branch| branch != Id128::TRUNK)
+    {
+        return Ok(Err(refusal(&Denial::OutOfScope {
+            caveat: "branch",
+            value: "a scoped entry read at the trunk head".into(),
+        })));
+    }
+    if capability.known_at_pin().is_some() {
+        return Ok(Err(refusal(&Denial::OutOfScope {
+            caveat: "known_at",
+            value:
+                "a scoped entry read at HEAD (historical scalar-only visibility is not available)"
+                    .into(),
+        })));
+    }
+    let query = ctx.query();
+    query.checkpoint().map_err(WriteTxnError::Interrupted)?;
+    let admitted = query.with_restriction(|| -> Outcome<_> {
+        let current = match current_for_book(db, book.book_id, capability)? {
+            Ok(current) => current,
+            Err(r) => return Ok(Err(r)),
+        };
+        let spec = crate::genesis::read_book_spec(db)?.ok_or_else(|| {
+            KernelError::Corrupt("read authority requires a journaled book genesis".into())
+        })?;
+        if spec.book_id != book.book_id {
+            return Ok(Err(refusal(&Denial::OutOfScope {
+                caveat: "books",
+                value: "a database other than the admitted book".into(),
+            })));
+        }
+        // BookContext is public. A caller's same-id calendar must not be
+        // able to relabel an excluded date into an admitted period.
+        let mut canonical_book = book.clone();
+        canonical_book.calendar = spec.calendar;
+        let accounts = account_scope(db, &canonical_book, &current)?;
+        Ok(Ok((canonical_book, accounts)))
+    })?;
+    let (book, accounts) = match admitted {
+        Ok(admitted) => admitted,
+        Err(r) => return Ok(Err(r)),
+    };
+    let txn_cx = ctx.txn();
+    let txn = db.begin(&txn_cx)?;
+    let result = query.with_restriction(|| -> Result<_, KernelError> {
+        query.checkpoint().map_err(WriteTxnError::Interrupted)?;
+        let (vid, has_claim) = match selector {
+            EntryRead::Vid(vid) => (vid, false),
+            EntryRead::PostingKey(poster, key) => {
+                if key.is_empty() || key.len() > fa_model::limits::MAX_IDEMPOTENCY_KEY_BYTES {
+                    return Ok(None);
+                }
+                let scope = poster.0.to_le_bytes();
+                let outcome = fa_model::intent_outcome_vid(book.book_id, &scope, key);
+                match txn.vertex_has_label(db, outcome, label::INTENT_OUTCOME)? {
+                    // A legacy normal-key entry can predate the common claim.
+                    None => (entry_vid(book.book_id, &scope, key), false),
+                    Some(false) => return Ok(None),
+                    Some(true) => {
+                        // Read only the scalar target, as in witness_named_key.
+                        // Leave the claim and batch member payloads unopened.
+                        let Some(CanonicalScalar::Bytes(bytes)) =
+                            txn.vertex_property(db, outcome, property::TARGET_REF)?
+                        else {
+                            return Ok(None);
+                        };
+                        let Ok(target) = <[u8; 16]>::try_from(bytes.as_slice()) else {
+                            return Ok(None);
+                        };
+                        (VId(u128::from_le_bytes(target)), true)
+                    }
+                }
+            }
+        };
+        let Some(footprint) = scoped_entry_metadata(&txn, db, &query, &book, capability, vid)?
+        else {
+            return Ok(None);
+        };
+        if capability.accounts().is_some() && footprint.legs.is_empty() {
+            // A book control has no account footprint to confine to a subtree.
+            return Ok(None);
+        }
+        if let Some(day) = footprint.day {
+            if !footprint_in_scope(
+                capability,
+                accounts.as_ref(),
+                &book,
+                &footprint.legs,
+                day,
+                Some(footprint.class),
+            ) {
+                return Ok(None);
+            }
+        } else if capability.accounts().is_some()
+            || capability.periods().is_some()
+            || capability.effective_bound().is_some()
+        {
+            return Ok(None);
+        }
+
+        // Only the admitted scalar footprint may reach payload bytes. Do not
+        // treat projections as authoritative: compare the complete canonical
+        // object before returning it, including trailing legs a damaged index
+        // could have omitted and a class or date mirror made more permissive.
+        let Some(row) = txn.vertex(db, vid)? else {
+            return Ok(None);
+        };
+        let Some(entry) =
+            scoped_entry_or_absent(crate::entry_storage::decode_at(db, &row, txn.basis()))?
+        else {
+            return Ok(None);
+        };
+        let p = &entry.proposal;
+        if p.book_id != book.book_id
+            || p.branch_id != Id128::TRUNK
+            || p.class != footprint.class
+            || p.legs.len() != footprint.legs.len()
+            || !p
+                .legs
+                .iter()
+                .zip(&footprint.legs)
+                .all(|(leg, account)| leg.account_ref == *account)
+            || scoped_entry_or_absent(crate::entry_storage::mirrors_match(&row, &entry))?
+                != Some(true)
+        {
+            return Ok(None);
+        }
+        let period = footprint.day.and_then(|day| {
+            resolved_period(
+                &book,
+                day,
+                p.effective_period.as_ref().map(|p| p.code.as_str()),
+            )
+        });
+        if capability.periods().is_some() && period.is_none() {
+            return Ok(None);
+        }
+        let codes: Vec<&str> = period.iter().map(String::as_str).collect();
+        if fa_policy::reach_class(
+            capability,
+            &Reach {
+                branch: Some(p.branch_id),
+                observes: fa_policy::Observes::Head,
+                periods: footprint.day.map(|_| codes.as_slice()),
+                through: footprint.day,
+                accounts: Some(&footprint.legs),
+            },
+            accounts.as_ref(),
+            p.class,
+        )
+        .is_err()
+        {
+            return Ok(None);
+        }
+        if let EntryRead::PostingKey(poster, key) = selector {
+            // Validate the claim only after the entire target passes read scope.
+            let normal_key = matches!(
+                p.class,
+                EntryClass::ORIGINAL | EntryClass::ADJUSTING | EntryClass::PENDING
+            );
+            let target_key = matches!(
+                p.class,
+                EntryClass::RESOLUTION | EntryClass::REVERSAL | EntryClass::REPLACEMENT
+            );
+            if !(normal_key || (target_key && has_claim))
+                || p.principal_ref != poster
+                || p.idempotency_key.as_slice() != key
+                || !crate::outcome::original(db, &row)?
+            {
+                return Ok(None);
+            }
+            // Rebuilt legacy claims also prove their original source marker.
+            // A point read cannot load unrelated transactions for a scoped
+            // reader when the required native history window has retired.
+            let verified = match crate::outcome::verify_recorded(db, &query, &book, &row, &entry) {
+                Err(KernelError::Read(fgdb::ReadError::DeltaCursorRetired { .. })) => {
+                    return Ok(None);
+                }
+                other => scoped_entry_or_absent(other)?,
+            };
+            if verified != Some(true) {
+                return Ok(None);
+            }
+        }
+        Ok(Some((vid, entry, row.created_at)))
+    });
+    txn.abort();
+    Ok(Ok(result?))
+}
+
+/// Scalar mirrors may be forged to look permissive, so a scoped reader
+/// must not distinguish canonical target corruption from absence. Keep this
+/// classification local to target decoding and mirror validation: authority,
+/// storage and cancellation failures must retain their ordinary errors.
+fn scoped_entry_or_absent<T>(result: Result<T, KernelError>) -> Result<Option<T>, KernelError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(
+            KernelError::Corrupt(_)
+            | KernelError::Model(_)
+            | KernelError::Mirror(_)
+            | KernelError::Scalar(_),
+        ) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+struct ScopedEntryMetadata {
+    class: EntryClass,
+    day: Option<DateDay>,
+    legs: Vec<VId>,
+}
+
+/// No full entry or leg rows are loaded here. Missing or malformed selection
+/// metadata fails closed as absence rather than revealing target corruption.
+fn scoped_entry_metadata<V: asupersync::fs::Vfs + Clone>(
+    txn: &WriteTxn,
+    db: &Database<V>,
+    query: &fgdb_types::QueryCx,
+    book: &BookContext,
+    capability: &Capability,
+    vid: VId,
+) -> Result<Option<ScopedEntryMetadata>, KernelError> {
+    if txn.vertex_has_label(db, vid, label::ENTRY)? != Some(true) {
+        return Ok(None);
+    }
+    if !matches!(txn.vertex_property(db, vid, property::BOOK_ID)?,
+        Some(CanonicalScalar::Bytes(bytes)) if bytes.as_slice() == book.book_id.0)
+    {
+        return Ok(None);
+    }
+    let Some(CanonicalScalar::Int(tag)) = txn.vertex_property(db, vid, property::CLASS)? else {
+        return Ok(None);
+    };
+    let Some(class) = u16::try_from(tag)
+        .ok()
+        .map(EntryClass)
+        .filter(|class| class.name().is_some())
+    else {
+        return Ok(None);
+    };
+    if fa_policy::require_class(capability, Some(class)).is_err() {
+        return Ok(None);
+    }
+    let day = match txn.vertex_property(db, vid, property::FA_EFFECTIVE_DAY)? {
+        Some(CanonicalScalar::Int(day)) => match i32::try_from(day) {
+            Ok(day) => Some(DateDay(day)),
+            Err(_) => return Ok(None),
+        },
+        // These are the only classes with registered undated book controls.
+        // The canonical mirror check distinguishes PeriodCreation from
+        // other SchemaControl records whose date mirror was damaged.
+        None if matches!(
+            class,
+            EntryClass::CLOSE_CONTROL | EntryClass::SCHEMA_CONTROL
+        ) =>
+        {
+            None
+        }
+        _ => return Ok(None),
+    };
+    let linked = txn.neighbours(db, vid, relation::HAS_LEG)?;
+    if linked.len() > fa_model::limits::MAX_LEGS_PER_ENTRY {
+        return Ok(None);
+    }
+    let mut ordered = vec![None; linked.len()];
+    for leg in linked {
+        query.checkpoint().map_err(WriteTxnError::Interrupted)?;
+        if txn.vertex_has_label(db, leg, label::LEG)? != Some(true) {
+            return Ok(None);
+        }
+        let Some(CanonicalScalar::Int(ordinal)) =
+            txn.vertex_property(db, leg, property::ORDINAL)?
+        else {
+            return Ok(None);
+        };
+        let Ok(ordinal) = u16::try_from(ordinal) else {
+            return Ok(None);
+        };
+        if crate::rows::leg_vid(vid, ordinal) != leg {
+            return Ok(None);
+        }
+        let Some(slot) = ordered.get_mut(usize::from(ordinal)) else {
+            return Ok(None);
+        };
+        if slot.is_some() {
+            return Ok(None);
+        }
+        let Some(CanonicalScalar::Bytes(bytes)) =
+            txn.vertex_property(db, leg, property::ACCOUNT_REF)?
+        else {
+            return Ok(None);
+        };
+        let Ok(raw) = <[u8; 16]>::try_from(bytes.as_slice()) else {
+            return Ok(None);
+        };
+        *slot = Some(VId(u128::from_le_bytes(raw)));
+    }
+    // A missing trailing edge must not hide a surviving leg vertex. A
+    // completely erased projection is additionally caught by the canonical
+    // leg-count comparison before any entry can be returned.
+    let Ok(next_ordinal) = u16::try_from(ordered.len()) else {
+        return Ok(None);
+    };
+    let next = crate::rows::leg_vid(vid, next_ordinal);
+    if txn.vertex_has_label(db, next, label::LEG)? == Some(true)
+        || txn
+            .vertex_property(db, next, property::ACCOUNT_REF)?
+            .is_some()
+    {
+        return Ok(None);
+    }
+    let Some(legs) = ordered.into_iter().collect::<Option<Vec<_>>>() else {
+        return Ok(None);
+    };
+    Ok(Some(ScopedEntryMetadata { class, day, legs }))
+}
+
 /// Admit `principal`'s reads of this book under `capability`: the pure
 /// checks first (the holder, `read`, the `books` caveat), then expiry and
 /// revocation at the head. Historical selectors never resurrect authority:

@@ -172,7 +172,9 @@ fn parse(args: &[OsString]) -> Result<Request, Failure> {
         Some("balance") => Kind::Balance,
         _ => {
             return Err(Failure::usage(
-                "choose inclusion, consistency, prefix, or balance; run fa-verify --help",
+                "unknown or missing command; choose inclusion, consistency, prefix, balance, \
+                 document, redacted-view, evidence, access-log, state, checkpoint, scope, \
+                 doc-commit, bundle, report, scenario, ads, saft, or witness; run fa-verify --help",
             ));
         }
     };
@@ -909,12 +911,40 @@ Exit codes: 0 verified/help; 2 usage; 5 file/output I/O; 8 verification failed."
     }
 }
 
+fn version_output(json: bool) -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    if json {
+        object([
+            ("event", quote("version")),
+            ("name", quote("fa-verify")),
+            ("v", "1".into()),
+            ("version", quote(version)),
+        ])
+    } else {
+        format!("fa-verify {version}")
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // Signed checkpoints, scopes, states, documents' public commitments and
     // evidence bundles are the library grammar's (see library_cli).
     if library_cli::handles(&args) {
         return library_cli::run(args);
+    }
+    if (args.len() == 1 && matches!(args[0].to_str(), Some("--version" | "-V")))
+        || (args.len() == 2
+            && matches!(args[0].to_str(), Some("--version" | "-V"))
+            && args[1].to_str() == Some("--json"))
+    {
+        let json = args.len() == 2;
+        return match output(&version_output(json)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                diagnostic(&error.to_string());
+                ExitCode::from(5)
+            }
+        };
     }
     if args.len() == 1 && matches!(args[0].to_str(), Some("--help" | "-h" | "help")) {
         return match output(&format!("{HELP}\n\n{}", library_cli::usage())) {
@@ -952,6 +982,48 @@ fn main() -> ExitCode {
             }
             diagnostic(&failure.message);
             ExitCode::from(failure.exit)
+        }
+    }
+}
+
+#[cfg(test)]
+mod main_cli_tests {
+    use super::*;
+
+    #[test]
+    fn version_and_unknown_command_hint_are_accurate() {
+        let ver = env!("CARGO_PKG_VERSION");
+        assert_eq!(version_output(false), format!("fa-verify {ver}"));
+        let json = version_output(true);
+        assert!(json.contains("\"event\":\"version\""), "{json}");
+        assert!(json.contains("\"name\":\"fa-verify\""), "{json}");
+        assert!(json.contains(&format!("\"version\":\"{ver}\"")), "{json}");
+        assert!(!json.contains('\n'));
+
+        let failure = parse(&[OsString::from("--unknown")])
+            .err()
+            .expect("unknown command refuses");
+        assert_eq!(failure.exit, 2);
+        for cmd in [
+            "inclusion",
+            "consistency",
+            "prefix",
+            "balance",
+            "document",
+            "redacted-view",
+            "evidence",
+            "bundle",
+            "report",
+            "scenario",
+            "ads",
+            "saft",
+            "witness",
+        ] {
+            assert!(
+                failure.message.contains(cmd),
+                "missing `{cmd}` in hint: {}",
+                failure.message
+            );
         }
     }
 }

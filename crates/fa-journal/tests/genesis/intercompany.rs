@@ -165,6 +165,7 @@ fn mismatched_pairs_and_cross_entity_netting_refuse_without_any_write() {
         proposal.unit_totals = EntryPayload::fold_unit_totals(&proposal.legs).unwrap();
         let refusal = h.post(h.request(proposal, &["post"])).unwrap_err();
         assert_eq!(refusal.exit, exit::REFUSAL, "plant {plant}: {refusal}");
+        assert_eq!(fa_journal::refusal::code::INTERCOMPANY_PAIR, "FA-REF-209");
         let expected = match plant {
             2 => "FA-REF-001",
             4 => "FA-REF-102",

@@ -125,3 +125,10 @@ account_types = ["Equity"]
 meaning = "Accumulated earnings from prior periods: a PriorPeriodAdjustment case routes its cumulative equity correction here, with the earlier error period named by relates_to."
 consumers = []
 verbs = ["case"]
+
+[[role]]
+name = "dividends"
+account_types = ["Equity"]
+meaning = "Declared distributions of earnings recorded on a dedicated equity account, separate from contributed capital and retained earnings: native current-rate translation uses the original declaration's historical rate and carries prior distributions in translated retained earnings. This role does not establish an intragroup dividend-income elimination."
+consumers = []
+verbs = ["consolidate"]

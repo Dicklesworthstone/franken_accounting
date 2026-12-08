@@ -13,7 +13,7 @@ use fa::{Book, BookKeys, Entropy};
 use fa_cli::authority::{LaunchAuthority, LaunchProfile};
 use fa_cli::cli::{Files, Stdin};
 use fa_cli::entry::fa_with_authority;
-use fa_cli::json::{self, Json};
+use fa_cli::json::{self, Json, s};
 use fa_model::Entry;
 use fgdb_types::VId;
 
@@ -358,6 +358,248 @@ fn retained_spot_rate_values_native_entry_and_functional_activity_after_reopen()
     let unchanged = f.activity();
     for field in ["rows", "totals", "entries", "fold_digest"] {
         assert_eq!(data(&unchanged).get(field), data(&activity).get(field));
+    }
+}
+
+#[test]
+fn functional_branch_reads_preserve_reviewed_fx_and_their_distinct_source_prefixes() {
+    let f = Fixture::new();
+    let rate = f.rate(
+        "branch-spot",
+        "spot_close",
+        "2026-03-05",
+        "11",
+        "10",
+        "HalfEven",
+    );
+    let rate_oid = text(data(&rate), "oid");
+    let original = f.post(&f.intent("branch-original", rate_oid, "SpotClose"));
+    let original_vid = text(data(&original), "vid");
+    let original_entry = f.entry(original_vid);
+    ok(&f.book, &["draft", "new", "fx-review", "--as", "preparer"]);
+    let drafted = ok(
+        &f.book,
+        &[
+            "post",
+            "--intent",
+            &f.intent("branch-draft", rate_oid, "SpotClose"),
+            "--evidence",
+            &f.evidence,
+            "--draft",
+            "fx-review",
+            "--as",
+            "preparer",
+        ],
+    );
+    assert_eq!(text(&drafted, "event"), "draft_planned");
+    let draft_entry = text(data(&drafted), "entry");
+    ok(
+        &f.book,
+        &["scenario", "fork", "fx-case", "--date", "2026-03-05"],
+    );
+    ok(
+        &f.book,
+        &[
+            "post",
+            "--intent",
+            &f.intent("branch-scenario", rate_oid, "SpotClose"),
+            "--evidence",
+            &f.evidence,
+            "--scenario",
+            "fx-case",
+        ],
+    );
+
+    // The draft rehearses against current trunk; the scenario retains its
+    // fork. Neither may revalue its original EUR legs using this later quote.
+    let later_rate = f.rate(
+        "branch-later",
+        "spot_close",
+        "2026-03-05",
+        "9",
+        "1",
+        "HalfEven",
+    );
+    f.post(&f.intent(
+        "branch-later-sale",
+        text(data(&later_rate), "oid"),
+        "SpotClose",
+    ));
+    let before = head(&f.book);
+    for (branch, expected) in [
+        ("draft:fx-review", "1120.00 USD"),
+        ("scenario:fx-case", "220.00 USD"),
+    ] {
+        for selection in [
+            vec!["--period", "FY2026-P03"],
+            vec!["--activity", "--period", "FY2026-P03"],
+            vec!["--as-of", "2026-03-05"],
+            vec!["--fiscal-year", "2026"],
+        ] {
+            let mut args = vec!["tb", "--functional", "--branch", branch];
+            args.extend(selection);
+            let report = ok(&f.book, &args);
+            assert_eq!(text(report.get("coordinate").unwrap(), "branch"), branch);
+            assert_eq!(report.get("certificate"), Some(&Json::Null));
+            assert_eq!(text(data(&report), "base_unit"), "USD");
+            assert_eq!(
+                text(data(&report).get("totals").unwrap(), "debits"),
+                expected
+            );
+            assert_eq!(
+                text(data(&report).get("totals").unwrap(), "credits"),
+                expected
+            );
+            assert_eq!(data(&report).get("balanced"), Some(&Json::Bool(true)));
+            assert_eq!(functional_nets(&report).get("1000"), Some(&expected));
+            assert_eq!(ok(&f.book, &args), report, "fixed review is deterministic");
+            assert_eq!(head(&f.book), before, "review never publishes to trunk");
+        }
+        for (definition, line) in [
+            ("balance-sheet", "assets"),
+            ("income-statement", "net_income"),
+        ] {
+            let args = [
+                "statement",
+                definition,
+                "--functional",
+                "--for",
+                "FY2026-P03",
+                "--compare",
+                "FY2026-P02",
+                "--branch",
+                branch,
+            ];
+            let report = ok(&f.book, &args);
+            assert_eq!(text(report.get("coordinate").unwrap(), "branch"), branch);
+            assert_eq!(report.get("certificate"), Some(&Json::Null));
+            assert_eq!(data(&report).get("functional"), Some(&Json::Bool(true)));
+            assert_eq!(text(data(&report), "base_unit"), "USD");
+            assert_eq!(
+                text(data(&report), "valuation_basis"),
+                "retained-base-amounts"
+            );
+            let lines = rows(data(&report), "lines");
+            assert!(lines.iter().all(|row| text(row, "unit") == "USD"));
+            let selected = lines.iter().find(|row| text(row, "code") == line).unwrap();
+            assert_eq!(
+                rows(selected, "amounts"),
+                &[s(expected), s("0.00 USD")],
+                "{branch}: {definition} preserves original rates and comparative scope",
+            );
+            if definition == "balance-sheet" {
+                let check = lines
+                    .iter()
+                    .find(|row| text(row, "code") == "balance_check")
+                    .unwrap();
+                assert_eq!(rows(check, "amounts"), &[s("0.00 USD"), s("0.00 USD")]);
+            }
+            assert_eq!(ok(&f.book, &args), report, "fixed review is deterministic");
+            assert_eq!(head(&f.book), before, "statements never publish to trunk");
+        }
+    }
+    let trunk = f.activity();
+    assert_eq!(
+        text(data(&trunk).get("totals").unwrap(), "debits"),
+        "1010.00 USD"
+    );
+    let explicit_trunk = ok(
+        &f.book,
+        &[
+            "tb",
+            "--functional",
+            "--activity",
+            "--period",
+            "FY2026-P03",
+            "--branch",
+            "trunk",
+        ],
+    );
+    assert_eq!(explicit_trunk, trunk);
+    for definition in ["balance-sheet", "income-statement"] {
+        let mut args = vec![
+            "statement",
+            definition,
+            "--functional",
+            "--for",
+            "FY2026-P03",
+        ];
+        let implicit = ok(&f.book, &args);
+        args.extend(["--branch", "trunk"]);
+        assert_eq!(ok(&f.book, &args), implicit);
+    }
+    assert_eq!(f.entry(original_vid), original_entry);
+    let absent = ok(&f.book, &["entry", "show", draft_entry]);
+    assert_eq!(data(&absent).get("found"), Some(&Json::Bool(false)));
+    assert_eq!(head(&f.book), before);
+
+    // A scratch coordinate is neither a trunk sequence nor a portable report
+    // certificate. Enabling the fold must retain every branch boundary.
+    let output = f.dir.join("branch-must-not-certify.cert");
+    for branch in ["draft:fx-review", "scenario:fx-case"] {
+        for extra in [
+            vec!["--certify"],
+            vec!["--certificate-out", output.to_str().unwrap()],
+            vec!["--as-known-at", "HEAD"],
+            vec!["--known-at", "1"],
+            vec!["--as-currently-stated"],
+            vec!["--as-originally-reported"],
+        ] {
+            for mut args in [
+                vec!["tb", "--functional", "--period", "FY2026-P03"],
+                vec![
+                    "statement",
+                    "balance-sheet",
+                    "--functional",
+                    "--for",
+                    "FY2026-P03",
+                ],
+                vec![
+                    "statement",
+                    "income-statement",
+                    "--functional",
+                    "--for",
+                    "FY2026-P03",
+                ],
+            ] {
+                args.extend(["--branch", branch]);
+                args.extend(extra.iter().copied());
+                let (status, denied) = run(&f.book, &args, None);
+                assert_eq!(status, 2, "{args:?}: {}", denied.render());
+                assert_eq!(text(&denied, "event"), "error");
+                assert_eq!(head(&f.book), before);
+                assert!(!output.exists());
+            }
+        }
+    }
+    // A branch selector does not grant read authority, including when it
+    // names a nonexistent branch. Admission precedes any branch lookup.
+    let poster = LaunchAuthority::new(
+        f.book.clone(),
+        None,
+        "branch-post-only",
+        LaunchProfile::Preparer,
+        &["post"],
+    )
+    .unwrap();
+    for branch in ["draft:fx-review", "scenario:fx-case", "scenario:absent"] {
+        let (status, denied) = bound(
+            &poster,
+            &[
+                "statement",
+                "balance-sheet",
+                "--functional",
+                "--for",
+                "FY2026-P03",
+                "--branch",
+                branch,
+            ],
+            None,
+        );
+        assert_eq!(status, 7, "{branch}: {}", denied.render());
+        assert_eq!(denied.get("book"), Some(&Json::Null));
+        assert_eq!(denied.get("coordinate"), Some(&Json::Null));
+        assert_eq!(head(&f.book), before);
     }
 }
 
@@ -1283,8 +1525,8 @@ fn functional_activity_requires_its_explicit_scope_and_refuses_unvalued_foreign_
             "--activity",
             "--period",
             "FY2026-P03",
-            "--period",
-            "FY2026-P04",
+            "--fiscal-year",
+            "2026",
         ],
         vec![
             "--functional",
@@ -1301,9 +1543,9 @@ fn functional_activity_requires_its_explicit_scope_and_refuses_unvalued_foreign_
             "--as-of",
             "2026-03-05",
         ],
-        vec!["--functional", "--activity", "--fiscal-year", "2026"],
-        // The restatement views pin a native report's known-at; a functional
-        // report takes none of them, never silently ignoring one (fa-wrrw).
+        vec!["--functional", "--activity", "--fiscal-year", "not-a-year"],
+        // A restatement view fixes known-at, including for functional
+        // reports; it cannot silently ignore another coordinate selector.
         vec![
             "--functional",
             "--activity",
@@ -1318,13 +1560,14 @@ fn functional_activity_requires_its_explicit_scope_and_refuses_unvalued_foreign_
             "--period",
             "FY2026-P03",
             "--as-currently-stated",
+            "--as-originally-reported",
         ],
         vec![
             "--functional",
             "--period",
             "FY2026-P03",
             "--as-issued-to",
-            "board",
+            "unregistered-audience",
         ],
         vec![
             "--functional",
@@ -1332,7 +1575,7 @@ fn functional_activity_requires_its_explicit_scope_and_refuses_unvalued_foreign_
             "--period",
             "FY2026-P03",
             "--as-reported-in",
-            "C:0000000000000000000000000000000000000000000000000000000000000000",
+            "C:invalid",
         ],
     ] {
         let mut args = vec!["tb"];
@@ -1478,6 +1721,29 @@ fn a_known_at_bounded_token_reads_its_functional_prefix_but_never_head() {
     );
     assert_eq!(status, 7, "{}", denied.render());
     assert!(text(data(&denied), "message").contains("known_at"));
+    // Expanding a fiscal year enumerates the current calendar. A bounded
+    // token must be refused before it can distinguish a populated year from
+    // an absent one, even when the report itself requests its allowed prefix.
+    for year in ["2026", "2025"] {
+        for activity in [false, true] {
+            let mut args = vec![
+                "--token",
+                &token,
+                "tb",
+                "--functional",
+                "--fiscal-year",
+                year,
+                "--as-known-at",
+                &pin,
+            ];
+            if activity {
+                args.push("--activity");
+            }
+            let (status, denied) = run(&f.book, &args, None);
+            assert_eq!(status, 7, "{args:?}: {}", denied.render());
+            assert!(text(data(&denied), "message").contains("known_at"));
+        }
+    }
     assert_eq!(
         head(&f.book),
         before + access_events_since(&f.book, before),
@@ -1884,13 +2150,46 @@ fn functional_consolidation_replays_exact_valuations_and_refuses_unvalued_or_rew
         "fa:functional-consolidation:v1"
     );
     let bytes = std::fs::read(&file).unwrap();
-    assert!(bytes.starts_with(b"fa:report-certificate:v7"));
+    assert!(
+        bytes.starts_with(fa::certificate::DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT)
+    );
     let decoded = fa::ReportCertificate::decode(&bytes).unwrap();
     assert!(matches!(
         decoded.selection,
-        fa::ReportSelection::FunctionalConsolidation { .. }
+        fa::ReportSelection::DeclaredFunctionalConsolidation { .. }
     ));
     assert_eq!(decoded.canonical_bytes().unwrap(), bytes);
+    // Existing v7 artifacts retain the original role-based method and exact
+    // retained FX amounts. With no declarations the new residual path agrees.
+    let legacy_file = f.dir.join("legacy-functional-consolidation.cert");
+    {
+        let keys = BookKeys::load(&f.book.join("book.keys")).unwrap();
+        let book = Book::open_dir(&f.book, keys, Entropy::production()).unwrap();
+        let legacy = book
+            .certify_report(
+                fa::ReportSelection::FunctionalConsolidation {
+                    period: "FY2026-P03".to_string(),
+                },
+                Some(decoded.known_at),
+            )
+            .unwrap()
+            .unwrap();
+        let legacy_bytes = legacy.certificate.canonical_bytes().unwrap();
+        assert!(
+            legacy_bytes.starts_with(fa::certificate::FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT)
+        );
+        assert_ne!(legacy_bytes, bytes);
+        assert_eq!(legacy.certificate.output, decoded.output);
+        assert_eq!(
+            book.replay_report(&fa::ReportCertificate::decode(&legacy_bytes).unwrap())
+                .unwrap()
+                .unwrap()
+                .canonical_bytes()
+                .unwrap(),
+            legacy.certificate.output
+        );
+        std::fs::write(&legacy_file, legacy_bytes).unwrap();
+    }
     let reference = format!("C:{}", text(certificate, "oid"));
     for source in [reference.as_str(), file.to_str().unwrap()] {
         assert_eq!(ok(&f.book, &["replay", source]), original[0]);
@@ -1959,6 +2258,11 @@ fn functional_consolidation_replays_exact_valuations_and_refuses_unvalued_or_rew
     assert_eq!(text(data(&status), "status"), "SupersededBy");
     assert_eq!(rows(data(&status), "later_entries").len(), 1);
     assert_eq!(ok(&f.book, &["replay", &reference]), original[0]);
+    assert_eq!(
+        data(&ok(&f.book, &["replay", legacy_file.to_str().unwrap()])),
+        data(&original[0]),
+        "a fresh process still replays v7 after a later backdated posting"
+    );
 
     post(
         "group-unvalued",

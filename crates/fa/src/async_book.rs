@@ -1236,14 +1236,40 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         capability: &fa_journal::Capability,
         proposal_digest: [u8; 32],
     ) -> Outcome<crate::book::ApprovalSigningRequest> {
+        self.prepare_approval_signature_for(cx, capability, None, || Ok(proposal_digest))
+    }
+
+    /// Prepare a client's signing transcript from the complete entry. The
+    /// entry supplies both the digest and the scope admitted before key lookup.
+    pub fn prepare_entry_approval_signature(
+        &self,
+        cx: &PurposeContexts,
+        capability: &fa_journal::Capability,
+        proposal: &fa_model::EntryPayload,
+    ) -> Outcome<crate::book::ApprovalSigningRequest> {
+        self.prepare_approval_signature_for(cx, capability, Some(proposal), || {
+            proposal.proposal_digest().map_err(KernelError::from)
+        })
+    }
+
+    fn prepare_approval_signature_for(
+        &self,
+        cx: &PurposeContexts,
+        capability: &fa_journal::Capability,
+        proposal: Option<&fa_model::EntryPayload>,
+        digest: impl FnOnce() -> Result<[u8; 32], KernelError>,
+    ) -> Outcome<crate::book::ApprovalSigningRequest> {
         self.query(cx, |db, context| {
             if let Err(refusal) =
-                fa_journal::policy::admit_approval(db, context, capability, None)?
+                fa_journal::policy::admit_approval(db, context, capability, proposal)?
             {
                 return Ok(Err(refusal));
             }
+            let proposal_digest = digest()?;
             let current = match fa_journal::principal_key::active_approval_signing_key(
-                db, context, capability.holder(),
+                db,
+                context,
+                capability.holder(),
             )? {
                 Ok(Some(current)) => current,
                 Ok(None) => return Ok(Err(fa_journal::Refusal::new(
@@ -1303,6 +1329,31 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 approved_proposal_digest: proposal_digest,
                 role: 0,
             },
+            Some(fa_journal::SignedBy {
+                signature,
+                verifier: &crate::book::PRINCIPAL_SIGNATURES,
+            }),
+        )
+        .await?)
+    }
+
+    /// Verify a remote reviewer's signature in the transaction admitting
+    /// the full entry, current delegated authority and registered key.
+    pub async fn approve_entry_detached(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: fa_journal::Capability,
+        proposal: &fa_model::EntryPayload,
+        signature: fa_policy::PrincipalSignature,
+    ) -> Outcome<fa_journal::Approved> {
+        cx.commit().checkpoint().map_err(BookError::Context)?;
+        Ok(fa_journal::record_signed_approval_for(
+            &mut self.db,
+            cx,
+            &self.context,
+            capability,
+            proposal,
+            0,
             Some(fa_journal::SignedBy {
                 signature,
                 verifier: &crate::book::PRINCIPAL_SIGNATURES,
@@ -2204,9 +2255,12 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             return Ok(Err(refusal));
         }
         if tasks.is_empty() || tasks.len() > fa_model::limits::MAX_CLOSE_RUN_TASKS {
-            return Ok(Err(crate::draft_review::invalid(
-                "a close graph needs a bounded nonempty task list",
-            )));
+            return Ok(Err(crate::draft_review::invalid(format!(
+                "a close graph needs 1..={} tasks (max_close_run_tasks={}); received {}",
+                fa_model::limits::MAX_CLOSE_RUN_TASKS,
+                fa_model::limits::MAX_CLOSE_RUN_TASKS,
+                tasks.len(),
+            ))));
         }
         let ordinals = tasks.iter().filter_map(|task| match task.action {
             crate::ReviewedCloseAction::RequireCurrentStatementIssuance { ordinal } => {
@@ -2314,9 +2368,12 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         if definition.tasks.is_empty()
             || definition.tasks.len() > fa_model::limits::MAX_CLOSE_RUN_TASKS
         {
-            return Ok(Err(crate::draft_review::invalid(
-                "a close graph needs a bounded nonempty task list",
-            )));
+            return Ok(Err(crate::draft_review::invalid(format!(
+                "a close graph needs 1..={} tasks (max_close_run_tasks={}); received {}",
+                fa_model::limits::MAX_CLOSE_RUN_TASKS,
+                fa_model::limits::MAX_CLOSE_RUN_TASKS,
+                definition.tasks.len(),
+            ))));
         }
         let ordinals = definition
             .tasks
@@ -4236,6 +4293,57 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    pub(crate) fn admit_scenario_candidates(
+        &self,
+        cx: &PurposeContexts,
+        name: &str,
+        intents: &[fa_journal::PostIntent],
+        capability: &fa_journal::Capability,
+    ) -> Outcome<()> {
+        self.query(cx, |db, context| {
+            Ok(fa_journal::scenario::admit_scenario_candidates(
+                db, context, name, intents, capability,
+            )?)
+        })
+    }
+
+    /// Admit all members before scenario observation; an identical complete
+    /// retry returns its original atomic control.
+    pub fn admit_scenario_batch(
+        &self,
+        cx: &PurposeContexts,
+        name: &str,
+        batch: &fa_journal::PostBatch,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<Option<fa_journal::ScenarioRecorded>> {
+        self.query(cx, |db, context| {
+            Ok(fa_journal::scenario::admit_scenario_batch(
+                db, context, name, batch, capability,
+            )?)
+        })
+    }
+
+    pub(crate) async fn record_scenario_batch(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: fa_journal::Capability,
+        name: &str,
+        batch: fa_journal::PostBatch,
+    ) -> Outcome<fa_journal::ScenarioRecorded> {
+        let date = batch.members()[0].proposal().effective_date;
+        let description = format!("plan atomic batch into scenario {name}");
+        let req = self.scenario_request(cx, capability, date, &description)?;
+        Ok(fa_journal::scenario::plan_batch_into_scenario(
+            &mut self.db,
+            cx,
+            &self.context,
+            name,
+            batch,
+            req,
+        )
+        .await?)
+    }
+
     /// Journal `intent` into the open scenario `name`. The kernel checks its
     /// authority and shape but cannot rehearse it, so this stays inside the
     /// crate: an unrehearsed intent the
@@ -5916,6 +6024,58 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         self.query(cx, |db, _| Ok(fa_journal::post::read_entry(db, vid)?))
     }
 
+    /// Read one complete entry at HEAD under current, holder-bound authority.
+    /// Account, period, effective-date and class caveats are checked against
+    /// its projected footprint before its payload is read. An entry outside
+    /// that footprint is indistinguishable from an absent entry. This grants
+    /// neither a wider report read nor access to a referenced document.
+    /// Historical and draft-confined capabilities cannot select this HEAD read.
+    pub fn read_entry_scoped_at_head(
+        &mut self,
+        cx: &PurposeContexts,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        vid: VId,
+    ) -> Outcome<Option<(Entry, CommitSeq)>> {
+        let query = cx.query();
+        query.checkpoint().map_err(BookError::Context)?;
+        query.with_restriction(|| {
+            Ok(fa_journal::policy::read_entry_scoped_at_head(
+                &mut self.db,
+                cx,
+                &self.context,
+                principal,
+                capability,
+                vid,
+            )?)
+        })
+    }
+
+    /// Recover one visible monetary entry by its original posting namespace and
+    /// key, including corrections whose entry identity derives from their target.
+    pub fn lookup_posted_entry_at_head(
+        &mut self,
+        cx: &PurposeContexts,
+        reader: VId,
+        capability: &fa_policy::Capability,
+        posting_principal: VId,
+        key: &[u8],
+    ) -> Outcome<Option<(VId, Entry, CommitSeq)>> {
+        let query = cx.query();
+        query.checkpoint().map_err(BookError::Context)?;
+        query.with_restriction(|| {
+            Ok(fa_journal::policy::lookup_posted_entry_at_head(
+                &mut self.db,
+                cx,
+                &self.context,
+                reader,
+                capability,
+                posting_principal,
+                key,
+            )?)
+        })
+    }
+
     pub fn superseded_by(
         &self,
         cx: &PurposeContexts,
@@ -6937,6 +7097,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             &certificate.selection,
             crate::ReportSelection::Consolidation { .. }
                 | crate::ReportSelection::FunctionalConsolidation { .. }
+                | crate::ReportSelection::DeclaredConsolidation { .. }
+                | crate::ReportSelection::DeclaredFunctionalConsolidation { .. }
         );
         if certificate.book_id != self.context.book_id
             || !matches!(
@@ -6947,6 +7109,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     | crate::ReportSelection::FunctionalStatement(_)
                     | crate::ReportSelection::Consolidation { .. }
                     | crate::ReportSelection::FunctionalConsolidation { .. }
+                    | crate::ReportSelection::DeclaredConsolidation { .. }
+                    | crate::ReportSelection::DeclaredFunctionalConsolidation { .. }
                     | crate::ReportSelection::DimensionTrialBalance { .. }
                     | crate::ReportSelection::Statement(_)
                     | crate::ReportSelection::CustomStatement(_)
@@ -6973,14 +7137,19 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     | crate::ReportSelection::RegulatorySchedule(_)
             ))
             && (certificate.branch_id != fa_model::Id128::TRUNK
-                || certificate.time_selection.is_some())
+                || (certificate.time_selection.is_some()
+                    && matches!(
+                        &certificate.selection,
+                        crate::ReportSelection::CustomStatement(_)
+                            | crate::ReportSelection::RegulatorySchedule(_)
+                    )))
         {
             return Ok(Err(fa_journal::Refusal::new(
                 fa_notary::code::SCOPE_UNSUPPORTED,
                 fa_journal::exit::REFUSAL,
-                "portable functional, custom statement, regulatory schedule and consolidation reports require a sequence-selected trunk certificate",
+                "portable functional and group reports require trunk; custom and regulatory statements also require a recorded-sequence selector",
                 "plan §5.3 / §13.3 (the independent valuation profile has explicit source coordinates)",
-                "certify fa tb --functional, fa statement --functional or fa consolidate at a fixed recorded sequence before exporting",
+                "certify fa tb --functional, fa statement --functional or fa consolidate on trunk; use a fixed recorded sequence for custom or regulatory statements",
             )));
         }
         let history_start = if let ReportBundleCertificate::StatementTrace(trace) = report {
@@ -7339,6 +7508,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 | crate::ReportSelection::RegulatorySchedule(_)
                 | crate::ReportSelection::Consolidation { .. }
                 | crate::ReportSelection::FunctionalConsolidation { .. }
+                | crate::ReportSelection::DeclaredConsolidation { .. }
+                | crate::ReportSelection::DeclaredFunctionalConsolidation { .. }
         );
         let registries = if requires_registry_closure
             || matches!(
@@ -7440,6 +7611,20 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Some(Err(refusal)) => return Ok(Err(refusal)),
             Some(Ok(basis)) => basis,
         };
+        // Functional and group arithmetic use known_at, while the retained
+        // time brackets may have been observed later. Their source validators
+        // use the monetary prefix; the checkpoint must cover both coordinates.
+        if (consolidation || certificate.selection.uses_functional_valuations())
+            && journal.through_seq < closure_frontier
+        {
+            return Ok(Err(fa_journal::Refusal::new(
+                fa_notary::code::SCOPE_UNSUPPORTED,
+                fa_journal::exit::REFUSAL,
+                "the checkpoint predates the report's retained frontier",
+                "plan §13.3 (complete authenticated report inputs)",
+                "select a checkpoint covering the report's full observation frontier",
+            )));
+        }
         // The verifier authenticates migration run bodies and activation links.
         // The legacy replacement format still leaves its row alias ambiguous.
         if matches!(report, ReportBundleCertificate::StatementTrace(_))
@@ -7731,7 +7916,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     &journal,
                     &checkpoint,
                     &bytes,
-                    closure_frontier,
+                    certificate.known_at,
                     &bodies,
                     registries,
                     book_spec,
@@ -7742,7 +7927,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     &journal,
                     &checkpoint,
                     &bytes,
-                    closure_frontier,
+                    certificate.known_at,
                     &bodies,
                     registries,
                     book_spec,

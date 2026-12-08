@@ -13,7 +13,7 @@
 //! a changed pin is permitted only after all native read certificates still
 //! replay and the complete historical accounting fold reproduces the output.
 //! One-book consolidation additionally retains account-role and rounding
-//! sources, plus FX laws for functional v7. Those arithmetic and role meanings
+//! sources, plus FX laws for functional v7/v15. Those arithmetic and role meanings
 //! must match this interpreter exactly; archiving never activates old policy.
 //! Custom statements preserve their presentation-rounding law; their functional
 //! profile shares the exact FX and rounding closure of functional statements
@@ -109,6 +109,8 @@ pub(crate) fn supports(selection: &ReportSelection) -> bool {
             | ReportSelection::ExplainBalance { .. }
             | ReportSelection::Consolidation { .. }
             | ReportSelection::FunctionalConsolidation { .. }
+            | ReportSelection::DeclaredConsolidation { .. }
+            | ReportSelection::DeclaredFunctionalConsolidation { .. }
     )
 }
 
@@ -123,14 +125,36 @@ fn document(name: &str, text: &str) -> Result<Document, Refusal> {
     Ok(doc)
 }
 
-/// New procedure consumers do not change a consolidation's account selection.
-/// Accept only the exact published documents, reversing each known transition
-/// in order. Role meanings, mappings and every other consumer remain bound.
+/// Additive dividend classification and new procedure consumers preserve the
+/// older consolidation meanings. Accept only the exact published documents,
+/// reversing each known transition in order. Every retained role meaning,
+/// mapping and consumer remains bound.
 fn supported_account_roles(archived: &Document) -> Result<bool, Refusal> {
     let mut previous = document(
         "account_roles",
         include_str!("../../../../registries/account_roles.toml"),
     )?;
+    if archived == &previous {
+        return Ok(true);
+    }
+    let roles = previous
+        .arrays
+        .get_mut("role")
+        .ok_or_else(|| unavailable("the retained dividend role registry is unavailable"))?;
+    if roles
+        .pop()
+        .as_ref()
+        .and_then(|row| row.get("name"))
+        .and_then(Value::as_str)
+        != Some("dividends")
+        || roles
+            .iter()
+            .any(|row| row.get("name").and_then(Value::as_str) == Some("dividends"))
+    {
+        return Err(unavailable(
+            "the retained pre-dividend role epoch is unavailable",
+        ));
+    }
     if archived == &previous {
         return Ok(true);
     }
@@ -200,32 +224,20 @@ impl Epoch {
         })
     }
 
+    #[cfg(test)]
     fn current(book_id: Id128) -> Result<Self, Refusal> {
-        Self::new(
-            book_id,
-            REPORT_REGISTRIES
-                .iter()
-                .map(|(name, text)| ((*name).into(), (*text).into()))
-                .collect(),
-        )
+        Self::from_sources(book_id, REPORT_REGISTRIES.to_vec())
     }
 
+    #[cfg(test)]
     fn for_selection(book_id: Id128, selection: &ReportSelection) -> Result<Self, Refusal> {
-        if !matches!(
-            selection,
-            ReportSelection::ExplainBalance { .. }
-                | ReportSelection::CustomStatement(_)
-                | ReportSelection::FunctionalStatement(_)
-                | ReportSelection::FunctionalTrialBalance(_)
-                | ReportSelection::FunctionalDimensionTrialBalance { .. }
-                | ReportSelection::Consolidation { .. }
-                | ReportSelection::FunctionalConsolidation { .. }
-        ) {
-            return Self::current(book_id);
-        }
+        Self::from_sources(book_id, report_registries(selection))
+    }
+
+    fn from_sources(book_id: Id128, sources: Vec<(&str, &str)>) -> Result<Self, Refusal> {
         Self::new(
             book_id,
-            report_registries(selection)
+            sources
                 .into_iter()
                 .map(|(name, text)| (name.into(), text.into()))
                 .collect(),
@@ -624,7 +636,10 @@ pub(crate) fn stage<V: Vfs + Clone>(
         )?
         .and_then(|epoch| epoch.admit_for(&certificate.selection, &book.units)));
     }
-    let epoch = match Epoch::for_selection(book.book_id, &certificate.selection) {
+    let epoch = match Epoch::from_sources(
+        book.book_id,
+        report_registries_for_book(&certificate.selection, &book.units),
+    ) {
         Ok(epoch) => epoch,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -1033,7 +1048,13 @@ mod tests {
         let functional = ReportSelection::FunctionalConsolidation {
             period: "FY2026-P01".into(),
         };
-        for selection in [&native, &functional] {
+        let declared = ReportSelection::DeclaredConsolidation {
+            period: "FY2026-P01".into(),
+        };
+        let declared_functional = ReportSelection::DeclaredFunctionalConsolidation {
+            period: "FY2026-P01".into(),
+        };
+        for selection in [&native, &functional, &declared, &declared_functional] {
             let epoch = Epoch::for_selection(book, selection).unwrap();
             assert!(supports(selection));
             assert_eq!(epoch.closure, registry_digest(selection).unwrap());
@@ -1102,9 +1123,98 @@ mod tests {
         }
     }
 
+    fn pre_dividend_account_roles_source() -> &'static str {
+        let source = include_str!("../../../../registries/account_roles.toml");
+        let boundary = "\n[[role]]\nname = \"dividends\"\n";
+        assert_eq!(source.matches(boundary).count(), 1);
+        let (previous, dividend) = source.split_once(boundary).unwrap();
+        assert!(
+            !dividend.contains("[[role]]"),
+            "dividends was appended last"
+        );
+        previous
+    }
+
+    #[test]
+    fn consolidation_epochs_accept_only_the_exact_pre_dividend_role_document() {
+        let book = Id128([0xc8; 16]);
+        let units = fa_money::UnitRegistry::embedded().unwrap();
+        let previous_roles = pre_dividend_account_roles_source();
+        let current_roles = include_str!("../../../../registries/account_roles.toml");
+        for selection in [
+            ReportSelection::Consolidation {
+                period: "FY2026-P01".into(),
+            },
+            ReportSelection::FunctionalConsolidation {
+                period: "FY2026-P01".into(),
+            },
+            ReportSelection::DeclaredConsolidation {
+                period: "FY2026-P01".into(),
+            },
+            ReportSelection::DeclaredFunctionalConsolidation {
+                period: "FY2026-P01".into(),
+            },
+        ] {
+            let current = Epoch::for_selection(book, &selection).unwrap();
+            let mut sources = current.sources.clone();
+            let (_, roles) = sources
+                .iter_mut()
+                .find(|(name, _)| name == "account_roles")
+                .unwrap();
+            *roles = previous_roles.into();
+            let previous = Epoch::new(book, sources).unwrap();
+            assert_ne!(previous.closure, current.closure);
+            assert_eq!(
+                Epoch::decode(&previous.encode().unwrap()).unwrap(),
+                previous
+            );
+            previous.admit_for(&selection, &units).unwrap();
+            assert_eq!(
+                previous.offline_documents(&units).unwrap()[4],
+                (
+                    "account_roles".into(),
+                    document("account_roles", previous_roles)
+                        .unwrap()
+                        .canonical_bytes()
+                )
+            );
+
+            // Dividend classification was never published with either of the
+            // preceding consumer lists. Only the complete historical sequence
+            // is accepted, never a mix of individually understood changes.
+            for (from, to) in [
+                (
+                    "consumers = [\"recon.intercompany\"]\nverbs = [\"consolidate\"]",
+                    "consumers = []\nverbs = [\"consolidate\"]",
+                ),
+                (", \"graph.kiting\"", ""),
+                (
+                    "name = \"dividends\"\naccount_types = [\"Equity\"]",
+                    "name = \"dividends\"\naccount_types = [\"Expense\"]",
+                ),
+            ] {
+                assert_eq!(current_roles.matches(from).count(), 1);
+                let mut changed = current.sources.clone();
+                let (_, roles) = changed
+                    .iter_mut()
+                    .find(|(name, _)| name == "account_roles")
+                    .unwrap();
+                *roles = current_roles.replacen(from, to, 1);
+                assert_eq!(
+                    Epoch::new(book, changed)
+                        .unwrap()
+                        .admit_for(&selection, &units)
+                        .unwrap_err()
+                        .code,
+                    code::CERTIFICATE_REGISTRY_UNAVAILABLE
+                );
+            }
+        }
+    }
+
     #[test]
     fn consolidation_accepts_previous_intercompany_consumers_but_not_mixed_epochs() {
-        let source = include_str!("../../../../registries/account_roles.toml");
+        let source = pre_dividend_account_roles_source();
         let new = "consumers = [\"recon.intercompany\"]\nverbs = [\"consolidate\"]";
         assert_eq!(source.matches(new).count(), 1);
         let previous = source.replacen(new, "consumers = []\nverbs = [\"consolidate\"]", 1);
@@ -1150,6 +1260,7 @@ mod tests {
                 .iter_mut()
                 .find(|(name, _)| name == "account_roles")
                 .unwrap();
+            *roles = pre_dividend_account_roles_source().into();
             let intercompany = "consumers = [\"recon.intercompany\"]\nverbs = [\"consolidate\"]";
             assert_eq!(roles.matches(intercompany).count(), 1);
             *roles = roles.replacen(intercompany, "consumers = []\nverbs = [\"consolidate\"]", 1);
@@ -1213,6 +1324,7 @@ mod tests {
                 .unwrap()
                 .1;
             assert!(limits.ends_with("name = \"max_close_run_bytes\"\nvalue = 12288\n"));
+            assert!(limits.contains("name = \"max_close_run_tasks\"\nvalue = 16\n"));
             assert!(!limits.contains("max_kiting_transfers"));
             let changed_limits = limits.replacen(
                 "name = \"max_legs_per_entry\"\nvalue = 4096",

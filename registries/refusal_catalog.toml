@@ -1318,8 +1318,8 @@ code = "FA-REF-209"
 name = "INTERCOMPANY_PAIR"
 owners = ["fa-journal"]
 exit = "refusal"
-cite = "plan §12.3 (declared intercompany pairs are complete and reciprocal at commit)"
-fix = "use equal positive base-unit legs with opposite sides, different accounts and different declared legal entities"
+cite = "plan §12.3, FA-INV-13 (declared intercompany legs must be complete and reciprocal at commit)"
+fix = "declare equal positive base-unit amounts on opposite sides of distinct accounts belonging to two declared legal entities; balance each entity independently"
 
 # ---- Proof export (145–146) ---
 [[refusal]]

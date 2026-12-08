@@ -42,7 +42,7 @@ struct TaskInput {
 }
 
 fn task_input(files: &Files, input: &str) -> Result<String, Fail> {
-    if input.trim_start().starts_with('[') {
+    if super::inline_task_input(input) {
         if input.len() > MAX_TASK_INPUT_BYTES {
             return Err(usage("close task input exceeds 64 KiB", EXAMPLE));
         }
@@ -74,15 +74,94 @@ fn task_input(files: &Files, input: &str) -> Result<String, Fail> {
     String::from_utf8(bytes).map_err(|_| usage("close task input must be UTF-8 JSON", EXAMPLE))
 }
 
-fn task_definition(text: &str) -> Result<Vec<TaskInput>, Fail> {
+enum CloseChecklist {
+    Explicit(Vec<TaskInput>),
+    StatementPackage {
+        audience: fa_journal::IssuedTo,
+        transition: PeriodTransition,
+        include_active_definitions: bool,
+    },
+}
+
+fn parse_transition(value: &str) -> Result<PeriodTransition, Fail> {
+    match value {
+        "soft-close" => Ok(PeriodTransition::SoftClose),
+        "close" => Ok(PeriodTransition::Close),
+        "lock" => Ok(PeriodTransition::Lock),
+        other => Err(usage(
+            format!("unsupported close task transition {other}"),
+            "use soft-close, close or lock",
+        )),
+    }
+}
+
+fn checklist(text: &str) -> Result<CloseChecklist, Fail> {
     if text.len() > MAX_TASK_INPUT_BYTES {
         return Err(usage("close task input exceeds 64 KiB", EXAMPLE));
     }
     let value = crate::json::parse(text)
         .map_err(|error| usage(format!("invalid close task JSON: {error}"), EXAMPLE))?;
+    if let Json::Obj(fields) = &value {
+        if fields.iter().any(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "statement_package" | "transition" | "include_active_definitions"
+            )
+        }) {
+            return Err(usage(
+                "a statement package accepts statement_package, transition and optional include_active_definitions",
+                EXAMPLE,
+            ));
+        }
+        let audience = value
+            .get("statement_package")
+            .and_then(Json::as_str)
+            .and_then(fa_journal::IssuedTo::parse)
+            .ok_or_else(|| {
+                usage(
+                    "statement_package must name a registered issuance audience",
+                    EXAMPLE,
+                )
+            })?;
+        let transition = value
+            .get("transition")
+            .and_then(Json::as_str)
+            .ok_or_else(|| {
+                usage(
+                    "a statement package requires its terminal transition",
+                    EXAMPLE,
+                )
+            })?;
+        let include_active_definitions = match value.get("include_active_definitions") {
+            None => false,
+            Some(Json::Bool(include)) => *include,
+            Some(_) => {
+                return Err(usage(
+                    "include_active_definitions must be true or false",
+                    EXAMPLE,
+                ));
+            }
+        };
+        return Ok(CloseChecklist::StatementPackage {
+            audience,
+            transition: parse_transition(transition)?,
+            include_active_definitions,
+        });
+    }
     let rows = value
         .as_arr()
         .ok_or_else(|| usage("--tasks is a JSON array of task objects", EXAMPLE))?;
+    if rows.is_empty() || rows.len() > fa_model::limits::MAX_CLOSE_RUN_TASKS {
+        return Err(usage(
+            format!(
+                "a close graph needs 1..={} tasks (max_close_run_tasks={}); received {}",
+                fa_model::limits::MAX_CLOSE_RUN_TASKS,
+                fa_model::limits::MAX_CLOSE_RUN_TASKS,
+                rows.len(),
+            ),
+            "supply a nonempty task array within the registered count and canonical byte bounds; split larger checklists into separately named reviewed runs",
+        ));
+    }
     let mut tasks = Vec::with_capacity(rows.len());
     for row in rows {
         let Json::Obj(fields) = row else {
@@ -149,17 +228,7 @@ fn task_definition(text: &str) -> Result<Vec<TaskInput>, Fail> {
                 ReviewedCloseAction::DraftCertificate(parse_digest(digest, "certificate")?)
             }
             ("transition", _) => {
-                ReviewedCloseAction::PeriodTransition(match string("transition")? {
-                    "soft-close" => PeriodTransition::SoftClose,
-                    "close" => PeriodTransition::Close,
-                    "lock" => PeriodTransition::Lock,
-                    other => {
-                        return Err(usage(
-                            format!("unsupported close task transition {other}"),
-                            "use soft-close, close or lock; posting tasks name a retained draft certificate",
-                        ));
-                    }
-                })
+                ReviewedCloseAction::PeriodTransition(parse_transition(string("transition")?)?)
             }
             ("verify_year_end_close", Json::Int(year)) => ReviewedCloseAction::VerifyYearEndClose {
                 fiscal_year: i32::try_from(*year).map_err(|_| {
@@ -270,7 +339,7 @@ fn task_definition(text: &str) -> Result<Vec<TaskInput>, Fail> {
             action: TaskAction::Reviewed(action),
         });
     }
-    Ok(tasks)
+    Ok(CloseChecklist::Explicit(tasks))
 }
 
 fn receipt_json(receipt: &CloseTaskReceipt) -> Json {
@@ -559,91 +628,138 @@ pub(super) fn start(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ctx.out.at_prefix(&book, at);
     }
     let text = task_input(&ctx.files, input)?;
-    let inputs = task_definition(&text)?;
-    let mut drafts = BTreeSet::new();
-    let mut discover_banks = false;
-    for task in &inputs {
-        match &task.action {
-            TaskAction::Draft(draft) if !drafts.insert(draft.as_str()) => {
-                return Err(usage(
-                    format!("close tasks name draft {draft} more than once"),
-                    EXAMPLE,
-                ));
-            }
-            TaskAction::DiscoverBankCoverage => {
-                if discover_banks {
-                    return Err(usage("select automatic bank coverage only once", EXAMPLE));
-                }
-                discover_banks = true;
-            }
-            _ => {}
-        }
-    }
-    let reads_prefix = !drafts.is_empty() || discover_banks;
-    if at.is_some() != reads_prefix {
-        return Err(usage(
-            "use --as-known-at for named draft tasks or automatic bank coverage; select a sequence after staging any named drafts",
-            EXAMPLE,
-        ));
-    }
-    if inputs.len() > fa_model::limits::MAX_CLOSE_RUN_TASKS {
-        return Err(usage("a close run accepts at most 16 tasks", EXAMPLE));
-    }
-    // Resolve the one complete inventory before rehearsing or retaining any
-    // draft review. Store only the exact selected OIDs in the native graph.
-    let mut bank_coverage = if discover_banks {
-        let coverage = book.discover_bank_instrument_coverage(period, at, &capability)??;
-        Some(ReviewedCloseAction::VerifyBankInstrumentCoverage {
-            manifest_oids: coverage.manifest_oids().to_vec(),
-        })
-    } else {
-        None
-    };
-    let mut tasks = Vec::with_capacity(inputs.len());
-    let mut certificates = Vec::new();
-    for input in inputs {
-        let action = match input.action {
-            TaskAction::Reviewed(action) => action,
-            TaskAction::DiscoverBankCoverage => bank_coverage.take().ok_or_else(|| {
-                Fail::Internal("resolved automatic bank coverage is missing".into())
-            })?,
-            TaskAction::Draft(draft) => {
-                let certified =
-                    book.certify_draft_diff_at(principal, &capability, &draft, period, at)??;
-                if certified.report.entries.is_empty() {
-                    return Err(usage(
-                        format!("draft {draft} has no staged entries at that sequence"),
-                        EXAMPLE,
-                    ));
-                }
-                let digest = *certified.certificate.digest();
-                certificates.push(certified.certificate);
-                ReviewedCloseAction::DraftCertificate(digest)
-            }
-        };
-        tasks.push(ReviewedCloseTask {
-            id: input.id,
-            depends_on: input.depends_on,
-            action,
-        });
-    }
+    let checklist = checklist(&text)?;
     let description = args
         .flag("--description")
         .unwrap_or("start reviewed close run");
-    if !certificates.is_empty() {
-        book.preflight_close_run(
-            &capability,
-            name,
-            period,
-            tasks.clone(),
-            description,
-            &certificates,
-        )??;
-        for certificate in certificates {
-            book.retain_draft_diff(principal, &capability, &certificate)??;
+    let view = match checklist {
+        CloseChecklist::Explicit(inputs) => {
+            let mut drafts = BTreeSet::new();
+            let mut discover_banks = false;
+            for task in &inputs {
+                match &task.action {
+                    TaskAction::Draft(draft) if !drafts.insert(draft.as_str()) => {
+                        return Err(usage(
+                            format!("close tasks name draft {draft} more than once"),
+                            EXAMPLE,
+                        ));
+                    }
+                    TaskAction::DiscoverBankCoverage => {
+                        if discover_banks {
+                            return Err(usage("select automatic bank coverage only once", EXAMPLE));
+                        }
+                        discover_banks = true;
+                    }
+                    _ => {}
+                }
+            }
+            let reads_prefix = !drafts.is_empty() || discover_banks;
+            if at.is_some() != reads_prefix {
+                return Err(usage(
+                    "use --as-known-at for named draft tasks or automatic bank coverage; select a sequence after staging any named drafts",
+                    EXAMPLE,
+                ));
+            }
+            if inputs.len() > fa_model::limits::MAX_CLOSE_RUN_TASKS {
+                return Err(usage(
+                    format!(
+                        "a close run accepts at most {} tasks",
+                        fa_model::limits::MAX_CLOSE_RUN_TASKS
+                    ),
+                    EXAMPLE,
+                ));
+            }
+            // Resolve the one complete inventory before rehearsing or retaining any
+            // draft review. Store only the exact selected OIDs in the native graph.
+            let mut bank_coverage = if discover_banks {
+                let coverage =
+                    book.discover_bank_instrument_coverage(period, at, &capability)??;
+                Some(ReviewedCloseAction::VerifyBankInstrumentCoverage {
+                    manifest_oids: coverage.manifest_oids().to_vec(),
+                })
+            } else {
+                None
+            };
+            let mut tasks = Vec::with_capacity(inputs.len());
+            let mut certificates = Vec::new();
+            for input in inputs {
+                let action = match input.action {
+                    TaskAction::Reviewed(action) => action,
+                    TaskAction::DiscoverBankCoverage => bank_coverage.take().ok_or_else(|| {
+                        Fail::Internal("resolved automatic bank coverage is missing".into())
+                    })?,
+                    TaskAction::Draft(draft) => {
+                        let certified = book.certify_draft_diff_at(
+                            principal,
+                            &capability,
+                            &draft,
+                            period,
+                            at,
+                        )??;
+                        if certified.report.entries.is_empty() {
+                            return Err(usage(
+                                format!("draft {draft} has no staged entries at that sequence"),
+                                EXAMPLE,
+                            ));
+                        }
+                        let digest = *certified.certificate.digest();
+                        certificates.push(certified.certificate);
+                        ReviewedCloseAction::DraftCertificate(digest)
+                    }
+                };
+                tasks.push(ReviewedCloseTask {
+                    id: input.id,
+                    depends_on: input.depends_on,
+                    action,
+                });
+            }
+            if !certificates.is_empty() {
+                book.preflight_close_run(
+                    &capability,
+                    name,
+                    period,
+                    tasks.clone(),
+                    description,
+                    &certificates,
+                )??;
+                for certificate in certificates {
+                    book.retain_draft_diff(principal, &capability, &certificate)??;
+                }
+            }
+            book.start_close_run(capability, name, period, tasks, description)??
         }
-    }
-    let view = book.start_close_run(capability, name, period, tasks, description)??;
+        CloseChecklist::StatementPackage {
+            audience,
+            transition,
+            include_active_definitions,
+        } => {
+            if at.is_some() {
+                return Err(usage(
+                    "use --as-known-at for named draft tasks or automatic bank coverage; select a sequence after staging any named drafts",
+                    EXAMPLE,
+                ));
+            }
+            if include_active_definitions {
+                book.start_statement_package_close_with_active_definitions(
+                    capability,
+                    name,
+                    period,
+                    audience,
+                    transition,
+                    description,
+                )??
+            } else {
+                book.start_statement_package_close(
+                    capability,
+                    name,
+                    period,
+                    audience,
+                    transition,
+                    description,
+                )??
+            }
+        }
+    };
     ctx.out.at_book(&book)?;
     ctx.out.effective(format!("period:{}", view.body.period));
     ctx.out.event(
@@ -1241,6 +1357,73 @@ pub(super) fn step(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn task_definition(text: &str) -> Result<Vec<TaskInput>, Fail> {
+        match checklist(text)? {
+            CloseChecklist::Explicit(tasks) => Ok(tasks),
+            _ => panic!("expected explicit tasks"),
+        }
+    }
+
+    #[test]
+    fn explicit_close_checklists_accept_128_tasks_and_refuse_more_before_resolution() {
+        let input = |count| {
+            let tasks: Vec<_> = (0..count)
+                .map(|index| {
+                    format!(
+                        r#"{{"id":"t{index:03}","require_current_statement_issuance":{}}}"#,
+                        index + 1,
+                    )
+                })
+                .collect();
+            format!("[{}]", tasks.join(","))
+        };
+        for count in [127, 128] {
+            let tasks = task_definition(&input(count))
+                .unwrap_or_else(|_| panic!("valid {count}-task checklist"));
+            assert_eq!(tasks.len(), count);
+        }
+        for count in [0, 129] {
+            let Err(Fail::Usage(refusal)) = task_definition(&input(count)) else {
+                panic!("invalid {count}-task checklist must fail before source resolution");
+            };
+            assert!(refusal.message.contains("max_close_run_tasks=128"));
+            assert!(refusal.message.contains(&format!("received {count}")));
+        }
+    }
+
+    #[test]
+    fn statement_package_requires_an_audience_and_one_terminal_transition() {
+        assert!(matches!(
+            checklist(r#"{"statement_package":"auditor","transition":"lock"}"#),
+            Ok(CloseChecklist::StatementPackage {
+                audience: fa_journal::IssuedTo::Auditor,
+                transition: PeriodTransition::Lock,
+                include_active_definitions: false,
+            })
+        ));
+        assert!(matches!(
+            checklist(
+                r#"{"statement_package":"auditor","transition":"lock","include_active_definitions":true}"#
+            ),
+            Ok(CloseChecklist::StatementPackage {
+                audience: fa_journal::IssuedTo::Auditor,
+                transition: PeriodTransition::Lock,
+                include_active_definitions: true,
+            })
+        ));
+        for text in [
+            r#"{"statement_package":"auditor"}"#,
+            r#"{"statement_package":"unknown","transition":"close"}"#,
+            r#"{"statement_package":"auditor","transition":"open"}"#,
+            r#"{"statement_package":"auditor","transition":"close","skip":"income-statement"}"#,
+            r#"{"statement_package":"auditor","transition":"close","include_active_definitions":"true"}"#,
+            r#"{"statement_package":"auditor","transition":"close","include_active_definitions":null}"#,
+            r#"{"statement_package":"auditor","transition":"close","include_active_definitions":1}"#,
+        ] {
+            assert!(checklist(text).is_err());
+        }
+    }
 
     #[test]
     fn close_task_input_refuses_ambiguous_or_unimplemented_actions() {

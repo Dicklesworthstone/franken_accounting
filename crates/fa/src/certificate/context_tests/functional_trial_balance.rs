@@ -2,6 +2,8 @@
 
 #[path = "functional_maintenance.rs"]
 mod maintenance;
+#[path = "functional_trial_balance_multiperiod.rs"]
+mod multiperiod;
 
 use super::*;
 use crate::{
@@ -158,7 +160,9 @@ fn functional_dimension_slice_preserves_pending_and_exact_base_values() {
     let at = h.head();
     for selection in [
         activity(),
+        TrialBalanceSelection::Activity(vec![PERIOD.into(), "FY2026-P02".into()]),
         TrialBalanceSelection::Periods(vec![PERIOD.into()]),
+        TrialBalanceSelection::Periods(vec![PERIOD.into(), "FY2026-P02".into()]),
         TrialBalanceSelection::AsOf(day()),
     ] {
         let certified = certify_fund(&mut h, selection.clone());
@@ -590,7 +594,8 @@ fn v10_selectors_are_not_accepted_by_earlier_formats_or_as_native_unit_reports()
     assert!(ReportCertificate::decode(&native.canonical_bytes().unwrap()).is_err());
     for invalid in [
         TrialBalanceSelection::Periods(Vec::new()),
-        TrialBalanceSelection::Activity(vec![PERIOD.into(), "FY2026-P02".into()]),
+        TrialBalanceSelection::Activity(vec![PERIOD.into(), PERIOD.into()]),
+        TrialBalanceSelection::Activity(vec!["FY2026-P02".into(), PERIOD.into()]),
     ] {
         assert!(!ReportSelection::FunctionalTrialBalance(invalid).is_canonical());
     }
@@ -962,6 +967,14 @@ fn functional_trial_balance_retains_pending_cells_and_detects_cross_period_relea
         .entry_ref();
     let certificates = [
         certify(&mut h, activity()),
+        certify(
+            &mut h,
+            TrialBalanceSelection::Activity(vec![PERIOD.into(), "FY2026-P03".into()]),
+        ),
+        certify(
+            &mut h,
+            TrialBalanceSelection::Periods(vec![PERIOD.into(), "FY2026-P03".into()]),
+        ),
         certify(&mut h, TrialBalanceSelection::AsOf(day())),
     ];
     for certified in &certificates {

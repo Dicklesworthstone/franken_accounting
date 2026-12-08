@@ -17,8 +17,8 @@ use fa_journal::genesis::BookContext;
 use fa_journal::object::{self, ObjectKind};
 use fa_journal::rows::{prop, scalar_bytes};
 use fa_model::limits::{
-    MAX_BATCH_ENTRIES, MAX_PERIOD_REF_BYTES, MAX_REGISTER_CHECKPOINT_BYTES,
-    MAX_REGISTER_CHECKPOINT_CELLS,
+    MAX_PERIOD_REF_BYTES, MAX_REGISTER_CHECKPOINT_BYTES, MAX_REGISTER_CHECKPOINT_CELLS,
+    MAX_REGISTER_CHECKPOINT_PENDING_HOLDS,
 };
 use fa_model::symbols::{label, property};
 use fa_model::{Id128, Reader, Writer, domain_digest};
@@ -220,13 +220,48 @@ fn read_cells(reader: &mut Reader<'_>, period: &str) -> Result<Vec<Cell>, fa_mod
     Ok(cells)
 }
 
-fn validate_fold(through: CommitSeq, fold: &Fold) -> Result<u64, RegisterError> {
-    fold.check_pending_hold_limit()?;
+/// Exact encoded size, including the body digest. Check this before walking,
+/// hashing or cloning a large fold, and before allocating its encoded body.
+/// The hold ceiling is only a decode bound; cells and headers consume the same
+/// byte budget and can make a smaller hold map too large to checkpoint.
+fn bounded_snapshot_len(
+    book: Id128,
+    fold: &Fold,
+    previous: Option<CheckpointRef>,
+) -> Result<usize, RegisterError> {
     if fold.cells.len() > MAX_REGISTER_CHECKPOINT_CELLS
         || fold.pending.len() > MAX_REGISTER_CHECKPOINT_CELLS
+        || fold.pending_holds.len() > MAX_REGISTER_CHECKPOINT_PENDING_HOLDS
     {
         return Err(drift("complete state exceeds its registered count bounds"));
     }
+    // Format, definition length, definition oid, through, predecessor tag,
+    // distinct cell count, cells root, watermark tag, contributing entries,
+    // fold/posted digests, hold-list count, tagged column-list counts, trailer.
+    const FIXED_BYTES: usize =
+        FORMAT.len() + 4 + 32 + 8 + 1 + 8 + 32 + 1 + 8 + 32 + 32 + 4 + 2 * (1 + 4) + 32;
+    let definition = definition_bytes(book, &fold.period)?;
+    let header = FIXED_BYTES
+        .checked_add(definition.len())
+        .and_then(|bytes| bytes.checked_add(usize::from(previous.is_some()) * (8 + 32)))
+        .and_then(|bytes| bytes.checked_add(usize::from(fold.watermark.is_some()) * 8));
+    let cells = fold
+        .cells
+        .len()
+        .checked_add(fold.pending.len())
+        .and_then(|count| count.checked_mul(CELL_BYTES));
+    let holds = fold.pending_holds.len().checked_mul(HOLD_BYTES);
+    let bytes = header
+        .and_then(|header| cells.and_then(|cells| header.checked_add(cells)))
+        .and_then(|bytes| holds.and_then(|holds| bytes.checked_add(holds)))
+        .ok_or(RegisterError::Overflow)?;
+    if bytes > MAX_REGISTER_CHECKPOINT_BYTES {
+        return Err(drift("complete snapshot exceeds its registered byte bound"));
+    }
+    Ok(bytes)
+}
+
+fn validate_fold(through: CommitSeq, fold: &Fold) -> Result<u64, RegisterError> {
     let holds = u64::try_from(fold.pending_holds.len()).map_err(|_| RegisterError::Overflow)?;
     for (cells, entries) in [(&fold.cells, fold.entries), (&fold.pending, holds)] {
         if !cells.windows(2).all(|pair| pair[0].key < pair[1].key)
@@ -297,6 +332,7 @@ impl Checkpoint {
         if previous.is_some_and(|reference| reference.through >= through) {
             return Err(drift("predecessor does not precede the checkpoint"));
         }
+        bounded_snapshot_len(book, fold, previous)?;
         let cell_count = validate_fold(through, fold)?;
         let definition_oid = definition_oid(book, &fold.period)?;
         let cells_root = domain_digest(
@@ -322,7 +358,9 @@ impl Checkpoint {
     }
 
     fn body_bytes(&self) -> Result<Vec<u8>, RegisterError> {
-        let mut writer = Writer::new();
+        let bytes = bounded_snapshot_len(self.book_id, &self.fold, self.previous)?;
+        // Leave room for encode's digest trailer without growing the buffer.
+        let mut writer = Writer::with_capacity(bytes);
         writer
             .fixed(FORMAT)
             .bytes(&definition_bytes(self.book_id, &self.fold.period)?)
@@ -377,7 +415,10 @@ impl Checkpoint {
             let entries = reader.u64("checkpoint contributing entries")?;
             let fold_digest = reader.fixed("checkpoint fold digest")?;
             let posted_legs_digest = reader.fixed("checkpoint posted contribution digest")?;
-            let count = reader.count(MAX_BATCH_ENTRIES, "checkpoint pending holds")?;
+            let count = reader.count(
+                MAX_REGISTER_CHECKPOINT_PENDING_HOLDS,
+                "checkpoint pending holds",
+            )?;
             if count > reader.remaining() / HOLD_BYTES {
                 return Err(reader.invalid("checkpoint pending hold bytes"));
             }

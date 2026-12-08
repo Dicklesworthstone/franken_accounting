@@ -10,12 +10,12 @@ use fa_time::DateDay;
 use fgdb_types::{CommitSeq, VId};
 
 use crate::args::Args;
-use crate::cli::{Ctx, Fail, hex, known_at_read_flag, parse_vid, usage};
+use crate::cli::{BookRef, Ctx, Fail, hex, known_at_read_flag, parse_vid, usage};
 use crate::json::{Json, obj, s};
 
 const DEFINE: &str = "fa statement define --file layout.toml --from 2026-01-01 --key layout-v1 --plan-out layout.plan";
 const ACTIVATE: &str = "fa statement activate --plan layout.plan --approval <vid> --approval <vid>";
-const REPORT: &str = "fa statement custom --definition <name> --for FY2026-P03 [--compare FY2025-P03] [--functional] [--certify]";
+const REPORT: &str = "fa statement custom --definition <name> --for FY2026-P03 [--compare FY2025-P03] [--functional] [--certify | --branch draft:<name>|scenario:<name>]";
 const TRACE: &str = "fa statement trace --definition <company-layout> --for FY2026-P03 --before <seq> [--after HEAD|<seq>] [--functional] [--certify]";
 
 pub(crate) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
@@ -291,7 +291,7 @@ fn activate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 /// Report, trace and comparative columns share this exact selection; later
 /// activations cannot silently change the question midway through a trace.
 fn active_selection(
-    book: &Book,
+    book: &BookRef<'_>,
     who: VId,
     capability: &Capability,
     args: &Args,
@@ -444,6 +444,7 @@ fn report(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "--as-known-at",
             "--as-issued-to",
             "--as-reported-in",
+            "--branch",
             "--certificate-out",
             "--scale-digits",
             "--rounding",
@@ -545,8 +546,8 @@ fn report(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if let Some(source) = &source {
         known_at = Some(source.known_at);
     }
-    if view.is_some() {
-        crate::cli::prepare_native_certificate_history(&mut book, &cap, known_at)?;
+    if view.is_some() || matches!(book, BookRef::Replay { .. }) {
+        book.prepare_native_certificate_history(&cap, known_at)?;
     }
     let at = known_at.unwrap_or(book.head()?);
     ctx.out.at_prefix(&book, at);

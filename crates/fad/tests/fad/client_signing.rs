@@ -15,7 +15,7 @@ fn daemon_head(book: &str) -> u64 {
 #[test]
 fn client_signs_approval_while_fad_keeps_the_writer_lease_and_cannot_read_key_files() {
     let dir = tmp("client-signing");
-    let (book, _) = book(&dir);
+    let (book, evidence) = book(&dir);
     let b = book.display().to_string();
     let current_key = dir.join("controller.key").display().to_string();
     let wrong_key = dir.join("unrelated.key").display().to_string();
@@ -65,6 +65,68 @@ fn client_signs_approval_while_fad_keeps_the_writer_lease_and_cannot_read_key_fi
         &b,
         "--json",
     ]);
+    let scoped_token = dir.join("reviewer.token").display().to_string();
+    ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "controller",
+        "--profile",
+        "human",
+        "--op",
+        "read",
+        "--op",
+        "approve",
+        "--book-scope",
+        "--account",
+        "6000",
+        "--account",
+        "1000",
+        "--period",
+        "FY2026-P03",
+        "--class",
+        "Original",
+        "--ceiling",
+        "15.00 USD",
+        "--out",
+        &scoped_token,
+        "--grant",
+        "issue_capability",
+        "--grant",
+        "read",
+        "--grant",
+        "approve",
+        "--book",
+        &b,
+        "--json",
+    ]);
+    let review = |name: &str, amount: &str| {
+        let input = write(
+            &dir,
+            &format!("{name}.json"),
+            &format!(
+                r#"{{"effective_date":"2026-03-15","idempotency_key":"{name}","legs":[{{"side":"debit","account":"6000","amount":"{amount} USD"}},{{"side":"credit","account":"1000","amount":"{amount} USD"}}]}}"#
+            ),
+        );
+        let path = dir.join(format!("{name}.review")).display().to_string();
+        let reviewed = ok(&[
+            "post",
+            "--intent",
+            &input,
+            "--evidence",
+            &evidence,
+            "--review-out",
+            &path,
+            "--book",
+            &b,
+            "--json",
+        ]);
+        let digest = field(&reviewed, "review_digest").unwrap().to_owned();
+        let proposal = field(&reviewed, "proposal_digest").unwrap().to_owned();
+        (path, digest, proposal)
+    };
+    let (review_path, review_digest, proposal_digest) = review("bounded-rent", "12.00");
+    let (over_limit, over_digest, _) = review("excessive-rent", "16.00");
     let token = std::fs::read(&token_path).expect("issued holder token");
     let digest = "4a".repeat(32);
     let reg = registry().expect("verbs.toml");
@@ -204,6 +266,53 @@ fn client_signs_approval_while_fad_keeps_the_writer_lease_and_cannot_read_key_fi
         assert_eq!(exit, 7, "{out}{error}");
         assert!(out.contains("FA-REF-205"), "{out}{error}");
         assert_eq!(daemon_head(&b), recorded_head);
+        let sign_review = |path: &str, digest: &str, key: &str| {
+            fa(&[
+                "approve",
+                "--review",
+                path,
+                "--digest",
+                digest,
+                "--sign-key",
+                key,
+                "--token",
+                &scoped_token,
+                "--book",
+                &b,
+                "--via",
+                "fad",
+                "--json",
+            ])
+        };
+        for (path, digest, key) in [
+            (&over_limit, &over_digest, &current_key),
+            (&review_path, &over_digest, &current_key),
+            (&review_path, &review_digest, &wrong_key),
+        ] {
+            let (exit, refused, error) = sign_review(path, digest, key);
+            assert_ne!(exit, 0, "{refused}{error}");
+            assert_eq!(daemon_head(&b), recorded_head);
+        }
+        let (exit, reviewed, error) = sign_review(&review_path, &review_digest, &current_key);
+        assert_eq!(exit, 0, "{reviewed}{error}");
+        assert_eq!(checked(&reviewed), vec!["approved"]);
+        assert_eq!(
+            field(&reviewed, "approved_digest"),
+            Some(proposal_digest.as_str())
+        );
+        assert_eq!(field(&reviewed, "already_recorded"), Some("false"));
+        let (exit, retry, error) = sign_review(&review_path, &review_digest, &current_key);
+        assert_eq!(exit, 0, "{retry}{error}");
+        assert_eq!(field(&retry, "already_recorded"), Some("true"));
+        assert_eq!(
+            field(&retry, "approval_vid"),
+            field(&reviewed, "approval_vid")
+        );
+        assert_eq!(
+            field(&retry, "recorded_at"),
+            field(&reviewed, "recorded_at")
+        );
+        assert_eq!(daemon_head(&b), recorded_head + 1);
         (approval_vid, recorded_at)
     }));
 

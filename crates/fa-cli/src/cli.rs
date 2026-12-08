@@ -67,6 +67,7 @@ mod batch_plan;
 pub(crate) use batch_plan::emit as emit_batch_plan;
 mod correction_review;
 mod outcome_recovery;
+mod scenario_batch;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -813,6 +814,115 @@ impl BookRef<'_> {
         prepare_native_certificate_history(self, capability, known_at)
     }
 
+    pub(crate) fn functional_trial_balance(
+        &mut self,
+        capability: &Capability,
+        selection: TrialBalanceSelection,
+        known_at: Option<CommitSeq>,
+    ) -> fa::Outcome<fa::FunctionalTrialBalance> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.functional_trial_balance(&selection, known_at),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::functional_trial_balance(self, capability, selection, known_at)
+    }
+
+    pub(crate) fn consolidation(
+        &self,
+        period: &str,
+        known_at: Option<CommitSeq>,
+        capability: &Capability,
+    ) -> fa::Outcome<fa::consolidation::Consolidation> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.consolidation(period, known_at),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::consolidation(self, period, known_at, capability)
+    }
+
+    pub(crate) fn functional_consolidation(
+        &mut self,
+        principal: VId,
+        capability: &Capability,
+        period: &str,
+        known_at: Option<CommitSeq>,
+    ) -> fa::Outcome<fa::FunctionalConsolidation> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(principal, capability)? {
+                Ok(scope) => scope.functional_consolidation(period, known_at),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::functional_consolidation(self, principal, capability, period, known_at)
+    }
+
+    fn functional_statement(
+        &mut self,
+        principal: VId,
+        capability: &Capability,
+        selection: StatementSelection,
+        known_at: Option<CommitSeq>,
+    ) -> fa::Outcome<Statement> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(principal, capability)? {
+                Ok(scope) => scope.functional_statement(&selection, known_at),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::functional_statement(self, principal, capability, selection, known_at)
+    }
+
+    pub(crate) fn active_statement_definition(
+        &self,
+        capability: &Capability,
+        name: &str,
+        day: DateDay,
+        known_at: CommitSeq,
+    ) -> fa::Outcome<Option<fa::statement_definition::ActivatedStatementDefinition>> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.active_statement_definition(name, day, known_at),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::active_statement_definition(self, capability, name, day, known_at)
+    }
+
+    pub(crate) fn custom_statement(
+        &self,
+        capability: &Capability,
+        selection: fa::CustomStatementSelection,
+        known_at: Option<CommitSeq>,
+    ) -> fa::Outcome<fa::CustomStatementReport> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.custom_statement(&selection, known_at),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::custom_statement(self, capability, selection, known_at)
+    }
+
+    pub(crate) fn functional_custom_statement(
+        &mut self,
+        capability: &Capability,
+        mut selection: fa::CustomStatementSelection,
+        known_at: Option<CommitSeq>,
+    ) -> fa::Outcome<fa::CustomStatementReport> {
+        if matches!(self, Self::Replay { .. }) {
+            selection.functional = true;
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.custom_statement(&selection, known_at),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::functional_custom_statement(self, capability, selection, known_at)
+    }
+
     fn summary_trial_balance(
         &self,
         principal: VId,
@@ -1290,6 +1400,31 @@ impl BookSource<'_> {
             stamp(&self.said, &book)?;
         }
         Ok(book)
+    }
+
+    /// Admit a trunk report at the requested prefix before access recording or
+    /// coordinate stamping. Carry the authorized instant resolution across the
+    /// stamp, which resets timing evidence for a freshly opened book.
+    pub(crate) fn open_whole_book_at(
+        &mut self,
+        args: &Args,
+        out: &Out,
+        capability: &Capability,
+    ) -> Result<(BookRef<'_>, CommitSeq), Fail> {
+        let mut selected = None;
+        let book = self.open_admitted(args, |book| {
+            let scope = book.read_scope(capability.holder(), capability)??;
+            let (requested, _) = known_at_read_flag(args, book, out, capability)?;
+            let time = out.said.borrow_mut().time_selection.take();
+            let at = scope.admit_whole_book(requested)??;
+            selected = Some((at, time));
+            Ok(())
+        })?;
+        let (at, time) =
+            selected.ok_or_else(|| Fail::Internal("missing admitted whole-book prefix".into()))?;
+        out.time_selection(time.as_ref());
+        out.known_at(at);
+        Ok((book, at))
     }
 
     pub(crate) fn prepare_create(&mut self, dir: &Path) -> Result<(), Fail> {
@@ -3012,7 +3147,8 @@ pub fn bound_command_admissible(
     }
     // The typed documents (fa invoice, bill, receipt, payment) post through
     // fa post's own path, so they are trunk posts like it. So does a
-    // reclassification.
+    // reclassification or an external-feed summary.
+    let external_feed = verb == "subledger" && sub == Some("feed");
     let is_monetary_trunk_post = matches!(
         verb,
         "post"
@@ -3032,9 +3168,10 @@ pub fn bound_command_admissible(
             | "post-reserve"
             | "void-reserve"
             | "replace"
-    ) || (matches!(verb, "allocate" | "settle")
-        && sub != Some("approve")
-        && !args.switch("--approve"));
+    ) || external_feed
+        || (matches!(verb, "allocate" | "settle")
+            && sub != Some("approve")
+            && !args.switch("--approve"));
     // An Agent may rehearse a trunk post (plan §15.3): the kernel admits the
     // dry run and its plan binds the Agent's capability, so no one can commit
     // it. Allocation and settlement plans keep their own planners and
@@ -3042,7 +3179,7 @@ pub fn bound_command_admissible(
     // It may also plan the post into its draft (plan §15.2): a draft record
     // is not a trunk entry, and only a Human holding `approve` promotes it.
     // Or run it in a scenario, which never posts to trunk at all.
-    let agent_rehearsal = matches!(
+    let agent_rehearsal = (matches!(
         verb,
         "post"
             | "reverse"
@@ -3059,9 +3196,10 @@ pub fn bound_command_admissible(
             | "post-reserve"
             | "void-reserve"
             | "replace"
-    ) && (args.switch("--dry-run")
-        || args.flag("--draft").is_some()
-        || args.flag("--scenario").is_some());
+    ) || external_feed)
+        && (args.switch("--dry-run")
+            || args.flag("--draft").is_some()
+            || args.flag("--scenario").is_some());
     let agent_correction_review = (verb == "replace"
         || (verb == "reverse" && args.flag("--replace-with").is_some()))
         && (args.switch("--review-only") || args.flag("--review-out").is_some());
@@ -3242,7 +3380,7 @@ fn host_path_arguments<'a>(
     if verb == "close"
         && let Some(value) = args.flag("--tasks")
         && value != "-"
-        && !value.trim_start().starts_with('[')
+        && !crate::closing::inline_task_input(value)
     {
         paths.push(("--tasks", value.into(), HostPath::Content));
     }
@@ -3310,7 +3448,7 @@ fn host_path_arguments<'a>(
     // Flags that read a host file only under one verb (elsewhere the same
     // spelling names something else, e.g. `capability issue --template`).
     let scoped: &[&'static str] = match (verb, sub, detail) {
-        ("subledger", Some("detail"), _) => &["--input"],
+        ("subledger", Some("detail" | "feed" | "manifest"), _) => &["--input"],
         ("schedule", Some("recurring"), Some("create")) => &["--template"],
         ("case", Some("rehearse"), _) => &["--certificate"],
         ("checkpoint", Some("witness"), _) => &["--key", "--previous", "--onto"],
@@ -7742,6 +7880,12 @@ pub(crate) fn plan_document_into_scenario(
     forced: Option<EntryClass>,
     doc: &Json,
 ) -> Result<(), Fail> {
+    if args.flag_all("--scenario").len() > 1 || name.is_empty() {
+        return Err(usage(
+            "--scenario needs one nonempty name",
+            "select one scenario with --scenario <name>",
+        ));
+    }
     if args.flag("--draft").is_some() {
         return Err(usage(
             "--draft and --scenario name different intent logs; nothing was planned",
@@ -7755,12 +7899,17 @@ pub(crate) fn plan_document_into_scenario(
         ));
     }
     if doc.get("intents").is_some() {
-        return Err(usage(
-            "a batch document cannot run in a scenario yet; nothing was planned",
-            "run each intent in the scenario in turn",
-        ));
+        if forced.is_some() {
+            return Err(usage(
+                "this typed entry command accepts one intent, not a PostBatch",
+                "run the complete batch with fa batch --intent <file> --scenario <name>",
+            ));
+        }
+        return scenario_batch::run(ctx, args, name, doc);
     }
     let who = ctx.principal(args);
+    // A dependent EntryRef binds its scenario target, including its seal.
+    let reads_target = !batch_plan::dependency_targets(doc)?.is_empty();
     // A PPA rehearsal reads retained-earnings role history. These implied
     // ops apply only to the embedded owner; a bound capability is unchanged.
     let implied: &[&str] = if doc.get("relates_to").is_some() || args.flag("--relates-to").is_some()
@@ -7774,12 +7923,34 @@ pub(crate) fn plan_document_into_scenario(
     // Current authority to run intents in a scenario is admitted before the
     // book, its frontier or the scenario is disclosed.
     let mut book = ctx.books.open_admitted(args, |book| {
+        if reads_target {
+            // A named target may belong to another entry class. As with a
+            // draft dependency, a whole-book Post grant can derive the
+            // reference but gains no reusable read capability.
+            fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None)
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        }
         book.admit_scenario_plan(&capability)??;
         crate::fx::admit_intent_sources(book, &capability, doc)?;
         Ok(())
     })?;
-    let BuiltPost { request: req, .. } =
-        build_post_request(out, &mut book, args, forced, doc, who, capability)?;
+    let (built, retained) = if doc.get("fx").is_some() || doc.get("external_subledger").is_some() {
+        build_scenario_source_request(out, &mut book, args, forced, doc, who, &capability, name)?
+    } else if reads_target {
+        let mut scenario = scenario_batch::source_book(&mut book, &capability, name)?;
+        let prepared = scenario_batch::preparation_capability(&capability)?;
+        let mut built =
+            build_post_request(out, &mut scenario.book, args, forced, doc, who, prepared)?;
+        // Only the original current capability can authorize the retained Plan.
+        built.request.capability = capability;
+        (built, None)
+    } else {
+        (
+            build_post_request(out, &mut book, args, forced, doc, who, capability)?,
+            None,
+        )
+    };
+    let BuiltPost { request: req, .. } = built;
     let req = prepare_balancing_request(args, req)?;
     let intent = PostIntent::new(req.proposal, req.approvals).map_err(|e| {
         usage(
@@ -7787,12 +7958,17 @@ pub(crate) fn plan_document_into_scenario(
             "check the entry intent",
         )
     })?;
-    let p = intent.proposal();
-    let entry = fa_model::entry_vid(
-        book.context().book_id,
-        &p.principal_ref.0.to_le_bytes(),
-        &p.idempotency_key,
-    );
+    let intent = if args
+        .positional
+        .first()
+        .is_some_and(|verb| verb == "invoice")
+    {
+        crate::typed::scope_scenario_invoice(&book, &req.capability, name, &intent)?
+    } else {
+        intent
+    };
+    let intent = scenario_batch::preserve_retained_member(&book, intent, retained.as_ref())?;
+    let entry = batch_plan::proposal_vid(intent.proposal())?;
     let run = book.run_in_scenario(req.capability, name, intent)??;
     out.at_book(&book)?;
     let recorded = &run.recorded;
@@ -7815,6 +7991,100 @@ pub(crate) fn plan_document_into_scenario(
             "ran in scenario {name} as intent #{} (entry {:032x} in the scenario; trunk unchanged){}",
             run.ordinal,
             entry.0,
+            if recorded.already_recorded {
+                "; already recorded"
+            } else {
+                ""
+            }
+        ),
+    );
+    Ok(())
+}
+
+/// Derive retained-source effects at the scenario's original operation prefix.
+/// Rate evidence, external detail and independent reviews must all exist in
+/// that isolated history. Later trunk deliveries and attestations cannot
+/// enter a frozen counterfactual or change the basis of its exact retry.
+#[allow(clippy::too_many_arguments)]
+fn build_scenario_source_request(
+    out: &Out,
+    book: &mut Book,
+    args: &Args,
+    forced: Option<EntryClass>,
+    doc: &Json,
+    principal: VId,
+    capability: &Capability,
+    name: &str,
+) -> Result<(BuiltPost, Option<PostIntent>), Fail> {
+    let key = req_str(doc, "idempotency_key", "intent")?;
+    let source_key = if args
+        .positional
+        .first()
+        .is_some_and(|verb| verb == "invoice")
+    {
+        crate::typed::scope_scenario_invoice_key(book, capability, name, key.as_bytes())?
+    } else {
+        key.as_bytes().to_vec()
+    };
+    let (mut scenario, retained) =
+        book.materialize_scenario_intent_source(capability, name, &source_key)??;
+    let prepared = scenario_batch::preparation_capability(capability)?;
+    let mut built = build_post_request(
+        out,
+        &mut scenario.book,
+        args,
+        forced,
+        doc,
+        principal,
+        prepared,
+    )?;
+    // The preparation grant exists only inside the isolated scratch history.
+    built.request.capability = capability.clone();
+    Ok((built, retained))
+}
+
+/// One complete receipt for every atomic counterfactual operation. Typed
+/// invoices and generic batches share the record, ordering and retry contract.
+pub(crate) fn emit_scenario_batch(
+    out: &Out,
+    book: &Book,
+    name: &str,
+    batch: &PostBatch,
+    run: &fa::ScenarioBatchRun,
+) -> Result<(), Fail> {
+    let members = batch
+        .members()
+        .iter()
+        .enumerate()
+        .map(|(index, member)| {
+            let entry = batch_plan::proposal_vid(member.proposal())?;
+            Ok(obj(vec![
+                ("ordinal", Json::Int((run.ordinal + index) as i128)),
+                ("entry", s(format!("{:032x}", entry.0))),
+            ]))
+        })
+        .collect::<Result<Vec<_>, Fail>>()?;
+    let recorded = &run.recorded;
+    out.at_book(book)?;
+    out.event(
+        "scenario_batch_run",
+        vec![
+            ("scenario", s(format!("{:032x}", recorded.scenario.0))),
+            ("name", s(name)),
+            (
+                "control_entry",
+                s(format!("{:032x}", recorded.control_entry.0)),
+            ),
+            ("recorded_at", Json::Int(i128::from(recorded.recorded_at.0))),
+            ("already_recorded", Json::Bool(recorded.already_recorded)),
+            ("ordinal", Json::Int(run.ordinal as i128)),
+            ("members", Json::Arr(members)),
+            ("rehearsed", Json::Bool(!run.rehearsed.is_empty())),
+        ],
+        &format!(
+            "ran atomic batch in scenario {name} as {} intents from #{}{}",
+            batch.members().len(),
+            run.ordinal,
             if recorded.already_recorded {
                 "; already recorded"
             } else {
@@ -8895,6 +9165,48 @@ pub(crate) fn build_original_post_intent(
             "check the typed document's inputs",
         )
     })
+}
+
+/// Build and bind the invoice member before its scenario inventory relief.
+/// FX retries recover their original seals after valuation and key scoping,
+/// so the following native disposal members see the same immutable invoice.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_scenario_invoice_intent(
+    out: &Out,
+    book: &mut Book,
+    args: &Args,
+    doc: &Json,
+    principal: VId,
+    capability: &Capability,
+    name: &str,
+) -> Result<PostIntent, Fail> {
+    let (invoice, retained) = if doc.get("fx").is_some() {
+        let (built, retained) = build_scenario_source_request(
+            out,
+            book,
+            args,
+            Some(EntryClass::ORIGINAL),
+            doc,
+            principal,
+            capability,
+            name,
+        )?;
+        let invoice =
+            PostIntent::new(built.request.proposal, built.request.approvals).map_err(|error| {
+                usage(
+                    format!("invalid scenario invoice: {error}"),
+                    "check the typed document's inputs",
+                )
+            })?;
+        (invoice, retained)
+    } else {
+        (
+            build_original_post_intent(out, book, args, doc, principal, capability.clone())?,
+            None,
+        )
+    };
+    let invoice = crate::typed::scope_scenario_invoice(book, capability, name, &invoice)?;
+    scenario_batch::preserve_retained_member(book, invoice, retained.as_ref())
 }
 
 /// The timing fields of an entry intent, and the earlier period an
@@ -12243,16 +12555,12 @@ fn approve_any_review_bytes(
     }
 }
 
-/// Approve the exact sealed entry, without reconstructing its description,
-/// replacing its evidence or deriving a class from a caller-supplied flag.
-/// This is an approval of a supplied proposal, not a posting rehearsal or
-/// a claim that its source observations or accounting laws still hold.
-fn approve_post_review_bytes(
-    ctx: &mut Ctx<'_>,
-    args: &Args,
+/// Validate the portable, approval-free entry and the independently held
+/// review digest before deriving the proposal a direct or remote caller signs.
+pub(crate) fn checked_entry_approval_review(
     bytes: &[u8],
     expected_digest: [u8; 32],
-) -> Result<(), Fail> {
+) -> Result<PostIntent, Fail> {
     let review = PostIntent::decode_review(bytes).map_err(|error| {
         usage(
             format!("invalid entry approval review: {error}"),
@@ -12275,6 +12583,20 @@ fn approve_post_review_bytes(
             "approve the original unapproved review; supply each returned approval only when restoring it for posting",
         ));
     }
+    Ok(review)
+}
+
+/// Approve the exact sealed entry, without reconstructing its description,
+/// replacing its evidence or deriving a class from a caller-supplied flag.
+/// This is an approval of a supplied proposal, not a posting rehearsal or
+/// a claim that its source observations or accounting laws still hold.
+fn approve_post_review_bytes(
+    ctx: &mut Ctx<'_>,
+    args: &Args,
+    bytes: &[u8],
+    expected_digest: [u8; 32],
+) -> Result<(), Fail> {
+    let review = checked_entry_approval_review(bytes, expected_digest)?;
     let capability = ctx.capability(args, &["read", "approve"])?;
     // Judge the supplied proposal's actor, operation, book, class and amount
     // ceilings before opening storage. Account subtrees and calendar periods
@@ -14415,7 +14737,7 @@ pub(crate) fn periods_selector(periods: &[String]) -> String {
     }
 }
 
-fn time_selection_json(time: &fa::InstantSelection) -> Json {
+pub(crate) fn time_selection_json(time: &fa::InstantSelection) -> Json {
     let resolution = &time.resolution;
     let tick = |tick: &fa_time::TimeObservation, entry: VId| {
         obj(vec![
@@ -15681,14 +16003,14 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
     }
     let functional = args.switch("--functional");
     if functional
-        && (matches!(
+        && matches!(
             args.positional[1].as_str(),
             "issue" | "issuances" | "lint" | "regulatory" | "equity-roll-forward"
-        ) || args.flag("--branch").is_some())
+        )
     {
         return Err(usage(
-            "--functional selects a trunk balance sheet, income statement, statement diff or publication trace; issue a retained functional certificate with statement issue --certificate, and read branch workflows without --functional",
-            "fa statement balance-sheet --functional --for <period> [--as-originally-reported | --as-issued-to <audience> | --as-reported-in C:<oid>]",
+            "--functional selects a balance sheet, income statement, statement diff or publication trace; issue a retained functional certificate with statement issue --certificate, and use --branch draft:<name>|scenario:<name> for an uncertified statement review",
+            "fa statement balance-sheet --functional --for <period> [--branch draft:<name>|scenario:<name>]",
         ));
     }
     // Statement issuance (plan §12.5, bead fa-wrrw).
@@ -26374,41 +26696,105 @@ fn recover_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
 }
 
+/// A posting principal identifies the original namespace. The current
+/// capability alone grants visibility of the resulting complete entry.
+enum EntrySelector<'a> {
+    Vid(&'a str, VId),
+    PostingKey { principal: VId, key: &'a str },
+}
+
 fn entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let out = &ctx.out;
     match args.positional.get(1).map(String::as_str) {
-        Some("show") => {
-            let vid_s = args.positional.get(2).ok_or_else(|| {
-                usage(
-                    "entry show needs a vid (32 hex)",
-                    "fa entry show <vid> --book <dir>",
-                )
-            })?;
-            let vid = u128::from_str_radix(vid_s, 16).map_err(|_| {
-                usage(
-                    format!("`{vid_s}` is not a 32-hex vid"),
-                    "use the `vid` from the posted event",
-                )
-            })?;
+        Some(command @ ("show" | "lookup")) => {
+            let selector = if command == "lookup" {
+                const EXAMPLE: &str = "fa entry lookup <original-posting-principal> <idempotency-key> --book <dir> --json";
+                let [_, _, principal, key] = args.positional.as_slice() else {
+                    return Err(usage(
+                        "entry lookup requires the posting principal and exact key",
+                        EXAMPLE,
+                    ));
+                };
+                if principal.is_empty()
+                    || key.is_empty()
+                    || key.len() > fa_model::limits::MAX_IDEMPOTENCY_KEY_BYTES
+                {
+                    return Err(usage(
+                        "supply a nonempty principal and a bounded posting key",
+                        EXAMPLE,
+                    ));
+                }
+                EntrySelector::PostingKey {
+                    principal: principal_vid(principal),
+                    key,
+                }
+            } else {
+                let vid_s = args.positional.get(2).ok_or_else(|| {
+                    usage(
+                        "entry show needs a vid (32 hex)",
+                        "fa entry show <vid> --book <dir>",
+                    )
+                })?;
+                let vid = u128::from_str_radix(vid_s, 16).map_err(|_| {
+                    usage(
+                        format!("`{vid_s}` is not a 32-hex vid"),
+                        "use the `vid` from the posted event",
+                    )
+                })?;
+                EntrySelector::Vid(vid_s, VId(vid))
+            };
             let who = ctx.principal(args);
             let capability = ctx.capability(args, &["read"])?;
-            // The entry's period is known only once it is read, so a
-            // `periods` or `effective` caveat refuses the read before it,
-            // and a known-at pin refuses the head (doctrine 8, fa-0x0).
+            let mut scoped_entry = None;
+            let mut keyed_entry = None;
             let book = ctx.books.open_admitted(args, |book| {
-                book.read_scope(who, &capability)??
-                    .admit_whole_book(None)??;
+                match selector {
+                    EntrySelector::PostingKey { principal, key } => {
+                        keyed_entry = book.lookup_posted_entry_at_head(
+                            who,
+                            &capability,
+                            principal,
+                            key.as_bytes(),
+                        )??;
+                    }
+                    EntrySelector::Vid(_, vid) if capability.is_scoped() => {
+                        scoped_entry =
+                            Some(book.read_entry_scoped_at_head(who, &capability, vid)??);
+                    }
+                    EntrySelector::Vid(_, _) => {
+                        book.read_scope(who, &capability)??
+                            .admit_whole_book(None)??;
+                    }
+                }
                 Ok(())
             })?;
             let units = &book.context().units;
             let seal_key = &book.context().seal_key;
-            // The entry's period is known only once it is read, so a
-            // `periods` or `effective` caveat refuses the read before it,
-            // and a known-at pin refuses the head (doctrine 8, fa-0x0).
-            match book
-                .read_scope(who, &capability)??
-                .read_entry(VId(vid), None)??
-            {
+            let canonical_vid;
+            let (vid_s, selected) = match selector {
+                EntrySelector::Vid(text, vid) => (
+                    text,
+                    match scoped_entry {
+                        Some(entry) => entry,
+                        None => book
+                            .read_scope(who, &capability)??
+                            .read_entry(vid, None)??,
+                    },
+                ),
+                EntrySelector::PostingKey { .. } => {
+                    let Some((vid, entry, at)) = keyed_entry else {
+                        out.event(
+                            "entry_lookup_unknown",
+                            vec![("status", s("Unknown"))],
+                            "No matching posting is visible. The publication outcome remains unknown.",
+                        );
+                        return Ok(());
+                    };
+                    canonical_vid = format!("{:032x}", vid.0);
+                    (canonical_vid.as_str(), Some((entry, at)))
+                }
+            };
+            match selected {
                 None => {
                     // Every field is always present; absence is spelled null.
                     let mut fields = vec![("found", Json::Bool(false)), ("vid", s(vid_s))];

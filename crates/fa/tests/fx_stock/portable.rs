@@ -96,12 +96,44 @@ fn functional_exports_recompute_stock_activity_rates_and_the_original_known_pref
     fixture.post(b"portable-spot", day(1, 5), 10_000, 11);
     average_post(&mut fixture);
     let certificates: Vec<_> = [
-        TrialBalanceSelection::AsOf(day(2, 28)),
-        TrialBalanceSelection::Periods(vec!["FY2026-P02".into()]),
-        TrialBalanceSelection::Activity(vec!["FY2026-P02".into()]),
+        (TrialBalanceSelection::AsOf(day(2, 28)), 17_000i128, 2u64),
+        (
+            TrialBalanceSelection::Periods(vec!["FY2026-P02".into()]),
+            17_000,
+            2,
+        ),
+        (
+            TrialBalanceSelection::Activity(vec!["FY2026-P02".into()]),
+            6_000,
+            1,
+        ),
+        (
+            TrialBalanceSelection::Periods(vec!["FY2026-P01".into(), "FY2026-P02".into()]),
+            17_000,
+            2,
+        ),
+        (
+            TrialBalanceSelection::Activity(vec!["FY2026-P01".into(), "FY2026-P02".into()]),
+            17_000,
+            2,
+        ),
+        (
+            TrialBalanceSelection::Activity(vec!["FY2026-P01".into(), "FY2026-P03".into()]),
+            11_000,
+            1,
+        ),
+        (
+            TrialBalanceSelection::Activity(
+                (1..=12)
+                    .map(|month| format!("FY2026-P{month:02}"))
+                    .collect(),
+            ),
+            17_000,
+            2,
+        ),
     ]
     .into_iter()
-    .map(|selection| certify(&mut fixture, selection))
+    .map(|(selection, debits, entries)| (certify(&mut fixture, selection), debits, entries))
     .collect();
     fixture.rate(
         day(1, 5),
@@ -111,7 +143,7 @@ fn functional_exports_recompute_stock_activity_rates_and_the_original_known_pref
     fixture.post(b"portable-late-backdate", day(1, 20), 2_000, 13);
     let state = checkpoint(&mut fixture.book);
     let before = fixture.book.head().unwrap();
-    for certificate in &certificates {
+    for (certificate, expected_debits, expected_entries) in &certificates {
         let produced = produce(&mut fixture, state, certificate);
         let again = produce(&mut fixture, state, certificate);
         assert_eq!(produced.bundle.bytes, again.bundle.bytes);
@@ -126,7 +158,25 @@ fn functional_exports_recompute_stock_activity_rates_and_the_original_known_pref
         assert_eq!(verified.known_at, certificate.known_at.0);
         assert_eq!(verified.certificate_digest, certificate.digest);
         assert_eq!(verified.unit_universe_source, "authenticated-registry");
-        assert!(verified.functional_trial_balance.is_some());
+        let functional = verified.functional_trial_balance.as_ref().unwrap();
+        assert_eq!(
+            functional
+                .cells
+                .iter()
+                .map(|cell| cell.debits)
+                .sum::<i128>(),
+            *expected_debits
+        );
+        assert_eq!(
+            functional
+                .cells
+                .iter()
+                .map(|cell| cell.credits)
+                .sum::<i128>(),
+            *expected_debits
+        );
+        assert_eq!(functional.entries, *expected_entries);
+        assert!(functional.pending.is_empty());
         assert!(verified.statement.is_none());
         assert!(verified.rows.is_empty());
         assert!(
@@ -441,3 +491,6 @@ mod settlements;
 
 #[path = "portable/migration.rs"]
 mod migration;
+
+#[path = "portable/instant.rs"]
+mod instant;

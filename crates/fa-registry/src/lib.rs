@@ -59,7 +59,7 @@ const SYMBOLS: &str = include_str!("../../../registries/symbols.toml");
 /// The law registries `fa law list|show` reads, embedded at build time:
 /// `(family, the array that holds its laws, the registry text)` (plan
 /// §6.2–§6.4; Appendix D "Chart and registries").
-pub const LAW_REGISTRIES: [(&str, &str, &str); 7] = [
+pub const LAW_REGISTRIES: [(&str, &str, &str); 8] = [
     ("rounding", "law", ROUNDING_LAWS),
     (
         "allocation",
@@ -70,6 +70,11 @@ pub const LAW_REGISTRIES: [(&str, &str, &str); 7] = [
         "proportional-post",
         "law",
         include_str!("../../../registries/proportional_post_laws.toml"),
+    ),
+    (
+        "commodity",
+        "law",
+        include_str!("../../../registries/commodity_laws.toml"),
     ),
     ("conversion", "conversion_law", g0::CONVERSION_LAWS_TOML),
     ("fx", "law", g0::FX_LAWS_TOML),
@@ -661,6 +666,12 @@ impl Admissibility {
             .get_or_init(|| Self::parse(EntryClasses::embedded_ref()?, ADMISSIBILITY))
             .as_ref()
             .map_err(Clone::clone)
+    }
+
+    /// The process-wide law compiled from the immutable embedded registries.
+    /// Posting and scheduling can share it across batch members and books.
+    pub fn shared_embedded() -> Result<&'static Self, RegistryError> {
+        Self::embedded_ref()
     }
 
     pub fn embedded(classes: &EntryClasses) -> Result<Self, RegistryError> {

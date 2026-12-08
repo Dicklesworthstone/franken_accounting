@@ -1853,7 +1853,8 @@ fn verify_automatic_selection<V: Vfs + Clone>(
     let Some(event) = batch.automatic_event() else {
         return Ok(Ok(()));
     };
-    let selected = match crate::rule::automatic_rules_at(db, book, capability, event, at)? {
+    let selected = match crate::rule::complete_automatic_rules_at(db, book, capability, event, at)?
+    {
         Ok(selected) => selected,
         Err(refusal) => return Ok(Err(refusal)),
     };

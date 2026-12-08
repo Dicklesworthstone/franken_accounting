@@ -114,3 +114,109 @@ to_scale = 0
 numerator = "12"
 denominator = "1"
 rounding_law = "HalfEven"
+
+# Exact unit definitions only. Density is measured evidence per site.
+
+[[conversion_law]]
+id = 9
+version = 1
+name = "ShortTonsToKilograms"
+kind = "unit_conversion"
+from_code = "TON"
+from_scale = 8
+to_code = "KG"
+to_scale = 6
+numerator = "45359237"
+denominator = "50000"
+rounding_law = "HalfEven"
+
+[[conversion_law]]
+id = 10
+version = 1
+name = "KilogramsToShortTons"
+kind = "unit_conversion"
+from_code = "KG"
+from_scale = 6
+to_code = "TON"
+to_scale = 8
+numerator = "50000"
+denominator = "45359237"
+rounding_law = "HalfEven"
+
+[[conversion_law]]
+id = 11
+version = 1
+name = "TonnesToKilograms"
+kind = "unit_conversion"
+from_code = "TONNE"
+from_scale = 8
+to_code = "KG"
+to_scale = 6
+numerator = "1000"
+denominator = "1"
+rounding_law = "HalfEven"
+
+[[conversion_law]]
+id = 12
+version = 1
+name = "KilogramsToTonnes"
+kind = "unit_conversion"
+from_code = "KG"
+from_scale = 6
+to_code = "TONNE"
+to_scale = 8
+numerator = "1"
+denominator = "1000"
+rounding_law = "HalfEven"
+
+[[conversion_law]]
+id = 13
+version = 1
+name = "ShortTonsToTonnes"
+kind = "unit_conversion"
+from_code = "TON"
+from_scale = 8
+to_code = "TONNE"
+to_scale = 8
+numerator = "45359237"
+denominator = "50000000"
+rounding_law = "HalfEven"
+
+[[conversion_law]]
+id = 14
+version = 1
+name = "TonnesToShortTons"
+kind = "unit_conversion"
+from_code = "TONNE"
+from_scale = 8
+to_code = "TON"
+to_scale = 8
+numerator = "50000000"
+denominator = "45359237"
+rounding_law = "HalfEven"
+
+[[conversion_law]]
+id = 15
+version = 1
+name = "CubicYardsToCubicMeters"
+kind = "unit_conversion"
+from_code = "YD3"
+from_scale = 6
+to_code = "M3"
+to_scale = 12
+numerator = "1493271207"
+denominator = "1953125000"
+rounding_law = "HalfEven"
+
+[[conversion_law]]
+id = 16
+version = 1
+name = "CubicMetersToCubicYards"
+kind = "unit_conversion"
+from_code = "M3"
+from_scale = 12
+to_code = "YD3"
+to_scale = 6
+numerator = "1953125000"
+denominator = "1493271207"
+rounding_law = "HalfEven"

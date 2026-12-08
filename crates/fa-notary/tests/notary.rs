@@ -177,6 +177,25 @@ impl Harness {
             .expect("tick admitted")
     }
 
+    /// Independent oracle from the certified graph query used by the original
+    /// checkpoint producer, including when the delta window is unavailable.
+    fn certified_chain_at(&self, through: CommitSeq) -> [u8; 32] {
+        let params = fgdb_gql::GqlParameters::new()
+            .with_uint64("at", through.0)
+            .unwrap();
+        let (_, certificate) = self
+            .db
+            .execute_certified(
+                &self.ctx().query(),
+                "MATCH (n:Entry) FOR SYSTEM_TIME AS OF SEQ $at RETURN COUNT(*) AS c",
+                &params,
+                self.book.symbols.clone(),
+                fgdb_gql::GqlQueryPolicy::new(1 << 24, 1, 1 << 26, 1 << 20),
+            )
+            .unwrap();
+        certificate.snapshot_identity.0
+    }
+
     /// Publish a first state and a correctly signed checkpoint atomically,
     /// choosing its time reference explicitly. This constructs genuine legacy
     /// bytes, or an originally published invalid reference, without rewriting
@@ -213,25 +232,12 @@ impl Harness {
         let payload = state.canonical_bytes().unwrap();
         let oid = state_oid(&payload);
         let vid = state_vid(&oid);
-        let params = fgdb_gql::GqlParameters::new()
-            .with_uint64("at", through.0)
-            .unwrap();
-        let (_, certificate) = self
-            .db
-            .execute_certified(
-                &ctx.query(),
-                "MATCH (n:Entry) FOR SYSTEM_TIME AS OF SEQ $at RETURN COUNT(*) AS c",
-                &params,
-                self.book.symbols.clone(),
-                fgdb_gql::GqlQueryPolicy::new(1 << 24, 1, 1 << 26, 1 << 20),
-            )
-            .unwrap();
         let signed = fa_notary::TransparencyCheckpoint::sign(
             fa_notary::checkpoint::CheckpointBody {
                 statement: journal.statement(),
                 state_oid: oid,
                 scope_index_root: fa_notary::ScopeIndex::of(&journal).root(),
-                substrate_chain_commitment: certificate.snapshot_identity.0,
+                substrate_chain_commitment: self.certified_chain_at(through),
                 witness_policy_oid: None,
                 time_evidence_oid,
             },
@@ -1262,6 +1268,48 @@ fn a_rewritten_state_or_dangling_head_is_a_finding_and_blocks_checkpoints() {
     let refused = h.checkpoint_refusal();
     assert_eq!(refused.code, code::ACCUMULATOR_DRIFT);
     assert_eq!(refused.exit, exit::VERIFICATION);
+}
+
+#[test]
+fn checkpoint_refuses_to_fork_a_cleared_or_rewound_head() {
+    for clear_head in [false, true] {
+        let mut h = harness();
+        let ctx = h.ctx();
+        let mut memo = fa_notary::CarriedAccumulator::default();
+        let (first, _) = h
+            .runtime
+            .block_on(fa_notary::checkpoint_carried_counted(
+                &mut h.db, &ctx, &h.book, &h.signer, &mut memo,
+            ))
+            .unwrap();
+        let first = first.unwrap().stored;
+        h.post(h.rent, 5, b"after-first");
+        let second = h.checkpoint();
+
+        // The retained memo still matches the first genuine publication.
+        // Rewinding the pointer must not turn it into the parent of a fork.
+        let mut change = WriteBatch::new(relation::DERIVED_FROM);
+        change.set_vertex_property(
+            book_root(),
+            property::ACCUMULATOR_HEAD,
+            (!clear_head).then(|| CanonicalScalar::bytes(first.oid.0.to_vec()).unwrap()),
+        );
+        h.write_raw(change);
+        let frontier = h.db.frontier().unwrap();
+        let found = verify_accumulator(&h.db, &ctx, &h.book, &h.signer).unwrap();
+        assert!(found.unchained.contains(&second.vid));
+        let (outcome, _) = h
+            .runtime
+            .block_on(fa_notary::checkpoint_carried_counted(
+                &mut h.db, &ctx, &h.book, &h.signer, &mut memo,
+            ))
+            .unwrap();
+        for refused in [outcome.unwrap_err(), h.checkpoint_refusal()] {
+            assert_eq!(refused.code, code::ACCUMULATOR_DRIFT);
+            assert_eq!(refused.exit, exit::VERIFICATION);
+        }
+        assert_eq!(h.db.frontier().unwrap(), frontier);
+    }
 }
 
 /// WhiteCreek's predecessor review (fa-l3c): a well-hashed predecessor whose
@@ -2620,6 +2668,16 @@ fn checkpoints_are_signed_by_the_book_key_and_forgeries_are_refused() {
     assert_ne!(
         later.substrate_chain_commitment,
         signed.substrate_chain_commitment
+    );
+    // The retained-marker shortcut must sign exactly the bytes the original
+    // certified-query writer signed, including at a historical frontier.
+    assert_eq!(
+        signed.substrate_chain_commitment,
+        h.certified_chain_at(c.stored.state.through_seq)
+    );
+    assert_eq!(
+        later.substrate_chain_commitment,
+        h.certified_chain_at(next.stored.state.through_seq)
     );
 
     let cp = &c.checkpoint.checkpoint;
@@ -5292,6 +5350,7 @@ fn accumulator_shared_observation_requires_a_complete_retained_delta_window() {
     let ctx = h.ctx();
     let (before, work) =
         fa_notary::verify_accumulator_counted(&h.db, &ctx, &h.book, &h.signer).unwrap();
+    assert!(before.is_green(), "{before:?}");
     assert_eq!(work.shared_prefixes, 2, "{work:?}");
     let Harness {
         runtime,
@@ -5538,15 +5597,23 @@ fn carried_checkpoint_reads_stay_flat_with_depth_and_refuse_a_changed_ancestor()
     let mut first_state = None;
     let mut latest_tick = None;
     for index in 0..7u8 {
-        h.post(h.rent, 100, &[b'd', index]);
-        literal.post(literal.rent, 100, &[b'd', index]);
-        if matches!(index, 1 | 3 | 5) {
-            let observed = 1_000 + u64::from(index);
-            let corroborated = index != 3;
-            let tick = h.tick(observed, corroborated);
-            literal.tick(observed, corroborated);
-            latest_tick = Some(Oid(tick.entry_ref.entry_digest));
-        }
+        // Exercise posted, time-only (corroborated and uncorroborated) and empty
+        // suffixes against a separate book that re-derives the signed fields from
+        // the whole journal.
+        let (entries, scope_rebuilds) = match index {
+            2 | 5 => {
+                let tick = h.tick(100 + u64::from(index), index == 2);
+                literal.tick(100 + u64::from(index), index == 2);
+                latest_tick = Some(Oid(tick.entry_ref.entry_digest));
+                (1, 0)
+            }
+            3 | 6 => (0, 0),
+            _ => {
+                h.post(h.rent, 100, &[b'd', index]);
+                literal.post(literal.rent, 100, &[b'd', index]);
+                (1, 1)
+            }
+        };
         let meter = fa_journal::op_witness::begin();
         let (outcome, work) = h
             .runtime
@@ -5572,9 +5639,12 @@ fn carried_checkpoint_reads_stay_flat_with_depth_and_refuse_a_changed_ancestor()
             checkpoint.checkpoint.checkpoint.body.time_evidence_oid,
             latest_tick
         );
+        assert_eq!(checkpoint.leaf_kinds, reference.leaf_kinds);
+        assert_eq!(work.publication_scope_rebuilds, scope_rebuilds);
         if index == 0 {
             first_state = Some(checkpoint.stored.vid);
         } else {
+            assert_eq!(work.publication_time_entries, entries);
             assert_eq!(work.journal_full_reads, 0, "{work:?}");
             assert_eq!(census.vertex_scans, 0, "{census:?}");
             reads.push(census.point_reads);

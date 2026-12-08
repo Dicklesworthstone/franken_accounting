@@ -24,7 +24,7 @@
 > from 4,174 to 40,473 rows. [Operation counts and reproducible assertion](docs/NEGATIVE_EVIDENCE.md#2026-11-23--warm-checkpoint-reads-grew-with-the-number-of-predecessors).
 
 > **Status (2026-11-23): implementation in progress.**
-> The Rust workspace includes the embedded library, persistent CLI, book writer-lease daemon and registered MCP tools, exact money and calendar primitives, G0 constitutional registries and `tools/registry-check`, chart installation (with embedded chart templates), period transitions, posting and reasoned reversal, register folds and their verify targets (`fa verify book` runs every one of them), and an independent arithmetic and state-machine oracle. Trial balances support stock balances, period activity, civil-date cutoffs, and historical commit-sequence or retained-instant snapshots. Trial balances, balance explanations, statements and open-items reports retain certificates that replay their exact results; statements are issued as journaled StatementIssuances, and reads select AS ORIGINALLY REPORTED, AS ISSUED TO an audience or AS REPORTED IN a certificate. `fa explain` covers `balance`, `entry`, `evidence`, `refusal`, `period`, `register` and `lineage`. `fa query` runs GQL over the book's graph in the FrankenAccounting profile (`AS KNOWN AT`, `FOR PERIOD` for one period or a range, `EFFECTIVE AT|BETWEEN`, `AT BRANCH`, the restatement views, and `CALL fa.trial_balance|explain_balance|statement|open_items|access_log` or any registered Lantern procedure as `CALL fa.<family>('<name>', {...})`), with the amount law checked before anything runs, and ordinary native queries support `--certify` with byte-for-byte replay. A bounded per-row `CALL fa.open_amount(l) YIELD open, age_days` combines historical open-item residuals with native filtering and exact aggregation: it requires `EFFECTIVE AT`, preserves units and NULL non-items, and supports v2 certificates that replay both native stages and regenerate their journal-derived parameters. A token pinned to a recorded frontier can run a native trunk read at an explicit permitted sequence (`AS KNOWN AT <seq>`). Retaining a certificate also requires authority at HEAD. Additional per-row procedures and broader pipeline shapes remain open (`fa-5c1`). Every published checkpoint is signed by the book's key; `fa proof` exports signed checkpoints and portable inclusion, consistency, prefix and balance proofs, and `fa bundle produce` writes `.fab` evidence bundles with signed production receipts, all checked offline by the standalone, std-only `fa-verify`. Lantern forensic procedures run as `fa procedure`, and `fa doctor`, `fa triage` and `fa next` diagnose a book and name the next command. Drafts promote to trunk in one batch; scenarios fork, run and certify a trial-balance diff over a scratch replay; restatement cases are journaled from open through determination, rehearsal, dual-control approval, posting, disclosure and close, and PriorPeriodAdjustment, Revision, Restatement and PolicyChangeRetrospective cases post their entries (a PolicyChangeRetrospective case's entries are Restatement entries). Year-end close and closing routes run as `fa close`. Reviewed CloseRuns now bind a bounded task DAG, execute unchanged draft promotions, verify an intrinsic year-end close and perform an optional final period transition, with each task and its completion receipt published atomically; `close status` survives restart and exact retries do not repeat effects. `close run` executes and resumes ready tasks, and `close dry-run --run` certifies their combined monetary effects in one scratch history. Automatic task generation, a global execution-certificate gate and statement packages remain open (`fa-4o0`). Capabilities are issued, listed and revoked with `fa capability` and bind an MCP session (`fa-mcp --token`); every command a bound session runs (an issued token or a fixed MCP launch authority, Agent and writing sessions included) is recorded as an AccessEvent before it reads the book, listed by `fa access log` (the token-less embedded owner is not recorded yet, `fa-7dw`); ordinary CLI and daemon calls can bind issued Human operator tokens for controller, approval and witness workflows; calls without a token retain the embedded-owner posture, where the host operator asserts the principal. The full Genesis acceptance criteria and the broader target-state workflows below remain open. Accrue and Defer now also invoke explicitly selected Canon rules in the Adjusting family, with portable review of the exact derived entry and optional reversal. This is the first rule-backed business-intent family; broader business-intent dispatch remains open (`fa-c34`).
+> The Rust workspace includes the embedded library, persistent CLI, book writer-lease daemon and registered MCP tools, exact money and calendar primitives, G0 constitutional registries and `tools/registry-check`, chart installation (with embedded chart templates), period transitions, posting and reasoned reversal, register folds and their verify targets (`fa verify book` runs every one of them), and an independent arithmetic and state-machine oracle. Trial balances support stock balances, period activity, civil-date cutoffs, and historical commit-sequence or retained-instant snapshots. Trial balances, balance explanations, statements and open-items reports retain certificates that replay their exact results; statements are issued as journaled StatementIssuances, and reads select AS ORIGINALLY REPORTED, AS ISSUED TO an audience or AS REPORTED IN a certificate. `fa explain` covers `balance`, `entry`, `evidence`, `refusal`, `period`, `register` and `lineage`. `fa query` runs GQL over the book's graph in the FrankenAccounting profile (`AS KNOWN AT`, `FOR PERIOD` for one period or a range, `EFFECTIVE AT|BETWEEN`, `AT BRANCH`, the restatement views, and `CALL fa.trial_balance|explain_balance|statement|open_items|access_log` or any registered Lantern procedure as `CALL fa.<family>('<name>', {...})`), with the amount law checked before anything runs, and ordinary native queries support `--certify` with byte-for-byte replay. A bounded per-row `CALL fa.open_amount(l) YIELD open, age_days` combines historical open-item residuals with native filtering and exact aggregation: it requires `EFFECTIVE AT`, preserves units and NULL non-items, and supports v2 certificates that replay both native stages and regenerate their journal-derived parameters. A token pinned to a recorded frontier can run a native trunk read at an explicit permitted sequence (`AS KNOWN AT <seq>`). Retaining a certificate also requires authority at HEAD. Additional per-row procedures and broader pipeline shapes remain open (`fa-5c1`). Every published checkpoint is signed by the book's key; `fa proof` exports signed checkpoints and portable inclusion, consistency, prefix and balance proofs, and `fa bundle produce` writes `.fab` evidence bundles with signed production receipts, all checked offline by the standalone, std-only `fa-verify`. Lantern forensic procedures run as `fa procedure`, and `fa doctor`, `fa triage` and `fa next` diagnose a book and name the next command. Drafts promote to trunk in one batch; scenarios fork, run and certify a trial-balance diff over a scratch replay; restatement cases are journaled from open through determination, rehearsal, dual-control approval, posting, disclosure and close, and PriorPeriodAdjustment, Revision, Restatement and PolicyChangeRetrospective cases post their entries (a PolicyChangeRetrospective case's entries are Restatement entries). Year-end close and closing routes run as `fa close`. Reviewed CloseRuns now bind a bounded task DAG, execute unchanged draft promotions, verify an intrinsic year-end close and perform an optional final period transition, with each task and its completion receipt published atomically; `close status` survives restart and exact retries do not repeat effects. `close run` executes and resumes ready tasks, and `close dry-run --run` certifies their combined monetary effects in one scratch history. Statement packages generate issuance checks for both built-ins and optionally every active company layout. Broader automatic task generation and a global execution-certificate gate remain open (`fa-4o0`). Capabilities are issued, listed and revoked with `fa capability` and bind an MCP session (`fa-mcp --token`); every command a bound session runs (an issued token or a fixed MCP launch authority, Agent and writing sessions included) is recorded as an AccessEvent before it reads the book, listed by `fa access log` (the token-less embedded owner is not recorded yet, `fa-7dw`); ordinary CLI and daemon calls can bind issued Human operator tokens for controller, approval and witness workflows; calls without a token retain the embedded-owner posture, where the host operator asserts the principal. The full Genesis acceptance criteria and the broader target-state workflows below remain open. Accrue and Defer now also invoke explicitly selected Canon rules in the Adjusting family, with portable review of the exact derived entry and optional reversal. This is the first rule-backed business-intent family; broader business-intent dispatch remains open (`fa-c34`).
 
 > **A note on tense.** The sections above `## TL;DR` document **what runs today** (and [`crates/fa-cli/tests/readme.rs`](./crates/fa-cli/tests/readme.rs) executes `### Try it today` and validates every present-tense `fa` command above `## TL;DR`). Starting at `## TL;DR`, the README describes the **1.0 target state** from [`COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKENACCOUNTING.md`](./COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKENACCOUNTING.md), with target-only capabilities annotated with the bead (`fa-…`) that delivers them.
 
@@ -121,6 +121,25 @@ fa gl cash-flow --account 1000 --from 2026-03-01 --to 2026-03-31 --policy cash-p
 ```
 
 Omitting `--as-known-at` selects the current head; the response records the resolved sequence. A later backdated entry appears at head but cannot change a report at an earlier sequence. `--as-known-at` also accepts an RFC 3339 instant when the book contains retained TimeEvidence ticks. It resolves the latest recorded sequence in the matching tick bucket, reports the original frontier and both brackets under `coordinate.time_evidence`, and refuses an instant before the first tick. Numeric UTC offsets and up to nine fractional digits are exact. `--as-of` remains a civil-date selector. These reports are exact payload folds; `tb` can retain a replay certificate as described below. The [persistent CLI tests](./crates/fa-cli/tests/cli.rs) exercise book creation, chart installation, posting, reporting, retained replay, refusals and recovery with the actual binary.
+
+Functional-currency trial balances also review existing drafts and scenarios:
+
+```bash
+# Rehearse the draft's entries together with current trunk history.
+fa tb --functional --period FY2026-P03 --branch draft:accruals-march --book ./books/acme --json
+# Read a scenario's fixed fork plus its hypothetical entries.
+fa tb --functional --activity --period FY2026-P03 --branch scenario:forecast --book ./books/acme --json
+```
+
+Both preserve each posting's original base amounts, including its recorded FX
+valuation, and keep posted and pending cells separate. Stock reads accept
+periods, a fiscal year or `--as-of`; `--activity` selects period movement.
+The reader needs current whole-book Read authority before the branch is looked
+up or replayed. A token issued after a scenario's fork can read it, while its
+current expiry and revocation still apply. The response identifies the branch's
+scratch coordinate; these head reads publish no hypothetical entries to trunk.
+Branch reads cannot combine with certification, a trunk known-at selector or a
+reported view. Functional summaries remain unsupported.
 
 Reports show posted and pending amounts separately. A hold reserves its original period; a later partial posting releases the entire hold and posts only the explicitly selected sub-vector in the resolution's period. A void releases the hold without posting. Earlier recorded snapshots still show the unresolved reservation. Limited accounts reserve pending outflows; pending inflows cannot fund spending. `fa verify availability` compares each limited account's expected cell, including its account binding, with a journal fold. Timed holds expire through the configured daemon's committed, corroborated ticks, as described below.
 
@@ -558,8 +577,18 @@ releases retain their party attribution. A mismatch produces verification exit 8
 Creation requires whole-book read and schema-change authority; inspection and
 verification require whole-book read authority. The same commands are registered
 in the on-demand `fa.subledger` MCP cluster, with launch authority enforced.
-This native reconciliation does not retain a report certificate or validate
-external summary-feed detail digests; those remain open work under `fa-03s`.
+Use `fa subledger verify --certify` with the selected subledger and cutoff to
+retain its native reconciliation certificate.
+
+External summary feeds have two read-only checks. `fa subledger verify-feed <entry>`
+recomputes one posted feed entry from its retained, independently reviewed detail
+Workpaper. `fa subledger reconcile-feed <feed> --control <account> --as-of YYYY-MM-DD`
+compares every reviewed batch of the feed with the complete control account, and
+`--certify` retains that reconciliation. Neither shows that the source system
+delivered every batch. For that, recipients can check a certified reconciliation
+against an independently retained source extract, including its batch keys, detail
+Workpapers, row count and gross debit and credit totals. See the
+[external-feed population manifest](docs/external_feed_manifest.md).
 
 ### ADS export columns and text versions
 
@@ -603,6 +632,12 @@ coordinate. Across those files, all 81 transactions appeared directly under
 files need conversion before use with a recipient that requires the OECD
 schema. The offline `fa-verify saft` result reports the signed ledger checks
 and whether OECD XSD validation took place. [OECD schema, Appendix B](https://web-archive-storage.oecd.org/aemint-web-archive-prod/web-archive/cc/ccd3b76ffdaf3c1f3e185a390dba41be2876b0e826925278bbb3e62ad37442bf.pdf)
+
+An examiner can also require the whole chart at a specific cutoff and signed
+checkpoint. For March 31, 2026, use `fa-verify saft <dir> --key <trusted-key>
+--through 20543 --expect-checkpoint <checkpoint-oid> --json`. Supply the OID
+retained when the checkpoint was issued. A genuine extract from a different
+checkpoint or cutoff fails the recipient selection with exit 8.
 
 ### Exact XBRL calculation values
 
@@ -665,6 +700,14 @@ report `null` for this coverage; a successful monetary check alone does not
 establish departmental attribution. The public-ledger driver requires the
 stronger check and independently compares the export with original source
 rows, including a negative case that changes only a dimension value.
+
+An auditor can also check the identifiers used to trace transactions back to
+the journal. Pass `--require-entry-ids` to `fa-verify ads` or `fa-verify saft`
+to bind each printed transaction ID to its authenticated proposal. A successful
+report gives the count in `authenticated_entry_ids`. A historical replacement
+with two possible native IDs fails this check. To check the units and decimal
+places printed on each line, supply a `--unit-definition ID:CODE:SCALE` for
+each unit in the extract.
 
 The exported values are book-local native identities. Human-readable names
 and codes remain separate metadata; importing into another book requires an
@@ -1074,6 +1117,42 @@ Use each returned certificate's full `oid` in `close-tasks.json`:
 ]
 ```
 
+For a statement close, let the book build the checklist from the statements
+delivered to one audience. For example, this creates two issuance checks and
+a terminal task named `finish` that depends on both.
+
+```bash
+fa close start --run march-auditor --period FY2026-P03 \
+  --tasks '{"statement_package":"auditor","transition":"close"}' --as controller --json
+```
+
+The checklist selects the latest issued built-in balance sheet and income
+statement for that period and audience. Both must use the same valuation basis
+and comparative periods. The run pins their issuance ordinals at opening.
+Rehearsal replays both reports and the terminal transition rechecks their
+accounting sources. Use the same retained-review and period-plan steps below
+with the generated run name.
+
+Add `include_active_definitions: true` to require every approved company
+statement layout active on the selected period's final day, alongside both
+built-in statements:
+
+```bash
+fa close start --run march-company --period FY2026-P03 \
+  --tasks '{"statement_package":"auditor","transition":"close","include_active_definitions":true}' \
+  --as controller --json
+```
+
+Each exact active version must have an issuance to the selected audience with
+the same primary period, comparative columns and valuation basis as the other
+statements. Missing or incompatible issuances refuse before a run is created.
+The complete package may include up to 13 company layouts within the existing
+16-task bound; a larger inventory refuses without omitting any layout. The
+generated graph pins those activation versions and issuance ordinals at opening.
+Retries preserve that inventory after later activations or reissuances, while
+execution still checks that every selected statement's accounting source is
+current. Omitting the option retains the built-in-only package.
+
 The controller must hold current Read and Close authority, and each draft
 promotion additionally requires Approve and a principal distinct from its
 preparer. Every original planner's authority, evidence and approvals are
@@ -1150,9 +1229,14 @@ Period tasks use the ordinary period law. Open-to-Closed requires no separate
 approver in the current registry; Closed-to-Locked requires an independent
 approval of the exact returned `proposal_digest`. Supply that approval with
 `--approval <vid>` when executing its unchanged plan. A run supports at most
-16 tasks and at most one terminal period transition, which must depend on
-every other declared task. Agent readers can inspect readiness through the
-registered `fa_close_status` MCP tool.
+128 tasks and 12 KiB of canonical graph bytes. These bounds apply independently:
+long task IDs, retained draft bindings and dense dependency lists consume the
+byte budget and can reduce the number of tasks that fit. Both limits refuse
+the complete declaration before it is published. The optional statement
+questions in a combined rehearsal retain their separate limit of 16.
+At most one terminal period transition is allowed, and it must depend on every
+other declared task. Agent readers can inspect readiness through the registered
+`fa_close_status` MCP tool.
 
 Year-end runs can also declare a native verification task before their final
 transition:
@@ -1197,6 +1281,42 @@ publishes nothing; `--certify` retains its complete graph, reviews, native
 baseline and hypothetical outcomes for `fa replay C:<oid>` after restart or
 later real execution. Completed tasks are included in the baseline and never
 applied twice. The `fa_close_dry_run` MCP tool accepts `run` for this same review.
+
+The same combined close can preview financial statements before any task is
+posted. Select the built-in balance sheet or income statement, or an approved
+company layout such as the `company-income` definition above. This example
+shows the functional-currency result and a prior-period comparative, then
+retains the exact financial review for execution:
+
+```bash
+fa close dry-run --run march \
+  --statement balance-sheet --statement definition:company-income \
+  --functional --comparative FY2026-P02 --certify --json
+fa close run --run march --rehearsal C:<financial-review-digest> \
+  --as controller --yes --json
+fa replay C:<financial-review-digest> --json
+```
+
+Each statement shows exact before, after and change amounts from the same
+combined scratch history. Omitting `--functional` keeps native currencies
+separate. Functional previews verify the entries' retained base valuations and
+original rate evidence; a later exchange rate does not reprice the close.
+`definition:<name>` resolves the approved layout active on the close period's
+last day at the captured source prefix and binds its complete definition,
+activation and original activation sequence. Historical replay keeps that
+activation after a newer layout is approved. Current authority is always
+checked on the source book, so a reader issued after the historical prefix may
+replay when authorized, while revocation and scope restrictions still apply.
+
+Functional and company previews use the v3 combined output. Native-only
+built-in selections retain v2 certificate bytes, and requests without
+statements retain v1. Up to 16 distinct statement questions may be combined;
+`--functional` requires at least one `--statement`. The MCP equivalent uses
+`statement: ["balance-sheet", "definition:company-income"]`, `functional: true`
+and `comparative: ["FY2026-P02"]` on `fa_close_dry_run`. Reviewed execution
+checks all selected statement sources, including comparative changes whose
+offsetting entries leave the displayed totals unchanged. These previews issue
+no statement and publish no monetary entry.
 
 The final period transition remains explicitly pending its separate native
 review and approvals. A combined certificate records historical monetary
@@ -1725,6 +1845,49 @@ fa procedure run jet.suspense_aging@3 --param max_age_days=7 \
 fa procedure run expense.capitalization@2 --certificate-out capitalization.cert \
   --book acme.fabook --json
 ```
+
+`solvency.cash_flow_test` v6 exports both its unscheduled as-of liquidity screen
+and its inline contractual-maturity calculation for independent replay. The verifier rebuilds each currency and legal entity's cash
+and liabilities from authenticated postings and historical account roles. Cash
+overdrafts reduce that entity's liquid cash; another entity's cash cannot cover
+its shortfall, and debit balances in other liability accounts cannot cancel
+its obligations. The optional inclusive cutoff applies before reversal and
+replacement netting. Findings preserve exact amounts, populations, account and
+entry citations, and deterministic work counts.
+
+```bash
+fa procedure run solvency.cash_flow_test@6 --param horizon_days=30 \
+  --effective-through 2026-03-31 --certificate-out liquidity.cert \
+  --book acme.fabook --json
+fa checkpoint create --grant witness --book acme.fabook --json
+fa bundle produce --certificate liquidity.cert --book acme.fabook \
+  --out liquidity.fab --receipt-out liquidity.receipt --json
+fa-verify report liquidity.fab --key <trusted-checkpoint-public-key> \
+  --receipt liquidity.receipt --json
+```
+
+This portable profile requires a historical `cash` role and a positive checked
+`horizon_days` value. Live original entries carrying `obligation_maturity`
+select contractual replay: every open liability must have complete declared
+terms, explicit settlements relieve the earliest installments first, and the
+inclusive horizon includes overdue unpaid amounts. Later installments remain
+deferred, disputed obligations remain separately identified, and missing
+maturity refuses while the liability remains open. Receivable terms select the
+same method but supply no assumed future cash inflow. Fully settled obligations
+still require their original evidence references.
+
+The recipient reconstructs the schedule from authenticated entry bytes and
+checks each referenced document's book-scoped locator and exact commitment
+against its recorded ImportReceipt in the certificate's original prefix. Findings
+include the supporting document citations. The receipt proves recorded intake;
+this calculation does not establish source-document contents, external terms'
+truth, or legal insolvency. Off-ledger commitments and externally supplied
+schedules remain outside this portable profile.
+
+Without live maturity terms the existing unscheduled book-balance screen remains
+available. Future-effective or reversed declarations do not change that method,
+and later receipts, rates, roles or maturity declarations cannot reinterpret a
+certificate's original recorded frontier.
 
 `jet.unusual_accounts` v2 also exports for standalone replay. The verifier
 reconstructs rare debit/credit account pairs from the authenticated chart and
@@ -2535,8 +2698,9 @@ must share `functional_unit == book.base_unit` (plan §0.4 decision 1, `fa-viui`
 genesis (`create_book` / `fa book create --entity`) and schema evolution
 (`create_legal_entity`) refuse a mismatched entity functional currency with
 `FA-REF-003` (exit 3), whose fix keeps that entity in its own book
-(`fa book create --base-unit <its unit>`); consolidation across books is not
-available yet (fa-76hy).
+(`fa book create --base-unit <its unit>`). Native member-book consolidation
+is available through `fa consolidate --input`, including current-rate
+translation with retained Rate documents and CTA (see below).
 
 **FrankenSymPy assessment (2026-10-10, corrected after the owner's clarification).**
 The owner's own Rust projects — Franken-named or not — are eligible dependencies,
@@ -2739,6 +2903,8 @@ fa rule derive --rule <ir_digest> --event EV-1001 --input as_of=2026-04-30 --dry
 fa commit --plan sale.plan --grant read --book acme.fabook --json
 # For an event whose matching rules need no declared inputs:
 fa rule derive --event EV-1002 --book acme.fabook --json   # the complete matching set in one atomic transaction
+# Matching rules can receive their own exact inputs in the same atomic group:
+fa rule derive --event EV-1002 --input 'sale_tax.tax=4.00 USD' --input 'sale_fee.fee=1.00 USD' --book acme.fabook --json
 # Or review the complete automatic batch before publishing it:
 fa rule derive --event EV-1002 --dry-run --plan-out event.plan --book acme.fabook --json
 fa commit --plan event.plan --grant read --book acme.fabook --json
@@ -2770,11 +2936,16 @@ single-entry plan and retry identity.
 Without `--rule`, `derive --event` selects every activated rule whose version in
 force on the event's date matches its kind, in rule-name order. The complete set
 publishes in one native transaction, so a later member's refusal cannot leave an
-earlier entry posted. No matching rule, or any matching rule that requires
-declared inputs, refuses the whole request; select an individual rule and supply
-its inputs explicitly when needed. Successful `rule_derivations` output lists
-every member at the same recorded sequence and keeps `skipped: []`.
-`--input` and `--key` require one explicit `--rule`; repeating `--rule` refuses.
+earlier entry posted. Supply declared inputs with
+`--input '<rule-name>.<input>=<value>'` for each active rule that needs them.
+Missing inputs, unselected rule names, unknown or duplicate input names, wrong
+types or units, an empty matching set, or any refused member refuse the complete
+request. The retained native derivations bind each member's exact inputs, and
+changing an input changes the group's default request identity. Successful
+`rule_derivations` output lists every member at the same recorded sequence and
+keeps `skipped: []`. This input syntax also works with `--dry-run` and `--draft`.
+With one explicit `--rule`, keep the unqualified `--input <input>=<value>` syntax.
+`--key` requires an explicit `--rule`; repeating `--rule` refuses.
 
 Automatic `derive --dry-run` rehearses and aborts that same complete transaction.
 Its portable `batch_plan` reports `intent_kind: "AutomaticRules"` and
@@ -3036,12 +3207,72 @@ leaves nothing behind. Summary trial balances, functional-currency views,
 scenario branches, statement diffs and traces are not rendered yet. Over MCP,
 `render: md` returns the Markdown inline; file formats are host-only.
 
-This slice covers one book and native units. Company layouts, presentation
-rounding, cash flow and the equity roll-forward are described above; FX
-translation remains separate work. `fa consolidate` consolidates one multi-entity book's
-legal entities (plan §12.3); consolidation across books, with translation and
-CTA, is not available yet (fa-76hy). A certificate establishes replay
-and arithmetic over the journal; it does not establish GAAP conformity.
+Document rendering covers one book and native units. Company layouts,
+presentation rounding, cash flow and the equity roll-forward are described
+above. A certificate establishes replay and arithmetic over the journal;
+it does not establish GAAP conformity.
+
+### Native member-book consolidation
+
+Reviewed group-book Adjusting and Reclassification entries now contribute in the reporting currency after member translation and before NCI, provided every entry and reversal carries evidence and independent Human approval. The `group_adjustments` run field binds the reporting-book prefix and source digest; pending entries, unsupported classes, reserved elimination or CTA accounts refuse. Derived eliminations and CTA are still calculated, not posted.
+
+
+`fa consolidate` reads a multi-entity book, or independently pinned native
+member books through a strict JSON manifest:
+
+```bash
+fa consolidate --period FY2026-P03 --input members.json \
+  --as-known-at <group-sequence> --book ./books/group --json
+```
+
+Each `members` row selects a group `entity`, a source `book` directory,
+`period`, `known_at` (a positive sequence or RFC3339 instant), positive
+`mapping_version`, and an
+`accounts` object mapping local codes to group codes. Member sequences are
+independent; the group chart, account roles and period-end `OWNS` edges come
+from the selected group prefix. All gross member activity must be mapped.
+
+For a common reporting cutoff, pass `--as-known-at 2026-03-31T23:59:59Z`
+and omit `known_at` from each member that should inherit it. Each book resolves
+the instant against its own journaled time observations. The report lists the
+resolved sequence and time evidence for each time-selected member. A missing
+observation needed to resolve the instant causes the run to refuse. Until a
+later tick brackets the cutoff, resolution extends to the observed head. Save
+the disclosed numeric sequences to replay that exact snapshot vector. Explicit
+member pins keep their own coordinates. A prior period in `history` can also
+select an RFC3339 group `known_at` for its members to inherit.
+
+A parent with separate investment accounts for its subsidiaries supplies a
+top-level `ownership` array, for example this addition to the manifest:
+
+```json
+"ownership": [
+  {"parent": "P", "subsidiary": "S", "investment_account": "1500"},
+  {"parent": "P", "subsidiary": "T", "investment_account": "1600"}
+]
+```
+
+These account codes select group Asset leaves with the historical
+`investment_in_subsidiary` role. An explicit array must cover every active
+in-group ownership edge exactly once; percentages come from the journal.
+Several subsidiaries can select one pooled parent investment account, whose
+balance must reconcile to their combined controlling capital. Omission keeps
+the existing unambiguous account inference. Resolved `ownership_bindings`
+appear in human and robot output and contribute to the input/run commitments.
+Ownership chains use the same shared elimination and NCI engine.
+
+Foreign-functional members name retained closing, average and historical
+Rate OIDs in `translation`; the report includes current-rate translations,
+retained earnings and a CTA roll-forward before NCI allocation. An optional
+chronological `history` array replays prior group periods to derive opening
+carries. Each historical manifest can select its own `ownership` bindings
+against its pinned group prefix. No manifest accepts asserted rates, opening
+balances or ownership percentages.
+
+This host CLI review leaves the books unchanged. It currently refuses
+`--certify`, adjustment-layer members and group top-side postings; the native
+run commitment is not a portable report certificate or posting authority.
+Member paths cannot be opened through daemon or launch-bound requests.
 
 ### Statement issuance
 
@@ -3244,6 +3475,31 @@ interruption leaves `.fa-install-lock` in place, inspect that directory and
 confirm the installer has stopped before moving the lock and retrying.
 
 Releases will ship through the suite's self-releaser (`dsr`), never GitHub Actions.
+
+### Qualifying G1 on a release revision
+
+From a clean, committed checkout, retain a full gate proof and then evaluate
+the G1 release criteria against that exact commit:
+
+```bash
+bash scripts/local_proof.sh --output /tmp/fa-g1-proof
+python3 -B scripts/g1_release_check.py --proof /tmp/fa-g1-proof --json
+```
+
+The proof directory must be new and outside the checkout. The G1 qualifier
+requires a verified format-v3 full-gate PASS, the crash/reopen acceptance
+tests, the fixed 50-seed differential campaign (including 2,000 serial races),
+and its mutation and invalid-history negative controls. The campaign's seed
+cohort cannot be reduced with diagnostic environment variables. Missing,
+ignored, duplicated, altered, or UNRUN evidence cannot qualify a release.
+Use `--revision <commit>` only when evaluating an explicitly selected archived
+revision; the default requires clean `HEAD` and proof for that revision.
+
+The manual **Tier 0 (format and type-check every target)** Actions workflow also offers G1 acceptance
+tests for focused execution. That run is useful feedback, but the release
+qualification above requires the complete retained proof. Its verdict does
+not change the generated scoreboard's static declarations or close the broader
+G2 work tracked by `fa-nl7` and `fa-2ihd`.
 
 ---
 

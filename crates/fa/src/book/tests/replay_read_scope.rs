@@ -4,6 +4,7 @@
 use super::*;
 use crate::{RollForwardRequest, SummaryRequest, SummaryScope, TrialBalanceSelection};
 use fa_policy::{Op, Profile, possession_digest};
+use std::collections::BTreeMap;
 
 const HOLDER: VId = VId(70);
 const ISSUER: VId = VId(71);
@@ -161,6 +162,23 @@ fn postfork_holder_bound_reader_reads_only_replay_data_without_importing_authori
             .unwrap()
             .rows
     );
+    let functional = scope
+        .functional_trial_balance(&TrialBalanceSelection::Periods(periods.clone()), None)
+        .unwrap()
+        .unwrap();
+    let native: BTreeMap<_, _> = balance
+        .rows
+        .iter()
+        .map(|row| (row.account, (row.debits, row.credits)))
+        .collect();
+    let valued: BTreeMap<_, _> = functional
+        .cells
+        .iter()
+        .map(|cell| (cell.account, (cell.debits, cell.credits)))
+        .collect();
+    assert_eq!(valued, native, "base-currency replay is valued at par");
+    assert_eq!(functional.base_unit, f.unit);
+    assert_eq!(functional.known_at, f.replay.head().unwrap());
 
     let summary_request = SummaryRequest {
         selection: TrialBalanceSelection::Periods(periods.clone()),

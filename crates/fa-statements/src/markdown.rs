@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 use fa_model::{DecodeError, EncodeError, Id128, Oid, Reader, Writer, domain_digest};
 
+use crate::custom::{CustomLineSource, CustomStatementDefinition};
 use crate::{LineSource, Statement, StatementDefinition, StatementError};
 
 pub const MARKDOWN_IR_FORMAT: &[u8] = b"fa:statement-markdown-ir:v1";
@@ -456,16 +457,74 @@ pub fn format_scaled_i128(mantissa: i128, scale: u8) -> Result<String, Statement
     Ok(format!("{sign}{whole}.{frac:0width$}"))
 }
 
-fn classify_footing(
-    definition: &StatementDefinition,
-    line_code: &str,
-    source: &LineSource,
-) -> FootingRule {
-    if definition.check_lines().contains(&line_code.to_string())
-        || matches!(line_code, "total_equity" | "net_income")
-    {
+/// A document uses the source report's actual definition and its digest,
+/// including the activated company layout when one was used for the fold.
+#[derive(Clone, Copy)]
+pub enum StatementRenderDefinition<'a> {
+    Builtin(&'a StatementDefinition),
+    Custom(&'a CustomStatementDefinition),
+}
+
+impl<'a> From<&'a StatementDefinition> for StatementRenderDefinition<'a> {
+    fn from(definition: &'a StatementDefinition) -> Self {
+        Self::Builtin(definition)
+    }
+}
+
+impl<'a> From<&'a CustomStatementDefinition> for StatementRenderDefinition<'a> {
+    fn from(definition: &'a CustomStatementDefinition) -> Self {
+        Self::Custom(definition)
+    }
+}
+
+impl<'a> StatementRenderDefinition<'a> {
+    fn identity(self) -> Result<(&'a str, u32, [u8; 32]), StatementError> {
+        match self {
+            Self::Builtin(d) => Ok((d.name(), d.version(), d.digest()?)),
+            Self::Custom(d) => {
+                d.validate()?;
+                Ok((&d.name, d.version, d.digest()?.0))
+            }
+        }
+    }
+
+    fn lines(self) -> Vec<(&'a str, &'a str, FootingRule)> {
+        match self {
+            Self::Builtin(d) => d
+                .lines()
+                .iter()
+                .map(|line| {
+                    let check = d.check_lines().contains(&line.code)
+                        || matches!(line.code.as_str(), "total_equity" | "net_income");
+                    (
+                        line.code.as_str(),
+                        line.label.as_str(),
+                        classify_footing(check, matches!(line.source, LineSource::Formula { .. })),
+                    )
+                })
+                .collect(),
+            Self::Custom(d) => d
+                .lines
+                .iter()
+                .map(|line| {
+                    (
+                        line.code.as_str(),
+                        line.label.as_str(),
+                        classify_footing(
+                            d.check_lines.contains(&line.code),
+                            matches!(line.source, CustomLineSource::Formula { .. }),
+                        ),
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
+fn classify_footing(check: bool, formula: bool) -> FootingRule {
+    if check {
         FootingRule::Double
-    } else if matches!(source, LineSource::Formula { .. }) {
+    } else if formula {
         FootingRule::Single
     } else {
         FootingRule::None
@@ -503,7 +562,7 @@ fn render_table_markdown(table: &MarkdownTable) -> String {
         .collect();
     for (row, cells) in table.rows.iter().zip(&rows) {
         for (idx, cell) in cells.iter().enumerate() {
-            let extra = match (idx >= 2, row.footing) {
+            let extra = match (table.alignments[idx] == ColumnAlignment::Right, row.footing) {
                 (true, FootingRule::Double) => 4, // `=== ` prefix or suffix marker
                 (true, FootingRule::Single) => 2,
                 _ => 0,
@@ -555,7 +614,7 @@ fn render_table_markdown(table: &MarkdownTable) -> String {
         out.push('|');
         for (idx, cell) in cells.iter().enumerate() {
             let w = widths[idx];
-            let decorated = match (idx >= 2, row.footing) {
+            let decorated = match (table.alignments[idx] == ColumnAlignment::Right, row.footing) {
                 (true, FootingRule::Double) => format!("=={cell}=="),
                 (true, FootingRule::Single) => format!("_{cell}_"),
                 _ => cell.clone(),
@@ -616,16 +675,37 @@ fn column_header(label: &str, periods: &[String]) -> String {
     }
 }
 
+fn statement_amounts<'a>(
+    statement: &'a Statement,
+    code: &str,
+    unit_id: u32,
+) -> Result<&'a [i128], StatementError> {
+    let line = statement
+        .lines
+        .iter()
+        .find(|line| line.code == code && line.unit_id == unit_id)
+        .ok_or_else(|| {
+            StatementError::Input(format!("statement missing line `{code}` in unit {unit_id}"))
+        })?;
+    if line.amounts.len() != statement.columns.len() {
+        return Err(StatementError::Input(format!(
+            "statement missing primary amount or comparative column count mismatch for line `{code}` in unit {unit_id}"
+        )));
+    }
+    Ok(&line.amounts)
+}
+
 /// Build the deterministic Markdown IR for a `Statement` (`fa-9ae`, `fa-cet`).
-pub fn render_statement_ir(
+pub fn render_statement_ir<'a>(
     statement: &Statement,
-    definition: &StatementDefinition,
+    definition: impl Into<StatementRenderDefinition<'a>>,
     units: &[UnitFormatSpec],
 ) -> Result<StatementMarkdownIr, StatementError> {
-    let def_digest = definition.digest()?;
-    if statement.definition_digest != def_digest
-        || statement.definition_name != definition.name()
-        || statement.definition_version != definition.version()
+    let definition = definition.into();
+    let (name, version, digest) = definition.identity()?;
+    if statement.definition_digest != digest
+        || statement.definition_name != name
+        || statement.definition_version != version
     {
         return Err(StatementError::Input(
             "statement does not match supplied StatementDefinition".into(),
@@ -658,6 +738,7 @@ pub fn render_statement_ir(
         statement.columns.len(),
     ));
 
+    let lines = definition.lines();
     let mut tables = Vec::with_capacity(distinct_units.len());
     for unit_id in distinct_units {
         let spec = unit_map.get(&unit_id).ok_or_else(|| {
@@ -665,32 +746,18 @@ pub fn render_statement_ir(
                 "statement uses unit_id {unit_id} missing from UnitFormatSpec list"
             ))
         })?;
-        let mut rows = Vec::with_capacity(definition.lines().len());
-        for def_line in definition.lines() {
-            let stmt_line = statement
-                .lines
-                .iter()
-                .find(|l| l.code == def_line.code && l.unit_id == unit_id)
-                .ok_or_else(|| {
-                    StatementError::Input(format!(
-                        "statement missing line `{}` for unit {unit_id}",
-                        def_line.code
-                    ))
-                })?;
-            if stmt_line.amounts.len() != statement.columns.len() {
-                return Err(StatementError::Input(
-                    "statement line amount count disagrees with column count".into(),
-                ));
-            }
-            let mut cells = Vec::with_capacity(2 + stmt_line.amounts.len());
-            cells.push(def_line.code.clone());
-            cells.push(def_line.label.clone());
-            for &amount in &stmt_line.amounts {
+        let mut rows = Vec::with_capacity(lines.len());
+        for &(code, label, footing) in &lines {
+            let amounts = statement_amounts(statement, code, unit_id)?;
+            let mut cells = Vec::with_capacity(2 + amounts.len());
+            cells.push(code.to_owned());
+            cells.push(label.to_owned());
+            for &amount in amounts {
                 cells.push(format_scaled_i128(amount, spec.scale)?);
             }
             rows.push(MarkdownRow {
-                line_code: def_line.code.clone(),
-                footing: classify_footing(definition, &def_line.code, &def_line.source),
+                line_code: code.to_owned(),
+                footing,
                 cells,
             });
         }
@@ -735,10 +802,10 @@ pub fn render_statement_ir(
 
 /// Build a deterministic restatement comparison Markdown IR (`as_originally_reported`
 /// vs `as_currently_stated`, plan §12.5, `fa-9ae`, `fa-cet`).
-pub fn render_restatement_diff_ir(
+pub fn render_restatement_diff_ir<'a>(
     originally_reported: &Statement,
     currently_stated: &Statement,
-    definition: &StatementDefinition,
+    definition: impl Into<StatementRenderDefinition<'a>>,
     units: &[UnitFormatSpec],
 ) -> Result<StatementMarkdownIr, StatementError> {
     if originally_reported.book_id != currently_stated.book_id
@@ -749,13 +816,14 @@ pub fn render_restatement_diff_ir(
                 .into(),
         ));
     }
-    let def_digest = definition.digest()?;
-    if originally_reported.definition_digest != def_digest
-        || currently_stated.definition_digest != def_digest
-        || originally_reported.definition_name != definition.name()
-        || currently_stated.definition_name != definition.name()
-        || originally_reported.definition_version != definition.version()
-        || currently_stated.definition_version != definition.version()
+    let definition = definition.into();
+    let (name, version, digest) = definition.identity()?;
+    if originally_reported.definition_digest != digest
+        || currently_stated.definition_digest != digest
+        || originally_reported.definition_name != name
+        || currently_stated.definition_name != name
+        || originally_reported.definition_version != version
+        || currently_stated.definition_version != version
     {
         return Err(StatementError::Input(
             "restatement diff requires both statements to share the same StatementDefinition"
@@ -768,23 +836,25 @@ pub fn render_restatement_diff_ir(
             originally_reported.known_at, currently_stated.known_at
         )));
     }
-    if originally_reported.columns.is_empty() || currently_stated.columns.is_empty() {
+    let columns = &originally_reported.columns;
+    if columns.is_empty() || columns.len() != currently_stated.columns.len() {
         return Err(StatementError::Input(
-            "restatement diff requires non-empty primary columns".into(),
+            "restatement diff requires the same non-empty column set".into(),
         ));
     }
-    if originally_reported.columns[0].periods != currently_stated.columns[0].periods {
-        return Err(StatementError::Input(
-            "restatement diff primary columns must cover the same period set".into(),
-        ));
-    }
-    if originally_reported.columns[0].effective_from != currently_stated.columns[0].effective_from
-        || originally_reported.columns[0].effective_through
-            != currently_stated.columns[0].effective_through
-    {
-        return Err(StatementError::Input(
-            "restatement diff primary columns must cover the same effective bounds".into(),
-        ));
+    for (before, after) in columns.iter().zip(&currently_stated.columns) {
+        if before.label != after.label || before.periods != after.periods {
+            return Err(StatementError::Input(
+                "restatement diff columns must identify the same period set".into(),
+            ));
+        }
+        if before.effective_from != after.effective_from
+            || before.effective_through != after.effective_through
+        {
+            return Err(StatementError::Input(
+                "restatement diff columns must cover the same effective bounds".into(),
+            ));
+        }
     }
 
     let unit_map = validate_unit_specs(units)?;
@@ -811,7 +881,15 @@ pub fn render_restatement_diff_ir(
     distinct_units.sort_unstable();
     distinct_units.dedup();
 
-    let headers = vec![
+    // A separate period column keeps comparative exhibits within the document
+    // width and column bounds even at the full certified selection size.
+    let comparative = columns.len() > 1;
+    let header_periods = if comparative {
+        &[][..]
+    } else {
+        columns[0].periods.as_slice()
+    };
+    let mut headers = vec![
         "Code".to_string(),
         "Line".to_string(),
         column_header(
@@ -819,22 +897,27 @@ pub fn render_restatement_diff_ir(
                 "As Originally Reported (seq {})",
                 originally_reported.known_at
             ),
-            &originally_reported.columns[0].periods,
+            header_periods,
         ),
         column_header(
             &format!("As Currently Stated (seq {})", currently_stated.known_at),
-            &currently_stated.columns[0].periods,
+            header_periods,
         ),
         "Restatement Delta".to_string(),
     ];
-    let alignments = vec![
+    let mut alignments = vec![
         ColumnAlignment::Left,
         ColumnAlignment::Left,
         ColumnAlignment::Right,
         ColumnAlignment::Right,
         ColumnAlignment::Right,
     ];
+    if comparative {
+        headers.insert(2, "Reporting period".into());
+        alignments.insert(2, ColumnAlignment::Left);
+    }
 
+    let lines = definition.lines();
     let mut tables = Vec::with_capacity(distinct_units.len());
     for unit_id in distinct_units {
         let spec = unit_map.get(&unit_id).ok_or_else(|| {
@@ -842,48 +925,34 @@ pub fn render_restatement_diff_ir(
                 "statement uses unit_id {unit_id} missing from UnitFormatSpec list"
             ))
         })?;
-        let mut rows = Vec::with_capacity(definition.lines().len());
-        for def_line in definition.lines() {
-            let orig_amt = originally_reported
-                .lines
-                .iter()
-                .find(|l| l.code == def_line.code && l.unit_id == unit_id)
-                .and_then(|line| line.amounts.first().copied())
-                .ok_or_else(|| {
-                    StatementError::Input(format!(
-                        "originally_reported missing primary amount for line `{}` in unit {unit_id}",
-                        def_line.code
-                    ))
-                })?;
-            let curr_amt = currently_stated
-                .lines
-                .iter()
-                .find(|l| l.code == def_line.code && l.unit_id == unit_id)
-                .and_then(|line| line.amounts.first().copied())
-                .ok_or_else(|| {
-                    StatementError::Input(format!(
-                        "currently_stated missing primary amount for line `{}` in unit {unit_id}",
-                        def_line.code
-                    ))
-                })?;
-            let delta = curr_amt
-                .checked_sub(orig_amt)
-                .ok_or(StatementError::Overflow {
-                    line: def_line.code.clone(),
-                    column: "Restatement Delta".into(),
-                    unit_id,
-                })?;
-            rows.push(MarkdownRow {
-                line_code: def_line.code.clone(),
-                footing: classify_footing(definition, &def_line.code, &def_line.source),
-                cells: vec![
-                    def_line.code.clone(),
-                    def_line.label.clone(),
+        let mut rows = Vec::with_capacity(lines.len() * columns.len());
+        for &(code, label, footing) in &lines {
+            let before = statement_amounts(originally_reported, code, unit_id)?;
+            let after = statement_amounts(currently_stated, code, unit_id)?;
+            for ((column, &orig_amt), &curr_amt) in columns.iter().zip(before).zip(after) {
+                let delta =
+                    curr_amt
+                        .checked_sub(orig_amt)
+                        .ok_or_else(|| StatementError::Overflow {
+                            line: code.to_owned(),
+                            column: column.label.clone(),
+                            unit_id,
+                        })?;
+                let mut cells = vec![code.to_owned(), label.to_owned()];
+                if comparative {
+                    cells.push(column_header(&column.label, &column.periods));
+                }
+                cells.extend([
                     format_scaled_i128(orig_amt, spec.scale)?,
                     format_scaled_i128(curr_amt, spec.scale)?,
                     format_scaled_i128(delta, spec.scale)?,
-                ],
-            });
+                ]);
+                rows.push(MarkdownRow {
+                    line_code: code.to_owned(),
+                    footing,
+                    cells,
+                });
+            }
         }
         tables.push(MarkdownTable {
             unit_id,
@@ -1592,6 +1661,57 @@ mod tests {
     }
 
     #[test]
+    fn activated_layout_exhibits_retain_company_labels_footings_and_identity() {
+        use crate::custom::{CustomStatementDefinition, evaluate_custom};
+
+        let builtin = StatementDefinition::embedded("balance-sheet").unwrap();
+        let mut layout = CustomStatementDefinition::from_builtin(&builtin);
+        layout.name = "company-position".into();
+        layout.version = 3;
+        layout.lines[0].label = "Operating | assets".into();
+        let mut input = StatementInput {
+            book_id: Id128([4; 16]),
+            branch_id: Id128::TRUNK,
+            known_at: 10,
+            accounts: vec![],
+            units: vec![1],
+            columns: vec![ColumnInput {
+                label: "current".into(),
+                periods: vec!["FY2026-P03".into()],
+                effective_from: None,
+                effective_through: DateDay(90),
+                balances: vec![],
+            }],
+        };
+        let before = evaluate_custom(&layout, &input).unwrap();
+        input.known_at = 20;
+        let after = evaluate_custom(&layout, &input).unwrap();
+        let units = [UnitFormatSpec {
+            unit_id: 1,
+            code: "USD".into(),
+            scale: 2,
+        }];
+        let snapshot = render_statement_ir(&before, &layout, &units).unwrap();
+        let comparison = render_restatement_diff_ir(&before, &after, &layout, &units).unwrap();
+        for ir in [snapshot, comparison] {
+            assert_eq!(ir.definition_digest, layout.digest().unwrap());
+            assert_eq!(ir.definition_version, 3);
+            assert!(ir.markdown.contains("Operating \\| assets"));
+            assert!(
+                ir.tables[0]
+                    .rows
+                    .iter()
+                    .any(|row| layout.check_lines.contains(&row.line_code)
+                        && row.footing == FootingRule::Double)
+            );
+        }
+        let mut next = layout;
+        next.lines[0].label.push_str(" (revised)");
+        assert!(render_statement_ir(&before, &next, &units).is_err());
+        assert!(render_restatement_diff_ir(&before, &after, &builtin, &units).is_err());
+    }
+
+    #[test]
     fn restatement_ir_refuses_contradictory_definition_identity_on_either_side() {
         let (definition, original) = sample_statement(10, 19_060, 3_540);
         let (_, restated) = sample_statement(25, 19_060, 4_000);
@@ -1654,6 +1774,69 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn restatement_exhibits_show_changes_confined_to_a_comparative_period() {
+        let (def, mut before) = sample_statement(10, 50_025, 12_005);
+        let mut after = before.clone();
+        after.known_at = 25;
+        let (_, prior) = sample_statement(10, 20_000, 4_000);
+        let (_, corrected_prior) = sample_statement(25, 20_000, 4_650);
+        for (statement, comparative) in [(&mut before, prior), (&mut after, corrected_prior)] {
+            let mut column = comparative.columns[0].clone();
+            column.label = "comparative".into();
+            column.periods = vec!["FY2026-P02".into()];
+            column.effective_through = DateDay(59);
+            statement.columns.push(column);
+            for (line, comparative_line) in statement.lines.iter_mut().zip(comparative.lines) {
+                line.amounts.push(comparative_line.amounts[0]);
+            }
+        }
+        let units = [UnitFormatSpec {
+            unit_id: 1,
+            code: "USD".into(),
+            scale: 2,
+        }];
+        let diff = render_restatement_diff_ir(&before, &after, &def, &units).unwrap();
+        let rows: Vec<_> = diff.tables[0]
+            .rows
+            .iter()
+            .filter(|r| r.line_code == "unclosed_earnings")
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].cells[2..],
+            ["FY2026-P03", "380.20", "380.20", "0.00"]
+        );
+        assert_eq!(
+            rows[1].cells[2..],
+            ["comparative (FY2026-P02)", "160.00", "153.50", "-6.50"]
+        );
+        assert_eq!(
+            StatementMarkdownIr::decode(&diff.canonical_bytes().unwrap()).unwrap(),
+            diff
+        );
+        let html = String::from_utf8(crate::render::render_html(&diff, 0).unwrap()).unwrap();
+        assert!(html.contains(
+            "class=\"footing-single delta-nonzero\"><td class=\"align-left\">unclosed_earnings"
+        ));
+        let original_ir = render_statement_ir(&before, &def, &units).unwrap();
+        let mut restated_ir = render_statement_ir(&after, &def, &units).unwrap();
+        let html = String::from_utf8(
+            crate::render::render_semantic_diff_html(&original_ir, &restated_ir, 0).unwrap(),
+        )
+        .unwrap();
+        assert!(html.contains("comparative (FY2026-P02)</th>"));
+        assert!(html.contains("<td class=\"align-left\">RESTATED</td><td class=\"align-right\">380.20</td><td class=\"align-right\"><del>160.00</del><ins>153.50</ins>"));
+        restated_ir.tables[0].rows[0].cells.pop();
+        assert!(crate::render::render_semantic_diff_html(&original_ir, &restated_ir, 0).is_err());
+
+        after.columns[1].effective_through = DateDay(60);
+        assert!(render_restatement_diff_ir(&before, &after, &def, &units).is_err());
+        after.columns[1].effective_through = DateDay(59);
+        after.lines[0].amounts.pop();
+        assert!(render_restatement_diff_ir(&before, &after, &def, &units).is_err());
     }
 
     #[test]
@@ -2053,8 +2236,7 @@ mod tests {
         let err = render_restatement_diff_ir(&orig, &restated, &def, &units).unwrap_err();
         assert!(
             err.to_string()
-                .contains("currently_stated missing primary amount")
-                && err.to_string().contains("unit 2"),
+                .contains("statement missing line `assets` in unit 2"),
             "unexpected error: {err}"
         );
 

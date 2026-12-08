@@ -1948,38 +1948,32 @@ impl Procedure for SolvencyCashFlowTest {
         work: &mut Meter<'_>,
     ) -> Result<Vec<Finding>, LanternError> {
         let horizon_days = self.params.get_u32("horizon_days")?;
-        let mut all_live = snapshot.live_postings()?;
-        all_live.sort_by_key(|e| e.vid);
-        let ref_date = snapshot.coordinate.effective_through.unwrap_or_else(|| {
-            all_live
-                .iter()
-                .map(|e| e.entry.proposal.effective_date)
-                .max()
-                .unwrap_or(DateDay(0))
-        });
-        let _ = crate::solvency::checked_horizon_end(Self::ID, ref_date, horizon_days)?;
+        let position = crate::solvency::CashFlowPosition::select(snapshot, self.version)?;
+        crate::solvency::checked_horizon_end(Self::ID, position.as_of, horizon_days)?;
 
         if let Some(schedule) = &self.schedule {
-            let report = crate::solvency::evaluate_cash_flow_solvency(
+            let report = crate::solvency::evaluate_cash_flow_position(
                 Self::ID,
                 snapshot,
                 book,
                 horizon_days,
                 schedule,
                 work,
+                position,
             )?;
             return Ok(self.findings_with_version(report.findings));
         }
         if let Some(inline_schedule) =
-            crate::solvency::schedule_from_inline_extensions(Self::ID, snapshot, ref_date)?
+            crate::solvency::inline_obligations(Self::ID, snapshot, &position)?
         {
-            let report = crate::solvency::evaluate_cash_flow_solvency(
+            let report = crate::solvency::evaluate_cash_flow_position(
                 Self::ID,
                 snapshot,
                 book,
                 horizon_days,
                 &inline_schedule,
                 work,
+                position,
             )?;
             return Ok(self.findings_with_version(report.findings));
         }
@@ -1991,6 +1985,7 @@ impl Procedure for SolvencyCashFlowTest {
             book,
             horizon_days,
             work,
+            position,
         )
         .map(|findings| self.findings_with_version(findings))
     }

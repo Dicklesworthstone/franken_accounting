@@ -813,6 +813,19 @@ fn bound_handlers_refuse_file_paths_before_observing_the_book() {
             "--json",
         ],
         vec!["tb", "--certificate-out", path, "--json"],
+        vec!["subledger", "detail", "--input", path, "--json"],
+        vec![
+            "subledger",
+            "feed",
+            "--input",
+            path,
+            "--key",
+            "feed-group",
+            "--scenario",
+            "forecast",
+            "--json",
+        ],
+        vec!["subledger", "manifest", "--input", path, "--json"],
     ] {
         for leased in [false, true] {
             let books = if leased {
@@ -854,6 +867,119 @@ fn bound_handlers_refuse_file_paths_before_observing_the_book() {
             assert!(!authority.book().exists());
         }
     }
+}
+
+#[test]
+fn external_subledger_inputs_respect_launch_and_daemon_files_roots() {
+    use fa::{Book, BookKeys, Entropy};
+    use fa_cli::cli::preflight_for_daemon;
+    use fa_journal::BookSpec;
+    use fa_model::Id128;
+    use fa_money::UnitRegistry;
+    use fa_time::FiscalCalendar;
+
+    let dir = fixture();
+    let book_dir = dir.join("held-subledger-book");
+    let allowed = dir.join("allowed");
+    std::fs::create_dir(&allowed).unwrap();
+    let allowed = fa_cli::authority::validate_files_root(allowed).unwrap();
+    // Admission must not parse either file, even for a permitted path.
+    const CONTENT: &[u8] = b"external source contents are not preflight input";
+    std::fs::write(allowed.join("inside.json"), CONTENT).unwrap();
+    let outside = dir.join("outside.json");
+    std::fs::write(&outside, CONTENT).unwrap();
+    let units = UnitRegistry::embedded().unwrap();
+    let mut book = Book::create_memory(
+        BookKeys::for_development(0x7b),
+        BookSpec {
+            book_id: Id128([0x7b; 16]),
+            name: "External source containment".into(),
+            base_unit: units.lookup("USD").unwrap(),
+            calendar: FiscalCalendar::monthly("external-source-paths", 1, 1).unwrap(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        },
+        Entropy::deterministic(123),
+    )
+    .unwrap();
+    let no_files = LaunchAuthority::new(
+        book_dir.clone(),
+        None,
+        "feed-agent",
+        LaunchProfile::Agent,
+        &["read", "post"],
+    )
+    .unwrap();
+    let authority = no_files.clone().with_files(Some(allowed.clone())).unwrap();
+    let before = book.head().unwrap();
+    for operation in ["detail", "feed", "manifest"] {
+        let argv = |path: &str| {
+            let mut args = vec!["subledger", operation, "--input", path, "--json"];
+            if operation == "feed" {
+                args.extend(["--key", "feed-group", "--scenario", "forecast"]);
+            }
+            args.into_iter().map(str::to_string).collect::<Vec<_>>()
+        };
+        for session in [Some(&authority), None] {
+            assert!(
+                preflight_for_daemon(
+                    &argv("inside.json"),
+                    &mut book,
+                    book_dir.clone(),
+                    Some(allowed.clone()),
+                    None,
+                    session,
+                )
+                .is_ok(),
+                "{operation}: an in-root source is admissible without parsing it"
+            );
+            for path in ["../outside.json", outside.to_str().unwrap()] {
+                let (exit, out) = preflight_for_daemon(
+                    &argv(path),
+                    &mut book,
+                    book_dir.clone(),
+                    Some(allowed.clone()),
+                    None,
+                    session,
+                )
+                .expect_err("external source input must remain inside its files root");
+                assert_eq!(exit, 2, "{operation}: {out:?}");
+                let response = json::parse(out.stdout.lines().next().unwrap()).unwrap();
+                assert_eq!(response.get("book"), Some(&Json::Null), "{out:?}");
+                assert_eq!(response.get("coordinate"), Some(&Json::Null), "{out:?}");
+                let message = response
+                    .get("data")
+                    .and_then(|data| data.get("message"))
+                    .and_then(Json::as_str)
+                    .unwrap();
+                assert!(message.contains("--input"), "{out:?}");
+                assert!(
+                    message.contains(if session.is_some() {
+                        "outside the launch --files root"
+                    } else {
+                        "outside the daemon --files-root"
+                    }),
+                    "{out:?}"
+                );
+            }
+        }
+        assert!(
+            preflight_for_daemon(
+                &argv("-"),
+                &mut book,
+                book_dir.clone(),
+                None,
+                None,
+                Some(&no_files),
+            )
+            .is_ok(),
+            "{operation}: inline sources require no host filesystem grant"
+        );
+    }
+    assert_eq!(book.head().unwrap(), before, "preflight publishes nothing");
+    assert_eq!(std::fs::read(&outside).unwrap(), CONTENT);
+    assert_eq!(std::fs::read(allowed.join("inside.json")).unwrap(), CONTENT);
 }
 
 #[test]

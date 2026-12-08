@@ -19,7 +19,13 @@
 //! Inventory aging v3 uses authenticated inventory roles and credit relief
 //! within the selected effective window. Balance-sheet solvency v3 preserves
 //! signed contra-account balances and applies a declared haircut per native
-//! unit; documented valuation inputs are outside this book-basis profile.
+//! unit, or independently replays documented account valuation schedules with
+//! explicit dates, supersession and entity scope. Instrument subjects require
+//! authenticated REA metadata and remain outside the portable profile.
+//! Cash-flow solvency v6 independently chooses the unscheduled as-of screen
+//! or the complete live inline maturity schedule. It preserves entity/unit
+//! partitions, installment settlement relief and recorded evidence intake;
+//! document contents, external terms truth and legal sufficiency are unjudged.
 //! Post-closing v1
 //! reconstructs the first journaled close of each period and compares it with
 //! each live posting's recording sequence. Unusual-accounts v2 independently
@@ -63,6 +69,7 @@ mod aging;
 mod balance_screens;
 mod benford;
 mod benford_digits;
+pub(super) mod cash_flow_solvency;
 mod correction_history;
 mod cutoff;
 mod different_dates;
@@ -81,6 +88,7 @@ mod round_trips;
 mod structuring;
 mod temporal_graph;
 mod unusual_accounts;
+pub(super) mod valuation;
 pub(super) use post_closing::period_transitions;
 
 const FORMAT: &[u8] = b"fa:procedure-certificate:v1";
@@ -116,6 +124,10 @@ pub enum VerifiedProcedureParameters {
     /// Signed native book balances, with a declared haircut on positive assets.
     BalanceSheetSolvency {
         fair_value_haircut_bps: u32,
+    },
+    /// Per-entity cash against live inline maturities or the unscheduled book basis.
+    CashFlowSolvency {
+        horizon_days: u32,
     },
     /// Posted principal, with cash attribution and explicit v5 transfer law.
     PonziNetInvestment {
@@ -267,6 +279,7 @@ impl VerifiedProcedureParameters {
             Self::IntercompanyCoverage => "recon.intercompany",
             Self::InventoryAging { .. } => "aging.inventory",
             Self::BalanceSheetSolvency { .. } => "solvency.balance_sheet_test",
+            Self::CashFlowSolvency { .. } => "solvency.cash_flow_test",
             Self::PonziNetInvestment { .. } => "ponzi.net_investment",
             Self::PeriodBoundary => "cutoff.period_boundary",
             Self::UnrecordedLiabilities { .. } => "completeness.unrecorded_liabilities",
@@ -309,6 +322,7 @@ impl VerifiedProcedureParameters {
             Self::IntercompanyCoverage => "FA-EVID-L41",
             Self::InventoryAging { .. } => "FA-EVID-L49",
             Self::BalanceSheetSolvency { .. } => "FA-EVID-L52",
+            Self::CashFlowSolvency { .. } => "FA-EVID-L53",
             Self::PonziNetInvestment { .. } => "FA-EVID-L56",
             Self::PeriodBoundary => "FA-EVID-L11",
             Self::UnrecordedLiabilities { .. } => "FA-EVID-L44",
@@ -369,6 +383,7 @@ impl VerifiedProcedureParameters {
             Self::BalanceSheetSolvency {
                 fair_value_haircut_bps,
             } => vec![("fair_value_haircut_bps", fair_value_haircut_bps)],
+            Self::CashFlowSolvency { horizon_days } => vec![("horizon_days", horizon_days)],
             Self::UnusualAccounts {
                 max_pair_count,
                 min_population,
@@ -581,6 +596,7 @@ impl VerifiedProcedureParameters {
             Self::SuspenseAging { .. } => &account_screens::SUSPENSE_DEFAULTS,
             Self::InventoryAging { .. } => &[("stale_days", 90)],
             Self::BalanceSheetSolvency { .. } => &[("fair_value_haircut_bps", 0)],
+            Self::CashFlowSolvency { .. } => &[("horizon_days", 30)],
             Self::UnusualAccounts { .. } => &unusual_accounts::DEFAULTS,
             Self::UnusualPreparers { .. } => &jet::PREPARER_DEFAULTS,
             Self::ManualVsRule { .. } => &jet::MANUAL_DEFAULTS,
@@ -616,6 +632,7 @@ impl VerifiedProcedureParameters {
                     | Self::IntercompanyCoverage
             ) && version == 3
             || matches!(self, Self::PonziNetInvestment { .. }) && version == 5
+            || matches!(self, Self::CashFlowSolvency { .. }) && version == 6
             || version == 2
                 && (self.is_trace()
                     || matches!(
@@ -649,6 +666,8 @@ impl VerifiedProcedureParameters {
                 Self::GraphStructuring { .. }
                     | Self::GraphRoundTrips { .. }
                     | Self::PonziNetInvestment { .. }
+                    | Self::CashFlowSolvency { .. }
+                    | Self::BalanceSheetSolvency { .. }
             )
     }
 
@@ -707,7 +726,9 @@ impl VerifiedProcedureParameters {
     pub(crate) fn is_balance_screen(self) -> bool {
         matches!(
             self,
-            Self::InventoryAging { .. } | Self::BalanceSheetSolvency { .. }
+            Self::InventoryAging { .. }
+                | Self::BalanceSheetSolvency { .. }
+                | Self::CashFlowSolvency { .. }
         )
     }
 
@@ -729,6 +750,7 @@ impl VerifiedProcedureParameters {
             | Self::IntercompanyCoverage
             | Self::InventoryAging { .. }
             | Self::BalanceSheetSolvency { .. }
+            | Self::CashFlowSolvency { .. }
             | Self::PonziNetInvestment { .. }
             | Self::UnrecordedLiabilities { .. }
             | Self::SameSameDifferent { .. }
@@ -889,6 +911,37 @@ pub enum VerifiedProcedureStatistic {
         scale: u8,
         accounts: Vec<u128>,
         entries: Vec<u128>,
+    },
+    /// An independently replayed account-valuation deficit. Evidence binds
+    /// recorded intake, not the economic truth of the appraisal.
+    ValuedInsolvencyDeficit {
+        unit: u32,
+        entity: Option<u128>,
+        amount: i128,
+        scale: u8,
+        accounts: Vec<u128>,
+        entries: Vec<u128>,
+        documents: Vec<[u8; 32]>,
+    },
+    /// An as-of book-liability screen, never a contractual maturity conclusion.
+    CashFlowShortfall {
+        unit: u32,
+        entity: Option<u128>,
+        amount: i128,
+        scale: u8,
+        accounts: Vec<u128>,
+        entries: Vec<u128>,
+    },
+    /// Contractual inline installments after exact settlement relief. Document
+    /// citations bind recorded intake, without authenticating external content.
+    ScheduledCashFlowShortfall {
+        unit: u32,
+        entity: Option<u128>,
+        amount: i128,
+        scale: u8,
+        accounts: Vec<u128>,
+        entries: Vec<u128>,
+        documents: Vec<[u8; 32]>,
     },
     /// The rarest undirected debit/credit pair in this entry, counted once
     /// per live posting. A self-pair has only one account citation.
@@ -1074,7 +1127,12 @@ impl VerifiedProcedureStatistic {
             Self::SuspenseAge { .. } => "age_days",
             Self::CapitalizedExpense { .. } => "capitalized_expense_amount",
             Self::StaleInventory { .. } => "stale_inventory_balance",
-            Self::InsolvencyDeficit { .. } => "insolvency_deficit",
+            Self::InsolvencyDeficit { .. } | Self::ValuedInsolvencyDeficit { .. } => {
+                "insolvency_deficit"
+            }
+            Self::CashFlowShortfall { .. } | Self::ScheduledCashFlowShortfall { .. } => {
+                "cash_flow_shortfall"
+            }
             Self::AccountPairOccurrences { .. } => "pair_occurrences",
             Self::PreparerAccountPostings { .. } => "preparer_account_postings",
             Self::RuleShare { .. } => "rule_share_bps",
@@ -1100,7 +1158,10 @@ impl VerifiedProcedureStatistic {
             | Self::IntercompanyUndeclared { amount, .. }
             | Self::UnresolvedInvestorCash { amount, .. }
             | Self::StaleInventory { amount, .. }
-            | Self::InsolvencyDeficit { amount, .. } => *amount,
+            | Self::InsolvencyDeficit { amount, .. }
+            | Self::ValuedInsolvencyDeficit { amount, .. }
+            | Self::CashFlowShortfall { amount, .. }
+            | Self::ScheduledCashFlowShortfall { amount, .. } => *amount,
             Self::AgedOpenAmount { totals, .. } => totals[3],
             Self::RoundLegs { ordinals } => ordinals.len() as i128,
             Self::AccountRoundLegs { count, .. } => i128::from(*count),
@@ -1148,6 +1209,9 @@ impl VerifiedProcedureStatistic {
             | Self::IntercompanyUndeclared { scale, .. }
             | Self::StaleInventory { scale, .. }
             | Self::InsolvencyDeficit { scale, .. }
+            | Self::ValuedInsolvencyDeficit { scale, .. }
+            | Self::CashFlowShortfall { scale, .. }
+            | Self::ScheduledCashFlowShortfall { scale, .. }
             | Self::SubsequentEventAmount { scale, .. }
             | Self::UnrecordedLiabilityAmount { scale, .. }
             | Self::AgedOpenAmount { scale, .. }
@@ -1200,6 +1264,37 @@ impl VerifiedProcedureFinding {
     /// ordered citation list. Other supported multi-finding profiles have a
     /// distinct first citation; its tag and little-endian identity suffice.
     fn citation_order(&self) -> Vec<Vec<u8>> {
+        if let VerifiedProcedureStatistic::ScheduledCashFlowShortfall {
+            accounts,
+            entries,
+            documents,
+            ..
+        }
+        | VerifiedProcedureStatistic::ValuedInsolvencyDeficit {
+            accounts,
+            entries,
+            documents,
+            ..
+        } = &self.statistic
+        {
+            let mut cites = Vec::new();
+            for account in accounts {
+                let mut cite = Writer::default();
+                cite.u8(3).u128(*account);
+                cites.push(cite.buf);
+            }
+            for entry in entries {
+                let mut cite = Writer::default();
+                cite.u8(1).u128(*entry);
+                cites.push(cite.buf);
+            }
+            for document in documents {
+                let mut cite = Writer::default();
+                cite.u8(5).fixed(document);
+                cites.push(cite.buf);
+            }
+            return cites;
+        }
         if let VerifiedProcedureStatistic::IntercompanyUndeclared {
             account,
             ordinal,
@@ -1260,6 +1355,9 @@ impl VerifiedProcedureFinding {
                 accounts, entries, ..
             }
             | VerifiedProcedureStatistic::InsolvencyDeficit {
+                accounts, entries, ..
+            }
+            | VerifiedProcedureStatistic::CashFlowShortfall {
                 accounts, entries, ..
             } => accounts
                 .iter()
@@ -1464,6 +1562,10 @@ pub(super) struct TraceContext {
     pub investors: Option<ponzi::Context>,
     /// PAID keeps raw party cardinality and its own dimension binding law.
     pub paid: Option<party_graph::Context>,
+    /// Original inline maturity bytes, application legs and recorded intake.
+    pub cash_flow: Option<cash_flow_solvency::Context>,
+    /// Dated account valuations and their authenticated evidence intake.
+    pub valuations: Option<valuation::Context>,
 }
 
 #[derive(Clone, Default)]
@@ -1575,6 +1677,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> {
         "recon.intercompany" => ("FA-EVID-L41", None),
         "aging.inventory" => ("FA-EVID-L49", Some(("stale_days", u32::MAX))),
         "solvency.balance_sheet_test" => ("FA-EVID-L52", Some(("fair_value_haircut_bps", 10_000))),
+        "solvency.cash_flow_test" => ("FA-EVID-L53", Some(("horizon_days", i32::MAX as u32))),
         "ponzi.net_investment" => ("FA-EVID-L56", Some(("cohort_window_days", u32::MAX))),
         "cutoff.period_boundary" => ("FA-EVID-L11", None),
         "completeness.unrecorded_liabilities" => ("FA-EVID-L44", Some(("window_days", u32::MAX))),
@@ -1606,7 +1709,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> {
         _ => {
             return Err(failed(
                 "procedure_profile",
-                "supported statistical profiles are JET round-amount/period-end v1/v2, post-closing, weekend and preparer/manual-origin/round-reversal v1, suspense aging v3, inventory aging and book-basis balance-sheet solvency v3, expense capitalization v2, authenticated-period cutoff v1, unrecorded-liability and unusual-accounts v2, reversal patterns v2, subsequent events v3, open-item aging v1, exact duplicates and density/relative-size/threshold-splitting v1, graph structuring and two-through-eight-hop round trips v2, account and party circular flows v2 and layering v3, Benford digit profiles v2, posted-principal net investment v5, and one-account LIBR/FIFO/LIFO/pro-rata v2",
+                "supported statistical profiles are JET round-amount/period-end v1/v2, post-closing, weekend and preparer/manual-origin/round-reversal v1, suspense aging v3, inventory aging and signed book-basis or account-valued balance-sheet solvency v3, expense capitalization v2, authenticated-period cutoff v1, unrecorded-liability and unusual-accounts v2, reversal patterns v2, subsequent events v3, open-item aging v1, exact duplicates and density/relative-size/threshold-splitting v1, graph structuring and two-through-eight-hop round trips v2, account and party circular flows v2 and layering v3, Benford digit profiles v2, posted-principal net investment v5, and one-account LIBR/FIFO/LIFO/pro-rata v2",
             ));
         }
     };
@@ -1620,6 +1723,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> {
                 | "expense.capitalization"
                 | "aging.inventory"
                 | "solvency.balance_sheet_test"
+                | "solvency.cash_flow_test"
                 | "recon.intercompany"
                 | "jet.unusual_preparers"
                 | "jet.manual_vs_rule"
@@ -1642,8 +1746,11 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> {
         ));
     }
     let version = question.u16("procedure.version")?;
-    if !(matches!(version, 1..=3) || (id == "ponzi.net_investment" && version == 5))
+    if !(matches!(version, 1..=3)
+        || (id == "ponzi.net_investment" && version == 5)
+        || (id == "solvency.cash_flow_test" && version == 6))
         || (id == "ponzi.net_investment" && version != 5)
+        || (id == "solvency.cash_flow_test" && version != 6)
         || (matches!(
             id,
             "events.subsequent"
@@ -1829,6 +1936,13 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> {
             VerifiedProcedureParameters::BalanceSheetSolvency {
                 fair_value_haircut_bps: value,
             }
+        } else if id == "solvency.cash_flow_test" {
+            if value == 0 {
+                return Err(failed("procedure_profile", "horizon_days must be positive"));
+            }
+            VerifiedProcedureParameters::CashFlowSolvency {
+                horizon_days: value,
+            }
         } else if id == "completeness.unrecorded_liabilities" {
             if value == 0 {
                 return Err(failed(
@@ -1965,10 +2079,36 @@ fn finding(
                 w.u8(4).bytes(period.as_bytes());
             }
         }
+        VerifiedProcedureStatistic::ScheduledCashFlowShortfall {
+            accounts,
+            entries,
+            documents,
+            ..
+        }
+        | VerifiedProcedureStatistic::ValuedInsolvencyDeficit {
+            accounts,
+            entries,
+            documents,
+            ..
+        } => {
+            w.count(accounts.len() + entries.len() + documents.len());
+            for account in accounts {
+                w.u8(3).u128(*account);
+            }
+            for entry in entries {
+                w.u8(1).u128(*entry);
+            }
+            for document in documents {
+                w.u8(5).fixed(document);
+            }
+        }
         VerifiedProcedureStatistic::InvestorPrincipal {
             accounts, entries, ..
         }
         | VerifiedProcedureStatistic::InsolvencyDeficit {
+            accounts, entries, ..
+        }
+        | VerifiedProcedureStatistic::CashFlowShortfall {
             accounts, entries, ..
         } => {
             w.count(accounts.len() + entries.len());
@@ -2900,6 +3040,7 @@ fn recompute_with_intercompany(
         | VerifiedProcedureParameters::IntercompanyCoverage
         | VerifiedProcedureParameters::InventoryAging { .. }
         | VerifiedProcedureParameters::BalanceSheetSolvency { .. }
+        | VerifiedProcedureParameters::CashFlowSolvency { .. }
         | VerifiedProcedureParameters::PonziNetInvestment { .. }
         | VerifiedProcedureParameters::PeriodBoundary
         | VerifiedProcedureParameters::UnrecordedLiabilities { .. }
@@ -3039,6 +3180,7 @@ fn recompute_with_intercompany(
             | VerifiedProcedureParameters::IntercompanyCoverage
             | VerifiedProcedureParameters::InventoryAging { .. }
             | VerifiedProcedureParameters::BalanceSheetSolvency { .. }
+            | VerifiedProcedureParameters::CashFlowSolvency { .. }
             | VerifiedProcedureParameters::PonziNetInvestment { .. }
             | VerifiedProcedureParameters::PeriodBoundary
             | VerifiedProcedureParameters::UnrecordedLiabilities { .. }
@@ -3206,6 +3348,7 @@ fn recompute_with_intercompany(
         | VerifiedProcedureParameters::IntercompanyCoverage
         | VerifiedProcedureParameters::InventoryAging { .. }
         | VerifiedProcedureParameters::BalanceSheetSolvency { .. }
+        | VerifiedProcedureParameters::CashFlowSolvency { .. }
         | VerifiedProcedureParameters::PonziNetInvestment { .. }
         | VerifiedProcedureParameters::PeriodBoundary
         | VerifiedProcedureParameters::UnrecordedLiabilities { .. }
@@ -3382,6 +3525,46 @@ mod tests {
         let digest = framed_hash(b"fa:procedure-certificate-digest:v1", &certificate.buf);
         certificate.fixed(&digest);
         certificate.buf
+    }
+
+    #[test]
+    fn cash_flow_questions_bind_v6_cutoff_and_a_checked_positive_horizon() {
+        for through in [None, Some(i32::MIN), Some(i32::MAX)] {
+            let bytes = balance_screen_question(
+                "solvency.cash_flow_test",
+                "FA-EVID-L53",
+                6,
+                through,
+                &[("horizon_days", 30)],
+                &[],
+                true,
+            );
+            let decoded = decode(&bytes).unwrap();
+            assert_eq!(
+                decoded.parameters,
+                VerifiedProcedureParameters::CashFlowSolvency { horizon_days: 30 }
+            );
+            assert!(decoded.parameters.supports_cutoff(6));
+            assert!(!decoded.parameters.supports_cutoff(5));
+        }
+        for (version, horizon, extended) in [
+            (5, 30, true),
+            (7, 30, true),
+            (6, 0, true),
+            (6, i128::from(i32::MAX) + 1, true),
+            (6, 30, false),
+        ] {
+            let bytes = balance_screen_question(
+                "solvency.cash_flow_test",
+                "FA-EVID-L53",
+                version,
+                None,
+                &[("horizon_days", horizon)],
+                &[],
+                extended,
+            );
+            assert_eq!(decode(&bytes).err().unwrap().predicate, "procedure_profile");
+        }
     }
 
     #[test]

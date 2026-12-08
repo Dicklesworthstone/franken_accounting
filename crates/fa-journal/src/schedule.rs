@@ -61,7 +61,7 @@ use fa_model::{
 use fa_money::Side;
 use fa_policy::Party;
 use fa_registry::evidence_policy::EvidencePolicy;
-use fa_registry::{Admissibility, Decision, EntryClasses};
+use fa_registry::{Admissibility, Decision};
 use fa_time::{DateDay, PeriodState, resolve_period};
 use fgdb::{Database, VertexRow, WriteBatch, WriteMismatchPolicy, WriteTxn, WriteTxnError};
 use fgdb_crypto::Hasher;
@@ -365,6 +365,17 @@ pub struct Schedule {
     pub recorded_at: CommitSeq,
 }
 
+impl Schedule {
+    fn mirrors_request(&self, target: EntryRef, reverse_on: DateDay, period: &str) -> bool {
+        self.vid == schedule_vid(target.vid)
+            && self.target == target
+            && self.reverse_on == reverse_on
+            && self.period == period
+            && self.exec_op == EXEC_OP
+            && self.effects_digest == effects_digest(target, reverse_on, RULE_EXACT_NEGATION)
+    }
+}
+
 /// Decode a stored schedule; any missing or malformed mirror is corruption.
 pub fn decode_schedule(row: &VertexRow) -> Result<Schedule, KernelError> {
     let bad = |what: &str| {
@@ -489,9 +500,8 @@ pub fn due_reversals_with_witness<V: asupersync::fs::Vfs + Clone>(
         return Ok((Vec::new(), witness));
     };
     let today = policy.civil_date(tick.observed_utc_ns);
-    let classes = EntryClasses::embedded().map_err(|e| KernelError::Corrupt(e.to_string()))?;
     let matrix =
-        Admissibility::embedded(&classes).map_err(|e| KernelError::Corrupt(e.to_string()))?;
+        Admissibility::shared_embedded().map_err(|e| KernelError::Corrupt(e.to_string()))?;
 
     let candidates = match indexed_due_schedules(db, book, today) {
         Ok(Some((scheds, idx_witness))) => {
@@ -537,7 +547,7 @@ pub fn due_reversals_with_witness<V: asupersync::fs::Vfs + Clone>(
                 let state = state_from_scalar(prop(&prow, property::STATE)).ok_or_else(|| {
                     KernelError::Corrupt(format!("period `{}` state mirror", schedule.period))
                 })?;
-                match row_status(&matrix, state, &schedule.period, None) {
+                match row_status(matrix, state, &schedule.period, None) {
                     ReversalStatus::Due if live_applications(db, &schedule)? => {
                         ReversalStatus::Blocked {
                             state,
@@ -677,6 +687,9 @@ pub(crate) struct Mints {
     accounts: BTreeMap<VId, AccountRow>,
     tracker: crate::batch::TemplateByteTracker,
     capacity: crate::register_capacity::ScheduledReversalCapacity,
+    // Every mint has the same committed basis. Each still witnesses the accounts
+    // and attestations it actually touches through the posting transaction.
+    reconciliation: Option<crate::bank::ReconciliationHistory>,
     /// Corroborated tick used by an Open preparation, including an empty
     /// candidate population. Other minting paths do not use this field.
     pub(crate) opening_tick: Option<VId>,
@@ -694,6 +707,7 @@ impl Mints {
             accounts: BTreeMap::new(),
             tracker: crate::batch::TemplateByteTracker::default(),
             capacity: crate::register_capacity::ScheduledReversalCapacity::default(),
+            reconciliation: None,
             opening_tick: None,
             minted: Vec::new(),
             blocked: Vec::new(),
@@ -980,10 +994,18 @@ pub(crate) fn mint<V: asupersync::fs::Vfs + Clone>(
         .vertex(db, schedule.target.vid)?
         .ok_or_else(|| KernelError::Corrupt("a scheduled target is missing".into()))?;
     let target = crate::entry_storage::decode_staged(txn, db, &target_row)?;
-    if target.entry_digest != schedule.target.entry_digest
-        || schedule.effects_digest
-            != effects_digest(schedule.target, schedule.reverse_on, RULE_EXACT_NEGATION)
-    {
+    // The scheduler's mirrors select candidates. Only the source entry can
+    // authorize the date and period of its reversal, even if a damaged
+    // schedule's effects digest is internally consistent.
+    let bound = match auto_reverse(&target.proposal) {
+        Ok(Some((day, RULE_EXACT_NEGATION))) if target.proposal.class == EntryClass::ADJUSTING => {
+            period_of(book, day)?.is_ok_and(|period| {
+                schedule.mirrors_request(target.entry_ref(schedule.target.vid), day, &period)
+            })
+        }
+        _ => false,
+    };
+    if !bound {
         return Err(KernelError::Corrupt(format!(
             "reversal schedule {:032x} does not bind its target; `fa verify schedules` names it",
             schedule.vid.0
@@ -1119,9 +1141,9 @@ pub(crate) fn mint<V: asupersync::fs::Vfs + Clone>(
     if let Err(refusal) = inherited_valuation(txn, db, book, &target.proposal, &proposal)? {
         return execution_refusal(mints, schedule, trigger, refusal);
     }
-    let evidence_policy =
-        EvidencePolicy::embedded().map_err(|error| KernelError::Corrupt(error.to_string()))?;
-    let evidence = match crate::evidence::resolve_evidence(txn, db, &evidence_policy, &proposal)? {
+    let evidence_policy = EvidencePolicy::shared_embedded()
+        .map_err(|error| KernelError::Corrupt(error.to_string()))?;
+    let evidence = match crate::evidence::resolve_evidence(txn, db, evidence_policy, &proposal)? {
         Ok(evidence) => evidence,
         Err(refusal) => return execution_refusal(mints, schedule, trigger, refusal),
     };
@@ -1149,7 +1171,7 @@ pub(crate) fn mint<V: asupersync::fs::Vfs + Clone>(
         capability,
         schedule.reverse_on,
         &proposal.legs,
-        &mut None,
+        &mut mints.reconciliation,
     )? {
         Ok(citations) => citations,
         Err(refusal) => return execution_refusal(mints, schedule, trigger, refusal),
@@ -1307,7 +1329,7 @@ pub(crate) fn mint_on_open<V: asupersync::fs::Vfs + Clone>(
     let tick_row = txn
         .vertex(db, tick.entry)?
         .ok_or_else(|| KernelError::Corrupt("the latest tick's entry is missing".into()))?;
-    if !tick_corroborated(&tick_row)? {
+    if !tick_corroborated(&tick_row, tick)? {
         return Ok(Ok(mints));
     }
     mints.opening_tick = Some(tick.entry);
@@ -1334,9 +1356,8 @@ pub(crate) fn mint_on_open<V: asupersync::fs::Vfs + Clone>(
     due.sort_by_key(|s| (s.recorded_at, s.vid));
     due.truncate(MAX_BATCH_ENTRIES);
     let epoch = policy::epoch_witness(txn, db)?;
-    let classes = EntryClasses::embedded().map_err(|e| KernelError::Corrupt(e.to_string()))?;
     let matrix =
-        Admissibility::embedded(&classes).map_err(|e| KernelError::Corrupt(e.to_string()))?;
+        Admissibility::shared_embedded().map_err(|e| KernelError::Corrupt(e.to_string()))?;
     for s in &due {
         let row = txn
             .vertex(db, s.vid)?
@@ -1348,7 +1369,7 @@ pub(crate) fn mint_on_open<V: asupersync::fs::Vfs + Clone>(
             ctx,
             book,
             capability,
-            &matrix,
+            matrix,
             &mut mints,
             &s,
             PeriodState::Open,
@@ -1390,7 +1411,7 @@ pub(crate) fn recorded_open_mints<V: asupersync::fs::Vfs + Clone>(
     let tick_row = db
         .vertex_at(tick.entry, before)?
         .ok_or_else(|| KernelError::Corrupt("the latest tick's entry is missing".into()))?;
-    if !tick_corroborated(&tick_row)? {
+    if !tick_corroborated(&tick_row, tick)? {
         return Ok((Vec::new(), Vec::new()));
     }
     let today = policy.civil_date(tick.observed_utc_ns);
@@ -1572,9 +1593,8 @@ pub async fn sweep_reversals_batch<V: asupersync::fs::Vfs + Clone>(
         .vertex(db, tick.entry)?
         .ok_or_else(|| KernelError::Corrupt("the latest tick's entry is missing".into()))?;
     let tick_digest = decode_entry(&tick_row)?.entry_digest;
-    let classes = EntryClasses::embedded().map_err(|e| KernelError::Corrupt(e.to_string()))?;
     let matrix =
-        Admissibility::embedded(&classes).map_err(|e| KernelError::Corrupt(e.to_string()))?;
+        Admissibility::shared_embedded().map_err(|e| KernelError::Corrupt(e.to_string()))?;
     let executor = Party::for_capability(req.principal_ref, &req.capability);
     let mut mints = Mints::new();
     let mut processed = 0usize;
@@ -1598,7 +1618,7 @@ pub async fn sweep_reversals_batch<V: asupersync::fs::Vfs + Clone>(
             ctx,
             book,
             &req.capability,
-            &matrix,
+            matrix,
             &mut mints,
             &s,
             state,
@@ -1891,13 +1911,7 @@ pub fn verify_schedules<V: asupersync::fs::Vfs + Clone>(
             ));
             continue;
         };
-        let bound = effects_digest(*target, *reverse_on, RULE_EXACT_NEGATION);
-        if s.target != *target
-            || s.reverse_on != *reverse_on
-            || s.period != *period
-            || s.exec_op != EXEC_OP
-            || s.effects_digest != bound
-        {
+        if !s.mirrors_request(*target, *reverse_on, period) {
             v.drift.push(format!(
                 "schedule {:032x} does not mirror its target's request",
                 svid.0

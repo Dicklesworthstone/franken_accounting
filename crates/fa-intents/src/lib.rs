@@ -740,7 +740,7 @@ impl PostBatch {
     /// for that event, on one book's trunk and under one principal.
     ///
     /// The native kernel independently selects every matching active rule
-    /// in name order, refuses rules requiring explicit inputs, and checks
+    /// in name order, reproduces each member's exact retained inputs, and checks
     /// exact membership, reproduction, caller authority and RuleAuthority.
     /// These bytes assert a selection; constructing or decoding them does
     /// not authenticate its completeness or authorize publication.

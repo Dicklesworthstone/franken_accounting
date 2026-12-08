@@ -19,17 +19,17 @@ use fgdb_types::{CanonicalScalar, EId, VId};
 use crate::refusal::{KernelError, Refusal, code, exit};
 use crate::rows::{leg_vid, scalar_text};
 
-fn malformed_declaration(error: fa_model::EntryError) -> Refusal {
+fn invalid_declaration(error: impl std::fmt::Display) -> Refusal {
     Refusal::new(
         code::STRUCTURE,
         exit::USAGE,
         error.to_string(),
-        "Appendix A (the object's structural rules)",
-        "fix the pair declarations and resubmit the entry",
+        "plan §12.3, Appendix A (canonical intercompany pair declaration)",
+        "supply strictly ordered, unique pair keys and two distinct in-range leg ordinals per pair; each leg may occur only once",
     )
 }
 
-fn pair_refusal(message: impl Into<String>) -> Refusal {
+fn nonreciprocal_pair(message: impl Into<String>) -> Refusal {
     Refusal::new(
         code::INTERCOMPANY_PAIR,
         exit::REFUSAL,
@@ -44,15 +44,12 @@ pub(crate) fn admit(
     base_unit: UnitId,
     entities: &[Option<String>],
 ) -> Result<(), Refusal> {
-    let Some(pairs) = proposal
-        .intercompany_pairs()
-        .map_err(malformed_declaration)?
-    else {
+    let Some(pairs) = proposal.intercompany_pairs().map_err(invalid_declaration)? else {
         return Ok(());
     };
     pairs
         .validate_shape(proposal.legs.len())
-        .map_err(malformed_declaration)?;
+        .map_err(invalid_declaration)?;
     if proposal.base_totals.is_some()
         || proposal
             .legs
@@ -77,7 +74,7 @@ pub(crate) fn admit(
             || lhs.side == rhs.side
             || lhs.account_ref == rhs.account_ref
         {
-            return Err(pair_refusal(
+            return Err(nonreciprocal_pair(
                 "an intercompany pair requires distinct accounts, equal positive amounts and opposite debit/credit sides",
             )
             .at("pair_key", pair.pair_key.as_str())
@@ -87,13 +84,13 @@ pub(crate) fn admit(
         let (Some(Some(left_entity)), Some(Some(right_entity))) =
             (entities.get(left), entities.get(right))
         else {
-            return Err(pair_refusal(
+            return Err(nonreciprocal_pair(
                 "both intercompany legs must belong to declared legal entities",
             )
             .at("pair_key", pair.pair_key.as_str()));
         };
         if left_entity == right_entity {
-            return Err(pair_refusal(
+            return Err(nonreciprocal_pair(
                 "intercompany counterpart legs must belong to different legal entities",
             )
             .at("pair_key", pair.pair_key.as_str()));

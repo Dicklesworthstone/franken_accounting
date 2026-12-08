@@ -5,6 +5,9 @@
 
 use super::*;
 
+#[path = "invoice/scenario.rs"]
+mod scenario;
+
 use fa::{Book, BookKeys, Entropy};
 use fa_model::{Entry, account_vid};
 use fa_money::{Amount, Side};

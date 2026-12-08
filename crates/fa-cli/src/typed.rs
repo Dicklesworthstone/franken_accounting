@@ -36,6 +36,8 @@ use crate::json::{Json, obj, s};
 mod differences;
 mod inventory;
 
+pub(crate) use inventory::{scope_scenario_invoice, scope_scenario_invoice_key};
+
 #[derive(Clone, Copy)]
 enum Kind {
     Invoice,
@@ -96,7 +98,7 @@ impl Kind {
 
     fn example(self) -> String {
         format!(
-            "fa {} --party <code> --number <document number> --date YYYY-MM-DD {} <code> {} <code> --line 'qty=10 unit_price=\"125.00 USD\" item=SKU-9' [--line ...] [--due-date YYYY-MM-DD] [--evidence <oid>] [--dry-run] --json",
+            "fa {} --party <code> --number <document number> --date YYYY-MM-DD {} <code> {} <code> --line 'qty=10 unit_price=\"125.00 USD\" item=SKU-9' [--line ...] [--due-date YYYY-MM-DD] [--fx-rate D:<oid> [--fx-law SpotClose|PeriodAverage]] [--evidence <oid>] [--dry-run] --json",
             self.verb(),
             self.control_flag(),
             self.line_flag()
@@ -618,6 +620,8 @@ fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
         "--number",
         "--date",
         "--due-date",
+        "--fx-rate",
+        "--fx-law",
         "--key",
         "--description",
         "--entity",
@@ -639,6 +643,22 @@ fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
     if let Some(due_date) = due_date {
         fa_time::DateDay::parse(due_date)
             .map_err(|e| usage(format!("--due-date: {e}"), "--due-date YYYY-MM-DD"))?;
+    }
+    let fx_rate = args.flag("--fx-rate");
+    if args.flag("--fx-law").is_some() && fx_rate.is_none() {
+        return Err(usage(
+            "invoice and bill valuation requires a retained --fx-rate document",
+            "--fx-rate D:<Rate oid> [--fx-law SpotClose|PeriodAverage]",
+        ));
+    }
+    let fx_law = args.flag("--fx-law").unwrap_or("SpotClose");
+    if fx_rate.is_some()
+        && (fx_rate.is_some_and(str::is_empty) || !matches!(fx_law, "SpotClose" | "PeriodAverage"))
+    {
+        return Err(usage(
+            "invoice and bill valuation uses a nonempty Rate document and SpotClose or PeriodAverage",
+            "--fx-rate D:<Rate oid> [--fx-law SpotClose|PeriodAverage]; carrying settlement laws belong to receipt and payment",
+        ));
     }
     let control = args.require(kind.control_flag(), "<account code>")?;
     let default_account = args.flag(kind.line_flag());
@@ -821,6 +841,15 @@ fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
         ("idempotency_key", s(key)),
         ("legs", Json::Arr(legs)),
     ];
+    if let Some(rate) = fx_rate {
+        fields.push((
+            "fx",
+            obj(vec![
+                ("law", s(fx_law)),
+                ("rates", Json::Arr(vec![s(rate)])),
+            ]),
+        ));
+    }
     if let Some(due_date) = due_date {
         fields.push((
             kind.maturity_field(),
@@ -854,47 +883,75 @@ fn post_inventory_invoice(
     doc: &Json,
     relief: &[inventory::LineRelief],
 ) -> Result<(), Fail> {
-    if args.flag("--scenario").is_some() {
-        return Err(usage(
-            "an inventory invoice requires trunk or an owned draft; counterfactual lot disposal is not supported",
-            "use --dry-run for a native plan or --draft <name> for reviewed promotion",
-        ));
-    }
-    if args.flag_all("--draft").len() > 1 || args.flag("--draft").is_some_and(str::is_empty) {
+    let draft = args.flag("--draft");
+    let scenario = args.flag("--scenario");
+    if args.flag_all("--draft").len() > 1 || draft.is_some_and(str::is_empty) {
         return Err(usage("--draft needs one nonempty name", "--draft <name>"));
     }
+    if args.flag_all("--scenario").len() > 1 || scenario.is_some_and(str::is_empty) {
+        return Err(usage(
+            "--scenario needs one nonempty name",
+            "--scenario <name>",
+        ));
+    }
+    if draft.is_some() && scenario.is_some() {
+        return Err(usage(
+            "an inventory invoice selects one draft or one scenario",
+            "use --draft <name> or --scenario <name>",
+        ));
+    }
     crate::cli::check_post_planning_options(args)?;
-    if args.flag("--draft").is_some()
+    if (draft.is_some() || scenario.is_some())
         && (args.switch("--dry-run") || args.flag("--plan-out").is_some())
     {
         return Err(usage(
-            "select a native dry-run plan or a retained draft",
-            "use --dry-run [--plan-out <new-file>] or --draft <name>",
+            "select a native dry-run plan, a retained draft or a scenario",
+            "use --dry-run [--plan-out <new-file>], --draft <name> or --scenario <name>",
         ));
     }
     let principal = ctx.principal(args);
     let capability = ctx.capability(args, &["read", "post"])?;
-    let draft = args.flag("--draft");
     let mut book = ctx.books.open_admitted(args, |book| match draft {
         // Admit the ordinary invoice first. Retained draft entries can be
         // retried after closure; only fresh source derivation needs an open
         // draft, which the native disposal factory independently checks.
         Some(name) => crate::fx::admit_draft_intent_sources(book, &capability, doc, name),
-        None => crate::cli::admit_whole_book_read(
-            book,
-            &capability,
-            &[fa_policy::Op::Post],
-            "deriving an invoice's inventory quantity and cost relief",
-        ),
+        None => {
+            if scenario.is_some() {
+                book.admit_scenario_plan(&capability)??;
+            }
+            crate::cli::admit_whole_book_read(
+                book,
+                &capability,
+                &[fa_policy::Op::Post],
+                "deriving an invoice's inventory quantity and cost relief",
+            )
+        }
     })?;
-    let invoice = crate::cli::build_original_post_intent(
-        &ctx.out,
-        &mut book,
-        args,
-        doc,
-        principal,
-        capability.clone(),
-    )?;
+    let invoice = match scenario {
+        Some(name) => crate::cli::build_scenario_invoice_intent(
+            &ctx.out,
+            &mut book,
+            args,
+            doc,
+            principal,
+            &capability,
+            name,
+        )?,
+        None => crate::cli::build_original_post_intent(
+            &ctx.out,
+            &mut book,
+            args,
+            doc,
+            principal,
+            capability.clone(),
+        )?,
+    };
+    if let Some(name) = scenario {
+        let batch = inventory::prepare_in_scenario(&mut book, &capability, name, &invoice, relief)?;
+        let run = book.run_batch_in_scenario(capability, name, batch.clone())??;
+        return crate::cli::emit_scenario_batch(&ctx.out, &book, name, &batch, &run);
+    }
     let batch = inventory::prepare(&mut book, &capability, draft, &invoice, relief)?;
     let classes = vec!["Original".to_string(); batch.members().len()];
     crate::cli::submit_post_batch(

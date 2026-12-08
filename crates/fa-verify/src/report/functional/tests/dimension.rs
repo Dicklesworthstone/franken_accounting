@@ -404,6 +404,113 @@ fn v13_stock_and_activity_match_independent_one_sided_bytes_and_original_ordinal
     }
 }
 
+#[test]
+fn multiple_periods_keep_each_projected_digest_and_ignore_unselected_watermarks() {
+    let (mut records, rate) = one_sided_history();
+    let base_pair = |amount| {
+        pair(amount, amount)
+            .into_iter()
+            .map(|mut leg| {
+                leg.unit = 0;
+                leg.base = None;
+                leg
+            })
+            .collect::<Vec<_>>()
+    };
+    records.push(tagged(
+        &entry(
+            8,
+            1,
+            40,
+            b"second-period-selected-credit",
+            &base_pair(5),
+            None,
+            None,
+            None,
+        ),
+        7,
+        &[None, Some(value("fund", "root"))],
+    ));
+    records.push(entry(
+        9,
+        1,
+        41,
+        b"later-untagged-entry",
+        &base_pair(1_000),
+        None,
+        None,
+        None,
+    ));
+    let selected = Selection::Activity(vec!["P1".into(), "P2".into()]);
+    let spec = book(&[]);
+    let (report, output) = replay_selected(
+        &records,
+        selected.clone(),
+        9,
+        &spec,
+        std::slice::from_ref(&rate),
+        &[],
+        "fund",
+        "root",
+    )
+    .unwrap();
+    assert_eq!(
+        report.cells,
+        [VerifiedFunctionalCell {
+            account: id("3000"),
+            unit_id: 0,
+            entity: None,
+            debits: 0,
+            credits: 6,
+            entry_count: 2,
+        }]
+    );
+    assert_eq!((report.entries, report.watermark), (2, Some(8)));
+    assert!(report.pending.is_empty());
+    let mut commitment = Writer::default();
+    commitment.u32(0).count(2);
+    for period in ["P1", "P2"] {
+        let (single, _) = replay_selected(
+            &records,
+            Selection::Activity(vec![period.into()]),
+            9,
+            &spec,
+            std::slice::from_ref(&rate),
+            &[],
+            "fund",
+            "root",
+        )
+        .unwrap();
+        commitment
+            .bytes(period.as_bytes())
+            .fixed(&single.fold_digest);
+    }
+    assert_eq!(
+        report.fold_digest,
+        hash_parts(
+            b"fa:functional-trial-balance-activity:v1",
+            &[&commitment.buf]
+        )
+    );
+    let (bundle, signed, pin) = pack_dimension(
+        &records,
+        &selected,
+        9,
+        &spec,
+        &[rate],
+        &output,
+        &[],
+        "fund",
+        "root",
+    );
+    assert_eq!(
+        verify(&bundle, &signed, Some(&pin))
+            .unwrap()
+            .functional_trial_balance,
+        Some(report)
+    );
+}
+
 fn entity_pair(entity: &'static str, native: i128, base: i128, base_native: bool) -> Vec<TestLeg> {
     pair(native, base)
         .into_iter()
@@ -1023,5 +1130,109 @@ fn v13_requires_its_exact_header_selector_output_family_and_input_count() {
         ),
     ] {
         assert!(certificate(&encoded(format, family, selector, inputs)).is_err());
+    }
+}
+
+#[test]
+fn functional_dimension_instants_preserve_one_sided_amounts_and_clock_proof() {
+    use super::temporal::{instant, tick, with_time};
+
+    let rate = rate_fixture(1, 3, 1, 10);
+    let spec = book(&[]);
+    let mut records = declarations();
+    records.extend([
+        intake(&rate, 6),
+        tick(7, 100, false),
+        tagged(
+            &entry(
+                8,
+                1,
+                10,
+                b"first-tagged",
+                &pair(6, 2),
+                Some((1, &rate, None)),
+                None,
+                None,
+            ),
+            7,
+            &[Some(value("fund", "child")), Some(value("fund", "other"))],
+        ),
+        tick(9, 200, true),
+        tagged(
+            &entry(
+                10,
+                1,
+                10,
+                b"later-tagged-backdate",
+                &pair(9, 3),
+                Some((1, &rate, None)),
+                None,
+                None,
+            ),
+            7,
+            &[Some(value("fund", "child")), Some(value("fund", "other"))],
+        ),
+        tick(11, 300, true),
+    ]);
+    for (time, amount) in [
+        (instant(150, 8, 8, (7, 100, false), None), 2),
+        (
+            instant(150, 11, 8, (7, 100, false), Some((9, 200, true))),
+            2,
+        ),
+        (
+            instant(200, 11, 10, (9, 200, true), Some((11, 300, true))),
+            5,
+        ),
+        (instant(300, 11, 11, (11, 300, true), None), 5),
+    ] {
+        for selected in [
+            Selection::AsOf(30),
+            Selection::Periods(vec!["P1".into(), "P2".into()]),
+            Selection::Activity(vec!["P1".into(), "P2".into()]),
+        ] {
+            let (expected, output) = replay_selected(
+                &records,
+                selected.clone(),
+                time.resolved_seq,
+                &spec,
+                std::slice::from_ref(&rate),
+                &[],
+                "fund",
+                "root",
+            )
+            .unwrap();
+            assert_eq!(expected.cells.len(), 1);
+            assert_eq!(
+                (expected.cells[0].debits, expected.cells[0].credits),
+                (amount, 0)
+            );
+            let (bundle, signed, _) = pack_dimension(
+                &records,
+                &selected,
+                time.resolved_seq,
+                &spec,
+                std::slice::from_ref(&rate),
+                &output,
+                &[],
+                "fund",
+                "root",
+            );
+            let (instant_bundle, pin) = with_time(&bundle, &time);
+            let verified = verify(&instant_bundle, &signed, Some(&pin)).unwrap();
+            assert_eq!(verified.known_at, time.resolved_seq);
+            assert_eq!(verified.time_selection, Some(time.clone()));
+            assert_eq!(verified.dimension.unwrap().values, ["child", "root"]);
+            assert_eq!(verified.functional_trial_balance, Some(expected));
+            assert_eq!(verified.output, output);
+
+            let mut forged_time = time.clone();
+            forged_time.lower_entry ^= 1;
+            let (forged, pin) = with_time(&bundle, &forged_time);
+            assert_eq!(
+                verify(&forged, &signed, Some(&pin)).unwrap_err().predicate,
+                "time_selection"
+            );
+        }
     }
 }

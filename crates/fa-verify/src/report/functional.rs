@@ -143,6 +143,14 @@ pub(super) struct BookParameters {
 }
 impl BookParameters {
     pub(super) fn read(bytes: &[u8], expected_book: &[u8; 16]) -> Result<Self, ReportError> {
+        Self::read_with_time_policy(bytes, expected_book, false)
+    }
+
+    pub(super) fn read_with_time_policy(
+        bytes: &[u8],
+        expected_book: &[u8; 16],
+        instant: bool,
+    ) -> Result<Self, ReportError> {
         if bytes.len() > MAX_BOOK_BYTES {
             return Err(failed("bounded_input", "Book parameters exceed 1 MiB"));
         }
@@ -212,6 +220,12 @@ impl BookParameters {
         }
         if r.remaining() > 0 {
             r.i32("book.opening_date")?;
+            if instant {
+                return Err(failed(
+                    "time_genesis_policy",
+                    "instant reports cannot authenticate an opening-date admission policy",
+                ));
+            }
         }
         r.finish("functional Book parameters")?;
         Ok(Self {
@@ -252,6 +266,60 @@ impl BookParameters {
 }
 
 type CellKey = (u128, u32, Option<String>);
+
+/// Keep every period's original contribution chain and reservation witnesses.
+/// Combining the displayed cells alone would lose which period supplied them.
+#[derive(Default)]
+struct TrialBalanceFold {
+    cells: BTreeMap<CellKey, VerifiedFunctionalCell>,
+    pending: BTreeMap<CellKey, VerifiedFunctionalCell>,
+    watermark: Option<u64>,
+    entries: u64,
+    posted_chain: [u8; 32],
+    pending_holds: BTreeMap<(u64, u128), [u8; 32]>,
+}
+
+impl TrialBalanceFold {
+    fn activity_digest(&self, period: &str, base: u32) -> [u8; 32] {
+        let mut w = Writer::default();
+        w.bytes(period.as_bytes()).u32(base);
+        option_seq(&mut w, self.watermark);
+        w.fixed(&self.posted_chain).count(self.pending_holds.len());
+        for ((seq, identity), digest) in &self.pending_holds {
+            w.u64(*seq).u128(*identity).fixed(digest);
+        }
+        cells_bytes(&mut w, self.cells.values(), Some(period));
+        cells_bytes(&mut w, self.pending.values(), Some(period));
+        hash_parts(b"fa:register-functional-fold:v1", &[&w.buf])
+    }
+
+    fn merge(&mut self, other: Self) -> Result<(), ReportError> {
+        self.watermark = self.watermark.max(other.watermark);
+        self.entries = self
+            .entries
+            .checked_add(other.entries)
+            .ok_or_else(|| failed("functional_arithmetic", "posted entry count overflow"))?;
+        for (target, source) in [
+            (&mut self.cells, other.cells),
+            (&mut self.pending, other.pending),
+        ] {
+            for (key, cell) in source {
+                if let Some(existing) = target.get_mut(&key) {
+                    existing.debits = add(existing.debits, cell.debits)?;
+                    existing.credits = add(existing.credits, cell.credits)?;
+                    existing.entry_count = existing
+                        .entry_count
+                        .checked_add(cell.entry_count)
+                        .ok_or_else(|| failed("functional_arithmetic", "entry count overflow"))?;
+                } else {
+                    target.insert(key, cell);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 fn add_cells(
     cells: &mut BTreeMap<CellKey, VerifiedFunctionalCell>,
     legs: &[Leg],
@@ -310,7 +378,11 @@ fn option_seq(w: &mut Writer, sequence: Option<u64>) {
         w.u64(sequence);
     }
 }
-fn cells_bytes(w: &mut Writer, cells: &[VerifiedFunctionalCell], period: Option<&str>) {
+fn cells_bytes<'a>(
+    w: &mut Writer,
+    cells: impl ExactSizeIterator<Item = &'a VerifiedFunctionalCell>,
+    period: Option<&str>,
+) {
     w.count(cells.len());
     for cell in cells {
         w.u128(cell.account).u32(cell.unit_id);
@@ -369,13 +441,29 @@ fn sources(
     infos: &BTreeMap<usize, metadata::EntryInfo<'_>>,
     migration_activations: &BTreeMap<u64, u64>,
 ) -> Result<(BookParameters, BTreeMap<usize, valuation::CheckedEntry>), ReportError> {
-    if cert.time_selection.is_some() || cert.branch != [0; 16] {
+    // The outer verifier reconstructs the retained TimeEvidence brackets from
+    // the complete observation frontier before replay. Valuation still reads
+    // only the monetary prefix at cert.known_at, not that later frontier.
+    let instant_supported = matches!(
+        cert.selection,
+        Selection::Periods(_)
+            | Selection::AsOf(_)
+            | Selection::Activity(_)
+            | Selection::Statement(_)
+            | Selection::Consolidation(_)
+            | Selection::DeclaredConsolidation(_)
+    );
+    if cert.branch != [0; 16] || (cert.time_selection.is_some() && !instant_supported) {
         return Err(failed(
             "supported_report",
-            "functional profile requires a sequence-selected trunk",
+            "functional valuation requires trunk and a supported time selector",
         ));
     }
-    let spec = BookParameters::read(book_bytes, &cert.book)?;
+    let spec = if cert.time_selection.is_some() {
+        BookParameters::read_with_time_policy(book_bytes, &cert.book, true)?
+    } else {
+        BookParameters::read(book_bytes, &cert.book)?
+    };
     if !schema.calendar_matches(&spec.calendar)
         || !registry
             .units
@@ -593,11 +681,11 @@ pub(super) fn replay(
     migration_activations: &BTreeMap<u64, u64>,
     migration_activation_sources: &BTreeMap<u64, usize>,
 ) -> Result<(VerifiedFunctionalTrialBalance, Vec<u8>), ReportError> {
-    if matches!(&cert.selection, Selection::Periods(codes) | Selection::Activity(codes) if codes.len() != 1)
+    if matches!(&cert.selection, Selection::Periods(codes) | Selection::Activity(codes) if codes.is_empty())
     {
         return Err(failed(
             "report_selector",
-            "functional trial balances select exactly one period",
+            "functional trial balances require a nonempty period selection",
         ));
     }
     let (spec, checked) = sources(
@@ -642,13 +730,16 @@ pub(super) fn replay(
             .ok_or_else(|| failed("pending_resolution", "resolution target is absent"))?;
         release_sources.insert(target, index);
     }
-    let mut cells = BTreeMap::new();
-    let mut pending = BTreeMap::new();
-    let mut watermark: Option<u64> = None;
-    let mut entries = 0u64;
+    let mut stock = TrialBalanceFold::default();
+    let mut activity_folds: BTreeMap<_, _> = if activity {
+        periods
+            .iter()
+            .map(|period| (period.clone(), TrialBalanceFold::default()))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
     let mut source = Writer::default();
-    let mut posted_chain = [0; 32];
-    let mut pending_holds = BTreeMap::new();
     for index in indices {
         if legs[index].is_empty() {
             continue;
@@ -661,15 +752,18 @@ pub(super) fn replay(
         let effective = envelope
             .effective_day
             .ok_or_else(|| failed("report_selector", "functional entry has no date"))?;
-        let selected = match through {
-            Some(day) => effective <= day,
-            None => periods
-                .binary_search(&schema.entry_period(info, effective)?)
-                .is_ok(),
+        let fold = if let Some(day) = through {
+            if effective > day {
+                continue;
+            }
+            &mut stock
+        } else {
+            let period = schema.entry_period(info, effective)?;
+            let Some(fold) = activity_folds.get_mut(&period) else {
+                continue;
+            };
+            fold
         };
-        if !selected {
-            continue;
-        }
         let selected_legs = dimension_filter
             .as_ref()
             .map(|filter| dimension::selected_legs(&records[index].1[..records[index].0], filter))
@@ -691,7 +785,10 @@ pub(super) fn replay(
             .get(&(index as u64))
             .copied()
             .unwrap_or(seq);
-        watermark = Some(watermark.map_or(contribution_seq, |at| at.max(contribution_seq)));
+        fold.watermark = Some(
+            fold.watermark
+                .map_or(contribution_seq, |at| at.max(contribution_seq)),
+        );
         source
             .u64(seq)
             .u128(info.identity)
@@ -738,17 +835,17 @@ pub(super) fn replay(
                     .u64(release)
                     .u128(infos[&witness].identity)
                     .fixed(&envelopes[witness].record_digest);
-                watermark = Some(watermark.map_or(release, |at| at.max(release)));
+                fold.watermark = Some(fold.watermark.map_or(release, |at| at.max(release)));
             } else {
                 source.u8(0);
                 add_cells(
-                    &mut pending,
+                    &mut fold.pending,
                     &legs[index],
                     entry,
                     spec.base,
                     selected_legs.as_deref(),
                 )?;
-                pending_holds.insert(
+                fold.pending_holds.insert(
                     (seq, info.identity),
                     contribution(
                         [0; 32],
@@ -764,14 +861,14 @@ pub(super) fn replay(
         } else {
             source.u8(0);
             add_cells(
-                &mut cells,
+                &mut fold.cells,
                 &legs[index],
                 entry,
                 spec.base,
                 selected_legs.as_deref(),
             )?;
-            posted_chain = contribution(
-                posted_chain,
+            fold.posted_chain = contribution(
+                fold.posted_chain,
                 seq,
                 info.identity,
                 spec.base,
@@ -779,44 +876,53 @@ pub(super) fn replay(
                 entry,
                 selected_legs.as_deref(),
             );
-            entries = entries
+            fold.entries = fold
+                .entries
                 .checked_add(1)
                 .ok_or_else(|| failed("functional_arithmetic", "posted entry count overflow"))?;
         }
     }
-    let cells: Vec<_> = cells.into_values().collect();
-    let pending: Vec<_> = pending.into_values().collect();
-    let mut fold = Writer::default();
-    let fold_digest = if let Some(through) = through {
-        fold.bytes(book_bytes)
+    let (fold, fold_digest) = if let Some(through) = through {
+        let mut w = Writer::default();
+        w.bytes(book_bytes)
             .i32(through)
             .u32(spec.base)
-            .u64(entries);
-        option_seq(&mut fold, watermark);
-        fold.fixed(&hash_parts(
+            .u64(stock.entries);
+        option_seq(&mut w, stock.watermark);
+        w.fixed(&hash_parts(
             b"fa:register-functional-stock-sources:v1",
             &[&source.buf],
         ));
-        cells_bytes(&mut fold, &cells, None);
-        cells_bytes(&mut fold, &pending, None);
-        hash_parts(b"fa:register-functional-stock:v1", &[&fold.buf])
+        cells_bytes(&mut w, stock.cells.values(), None);
+        cells_bytes(&mut w, stock.pending.values(), None);
+        let digest = hash_parts(b"fa:register-functional-stock:v1", &[&w.buf]);
+        let digest = dimension_filter
+            .as_ref()
+            .map_or(digest, |filter| filter.functional_digest(&digest));
+        (stock, digest)
     } else {
-        let period = periods
-            .first()
-            .ok_or_else(|| failed("report_selector", "functional activity has no period"))?;
-        fold.bytes(period.as_bytes()).u32(spec.base);
-        option_seq(&mut fold, watermark);
-        fold.fixed(&posted_chain).count(pending_holds.len());
-        for ((seq, identity), digest) in pending_holds {
-            fold.u64(seq).u128(identity).fixed(&digest);
+        let mut combined = TrialBalanceFold::default();
+        let mut w = Writer::default();
+        w.u32(spec.base).count(activity_folds.len());
+        let mut single_digest = [0; 32];
+        for (period, fold) in activity_folds {
+            let digest = fold.activity_digest(&period, spec.base);
+            let digest = dimension_filter
+                .as_ref()
+                .map_or(digest, |filter| filter.functional_digest(&digest));
+            w.bytes(period.as_bytes()).fixed(&digest);
+            single_digest = digest;
+            combined.merge(fold)?;
         }
-        cells_bytes(&mut fold, &cells, Some(period));
-        cells_bytes(&mut fold, &pending, Some(period));
-        hash_parts(b"fa:register-functional-fold:v1", &[&fold.buf])
+        let digest = if periods.len() == 1 {
+            single_digest
+        } else {
+            hash_parts(b"fa:functional-trial-balance-activity:v1", &[&w.buf])
+        };
+        (combined, digest)
     };
-    let fold_digest = dimension_filter
-        .as_ref()
-        .map_or(fold_digest, |filter| filter.functional_digest(&fold_digest));
+    let cells: Vec<_> = fold.cells.into_values().collect();
+    let pending: Vec<_> = fold.pending.into_values().collect();
     let mut accounts = BTreeMap::new();
     for cell in cells.iter().chain(&pending) {
         if let std::collections::btree_map::Entry::Vacant(account) = accounts.entry(cell.account) {
@@ -830,8 +936,8 @@ pub(super) fn replay(
         periods,
         cells,
         pending,
-        watermark,
-        entries,
+        watermark: fold.watermark,
+        entries: fold.entries,
         fold_digest,
         accounts,
         book_parameters_source: BOOK_PARAMETERS_SOURCE,
@@ -890,8 +996,8 @@ fn output(
     w.u32(report.base_unit).u64(known_at);
     option_seq(&mut w, report.watermark);
     w.u64(report.entries).fixed(&report.fold_digest);
-    cells_bytes(&mut w, &report.cells, None);
-    cells_bytes(&mut w, &report.pending, None);
+    cells_bytes(&mut w, report.cells.iter(), None);
+    cells_bytes(&mut w, report.pending.iter(), None);
     w.count(report.accounts.len());
     for (&identity, account) in &report.accounts {
         w.u128(identity)

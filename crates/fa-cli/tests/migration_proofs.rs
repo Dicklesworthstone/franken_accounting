@@ -705,6 +705,33 @@ fn proved_ads_extracts_count_a_chunk_exactly_when_its_run_was_finalized() {
     assert!(report.verified(), "{:?}", report.failures);
     let rows = AdsPackage::migration_rows(&finalized.gl);
     assert_eq!(rows.lines().count(), 2, "{}", finalized.gl);
+    let strict = |gl| {
+        fa_verify::ads::verify_ads_with_options(
+            fa_verify::ads::AdsFiles {
+                certificate: &finalized.certificate,
+                chart_of_accounts: &finalized.chart,
+                gl_detail: gl,
+                trial_balance: &finalized.tb,
+            },
+            &finalized.bundle,
+            &[finalized.key],
+            Some(&finalized.receipt),
+            fa_verify::ads::ExtractOptions {
+                require_entry_ids: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let ids = strict(&finalized.gl);
+    assert!(ids.verified(), "{:?}", ids.failures);
+    assert_eq!(ids.authenticated_entry_ids, Some(ids.entries));
+    let (id, _) = rows.split_once('|').unwrap();
+    let renamed = finalized.gl.replace(id, "00000000000000000000000000000000");
+    assert!(finalized.verify(&renamed).verified());
+    let refused = strict(&renamed);
+    assert!(!refused.verified());
+    assert_eq!(refused.authenticated_entry_ids, None);
     let report = abandoned.verify(&abandoned.gl);
     assert!(report.verified(), "{:?}", report.failures);
     assert!(

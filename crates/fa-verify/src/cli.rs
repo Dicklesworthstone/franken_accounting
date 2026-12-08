@@ -59,7 +59,7 @@ mod external_feed;
 mod native_subledger;
 mod scenario;
 
-use crate::ads::{AdsReport, verify_ads};
+use crate::ads::{AdsFiles, AdsReport, ExtractOptions, UnitDefinitions, verify_ads_with_options};
 use crate::blake3::hex;
 use crate::bundle::{BundleReport, BundleScope, Completeness, Grade, verify_bundle};
 use crate::checkpoint::{CheckpointError, SignedCheckpoint, verify_checkpoint};
@@ -126,10 +126,10 @@ commands:
   scenario     <bundle> --key K... --scenario-request Q [--receipt R] [--expect H]
                                                 conditional additive scenario mathematics;
                                                 historical admission and native markers unjudged
-  report       <bundle> --key K... [--checkpoint C] [--receipt R] [--expect H]
+  report       <bundle> --key K... [--checkpoint C] [--receipt R] [--expect H] [--expect-utc-ns N]
                [--units N,N,... | --base-unit N | --equity-diff-request Q] [--view detail]
                [--subledger CODE --control-account A --through D --known-at N]
-               [--external-feed FEED --control-account A --through D --known-at N]
+               [--external-feed FEED --control-account A --through D --known-at N [--population-manifest FILE | --reviewed-population-manifest FILE]]
                                                 independently recompute native or dimension-filtered
                                                 trial balances, summary groups, statements, open items, balance explanations,
                                                 statement comparisons and complete native publication traces,
@@ -161,6 +161,7 @@ commands:
                                                 proves through the certificate's cutoff,
                                                 Trial_Balance exactly their refold and, against a
                                                 complete prefix, Chart_of_Accounts its declarations
+               [--unit-definition ID:CODE:SCALE ...] [--require-entry-ids]
                [--through D --expect-checkpoint HEX64 [--account CODE]]
                                                 require the whole chart or one chart account at
                                                 your effective cutoff and signed checkpoint
@@ -168,6 +169,10 @@ commands:
                                                 Checks transactions, balance assertions and accounts
                                                 against the signed journal. OECD XSD validation
                                                 requires a separate standards validator.
+               [--unit-definition ID:CODE:SCALE ...] [--require-entry-ids]
+               [--through D --expect-checkpoint HEX64]
+                                                require the whole chart at your effective cutoff
+                                                and signed checkpoint (D is days since 1970-01-01)
 
 ANCHOR — how you trust the checkpoint (exactly one; a proof never supplies its own):
   --key K...             C is a signed TransparencyCheckpoint; its signature by one of
@@ -179,10 +184,17 @@ ANCHOR — how you trust the checkpoint (exactly one; a proof never supplies its
 
 options:
   --proof P      the proof file (instead of naming it positionally)
+  --require-entry-ids    ADS and SAF-T: bind every printed transaction ID to its journal proposal.
+                         Refuses replacement entries with ambiguous historical identities.
+  --unit-definition ID:CODE:SCALE  ADS and SAF-T: check every transaction line against your unit
+                 definitions, e.g. 0:USD:2. Repeat for each used code. IDs are decimal.
   --key K        a trusted Ed25519 public key, 64 hex characters (repeatable)
   --state S      access-log raw form: canonical AccumulatorState exported for C's signed state_oid
   --book HEX32 --branch HEX32  access-log: independently selected identities, required for
                  portable proofs; use 32 zeroes for trunk. Neither flag opens a source book.
+  --expect-utc-ns N  report: require the authenticated requested instant to equal N nanoseconds
+                 since the Unix epoch. Two instants in the same clock bucket remain distinct.
+                 A sequence-selected report fails this check. Existing trust requirements apply.
   --expect-checkpoint HEX64  require the exact signed checkpoint OID retained by the recipient.
                  For bundle it can accompany an account and interval. Access logs pair it
                  with --book and --branch. ADS pairs it with --through.
@@ -199,6 +211,10 @@ options:
                  omitting --account requests the whole chart.
   --from D --to D  an inclusive effective-day interval (days since 1970-01-01)
   --receipt R    a bundle's detached production receipt
+  --population-manifest FILE  external feed: compare authenticated child Workpapers, row count
+                 and gross cells with the recipient's source-extract declaration.
+  --reviewed-population-manifest FILE  also require the binary declaration's original intake
+                 and a later Reviewed record by a distinct principal at --known-at.
   --units N,N,...  V1 statements require 1..=4096 strictly ascending unique native unit IDs;
                  obtain the complete list independently. For V1 it is a report premise,
                  not proof of unit registration or labels. For V2 the list is optional;
@@ -263,7 +279,7 @@ const COMMANDS: [&str; 14] = [
 ];
 
 /// Flags that take a value, and the switches.
-const VALUE_FLAGS: [&str; 34] = [
+pub const VALUE_FLAGS: [&str; 38] = [
     "--state",
     "--book",
     "--branch",
@@ -287,19 +303,28 @@ const VALUE_FLAGS: [&str; 34] = [
     "--prefix",
     "--kind",
     "--expect",
+    "--expect-utc-ns",
     "--receipt",
     "--units",
+    "--unit-definition",
     "--base-unit",
     "--equity-diff-request",
     "--scenario-request",
     "--view",
     "--subledger",
     "--external-feed",
+    "--population-manifest",
+    "--reviewed-population-manifest",
     "--control-account",
     "--through",
     "--known-at",
 ];
-const SWITCHES: [&str; 3] = ["--json", "--hex", "--unsigned-checkpoint"];
+const SWITCHES: [&str; 4] = [
+    "--json",
+    "--hex",
+    "--unsigned-checkpoint",
+    "--require-entry-ids",
+];
 
 /// The flags each command admits beyond `--json` and `--hex`. Anything else
 /// is refused before a file is opened.
@@ -354,24 +379,36 @@ fn admitted(command: &str) -> &'static [&'static str] {
             "--expect-checkpoint",
         ],
         "ads" => &[
+            "--require-entry-ids",
+            "--unit-definition",
             "--key",
             "--receipt",
             "--account",
             "--through",
             "--expect-checkpoint",
         ],
-        "saft" => &["--key", "--receipt"],
+        "saft" => &[
+            "--require-entry-ids",
+            "--key",
+            "--receipt",
+            "--through",
+            "--expect-checkpoint",
+            "--unit-definition",
+        ],
         "report" => &[
             "--key",
             "--receipt",
             "--checkpoint",
             "--expect",
+            "--expect-utc-ns",
             "--units",
             "--base-unit",
             "--equity-diff-request",
             "--view",
             "--subledger",
             "--external-feed",
+            "--population-manifest",
+            "--reviewed-population-manifest",
             "--control-account",
             "--through",
             "--known-at",
@@ -797,12 +834,12 @@ fn parse(args: &[String]) -> Result<Args, Usage> {
                     format!("pass `{flag} <value>`"),
                 ));
             }
-            if !matches!(flag.as_str(), "--key" | "--witness")
+            if !matches!(flag.as_str(), "--key" | "--witness" | "--unit-definition")
                 && values.iter().any(|(f, _)| *f == flag)
             {
                 return Err(usage(
                     format!("`{flag}` may be supplied only once"),
-                    format!("pass one `{flag}`; only `--key` and `--witness` repeat"),
+                    format!("pass one `{flag}`"),
                 ));
             }
             values.push((flag, value));
@@ -900,6 +937,18 @@ fn account_interval(args: &Args) -> Result<ScopeClaim, Usage> {
         from: int(args, "--from", &command)?,
         to: int(args, "--to", &command)?,
     })
+}
+
+fn expected_report_instant(raw: &str) -> Result<u64, Usage> {
+    if raw.bytes().all(|byte| byte.is_ascii_digit())
+        && let Ok(ns) = raw.parse::<u64>()
+    {
+        return Ok(ns);
+    }
+    Err(usage(
+        "--expect-utc-ns requires an unsigned decimal u64",
+        "pass the expected UTC instant in nanoseconds since the Unix epoch",
+    ))
 }
 
 /// Statements include zero-valued lines for the recipient's complete native
@@ -1581,6 +1630,10 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
         }
         "report" => {
             let file = subject(args, "a report bundle file")?;
+            let expected_utc_ns = args
+                .one("--expect-utc-ns")
+                .map(expected_report_instant)
+                .transpose()?;
             let detail_view = match args.one("--view") {
                 None => false,
                 Some("detail") => true,
@@ -1632,6 +1685,36 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
                 ));
             }
             let external_feed_request = external_feed::request(args)?;
+            let declared_path = args.one("--population-manifest");
+            let reviewed_path = args.one("--reviewed-population-manifest");
+            if declared_path.is_some() && reviewed_path.is_some() {
+                return Err(usage(
+                    "choose one population manifest option",
+                    "use --reviewed-population-manifest to require the parent's recorded intake and review",
+                ));
+            }
+            let manifest = if let Some(path) = reviewed_path.or(declared_path) {
+                if external_feed_request.is_none() {
+                    return Err(usage(
+                        "a population manifest requires the external-feed question",
+                        "supply --external-feed, --control-account, --through and --known-at",
+                    ));
+                }
+                let bytes = load(read, path, false)?;
+                let parsed = if reviewed_path.is_some() {
+                    crate::report::ExternalFeedManifest::parse_reviewed_workpaper(&bytes)
+                } else {
+                    crate::report::ExternalFeedManifest::parse(&bytes)
+                };
+                Some(parsed.map_err(|reason| {
+                    usage(
+                        reason,
+                        "supply the independently retained source population manifest",
+                    )
+                })?)
+            } else {
+                None
+            };
             let native_subledger_request = if external_feed_request.is_some() {
                 None
             } else {
@@ -1670,14 +1753,26 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
                 .map(|p| load(read, p, args.hex))
                 .transpose()?;
             let verified = if let Some(expected) = &external_feed_request {
-                crate::report::verify_report_external_feed_expected(
-                    &bytes,
-                    &keys,
-                    expected_checkpoint.as_ref(),
-                    receipt.as_deref(),
-                    expected,
-                    expected_digest.as_ref(),
-                )
+                if let Some(manifest) = manifest.as_ref().filter(|_| reviewed_path.is_some()) {
+                    crate::report::verify_report_external_feed_with_reviewed_manifest(
+                        &bytes,
+                        &keys,
+                        expected_checkpoint.as_ref(),
+                        receipt.as_deref(),
+                        expected,
+                        expected_digest.as_ref(),
+                        manifest,
+                    )
+                } else {
+                    crate::report::verify_report_external_feed_expected(
+                        &bytes,
+                        &keys,
+                        expected_checkpoint.as_ref(),
+                        receipt.as_deref(),
+                        expected,
+                        expected_digest.as_ref(),
+                    )
+                }
             } else if let Some(expected) = &native_subledger_request {
                 crate::report::verify_report_native_subledger_expected(
                     &bytes,
@@ -1912,6 +2007,35 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
                             ),
                         ],
                     ));
+                    if let Some(expected) = expected_utc_ns {
+                        let actual = report
+                            .time_selection
+                            .as_ref()
+                            .map(|time| time.requested_utc_ns);
+                        let reason = match actual {
+                            None => Some(
+                                "the report was selected by sequence and has no requested instant",
+                            ),
+                            Some(ns) if ns != expected => Some(
+                                "the report's requested instant differs from the recipient's instant",
+                            ),
+                            Some(_) => None,
+                        };
+                        checks.push(Check {
+                            name: "recipient_instant",
+                            scope: "requested_utc_ns",
+                            verdict: if reason.is_none() {
+                                Verdict::Pass
+                            } else {
+                                Verdict::Fail
+                            },
+                            detail: vec![
+                                ("expected_utc_ns", n(expected)),
+                                ("requested_utc_ns", actual.map_or(Json::Null, n)),
+                            ],
+                            reason: reason.map(str::to_owned),
+                        });
+                    }
                     if let Some(time) = &report.time_selection {
                         checks.push(Check::pass(
                             "time_selection",
@@ -2016,6 +2140,9 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
                     }
                     if let Some(external) = &report.external_feed {
                         checks.extend(external_feed::checks(external));
+                        if let Some(manifest) = &manifest {
+                            checks.push(external_feed::population_check(manifest, external));
+                        }
                     }
                     if let Some(procedure) = &report.procedure {
                         checks.extend(procedure_checks(procedure));
@@ -2101,8 +2228,9 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
             Ok(checks)
         }
         "ads" => {
+            let definitions = extract_units(args)?;
             let dir = subject(args, "an ADS package directory")?;
-            let selection = AdsSelection::from_args(args)?;
+            let selection = ExtractSelection::from_args(args, cmd)?;
             let keys = args.all("--key");
             if keys.is_empty() {
                 return Err(usage(
@@ -2129,32 +2257,27 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
                 Some(p) => load(read, p, args.hex)?,
                 None => load(read, &format!("{dir}/ADS_Proof.receipt"), false)?,
             };
-            let verified = verify_ads(
-                &certificate,
-                &chart_of_accounts,
-                &gl_detail,
-                &trial_balance,
+            let verified = verify_ads_with_options(
+                AdsFiles {
+                    certificate: &certificate,
+                    chart_of_accounts: &chart_of_accounts,
+                    gl_detail: &gl_detail,
+                    trial_balance: &trial_balance,
+                },
                 &bundle,
                 &keys,
                 Some(&receipt),
+                ExtractOptions {
+                    unit_definitions: definitions.as_ref(),
+                    require_entry_ids: args.has("--require-entry-ids"),
+                },
             );
-            let mut checks = match &verified {
-                Err(e) => vec![Check {
-                    name: "bundle",
-                    scope: "format",
-                    verdict: Verdict::Fail,
-                    detail: Vec::new(),
-                    reason: Some(e.to_string()),
-                }],
-                Ok(report) => ads_checks(report, "ads_extract"),
-            };
-            if let Some(selection) = selection {
-                checks.push(selection.check(verified.as_ref().ok()));
-            }
-            Ok(checks)
+            Ok(extract_verdict(verified, "ads_extract", selection))
         }
         "saft" => {
+            let definitions = extract_units(args)?;
             let dir = subject(args, "a SAF-T package directory")?;
+            let selection = ExtractSelection::from_args(args, cmd)?;
             let keys = args.all("--key");
             if keys.is_empty() {
                 return Err(usage(
@@ -2175,18 +2298,17 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
                 Some(p) => load(read, p, args.hex)?,
                 None => load(read, &format!("{dir}/SAFT_Proof.receipt"), false)?,
             };
-            Ok(
-                match crate::saft::verify_saft(&xml, &bundle, &keys, Some(&receipt)) {
-                    Err(e) => vec![Check {
-                        name: "bundle",
-                        scope: "format",
-                        verdict: Verdict::Fail,
-                        detail: Vec::new(),
-                        reason: Some(e.to_string()),
-                    }],
-                    Ok(report) => ads_checks(&report, "saft_extract"),
+            let verified = crate::saft::verify_saft_with_options(
+                &xml,
+                &bundle,
+                &keys,
+                Some(&receipt),
+                ExtractOptions {
+                    unit_definitions: definitions.as_ref(),
+                    require_entry_ids: args.has("--require-entry-ids"),
                 },
-            )
+            );
+            Ok(extract_verdict(verified, "saft_extract", selection))
         }
         _ => unreachable_command(cmd),
     }
@@ -2489,6 +2611,18 @@ fn procedure_checks(report: &crate::report::VerifiedProcedure) -> Vec<Check> {
             ("source_document_truth", s("not_judged")),
         ]);
     }
+    if matches!(
+        report.parameters,
+        crate::report::VerifiedProcedureParameters::CashFlowSolvency { .. }
+    ) {
+        summary.extend([
+            ("maturity_source", s("selected live original entry terms; otherwise the unscheduled book screen")),
+            ("scheduled_evidence", s("exact document commitments and ImportReceipts at the original recorded frontier")),
+            ("source_document_contents", s("not_judged")),
+            ("external_terms_truth", s("not_judged")),
+            ("legal_insolvency", s("not_judged")),
+        ]);
+    }
     if report.parameters.is_intercompany() {
         summary.extend([
             (
@@ -2541,6 +2675,9 @@ fn procedure_checks(report: &crate::report::VerifiedProcedure) -> Vec<Check> {
                 | crate::report::VerifiedProcedureStatistic::IntercompanyUndeclared { .. }
                 | crate::report::VerifiedProcedureStatistic::StaleInventory { .. }
                 | crate::report::VerifiedProcedureStatistic::InsolvencyDeficit { .. }
+                | crate::report::VerifiedProcedureStatistic::ValuedInsolvencyDeficit { .. }
+                | crate::report::VerifiedProcedureStatistic::CashFlowShortfall { .. }
+                | crate::report::VerifiedProcedureStatistic::ScheduledCashFlowShortfall { .. }
                 | crate::report::VerifiedProcedureStatistic::InvestorPrincipal { .. }
                 | crate::report::VerifiedProcedureStatistic::UnresolvedInvestorCash { .. }
         ) {
@@ -2574,6 +2711,75 @@ fn procedure_checks(report: &crate::report::VerifiedProcedure) -> Vec<Check> {
             ("population", n(finding.population)),
         ];
         match &finding.statistic {
+            crate::report::VerifiedProcedureStatistic::ScheduledCashFlowShortfall {
+                unit,
+                entity,
+                accounts,
+                entries,
+                documents,
+                ..
+            }
+            | crate::report::VerifiedProcedureStatistic::ValuedInsolvencyDeficit {
+                unit,
+                entity,
+                accounts,
+                entries,
+                documents,
+                ..
+            } => {
+                details.extend([
+                    ("unit", n(u64::from(*unit))),
+                    (
+                        "legal_entity",
+                        entity.map_or(Json::Null, |id| s(format!("{id:032x}"))),
+                    ),
+                    (
+                        "accounts",
+                        Json::List(accounts.iter().map(|id| s(format!("{id:032x}"))).collect()),
+                    ),
+                    (
+                        "entries",
+                        Json::List(entries.iter().map(|id| s(format!("{id:032x}"))).collect()),
+                    ),
+                    (
+                        "documents",
+                        Json::List(documents.iter().map(|oid| h(oid)).collect()),
+                    ),
+                ]);
+                let basis = if matches!(
+                    &finding.statistic,
+                    crate::report::VerifiedProcedureStatistic::ValuedInsolvencyDeficit { .. }
+                ) {
+                    ("valuation_basis", s("authenticated_account_schedule"))
+                } else {
+                    ("maturity_basis", s("authenticated_schedule"))
+                };
+                details.push(basis);
+            }
+            crate::report::VerifiedProcedureStatistic::CashFlowShortfall {
+                unit,
+                entity,
+                accounts,
+                entries,
+                ..
+            } => {
+                details.extend([
+                    ("unit", n(u64::from(*unit))),
+                    (
+                        "legal_entity",
+                        entity.map_or(Json::Null, |id| s(format!("{id:032x}"))),
+                    ),
+                    (
+                        "accounts",
+                        Json::List(accounts.iter().map(|id| s(format!("{id:032x}"))).collect()),
+                    ),
+                    (
+                        "entries",
+                        Json::List(entries.iter().map(|id| s(format!("{id:032x}"))).collect()),
+                    ),
+                    ("maturity_basis", s("unscheduled_book_liability_screen")),
+                ]);
+            }
             crate::report::VerifiedProcedureStatistic::IntercompanyUndeclared {
                 account,
                 ordinal,
@@ -5546,14 +5752,14 @@ fn statement_checks(
 }
 
 /// The examiner supplies these independently of the package and its receipt.
-struct AdsSelection<'a> {
+struct ExtractSelection<'a> {
     account: Option<&'a str>,
     effective_through: String,
     checkpoint: [u8; 32],
 }
 
-impl<'a> AdsSelection<'a> {
-    fn from_args(args: &'a Args) -> Result<Option<Self>, Usage> {
+impl<'a> ExtractSelection<'a> {
+    fn from_args(args: &'a Args, command: &str) -> Result<Option<Self>, Usage> {
         let account = args.one("--account");
         match (
             account,
@@ -5563,19 +5769,19 @@ impl<'a> AdsSelection<'a> {
             (None, None, None) => Ok(None),
             (_, Some(_), Some(checkpoint)) => Ok(Some(Self {
                 account,
-                effective_through: crate::bundle::civil(int(args, "--through", "ads")?),
-                checkpoint: identity_hex(checkpoint, "ads --expect-checkpoint")?,
+                effective_through: crate::bundle::civil(int(args, "--through", command)?),
+                checkpoint: identity_hex(checkpoint, "--expect-checkpoint")?,
             })),
             _ => Err(usage(
-                "an ADS selection requires both --through and --expect-checkpoint",
-                "supply the effective day and trusted checkpoint OID, adding --account CODE for one account",
+                format!("{command} selection requires both --through and --expect-checkpoint"),
+                "supply the effective day and independently retained checkpoint OID",
             )),
         }
     }
 
-    fn check(&self, report: Option<&AdsReport>) -> Check {
+    fn check(&self, report: Option<&AdsReport>, scope: &'static str) -> Check {
         let (verdict, reason) = match report.filter(|report| report.verified()) {
-            None => (Verdict::Unrun, Some("the ADS package did not verify")),
+            None => (Verdict::Unrun, Some("the extract package did not verify")),
             Some(report) if report.bundle.manifest.checkpoint_oid != self.checkpoint => (
                 Verdict::Fail,
                 Some("the signed checkpoint differs from the requested checkpoint"),
@@ -5592,7 +5798,7 @@ impl<'a> AdsSelection<'a> {
         };
         Check {
             name: "recipient_selection",
-            scope: "ads_extract",
+            scope,
             verdict,
             detail: vec![
                 ("account_scope", self.account.map_or(Json::Null, s)),
@@ -5602,6 +5808,54 @@ impl<'a> AdsSelection<'a> {
             reason: reason.map(str::to_owned),
         }
     }
+}
+
+/// Decimal ID and scale delimit the case-sensitive code. The definition is
+/// supplied by the recipient independently of the extract being checked.
+fn extract_units(args: &Args) -> Result<Option<UnitDefinitions>, Usage> {
+    let values = args.all("--unit-definition");
+    if values.is_empty() {
+        return Ok(None);
+    }
+    let hint = "use --unit-definition ID:CODE:SCALE, for example 0:USD:2";
+    let mut definitions = Vec::with_capacity(values.len());
+    for value in values {
+        let malformed = || usage(format!("invalid unit definition {value:?}"), hint);
+        let (id, rest) = value.split_once(':').ok_or_else(malformed)?;
+        let (code, scale) = rest.rsplit_once(':').ok_or_else(malformed)?;
+        if !id.bytes().all(|b| b.is_ascii_digit()) || !scale.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(malformed());
+        }
+        definitions.push((
+            id.parse().map_err(|_| malformed())?,
+            code.to_owned(),
+            scale.parse().map_err(|_| malformed())?,
+        ));
+    }
+    UnitDefinitions::new(definitions)
+        .map(Some)
+        .map_err(|why| usage(why, hint))
+}
+
+fn extract_verdict(
+    verified: Result<AdsReport, crate::bundle::BundleError>,
+    scope: &'static str,
+    selection: Option<ExtractSelection<'_>>,
+) -> Vec<Check> {
+    let mut checks = match &verified {
+        Err(e) => vec![Check {
+            name: "bundle",
+            scope: "format",
+            verdict: Verdict::Fail,
+            detail: Vec::new(),
+            reason: Some(e.to_string()),
+        }],
+        Ok(report) => ads_checks(report, scope),
+    };
+    if let Some(selection) = selection {
+        checks.push(selection.check(verified.as_ref().ok(), scope));
+    }
+    checks
 }
 
 /// The bundle's checks, then the extract's: exactly the proven selection.
@@ -5615,9 +5869,17 @@ fn ads_checks(report: &AdsReport, name: &'static str) -> Vec<Check> {
             report.account_scope.as_deref().map_or(Json::Null, s),
         ),
         ("entries", n(report.entries)),
+        (
+            "authenticated_entry_ids",
+            report.authenticated_entry_ids.map_or(Json::Null, n),
+        ),
         ("rows", n(report.rows)),
         ("tb_rows", n(report.tb_rows)),
         ("chart_rows", report.chart_rows.map_or(Json::Null, n)),
+        (
+            "denomination_rows",
+            report.denomination_rows.map_or(Json::Null, n),
+        ),
         (
             "chart_coverage",
             s(if report.chart_rows.is_some() {
@@ -7153,12 +7415,29 @@ mod tests {
             &["--expect-checkpoint", &pin],
             &["--through", "today", "--expect-checkpoint", &pin],
             &["--through", "20543", "--expect-checkpoint", "xyz"],
+            &["--unit-definition", "USD:2"],
+            &["--unit-definition", "0::2"],
+            &["--unit-definition", "0:USD:39"],
+            &[
+                "--unit-definition",
+                "0:USD:2",
+                "--unit-definition",
+                "0:EUR:2",
+            ],
+            &[
+                "--unit-definition",
+                "0:USD:2",
+                "--unit-definition",
+                "1:USD:0",
+            ],
         ] {
-            let mut args = vec!["ads", "unopened", "--key", &key];
-            args.extend_from_slice(flags);
-            let args = args.into_iter().map(String::from).collect::<Vec<_>>();
-            let out = run(&args, &|file| panic!("read {file} for {flags:?}"));
-            assert_eq!(out.exit, EXIT_USAGE, "{}", out.stderr);
+            for command in ["ads", "saft"] {
+                let mut args = vec![command, "unopened", "--key", &key];
+                args.extend_from_slice(flags);
+                let args = args.into_iter().map(String::from).collect::<Vec<_>>();
+                let out = run(&args, &|file| panic!("read {file} for {flags:?}"));
+                assert_eq!(out.exit, EXIT_USAGE, "{}", out.stderr);
+            }
         }
     }
 
@@ -7438,6 +7717,42 @@ mod tests {
         ]
         .map(str::to_string);
         assert_eq!(run(&malformed, &no_read).exit, EXIT_USAGE);
+    }
+
+    #[test]
+    fn recipient_instant_usage_is_checked_before_io() {
+        let key = key_hex();
+        let no_read = |_: &str| -> std::io::Result<Vec<u8>> { panic!("unexpected file access") };
+        for value in [
+            "",
+            "-1",
+            "+1",
+            "1.0",
+            "2026-01-01T00:00:00Z",
+            "18446744073709551616",
+        ] {
+            let args =
+                ["report", "missing", "--key", &key, "--expect-utc-ns", value].map(str::to_string);
+            assert_eq!(run(&args, &no_read).exit, EXIT_USAGE, "{value}");
+        }
+        for args in [
+            vec![
+                "report",
+                "missing",
+                "--expect-utc-ns",
+                "42",
+                "--expect-utc-ns=42",
+            ],
+            vec!["bundle", "missing", "--expect-utc-ns", "42"],
+        ] {
+            let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
+            assert_eq!(run(&args, &no_read).exit, EXIT_USAGE);
+        }
+        assert_eq!(expected_report_instant("0").unwrap(), 0);
+        assert_eq!(
+            expected_report_instant("18446744073709551615").unwrap(),
+            u64::MAX
+        );
     }
 
     #[test]
@@ -8178,6 +8493,21 @@ mod tests {
         assert!(json.contains("\"accounts\":[\"0000000000000000000000000000000a\",\"00000000000000000000000000000014\"]"));
         assert!(json.contains("\"entries\":[\"0000000000000000000000000000000b\",\"0000000000000000000000000000000c\"]"));
         assert!(json.contains(&format!("\"value\":\"{}\"", i128::MAX)));
+        run.findings[0].statistic = VerifiedProcedureStatistic::ValuedInsolvencyDeficit {
+            unit: 1,
+            entity: Some(30),
+            amount: 3,
+            scale: 2,
+            accounts: vec![10, 20],
+            entries: vec![11, 12],
+            documents: vec![[7; 32]],
+        };
+        let json = render(&run);
+        assert!(json.contains("\"statistic\":\"insolvency_deficit\""));
+        assert!(json.contains("\"value\":\"3\""));
+        assert!(json.contains("\"valuation_basis\":\"authenticated_account_schedule\""));
+        assert!(json.contains("\"legal_entity\":\"0000000000000000000000000000001e\""));
+        assert!(json.contains(&format!("\"documents\":[\"{}\"]", "07".repeat(32))));
         run.procedure = "aging.inventory".into();
         run.parameters = VerifiedProcedureParameters::InventoryAging { stale_days: 90 };
         run.findings[0].severity = 3;

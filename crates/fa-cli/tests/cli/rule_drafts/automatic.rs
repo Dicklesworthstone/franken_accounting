@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[path = "automatic_inputs.rs"]
+mod explicit_inputs;
+
 const FEE: &str = r#"rule private_draft_fee v1 for event Sale produces Adjusting {
   authority {
     debit "1000" upto "2.00 USD"
@@ -273,8 +276,8 @@ fn automatic_draft_refuses_missing_inputs_and_wrong_ownership_without_partial_me
     assert_eq!(open(&book).head().unwrap(), head);
     assert!(open(&book).draft("someone-else").unwrap().is_none());
 
-    // Automatic selection never treats supplied values or a custom key as
-    // permission to skip an input-dependent rule or change group identity.
+    // Automatic inputs require an explicit rule-name scope. A custom key
+    // still cannot replace the identity of the complete group.
     for extra in [
         vec!["--input", "private_fee=1.00 USD"],
         vec!["--key", "override"],

@@ -4,6 +4,7 @@
 //! source and retrieval metadata do not authenticate a provider or a clock.
 //! Monetary proposals always use the ordinary independently verifying kernel.
 
+mod commodity;
 mod purchase;
 mod settlement_differences;
 
@@ -25,8 +26,8 @@ use crate::json::{Json, obj, s};
 use crate::notary;
 
 const RATE_USAGE: &str = "fa fx rate add --from-json rate.json (or - for stdin); rate_num and rate_den are positive decimal integer strings, base_unit is the book's functional currency, quote_unit is the foreign currency";
-const ACTIVITY_USAGE: &str = "fa tb --functional --activity --period FY2026-P03 [--as-known-at HEAD|<seq>|<RFC3339>] [--certify | --certificate-out <new-file>]";
-const STOCK_USAGE: &str = "fa tb --functional (--period FY2026-P03 | --as-of YYYY-MM-DD) [--as-known-at HEAD|<seq>|<RFC3339>] [--certify | --certificate-out <new-file>]; add --activity with one --period for period movement";
+const ACTIVITY_USAGE: &str = "fa tb --functional --activity ((--period <code>)... | --fiscal-year N) [--as-known-at HEAD|<seq>|<RFC3339> | --as-currently-stated] [--certify | --certificate-out <new-file>]; one --period also accepts --as-originally-reported, --as-issued-to <audience> or --as-reported-in C:<oid>; --branch draft:<name>|scenario:<name> supports non-certified head reads only";
+const STOCK_USAGE: &str = "fa tb --functional ((--period <code>)... | --fiscal-year N | --as-of YYYY-MM-DD) [--as-known-at HEAD|<seq>|<RFC3339>] [--certify | --certificate-out <new-file>]; one --period also accepts --as-originally-reported, --as-issued-to <audience> or --as-reported-in C:<oid>; add --activity for selected-period movement; --branch draft:<name>|scenario:<name> supports non-certified head reads only";
 const INTENT_USAGE: &str = r#""fx":{"law":"SpotClose","rates":["D:<retained Rate document oid>"]}; SpotClose, PeriodAverage and SettlementSpotCarrying require HalfEven. SpotClose and SettlementSpotCarrying as_of equal effective_date; PeriodAverage as_of is the posting period's last included day. SettlementSpotCarrying uses Settlement quotes, permits no absorbed residual, and requires exact agreement with each foreign application's remaining carrying relief. Base amounts are calculated from retained evidence"#;
 
 /// Embedded owners acquire the read operation needed to resolve retained source
@@ -124,10 +125,12 @@ pub(crate) fn fx_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ["fx", "remeasure"] => return crate::fx_translation::remeasure(ctx, args),
         ["fx", "customs-basis"] => return purchase::customs_basis(ctx, args),
         ["fx", "purchase"] => return purchase::purchase(ctx, args),
+        ["fx", "commodity", "rate", "add"] => return commodity::add(ctx, args),
+        ["fx", "commodity", "remeasure"] => return commodity::remeasure(ctx, args),
         ["fx", "rate", "add"] => {}
         _ => {
             return Err(usage(
-                "FX operations are rate add, routes set, routes show, revalue, translate, remeasure, customs-basis and purchase",
+                "FX operations are rate add, routes set, routes show, revalue, translate, remeasure, customs-basis, purchase, commodity rate add and commodity remeasure",
                 RATE_USAGE,
             ));
         }
@@ -632,116 +635,69 @@ fn settlement_intent(
 }
 
 pub(crate) fn functional_tb(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    if !args.switch("--activity") {
-        return functional_stock(ctx, args);
-    }
-    if args.positional.len() != 1 || !args.switch("--activity") {
+    let usage_example = if args.switch("--activity") {
+        ACTIVITY_USAGE
+    } else {
+        STOCK_USAGE
+    };
+    if args.positional.len() != 1 {
         return Err(usage(
-            "functional trial balance requires an explicit --activity selection",
-            ACTIVITY_USAGE,
+            "unexpected functional trial-balance argument",
+            usage_example,
         ));
     }
-    let periods = args.flag_all("--period");
-    if periods.len() != 1 || periods[0].is_empty() {
+    if args.flag("--root").is_some() {
         return Err(usage(
-            "functional period activity requires exactly one --period",
-            ACTIVITY_USAGE,
+            "--root is not supported by functional trial balances",
+            usage_example,
         ));
     }
-    for flag in [
-        "--as-of",
-        "--fiscal-year",
-        "--root",
-        "--branch",
-        "--as-issued-to",
-        "--as-reported-in",
-    ] {
-        if args.flag(flag).is_some() {
+    if args.switch("--summary") {
+        return Err(usage(
+            "--summary is not supported by functional trial balances",
+            usage_example,
+        ));
+    }
+    for flag in ["--as-of", "--certificate-out"] {
+        if args.flag_all(flag).len() > 1 {
             return Err(usage(
-                format!("{flag} is not supported by functional period activity"),
-                ACTIVITY_USAGE,
+                format!("{flag} may be supplied only once"),
+                usage_example,
             ));
         }
     }
-    for flag in [
-        "--summary",
-        "--as-originally-reported",
-        "--as-currently-stated",
-    ] {
-        if args.switch(flag) {
-            return Err(usage(
-                format!("{flag} is not supported by functional period activity"),
-                ACTIVITY_USAGE,
-            ));
-        }
-    }
-    functional_selected(
-        ctx,
-        args,
-        fa::TrialBalanceSelection::Activity(vec![periods[0].to_string()]),
-    )
-}
-
-fn functional_stock(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    let periods = args.flag_all("--period");
-    let dates = args.flag_all("--as-of");
-    if args.positional.len() != 1
-        || !((periods.len() == 1 && dates.is_empty()) || (periods.is_empty() && dates.len() == 1))
+    if args.flag("--as-of").is_some()
+        && (args.flag("--period").is_some()
+            || args.flag("--fiscal-year").is_some()
+            || args.switch("--activity"))
     {
         return Err(usage(
-            "functional stock requires exactly one --period or one --as-of date",
-            STOCK_USAGE,
+            "--as-of cannot be combined with --period, --fiscal-year or --activity",
+            usage_example,
         ));
     }
-    for flag in [
-        "--fiscal-year",
-        "--root",
-        "--branch",
-        "--as-issued-to",
-        "--as-reported-in",
-    ] {
-        if args.flag(flag).is_some() {
-            return Err(usage(
-                format!("{flag} is not supported by functional stock"),
-                STOCK_USAGE,
-            ));
-        }
-    }
-    for flag in [
-        "--summary",
-        "--as-originally-reported",
-        "--as-currently-stated",
-    ] {
-        if args.switch(flag) {
-            return Err(usage(
-                format!("{flag} is not supported by functional stock"),
-                STOCK_USAGE,
-            ));
-        }
-    }
-    let as_of = dates
-        .first()
+    let selection = args
+        .flag("--as-of")
         .map(|date| {
-            DateDay::parse(date).map_err(|error| {
-                usage(
-                    format!("--as-of must be a civil date: {error}"),
-                    STOCK_USAGE,
-                )
-            })
+            DateDay::parse(date)
+                .map(fa::TrialBalanceSelection::AsOf)
+                .map_err(|error| {
+                    usage(
+                        format!("--as-of must be a civil date: {error}"),
+                        STOCK_USAGE,
+                    )
+                })
         })
         .transpose()?;
-    let selection = match as_of {
-        Some(date) => fa::TrialBalanceSelection::AsOf(date),
-        None => fa::TrialBalanceSelection::Periods(vec![periods[0].to_string()]),
-    };
     functional_selected(ctx, args, selection)
 }
 
 fn functional_selected(
     ctx: &mut Ctx<'_>,
     args: &Args,
-    selection: fa::TrialBalanceSelection,
+    selection: Option<fa::TrialBalanceSelection>,
 ) -> Result<(), Fail> {
+    let view = crate::issuance::reported_view(args, STOCK_USAGE)?;
     let certify = args.switch("--certify") || args.flag("--certificate-out").is_some();
     let capability = ctx.capability(
         args,
@@ -768,10 +724,64 @@ fn functional_selected(
         requested = Some(resolved);
         Ok(())
     })?;
-    let (known_at, requested_utc_ns) = requested
+    let (mut known_at, requested_utc_ns) = requested
         .ok_or_else(|| Fail::Internal("functional known-at selector is missing".into()))?;
     if let Some(seq) = known_at {
         ctx.out.at_prefix(&book, seq);
+    }
+    // Fiscal-year expansion observes the calendar, so it follows the same
+    // current authority check as the fold. Reuse native selector handling to
+    // sort and deduplicate explicit periods and reject mixed year/period input.
+    let selection = match selection {
+        Some(selection) => selection,
+        None => {
+            if args.flag("--fiscal-year").is_some() {
+                // Preserve the current source authority of a scenario whose
+                // reader was issued after its fork. Calendar expansion still
+                // reaches the complete replay, never a narrowed report scope.
+                book.read_scope(capability.holder(), &capability)??;
+                fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None)
+                    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            }
+            let periods = crate::cli::selected_periods(args, &book)?;
+            if args.switch("--activity") {
+                fa::TrialBalanceSelection::Activity(periods)
+            } else {
+                fa::TrialBalanceSelection::Periods(periods)
+            }
+        }
+    };
+    let reported_period = if view.is_some() {
+        match &selection {
+            fa::TrialBalanceSelection::Periods(periods)
+            | fa::TrialBalanceSelection::Activity(periods)
+                if periods.len() == 1 =>
+            {
+                Some(periods[0].clone())
+            }
+            _ => {
+                return Err(usage(
+                    "a functional restatement view reads one period as it was reported; select exactly one --period",
+                    STOCK_USAGE,
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    if let (Some(view), Some(period)) = (&view, &reported_period) {
+        // A reported coordinate comes from the same issuance/first-Lock law
+        // used by native reports. Admit the period before observing its
+        // issuance history, then let the functional reader independently
+        // verify the historical carrying-value and Rate-document closure.
+        book.read_scope(capability.holder(), &capability)??
+            .admit_report(
+                &fa::ReportSelection::FunctionalTrialBalance(selection.clone()),
+                known_at,
+            )??;
+        let reported_at = crate::issuance::reported_known_at(&book, &capability, view, period)?;
+        ctx.out.at_prefix(&book, reported_at);
+        known_at = Some(reported_at);
     }
     let (report, certificate) = if certify {
         let certified = match requested_utc_ns {
@@ -839,11 +849,32 @@ fn functional_presentation(
             (
                 "functional_trial_balance",
                 format!("period:{}", periods[0]),
-                vec![("scope", s("period_activity")), ("period", s(&periods[0]))],
+                vec![
+                    ("scope", s("period_activity")),
+                    ("period", s(&periods[0])),
+                    ("periods", Json::Null),
+                ],
                 format!("functional period activity · {}", periods[0]),
             )
         }
-        fa::TrialBalanceSelection::Periods(periods) if periods.len() == 1 => {
+        fa::TrialBalanceSelection::Activity(periods)
+            if periods.len() > 1 && report.effective_through.is_none() =>
+        {
+            (
+                "functional_trial_balance",
+                format!("periods:{}", periods.join(",")),
+                vec![
+                    ("scope", s("selected_period_activity")),
+                    ("period", Json::Null),
+                    ("periods", Json::Arr(periods.iter().map(s).collect())),
+                ],
+                format!(
+                    "functional selected-period activity · {}",
+                    periods.join(", ")
+                ),
+            )
+        }
+        fa::TrialBalanceSelection::Periods(periods) if !periods.is_empty() => {
             let through = report.effective_through.ok_or_else(corrupt)?;
             (
                 "functional_stock_balance",
@@ -977,11 +1008,19 @@ pub(crate) fn functional_dimension_presentation(
         fa::TrialBalanceSelection::Activity(_) => {
             presentation.fields.push(("effective_through", Json::Null));
         }
-        fa::TrialBalanceSelection::Periods(periods) => {
+        fa::TrialBalanceSelection::Periods(periods) if periods.len() == 1 => {
             presentation.fields.push(("period", s(&periods[0])));
+            presentation.fields.push(("periods", Json::Null));
+        }
+        fa::TrialBalanceSelection::Periods(periods) => {
+            presentation.fields.push(("period", Json::Null));
+            presentation
+                .fields
+                .push(("periods", Json::Arr(periods.iter().map(s).collect())));
         }
         fa::TrialBalanceSelection::AsOf(_) => {
             presentation.fields.push(("period", Json::Null));
+            presentation.fields.push(("periods", Json::Null));
         }
     }
     presentation.fields.push((

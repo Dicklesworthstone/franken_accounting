@@ -4912,6 +4912,159 @@ fn an_agent_posts_into_a_scenario_over_mcp_and_trunk_is_untouched() {
     );
 }
 
+#[test]
+fn external_feed_tools_rehearse_single_and_atomic_counterfactual_deliveries() {
+    let dir = tmp("external-feed-scenario");
+    let book = dir.join("book");
+    let b = book.display().to_string();
+    let owner = |args: &[&str]| {
+        let mut full = args.to_vec();
+        full.extend(["--book", &b, "--json"]);
+        fastmcp_rust::serde_json::from_str::<JsonValue>(&cli_data(&full)).unwrap()
+    };
+    owner(&["book", "create", "--name", "External feed forecasts"]);
+    let chart = dir.join("chart.json");
+    std::fs::write(
+        &chart,
+        r#"{"accounts":[{"code":"2000","name":"Payables","type":"Liability","unit":"USD"},{"code":"6000","name":"Expense","type":"Expense","unit":"USD"}]}"#,
+    )
+    .unwrap();
+    owner(&["chart", "import", chart.to_str().unwrap()]);
+    owner(&["period", "create", "--fiscal-year", "2026"]);
+    owner(&["period", "open", "FY2026-P03"]);
+    let detail = |key: &str| {
+        let source = dir.join(format!("{key}.json"));
+        std::fs::write(
+            &source,
+            json!({
+                "feed": "vendor-ap", "batch_key": key, "effective_date": "2026-03-15",
+                "rows": [
+                    {"source_digest": "01".repeat(32), "account": "6000", "side": "debit", "amount": "1.00 USD"},
+                    {"source_digest": "02".repeat(32), "account": "2000", "side": "credit", "amount": "1.00 USD"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let canonical = dir.join(format!("{key}.bin"));
+        owner(&[
+            "subledger",
+            "detail",
+            "--input",
+            source.to_str().unwrap(),
+            "--out",
+            canonical.to_str().unwrap(),
+        ]);
+        let recorded = owner(&[
+            "document",
+            "add",
+            canonical.to_str().unwrap(),
+            "--kind",
+            "Workpaper",
+            "--grade",
+            "HumanUpload",
+        ]);
+        let oid = recorded["oid"].as_str().unwrap().to_string();
+        owner(&["attest", "review", &oid, "--as", "reviewer"]);
+        format!("D:{oid}")
+    };
+    let first = detail("first");
+    let second = detail("second");
+    let third = detail("third");
+    let mut mcp = Mcp::start_with(
+        &book,
+        &[
+            "--cluster",
+            "fa.scenario",
+            "--cluster",
+            "fa.subledger",
+            "--cluster",
+            "fa.adjust",
+        ],
+    );
+    mcp.discover();
+    let (error, text, _) = call_tool(
+        &mut mcp,
+        "fa_scenario_manage",
+        json!({"action": "fork", "name": "deliveries"}),
+    );
+    assert!(!error, "scenario fork: {text}");
+
+    let single = json!({
+        "document": first, "date": "2026-03-15", "key": "single-feed",
+        "description": "Scenario-only vendor summary", "scenario": "deliveries"
+    });
+    let (error, text, _) = call_tool(&mut mcp, "fa_subledger_feed", single.clone());
+    assert!(!error, "reviewed hypothetical summary: {text}");
+    let first_result: JsonValue = fastmcp_rust::serde_json::from_str(&text).unwrap();
+    assert_eq!(first_result["ordinal"], json!(1));
+
+    let group = json!({
+        "intent": {
+            "idempotency_key": "two-deliveries",
+            "intents": [
+                {"effective_date": "2026-03-15", "idempotency_key": "second-feed", "external_subledger": second},
+                {"effective_date": "2026-03-15", "idempotency_key": "third-feed", "external_subledger": third}
+            ]
+        },
+        "scenario": "deliveries"
+    });
+    let (error, text, _) = call_tool(&mut mcp, "fa_adjust_batch", group.clone());
+    assert!(!error, "atomic hypothetical source group: {text}");
+    let group_result: JsonValue = fastmcp_rust::serde_json::from_str(&text).unwrap();
+    assert_eq!(group_result["members"].as_array().unwrap().len(), 2);
+    assert_eq!(group_result["ordinal"], json!(2));
+
+    let late = detail("arrived-after-fork");
+    let before = head(&b);
+    let (error, text, _) = call_tool(
+        &mut mcp,
+        "fa_subledger_feed",
+        json!({"document": late, "date": "2026-03-15", "key": "late-feed", "scenario": "deliveries"}),
+    );
+    assert!(error, "later trunk evidence is outside the fork: {text}");
+    let refusal = structured_error(&text);
+    assert_eq!(refusal["exit"], json!(3));
+    assert_eq!(refusal["refusal_id"], json!("FA-REF-081"));
+    access_receipts_since(&b, before, "mcp-agent");
+
+    for (tool, request, expected) in [
+        ("fa_subledger_feed", single, first_result),
+        ("fa_adjust_batch", group, group_result),
+    ] {
+        let before = head(&b);
+        let (error, text, _) = call_tool(&mut mcp, tool, request);
+        assert!(!error, "unchanged scenario retry: {text}");
+        let retry: JsonValue = fastmcp_rust::serde_json::from_str(&text).unwrap();
+        assert_eq!(retry["already_recorded"], json!(true));
+        assert_eq!(retry["control_entry"], expected["control_entry"]);
+        assert_eq!(retry["recorded_at"], expected["recorded_at"]);
+        access_receipts_since(&b, before, "mcp-agent");
+    }
+    assert_eq!(mcp.finish(), 0);
+    let trunk = owner(&["tb", "--period", "FY2026-P03"]);
+    assert!(
+        trunk["rows"].as_array().unwrap().iter().all(|row| {
+            row["debits"] == json!("0.00 USD") && row["credits"] == json!("0.00 USD")
+        }),
+        "counterfactual delivery summaries never reach trunk: {trunk}"
+    );
+    let forecast = owner(&[
+        "tb",
+        "--period",
+        "FY2026-P03",
+        "--branch",
+        "scenario:deliveries",
+    ]);
+    let expense = forecast["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["code"] == json!("6000"))
+        .unwrap();
+    assert_eq!(expense["debits"], json!("3.00 USD"));
+}
+
 /// fa-xvba: the on-demand fa.correct cluster's reclass tool posts the same
 /// Reclassification as `fa reclass` (the target leg's side, a registered
 /// reason), refuses a move beyond what remains with FA-REF-185, and the

@@ -228,11 +228,17 @@ impl ScenarioDiffCertificate {
         if self.name.is_empty() || self.name.len() > MAX_NAME_BYTES {
             return Err(invalid("a scenario diff names its scenario"));
         }
+        let mut records = BTreeSet::new();
+        let mut previous = None;
         if self.intents.len() > fa_model::limits::MAX_BATCH_ENTRIES
-            || self.intents.iter().collect::<BTreeSet<_>>().len() != self.intents.len()
+            || self.intents.iter().any(|record| {
+                let repeated = previous != Some(*record) && !records.insert(*record);
+                previous = Some(*record);
+                repeated
+            })
         {
             return Err(invalid(
-                "a scenario diff's intents are distinct Plan records within the scenario cap",
+                "a scenario diff's Plan records form distinct contiguous groups within the scenario cap",
             ));
         }
         if self.scenario_known_at.0 == 0 {
@@ -488,6 +494,16 @@ impl Book {
             )));
         }
         let through = certificate.intents.len();
+        if through > 0
+            && view
+                .intents
+                .get(through)
+                .is_some_and(|next| next.record == view.intents[through - 1].record)
+        {
+            return Ok(Err(invalid(
+                "a scenario diff cannot select only part of an atomic Plan record",
+            )));
+        }
         let report = match self.diff_view(view.clone(), through, &trunk, &periods, activity)? {
             Ok(report) => report,
             Err(refusal) => return Ok(Err(refusal)),
@@ -551,12 +567,13 @@ impl Book {
                 certificate.name
             ))));
         };
-        let later_entries: Vec<VId> = view
+        let mut later_entries: Vec<VId> = view
             .intents
             .iter()
             .skip(certificate.intents.len())
             .map(|planned| planned.record)
             .collect();
+        later_entries.dedup();
         Ok(Ok(if later_entries.is_empty() {
             CertificateStatus::Current { checked_at }
         } else {

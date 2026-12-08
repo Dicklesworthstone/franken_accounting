@@ -260,16 +260,28 @@ fn entry_lag_detects_prefix_fragment_and_property_mutations_without_counting_fra
         .block_on(db.write(&ctx.commit(), append))
         .expect("commit second fragmented entry");
 
-    let (lag, findings) =
-        entry_lag(&db, &ctx.query(), Some(basis), after_append, &mut None).unwrap();
+    let (lag, findings) = entry_lag(
+        &db,
+        &ctx.query(),
+        Some(basis),
+        after_append,
+        &mut LagReads::default(),
+    )
+    .unwrap();
     assert_eq!(
         lag, 1,
         "fragments of a new entry must not inflate entry lag"
     );
     assert!(findings.is_empty(), "clean suffix must report no drift");
 
-    let (full_lag, full_findings) =
-        entry_lag(&db, &ctx.query(), None, after_append, &mut None).unwrap();
+    let (full_lag, full_findings) = entry_lag(
+        &db,
+        &ctx.query(),
+        None,
+        after_append,
+        &mut LagReads::default(),
+    )
+    .unwrap();
     assert_eq!(full_lag, 2, "unindexed count must count only Entry roots");
     assert!(full_findings.is_empty());
 
@@ -288,7 +300,7 @@ fn entry_lag_detects_prefix_fragment_and_property_mutations_without_counting_fra
         &ctx.query(),
         Some(basis),
         after_fragment_tamper,
-        &mut None,
+        &mut LagReads::default(),
     )
     .unwrap();
     assert_eq!(tamper_lag, 1);
@@ -314,7 +326,7 @@ fn entry_lag_detects_prefix_fragment_and_property_mutations_without_counting_fra
         &ctx.query(),
         Some(basis),
         after_entry_tamper,
-        &mut None,
+        &mut LagReads::default(),
     )
     .unwrap();
     assert!(
@@ -333,7 +345,7 @@ fn entry_lag_detects_prefix_fragment_and_property_mutations_without_counting_fra
         &ctx.query(),
         Some(basis),
         after_fragment_delete,
-        &mut None,
+        &mut LagReads::default(),
     )
     .unwrap();
     assert!(
@@ -343,11 +355,127 @@ fn entry_lag_detects_prefix_fragment_and_property_mutations_without_counting_fra
         "deleted prefix fragment must be reported as drift: {delete_findings:?}"
     );
 
-    let (hist_lag, hist_findings) =
-        entry_lag(&db, &ctx.query(), Some(basis), after_append, &mut None).unwrap();
+    let (hist_lag, hist_findings) = entry_lag(
+        &db,
+        &ctx.query(),
+        Some(basis),
+        after_append,
+        &mut LagReads::default(),
+    )
+    .unwrap();
     assert_eq!(hist_lag, 1);
     assert!(
         hist_findings.is_empty(),
         "historical snapshot prior to tamper must stay clean"
+    );
+}
+
+#[test]
+fn dual_labeled_entry_and_fragment_vertex_reports_both_findings_without_double_lag() {
+    let runtime = asupersync::runtime::RuntimeBuilder::new()
+        .build()
+        .expect("runtime");
+    let root = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+    let ctx = PurposeContexts::narrow_runtime_root(&root);
+    let keys = fgdb::DatabaseKeys::new(
+        [0x71; 32],
+        fgdb_types::ids::DatabaseSecurityNamespaceId([0x72; 32]),
+        [0x73; 32],
+    );
+    let mut db = runtime
+        .block_on(async { Database::open_memory(&ctx.commit(), keys).await })
+        .expect("open memory db");
+
+    let mut initial = WriteBatch::new(relation::IN_BOOK);
+    initial.create_vertex(
+        VId(100),
+        vec![label::ENTRY, label::ENTRY_FRAGMENT],
+        vec![
+            (
+                property::BOOK_ID,
+                scalar_bytes("book", BOOK.0.to_vec()).unwrap(),
+            ),
+            (
+                property::FA_PAYLOAD,
+                scalar_bytes("payload", b"dual-v1".to_vec()).unwrap(),
+            ),
+            (
+                property::FA_DIGEST,
+                scalar_bytes("digest", vec![7; 32]).unwrap(),
+            ),
+        ],
+    );
+    let basis = runtime
+        .block_on(db.write(&ctx.commit(), initial))
+        .expect("commit dual-labeled vertex");
+
+    let mut append = WriteBatch::new(relation::IN_BOOK);
+    append.create_vertex(
+        VId(101),
+        vec![label::ENTRY, label::ENTRY_FRAGMENT],
+        vec![
+            (
+                property::BOOK_ID,
+                scalar_bytes("book", BOOK.0.to_vec()).unwrap(),
+            ),
+            (
+                property::FA_PAYLOAD,
+                scalar_bytes("payload", b"dual-v2".to_vec()).unwrap(),
+            ),
+            (
+                property::FA_DIGEST,
+                scalar_bytes("digest", vec![8; 32]).unwrap(),
+            ),
+        ],
+    );
+    let after_append = runtime
+        .block_on(db.write(&ctx.commit(), append))
+        .expect("commit second dual-labeled vertex");
+
+    let (lag, findings) = entry_lag(
+        &db,
+        &ctx.query(),
+        Some(basis),
+        after_append,
+        &mut LagReads::default(),
+    )
+    .unwrap();
+    assert_eq!(lag, 1, "dual-labeled suffix entry must count once in lag");
+    assert!(
+        findings.is_empty(),
+        "clean dual-labeled suffix: {findings:?}"
+    );
+
+    let mut tamper = WriteBatch::new(relation::IN_BOOK);
+    tamper.set_vertex_property(
+        VId(100),
+        property::FA_PAYLOAD,
+        Some(scalar_bytes("tampered", b"dual-bad".to_vec()).unwrap()),
+    );
+    let after_tamper = runtime
+        .block_on(db.write(&ctx.commit(), tamper))
+        .expect("tamper dual-labeled vertex");
+
+    let (tamper_lag, tamper_findings) = entry_lag(
+        &db,
+        &ctx.query(),
+        Some(basis),
+        after_tamper,
+        &mut LagReads::default(),
+    )
+    .unwrap();
+    assert_eq!(tamper_lag, 1);
+    assert!(
+        tamper_findings
+            .iter()
+            .any(|f| f
+                .contains("journal entry 00000000000000000000000000000064 changed or disappeared")),
+        "expected entry finding: {tamper_findings:?}"
+    );
+    assert!(
+        tamper_findings.iter().any(|f| f.contains(
+            "journal entry fragment 00000000000000000000000000000064 changed or disappeared"
+        )),
+        "expected entry fragment finding: {tamper_findings:?}"
     );
 }

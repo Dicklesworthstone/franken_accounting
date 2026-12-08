@@ -12,6 +12,9 @@ use fa_journal::issuance::IssuanceRecord;
 use fa_journal::refusal::code;
 use fa_journal::{IssuedTo, PostRequest};
 
+#[path = "issued_statement_package.rs"]
+mod package;
+
 fn source_proposal(
     f: &mut Fixture,
     key: &[u8],
@@ -78,13 +81,29 @@ fn post(f: &mut Fixture, key: &[u8], debit: &str, credit: &str, amount: i128) {
 }
 
 fn issue(f: &mut Fixture) -> (IssuanceRecord, ReportCertificate, Statement) {
+    issue_for(
+        f,
+        "income-statement",
+        IssuedTo::Auditor,
+        Vec::new(),
+        b"issued-statement-auditor",
+    )
+}
+
+fn issue_for(
+    f: &mut Fixture,
+    name: &str,
+    audience: IssuedTo,
+    comparative: Vec<String>,
+    key: &[u8],
+) -> (IssuanceRecord, ReportCertificate, Statement) {
     let certified = f
         .book
         .certify_statement(
             StatementSelection {
-                definition: StatementDefinition::embedded("income-statement").unwrap(),
+                definition: StatementDefinition::embedded(name).unwrap(),
                 periods: vec![PERIOD.into()],
-                comparative: Vec::new(),
+                comparative,
             },
             Some(f.book.head().unwrap()),
         )
@@ -105,11 +124,11 @@ fn issue(f: &mut Fixture) -> (IssuanceRecord, ReportCertificate, Statement) {
         .plan_statement_issuance(
             &controller,
             &retained.digest,
-            None,
-            IssuedTo::Auditor,
+            Some(PERIOD),
+            audience,
             None,
             day(),
-            b"issued-statement-auditor",
+            key,
         )
         .unwrap()
         .unwrap();
@@ -127,6 +146,272 @@ fn issue(f: &mut Fixture) -> (IssuanceRecord, ReportCertificate, Statement) {
         .unwrap()
         .record;
     (record, certified.certificate, certified.statement)
+}
+
+#[test]
+fn statement_package_pins_both_issuances_for_one_audience_before_period_close() {
+    let mut f = Fixture::new(211);
+    post(&mut f, b"package-source", "6000", "1000", 1_000);
+    issue(&mut f);
+    issue_for(
+        &mut f,
+        "balance-sheet",
+        IssuedTo::Board,
+        Vec::new(),
+        b"board-bs",
+    );
+
+    let start = |f: &mut Fixture, capability: Capability| {
+        f.book.start_statement_package_close(
+            capability,
+            "package",
+            PERIOD,
+            IssuedTo::Auditor,
+            PeriodTransition::Close,
+            "Auditor statements",
+        )
+    };
+    let before = f.book.head().unwrap();
+    assert_eq!(
+        start(&mut f, cap(CLOSER, &["read"]))
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        start(&mut f, closer()).unwrap().unwrap_err().code,
+        code::NOT_ISSUED_TO
+    );
+    assert_eq!(f.book.head().unwrap(), before);
+    issue_for(
+        &mut f,
+        "balance-sheet",
+        IssuedTo::Auditor,
+        Vec::new(),
+        b"auditor-bs",
+    );
+    issue_for(
+        &mut f,
+        "income-statement",
+        IssuedTo::Auditor,
+        Vec::new(),
+        b"auditor-is-reissued",
+    );
+    let original = start(&mut f, closer()).unwrap().unwrap();
+    assert_eq!(original.body.tasks.len(), 3);
+    use fa_model::CloseTaskBodyAction::{
+        PeriodTransition as Transition, RequireCurrentStatementIssuance,
+    };
+    assert_eq!(
+        original.body.tasks[0].action,
+        RequireCurrentStatementIssuance { ordinal: 3 }
+    );
+    assert_eq!(original.body.tasks[1].action, Transition { to: 3 });
+    assert_eq!(
+        original.body.tasks[1].depends_on,
+        ["balance-sheet", "income-statement"]
+    );
+    assert_eq!(
+        original.body.tasks[2].action,
+        RequireCurrentStatementIssuance { ordinal: 4 }
+    );
+
+    issue_for(
+        &mut f,
+        "income-statement",
+        IssuedTo::Auditor,
+        Vec::new(),
+        b"after-opening",
+    );
+    let retry_at = f.book.head().unwrap();
+    assert_eq!(
+        start(&mut f, closer()).unwrap().unwrap().body,
+        original.body
+    );
+    assert_eq!(f.book.head().unwrap(), retry_at);
+
+    let producer = cap(CLOSER, &["read", "produce"]);
+    let review = f
+        .book
+        .certify_close_run_rehearsal(CLOSER, &producer, "package")
+        .unwrap()
+        .unwrap();
+    f.book
+        .retain_close_run_rehearsal(CLOSER, &producer, &review.certificate)
+        .unwrap()
+        .unwrap();
+    let progress = f
+        .book
+        .execute_reviewed_close_run(
+            "package",
+            closer(),
+            "verify package",
+            &review.certificate,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(progress.completed.len(), 2);
+    assert!(
+        matches!(progress.stop, Some(CloseRunStop::TransitionRequired { task, .. }) if task == "finish")
+    );
+
+    let plan = f
+        .book
+        .plan_close_task_transition(
+            "package",
+            "finish",
+            &closer(),
+            1,
+            b"finish-statement-package",
+            "Close under the two issued statements",
+        )
+        .unwrap()
+        .unwrap();
+    let remaining = f
+        .book
+        .certify_close_run_rehearsal(CLOSER, &producer, "package")
+        .unwrap()
+        .unwrap();
+    f.book
+        .retain_close_run_rehearsal(CLOSER, &producer, &remaining.certificate)
+        .unwrap()
+        .unwrap();
+    let finished = f
+        .book
+        .execute_reviewed_close_run(
+            "package",
+            closer(),
+            "Complete the statement package",
+            &remaining.certificate,
+            Some(CloseRunTransition::Reviewed {
+                task: "finish".into(),
+                plan: Box::new(plan),
+                approvals: Vec::new(),
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(finished.run.complete);
+    assert!(finished.stop.is_none());
+    assert_eq!(finished.completed.len(), 1);
+    assert_eq!(finished.completed[0].task, "finish");
+    let period = f
+        .book
+        .periods()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.code == PERIOD)
+        .unwrap();
+    assert_eq!(period.state, fa_time::PeriodState::Closed);
+}
+
+#[test]
+fn lost_statement_close_open_returns_its_original_receipt_after_source_drift() {
+    let mut f = Fixture::new(213);
+    issue(&mut f);
+    issue_for(
+        &mut f,
+        "balance-sheet",
+        IssuedTo::Auditor,
+        Vec::new(),
+        b"auditor-balance-sheet",
+    );
+    let start = |f: &mut Fixture, name: &str, description: &str| {
+        f.book.start_statement_package_close(
+            closer(),
+            name,
+            PERIOD,
+            IssuedTo::Auditor,
+            PeriodTransition::Close,
+            description,
+        )
+    };
+    let original = start(&mut f, "package", "auditor checklist")
+        .unwrap()
+        .unwrap();
+    let definition = fa_journal::CloseRunDefinition {
+        name: "one-issuance".into(),
+        period: PERIOD.into(),
+        tasks: vec![fa_journal::CloseTaskDefinition {
+            id: "statement".into(),
+            depends_on: Vec::new(),
+            action: fa_journal::CloseTaskAction::RequireCurrentStatementIssuance { ordinal: 1 },
+        }],
+    };
+    let explicit = f
+        .book
+        .create_close_run(&definition, &closer(), "one original issuance")
+        .unwrap()
+        .unwrap();
+
+    post(&mut f, b"late-expense", "6000", "1000", 900);
+    let after_post = f.book.head().unwrap();
+    assert_eq!(
+        start(&mut f, "package", "auditor checklist")
+            .unwrap()
+            .unwrap(),
+        original
+    );
+    assert_eq!(
+        f.book
+            .create_close_run(&definition, &closer(), "one original issuance")
+            .unwrap()
+            .unwrap(),
+        explicit
+    );
+    assert_eq!(
+        start(&mut f, "package", "changed opening description")
+            .unwrap()
+            .unwrap_err()
+            .code,
+        code::IDEMPOTENCY_CONFLICT
+    );
+    assert_eq!(
+        start(&mut f, "new-package", "auditor checklist")
+            .unwrap()
+            .unwrap_err()
+            .code,
+        code::PLAN_INVALIDATED
+    );
+    assert!(
+        f.book
+            .close_run_rehearsal(CLOSER, &closer(), "package")
+            .unwrap()
+            .is_err(),
+        "old evidence cannot authorize a new close effect"
+    );
+    assert_eq!(f.book.head().unwrap(), after_post);
+}
+
+#[test]
+fn statement_package_refuses_mismatched_comparative_columns_without_opening_a_run() {
+    let mut f = Fixture::new(212);
+    issue(&mut f);
+    issue_for(
+        &mut f,
+        "balance-sheet",
+        IssuedTo::Auditor,
+        vec!["FY2026-P02".into()],
+        b"compare-bs",
+    );
+    let before = f.book.head().unwrap();
+    let refused = f
+        .book
+        .start_statement_package_close(
+            closer(),
+            "package",
+            PERIOD,
+            IssuedTo::Auditor,
+            PeriodTransition::Close,
+            "Auditor statements",
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refused.code, code::NOT_REPORTED_IN);
+    assert!(refused.message.contains("comparative"));
+    assert_eq!(f.book.head().unwrap(), before);
 }
 
 fn tasks(terminal: bool) -> Vec<ReviewedCloseTask> {

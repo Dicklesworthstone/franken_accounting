@@ -579,6 +579,7 @@ mod tests {
             intercompany_pairs: None,
             year_end_close_basis: None,
             obligation_maturity: None,
+            valuation_terms: None,
             case_member: None,
             prior_period_adjustment: None,
             external_subledger: None,
@@ -606,6 +607,7 @@ mod tests {
             intercompany_pairs: None,
             year_end_close_basis: None,
             obligation_maturity: None,
+            valuation_terms: None,
             case_member: None,
             prior_period_adjustment: None,
             external_subledger: None,
@@ -802,6 +804,7 @@ mod tests {
             plan_record: 99,
             info: posting_entry_info(999),
             day,
+            period: "FY2026-P01".into(),
             legs: vec![
                 Leg {
                     debit: true,

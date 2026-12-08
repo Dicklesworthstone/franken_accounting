@@ -1,5 +1,7 @@
 //! Immutable asset-cost schedules and source-derived period charges.
 
+mod consumption;
+
 use std::collections::BTreeSet;
 
 use fa::{AssetChargeRequest, Book, PostIntent, SchemaControlReview, StoredAssetSchedule};
@@ -261,8 +263,9 @@ pub(crate) fn schedule_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         Some("create") => create(ctx, args),
         Some("show" | "list") => show(ctx, args),
         Some("register") => register(ctx, args),
+        Some("consumption") => consumption::forecast(ctx, args),
         _ => Err(usage(
-            "asset schedules need create, show, list or register",
+            "asset schedules need create, show, list, register or consumption",
             SCHEDULE_USAGE,
         )),
     }
@@ -286,6 +289,7 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         fa_policy::admit_read(&capability, capability.holder(), book.context().book_id)
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        let scope = book.read_scope(capability.holder(), &capability)??;
         let (requested, _) = known_at_read_flag(args, book, out, &capability)?;
         fa_policy::reach(
             &capability,
@@ -296,9 +300,7 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             None,
         )
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-        let seq = book
-            .read_scope(capability.holder(), &capability)??
-            .admit_whole_book(requested)??;
+        let seq = scope.admit_whole_book(requested)??;
         if requested.is_some() {
             let head = book.head()?;
             if seq > head {
@@ -365,6 +367,7 @@ fn register(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         fa_policy::admit_read(&capability, capability.holder(), book.context().book_id)
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        let scope = book.read_scope(capability.holder(), &capability)??;
         let (requested, _) = known_at_read_flag(args, book, out, &capability)?;
         fa_policy::reach(
             &capability,
@@ -375,9 +378,7 @@ fn register(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             None,
         )
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-        let seq = book
-            .read_scope(capability.holder(), &capability)??
-            .admit_whole_book(requested)??;
+        let seq = scope.admit_whole_book(requested)??;
         if requested.is_some() {
             let head = book.head()?;
             if seq > head {

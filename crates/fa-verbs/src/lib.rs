@@ -1810,6 +1810,21 @@ mod tests {
         for (what, result) in cases {
             assert!(result.is_err(), "{what} was accepted");
         }
+        // This is a well-formed event with no consumer. Appending it keeps
+        // the control independent of how many real verbs emit approved.
+        let orphan = r#"
+[[event]]
+name = "unreferenced_event"
+book = true
+doc = "Orphaned event for the dead-schema control."
+fields = ["digest:hex"]
+"#;
+        let error = Registry::parse(&format!("{SOURCE}{orphan}"))
+            .expect_err("a declared event with no producer");
+        assert!(
+            error.contains("event `unreferenced_event` is emitted by no verb"),
+            "{error}"
+        );
         // The unchanged source is the valid positive control.
         assert!(Registry::parse(SOURCE).is_ok());
     }
@@ -1982,6 +1997,8 @@ mod tests {
             ("1.23 X-UNIT@v1", true),
             ("1.23 USD@v0", true),
             ("10.00 SHARE_A", true),
+            ("0.000000 LCFS_CREDIT", true),
+            ("1.00 LCFS CREDIT", false),
             ("1500.00", false),
             ("1500.00 ", false),
             ("1500.00 X UNIT", false),
@@ -1998,6 +2015,14 @@ mod tests {
                 scalar_admits(Scalar::Amount, &Json::Str(amount.into())),
                 ok,
                 "{amount}"
+            );
+        }
+        for unit in fa_registry::units_embedded().unwrap() {
+            let value = format!("0 {}", unit.code);
+            assert!(
+                scalar_admits(Scalar::Amount, &Json::Str(value)),
+                "{}",
+                unit.code
             );
         }
         assert!(scalar_admits(Scalar::Date, &Json::Str("2026-03-15".into())));
@@ -2317,6 +2342,17 @@ mod bound_tests {
     #[test]
     fn a_rule_naming_anything_unregistered_is_refused() {
         let witness = "verbs = [\"checkpoint\"]\nsubcommands = [\"create\"]\nops = [\"witness\"]";
+        let entry = SOURCE
+            .split("[[verb]]\n")
+            .find(|row| row.starts_with("name = \"entry\"\n"))
+            .expect("entry verb");
+        let exits = &registry().unwrap().verb("entry").unwrap().exits;
+        let retained: Vec<u8> = exits.iter().copied().filter(|exit| *exit != 7).collect();
+        let missing_refusal = entry.replace(
+            &format!("exits = {exits:?}"),
+            &format!("exits = {retained:?}"),
+        );
+        assert_ne!(missing_refusal, entry, "the planted entry must lose exit 7");
         for (what, result, expected) in [
             (
                 "unknown verb",
@@ -2372,10 +2408,7 @@ mod bound_tests {
             ),
             (
                 "a bound verb whose exits omit 7",
-                planted(
-                    "events = [\"entry\"]\nexits = [0, 2, 4, 5, 7]",
-                    "events = [\"entry\"]\nexits = [0, 2, 4, 5]",
-                ),
+                planted(entry, &missing_refusal),
                 "entry can be refused on the bound route (exit 7) but its exits omit 7",
             ),
             (

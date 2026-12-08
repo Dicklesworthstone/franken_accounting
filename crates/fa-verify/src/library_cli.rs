@@ -22,7 +22,7 @@ use fa_verify::cli::{EXIT_IO, MAX_INPUT_BYTES};
 const PLACEHOLDER: &str = "\u{0}non-UTF-8 argument #";
 
 /// Commands only the library verifies.
-const LIBRARY_COMMANDS: [&str; 9] = [
+const LIBRARY_COMMANDS: [&str; 11] = [
     "access-log",
     "state",
     "checkpoint",
@@ -30,7 +30,9 @@ const LIBRARY_COMMANDS: [&str; 9] = [
     "doc-commit",
     "bundle",
     "report",
+    "scenario",
     "ads",
+    "saft",
     "witness",
 ];
 /// Commands both grammars verify; the raw grammar always names `--proof`.
@@ -47,7 +49,11 @@ pub fn handles(args: &[OsString]) -> bool {
         return true;
     };
     let first = first.to_str();
-    if args.len() == 1 && matches!(first, Some("--help" | "-h" | "help")) {
+    if (args.len() == 1 && matches!(first, Some("--help" | "-h" | "help" | "--version" | "-V")))
+        || (args.len() == 2
+            && matches!(first, Some("--version" | "-V"))
+            && args[1].to_str() == Some("--json"))
+    {
         return false;
     }
     if first.is_some_and(|f| RAW_ONLY_COMMANDS.contains(&f)) {
@@ -71,33 +77,18 @@ pub fn handles(args: &[OsString]) -> bool {
     }
 }
 
-/// Flags of either grammar that take a value.
-const VALUE_FLAGS: [&str; 24] = [
-    "--state",
-    "--after-seq",
-    "--through-seq",
-    "--reader",
-    "--witness",
-    "--quorum",
-    "--proof",
-    "--checkpoint",
-    "--next-checkpoint",
-    "--trusted",
-    "--claimed",
-    "--key",
-    "--account",
-    "--from",
-    "--to",
-    "--prefix",
-    "--kind",
-    "--expect",
-    "--receipt",
+/// Raw-only flags that take a value (in addition to `fa_verify::cli::VALUE_FLAGS`).
+const RAW_VALUE_FLAGS: [&str; 5] = [
     "--expect-account",
     "--expect-unit",
     "--expect-through",
     "--expect-debits",
     "--expect-credits",
 ];
+
+fn is_value_flag(flag: &str) -> bool {
+    fa_verify::cli::VALUE_FLAGS.contains(&flag) || RAW_VALUE_FLAGS.contains(&flag)
+}
 
 /// Whether `rest` (the arguments after the command) holds an argument that
 /// is neither a flag nor a flag's value.
@@ -110,7 +101,7 @@ fn has_positional(rest: &[OsString]) -> bool {
         }
         match argument.to_str() {
             Some(flag) if flag.starts_with("--") => {
-                skip_value = !flag.contains('=') && VALUE_FLAGS.contains(&flag);
+                skip_value = !flag.contains('=') && is_value_flag(flag);
             }
             _ => return true,
         }
@@ -192,4 +183,36 @@ fn emit(out: fa_verify::cli::Output) -> ExitCode {
         return ExitCode::from(5);
     }
     ExitCode::from(u8::try_from(out.exit).unwrap_or(EXIT_IO as u8))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn library_routes_scenario_and_saft_even_with_proof_flag() {
+        assert!(handles(&os(&["scenario", "--proof", "bundle.bin"])));
+        assert!(handles(&os(&["saft", "--proof", "extract.bin"])));
+        assert!(!handles(&os(&["--version"])));
+        assert!(!handles(&os(&["-V"])));
+        assert!(!handles(&os(&["--version", "--json"])));
+        assert!(!handles(&os(&["-V", "--json"])));
+    }
+
+    #[test]
+    fn has_positional_tracks_full_library_value_flag_set() {
+        assert!(!has_positional(&os(&["--expect-checkpoint", "abcd"])));
+        assert!(!has_positional(&os(&["--expect-utc-ns", "12345"])));
+        assert!(!has_positional(&os(&["--scenario-request", "req.bin"])));
+        assert!(!has_positional(&os(&["--expect-account", "0"])));
+        assert!(has_positional(&os(&[
+            "--expect-checkpoint",
+            "abcd",
+            "proof.bin"
+        ])));
+    }
 }

@@ -25,7 +25,33 @@ pub struct InstantSelection {
     pub upper_entry: Option<VId>,
 }
 
+fn read_observation(
+    r: &mut fa_model::Reader<'_>,
+) -> Result<fa_time::TimeObservation, fa_model::DecodeError> {
+    Ok(fa_time::TimeObservation {
+        recorded_at: r.u64("tick sequence")?,
+        observed_utc_ns: r.u64("tick observed UTC nanoseconds")?,
+        source: r.u8("tick source")?,
+        monotonic_ok: r.bool("tick monotonic corroboration")?,
+    })
+}
+
 impl InstantSelection {
+    /// Read the retained TimeEvidence selection used by report certificates.
+    pub fn read(r: &mut fa_model::Reader<'_>) -> Result<Self, fa_model::DecodeError> {
+        Ok(Self {
+            resolution: fa_time::InstantResolution {
+                requested_utc_ns: r.u64("requested UTC nanoseconds")?,
+                frontier: r.u64("TimeEvidence frontier")?,
+                resolved_seq: r.u64("resolved known-at")?,
+                lower: read_observation(r)?,
+                upper: r.opt("upper tick", read_observation)?,
+            },
+            lower_entry: VId(r.u128("lower tick entry")?),
+            upper_entry: r.opt("upper tick entry", |r| Ok(VId(r.u128("upper tick entry")?)))?,
+        })
+    }
+
     /// Check the self-contained bracket contract. Journal replay additionally
     /// compares this object with the complete tick history at its frontier.
     #[must_use]

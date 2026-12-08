@@ -56,7 +56,7 @@ use fa_model::{
 };
 use fa_money::Side;
 use fa_registry::evidence_policy::EvidencePolicy;
-use fa_registry::{Admissibility, Decision, EntryClasses};
+use fa_registry::{Admissibility, Decision};
 use fa_time::resolve_period;
 use fgdb::{Database, VertexRow, WriteBatch, WriteMismatchPolicy, WriteTxn, WriteTxnError};
 use fgdb_types::context::PurposeContexts;
@@ -2360,7 +2360,8 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
     // prefix. A native batch may share that prefix only when its complete
     // member set proves that no member can alter another member's lot source.
     // Native drafts also revalidate the complete retained source population
-    // at their current preparation prefix. Cases and scenarios remain refused.
+    // at their current preparation prefix. Scenario relief belongs only to
+    // its private scratch factory and carries that factory's bound context.
     if crate::disposal::has_basis(proposal) {
         // Only a private, already admitted draft path can substitute source
         // derivation for general Read. Its retained planner must explicitly
@@ -2375,7 +2376,10 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
             || replacement_basis.is_some()
             || !(matches!(
                 admission,
-                Admission::Commit | Admission::VerifiedPlan(_) | Admission::Plan
+                Admission::Commit
+                    | Admission::VerifiedPlan(_)
+                    | Admission::Plan
+                    | Admission::ScratchScenario(_)
             ) || (matches!(
                 admission,
                 Admission::VerifiedBatch(_)
@@ -3546,9 +3550,8 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
     //     state: an activation that commits first makes this post a
     //     first-committer-wins conflict (plan §14.2 `current-policy`).
     let epoch = policy::epoch_witness(&txn, db)?;
-    let classes = EntryClasses::embedded().map_err(|e| KernelError::Corrupt(e.to_string()))?;
     let matrix =
-        Admissibility::embedded(&classes).map_err(|e| KernelError::Corrupt(e.to_string()))?;
+        Admissibility::shared_embedded().map_err(|e| KernelError::Corrupt(e.to_string()))?;
     if let Some(rule) = matrix.kind_rule(born)
         && !rule.admits(class_name)
     {
@@ -3938,7 +3941,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
     //     the actual proposal, under the same transaction, before anything is
     //     staged. Nothing posts without a why.
     let evidence_policy =
-        EvidencePolicy::embedded().map_err(|e| KernelError::Corrupt(e.to_string()))?;
+        EvidencePolicy::shared_embedded().map_err(|e| KernelError::Corrupt(e.to_string()))?;
     let stage_allocation_driver = match admission {
         Admission::Plan => preview_allocation_driver,
         Admission::VerifiedPlan(plan) => plan.stages_allocation_driver(),
@@ -3953,7 +3956,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
             db,
             book,
             &req.capability,
-            &evidence_policy,
+            evidence_policy,
             basis,
         )? {
             Ok(effect) => effect,
@@ -3968,7 +3971,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
     let evidence = if balancing {
         None
     } else {
-        match resolve_evidence(&txn, db, &evidence_policy, proposal)? {
+        match resolve_evidence(&txn, db, evidence_policy, proposal)? {
             Ok(evidence) => Some(evidence),
             Err(refusal) => {
                 txn.abort();
@@ -5105,7 +5108,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
     }
     let evidence = match evidence {
         Some(evidence) => evidence,
-        None => match resolve_evidence(&txn, db, &evidence_policy, &sealed)? {
+        None => match resolve_evidence(&txn, db, evidence_policy, &sealed)? {
             Ok(evidence) => evidence,
             Err(refusal) => {
                 txn.abort();

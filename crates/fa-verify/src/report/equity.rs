@@ -1104,6 +1104,7 @@ mod tests {
             fx_settlement_terms: None,
             year_end_close_basis: None,
             obligation_maturity: None,
+            valuation_terms: None,
             case_member: Some(case),
             prior_period_adjustment: Some(prior),
             external_subledger: None,

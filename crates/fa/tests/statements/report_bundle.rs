@@ -124,6 +124,40 @@ fn report_bundles_admit_head_before_certificate_and_checkpoint_selection() {
     assert_eq!(verified.output, certificate.output);
     assert_eq!(verified.known_at, certificate.known_at.0);
     assert_eq!(fixture.book.head().unwrap(), before);
+    let pinned = verify_report_instant(
+        &historical.bundle.bytes,
+        &historical.receipt,
+        &fixture.book.checkpoint_public_key(),
+        105,
+    );
+    assert_eq!(pinned.exit, 8, "{}", pinned.stdout);
+    assert!(pinned.stdout.contains("has no requested instant"));
+}
+
+fn verify_report_instant(
+    bundle: &[u8],
+    receipt: &[u8],
+    key: &[u8; 32],
+    expected_ns: u64,
+) -> fa_verify::cli::Output {
+    fa_verify::cli::run(
+        &[
+            "report".into(),
+            "bundle".into(),
+            "--key".into(),
+            key.iter().map(|byte| format!("{byte:02x}")).collect(),
+            "--receipt".into(),
+            "receipt".into(),
+            "--expect-utc-ns".into(),
+            expected_ns.to_string(),
+            "--json".into(),
+        ],
+        &|path| match path {
+            "bundle" => Ok(bundle.to_vec()),
+            "receipt" => Ok(receipt.to_vec()),
+            _ => panic!("unexpected file {path}"),
+        },
+    )
 }
 
 #[test]
@@ -233,25 +267,18 @@ fn instant_reports_export_the_original_tick_frontier_and_verify_offline() {
         assert_eq!(time.lower_entry, retained.lower_entry.0);
         assert_eq!(time.upper_entry, retained.upper_entry.map(|id| id.0));
         assert_eq!(time.source_grade(), "uncorroborated_daemon_clock");
-        let command = fa_verify::cli::run(
-            &[
-                "report".into(),
-                "bundle".into(),
-                "--key".into(),
-                key.iter().map(|byte| format!("{byte:02x}")).collect(),
-                "--receipt".into(),
-                "receipt".into(),
-                "--json".into(),
-            ],
-            &|path| match path {
-                "bundle" => Ok(produced.bundle.bytes.clone()),
-                "receipt" => Ok(produced.receipt.clone()),
-                _ => Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("unexpected input {path}"),
-                )),
-            },
+        let verify_at =
+            |ns| verify_report_instant(&produced.bundle.bytes, &produced.receipt, &key, ns);
+        // One nanosecond later resolves to the very same sequence and rows.
+        let mismatch = verify_at(base + 106);
+        assert_eq!(mismatch.exit, 8, "{}", mismatch.stdout);
+        assert!(mismatch.stdout.contains("recipient_instant"));
+        assert!(
+            mismatch
+                .stdout
+                .contains("differs from the recipient's instant")
         );
+        let command = verify_at(base + 105);
         assert_eq!(command.exit, 0, "{}", command.stdout);
         assert!(
             command

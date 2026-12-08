@@ -50,6 +50,8 @@ pub(super) struct EntryInfo<'a> {
     /// Immutable extension 33 bytes. Due-date reports independently decode
     /// and validate these against the authenticated monetary legs.
     pub obligation_maturity: Option<&'a [u8]>,
+    /// Immutable extension 34, independently replayed by valuation solvency.
+    pub valuation_terms: Option<&'a [u8]>,
     /// Immutable case-membership (23) and prior-period-adjustment (36)
     /// extensions, independently decoded by the equity report verifier.
     pub case_member: Option<&'a [u8]>,
@@ -144,6 +146,30 @@ pub(super) fn entry_info<'a>(
     envelope: &LeafEnvelope,
 ) -> Result<EntryInfo<'a>, ReportError> {
     entry_info_with_shape(proposal, envelope, None)
+}
+
+/// The native ID independently determined by a monetary entry's authenticated
+/// proposal. Historical replacement keys require additional lineage evidence.
+pub(crate) fn extract_entry_id(
+    proposal: &[u8],
+    envelope: &LeafEnvelope,
+) -> Result<u128, ReportError> {
+    // New schema versions can introduce new identity rules.
+    let mut header = Reader::new(proposal);
+    if header.u16("entry.major")? != 1 || header.u16("entry.minor")? > 12 {
+        return Err(failed(
+            "entry_identity",
+            "unsupported proposal version for native entry identity",
+        ));
+    }
+    let info = entry_info(proposal, envelope)?;
+    if !(1..=15).contains(&envelope.class) || info.identities().count() != 1 {
+        return Err(failed(
+            "entry_identity",
+            "the proposal does not establish one supported native entry identity",
+        ));
+    }
+    Ok(info.identity)
 }
 
 fn entry_info_with_shape<'a>(
@@ -427,6 +453,7 @@ fn entry_info_with_shape<'a>(
     let mut base_application_terms = false;
     let mut year_end_close_basis = None;
     let mut obligation_maturity = None;
+    let mut valuation_terms = None;
     let mut case_member = None;
     let mut prior_period_adjustment = None;
     let mut external_subledger = None;
@@ -510,6 +537,9 @@ fn entry_info_with_shape<'a>(
             }
             if tag == 33 {
                 obligation_maturity = Some(bytes);
+            }
+            if tag == 34 {
+                valuation_terms = Some(bytes);
             }
             if tag == 23 {
                 case_member = Some(bytes);
@@ -670,6 +700,7 @@ fn entry_info_with_shape<'a>(
         intercompany_pairs,
         year_end_close_basis,
         obligation_maturity,
+        valuation_terms,
         case_member,
         prior_period_adjustment,
         external_subledger,
@@ -1240,6 +1271,7 @@ impl Schema {
             | Selection::CustomStatement(_)
             | Selection::RegulatorySchedule(_)
             | Selection::Consolidation(_)
+            | Selection::DeclaredConsolidation(_)
             | Selection::OpenItems(_)
             | Selection::ExplainBalance { .. } => Err(failed(
                 "report_selector",

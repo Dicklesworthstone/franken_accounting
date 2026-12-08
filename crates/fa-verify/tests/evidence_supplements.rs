@@ -782,12 +782,20 @@ fn application_terms_proposal(minor: u16, invoice: Target) -> Vec<u8> {
 }
 
 #[test]
-fn minor_nine_application_terms_preserve_target_identity_but_future_minors_refuse() {
+fn supported_additive_minors_preserve_application_target_identity_but_future_minors_refuse() {
     let (invoice, invoice_target) = posting(8, 3, 20_527, &[]);
     let (_, ordinary_target) = posting(7, 7, 20_527, &[]);
-    // Minor 12 adds optional intercompany-pair declarations without changing
-    // monetary target identity. Minor 13 is the first unsupported version.
-    for minor in [9, 10, 11, 12, 13] {
+    // Minor 12 adds intercompany declarations without changing monetary entry
+    // identities. Keep this boundary explicit and independently exercise both
+    // the first future minor and the largest representable future minor.
+    for (minor, supported) in [
+        (9, true),
+        (10, true),
+        (11, true),
+        (12, true),
+        (13, false),
+        (u16::MAX, false),
+    ] {
         let receipt = supplement_fixture::proposal_record(
             application_terms_proposal(minor, invoice_target),
             7,
@@ -810,7 +818,7 @@ fn minor_nine_application_terms_preserve_target_identity_but_future_minors_refus
         let original = verify_evidence_prefix_for(&j.prefix, &j.checkpoint, &j.scope()).unwrap();
         let verified =
             verify_supplemented_evidence_prefix_for(&j.prefix, &j.checkpoint, &j.scope());
-        if minor <= 12 {
+        if supported {
             let verified = verified.unwrap();
             assert_eq!(verified.inventory, original);
             assert_eq!(verified.supplements.len(), 1);

@@ -11,7 +11,8 @@
 //! and matched to proven entries of the same recorded sequence by class,
 //! effective date and legs. A row's account is matched by deriving its vid
 //! from its code and the book id; unit codes are matched to the legs' unit
-//! ids one to one (the codes' names are not authenticated offline). A
+//! ids one to one. Recipient-supplied unit definitions additionally bind each
+//! monetary row's display code and decimal scale to its authenticated unit ID. A
 //! migration chunk counts exactly when its run makes it visible: a verified
 //! migration-aware balance over one of its cells (fa-mv0f) decides that from
 //! the run bodies it carries, and its fold reads exactly the visible chunks.
@@ -28,6 +29,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
+
+mod denominations;
+pub use denominations::UnitDefinitions;
 
 use crate::balance::CLASS_MIGRATION;
 use crate::blake3::hash_parts;
@@ -59,6 +63,8 @@ pub struct AdsReport {
     pub account_scope: Option<String>,
     /// GL_Detail entries and rows matched to proven entries.
     pub entries: u64,
+    /// Entries whose displayed ID was required and independently matched.
+    pub authenticated_entry_ids: Option<u64>,
     pub rows: u64,
     /// Trial_Balance rows equal to the refold of those rows.
     pub tb_rows: u64,
@@ -71,6 +77,9 @@ pub struct AdsReport {
     /// the versioned extension leave this `None`; monetary equality does not
     /// authenticate omitted dimensions.
     pub dimension_rows: Option<u64>,
+    /// Rows checked against recipient-supplied unit IDs, codes and decimal scales.
+    /// Set only after the complete extract verifies.
+    pub denomination_rows: Option<u64>,
     /// Unit code to the unit id its rows matched, one to one.
     pub units: Vec<(String, u32)>,
     /// Every way the extract differs from the proven selection.
@@ -189,6 +198,7 @@ const ADS_PARTS: Parts = Parts {
 /// One proven entry the export selects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Proven {
+    entry_id: Option<u128>,
     class: u16,
     date: String,
     legs: Vec<Leg>,
@@ -544,6 +554,7 @@ fn same(extract: &Extracted, proven: &Proven, book: &[u8; 16], units: &Units) ->
 /// have a separate index so wildcard queries cannot disable exact lookups.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct MatchKey {
+    entry_id: Option<u128>,
     seq: u64,
     class: u16,
     date: String,
@@ -552,6 +563,9 @@ struct MatchKey {
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct MatchLeg {
+    // Ordinal of this unit in the order distinct units first occur in the entry.
+    // A candidate must preserve repeated units even before their codes are known.
+    unit_group: usize,
     account: u128,
     debit: bool,
     mantissa: i128,
@@ -862,6 +876,7 @@ impl MatchBucket {
 /// Indexed counterpart of the literal first-compatible-record scan. Stable
 /// slots preserve missing-record diagnostics in sequence and source order.
 struct ProvenMatcher {
+    identified: bool,
     book: [u8; 16],
     accounts: BTreeMap<String, u128>,
     records: Vec<Option<(u64, Proven)>>,
@@ -872,23 +887,31 @@ impl ProvenMatcher {
     /// `proven` arrives in recorded-sequence and within-sequence order.
     fn new(proven: impl IntoIterator<Item = (u64, Proven)>, book: [u8; 16]) -> Self {
         let mut matcher = Self {
+            identified: false,
             book,
             accounts: BTreeMap::new(),
             records: Vec::new(),
             candidates: BTreeMap::new(),
         };
         for (seq, proven) in proven {
+            let mut groups = BTreeMap::new();
+            matcher.identified |= proven.entry_id.is_some();
             let key = MatchKey {
+                entry_id: proven.entry_id,
                 seq,
                 class: proven.class,
                 date: proven.date.clone(),
                 legs: proven
                     .legs
                     .iter()
-                    .map(|leg| MatchLeg {
-                        account: leg.account,
-                        debit: leg.debit,
-                        mantissa: leg.mantissa,
+                    .map(|leg| {
+                        let next = groups.len();
+                        MatchLeg {
+                            unit_group: *groups.entry(leg.unit).or_insert(next),
+                            account: leg.account,
+                            debit: leg.debit,
+                            mantissa: leg.mantissa,
+                        }
                     })
                     .collect(),
             };
@@ -911,7 +934,22 @@ impl ProvenMatcher {
         units: &Units,
         mut visit: impl FnMut(MatchVisit),
     ) -> Option<Proven> {
+        let mut groups = BTreeMap::new();
+        let entry_id = if self.identified {
+            let id = extract.journal_id.as_bytes();
+            if id.len() != 32
+                || !id
+                    .iter()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+            {
+                return None;
+            }
+            Some(u128::from_str_radix(&extract.journal_id, 16).ok()?)
+        } else {
+            None
+        };
         let key = MatchKey {
+            entry_id,
             seq: extract.seq,
             class: extract.class,
             date: extract.date.clone(),
@@ -927,7 +965,9 @@ impl ProvenMatcher {
                         self.accounts.insert(row.account.clone(), account);
                         account
                     };
+                    let next = groups.len();
                     MatchLeg {
+                        unit_group: *groups.entry(row.unit.as_str()).or_insert(next),
                         account,
                         debit: row.debit,
                         mantissa: row.mantissa,
@@ -998,10 +1038,12 @@ impl AdsReport {
             known_at_seq,
             account_scope: None,
             entries: 0,
+            authenticated_entry_ids: None,
             rows: 0,
             tb_rows: 0,
             chart_rows: None,
             dimension_rows: None,
+            denomination_rows: None,
             units: Vec::new(),
             failures: Vec::new(),
         }
@@ -1020,6 +1062,72 @@ pub fn verify_ads(
     trusted_keys: &[[u8; 32]],
     receipt: Option<&[u8]>,
 ) -> Result<AdsReport, BundleError> {
+    verify_ads_with_units(
+        AdsFiles {
+            certificate,
+            chart_of_accounts,
+            gl_detail,
+            trial_balance,
+        },
+        bundle,
+        trusted_keys,
+        receipt,
+        None,
+    )
+}
+
+/// Assurance a recipient requires in addition to the monetary refold.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExtractOptions<'a> {
+    pub unit_definitions: Option<&'a UnitDefinitions>,
+    /// Require every transaction ID to equal the native entry identity
+    /// independently derived from its authenticated proposal.
+    pub require_entry_ids: bool,
+}
+
+/// Text files from one ADS package.
+pub struct AdsFiles<'a> {
+    pub certificate: &'a str,
+    pub chart_of_accounts: &'a str,
+    pub gl_detail: &'a str,
+    pub trial_balance: &'a str,
+}
+
+/// Verify an ADS package, optionally requiring all monetary rows to use the
+/// recipient's unit IDs, codes and decimal scales.
+pub fn verify_ads_with_units(
+    files: AdsFiles<'_>,
+    bundle: &[u8],
+    trusted_keys: &[[u8; 32]],
+    receipt: Option<&[u8]>,
+    definitions: Option<&UnitDefinitions>,
+) -> Result<AdsReport, BundleError> {
+    verify_ads_with_options(
+        files,
+        bundle,
+        trusted_keys,
+        receipt,
+        ExtractOptions {
+            unit_definitions: definitions,
+            ..ExtractOptions::default()
+        },
+    )
+}
+
+/// Verify a signed ADS package with the recipient's assurance requirements.
+pub fn verify_ads_with_options(
+    files: AdsFiles<'_>,
+    bundle: &[u8],
+    trusted_keys: &[[u8; 32]],
+    receipt: Option<&[u8]>,
+    options: ExtractOptions<'_>,
+) -> Result<AdsReport, BundleError> {
+    let AdsFiles {
+        certificate,
+        chart_of_accounts,
+        gl_detail,
+        trial_balance,
+    } = files;
     let (report, authenticated) = prove(bundle, trusted_keys, receipt)?;
     let mut out = AdsReport::new(
         report,
@@ -1072,7 +1180,7 @@ pub fn verify_ads(
         balances: ads_balances(trial_balance, escaped),
         chart: ads_chart(chart_of_accounts, escaped),
     };
-    Ok(judge(out, authenticated, stated, &ADS_PARTS))
+    Ok(judge(out, authenticated, stated, &ADS_PARTS, options))
 }
 
 fn escaped_format(certificate: &str) -> Result<bool, String> {
@@ -1086,6 +1194,29 @@ fn escaped_format(certificate: &str) -> Result<bool, String> {
     }
 }
 
+/// Decode the writer's canonical proleptic Gregorian date across the signed
+/// day range. Round-tripping rejects invalid dates and alternate spellings.
+fn cutoff_day(text: &str) -> Option<i32> {
+    let (year_month, day) = text.rsplit_once('-')?;
+    let (year, month) = year_month.rsplit_once('-')?;
+    let year = i64::from(year.parse::<i32>().ok()?);
+    let month = i64::from(month.parse::<u8>().ok()?);
+    let day = i64::from(day.parse::<u8>().ok()?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    // Invert civil() with March-based 400-year Gregorian eras.
+    let year = year - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let march_month = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * march_month + 2) / 5 + day - 1;
+    let day_of_era = 365 * year_of_era + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let ordinal = i32::try_from(era * 146_097 + day_of_era - 719_468).ok()?;
+    (civil(ordinal) == text).then_some(ordinal)
+}
+
 /// Judge what an extract states against the records a verified bundle
 /// authenticates (the core `fa-verify ads` and `fa-verify saft` share):
 /// the coordinate is the checkpoint's; the bundle proves the extract's scope
@@ -1097,7 +1228,9 @@ pub(crate) fn judge(
     authenticated: Authenticated,
     stated: Stated,
     parts: &Parts,
+    options: ExtractOptions<'_>,
 ) -> AdsReport {
+    let definitions = options.unit_definitions;
     let Authenticated { records, balances } = authenticated;
     let scoped = stated.account_scope;
     out.account_scope.clone_from(&scoped);
@@ -1114,13 +1247,13 @@ pub(crate) fn judge(
         return out;
     }
     let cutoff = stated.effective_through.clone();
-    if cutoff.len() != 10 {
+    let Some(cutoff_day) = cutoff_day(&cutoff) else {
         out.failures.push(format!(
-            "{} states no effective_through date",
+            "{} states an invalid effective_through date: {cutoff:?}",
             parts.coordinate
         ));
         return out;
-    }
+    };
     // The whole chart needs a complete prefix. One account's extract needs
     // the prefix or that account's scope-index run over every effective
     // day through the cutoff (ScopeIndexComplete).
@@ -1130,7 +1263,7 @@ pub(crate) fn judge(
     let complete = match (&manifest.scope, account) {
         (BundleScope::Prefix, _) => true,
         (BundleScope::Account(claim), Some(vid)) => {
-            claim.account == vid && claim.from == i32::MIN && civil(claim.to) == cutoff
+            claim.account == vid && claim.from == i32::MIN && claim.to == cutoff_day
         }
         _ => false,
     };
@@ -1169,19 +1302,20 @@ pub(crate) fn judge(
     // The proven entries the export selects, by recorded sequence.
     let mut proven: BTreeMap<u64, Vec<Proven>> = BTreeMap::new();
     let mut migration_visibility = None;
+    let mut entry_ids = std::collections::BTreeSet::new();
     for (leaf, envelope, legs, proposal) in records {
         let Some(day) = envelope.effective_day else {
             continue;
         };
-        let date = civil(day);
         if envelope.kind != KIND_ENTRY
             || envelope.class == CLASS_PENDING
             || legs.is_empty()
-            || date > cutoff
+            || day > cutoff_day
             || account.is_some_and(|vid| legs.iter().all(|leg| leg.account != vid))
         {
             continue;
         }
+        let date = civil(day);
         if envelope.class == CLASS_MIGRATION {
             let visibility = migration_visibility.get_or_insert_with(|| {
                 MigrationVisibility::new(
@@ -1229,7 +1363,28 @@ pub(crate) fn judge(
                 return out;
             }
         };
+        let entry_id = if options.require_entry_ids {
+            match crate::report::extract_entry_id(&proposal, &envelope) {
+                Ok(id) if entry_ids.insert(id) => Some(id),
+                Ok(id) => {
+                    out.failures.push(format!(
+                        "multiple selected journal entries have ID {id:032x}"
+                    ));
+                    return out;
+                }
+                Err(why) => {
+                    out.failures.push(format!(
+                        "cannot authenticate the entry ID at sequence {}: {why}",
+                        envelope.commit_seq
+                    ));
+                    return out;
+                }
+            }
+        } else {
+            None
+        };
         proven.entry(envelope.commit_seq).or_default().push(Proven {
+            entry_id,
             class: envelope.class,
             date,
             legs,
@@ -1256,9 +1411,18 @@ pub(crate) fn judge(
             .flat_map(|(seq, entries)| entries.into_iter().map(move |entry| (seq, entry))),
         manifest.book_id,
     );
+    // Resolve every denomination before selecting among equal-mantissa
+    // postings at the same sequence. Their authenticated unit IDs may differ.
+    let expected = match definitions.map(|defs| defs.resolve(&extract)).transpose() {
+        Ok(units) => units,
+        Err(why) => {
+            out.failures.push(why);
+            return out;
+        }
+    };
     let mut units = Units::default();
     for entry in &extract {
-        match proven.take(entry, &units, |_| {}) {
+        match proven.take(entry, expected.as_ref().unwrap_or(&units), |_| {}) {
             Some(matched) => {
                 for (row, leg) in entry.rows.iter().zip(&matched.legs) {
                     units.by_code.insert(row.unit.clone(), leg.unit);
@@ -1314,6 +1478,12 @@ pub(crate) fn judge(
         }
     }
     out.units = units.by_code.into_iter().collect();
+    if out.failures.is_empty() && options.require_entry_ids {
+        out.authenticated_entry_ids = Some(out.entries);
+    }
+    if out.failures.is_empty() && definitions.is_some() {
+        out.denomination_rows = Some(out.rows);
+    }
     if out.failures.is_empty() && stated.dimension_encoding {
         out.dimension_rows = Some(out.rows);
     }
@@ -1582,34 +1752,29 @@ pub(crate) fn balance_rows(
     scope: Option<&str>,
     parts: &Parts,
 ) -> Result<u64, String> {
-    let mut unit_scales: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut scales = BTreeMap::new();
+    let mut folded: BTreeMap<(&str, &str), i128> = BTreeMap::new();
     for row in extract.iter().flat_map(|entry| &entry.rows) {
-        if let Some(&prev_scale) = unit_scales.get(row.unit.as_str()) {
-            if prev_scale != row.scale {
-                return Err(format!(
-                    "{} states two scales for {}",
-                    parts.entries, row.unit
-                ));
-            }
-        } else {
-            unit_scales.insert(row.unit.as_str(), row.scale);
+        // Even a counter-leg outside the balance scope describes the same
+        // native unit. Its display scale must agree across the whole extract.
+        if *scales.entry(row.unit.as_str()).or_insert(row.scale) != row.scale {
+            return Err(format!(
+                "{} states two scales for {}",
+                parts.entries, row.unit
+            ));
         }
-    }
-    let mut folded: BTreeMap<(&str, &str), (i128, u32)> = BTreeMap::new();
-    for row in extract
-        .iter()
-        .flat_map(|entry| &entry.rows)
-        .filter(|row| scope.is_none_or(|code| row.account == code))
-    {
+        if scope.is_some_and(|code| row.account != code) {
+            continue;
+        }
         let cell = folded
             .entry((row.account.as_str(), row.unit.as_str()))
-            .or_insert((0, row.scale));
+            .or_default();
         let moved = if row.debit {
-            cell.0.checked_add(row.mantissa)
+            cell.checked_add(row.mantissa)
         } else {
-            cell.0.checked_sub(row.mantissa)
+            cell.checked_sub(row.mantissa)
         };
-        cell.0 = moved
+        *cell = moved
             .ok_or_else(|| format!("a {} balance exceeds the exact fold range", parts.entries))?;
     }
     if stated.len() != folded.len() {
@@ -1621,7 +1786,8 @@ pub(crate) fn balance_rows(
             folded.len()
         ));
     }
-    for (row, ((account, unit), (balance, scale))) in stated.iter().zip(&folded) {
+    for (row, ((account, unit), balance)) in stated.iter().zip(&folded) {
+        let scale = scales[unit];
         let magnitude = balance
             .checked_abs()
             .ok_or_else(|| format!("a {} balance exceeds the exact fold range", parts.entries))?;
@@ -1629,8 +1795,8 @@ pub(crate) fn balance_rows(
         let agrees = row.account == *account
             && row.as_of == cutoff
             && row.side == side
-            && row.scale.is_none_or(|stated| stated == *scale)
-            && exact(&row.amount, *scale) == Some(magnitude)
+            && row.scale.is_none_or(|stated| stated == scale)
+            && exact(&row.amount, scale) == Some(magnitude)
             && row.unit == *unit;
         if !agrees {
             return Err(format!(
@@ -1645,6 +1811,75 @@ pub(crate) fn balance_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_cutoff_accepts_canonical_dates_across_the_signed_day_range() {
+        for day in [i32::MIN, -719_528, -719_469, -1, 0, 11_016, i32::MAX] {
+            assert_eq!(cutoff_day(&civil(day)), Some(day));
+        }
+        for valid in ["-001-12-31", "0000-02-29", "2000-02-29", "10000-01-01"] {
+            assert_eq!(civil(cutoff_day(valid).unwrap()), valid);
+        }
+        for invalid in [
+            "1900-02-29",
+            "2026-02-30",
+            "2000-00-05",
+            "2000-13-01",
+            "2025-05-00",
+            "2025-04-31",
+            "00000-01-01",
+            "2026-2-01",
+            "+2026-01-01",
+            "9999999-01-01",
+            "zzzz-zz-zz",
+        ] {
+            assert_eq!(cutoff_day(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn signed_prefix_extract_rejects_an_impossible_cutoff() {
+        let fixture = include_str!("../tests/fixtures/bundle_v1.txt");
+        let vector = |name| {
+            let value = fixture
+                .lines()
+                .filter_map(|line| line.split_once(' '))
+                .find(|(label, _)| *label == name)
+                .unwrap()
+                .1;
+            value
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let prefix = vector("bundle_prefix");
+        let key: [u8; 32] = vector("public_key").try_into().unwrap();
+        let verify_empty = |cutoff| {
+            let certificate =
+                format!("effective_through = \"{cutoff}\"\nknown_at_seq = 7\nentry_count = 0\n");
+            verify_ads(
+                &certificate,
+                CHART_HEADER,
+                GL_HEADER,
+                TB_HEADER,
+                &prefix,
+                &[key],
+                None,
+            )
+            .unwrap()
+        };
+        let impossible = verify_empty("0000-02-30");
+        assert!(impossible.bundle.verified());
+        assert!(
+            impossible
+                .failures
+                .iter()
+                .any(|reason| reason.contains("invalid effective_through"))
+        );
+    }
 
     #[test]
     fn dimension_wire_is_canonical_bounded_and_independent_of_the_exporter() {
@@ -1782,6 +2017,7 @@ mod tests {
             .map(|detail| detail.dimensions)
             .collect();
         let proven = Proven {
+            entry_id: None,
             class: 1,
             date: "1970-01-01".into(),
             legs,
@@ -1830,6 +2066,7 @@ mod tests {
 
     fn matching_record(book: &[u8; 16], amount: i128, units: [u32; 2], tag: u128) -> Proven {
         Proven {
+            entry_id: None,
             class: 1,
             date: "1970-01-01".into(),
             legs: ["1000", "4000"]
@@ -1897,6 +2134,7 @@ mod tests {
             })
             .collect();
         Proven {
+            entry_id: None,
             class: 1,
             date: "1970-01-01".into(),
             dimensions: vec![vec![(3, 11)]; legs.len()],
@@ -1933,6 +2171,93 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn identified_extracts_match_the_exact_posting_in_a_same_sequence_batch() {
+        let book = [8; 16];
+        let mut first = balanced_matching_record(&book, &[3]);
+        first.entry_id = Some(0xaa);
+        let mut second = first.clone();
+        second.entry_id = Some(0xbb);
+        let mut extract = balanced_matching_extract(&first, &["USD"], false);
+        let mut records = ProvenMatcher::new([(7, first.clone()), (7, second.clone())], book);
+        for altered in [
+            "batch-entry",
+            "aa",
+            "000000000000000000000000000000AA",
+            "000000000000000000000000000000cc",
+        ] {
+            extract.journal_id = altered.to_owned();
+            assert!(records.take(&extract, &Units::default(), |_| {}).is_none());
+        }
+        extract.journal_id = format!("{:032x}", 0xbb);
+        assert_eq!(
+            records.take(&extract, &Units::default(), |_| {}),
+            Some(second)
+        );
+        assert!(records.take(&extract, &Units::default(), |_| {}).is_none());
+        extract.journal_id = format!("{:032x}", 0xaa);
+        assert_eq!(
+            records.take(&extract, &Units::default(), |_| {}),
+            Some(first)
+        );
+    }
+
+    #[test]
+    fn the_first_multi_currency_entry_cannot_merge_or_split_denomination_identities() {
+        let book = [8; 16];
+        let split = balanced_matching_record(&book, &[3, 9]);
+        let single = balanced_matching_record(&book, &[3, 3]);
+        let merged_codes = balanced_matching_extract(&split, &["USD", "USD"], false);
+        let split_codes = balanced_matching_extract(&single, &["USD", "EUR"], false);
+        let mut records = ProvenMatcher::new([(7, split.clone())], book);
+        assert!(
+            records
+                .take(&merged_codes, &Units::default(), |_| {})
+                .is_none()
+        );
+        let mut records = ProvenMatcher::new([(7, single.clone())], book);
+        assert!(
+            records
+                .take(&split_codes, &Units::default(), |_| {})
+                .is_none()
+        );
+
+        // An inconsistent earlier candidate in the same commit must not
+        // consume the extract row before its consistent sibling can match.
+        let mut records = ProvenMatcher::new([(7, split.clone()), (7, single.clone())], book);
+        assert_eq!(
+            records.take(&merged_codes, &Units::default(), |_| {}),
+            Some(single)
+        );
+        assert_eq!(
+            records.take(&split_codes, &Units::default(), |_| {}),
+            Some(split)
+        );
+    }
+
+    #[test]
+    fn recipient_units_select_equal_postings_by_id_before_matching_and_require_their_scales() {
+        let book = [8; 16];
+        let usd = balanced_matching_record(&book, &[0]);
+        let eur = balanced_matching_record(&book, &[1]);
+        let rows = [
+            balanced_matching_extract(&eur, &["EUR"], false),
+            balanced_matching_extract(&usd, &["USD"], false),
+        ];
+        let defs = UnitDefinitions::new([(0, "USD".into(), 2), (1, "EUR".into(), 2)]).unwrap();
+        let units = defs.resolve(&rows).unwrap();
+        let mut proven = ProvenMatcher::new([(7, usd.clone()), (7, eur.clone())], book);
+        assert_eq!(proven.take(&rows[0], &units, |_| {}), Some(eur));
+        assert_eq!(proven.take(&rows[1], &units, |_| {}), Some(usd));
+
+        let mut wrong = rows.clone();
+        wrong[0].rows[1].scale = 3;
+        assert!(defs.resolve(&wrong).is_err());
+        wrong[0].rows[1].scale = 2;
+        wrong[0].rows[1].unit = "GBP".into();
+        assert!(defs.resolve(&wrong).is_err());
     }
 
     fn assert_matching_agrees_with_literal_scan(
@@ -2563,6 +2888,16 @@ mod tests {
             trial_balance_rows(&tb, &extract, "2026-03-31", false, Some("1000")).is_err(),
             "a contra account's balance is not the scoped account's"
         );
+        // Both displays encode the authenticated mantissa 1500, and the
+        // altered trial balance agrees with the altered account in isolation.
+        let mixed = gl.replace("6000|D|15.00|USD|2", "6000|D|150.0|USD|1");
+        let mixed = extracted(&mixed, false, false).unwrap();
+        let mixed_tb = tb.replace("D|15.00|USD|2", "D|150.0|USD|1");
+        for (balances, scope) in [(mixed_tb.as_str(), None), (cash.as_str(), Some("1000"))] {
+            let error =
+                trial_balance_rows(balances, &mixed, "2026-03-31", false, scope).unwrap_err();
+            assert!(error.contains("two scales for USD"), "{error}");
+        }
         for bad in [
             tb.replace("C|14.00", "C|14.01"),
             tb.replace("C|14.00", "D|14.00"),

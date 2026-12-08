@@ -67,9 +67,28 @@ pub(super) fn replay(
     match profile {
         VerifiedProcedureParameters::BalanceSheetSolvency {
             fair_value_haircut_bps,
-        } => solvency(live, fair_value_haircut_bps, registry),
+        } => match super::valuation::replay_if_declared(
+            live,
+            effective_through,
+            fair_value_haircut_bps,
+            registry,
+        )? {
+            Some(replay) => Ok(replay),
+            None => solvency(live, fair_value_haircut_bps, registry),
+        },
         VerifiedProcedureParameters::InventoryAging { stale_days } => {
             inventory(live, effective_through, stale_days, registry)
+        }
+        VerifiedProcedureParameters::CashFlowSolvency { horizon_days } => {
+            match super::cash_flow_solvency::replay_if_scheduled(
+                live,
+                effective_through,
+                horizon_days,
+                registry,
+            )? {
+                Some(replay) => Ok(replay),
+                None => cash_flow(live, effective_through, horizon_days, registry),
+            }
         }
         _ => Err(failed(
             "procedure_profile",
@@ -78,10 +97,194 @@ pub(super) fn replay(
     }
 }
 
+/// Reconstruct v6's unscheduled screen from the original live legs. No
+/// contractual due date is inferred from a posting date or from a finding.
+fn cash_flow(
+    live: &[&Entry],
+    effective_through: Option<i32>,
+    horizon_days: u32,
+    registry: &Registry,
+) -> Result<Replay, ReportError> {
+    let as_of = effective_through
+        .or_else(|| live.iter().filter_map(|entry| entry.effective).max())
+        .unwrap_or(0);
+    let horizon = i32::try_from(horizon_days)
+        .ok()
+        .filter(|days| *days > 0)
+        .and_then(|days| as_of.checked_add(days));
+    if horizon.is_none() {
+        return Err(failed(
+            "procedure_parameters",
+            "cash-flow horizon must be positive and fit the civil-day range",
+        ));
+    }
+    let cash: BTreeSet<_> = registry
+        .account_roles
+        .iter()
+        .filter(|(_, roles)| roles.contains("cash"))
+        .map(|(&account, _)| account)
+        .collect();
+    if cash.is_empty()
+        || cash
+            .iter()
+            .any(|account| registry.account_types.get(account) != Some(&1))
+    {
+        return Err(failed(
+            "procedure_roles",
+            "cash-flow solvency requires an authenticated cash role on asset accounts",
+        ));
+    }
+    let context = registry.trace.as_ref().ok_or_else(|| {
+        failed(
+            "procedure_inputs",
+            "cash-flow legal-entity dimensions are missing",
+        )
+    })?;
+    let mut ordered = live.to_vec();
+    ordered.sort_unstable_by_key(|entry| entry.identity);
+    let mut named_entities = BTreeSet::new();
+    for entry in &ordered {
+        validate_legs(entry)?;
+        if entry.effective.is_none_or(|day| day > as_of) {
+            return Err(failed(
+                "procedure_inputs",
+                "cash-flow population is not a live as-of selection",
+            ));
+        }
+        let facts = context.entries.get(&entry.identity).ok_or_else(|| {
+            failed(
+                "procedure_inputs",
+                "cash-flow entry dimensions are incomplete",
+            )
+        })?;
+        if facts.entities.len() != entry.legs.len()
+            || facts.entities.iter().any(|entities| entities.len() > 1)
+        {
+            return Err(failed(
+                "procedure_inputs",
+                "cash-flow legs require exactly their original legal-entity dimensions",
+            ));
+        }
+        named_entities.extend(facts.entities.iter().flatten().copied());
+    }
+    #[derive(Default)]
+    struct Cell {
+        cash: BTreeMap<u128, i128>,
+        liabilities: BTreeMap<u128, i128>,
+        accounts: BTreeSet<u128>,
+        entries: BTreeSet<u128>,
+        population: u64,
+    }
+    let mut cells = BTreeMap::<(u32, Option<u128>), Cell>::new();
+    let mut leg_work = 0u64;
+    for entry in &ordered {
+        let facts = &context.entries[&entry.identity];
+        for ((&(unit, amount), &(account, debit)), entities) in entry
+            .legs
+            .iter()
+            .zip(&entry.leg_accounts)
+            .zip(&facts.entities)
+        {
+            leg_work = leg_work.checked_add(1).ok_or_else(arithmetic)?;
+            let entity = if let Some(&entity) = entities.first() {
+                Some(entity)
+            } else if named_entities.len() <= 1 {
+                named_entities.first().copied()
+            } else {
+                return Err(failed(
+                    "procedure_inputs",
+                    "multi-entity cash-flow population contains an unassigned leg",
+                ));
+            };
+            let kind = registry.account_types.get(&account).ok_or_else(|| {
+                failed(
+                    "procedure_accounts",
+                    "cash-flow account declaration is missing",
+                )
+            })?;
+            let is_cash = cash.contains(&account);
+            if !is_cash && *kind != 2 {
+                continue;
+            }
+            let magnitude = amount.checked_abs().ok_or_else(arithmetic)?;
+            let signed = if debit {
+                magnitude
+            } else {
+                magnitude.checked_neg().ok_or_else(arithmetic)?
+            };
+            let cell = cells.entry((unit, entity)).or_default();
+            let accounts = if is_cash {
+                &mut cell.cash
+            } else {
+                &mut cell.liabilities
+            };
+            let net = accounts.entry(account).or_default();
+            *net = net.checked_add(signed).ok_or_else(arithmetic)?;
+            cell.population = cell.population.checked_add(1).ok_or_else(arithmetic)?;
+            cell.accounts.insert(account);
+            cell.entries.insert(entry.identity);
+        }
+    }
+    let comparisons = count(cells.len())?;
+    let mut findings = Vec::new();
+    for ((unit, entity), cell) in cells {
+        // An overdraft offsets positive cash before the aggregate is floored.
+        // A debit balance in one liability account cannot conceal another debt.
+        let liquid_cash = cell
+            .cash
+            .values()
+            .try_fold(0i128, |sum, net| {
+                sum.checked_add(*net).ok_or_else(arithmetic)
+            })?
+            .max(0);
+        let book_liabilities = cell
+            .liabilities
+            .values()
+            .filter(|net| **net < 0)
+            .try_fold(0i128, |sum, net| {
+                sum.checked_sub(*net).ok_or_else(arithmetic)
+            })?;
+        if book_liabilities <= liquid_cash {
+            continue;
+        }
+        if cell.accounts.len().saturating_add(cell.entries.len()) > MAX_CITES {
+            return Err(failed(
+                "bounded_input",
+                "the complete cash-flow basis exceeds the citation bound; no contributing account or entry was omitted",
+            ));
+        }
+        let shortfall = book_liabilities
+            .checked_sub(liquid_cash)
+            .ok_or_else(arithmetic)?;
+        let entity_name = entity.map_or_else(|| "unassigned".into(), |id| format!("{id:032x}"));
+        push(
+            &mut findings,
+            VerifiedProcedureFinding {
+                entry: None,
+                severity: 3,
+                statistic: VerifiedProcedureStatistic::CashFlowShortfall {
+                    unit,
+                    entity,
+                    amount: shortfall,
+                    scale: scale(registry, unit)?,
+                    accounts: cell.accounts.into_iter().collect(),
+                    entries: cell.entries.into_iter().collect(),
+                },
+                population: cell.population.max(1),
+                narrative: format!(
+                    "unit {unit} legal_entity={entity_name} as-of liquidity screen at {}: liquid_cash={liquid_cash}, book_liabilities={book_liabilities}, shortfall={shortfall} (maturity_basis=unscheduled_book_liability_screen; no authenticated maturity schedule declared; no contractual maturity conclusion for the {horizon_days}-day horizon)",
+                    crate::bundle::civil(as_of),
+                ),
+            },
+        )?;
+    }
+    Ok((findings, count(live.len())?, leg_work, comparisons))
+}
+
 /// Compute floor(positive_amount * retained_bps / 10000) without a wide
 /// multiplication or the producer's arithmetic implementation. The quotient
 /// term cannot exceed amount, and the remainder product is below 100 million.
-fn retained_assets(amount: i128, haircut_bps: u32) -> Result<i128, ReportError> {
+pub(super) fn retained_assets(amount: i128, haircut_bps: u32) -> Result<i128, ReportError> {
     if haircut_bps > 10_000 {
         return Err(failed(
             "procedure_parameters",
@@ -400,6 +603,165 @@ mod tests {
 
     fn inventory_profile(stale_days: u32) -> VerifiedProcedureParameters {
         VerifiedProcedureParameters::InventoryAging { stale_days }
+    }
+
+    fn cash_registry(entries: &[Entry], entities: &[Vec<Vec<u128>>]) -> Registry {
+        let mut definitions = registry();
+        definitions.account_roles = BTreeMap::from([
+            (10, BTreeSet::from(["cash".into()])),
+            (11, BTreeSet::from(["cash".into()])),
+        ]);
+        definitions.trace = Some(super::super::TraceContext {
+            entries: entries
+                .iter()
+                .zip(entities)
+                .map(|(entry, entities)| {
+                    (
+                        entry.identity,
+                        super::super::TraceEntryFacts {
+                            entities: entities.clone(),
+                            evidence: BTreeSet::new(),
+                        },
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        });
+        definitions
+    }
+
+    #[test]
+    fn cash_flow_nets_overdrafts_but_never_borrows_another_entitys_cash_or_debit_liabilities() {
+        let entries = [
+            posting(1, 0, &[(10, true, 1, 100), (30, false, 1, 100)]),
+            posting(2, 0, &[(11, false, 1, 80), (50, true, 1, 80)]),
+            posting(3, 0, &[(20, false, 1, 400), (50, true, 1, 400)]),
+            posting(4, 0, &[(21, true, 1, 500), (30, false, 1, 500)]),
+            posting(5, 0, &[(10, true, 1, 900), (30, false, 1, 900)]),
+            posting(6, 0, &[(20, true, 1, 900), (30, false, 1, 900)]),
+        ];
+        let entities = [10, 10, 10, 10, 20, 20].map(|entity| vec![vec![entity], vec![entity]]);
+        let definitions = cash_registry(&entries, &entities);
+        let (findings, entry_work, leg_work, comparisons) = run(
+            VerifiedProcedureParameters::CashFlowSolvency { horizon_days: 30 },
+            &entries,
+            Some(0),
+            &definitions,
+        )
+        .unwrap();
+        assert_eq!((entry_work, leg_work, comparisons), (6, 12, 2));
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].population, 4);
+        assert_eq!(
+            findings[0].statistic,
+            VerifiedProcedureStatistic::CashFlowShortfall {
+                unit: 1,
+                entity: Some(10),
+                amount: 380,
+                scale: 2,
+                accounts: vec![10, 11, 20, 21],
+                entries: vec![1, 2, 3, 4],
+            }
+        );
+        assert!(
+            findings[0]
+                .narrative
+                .contains("liquid_cash=20, book_liabilities=400")
+        );
+        assert!(
+            findings[0]
+                .narrative
+                .contains("no contractual maturity conclusion")
+        );
+    }
+
+    #[test]
+    fn cash_flow_normalizes_sole_entities_and_refuses_ambiguous_dimensions() {
+        let entries = [posting(1, 0, &[(10, true, 1, 10), (20, false, 1, 20)])];
+        let profile = VerifiedProcedureParameters::CashFlowSolvency { horizon_days: 1 };
+        for (dimensions, expected) in [
+            (vec![Vec::new(), Vec::new()], None),
+            (vec![vec![7], Vec::new()], Some(7)),
+        ] {
+            let definitions = cash_registry(&entries, &[dimensions]);
+            let (findings, _, _, _) = run(profile, &entries, None, &definitions).unwrap();
+            assert!(matches!(findings[0].statistic,
+                VerifiedProcedureStatistic::CashFlowShortfall { entity, amount: 10, .. }
+                    if entity == expected));
+        }
+        let ambiguous = [posting(
+            2,
+            0,
+            &[(10, true, 1, 1), (20, false, 1, 1), (30, false, 1, 0)],
+        )];
+        for dimensions in [
+            vec![vec![7], vec![8], Vec::new()],
+            vec![vec![7, 7], vec![7], vec![7]],
+        ] {
+            let definitions = cash_registry(&ambiguous, &[dimensions]);
+            assert_eq!(
+                run(profile, &ambiguous, None, &definitions)
+                    .unwrap_err()
+                    .predicate,
+                "procedure_inputs"
+            );
+        }
+    }
+
+    #[test]
+    fn cash_flow_checks_horizons_empty_sources_units_citations_and_arithmetic() {
+        let empty = cash_registry(&[], &[]);
+        for (days, cutoff) in [(0, 0), (u32::MAX, 0), (1, i32::MAX)] {
+            let profile = VerifiedProcedureParameters::CashFlowSolvency { horizon_days: days };
+            assert_eq!(
+                run(profile, &[], Some(cutoff), &empty)
+                    .unwrap_err()
+                    .predicate,
+                "procedure_parameters"
+            );
+        }
+        let profile = VerifiedProcedureParameters::CashFlowSolvency { horizon_days: 1 };
+        assert_eq!(run(profile, &[], None, &empty).unwrap().0.len(), 0);
+        assert_eq!(
+            run(profile, &[], None, &registry()).unwrap_err().predicate,
+            "procedure_roles"
+        );
+        for legs in [
+            vec![(20, false, 1, i128::MAX), (21, false, 1, 1)],
+            vec![(10, true, 1, i128::MAX), (11, true, 1, 1)],
+            vec![(10, false, 1, i128::MIN)],
+        ] {
+            let entries = [posting(1, 0, &legs)];
+            let definitions = cash_registry(&entries, &[vec![Vec::new(); legs.len()]]);
+            assert_eq!(
+                run(profile, &entries, None, &definitions)
+                    .unwrap_err()
+                    .predicate,
+                "procedure_arithmetic"
+            );
+        }
+        let entries = [posting(1, 0, &[(10, true, 1, 1_000), (20, false, 2, 50)])];
+        let definitions = cash_registry(&entries, &[vec![Vec::new(); 2]]);
+        let findings = run(profile, &entries, None, &definitions).unwrap().0;
+        assert!(matches!(
+            findings[0].statistic,
+            VerifiedProcedureStatistic::CashFlowShortfall {
+                unit: 2,
+                amount: 50,
+                scale: 0,
+                ..
+            }
+        ));
+        let entries: Vec<_> = (1..MAX_CITES as u128)
+            .map(|id| posting(id, 0, &[(20, false, 1, 1), (10, false, 1, 0)]))
+            .collect();
+        let definitions = cash_registry(&entries, &vec![vec![Vec::new(); 2]; entries.len()]);
+        assert_eq!(
+            run(profile, &entries, None, &definitions)
+                .unwrap_err()
+                .predicate,
+            "bounded_input"
+        );
     }
 
     #[test]

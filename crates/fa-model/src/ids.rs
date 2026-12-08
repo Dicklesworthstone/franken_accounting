@@ -437,11 +437,15 @@ pub struct DimensionKind {
     pub tag: i64,
 }
 
+// The schema's Custom kind is shared by named dimensions. The dimension id
+// and code keep their values, posting requirements and report filters distinct.
+const DIMENSION_KIND_CUSTOM: i64 = 11;
+
 /// The registered dimension kinds besides the legal entity (id 1, created
 /// at genesis) and the party (id 12, created by `fa party add`). A book has
 /// at most one dimension of each kind, so the kind fixes its id; none of
 /// them balances. Ids ascend in this order, as a `dimension_set` does.
-pub const DIMENSION_KINDS: [DimensionKind; 8] = [
+pub const DIMENSION_KINDS: [DimensionKind; 13] = [
     DimensionKind {
         code: "cost_center",
         id: 2,
@@ -481,6 +485,31 @@ pub const DIMENSION_KINDS: [DimensionKind; 8] = [
         code: "segment",
         id: 9,
         tag: 10,
+    },
+    DimensionKind {
+        code: "site",
+        id: 13,
+        tag: DIMENSION_KIND_CUSTOM,
+    },
+    DimensionKind {
+        code: "cell",
+        id: 14,
+        tag: DIMENSION_KIND_CUSTOM,
+    },
+    DimensionKind {
+        code: "route",
+        id: 15,
+        tag: DIMENSION_KIND_CUSTOM,
+    },
+    DimensionKind {
+        code: "contract",
+        id: 16,
+        tag: DIMENSION_KIND_CUSTOM,
+    },
+    DimensionKind {
+        code: "vintage",
+        id: 17,
+        tag: DIMENSION_KIND_CUSTOM,
     },
 ];
 

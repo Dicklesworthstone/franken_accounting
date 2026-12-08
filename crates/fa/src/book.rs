@@ -1184,6 +1184,21 @@ impl Book {
         ))
     }
 
+    /// Compare a reviewed external-feed manifest with every recorded delivery
+    /// in its effective window under the caller's current authority.
+    pub fn verify_external_feed_manifest(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        document: fa_model::Oid,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::external_subledger::VerifiedFeedManifest> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.verify_external_feed_manifest(
+            &purposes, principal, capability, document, known_at,
+        )))
+    }
+
     /// Prepare a fixed-effects recurring schedule for independent approval.
     pub fn plan_recurring(
         &self,
@@ -1475,6 +1490,20 @@ impl Book {
         ))
     }
 
+    /// Prepare a complete group with exact inputs scoped by rule name inside
+    /// the owned draft's source grant, without disclosing rule declarations.
+    pub fn prepare_rule_batch_with_inputs_in_draft(
+        &self,
+        capability: &fa_journal::Capability,
+        name: &str,
+        event: VId,
+        inputs: &crate::rule::RuleBatchInputs,
+    ) -> Outcome<fa_intents::PostBatch> {
+        with_store!(&self.store, core => core.prepare_rule_batch_with_inputs_in_draft(
+            &self.purposes(), capability, name, event, inputs,
+        ))
+    }
+
     /// Prepare every active matching rule as one complete atomic batch.
     /// A required input or empty matching set refuses before publication.
     /// Native plan/post rechecks selection, authority and every derivation.
@@ -1485,6 +1514,20 @@ impl Book {
     ) -> Outcome<crate::rule::PreparedRuleBatch> {
         with_store!(&self.store, core => core.prepare_rule_batch(
             &self.purposes(), capability, event,
+        ))
+    }
+
+    /// Prepare the complete active selection with exact per-rule inputs.
+    /// Native planning and posting reproduce every supplied input and check
+    /// that no matching rule was omitted.
+    pub fn prepare_rule_batch_with_inputs(
+        &self,
+        capability: &fa_journal::Capability,
+        event: VId,
+        inputs: &crate::rule::RuleBatchInputs,
+    ) -> Outcome<crate::rule::PreparedRuleBatch> {
+        with_store!(&self.store, core => core.prepare_rule_batch_with_inputs(
+            &self.purposes(), capability, event, inputs,
         ))
     }
 
@@ -1658,6 +1701,86 @@ impl Book {
         ))
     }
 
+    /// Load an authenticated, complete native member book at an independently
+    /// pinned recorded frontier for mapped multi-book consolidation.
+    pub fn consolidation_source(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        period: &str,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::consolidation::native_multi_book::NativeConsolidationSource> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.consolidation_source(
+            &purposes, principal, capability, period, known_at,
+        )))
+    }
+
+    /// Load a foreign-functional member from retained Rate documents and
+    /// native historical equity, with a verified inception or predecessor.
+    pub fn consolidation_source_with_translation(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        period: &str,
+        known_at: Option<CommitSeq>,
+        selection: &crate::consolidation::native_multi_book::NativeCurrentRateSelection,
+    ) -> Outcome<crate::consolidation::native_multi_book::NativeConsolidationSource> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.consolidation_source_with_translation(
+            &purposes, principal, capability, period, known_at, selection,
+        )))
+    }
+
+    /// Load one native member with explicit report pair associations and
+    /// optional retained translation evidence. No caller balances are accepted.
+    pub fn consolidation_source_selected(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        period: &str,
+        known_at: Option<CommitSeq>,
+        selection: &crate::consolidation::native_multi_book::NativeConsolidationSelection,
+    ) -> Outcome<crate::consolidation::native_multi_book::NativeConsolidationSource> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.consolidation_source_selected(
+            &purposes, principal, capability, period, known_at, selection,
+        )))
+    }
+
+    /// Apply this group's native chart, roles and ownership graph to complete
+    /// independently pinned member books. No elimination or approval is posted.
+    pub fn consolidate_member_books(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        period: &str,
+        known_at: Option<CommitSeq>,
+        members: &[crate::consolidation::native_multi_book::NativeConsolidationMember],
+    ) -> Outcome<crate::consolidation::native_multi_book::NativeMultiBookConsolidation> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.consolidate_member_books(
+            &purposes, principal, capability, period, known_at, members,
+        )))
+    }
+
+    /// Bind each active ownership relationship to its historical group
+    /// investment account before the shared elimination and NCI computation.
+    pub fn consolidate_member_books_selected(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        period: &str,
+        known_at: Option<CommitSeq>,
+        members: &[crate::consolidation::native_multi_book::NativeConsolidationMember],
+        selection: &crate::consolidation::native_multi_book::NativeGroupSelection,
+    ) -> Outcome<crate::consolidation::native_multi_book::NativeMultiBookConsolidation> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.consolidate_member_books_selected(
+            &purposes, principal, capability, period, known_at, members, selection,
+        )))
+    }
+
     /// Consolidate in the historical book's shared functional currency,
     /// using independently verified retained valuations. Whole-book Read
     /// authority is required before loading complete source history.
@@ -1686,6 +1809,21 @@ impl Book {
         let purposes = self.purposes();
         with_store!(&mut self.store, core => self.runtime.block_on(core.certify_functional_consolidation(
             &purposes, principal, capability, period, known_at,
+        )))
+    }
+
+    /// Certify a functional consolidation at a retained clock instant,
+    /// including the TimeEvidence used to select its journal prefix.
+    pub fn certify_functional_consolidation_at_instant(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        period: &str,
+        requested_utc_ns: u64,
+    ) -> Outcome<crate::CertifiedReport> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.certify_functional_consolidation_at_instant(
+            &purposes, principal, capability, period, requested_utc_ns,
         )))
     }
 
@@ -2052,6 +2190,33 @@ impl Book {
         with_store!(&self.store, core => core.prepare_approval_signature(
             &purposes, capability, proposal_digest,
         ))
+    }
+
+    /// Prepare a public signing transcript for a fully admitted entry
+    /// ([`AsyncBook::prepare_entry_approval_signature`]).
+    pub fn prepare_entry_approval_signature(
+        &self,
+        capability: &fa_journal::Capability,
+        proposal: &fa_model::EntryPayload,
+    ) -> Outcome<ApprovalSigningRequest> {
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.prepare_entry_approval_signature(
+            &purposes, capability, proposal,
+        ))
+    }
+
+    /// Publish the reviewed entry's approval with the client's signature
+    /// ([`AsyncBook::approve_entry_detached`]).
+    pub fn approve_entry_detached(
+        &mut self,
+        capability: fa_journal::Capability,
+        proposal: &fa_model::EntryPayload,
+        signature: fa_policy::PrincipalSignature,
+    ) -> Outcome<fa_journal::Approved> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.approve_entry_detached(
+            &purposes, capability, proposal, signature,
+        )))
     }
 
     /// Record an externally signed approval under current authority
@@ -3768,6 +3933,46 @@ impl Book {
         capability: &fa_journal::Capability,
     ) -> Outcome<Option<fa_journal::ScenarioRecorded>> {
         with_store!(&self.store, core => core.admit_scenario_intent(&self.purposes(), name, intent, capability))
+    }
+
+    /// Admit current authority over each candidate before a typed command
+    /// observes scenario history. This checks neither scenario ownership,
+    /// state, membership nor intent positions and does not authorize a Plan
+    /// publication; the complete single-intent or batch writer checks those.
+    pub fn admit_scenario_candidates(
+        &self,
+        name: &str,
+        intents: &[fa_journal::PostIntent],
+        capability: &fa_journal::Capability,
+    ) -> Outcome<()> {
+        with_store!(&self.store, core => core.admit_scenario_candidates(
+            &self.purposes(), name, intents, capability,
+        ))
+    }
+
+    /// Admit a complete scenario operation before observing or replaying its
+    /// history. An exact retry returns the original complete group receipt.
+    pub fn admit_scenario_batch(
+        &self,
+        name: &str,
+        batch: &fa_journal::PostBatch,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<Option<fa_journal::ScenarioRecorded>> {
+        with_store!(&self.store, core => core.admit_scenario_batch(
+            &self.purposes(), name, batch, capability,
+        ))
+    }
+
+    pub(crate) fn record_scenario_batch(
+        &mut self,
+        capability: fa_journal::Capability,
+        name: &str,
+        batch: fa_journal::PostBatch,
+    ) -> Outcome<fa_journal::ScenarioRecorded> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.record_scenario_batch(
+            &purposes, capability, name, batch,
+        )))
     }
 
     /// Journal `intent` into the open scenario `name` without rehearsing it.
@@ -6138,6 +6343,40 @@ impl Book {
         with_store!(&self.store, core => core.read_entry(&self.purposes(), vid))
     }
 
+    /// Read one complete entry at HEAD under `principal`'s current capability.
+    /// Each leg must lie within the admitted accounts, and the entry must
+    /// satisfy its class, period and effective-date caveats. An entry outside
+    /// that scope returns `None`, just like an absent entry. The read does not
+    /// change the journal or authorize access to related entries or documents.
+    /// Historical and draft-confined capabilities are refused before lookup.
+    pub fn read_entry_scoped_at_head(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        vid: VId,
+    ) -> Outcome<Option<(Entry, CommitSeq)>> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => core.read_entry_scoped_at_head(
+            &purposes, principal, capability, vid,
+        ))
+    }
+
+    /// Look up a single monetary publication at HEAD after grant rotation. The
+    /// original posting principal and key identify the request; the current
+    /// reader's complete entry scope governs its visibility.
+    pub fn lookup_posted_entry_at_head(
+        &mut self,
+        reader: VId,
+        capability: &fa_policy::Capability,
+        posting_principal: VId,
+        key: &[u8],
+    ) -> Outcome<Option<(VId, Entry, CommitSeq)>> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => core.lookup_posted_entry_at_head(
+            &purposes, reader, capability, posting_principal, key,
+        ))
+    }
+
     /// Every committed entry in this book that supersedes `vid`, in recorded order.
     pub fn superseded_by(&self, vid: VId) -> Result<Vec<fa_model::Supersession>, BookError> {
         with_store!(&self.store, core => core.superseded_by(&self.purposes(), vid))
@@ -6637,6 +6876,19 @@ impl Book {
     ) -> Outcome<Option<crate::statement_definition::ActivatedStatementDefinition>> {
         with_store!(&self.store, core => core.active_statement_definition(
             &self.purposes(), capability, name, day, known_at,
+        ))
+    }
+
+    /// Enumerate every approved company layout at an admitted historical
+    /// coordinate, ordered by name and bound to its immutable activation.
+    pub fn active_statement_definitions(
+        &self,
+        capability: &fa_policy::Capability,
+        day: DateDay,
+        known_at: CommitSeq,
+    ) -> Outcome<Vec<crate::statement_definition::ActivatedStatementDefinition>> {
+        with_store!(&self.store, core => core.active_statement_definitions(
+            &self.purposes(), capability, day, known_at,
         ))
     }
 
@@ -11029,6 +11281,195 @@ impl ReadScope<'_> {
         }))
     }
 
+    /// A functional trial balance over resident, authenticated target history.
+    /// Current authority belongs to this scope's source, including when the
+    /// target is a scenario fork made before the reader's token was issued.
+    /// Like an ordinary functional read, this folds retained base amounts;
+    /// it neither certifies the replay nor supplies new valuation inputs.
+    pub fn functional_trial_balance(
+        &self,
+        selection: &crate::TrialBalanceSelection,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::FunctionalTrialBalance> {
+        if let Err(refusal) = self.admit_current_source()? {
+            return Ok(Err(refusal));
+        }
+        let at = match self.admit_whole_book(known_at)? {
+            Ok(at) => at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let purposes = self.book.purposes();
+        with_store!(&self.book.store, core => core.query(&purposes, |db, book| {
+            crate::certificate::context_at(db, book, at)?;
+            fa_journal::entry_history::verify_entry_history(db, &purposes, book, Some(at))?;
+            crate::functional_trial_balance::report_at_with_context(
+                db, &purposes.query(), book, selection, at,
+            )
+        }))
+    }
+
+    /// Consolidate resident target history under the current source's
+    /// whole-book read authority. A scenario contributes its fork's group
+    /// structure and its rehearsed entries, never current trunk balances.
+    pub fn consolidation(
+        &self,
+        period: &str,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::consolidation::Consolidation> {
+        if let Err(refusal) = self.admit_current_source()? {
+            return Ok(Err(refusal));
+        }
+        let at = match self.admit_whole_book(known_at)? {
+            Ok(at) => at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let purposes = self.book.purposes();
+        with_store!(&self.book.store, core => core.query(&purposes, |db, book| {
+            crate::certificate::context_at(db, book, at)?;
+            fa_journal::entry_history::verify_entry_history(db, &purposes, book, Some(at))?;
+            crate::consolidation::declared_consolidation_at(db, book, period, at)
+        }))
+    }
+
+    /// Consolidate resident target history in its shared functional currency.
+    /// Every retained valuation is verified before the existing group engine
+    /// derives eliminations and noncontrolling interest; no new rate is chosen.
+    pub fn functional_consolidation(
+        &self,
+        period: &str,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::consolidation::FunctionalConsolidation> {
+        if let Err(refusal) = self.admit_current_source()? {
+            return Ok(Err(refusal));
+        }
+        let at = match self.admit_whole_book(known_at)? {
+            Ok(at) => at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let purposes = self.book.purposes();
+        with_store!(&self.book.store, core => core.query(&purposes, |db, book| {
+            crate::certificate::context_at(db, book, at)?;
+            fa_journal::entry_history::verify_entry_history(db, &purposes, book, Some(at))?;
+            if let Err(refusal) = crate::certificate::verify_functional_sources(
+                db, &purposes, book, at,
+            )? {
+                return Ok(Err(refusal));
+            }
+            crate::consolidation::declared_functional_consolidation_at(db, book, period, at)
+        }))
+    }
+
+    /// A built-in functional statement over resident target history. The
+    /// original capability is admitted on its current source, even when the
+    /// target is a scenario that predates the reader's token.
+    pub fn functional_statement(
+        &self,
+        selection: &crate::StatementSelection,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::Statement> {
+        let selection = selection.clone().normalize();
+        if !selection.is_canonical() {
+            return Ok(Err(crate::statements::invalid(
+                "select nonempty, bounded statement periods",
+            )));
+        }
+        let selection = crate::CloseStatementSelection::Functional(selection);
+        match self.close_statement(&selection, known_at)? {
+            Ok(crate::ReportOutput::FunctionalStatement(statement)) => Ok(Ok(*statement)),
+            Ok(_) => Err(KernelError::Corrupt(
+                "a scoped functional statement returned another report family".into(),
+            )
+            .into()),
+            Err(refusal) => Ok(Err(refusal)),
+        }
+    }
+
+    /// An approved native or functional company statement over resident
+    /// target history, under the current source's whole-book read authority.
+    /// This preserves the selected activation and retained valuation evidence;
+    /// it neither certifies the replay nor installs authority in it.
+    pub fn custom_statement(
+        &self,
+        selection: &crate::CustomStatementSelection,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::CustomStatementReport> {
+        let selection = crate::CloseStatementSelection::Custom(selection.clone().normalize());
+        match self.close_statement(&selection, known_at)? {
+            Ok(crate::ReportOutput::CustomStatement(statement)) => Ok(Ok(*statement)),
+            Ok(_) => Err(KernelError::Corrupt(
+                "a scoped company statement returned another report family".into(),
+            )
+            .into()),
+            Err(refusal) => Ok(Err(refusal)),
+        }
+    }
+
+    /// Resolve the target history's approved layout after current-source
+    /// admission. A token issued after a scenario fork does not have to occur
+    /// in that fork's historical authority rows.
+    pub fn active_statement_definition(
+        &self,
+        name: &str,
+        day: DateDay,
+        known_at: CommitSeq,
+    ) -> Outcome<Option<crate::statement_definition::ActivatedStatementDefinition>> {
+        if let Err(refusal) = self.admit_current_source()? {
+            return Ok(Err(refusal));
+        }
+        let at = match self.admit_whole_book(Some(known_at))? {
+            Ok(at) => at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let purposes = self.book.purposes();
+        with_store!(&self.book.store, core => core.query(&purposes, |db, book| {
+            crate::certificate::context_at(db, book, at)?;
+            crate::statement_definition::resolve_at(db, &purposes.query(), book, name, day, at)
+        }))
+    }
+
+    /// Evaluate one close-preview question over resident target history.
+    /// Current authority always belongs to the source; the selected target
+    /// supplies original activation, chart, entry and valuation evidence only.
+    pub(crate) fn close_statement(
+        &self,
+        selection: &crate::CloseStatementSelection,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::ReportOutput> {
+        if let Err(refusal) = self.admit_current_source()? {
+            return Ok(Err(refusal));
+        }
+        let at = match self.admit_whole_book(known_at)? {
+            Ok(at) => at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let purposes = self.book.purposes();
+        with_store!(&self.book.store, core => core.query(&purposes, |db, book| {
+            crate::certificate::context_at(db, book, at)?;
+            fa_journal::entry_history::verify_entry_history(db, &purposes, book, Some(at))?;
+            if selection.is_functional()
+                && let Err(refusal) = crate::certificate::verify_functional_sources(
+                    db, &purposes, book, at,
+                )?
+            {
+                return Ok(Err(refusal));
+            }
+            match selection {
+                crate::CloseStatementSelection::Native(selection) => {
+                    Ok(crate::statements::report_at(db, book, selection, at)?
+                        .map(|report| crate::ReportOutput::Statement(Box::new(report))))
+                }
+                crate::CloseStatementSelection::Functional(selection) => {
+                    Ok(crate::statements::report_functional_at(db, book, selection, at)?
+                        .map(|report| crate::ReportOutput::FunctionalStatement(Box::new(report))))
+                }
+                crate::CloseStatementSelection::Custom(selection) => {
+                    Ok(crate::custom_statement::report_at(db, &purposes.query(), book, selection, at)?
+                        .map(|report| crate::ReportOutput::CustomStatement(Box::new(report))))
+                }
+            }
+        }))
+    }
+
     /// A complete summary trial balance under this scope's current source
     /// authority. The fold uses only the query target's historical chart and
     /// entries, at the admitted target sequence.
@@ -11252,6 +11693,8 @@ impl ReadScope<'_> {
             | ReportSelection::FunctionalDimensionTrialBalance { .. }
             | ReportSelection::Consolidation { .. }
             | ReportSelection::FunctionalConsolidation { .. }
+            | ReportSelection::DeclaredConsolidation { .. }
+            | ReportSelection::DeclaredFunctionalConsolidation { .. }
             | ReportSelection::DimensionTrialBalance { .. } => self.authority.whole_book(seq),
         };
         Ok(admitted.map(|()| seq))

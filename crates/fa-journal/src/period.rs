@@ -606,8 +606,10 @@ fn recorded_proposal_or_conflict<V: asupersync::fs::Vfs + Clone>(
     if !same {
         return Ok(Err(conflict()));
     }
-    // An exact retry returns the original outcome at its recorded prefix.
-    // Later transitions govern new requests; they cannot change this outcome.
+    // An exact retry acknowledges the immutable transition at its recorded
+    // prefix, including after a later transition changed the period again.
+    // Its from/to describe that recorded publication; later transitions govern
+    // new requests and replay never stages another period state change.
     let (minted, blocked) = if let Some(effects) = reviewed_opening {
         (effects.minted.clone(), effects.blocked.clone())
     } else if t == PeriodTransition::Open {
