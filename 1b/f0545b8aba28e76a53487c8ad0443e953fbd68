@@ -1,0 +1,14 @@
+tier0 v1
+verdict=pass
+commit=1bf0545b8aba28e76a53487c8ad0443e953fbd68
+tree=42faef08aa82ecba2501ec19ea486b630c5fa0db
+lane=remote
+host=mac-studio:Darwin-arm64
+worker=vmi1227854
+toolchain=rustc 1.100.0-nightly (908501772 2026-08-30)
+fmt_status=PASS
+fmt_seconds=7
+check_status=PASS
+check_seconds=2341
+log_dir=/var/folders/vt/n2xyn_s51b97_j3yh2qbqcnc0000gn/T//fa-tier0.WoWoXr
+recorded_utc=2026-12-08T17:18:34Z
