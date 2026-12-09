@@ -146,7 +146,8 @@ pub use close_rehearsal::{
     MAX_CLOSE_RUN_REHEARSAL_CERTIFICATE_BYTES,
 };
 pub use close_run::{
-    CloseRunExecution, CloseRunStop, CloseRunTransition, ReviewedCloseAction, ReviewedCloseTask,
+    CloseRunExecution, CloseRunStop, CloseRunTransition, CompletedCloseStatement,
+    CompletedCloseStatements, ReviewedCloseAction, ReviewedCloseTask,
 };
 pub use rehearsal_status::RehearsalCertificateStatus;
 

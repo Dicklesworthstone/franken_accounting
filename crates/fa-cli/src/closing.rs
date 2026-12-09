@@ -61,6 +61,7 @@ const FLAGS: &[&str] = &[
     "--plan",
     "--reason",
     "--rehearsal",
+    "--package-audience",
     "--statement",
     "--comparative",
     "--schedule-entry",

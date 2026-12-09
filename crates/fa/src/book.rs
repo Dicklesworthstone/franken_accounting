@@ -2519,6 +2519,19 @@ impl Book {
         )))
     }
 
+    pub(crate) fn replay_statement_issuance_checkpoint(
+        &mut self,
+        period: &str,
+        ordinal: u32,
+        known_at: Option<CommitSeq>,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<crate::CompletedCloseStatement> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.replay_statement_issuance_checkpoint(&purposes, period, ordinal, known_at, capability)
+        ))
+    }
+
     pub(crate) fn statement_issuance_basis_at(
         &mut self,
         period: &str,

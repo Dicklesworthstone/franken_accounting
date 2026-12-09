@@ -2498,6 +2498,20 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         known_at: Option<CommitSeq>,
         capability: &fa_journal::Capability,
     ) -> Outcome<fa_journal::close_run::StatementIssuanceCheckpoint> {
+        Ok(self
+            .replay_statement_issuance_checkpoint(cx, period, ordinal, known_at, capability)
+            .await?
+            .map(|member| member.checkpoint))
+    }
+
+    pub(crate) async fn replay_statement_issuance_checkpoint(
+        &mut self,
+        cx: &PurposeContexts,
+        period: &str,
+        ordinal: u32,
+        known_at: Option<CommitSeq>,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<crate::CompletedCloseStatement> {
         if let Err(refusal) = self
             .prepare_close_history_at(cx, capability, false, known_at)
             .await?
@@ -2554,10 +2568,15 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 "the retained statement differs from its native issuance",
             )));
         }
-        if let Err(refusal) = self.replay_report(cx, source)? {
-            return Ok(Err(refusal));
-        }
-        Ok(Ok(checkpoint))
+        Ok(self
+            .replay_report(cx, source)?
+            .map(|report| crate::CompletedCloseStatement {
+                checkpoint,
+                selection: source.selection.clone(),
+                report,
+                time_selection: source.time_selection.clone(),
+                output_digest: source.output_digest,
+            }))
     }
 
     pub(crate) async fn statement_issuance_basis_at(

@@ -184,14 +184,14 @@ fn statement_package_pins_both_issuances_for_one_audience_before_period_close() 
         code::NOT_ISSUED_TO
     );
     assert_eq!(f.book.head().unwrap(), before);
-    issue_for(
+    let (_, balance_certificate, _) = issue_for(
         &mut f,
         "balance-sheet",
         IssuedTo::Auditor,
         Vec::new(),
         b"auditor-bs",
     );
-    issue_for(
+    let (_, income_certificate, _) = issue_for(
         &mut f,
         "income-statement",
         IssuedTo::Auditor,
@@ -253,6 +253,15 @@ fn statement_package_pins_both_issuances_for_one_audience_before_period_close() 
         .unwrap()
         .unwrap();
     assert_eq!(progress.completed.len(), 2);
+    let auditor = cap(ADMIN, &["read"]);
+    assert_eq!(
+        f.book
+            .completed_close_statements("package", IssuedTo::Auditor, None, &auditor)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        code::PLAN_INVALIDATED,
+    );
     assert!(
         matches!(progress.stop, Some(CloseRunStop::TransitionRequired { task, .. }) if task == "finish")
     );
@@ -305,6 +314,99 @@ fn statement_package_pins_both_issuances_for_one_audience_before_period_close() 
         .find(|p| p.code == PERIOD)
         .unwrap();
     assert_eq!(period.state, fa_time::PeriodState::Closed);
+    let package = f
+        .book
+        .completed_close_statements("package", IssuedTo::Auditor, None, &auditor)
+        .unwrap()
+        .unwrap();
+    assert_eq!(package.run.reviews.len(), 2);
+    assert_eq!(
+        package.run.reviews[0].certificate,
+        *review.certificate.digest()
+    );
+    assert_eq!(
+        package.run.reviews[1].certificate,
+        *remaining.certificate.digest()
+    );
+    assert_eq!(
+        package.completed_at,
+        finished.completed[0].receipt.recorded_at
+    );
+    let ordinals: Vec<_> = package
+        .statements
+        .iter()
+        .zip([balance_certificate, income_certificate])
+        .map(|(member, original)| {
+            let checkpoint = &member.checkpoint;
+            assert_eq!(checkpoint.known_at(), package.completed_at);
+            assert_eq!(member.report.canonical_bytes().unwrap(), original.output);
+            assert_eq!(member.output_digest, original.output_digest);
+            let record = checkpoint.issuance();
+            assert_eq!(record.issuance.certificate, original.digest);
+            let task = package
+                .run
+                .tasks
+                .iter()
+                .find(|task| task.id == record.issuance.definition_name)
+                .unwrap();
+            assert_eq!(
+                task.completion.as_ref().unwrap().effect,
+                record.control_entry
+            );
+            record.issuance.ordinal
+        })
+        .collect();
+    assert_eq!(ordinals, [3, 4]);
+    let immutable = package.digest;
+    for (audience, expected) in [(IssuedTo::Board, immutable), (IssuedTo::Auditor, [0; 32])] {
+        assert_eq!(
+            f.book
+                .completed_close_statements("package", audience, Some(&expected), &auditor)
+                .unwrap()
+                .unwrap_err()
+                .code,
+            code::PLAN_INVALIDATED,
+        );
+    }
+    assert_eq!(f.book.head().unwrap(), package.completed_at);
+
+    // A genuine later monetary contribution invalidates a HEAD checkpoint;
+    // replaying the delivered package still selects its terminal prefix.
+    f.book
+        .transition_period(
+            "FY2026-P02",
+            PeriodTransition::Open,
+            ADMIN,
+            1,
+            b"open-next-month",
+            &cap(ADMIN, &["close"]),
+        )
+        .unwrap()
+        .unwrap();
+    let mut later = source_proposal(&mut f, b"later-february", "6000", "1000", 500);
+    later.effective_date = DateDay::from_ymd(2026, 2, 15).unwrap();
+    f.book
+        .post(PostRequest {
+            proposal: later,
+            approvals: Vec::new(),
+            capability: cap(ADMIN, &["read", "post"]),
+            plan_certificate: None,
+        })
+        .unwrap()
+        .unwrap();
+    assert!(
+        f.book
+            .verify_statement_issuance_checkpoint(PERIOD, 3, None, &auditor)
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(
+        f.book
+            .completed_close_statements("package", IssuedTo::Auditor, Some(&immutable), &auditor)
+            .unwrap()
+            .unwrap(),
+        package,
+    );
 }
 
 #[test]

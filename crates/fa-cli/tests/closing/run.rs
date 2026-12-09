@@ -318,6 +318,11 @@ fn close_statement_package_includes_approved_company_layouts_through_the_binary(
                 CONTROLLER,
             ],
         );
+        let exact = events
+            .iter()
+            .find(|event| text(event, "event") == "statement")
+            .unwrap();
+        get(exact, "lines").clone()
     };
     issue("balance-sheet");
     issue("income-statement");
@@ -340,7 +345,7 @@ fn close_statement_package_includes_approved_company_layouts_through_the_binary(
     assert!(refusal.render().contains("company-income"));
     assert_eq!(head(&f.book), before);
 
-    issue("company-income");
+    let original_company_lines = issue("company-income");
     let opened = ok(&f.book, &start);
     let original = get(&opened, "run").clone();
     assert_eq!(get(&original, "tasks").as_arr().unwrap().len(), 4);
@@ -385,6 +390,92 @@ fn close_statement_package_includes_approved_company_layouts_through_the_binary(
     let retried = ok(&f.book, &start);
     assert_eq!(get(get(&retried, "run"), "tasks"), get(&progress, "tasks"));
     assert_eq!(head(&f.book), before);
+    let package_args = [
+        "close",
+        "status",
+        "--run",
+        "company-package",
+        "--package-audience",
+        "auditor",
+    ];
+    assert_ne!(run(&f.book, &package_args).0, 0);
+    let plan = f.dir.join("package-close.plan").display().to_string();
+    ok(
+        &f.book,
+        &[
+            "close",
+            "step",
+            "--run",
+            "company-package",
+            "--task",
+            "finish",
+            "--key",
+            "company-package-close",
+            "--reason",
+            "AuditComplete",
+            "--dry-run",
+            "--plan-out",
+            &plan,
+            "--as",
+            CONTROLLER,
+        ],
+    );
+    let remaining = combined_certificate(&f, "company-package");
+    ok(
+        &f.book,
+        &[
+            "close",
+            "step",
+            "--run",
+            "company-package",
+            "--task",
+            "finish",
+            "--plan",
+            &plan,
+            "--rehearsal",
+            &remaining,
+            "--as",
+            CONTROLLER,
+            "--yes",
+        ],
+    );
+    let terminal = head(&f.book);
+    let events = close_events(&f, &package_args);
+    let amounts: Vec<_> = events
+        .iter()
+        .filter(|event| text(event, "event") == "statement")
+        .collect();
+    assert_eq!(amounts.len(), 3);
+    let company_report = amounts
+        .iter()
+        .find(|event| text(event, "name") == "company-income")
+        .unwrap();
+    assert_eq!(get(company_report, "lines"), &original_company_lines);
+    assert!(original_company_lines.render().contains("123.45"));
+    let package = events.last().unwrap();
+    assert_eq!(text(package, "event"), "completed_close_statements");
+    assert_eq!(integer(package, "completed_at"), terminal);
+    let coordinate = get(package, "coordinate");
+    assert_eq!(integer(coordinate, "known_at"), terminal);
+    assert_eq!(text(coordinate, "effective"), format!("period:{PERIOD}"));
+    for event in events.iter().take(events.len() - 1) {
+        let coordinate = get(event, "coordinate");
+        assert_eq!(integer(coordinate, "known_at"), integer(event, "known_at"));
+        assert_eq!(text(coordinate, "effective"), format!("period:{PERIOD}"));
+    }
+    let statements = get(&package, "statements").as_arr().unwrap();
+    assert_eq!(statements.len(), 3);
+    assert_eq!(text(&statements[1], "definition"), "company-income");
+    assert_eq!(integer(&statements[1], "ordinal"), 3);
+    let mut exact = package_args.to_vec();
+    exact.extend(["--digest", text(&package, "digest")]);
+    let replayed = close_events(&f, &exact);
+    assert_eq!(events, replayed);
+    assert!(!text(&statements[1], "output_bytes").is_empty());
+    let wrong = "00".repeat(32);
+    *exact.last_mut().unwrap() = &wrong;
+    assert_ne!(run(&f.book, &exact).0, 0);
+    assert_eq!(head(&f.book), terminal);
 }
 
 #[test]

@@ -771,13 +771,133 @@ pub(super) fn start(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 }
 
 pub(super) fn status(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    options(args, &["--run"], &[])?;
+    options(args, &["--run", "--package-audience", "--digest"], &[])?;
     let name = required(args, "--run")?;
+    let audience =
+        args.flag("--package-audience")
+            .map(|name| {
+                fa_journal::IssuedTo::parse(name).ok_or_else(|| usage(
+            "the package audience must be a registered statement issuance audience",
+            "fa close status --run december --package-audience auditor [--digest <hex>]",
+        ))
+            })
+            .transpose()?;
+    let expected = args
+        .flag("--digest")
+        .map(|value| parse_digest(value, "--digest"))
+        .transpose()?;
+    if expected.is_some() && audience.is_none() {
+        return Err(usage(
+            "--digest requires --package-audience",
+            "fa close status --run december --package-audience auditor --digest <hex>",
+        ));
+    }
     let principal = ctx.principal(args);
     let capability = ctx.capability(args, &["read"])?;
     let mut book = ctx.books.open_admitted(args, |book| {
         crate::rea::admit_read(book, principal, &capability)
     })?;
+    if let Some(audience) = audience {
+        let package =
+            book.completed_close_statements(name, audience, expected.as_ref(), &capability)??;
+        let members = package
+            .statements
+            .iter()
+            .map(|member| {
+                let checkpoint = &member.checkpoint;
+                let record = checkpoint.issuance();
+                let issuance = &record.issuance;
+                let output = member
+                    .report
+                    .canonical_bytes()
+                    .map_err(|e| Fail::Internal(e.to_string()))?;
+                Ok(obj(vec![
+                    ("output_format", s(member.selection.output_format())),
+                    ("output_digest", s(hex(&member.output_digest))),
+                    ("output_bytes", s(hex(&output))),
+                    ("ordinal", Json::Int(i128::from(issuance.ordinal))),
+                    ("issuance", s(format!("{:032x}", record.vid.0))),
+                    (
+                        "control_entry",
+                        s(format!("{:032x}", record.control_entry.0)),
+                    ),
+                    ("issued_at", Json::Int(i128::from(record.recorded_at.0))),
+                    ("definition", s(&issuance.definition_name)),
+                    (
+                        "version",
+                        Json::Int(i128::from(issuance.definition_version)),
+                    ),
+                    ("definition_digest", s(hex(&issuance.definition_digest))),
+                    ("certificate", s(hex(&issuance.certificate))),
+                    (
+                        "certified_at",
+                        Json::Int(i128::from(issuance.certified_at.0)),
+                    ),
+                    ("source_digest", s(hex(checkpoint.source_digest()))),
+                    (
+                        "transmittal_document",
+                        issuance
+                            .document
+                            .as_ref()
+                            .map_or(Json::Null, |oid| s(hex(&oid.0))),
+                    ),
+                ]))
+            })
+            .collect::<Result<Vec<_>, Fail>>()?;
+        for member in &package.statements {
+            ctx.out.at_prefix(&book, member.report.known_at());
+            ctx.out.time_selection(member.time_selection.as_ref());
+            let digest = hex(&member.checkpoint.issuance().issuance.certificate);
+            match &member.report {
+                fa::ReportOutput::Statement(report) => {
+                    crate::cli::render_statement(&ctx.out, &book, report, Some(&digest))?
+                }
+                fa::ReportOutput::FunctionalStatement(report) => {
+                    crate::cli::render_functional_statement(&ctx.out, &book, report, Some(&digest))?
+                }
+                fa::ReportOutput::CustomStatement(report) => {
+                    let periods = report
+                        .statement
+                        .columns
+                        .iter()
+                        .flat_map(|column| column.periods.iter().cloned())
+                        .collect::<Vec<_>>();
+                    ctx.out.effective(crate::cli::periods_selector(&periods));
+                    crate::custom_statement::render(&ctx.out, &book, report, Some(&digest))?
+                }
+                _ => {
+                    return Err(Fail::Internal(
+                        "verified statement package contains a different report family".into(),
+                    ));
+                }
+            }
+        }
+        ctx.out.at_prefix(&book, package.completed_at);
+        ctx.out.time_selection(None);
+        ctx.out
+            .effective(format!("period:{}", package.run.body.period));
+        ctx.out.event(
+            "completed_close_statements",
+            vec![
+                ("run", view_json(&package.run)),
+                ("audience", s(audience.name())),
+                (
+                    "completed_at",
+                    Json::Int(i128::from(package.completed_at.0)),
+                ),
+                ("digest", s(hex(&package.digest))),
+                ("statements", Json::Arr(members)),
+            ],
+            &format!(
+                "{} issued statements for {} through sequence {}. Package {}",
+                package.statements.len(),
+                audience.name(),
+                package.completed_at.0,
+                hex(&package.digest)
+            ),
+        );
+        return Ok(());
+    }
     let view = book
         .close_run_status(name, &capability)??
         .ok_or_else(|| usage(format!("close run {name} does not exist"), EXAMPLE))?;

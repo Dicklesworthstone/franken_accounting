@@ -5,6 +5,10 @@
 //! The review is evidence of the selected effects; execution still requires
 //! current authority, original planner authority and the native posting laws.
 
+mod statement_package;
+
+pub use statement_package::{CompletedCloseStatement, CompletedCloseStatements};
+
 use fa_journal::close_run::{CloseRunView, CloseTaskRecorded, CloseTaskReview};
 use fa_journal::{Refusal, TransitionPlan};
 use fa_model::{ApprovalRef, CloseTaskBodyAction};
