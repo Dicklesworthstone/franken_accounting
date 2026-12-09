@@ -25,7 +25,8 @@ import blmis_analytics as analytics
 import blmis_magnify as magnify
 import blmis_square_one as square_one
 import public_ledger as ledger
-from public_ledger_portable_proof import ENTRY_LEAF, Reader, authenticated_ads_prefix, document_commit
+import public_ledger_portable_proof as portable
+from public_ledger_portable_proof import ENTRY_LEAF, Reader, document_commit
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -313,45 +314,57 @@ def verify_recipient_rows(rows: list[dict], exported: list[dict], *, absent_prov
             "displayed_text_legs_compared": len(exported), "observed_party_values_by_source_account": parties}
 
 
-def verify_original_pdf_citations(bundle: bytes, report: dict, postings: set[int], commitment: bytes) -> dict:
-    """Join the verified document checks to the exact Original posting leaves."""
-    checks = report["checks"]
-    manifest, _, prefix = authenticated_ads_prefix(bundle, report)
+def verify_original_pdf_citations(audit: portable.AuditPrefix, source_keys: dict[int, str], commitment: bytes) -> dict:
+    """Tie every selected exhibit row and its primary PDF to the same signed Original proposal."""
     leaves = {}
-    for leaf_index in range(manifest["leaf_count"]):
-        leaf = Reader(prefix.blob())
+    for index in range(audit.manifest["leaf_count"]):
+        leaf = Reader(audit.prefix.blob())
         kind = leaf.number(1)
-        leaf.take(32)  # Book and branch.
+        leaf.take(32)  # Book and branch, authenticated by the native verifier.
         sequence = leaf.number(8)
-        leaf.take(36)  # Within-commit ordinal and record digest.
-        entry_class = leaf.number(2)
-        if sequence in postings and kind == ENTRY_LEAF and entry_class == ORIGINAL_ENTRY_CLASS:
-            ledger.require(sequence not in leaves, f"ADS recording {sequence} has multiple Original entries")
-            leaves[sequence] = leaf_index
-    prefix.finish()
-    ledger.require(bool(leaves) and leaves.keys() == postings,
-                   "ADS postings do not each identify one Original leaf in the verified prefix")
+        leaf.take(4)
+        digest, entry_class = leaf.take(32), leaf.number(2)
+        if kind == ENTRY_LEAF and sequence in source_keys and entry_class == ORIGINAL_ENTRY_CLASS:
+            leaves[index] = (sequence, digest)
+    audit.prefix.finish()
+    ledger.require(len(leaves) == len(source_keys) and {seq for seq, _ in leaves.values()} == set(source_keys),
+                   "exhibit postings do not each identify one authenticated Original leaf")
+    citing = set()
+    for index, split, record in portable.bundle_records(audit.body):
+        if index not in leaves:
+            continue
+        seq, digest = leaves[index]
+        ledger.require(len(record) >= split + 64 and record[-32:] == digest,
+                       "exhibit proposal differs from the authenticated entry")
+        proposal = Reader(record[:split])
+        key, _, _, _ = portable.read_posting_fields(proposal, ORIGINAL_ENTRY_CLASS, source_memos=True)
+        ledger.require(key == source_keys[seq].encode(), f"signed journal entry at {seq} has another exhibit row key")
+        ledger.require(proposal.number(1) == 0, "exhibit posting lacks its original intent")
+        proposal.take(32 + 2 + 16)  # Intent OID, kind, and principal.
+        session = proposal.number(1)
+        ledger.require(session in (0, 1), "invalid exhibit posting session")
+        if session:
+            proposal.take(16)
+        for _ in range(proposal.number(4)):
+            proposal.take(32)  # Document OID.
+            document, role = proposal.take(32), proposal.number(1)
+            if document == commitment and role == portable.SOURCE_ROLE:
+                citing.add(index)
 
-    passed = {(check["check"], check["detail"]["subject"]) for check in checks
+    checks = {(check["check"], check["detail"]["subject"]) for check in audit.native["checks"]
               if check["result"] == "pass" and check["check"] in ("closure", "public_commitment")}
     pdf_commit = commitment.hex()
-    missing = [sequence for sequence, leaf in leaves.items()
-               if ("closure", f"leaf {leaf}") not in passed or not any(
-                   ("public_commitment", f"document {pdf_commit} of leaf {leaf} ({state})") in passed
-                   for state in ("included", "not included"))]
-    if missing:
-        cited = len(postings) - len(missing)
-        raise ledger.ReplayError(f"the original PDF is cited by {cited} of {len(postings)} authenticated entries"
-                                 f" (first missing citation at recorded sequence {min(missing)})")
-    return {"document_commit": pdf_commit, "entries_citing_original_pdf": len(postings)}
+    for index, (sequence, _) in leaves.items():
+        ledger.require(index in citing and ("closure", f"leaf {index}") in checks and any(
+            ("public_commitment", f"document {pdf_commit} of leaf {index} ({state})") in checks
+            for state in ("included", "not included")),
+            f"the signed Original at {sequence} does not cite the original PDF as Source")
+    return {"document_commit": pdf_commit, "role": "Source", "entries_citing_original_pdf": len(citing)}
 
 
 def verify_recipient_ads(verifier: Path, package: Path, pdf: Path, *,
                          account: str, public_key: str, checkpoint: str) -> dict:
     """Authenticate a complete received extract, then compare it to the pinned PDF."""
-    for value, name in ((public_key, "trusted public key"), (checkpoint, "expected checkpoint OID")):
-        ledger.require(re.fullmatch(r"[0-9a-fA-F]{64}", value) is not None, f"invalid {name}: expected 64 hex digits")
-    checkpoint = checkpoint.lower()
     if account == square_one.ACCOUNT:
         rows = square_one.read_pdf_rows(pdf)
         source_id, pdf_hash = square_one.SOURCE_ID, square_one.SOURCE_SHA256
@@ -365,49 +378,35 @@ def verify_recipient_ads(verifier: Path, package: Path, pdf: Path, *,
     original = ledger.RuntimeFile.capture(pdf)
     ledger.require(original.digest == pdf_hash, "original PDF changed during source extraction")
     cutoff = max(row["date"] for row in rows)
-    day = (date.fromisoformat(cutoff) - date(1970, 1, 1)).days
     binary = ledger.RuntimeFile.capture(verifier)
     package = package.resolve(strict=True)
+    ledger.require(all((package / name).is_file() and not (package / name).is_symlink()
+                       for name in portable.ADS_PUBLIC_FILES), "ADS package requires regular proof and export files")
+    audit = portable.verified_audit_prefix(package, binary, "ads", public_key.lower(), checkpoint.lower(), cutoff)
+    monetary = [row for row in rows if row["principal_movement_cents"]]
+    audit.require_population(2 * len(monetary), len(monetary), "ads")
     gl = package / "GL_Detail.txt"
-    certificate = package / "ADS_Coordinate_Certificate.toml"
-    bundle = package / "ADS_Proof.fab"
-    ledger.require(all(path.is_file() and not path.is_symlink() for path in (gl, certificate, bundle)),
-                   "ADS package requires regular GL, coordinate certificate and proof bundle files")
-    gl_pin, certificate_pin, bundle_pin = (ledger.RuntimeFile.capture(path) for path in (gl, certificate, bundle))
-    bundle_bytes = bundle_pin.path.read_bytes()
-    ledger.require(source.digest(bundle_bytes) == bundle_pin.digest, "ADS proof bundle changed during admission")
-    result = subprocess.run([str(binary.path), "ads", str(package), "--key", public_key.lower(),
-                             "--through", str(day), "--expect-checkpoint", checkpoint, "--json"],
-                            stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=600, check=False)
-    try:
-        report = json.loads(result.stdout)
-    except ValueError as error:
-        raise ledger.ReplayError(f"native ADS verifier returned no valid JSON (exit {result.returncode})") from error
-    ledger.require(isinstance(report, dict), "native ADS verification returned an invalid report")
-    if result.returncode != 0:
-        reasons = [check["reason"] for check in report.get("checks", [])
-                   if check.get("result") == "fail" and check.get("reason")]
-        detail = reasons[0] if reasons else (report.get("error") or result.stderr.strip())
-        raise ledger.ReplayError(f"native ADS verification exited {result.returncode}: {detail}")
     exported = list(ledger.exported_rows(gl, "ads"))
-    extract = ledger.require_ads_dimension_proof(report, len(exported))
-    known_at = extract.get("known_at_seq")
-    ledger.require(type(known_at) is int and known_at > 0, "ADS verifier did not prove a recorded sequence")
-    selection = {"account_scope": None, "effective_through": cutoff, "checkpoint_oid": checkpoint,
-                 "through_seq": known_at}
-    ledger.require_ads_recipient_proof(report, len(exported), selection=selection)
-    comparison = verify_recipient_rows(rows, exported, absent_provenance=export_absent_provenance(gl, "ads"),
-                                       source_id=source_id)
+    absent = export_absent_provenance(gl, "ads")
+    book = bytes.fromhex(audit.manifest["book_id"])
+    parties = {code: portable.source_vid(b"fa:vid:dimension-value:v1", book, b"party",
+                                         f"BLMIS-{code}".encode())[::-1].hex() for code in {r["account"] for r in monetary}}
+    comparison = verify_recipient_rows(rows, exported, absent_provenance=absent, source_id=source_id)
+    ledger.require(comparison["observed_party_values_by_source_account"] == parties,
+                   "signed party dimensions do not identify the selected exhibit accounts in this book")
+    sequences = sorted({int(leg["recorded_seq"]) for leg in exported})
+    keys = {seq: row["row_id"] for seq, row in zip(sequences, monetary, strict=True)}
+    citations = verify_original_pdf_citations(audit, keys, document_commit(binary, original.path, kind=OTHER_DOCUMENT_KIND))
     if account in (square_one.ACCOUNT, "magnify"):
         comparison["starred_withholding_observations"] = sum(row["star"] for row in rows)
-    citations = verify_original_pdf_citations(bundle_bytes, report, {int(leg["recorded_seq"]) for leg in exported},
-                                             document_commit(binary, original.path, kind=OTHER_DOCUMENT_KIND))
-    for pin in (binary, original, gl_pin, certificate_pin, bundle_pin):
+    for pin in (binary, original):
         pin.check()
+    portable.proof_file_snapshot(package, names=portable.ADS_PUBLIC_FILES, expected=audit.submitted)
     return {"status": "PASS", "source_id": source_id, "source_account_selection": account,
-            "source_pdf_sha256": pdf_hash, "ads_gl_sha256": gl_pin.digest, "ads_bundle_sha256": bundle_pin.digest,
-            "verifier_sha256": binary.digest, "native_verifier_checks": len(report["checks"]),
-            "recipient_selection": selection, "original_pdf_citations": citations, **comparison}
+            "source_pdf_sha256": pdf_hash, "ads_gl_sha256": audit.submitted[gl.name]["sha256"],
+            "ads_bundle_sha256": audit.submitted["ADS_Proof.fab"]["sha256"], "proof_files": audit.submitted,
+            "verifier_sha256": binary.digest, "native_verifier_checks": len(audit.native["checks"]),
+            "recipient_selection": audit.selection, "original_pdf_citations": citations, **comparison}
 
 
 def check_ledger(data: dict, rows: list[dict], posted: dict[str, dict], *, empty: bool = False,

@@ -161,7 +161,7 @@ those skips are not evidence that extraction or native replay passed.
 
 Obtain the checkpoint public key and exact signed checkpoint OID through your
 trusted channel. The original PDF, the complete ADS directory and `fa-verify`
-are sufficient inputs alongside Python and `pdftotext`. The comparison opens
+are sufficient inputs alongside Python, `pdftotext` and `b3sum`. The comparison opens
 no book and makes no network requests.
 
 ```bash
@@ -179,12 +179,12 @@ compares each monetary entry, in recorded order, to the source projection.
 One B-2 observation and seven six-account observations have zero principal
 movement and produce no journal entry.
 
-The native verifier authenticates the money, dates, accounts and dimension
-identities. The source comparison checks that each principal account has a
-consistent, distinct party value in the selected book. It checks descriptions,
-page-and-line references and empty migration provenance as displayed text.
-The recipient also computes the original PDF's native document commitment and
-checks that every matched entry cites it in the authenticated journal. A missing
+The native verifier authenticates the journal IDs and checks the USD denomination
+and scale on every leg. The recipient derives each party identity from the
+signed book ID and the exhibit account code, matches each signed posting key
+to the exhibit row ID, and compares descriptions, page-and-line references
+and migration provenance. It computes the native commitment of the supplied
+PDF and checks that each matched Original entry cites it under the Source role. A missing
 citation reports the first affected recorded sequence. Exit 0 with `PASS`
 requires the native proof, the complete source comparison and the PDF citations.
 

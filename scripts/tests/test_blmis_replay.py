@@ -399,39 +399,40 @@ class BlmisReplayTests(unittest.TestCase):
         with self.assertRaisesRegex(replay.ledger.ReplayError, "source monetary fields"):
             replay.verify_recipient_rows(source_order, legs, absent_provenance=r"\N")
 
-    def test_recipient_citations_must_cover_the_exact_selected_postings(self):
-        # Exercise the reader after native verification using a framing input.
-        # The signed-bundle check is exercised separately with the native CLI.
+    def test_signed_exhibit_key_and_pdf_role_belong_to_the_same_original(self):
         def blob(data):
             return pack("<I", len(data)) + data
 
-        book, branch, checkpoint = b"b" * 16, b"\0" * 16, b"c" * 32
-        commit = b"d" * 32
-        envelopes = b"".join(blob(pack("<B32sQI32sH", 1, book + branch, seq, 0, b"e" * 32, cls))
-                             for seq, cls in ((10, 2), (12, 1), (13, 1), (14, 1)))
-        coordinate = book + branch + pack("<QQ", 15, 4)
-        prefix = blob(b"fa:acc-prefix-proof:v1") + coordinate + b"r" * 32 + pack("<I", 4) + envelopes
-        bundle = (blob(b"fa:bundle:v1") + pack("<HH", 1, 0) + coordinate + checkpoint
-                  + pack("<BBQQ", 1, 1, 0, 4) + blob(b"checkpoint framing") + blob(prefix))
+        pdf = b"d" * 32
+        empty_sealed = bytes(32 + 1 + 24) + blob(b"")
+        leg = bytes(1 + 16 + 4) + (1).to_bytes(16, "little") + bytes(1 + 4) + b"\x01" + empty_sealed + bytes(4)
+        posting = (pack("<HH", 1, 0) + bytes(32) + pack("<HiB", 1, 0, 0) + empty_sealed
+                   + bytes(1) + pack("<I", 2) + leg * 2 + bytes(1) + pack("<II", 1, 0) + bytes(32 + 1))
+        keys = {12: "exhibit-a", 13: "exhibit-b"}
 
-        def commitment_at(leaf):
-            return {"check": "public_commitment", "result": "pass",
-                    "detail": {"subject": f"document {commit.hex()} of leaf {leaf} (not included)"}}
+        def citation_test(second_key="exhibit-b", second_role=1, missing_public=False):
+            prefix, records, checks = b"", b"", []
+            for index, (seq, key, role) in enumerate(((12, "exhibit-a", 1), (13, second_key, second_role))):
+                digest = bytes([seq]) * 32
+                prefix += blob(pack("<B32sQI32sH", 1, bytes(32), seq, 0, digest, 1))
+                proposal = (posting + blob(key.encode()) + bytes(1 + 32 + 2 + 16 + 1)
+                            + pack("<I", 1) + bytes(32) + pdf + bytes([role]))
+                records += pack("<QI", index, len(proposal)) + blob(proposal + bytes(32) + digest) + pack("<I", 0)
+                checks.append({"check": "closure", "result": "pass", "detail": {"subject": f"leaf {index}"}})
+                if not (missing_public and index == 1):
+                    checks.append({"check": "public_commitment", "result": "pass",
+                                   "detail": {"subject": f"document {pdf.hex()} of leaf {index} (not included)"}})
+            audit = replay.portable.AuditPrefix({}, {"checks": checks}, {"leaf_count": 2},
+                                                replay.Reader(prefix), replay.Reader(pack("<I", 2) + records), {})
+            return replay.verify_original_pdf_citations(audit, keys, pdf)
 
-        report = {"checks": [
-            {"check": "bundle", "result": "pass", "detail": {
-                "scope": "prefix", "completeness": "seq_range_complete", "format": "1.0",
-                "book_id": book.hex(), "branch_id": branch.hex(), "checkpoint_oid": checkpoint.hex(),
-                "through_seq": 15, "leaf_count": 4}},
-            {"check": "closure", "result": "pass", "detail": {"subject": "leaf 1"}},
-            {"check": "closure", "result": "pass", "detail": {"subject": "leaf 2"}},
-            commitment_at(1), commitment_at(3),
-        ]}
-        with self.assertRaisesRegex(replay.ledger.ReplayError, "cited by 1 of 2"):
-            replay.verify_original_pdf_citations(bundle, report, {12, 13}, commit)
-        report["checks"].append(commitment_at(2))
-        self.assertEqual(replay.verify_original_pdf_citations(bundle, report, {12, 13}, commit),
-                         {"document_commit": commit.hex(), "entries_citing_original_pdf": 2})
+        self.assertEqual(citation_test(), {"document_commit": pdf.hex(), "role": "Source",
+                                           "entries_citing_original_pdf": 2})
+        for kwargs, error in (({"second_key": "exhibit-a"}, "another exhibit row key"),
+                              ({"second_role": 2}, "does not cite the original PDF as Source"),
+                              ({"missing_public": True}, "does not cite the original PDF as Source")):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(replay.ledger.ReplayError, error):
+                citation_test(**kwargs)
 
     def test_export_comparator_refuses_changed_party_tags_with_all_money_unchanged(self):
         for format_name in ("csv-gl", "ads"):

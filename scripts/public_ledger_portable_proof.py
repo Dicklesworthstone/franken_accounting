@@ -258,21 +258,27 @@ def authenticated_ads_prefix(bundle: bytes, report: dict) -> tuple[dict, Reader,
     return manifest, body, prefix
 
 
+def bundle_records(body: Reader) -> Iterable[tuple[int, int, bytes]]:
+    """Read the entries and skip their document closures after native authentication."""
+    for _ in range(body.number(4)):
+        index, proposal_len, payload = body.number(8), body.number(4), body.blob()
+        for _ in range(body.number(4)):
+            body.take(73)  # Document commitment, kind, length and chunk root.
+            inline = body.number(1)
+            require(inline in (0, 1), "invalid bundle inline-document option")
+            if inline:
+                body.blob()
+        yield index, proposal_len, payload
+
+
 def ads_migration_witnesses(body: Reader, prefix: bytes, leaves: int) -> tuple[list[tuple[int, bytes]], list[bytes]]:
     """Read source witnesses from the native-verified V4 balance proofs.
 
     Each proof carries the complete record prefix and the manifests for its
     selected runs. Across the account cells the same witness can recur.
     """
-    for _ in range(body.number(4)):
-        body.take(12)  # Leaf index and proposal length.
-        body.blob()  # Verified bundle record.
-        for _ in range(body.number(4)):
-            body.take(73)  # Document commitment, kind, length and chunk root.
-            inline = body.number(1)
-            require(inline in (0, 1), "invalid ADS inline-document option")
-            if inline:
-                body.blob()
+    for _ in bundle_records(body):
+        pass
 
     expected = Reader(prefix)
     expected.blob()
@@ -530,18 +536,26 @@ def skip_sealed_text(proposal: Reader) -> None:
     proposal.blob()
 
 
-def read_source_posting(proposal: Reader, source_system: str, *, source_memos: bool) -> tuple:
-    """Project a native-verified FullDetail entry's public posting fields."""
+def read_posting_fields(proposal: Reader, entry_class: int, *, source_memos: bool) -> tuple:
+    """Read the common fields of a native-verified, single-currency source posting."""
     require(proposal.number(2) == 1, "unsupported source posting schema")
     proposal.number(2)  # Additive schema minor.
     proposal.take(32)  # Book and branch, verified by fa-verify.
-    require(proposal.number(2) == MIGRATION_CLASS, "source posting has the wrong entry class")
+    require(proposal.number(2) == entry_class, "source posting has the wrong entry class")
     day = proposal.number(4, signed=True)
-    require(proposal.number(1) == 1 and proposal.number(4, signed=True) == day,
-            "migration document date differs from its modeled effective date")
+    document_date = proposal.number(1)
+    require(document_date in (0, 1) and (entry_class != MIGRATION_CLASS or document_date == 1),
+            "source posting has an unexpected document date")
+    if document_date:
+        require(proposal.number(4, signed=True) == day, "source document date differs from its modeled effective date")
     skip_sealed_text(proposal)  # Description.
-    require(proposal.number(1) == 1 and proposal.blob() == b"fiscal", "unexpected source fiscal calendar")
-    period = proposal.blob().decode("ascii")
+    has_period = proposal.number(1)
+    require(has_period in (0, 1) and (entry_class != MIGRATION_CLASS or has_period == 1),
+            "unexpected source fiscal calendar")
+    period = None
+    if has_period:
+        require(proposal.blob() == b"fiscal", "unexpected source fiscal calendar")
+        period = proposal.blob().decode("ascii")
     count = proposal.number(4)
     require(0 < count <= (len(proposal.value) - proposal.pos) // 47, "impossible source posting leg count")
     legs = []
@@ -564,11 +578,16 @@ def read_source_posting(proposal: Reader, source_system: str, *, source_memos: b
             "source posting must be monetary activity in the single USD unit")
     proposal.take(32)  # USD debit and credit totals, verified by fa-verify.
     require(proposal.number(1) == 0, "source posting has undeclared base totals")
-    key = proposal.blob()
+    return proposal.blob(), day, period, legs
+
+
+def read_source_posting(proposal: Reader, source_system: str, *, source_memos: bool) -> tuple:
+    """Project a native-verified FullDetail entry's public posting fields."""
+    fields = read_posting_fields(proposal, MIGRATION_CLASS, source_memos=source_memos)
     require(proposal.number(1) == 2, "source posting lacks its migration origin")
     proposal.take(16)  # Run identity, verified against the source manifest.
     require(proposal.blob() == source_system.encode("utf-8"), "posting refers to another source system")
-    return key, day, period, legs
+    return fields
 
 
 def reconcile_house_postings(proposals: list[SourcePosting], account_codes: dict[str, str],
@@ -1052,10 +1071,12 @@ class AuditPrefix:
     submitted: dict
     native: dict
     manifest: dict
-    prefix: bytes
-    records: list[tuple[int, bytes]]
-    witnesses: list[bytes]
+    prefix: Reader
+    body: Reader
     selection: dict
+
+    def migration_witnesses(self) -> tuple[list[tuple[int, bytes]], list[bytes]]:
+        return ads_migration_witnesses(self.body, self.prefix.value, self.manifest["leaf_count"])
 
     def require_population(self, rows: int, entries: int, command: str, *, require_dimensions: bool = True) -> dict:
         return require_usd_audit_postings(self.native, rows, entries, selection=self.selection, command=command,
@@ -1078,10 +1099,9 @@ def verified_audit_prefix(directory: Path, verifier: RuntimeFile, command: str, 
     manifest, body, prefix = authenticated_ads_prefix(bundle, native)
     require(manifest["branch_id"] == "0" * 32 and manifest["checkpoint_oid"] == checkpoint_oid,
             "audit extract must cover the selected trunk checkpoint")
-    records, witnesses = ads_migration_witnesses(body, prefix.value, manifest["leaf_count"])
     selection = {"account_scope": None, "effective_through": cutoff, "checkpoint_oid": checkpoint_oid,
                  "through_seq": manifest["through_seq"]}
-    return AuditPrefix(submitted, native, manifest, prefix.value, records, witnesses, selection)
+    return AuditPrefix(submitted, native, manifest, prefix, body, selection)
 
 
 def verify_omes_audit(argv: list[str], command: str) -> int:
@@ -1110,7 +1130,7 @@ def verify_omes_audit(argv: list[str], command: str) -> int:
         book = bytes.fromhex(audit.manifest["book_id"])
         commitment = csv_bytes_commit(verifier, artifacts["original-agency.csv"])
         citations, observed, _, postings = original_source_citations(
-            audit.prefix, audit.records, audit.witnesses, book, selection["through_seq"], {"original CSV": commitment},
+            audit.prefix.value, *audit.migration_witnesses(), book, selection["through_seq"], {"original CSV": commitment},
         )
         imports = normalized_imports(verifier, prepared["runs"], artifacts, observed)
         require(imports is not None, "native migration source witnesses differ from the selected CSV normalization or census")
@@ -1315,7 +1335,7 @@ def verify_house_audit(argv: list[str], command: str) -> int:
         normalized = prepared["legacy.csv"]
         commitment = csv_bytes_commit(verifier, normalized)
         citations, _, _, postings = original_source_citations(
-            audit.prefix, audit.records, audit.witnesses, book, audit.selection["through_seq"], documents,
+            audit.prefix.value, *audit.migration_witnesses(), book, audit.selection["through_seq"], documents,
             normalized_source=(commitment, expected["leg_count"], expected["entry_count"]),
         )
         account_codes = {source_vid(b"fa:vid:account:v1", book, row["code"].encode()).hex(): row["code"]
