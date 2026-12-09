@@ -40,6 +40,64 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         expected_review_digest: [u8; 32],
         capability: &Capability,
     ) -> Outcome<Approved> {
+        let digest = match self
+            .checked_settlement_approval(cx, review, expected_review_digest, capability)
+            .await?
+        {
+            Ok(digest) => digest,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        self.approve(cx, capability.clone(), digest).await
+    }
+
+    /// Prepare the registered reviewer's public signing transcript only after
+    /// reconstructing the current settlement observations from the journal.
+    pub async fn prepare_settlement_approval_signature(
+        &mut self,
+        cx: &PurposeContexts,
+        review: &SettlementReview,
+        expected_review_digest: [u8; 32],
+        capability: &Capability,
+    ) -> Outcome<crate::book::ApprovalSigningRequest> {
+        let digest = match self
+            .checked_settlement_approval(cx, review, expected_review_digest, capability)
+            .await?
+        {
+            Ok(digest) => digest,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        self.prepare_approval_signature(cx, capability, digest)
+    }
+
+    /// Recompute the payment allocation under the writer handle before
+    /// recording the detached signature. An intervening payment can invalidate
+    /// an already signed review even when its proposal digest has not changed.
+    pub async fn approve_settlement_detached(
+        &mut self,
+        cx: &PurposeContexts,
+        review: &SettlementReview,
+        expected_review_digest: [u8; 32],
+        capability: &Capability,
+        signature: fa_policy::PrincipalSignature,
+    ) -> Outcome<Approved> {
+        let digest = match self
+            .checked_settlement_approval(cx, review, expected_review_digest, capability)
+            .await?
+        {
+            Ok(digest) => digest,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        self.approve_detached(cx, capability.clone(), digest, signature)
+            .await
+    }
+
+    async fn checked_settlement_approval(
+        &mut self,
+        cx: &PurposeContexts,
+        review: &SettlementReview,
+        expected_review_digest: [u8; 32],
+        capability: &Capability,
+    ) -> Outcome<[u8; 32]> {
         let book = self.context();
         if let Err(denial) = fa_policy::admit_read(capability, capability.holder(), book.book_id) {
             return Ok(Err(fa_journal::policy::refusal(&denial)));
@@ -105,7 +163,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         // The exclusive mutable book handle is retained through recording.
         // No unguarded read from a second handle or capability escalation is
         // needed to re-evaluate the deterministic allocation for an approver.
-        let checked = query.with_restriction(|| -> Outcome<[u8; 32]> {
+        query.with_restriction(|| -> Outcome<[u8; 32]> {
             let at = self.db.frontier().map_err(KernelError::from)?;
             if let Err(denial) = fa_policy::current(capability, at) {
                 return Ok(Err(fa_journal::policy::refusal(&denial)));
@@ -193,14 +251,6 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 .proposal()
                 .proposal_digest()
                 .map_err(KernelError::from)?))
-        })?;
-        let proposal_digest = match checked {
-            Ok(digest) => digest,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        // record_approval rechecks current expiry and revocation inside its
-        // ordinary transaction and binds the current policy epoch. This clone
-        // retains exactly the supplied authority; no operation is added.
-        self.approve(cx, capability.clone(), proposal_digest).await
+        })
     }
 }

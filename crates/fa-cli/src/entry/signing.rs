@@ -194,31 +194,43 @@ pub(super) fn approve(
         ));
     }
     let (mut prepare, mut commit) = signing_arguments(parsed, "--prepare-signature");
-    let digest = match principal::signing_target(parsed, files, false)? {
-        principal::SigningTarget::Digest(digest) => digest,
-        principal::SigningTarget::Entry(review) => {
-            if review.proposal().book_id != expected_book {
-                return Err(usage(
-                    "the reviewed entry belongs to a different book than the issued approval token",
-                    APPROVAL_SIGNING_EXAMPLE,
-                ));
-            }
-            // Freeze one canonical copy for both requests. The server receives
-            // neither a client path nor a second read of a file or stream.
-            let bytes = review
-                .canonical_bytes()
-                .map_err(|error| invalid(error.to_string()))?;
-            let encoded = hex(&bytes);
-            prepare
-                .flags
-                .insert("--review".into(), vec![encoded.clone()]);
-            commit.flags.insert("--review".into(), vec![encoded]);
-            review
-                .proposal()
-                .proposal_digest()
-                .map_err(|error| invalid(error.to_string()))?
+    let target = principal::signing_target(parsed, files, false)?;
+    let reviewed = |proposal: &fa_model::EntryPayload, bytes: Vec<u8>| {
+        if proposal.book_id != expected_book {
+            return Err(usage(
+                "the reviewed proposal belongs to a different book than the issued approval token",
+                APPROVAL_SIGNING_EXAMPLE,
+            ));
         }
+        let digest = proposal
+            .proposal_digest()
+            .map_err(|error| invalid(error.to_string()))?;
+        Ok((digest, Some(bytes)))
     };
+    let (digest, frozen) = match target {
+        principal::SigningTarget::Digest(digest) => (digest, None),
+        principal::SigningTarget::Entry(review) => reviewed(
+            review.proposal(),
+            review
+                .canonical_bytes()
+                .map_err(|error| invalid(error.to_string()))?,
+        )?,
+        principal::SigningTarget::Settlement { review, .. } => reviewed(
+            review.proposal(),
+            review
+                .canonical_bytes()
+                .map_err(|error| invalid(error.to_string()))?,
+        )?,
+    };
+    // Freeze the complete review for both exchanges. In particular, a
+    // settlement submission must recheck its original open-item witnesses.
+    if let Some(bytes) = frozen {
+        let encoded = hex(&bytes);
+        prepare
+            .flags
+            .insert("--review".into(), vec![encoded.clone()]);
+        commit.flags.insert("--review".into(), vec![encoded]);
+    }
     let response = send(&prepare)?;
     if response.exit != 0 {
         // An admission refusal never reads a key or submits an approval.

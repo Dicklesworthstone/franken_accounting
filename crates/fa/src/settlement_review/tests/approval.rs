@@ -223,3 +223,136 @@ fn a_rule_derived_intent_cannot_enter_or_authorize_the_settlement_review_profile
         "unsupported review origins cannot record approvals"
     );
 }
+
+#[test]
+fn detached_settlement_rechecks_open_amounts_between_signing_and_recording() {
+    let mut h = Harness::new();
+    let invoice = h.invoice("signed-invoice", "2026-03-10", 1000);
+    let cx = h.cx();
+    let reviewer = approver();
+    let key = fa_notary::SigningKey::from_seed(&[81; 32]);
+    h.runtime
+        .block_on(h.book.register_principal_key(
+            &cx,
+            reviewer.clone(),
+            &key,
+            None,
+            day("2026-03-10"),
+            b"settlement-reviewer-key",
+            "Settlement review signing key",
+        ))
+        .unwrap()
+        .unwrap();
+    let review = h
+        .prepare("signed-payment", 60, &[invoice])
+        .export_review()
+        .unwrap();
+    let digest = review.digest().unwrap();
+    let at = h.head();
+    let request = h
+        .runtime
+        .block_on(
+            h.book
+                .prepare_settlement_approval_signature(&cx, &review, digest, &reviewer),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        request.approval.approved_proposal_digest,
+        review.proposal().proposal_digest().unwrap()
+    );
+    assert_eq!(request.public_key, key.public_key());
+    assert_eq!(h.head(), at);
+    let sign = |request: &crate::book::ApprovalSigningRequest| fa_policy::PrincipalSignature {
+        scheme: fa_policy::principal_key::SCHEME_ED25519,
+        generation: request.generation,
+        key_id: request.key_id,
+        bytes: key.sign(&fa_policy::principal_key::approval_message(
+            &request.approval.digest().unwrap(),
+        )),
+    };
+    let other = h.prepare("intervening-payment", 10, &[invoice]);
+    let plan = h
+        .runtime
+        .block_on(
+            h.book
+                .plan_prepared_settlement(&cx, other, Vec::new(), &cap()),
+        )
+        .unwrap()
+        .unwrap();
+    h.runtime
+        .block_on(h.book.commit_settlement_plan(&cx, plan, &cap()))
+        .unwrap()
+        .unwrap();
+    let at = h.head();
+    let refusal = h
+        .runtime
+        .block_on(h.book.approve_settlement_detached(
+            &cx,
+            &review,
+            digest,
+            &reviewer,
+            sign(&request),
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refusal.code, fa_journal::refusal::code::PLAN_INVALIDATED);
+    assert_eq!(h.head(), at);
+    assert_eq!(h.open(invoice), 990);
+
+    let fresh = h
+        .prepare("fresh-payment", 60, &[invoice])
+        .export_review()
+        .unwrap();
+    let digest = fresh.digest().unwrap();
+    let request = h
+        .runtime
+        .block_on(
+            h.book
+                .prepare_settlement_approval_signature(&cx, &fresh, digest, &reviewer),
+        )
+        .unwrap()
+        .unwrap();
+    let approved = h
+        .runtime
+        .block_on(h.book.approve_settlement_detached(
+            &cx,
+            &fresh,
+            digest,
+            &reviewer,
+            sign(&request),
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        approved.approval().approved_digest,
+        fresh.proposal().proposal_digest().unwrap()
+    );
+    let at = h.head();
+    let retry = h
+        .runtime
+        .block_on(h.book.approve_settlement_detached(
+            &cx,
+            &fresh,
+            digest,
+            &reviewer,
+            sign(&request),
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(approved.approval(), retry.approval());
+    assert_eq!(h.head(), at);
+    let plan = h
+        .runtime
+        .block_on(
+            h.book
+                .plan_settlement_review(&cx, &fresh, vec![approved.approval()], &cap()),
+        )
+        .unwrap()
+        .unwrap();
+    h.runtime
+        .block_on(h.book.commit_settlement_plan(&cx, plan, &cap()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(h.open(invoice), 930);
+}

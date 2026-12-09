@@ -10857,6 +10857,35 @@ impl Book {
         )))
     }
 
+    /// Prepare client signing for a saved single-payment settlement after
+    /// validating its current open-item basis. No approval is published.
+    pub fn prepare_settlement_approval_signature(
+        &mut self,
+        review: &crate::SettlementReview,
+        expected_review_digest: [u8; 32],
+        capability: &fa_policy::Capability,
+    ) -> Outcome<ApprovalSigningRequest> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.prepare_settlement_approval_signature(
+            &purposes, review, expected_review_digest, capability,
+        )))
+    }
+
+    /// Recheck the exact saved settlement, then verify and record the
+    /// reviewer's detached signature under current authority.
+    pub fn approve_settlement_detached(
+        &mut self,
+        review: &crate::SettlementReview,
+        expected_review_digest: [u8; 32],
+        capability: &fa_policy::Capability,
+        signature: fa_policy::PrincipalSignature,
+    ) -> Outcome<fa_journal::Approved> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.approve_settlement_detached(
+            &purposes, review, expected_review_digest, capability, signature,
+        )))
+    }
+
     /// Prepare a multi-leg open-item settlement group against the current HEAD snapshot.
     pub fn prepare_settlement_group(
         &mut self,

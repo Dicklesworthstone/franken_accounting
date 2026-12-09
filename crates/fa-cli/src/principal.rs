@@ -369,7 +369,7 @@ fn key_retire(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Public preparation and detached submission for one digest or reviewed entry.
+/// Public preparation and detached submission for a proposal or saved review.
 /// The kernel reconstructs the approval under current authority at publication;
 /// no client-supplied body, epoch or identity is taken as authoritative.
 pub(crate) fn detached_approval(ctx: &mut Ctx<'_>, args: &Args) -> Result<bool, Fail> {
@@ -395,27 +395,43 @@ pub(crate) fn detached_approval(ctx: &mut Ctx<'_>, args: &Args) -> Result<bool, 
         &["approve"]
     };
     let capability = ctx.capability(args, operations)?;
+    if is_review {
+        for op in [fa_policy::Op::Read, fa_policy::Op::Approve] {
+            fa_policy::require(&capability, op, "approving a saved review")
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        }
+        fa_policy::admit_direct_write(&capability)
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        ctx.books.admit_current_before_input(args, &capability)?;
+    }
     let target = signing_target(
         args,
         &ctx.files,
         ctx.authority().is_some() || ctx.routed_through_daemon(),
     )?;
     let mut book = match &target {
-        SigningTarget::Digest(_) => ctx.books.open_admitted(args, |book| {
-            fa_policy::admit_base(
-                &capability,
-                &fa_policy::Intent {
-                    principal: capability.holder(),
-                    trunk: true,
-                    op: fa_policy::Op::Approve,
-                    book: book.context().book_id,
-                    legs: &[],
-                },
-            )
-            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-            book.admit_current(&capability)??;
-            Ok(())
-        })?,
+        SigningTarget::Digest(_) | SigningTarget::Settlement { .. } => {
+            ctx.books.open_admitted(args, |book| {
+                fa_policy::admit_base(
+                    &capability,
+                    &fa_policy::Intent {
+                        principal: capability.holder(),
+                        trunk: true,
+                        op: fa_policy::Op::Approve,
+                        book: book.context().book_id,
+                        legs: &[],
+                    },
+                )
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+                if let SigningTarget::Settlement { .. } = &target {
+                    fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None)
+                        .and_then(|()| fa_policy::require_class(&capability, None))
+                        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+                }
+                book.admit_current(&capability)??;
+                Ok(())
+            })?
+        }
         SigningTarget::Entry(entry) => ctx.books.open_admitted(args, |book| {
             book.admit_entry_approval(&capability, entry.proposal())??;
             Ok(())
@@ -428,6 +444,9 @@ pub(crate) fn detached_approval(ctx: &mut Ctx<'_>, args: &Args) -> Result<bool, 
             }
             SigningTarget::Entry(entry) => {
                 book.prepare_entry_approval_signature(&capability, entry.proposal())??
+            }
+            SigningTarget::Settlement { review, digest } => {
+                book.prepare_settlement_approval_signature(review, *digest, &capability)??
             }
         };
         let body = request.approval.canonical_bytes().map_err(|error| {
@@ -452,6 +471,9 @@ pub(crate) fn detached_approval(ctx: &mut Ctx<'_>, args: &Args) -> Result<bool, 
             SigningTarget::Entry(entry) => {
                 book.approve_entry_detached(capability, entry.proposal(), signature)??
             }
+            SigningTarget::Settlement { review, digest } => {
+                book.approve_settlement_detached(review, *digest, &capability, signature)??
+            }
         };
         crate::cli::emit_approved(&ctx.out, &book, approved)?;
     }
@@ -463,10 +485,13 @@ pub(crate) const APPROVAL_SIGNING_EXAMPLE: &str = "fa approve --proposal <64-hex
 pub(crate) enum SigningTarget {
     Digest([u8; 32]),
     Entry(Box<fa::PostIntent>),
+    Settlement {
+        review: Box<fa::SettlementReview>,
+        digest: [u8; 32],
+    },
 }
 
-/// Only a complete, approval-free native entry can establish payload scope.
-/// Other review formats retain their own admission rules.
+/// Preserve each review type so the server can recheck its original admission laws.
 pub(crate) fn signing_target(
     args: &Args,
     files: &Files,
@@ -482,13 +507,35 @@ pub(crate) fn signing_target(
         || args.flag("--proposals").is_some()
     {
         return Err(usage(
-            "detached entry signing requires one --review with its independent --digest",
+            "detached review signing requires one --review with its independent --digest",
             APPROVAL_SIGNING_EXAMPLE,
         ));
     }
     let digest =
         crate::cli::parse_digest(args.require("--digest", "<review_digest>")?, "--digest")?;
     let bytes = crate::cli::read_review_bytes(files, path, bound)?;
+    if bytes.starts_with(b"FA-SETTLEMENT-REVIEW\0") {
+        let review = fa::SettlementReview::decode(&bytes).map_err(|error| {
+            usage(
+                format!("invalid settlement review: {error}"),
+                APPROVAL_SIGNING_EXAMPLE,
+            )
+        })?;
+        if review
+            .digest()
+            .map_err(|error| Fail::Internal(error.to_string()))?
+            != digest
+        {
+            return Err(usage(
+                "settlement review digest does not match",
+                APPROVAL_SIGNING_EXAMPLE,
+            ));
+        }
+        return Ok(SigningTarget::Settlement {
+            review: Box::new(review),
+            digest,
+        });
+    }
     Ok(SigningTarget::Entry(Box::new(
         crate::cli::checked_entry_approval_review(&bytes, digest)?,
     )))
@@ -502,7 +549,7 @@ pub(crate) fn single_approval_digest(args: &Args) -> Result<[u8; 32], Fail> {
             .any(|flag| args.flag(flag).is_some())
     {
         return Err(usage(
-            "supply one --proposal digest or a native entry --review with its --digest; grouped proposals require direct signing",
+            "supply one --proposal digest or a native entry or single-payment settlement --review with its --digest; grouped proposals require direct signing",
             APPROVAL_SIGNING_EXAMPLE,
         ));
     }

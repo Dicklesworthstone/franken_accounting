@@ -127,6 +127,50 @@ fn client_signs_approval_while_fad_keeps_the_writer_lease_and_cannot_read_key_fi
     };
     let (review_path, review_digest, proposal_digest) = review("bounded-rent", "12.00");
     let (over_limit, over_digest, _) = review("excessive-rent", "16.00");
+    // Prepare a real receivable and a portable reviewed payment before the
+    // writer starts serving. Both the review and the key stay client-side.
+    let chart = write(
+        &dir,
+        "receivables.json",
+        r#"{"accounts":[{"code":"1100","name":"Accounts Receivable","type":"Asset","unit":"USD"},{"code":"4000","name":"Sales","type":"Revenue","unit":"USD"}]}"#,
+    );
+    ok(&["chart", "import", &chart, "--book", &b, "--json"]);
+    let invoice = write(
+        &dir,
+        "invoice.json",
+        r#"{"effective_date":"2026-03-15","idempotency_key":"reviewed-invoice","legs":[{"side":"debit","account":"1100","amount":"10.00 USD"},{"side":"credit","account":"4000","amount":"10.00 USD"}]}"#,
+    );
+    let posted = ok(&[
+        "post",
+        "--intent",
+        &invoice,
+        "--evidence",
+        &evidence,
+        "--book",
+        &b,
+        "--json",
+    ]);
+    let target = field(&posted, "vid").unwrap();
+    let payment = write(
+        &dir,
+        "settlement.json",
+        &format!(
+            r#"{{"effective_date":"2026-03-15","idempotency_key":"reviewed-payment","evidence":["{evidence}"],"legs":[{{"side":"debit","account":"1000","amount":"8.00 USD"}},{{"side":"credit","account":"1100","amount":"8.00 USD"}}],"payment_leg":1,"targets":[{{"entry":"{target}","ordinal":0}}]}}"#
+        ),
+    );
+    let payment_path = dir.join("payment.review").display().to_string();
+    let exported = ok(&[
+        "settle",
+        "--intent",
+        &payment,
+        "--review-out",
+        &payment_path,
+        "--book",
+        &b,
+        "--json",
+    ]);
+    let payment_digest = field(&exported, "review_digest").unwrap();
+    let payment_proposal = field(&exported, "proposal_digest").unwrap();
     let token = std::fs::read(&token_path).expect("issued holder token");
     let digest = "4a".repeat(32);
     let reg = registry().expect("verbs.toml");
@@ -313,6 +357,42 @@ fn client_signs_approval_while_fad_keeps_the_writer_lease_and_cannot_read_key_fi
             field(&reviewed, "recorded_at")
         );
         assert_eq!(daemon_head(&b), recorded_head + 1);
+        let sign_payment = |holder: &str, key: &str| {
+            fa(&[
+                "approve",
+                "--review",
+                &payment_path,
+                "--digest",
+                payment_digest,
+                "--sign-key",
+                key,
+                "--token",
+                holder,
+                "--book",
+                &b,
+                "--via",
+                "fad",
+                "--json",
+            ])
+        };
+        let before = daemon_head(&b);
+        for (holder, key) in [(&scoped_token, &current_key), (&token_path, &wrong_key)] {
+            let (exit, denied, error) = sign_payment(holder, key);
+            assert_eq!(exit, 7, "{denied}{error}");
+            assert_eq!(daemon_head(&b), before);
+        }
+        let (exit, payment, error) = sign_payment(&token_path, &current_key);
+        assert_eq!(exit, 0, "{payment}{error}");
+        assert_eq!(checked(&payment), vec!["approved"]);
+        assert_eq!(field(&payment, "approved_digest"), Some(payment_proposal));
+        let (exit, retry, error) = sign_payment(&token_path, &current_key);
+        assert_eq!(exit, 0, "{retry}{error}");
+        assert_eq!(field(&retry, "already_recorded"), Some("true"));
+        assert_eq!(
+            field(&retry, "approval_vid"),
+            field(&payment, "approval_vid")
+        );
+        assert_eq!(daemon_head(&b), before + 1);
         (approval_vid, recorded_at)
     }));
 
