@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
 mod denominations;
-pub use denominations::UnitDefinitions;
+pub use denominations::{UnitDefinitions, UnitTurnover};
 
 use crate::balance::CLASS_MIGRATION;
 use crate::blake3::hash_parts;
@@ -80,6 +80,8 @@ pub struct AdsReport {
     /// Rows checked against recipient-supplied unit IDs, codes and decimal scales.
     /// Set only after the complete extract verifies.
     pub denomination_rows: Option<u64>,
+    /// Verified recipient-specified gross totals, by currency in the balance scope.
+    pub turnover: Option<Vec<UnitTurnover>>,
     /// Unit code to the unit id its rows matched, one to one.
     pub units: Vec<(String, u32)>,
     /// Every way the extract differs from the proven selection.
@@ -1044,6 +1046,7 @@ impl AdsReport {
             chart_rows: None,
             dimension_rows: None,
             denomination_rows: None,
+            turnover: None,
             units: Vec::new(),
             failures: Vec::new(),
         }
@@ -1474,6 +1477,14 @@ pub(crate) fn judge(
             .and_then(|chart| chart_matches(&chart, declared, &extract, scoped.as_deref(), parts))
         {
             Ok(rows) => out.chart_rows = Some(rows),
+            Err(why) => out.failures.push(why),
+        }
+    }
+    if out.failures.is_empty()
+        && let Some(definitions) = definitions
+    {
+        match definitions.check_turnover(&extract, scoped.as_deref()) {
+            Ok(totals) => out.turnover = totals,
             Err(why) => out.failures.push(why),
         }
     }
@@ -2171,6 +2182,95 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn turnover_checks_gross_amounts_per_unit_in_the_requested_balance_scope() {
+        let record = balanced_matching_record(&[8; 16], &[0, 1]);
+        let entry = balanced_matching_extract(&record, &["USD", "EUR"], false);
+        let mut entries = [entry];
+        // USD 19 debit/credit and EUR 5 debit/credit both have zero net.
+        for row in entries[0].rows.iter_mut().take(2) {
+            row.mantissa = 19;
+        }
+        let controls = |amounts: &[(&str, u128, u128)]| {
+            UnitDefinitions::new([
+                (0, "USD".into(), 2),
+                (1, "EUR".into(), 2),
+                (4, "JPY".into(), 0),
+            ])
+            .unwrap()
+            .with_turnover(
+                amounts
+                    .iter()
+                    .map(|&(code, debit, credit)| (code.into(), debit, credit)),
+            )
+            .unwrap()
+        };
+        let checked = controls(&[("USD", 19, 19), ("JPY", 0, 0), ("EUR", 5, 5)])
+            .check_turnover(&entries, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            checked
+                .iter()
+                .map(|t| (t.code.as_str(), t.unit_id, t.scale, t.debits, t.credits))
+                .collect::<Vec<_>>(),
+            [
+                ("EUR", 1, 2, 5, 5),
+                ("JPY", 4, 0, 0, 0),
+                ("USD", 0, 2, 19, 19)
+            ]
+        );
+        // Swapping currencies preserves the grand total and both net balances.
+        assert!(
+            controls(&[("USD", 5, 5), ("EUR", 19, 19)])
+                .check_turnover(&entries, None)
+                .is_err()
+        );
+        assert!(
+            controls(&[("USD", 19, 19)])
+                .check_turnover(&entries, None)
+                .is_err()
+        );
+        assert!(
+            controls(&[("USD", 19, 19), ("EUR", 5, 5), ("JPY", 1, 1)])
+                .check_turnover(&entries, None)
+                .is_err()
+        );
+
+        // Only account 1000's USD debit is in the selected balance scope.
+        let account = controls(&[("USD", 19, 0)])
+            .check_turnover(&entries, Some("1000"))
+            .unwrap()
+            .unwrap();
+        assert_eq!((account[0].debits, account[0].credits), (19, 0));
+        assert!(
+            controls(&[("USD", 19, 19)])
+                .check_turnover(&entries, Some("1000"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn turnover_refuses_overflow_instead_of_wrapping_large_gross_amounts() {
+        let record = balanced_matching_record(&[8; 16], &[0]);
+        let entry = balanced_matching_extract(&record, &["USD"], false);
+        let mut entries = vec![entry; 3];
+        for (entry, amount) in entries.iter_mut().zip([i128::MAX, i128::MAX, 2]) {
+            for row in &mut entry.rows {
+                row.mantissa = amount;
+            }
+        }
+        let defs = UnitDefinitions::new([(0, "USD".into(), 2)])
+            .unwrap()
+            .with_turnover([("USD".into(), 0, 0)])
+            .unwrap();
+        assert!(
+            defs.check_turnover(&entries, None)
+                .unwrap_err()
+                .contains("exceeds the exact range")
+        );
     }
 
     #[test]

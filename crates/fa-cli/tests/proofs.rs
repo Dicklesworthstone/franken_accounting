@@ -2024,6 +2024,42 @@ fn an_account_month_ads_extract_is_proven_by_its_scope_index_offline() {
         )
     };
     let pin = text(&checkpoint, "checkpoint_oid");
+    // Independently known cash receipts and disbursements. Both pairs have
+    // the same 934-cent ending balance, but only the first matches activity.
+    for (control, expected_exit) in [("USD:1234:300", 0), ("USD:1334:400", 8)] {
+        let args = [
+            "ads",
+            dir.to_str().unwrap(),
+            "--json",
+            "--key",
+            text(proof, "checkpoint_public_key"),
+            "--through",
+            "20543",
+            "--expect-checkpoint",
+            pin,
+            "--account",
+            "1000",
+            "--unit-definition",
+            "0:USD:2",
+            "--expect-turnover",
+            control,
+        ];
+        let checked = fa_verify::cli::run(&args.map(String::from), &|p| std::fs::read(p));
+        assert_eq!(checked.exit, expected_exit, "{}", checked.stdout);
+        if expected_exit == 0 {
+            assert!(
+                checked
+                    .stdout
+                    .contains(r#""debit_minor":"1234","credit_minor":"300""#)
+            );
+        } else {
+            assert!(
+                checked
+                    .stdout
+                    .contains("expected 1334 debit and 400 credit")
+            );
+        }
+    }
     let wrong_pin = "00".repeat(32);
     for (package, account, through, checkpoint, exit) in [
         (&dir, Some("1000"), "20543", pin, 0),
@@ -2233,6 +2269,11 @@ fn a_saft_extract_with_proofs_is_exactly_its_proven_selection_offline() {
         "--unit-definition",
         "1:EUR:2",
     ];
+    for (control, expected_exit) in [("USD:1434:1434", 0), ("USD:1433:1433", 8)] {
+        let flags = ["--unit-definition", "0:USD:2", "--expect-turnover", control];
+        let checked = cli(&xml, true, &flags);
+        assert_eq!(checked.exit, expected_exit, "{}", checked.stdout);
+    }
     let correct = cli(&xml, true, &definitions);
     assert_eq!(correct.exit, 0, "{}", correct.stdout);
     assert!(correct.stdout.contains(r#""denomination_rows":4"#));

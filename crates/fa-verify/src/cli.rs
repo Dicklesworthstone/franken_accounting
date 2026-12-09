@@ -162,6 +162,7 @@ commands:
                                                 Trial_Balance exactly their refold and, against a
                                                 complete prefix, Chart_of_Accounts its declarations
                [--unit-definition ID:CODE:SCALE ...] [--require-entry-ids]
+               [--expect-turnover CODE:DEBIT_MINOR:CREDIT_MINOR ...]
                [--through D --expect-checkpoint HEX64 [--account CODE]]
                                                 require the whole chart or one chart account at
                                                 your effective cutoff and signed checkpoint
@@ -170,6 +171,7 @@ commands:
                                                 against the signed journal. OECD XSD validation
                                                 requires a separate standards validator.
                [--unit-definition ID:CODE:SCALE ...] [--require-entry-ids]
+               [--expect-turnover CODE:DEBIT_MINOR:CREDIT_MINOR ...]
                [--through D --expect-checkpoint HEX64]
                                                 require the whole chart at your effective cutoff
                                                 and signed checkpoint (D is days since 1970-01-01)
@@ -188,6 +190,9 @@ options:
                          Refuses replacement entries with ambiguous historical identities.
   --unit-definition ID:CODE:SCALE  ADS and SAF-T: check every transaction line against your unit
                  definitions, e.g. 0:USD:2. Repeat for each used code. IDs are decimal.
+  --expect-turnover CODE:DEBIT_MINOR:CREDIT_MINOR  check gross debit and credit totals in the
+                 balance scope. Supply one per selected currency, with a --unit-definition.
+                 Amounts are unsigned minor units. For account-scoped ADS, only its legs count.
   --key K        a trusted Ed25519 public key, 64 hex characters (repeatable)
   --state S      access-log raw form: canonical AccumulatorState exported for C's signed state_oid
   --book HEX32 --branch HEX32  access-log: independently selected identities, required for
@@ -279,7 +284,7 @@ const COMMANDS: [&str; 14] = [
 ];
 
 /// Flags that take a value, and the switches.
-pub const VALUE_FLAGS: [&str; 38] = [
+pub const VALUE_FLAGS: [&str; 39] = [
     "--state",
     "--book",
     "--branch",
@@ -307,6 +312,7 @@ pub const VALUE_FLAGS: [&str; 38] = [
     "--receipt",
     "--units",
     "--unit-definition",
+    "--expect-turnover",
     "--base-unit",
     "--equity-diff-request",
     "--scenario-request",
@@ -379,6 +385,7 @@ fn admitted(command: &str) -> &'static [&'static str] {
             "--expect-checkpoint",
         ],
         "ads" => &[
+            "--expect-turnover",
             "--require-entry-ids",
             "--unit-definition",
             "--key",
@@ -388,6 +395,7 @@ fn admitted(command: &str) -> &'static [&'static str] {
             "--expect-checkpoint",
         ],
         "saft" => &[
+            "--expect-turnover",
             "--require-entry-ids",
             "--key",
             "--receipt",
@@ -834,8 +842,10 @@ fn parse(args: &[String]) -> Result<Args, Usage> {
                     format!("pass `{flag} <value>`"),
                 ));
             }
-            if !matches!(flag.as_str(), "--key" | "--witness" | "--unit-definition")
-                && values.iter().any(|(f, _)| *f == flag)
+            if !matches!(
+                flag.as_str(),
+                "--key" | "--witness" | "--unit-definition" | "--expect-turnover"
+            ) && values.iter().any(|(f, _)| *f == flag)
             {
                 return Err(usage(
                     format!("`{flag}` may be supplied only once"),
@@ -5829,7 +5839,8 @@ impl<'a> ExtractSelection<'a> {
 /// supplied by the recipient independently of the extract being checked.
 fn extract_units(args: &Args) -> Result<Option<UnitDefinitions>, Usage> {
     let values = args.all("--unit-definition");
-    if values.is_empty() {
+    let controls = args.all("--expect-turnover");
+    if values.is_empty() && controls.is_empty() {
         return Ok(None);
     }
     let hint = "use --unit-definition ID:CODE:SCALE, for example 0:USD:2";
@@ -5847,7 +5858,29 @@ fn extract_units(args: &Args) -> Result<Option<UnitDefinitions>, Usage> {
             scale.parse().map_err(|_| malformed())?,
         ));
     }
-    UnitDefinitions::new(definitions)
+    let definitions = UnitDefinitions::new(definitions).map_err(|why| usage(why, hint))?;
+    if controls.is_empty() {
+        return Ok(Some(definitions));
+    }
+    let hint = "use --expect-turnover CODE:DEBIT_MINOR:CREDIT_MINOR with --unit-definition";
+    let mut expected = Vec::with_capacity(controls.len());
+    for control in controls {
+        let malformed = || usage(format!("invalid turnover control {control:?}"), hint);
+        let (rest, credits) = control.rsplit_once(':').ok_or_else(malformed)?;
+        let (code, debits) = rest.rsplit_once(':').ok_or_else(malformed)?;
+        if !debits.bytes().all(|b| b.is_ascii_digit())
+            || !credits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(malformed());
+        }
+        expected.push((
+            code.to_owned(),
+            debits.parse().map_err(|_| malformed())?,
+            credits.parse().map_err(|_| malformed())?,
+        ));
+    }
+    definitions
+        .with_turnover(expected)
         .map(Some)
         .map_err(|why| usage(why, hint))
 }
@@ -5931,6 +5964,25 @@ fn ads_checks(report: &AdsReport, name: &'static str) -> Vec<Check> {
             ),
         ),
     ];
+    if let Some(totals) = &report.turnover {
+        detail.push((
+            "turnover",
+            Json::List(
+                totals
+                    .iter()
+                    .map(|total| {
+                        Json::Obj(vec![
+                            ("code", s(&total.code)),
+                            ("unit_id", n(u64::from(total.unit_id))),
+                            ("scale", n(u64::from(total.scale))),
+                            ("debit_minor", s(&total.debits.to_string())),
+                            ("credit_minor", s(&total.credits.to_string())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ));
+    }
     if name == "saft_extract" {
         detail.push(("oecd_xsd_validated", Json::Bool(false)));
     }
@@ -7430,6 +7482,39 @@ mod tests {
             &["--expect-checkpoint", &pin],
             &["--through", "today", "--expect-checkpoint", &pin],
             &["--through", "20543", "--expect-checkpoint", "xyz"],
+            &["--expect-turnover", "USD:1:1"],
+            &[
+                "--unit-definition",
+                "0:USD:2",
+                "--expect-turnover",
+                "EUR:1:1",
+            ],
+            &[
+                "--unit-definition",
+                "0:USD:2",
+                "--expect-turnover",
+                "USD:1:-1",
+            ],
+            &[
+                "--unit-definition",
+                "0:USD:2",
+                "--expect-turnover",
+                "USD:1.00:1",
+            ],
+            &[
+                "--unit-definition",
+                "0:USD:2",
+                "--expect-turnover",
+                "USD:0:340282366920938463463374607431768211456",
+            ],
+            &[
+                "--unit-definition",
+                "0:USD:2",
+                "--expect-turnover",
+                "USD:1:1",
+                "--expect-turnover",
+                "USD:1:1",
+            ],
             &["--unit-definition", "USD:2"],
             &["--unit-definition", "0::2"],
             &["--unit-definition", "0:USD:39"],

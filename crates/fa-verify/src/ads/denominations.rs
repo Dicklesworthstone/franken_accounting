@@ -10,6 +10,7 @@ use super::{Extracted, Units};
 #[derive(Debug)]
 pub struct UnitDefinitions {
     by_code: BTreeMap<String, (u32, u8)>,
+    turnover: Option<BTreeMap<String, (u128, u128)>>,
 }
 
 impl UnitDefinitions {
@@ -36,7 +37,84 @@ impl UnitDefinitions {
         if by_code.is_empty() {
             return Err("supply at least one unit definition".into());
         }
-        Ok(Self { by_code })
+        Ok(Self {
+            by_code,
+            turnover: None,
+        })
+    }
+
+    /// Require independent gross debit and credit totals in minor units. Every
+    /// currency in the selected balance scope needs a control. A control for
+    /// an unused currency passes only when both expected totals are zero.
+    pub fn with_turnover(
+        mut self,
+        controls: impl IntoIterator<Item = (String, u128, u128)>,
+    ) -> Result<Self, String> {
+        let mut expected = BTreeMap::new();
+        for (code, debits, credits) in controls {
+            if !self.by_code.contains_key(&code) {
+                return Err(format!(
+                    "turnover control for {code:?} requires a unit definition"
+                ));
+            }
+            if expected.insert(code.clone(), (debits, credits)).is_some() {
+                return Err(format!("duplicate turnover control for {code:?}"));
+            }
+        }
+        if expected.is_empty() {
+            return Err("supply at least one turnover control".into());
+        }
+        self.turnover = Some(expected);
+        Ok(self)
+    }
+
+    pub(super) fn check_turnover(
+        &self,
+        entries: &[Extracted],
+        account: Option<&str>,
+    ) -> Result<Option<Vec<UnitTurnover>>, String> {
+        let Some(expected) = &self.turnover else {
+            return Ok(None);
+        };
+        let mut totals: BTreeMap<&str, (u128, u128)> = expected
+            .keys()
+            .map(|code| (code.as_str(), (0, 0)))
+            .collect();
+        for row in entries.iter().flat_map(|entry| &entry.rows) {
+            if account.is_some_and(|code| code != row.account) {
+                continue;
+            }
+            let (debits, credits) = totals.get_mut(row.unit.as_str()).ok_or_else(|| {
+                format!(
+                    "selected unit {:?} has no recipient turnover control",
+                    row.unit
+                )
+            })?;
+            let side = if row.debit { debits } else { credits };
+            let amount = u128::try_from(row.mantissa)
+                .map_err(|_| "turnover row has a negative amount".to_string())?;
+            *side = side.checked_add(amount).ok_or_else(|| {
+                format!("gross turnover for {} exceeds the exact range", row.unit)
+            })?;
+        }
+        let mut checked = Vec::with_capacity(totals.len());
+        for (code, (debits, credits)) in totals {
+            let (expected_debits, expected_credits) = expected[code];
+            if (debits, credits) != (expected_debits, expected_credits) {
+                return Err(format!(
+                    "{code} turnover in minor units is {debits} debit and {credits} credit; expected {expected_debits} debit and {expected_credits} credit"
+                ));
+            }
+            let (unit_id, scale) = self.by_code[code];
+            checked.push(UnitTurnover {
+                code: code.to_owned(),
+                unit_id,
+                scale,
+                debits,
+                credits,
+            });
+        }
+        Ok(Some(checked))
     }
 
     pub(super) fn resolve(&self, entries: &[Extracted]) -> Result<Units, String> {
@@ -63,4 +141,19 @@ impl UnitDefinitions {
         }
         Ok(units)
     }
+}
+
+/// Gross postings in the verified balance scope, checked against the recipient's control.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitTurnover {
+    /// Recipient-defined unit code and authenticated posting unit where present.
+    pub code: String,
+    /// Native ID in the recipient's unit definition.
+    pub unit_id: u32,
+    /// Number of decimal places in this unit.
+    pub scale: u8,
+    /// Sum of debit amounts in minor units.
+    pub debits: u128,
+    /// Sum of credit amounts in minor units.
+    pub credits: u128,
 }
