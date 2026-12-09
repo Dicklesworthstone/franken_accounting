@@ -11,7 +11,8 @@ from __future__ import annotations
 import argparse
 import base64
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 import csv
 from dataclasses import dataclass
 import datetime as dt
@@ -19,8 +20,10 @@ import gzip
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1083,15 +1086,58 @@ class AuditPrefix:
                                           require_dimensions=require_dimensions)
 
 
-def verified_audit_prefix(directory: Path, verifier: RuntimeFile, command: str, key: str,
+@dataclass(frozen=True)
+class AuditPackage:
+    directory: Path
+    submitted: dict
+
+
+def _audit_file_state(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@contextmanager
+def audit_package(received: Path, command: str) -> Iterator[AuditPackage]:
+    """Keep the native verifier and all source comparisons on one private copy."""
+    names = {"ads": ADS_PUBLIC_FILES, "saft": SAFT_PUBLIC_FILES}[command]
+    require(stat.S_ISDIR(received.lstat().st_mode), "audit package must be a directory, not a symlink")
+    states, submitted = {}, {}
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with tempfile.TemporaryDirectory(prefix="fa-audit-recipient-") as scratch:
+        directory = Path(scratch)
+        for name in names:
+            path = received / name
+            before = path.lstat()
+            require(stat.S_ISREG(before.st_mode), f"audit package member must be a regular file: {name}")
+            with os.fdopen(os.open(path, flags), "rb") as source, (directory / name).open("xb") as target:
+                opened = os.fstat(source.fileno())
+                require(stat.S_ISREG(opened.st_mode) and _audit_file_state(opened) == _audit_file_state(before),
+                        f"audit package member changed on open: {name}")
+                digest = hashlib.sha256()
+                remaining = opened.st_size
+                while remaining:
+                    chunk = source.read(min(remaining, 1024 * 1024))
+                    require(bool(chunk), f"audit package member was truncated: {name}")
+                    target.write(chunk)
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+                states[name] = _audit_file_state(opened)
+                require(_audit_file_state(os.fstat(source.fileno())) == states[name],
+                        f"audit package member changed during capture: {name}")
+            submitted[name] = {"bytes": opened.st_size, "sha256": digest.hexdigest()}
+        yield AuditPackage(directory, submitted)
+        require(stat.S_ISDIR(received.lstat().st_mode)
+                and all(_audit_file_state((received / name).lstat()) == states[name] for name in names),
+                "received audit package changed since submission")
+
+
+def verified_audit_prefix(package: AuditPackage, verifier: RuntimeFile, command: str, key: str,
                           checkpoint_oid: str, cutoff: str, *, usd_turnover: tuple[int, int] | None = None) -> AuditPrefix:
     for name, value in (("trusted public key", key), ("expected checkpoint OID", checkpoint_oid)):
         require(re.fullmatch(r"[0-9a-f]{64}", value) is not None, f"{name} must be 64 lowercase hex digits")
     files = {"ads": ADS_PUBLIC_FILES, "saft": SAFT_PUBLIC_FILES}[command]
-    submitted = proof_file_snapshot(directory, names=files)
+    directory, submitted = package.directory, package.submitted
     bundle = (directory / files[0]).read_bytes()
-    require(hashlib.sha256(bundle).hexdigest() == submitted[files[0]]["sha256"],
-            "audit proof bundle changed during admission")
     day = (dt.date.fromisoformat(cutoff) - dt.date(1970, 1, 1)).days
     args = [command, str(directory), "--key", key, "--through", str(day), "--expect-checkpoint", checkpoint_oid,
             "--require-entry-ids", "--unit-definition", "0:USD:2"]
@@ -1122,51 +1168,49 @@ def verify_omes_audit(argv: list[str], command: str) -> int:
     args = parser.parse_args(argv)
     try:
         require(re.fullmatch(r"[0-9]{5}", args.agency) is not None, "agency must be a five-digit OMES business-unit code")
-        directory = args.package.resolve(strict=True)
-        verifier = RuntimeFile.capture(args.fa_verify)
-        audit = verified_audit_prefix(directory, verifier, command, args.key, args.expect_checkpoint, period_end(12))
-        submitted, selection = audit.submitted, audit.selection
-        source = RuntimeFile.capture(args.source)
-        prepared, artifacts = preparation_artifacts(source.path, args.agency, balance_boundary=args.balance_boundary)
-        entry_count = sum(len(run["entry_ids"]) for run in prepared["runs"])
-        extract = audit.require_population(prepared["monetary_rows"], entry_count, command)
-        book = bytes.fromhex(audit.manifest["book_id"])
-        commitment = csv_bytes_commit(verifier, artifacts["original-agency.csv"])
-        citations, observed, _, postings = original_source_citations(
-            audit.prefix.value, *audit.migration_witnesses(), book, selection["through_seq"], {"original CSV": commitment},
-        )
-        imports = normalized_imports(verifier, prepared["runs"], artifacts, observed)
-        require(imports is not None, "native migration source witnesses differ from the selected CSV normalization or census")
-        require(citations["original CSV"]["entries_citing_source"] == entry_count,
-                "original CSV citations differ from the prepared source entry census")
+        with audit_package(args.package, command) as package:
+            directory = package.directory
+            verifier = RuntimeFile.capture(args.fa_verify)
+            audit = verified_audit_prefix(package, verifier, command, args.key, args.expect_checkpoint, period_end(12))
+            submitted, selection = audit.submitted, audit.selection
+            source = RuntimeFile.capture(args.source)
+            prepared, artifacts = preparation_artifacts(source.path, args.agency, balance_boundary=args.balance_boundary)
+            entry_count = sum(len(run["entry_ids"]) for run in prepared["runs"])
+            extract = audit.require_population(prepared["monetary_rows"], entry_count, command)
+            book = bytes.fromhex(audit.manifest["book_id"])
+            commitment = csv_bytes_commit(verifier, artifacts["original-agency.csv"])
+            citations, observed, _, postings = original_source_citations(
+                audit.prefix.value, *audit.migration_witnesses(), book, selection["through_seq"], {"original CSV": commitment},
+            )
+            imports = normalized_imports(verifier, prepared["runs"], artifacts, observed)
+            require(imports is not None, "native migration source witnesses differ from the selected CSV normalization or census")
+            require(citations["original CSV"]["entries_citing_source"] == entry_count,
+                    "original CSV citations differ from the prepared source entry census")
 
-        if command == "ads":
-            detail = directory / "GL_Detail.txt"
-            coordinate = tomllib.loads((directory / "ADS_Coordinate_Certificate.toml").read_text(encoding="utf-8"))
-            displayed = audit_source_entries(prepared, exported_rows(detail, "ads"),
-                                             escaped=coordinate["format"] in ADS_ESCAPED_FORMATS)
-        else:
-            xml = (directory / "SAF-T.xml").read_bytes()
-            require(hashlib.sha256(xml).hexdigest() == submitted["SAF-T.xml"]["sha256"],
-                    "SAF-T XML changed since admission")
-            displayed = audit_source_entries(prepared, saft_transactions(xml), escaped=False)
-        dimensions = source_dimension_identities(prepared["dimensions"], book)
-        posting_comparison = reconcile_omes_postings(prepared, imports, postings, source_account_identities(prepared, book),
-                                                     dimensions, displayed_entries=displayed)
-        if command == "ads":
-            entry_ids = {entry: identity for entry, (identity, _) in displayed.items()}
-            comparison = verify_exported_legs(prepared, entry_ids, dimensions, detail, "ads")
-        else:
-            # Native replay binds each XML transaction ID, ordered monetary leg
-            # and dimension set. The source comparison above binds those same
-            # proposals to every original OMES source row and displayed label.
-            comparison = {"format": "saft", "transactions": len(displayed), "rows": extract["rows"],
-                          "dimension_rows": extract["dimension_rows"], "denomination_rows": extract["denomination_rows"],
-                          "xml_sha256": submitted["SAF-T.xml"]["sha256"]}
-        require(prepared["input_sha256"] == source.digest, "original source CSV changed during verification")
-        source.check()
-        proof_file_snapshot(directory, names=files, expected=submitted)
-        verifier.check()
+            if command == "ads":
+                detail = directory / "GL_Detail.txt"
+                coordinate = tomllib.loads((directory / "ADS_Coordinate_Certificate.toml").read_text(encoding="utf-8"))
+                displayed = audit_source_entries(prepared, exported_rows(detail, "ads"),
+                                                 escaped=coordinate["format"] in ADS_ESCAPED_FORMATS)
+            else:
+                xml = (directory / "SAF-T.xml").read_bytes()
+                displayed = audit_source_entries(prepared, saft_transactions(xml), escaped=False)
+            dimensions = source_dimension_identities(prepared["dimensions"], book)
+            posting_comparison = reconcile_omes_postings(prepared, imports, postings, source_account_identities(prepared, book),
+                                                         dimensions, displayed_entries=displayed)
+            if command == "ads":
+                entry_ids = {entry: identity for entry, (identity, _) in displayed.items()}
+                comparison = verify_exported_legs(prepared, entry_ids, dimensions, detail, "ads")
+            else:
+                # Native replay binds each XML transaction ID, ordered monetary leg
+                # and dimension set. The source comparison above binds those same
+                # proposals to every original OMES source row and displayed label.
+                comparison = {"format": "saft", "transactions": len(displayed), "rows": extract["rows"],
+                              "dimension_rows": extract["dimension_rows"], "denomination_rows": extract["denomination_rows"],
+                              "xml_sha256": submitted["SAF-T.xml"]["sha256"]}
+            require(prepared["input_sha256"] == source.digest, "original source CSV changed during verification")
+            source.check()
+            verifier.check()
     except (OSError, ValueError, KeyError, ReplayError, SourceError, subprocess.SubprocessError) as error:
         print(json.dumps({"status": "FAIL", "error": str(error)}, sort_keys=True), file=sys.stderr)
         return 1
@@ -1325,31 +1369,31 @@ def verify_house_audit(argv: list[str], command: str) -> int:
     parser.add_argument("--organization", required=True, help="exact publisher organization label")
     args = parser.parse_args(argv)
     try:
-        directory = args.package.resolve(strict=True)
-        verifier = RuntimeFile.capture(args.fa_verify)
-        sources, prepared, expected, cutoff = load_house_sources(args.detail, args.summary, args.organization)
-        audit = verified_audit_prefix(directory, verifier, command, args.key, args.expect_checkpoint, cutoff.isoformat())
-        # House's model has no dimension annotations. The signed proposals
-        # below must have empty sets on every leg, including for legacy exports.
-        audit.require_population(expected["leg_count"], expected["entry_count"], command, require_dimensions=False)
-        book = bytes.fromhex(audit.manifest["book_id"])
-        documents = {kind: document_commit(verifier, source.path, kind=SPREADSHEET_KIND)
-                     for kind, source in sources.items()}
-        normalized = prepared["legacy.csv"]
-        commitment = csv_bytes_commit(verifier, normalized)
-        citations, _, _, postings = original_source_citations(
-            audit.prefix.value, *audit.migration_witnesses(), book, audit.selection["through_seq"], documents,
-            normalized_source=(commitment, expected["leg_count"], expected["entry_count"]),
-        )
-        account_codes = {source_vid(b"fa:vid:account:v1", book, row["code"].encode()).hex(): row["code"]
-                         for row in json.loads(prepared["chart.json"])["accounts"]}
-        posting_comparison, entries = reconcile_house_postings(postings[commitment], account_codes,
-                                                              normalized, expected["source_system"])
-        export_comparison = house_audit_export(directory, command, normalized, expected, entries, audit.submitted)
-        for source in sources.values():
-            source.check()
-        proof_file_snapshot(directory, names=tuple(audit.submitted), expected=audit.submitted)
-        verifier.check()
+        with audit_package(args.package, command) as package:
+            directory = package.directory
+            verifier = RuntimeFile.capture(args.fa_verify)
+            sources, prepared, expected, cutoff = load_house_sources(args.detail, args.summary, args.organization)
+            audit = verified_audit_prefix(package, verifier, command, args.key, args.expect_checkpoint, cutoff.isoformat())
+            # House's model has no dimension annotations. The signed proposals
+            # below must have empty sets on every leg, including for legacy exports.
+            audit.require_population(expected["leg_count"], expected["entry_count"], command, require_dimensions=False)
+            book = bytes.fromhex(audit.manifest["book_id"])
+            documents = {kind: document_commit(verifier, source.path, kind=SPREADSHEET_KIND)
+                         for kind, source in sources.items()}
+            normalized = prepared["legacy.csv"]
+            commitment = csv_bytes_commit(verifier, normalized)
+            citations, _, _, postings = original_source_citations(
+                audit.prefix.value, *audit.migration_witnesses(), book, audit.selection["through_seq"], documents,
+                normalized_source=(commitment, expected["leg_count"], expected["entry_count"]),
+            )
+            account_codes = {source_vid(b"fa:vid:account:v1", book, row["code"].encode()).hex(): row["code"]
+                             for row in json.loads(prepared["chart.json"])["accounts"]}
+            posting_comparison, entries = reconcile_house_postings(postings[commitment], account_codes,
+                                                                  normalized, expected["source_system"])
+            export_comparison = house_audit_export(directory, command, normalized, expected, entries, audit.submitted)
+            for source in sources.values():
+                source.check()
+            verifier.check()
         result = {"status": "PASS", "format": command, "book": book.hex(), "organization": args.organization,
                   "recipient_selection": audit.selection, "source_stats": expected["source_stats"],
                   "source_sha256": {kind: source.digest for kind, source in sources.items()},

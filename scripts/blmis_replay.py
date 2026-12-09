@@ -421,56 +421,53 @@ def verify_recipient_audit(verifier: Path, package: Path, pdf: Path, *,
     ledger.require(original.digest == pdf_hash, "original PDF changed during source extraction")
     cutoff = max(row["date"] for row in rows)
     binary = ledger.RuntimeFile.capture(verifier)
-    package = package.resolve(strict=True)
-    names = {"ads": portable.ADS_PUBLIC_FILES, "saft": portable.SAFT_PUBLIC_FILES}[format_name]
-    ledger.require(all((package / name).is_file() and not (package / name).is_symlink() for name in names),
-                   f"{format_name} package requires regular proof and export files")
-    monetary = [row for row in rows if row["principal_movement_cents"]]
-    # Every modeled cash or credited-transfer movement has one equal opposing leg.
-    # Compute the external gross control from the original PDF before opening the extract.
-    turnover = None
-    if check_principal:
-        gross = sum(abs(row["cash_movement_cents"]) + abs(row["transfer_movement_cents"]) for row in rows)
-        turnover = (gross, gross)
-    audit = portable.verified_audit_prefix(package, binary, format_name, public_key.lower(), checkpoint.lower(),
-                                           cutoff, usd_turnover=turnover)
-    extract = audit.require_population(2 * len(monetary), len(monetary), format_name)
-    if turnover is not None:
-        ledger.require(extract.get("turnover") == [{"code": "USD", "unit_id": 0, "scale": 2,
-                       "debit_minor": str(turnover[0]), "credit_minor": str(turnover[1])}],
-                       "verifier did not confirm the external gross turnover in USD cents")
-    if format_name == "ads":
-        gl = package / "GL_Detail.txt"
-        exported = list(ledger.exported_rows(gl, format_name))
-        absent = export_absent_provenance(gl, format_name)
-    else:
-        gl = package / "SAF-T.xml"
-        xml = gl.read_bytes()
-        ledger.require(source.digest(xml) == audit.submitted[gl.name]["sha256"], "SAF-T XML changed after verification")
-        exported = list(portable.saft_posting_rows(xml, require_migration=False))
-        absent = ""
-    book = bytes.fromhex(audit.manifest["book_id"])
-    parties = {code: portable.source_vid(b"fa:vid:dimension-value:v1", book, b"party",
-                                         f"BLMIS-{code}".encode())[::-1].hex() for code in {r["account"] for r in monetary}}
-    comparison = verify_recipient_rows(rows, exported, absent_provenance=absent, source_id=source_id,
-                                      check_principal=check_principal)
-    if check_principal:
-        comparison["verified_turnover"] = extract["turnover"]
-    ledger.require(comparison["observed_party_values_by_source_account"] == parties,
-                   "signed party dimensions do not identify the selected exhibit accounts in this book")
-    sequences = sorted({int(leg["recorded_seq"]) for leg in exported})
-    keys = {seq: row["row_id"] for seq, row in zip(sequences, monetary, strict=True)}
-    citations = verify_original_pdf_citations(audit, keys, document_commit(binary, original.path, kind=OTHER_DOCUMENT_KIND))
-    if account in (square_one.ACCOUNT, "magnify"):
-        comparison["starred_withholding_observations"] = sum(row["star"] for row in rows)
-    for pin in (binary, original):
-        pin.check()
-    portable.proof_file_snapshot(package, names=names, expected=audit.submitted)
-    return {"status": "PASS", "source_id": source_id, "source_account_selection": account,
-            "source_pdf_sha256": pdf_hash, "format": format_name, f"{format_name}_gl_sha256": audit.submitted[gl.name]["sha256"],
-            f"{format_name}_bundle_sha256": audit.submitted[names[0]]["sha256"], "proof_files": audit.submitted,
-            "verifier_sha256": binary.digest, "native_verifier_checks": len(audit.native["checks"]),
-            "recipient_selection": audit.selection, "original_pdf_citations": citations, **comparison}
+    with portable.audit_package(package, format_name) as snapshot:
+        package = snapshot.directory
+        bundle_name = portable.ADS_PUBLIC_FILES[0] if format_name == "ads" else portable.SAFT_PUBLIC_FILES[0]
+        monetary = [row for row in rows if row["principal_movement_cents"]]
+        # Every modeled cash or credited-transfer movement has one equal opposing leg.
+        # Compute the external gross control from the original PDF before opening the extract.
+        turnover = None
+        if check_principal:
+            gross = sum(abs(row["cash_movement_cents"]) + abs(row["transfer_movement_cents"]) for row in rows)
+            turnover = (gross, gross)
+        audit = portable.verified_audit_prefix(snapshot, binary, format_name, public_key.lower(), checkpoint.lower(),
+                                               cutoff, usd_turnover=turnover)
+        extract = audit.require_population(2 * len(monetary), len(monetary), format_name)
+        if turnover is not None:
+            ledger.require(extract.get("turnover") == [{"code": "USD", "unit_id": 0, "scale": 2,
+                           "debit_minor": str(turnover[0]), "credit_minor": str(turnover[1])}],
+                           "verifier did not confirm the external gross turnover in USD cents")
+        if format_name == "ads":
+            gl = package / "GL_Detail.txt"
+            exported = list(ledger.exported_rows(gl, format_name))
+            absent = export_absent_provenance(gl, format_name)
+        else:
+            gl = package / "SAF-T.xml"
+            xml = gl.read_bytes()
+            exported = list(portable.saft_posting_rows(xml, require_migration=False))
+            absent = ""
+        book = bytes.fromhex(audit.manifest["book_id"])
+        parties = {code: portable.source_vid(b"fa:vid:dimension-value:v1", book, b"party",
+                                             f"BLMIS-{code}".encode())[::-1].hex() for code in {r["account"] for r in monetary}}
+        comparison = verify_recipient_rows(rows, exported, absent_provenance=absent, source_id=source_id,
+                                          check_principal=check_principal)
+        if check_principal:
+            comparison["verified_turnover"] = extract["turnover"]
+        ledger.require(comparison["observed_party_values_by_source_account"] == parties,
+                       "signed party dimensions do not identify the selected exhibit accounts in this book")
+        sequences = sorted({int(leg["recorded_seq"]) for leg in exported})
+        keys = {seq: row["row_id"] for seq, row in zip(sequences, monetary, strict=True)}
+        citations = verify_original_pdf_citations(audit, keys, document_commit(binary, original.path, kind=OTHER_DOCUMENT_KIND))
+        if account in (square_one.ACCOUNT, "magnify"):
+            comparison["starred_withholding_observations"] = sum(row["star"] for row in rows)
+        for pin in (binary, original):
+            pin.check()
+        return {"status": "PASS", "source_id": source_id, "source_account_selection": account,
+                "source_pdf_sha256": pdf_hash, "format": format_name, f"{format_name}_gl_sha256": audit.submitted[gl.name]["sha256"],
+                f"{format_name}_bundle_sha256": audit.submitted[bundle_name]["sha256"], "proof_files": audit.submitted,
+                "verifier_sha256": binary.digest, "native_verifier_checks": len(audit.native["checks"]),
+                "recipient_selection": audit.selection, "original_pdf_citations": citations, **comparison}
 
 
 def verify_recipient_ads(verifier: Path, package: Path, pdf: Path, *,

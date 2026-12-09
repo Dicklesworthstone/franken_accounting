@@ -18,6 +18,7 @@ import gzip
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import struct
 import sys
@@ -38,6 +39,53 @@ def nonzero(cells):
 
 
 class AdsRecipientTests(unittest.TestCase):
+    def test_recipient_snapshot_supplies_identical_private_bytes_to_both_readers(self):
+        for command, names in [("ads", portable.ADS_PUBLIC_FILES), ("saft", portable.SAFT_PUBLIC_FILES)]:
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as tmp:
+                received = Path(tmp)
+                original = {name: (name + "\n").encode() for name in names}
+                for name, data in original.items():
+                    (received / name).write_bytes(data)
+                (received / "unrelated").write_bytes(b"outside the audit format")
+                changed = names[-1]
+                with self.assertRaisesRegex(ValueError, "changed since submission"):
+                    with portable.audit_package(received, command) as snapshot:
+                        self.assertNotEqual(snapshot.directory, received)
+                        self.assertEqual(set(snapshot.directory.iterdir()), {snapshot.directory / name for name in names})
+                        self.assertEqual(snapshot.submitted, {name: {"bytes": len(data),
+                            "sha256": hashlib.sha256(data).hexdigest()} for name, data in original.items()})
+                        native_input = (snapshot.directory / changed).read_bytes()
+                        (received / changed).write_bytes(b"changed between observations")
+                        source_comparison_input = (snapshot.directory / changed).read_bytes()
+                        self.assertEqual(native_input, original[changed])
+                        self.assertEqual(source_comparison_input, native_input)
+                self.assertFalse(snapshot.directory.exists())
+
+    def test_recipient_snapshot_rejects_symlinks_and_special_members(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            received = root / "package"
+            received.mkdir()
+            for name in portable.SAFT_PUBLIC_FILES:
+                (received / name).write_text("test", encoding="utf-8")
+            alias = root / "alias"
+            alias.symlink_to(received, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "directory"):
+                with portable.audit_package(alias, "saft"):
+                    self.fail("directory link admitted")
+            member = received / "SAF-T.xml"
+            member.rename(root / "saved")
+            member.symlink_to(root / "saved")
+            with self.assertRaisesRegex(ValueError, "regular file"):
+                with portable.audit_package(received, "saft"):
+                    self.fail("member link admitted")
+            member.unlink()
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(member)
+                with self.assertRaisesRegex(ValueError, "regular file"):
+                    with portable.audit_package(received, "saft"):
+                        self.fail("FIFO admitted")
+
     def test_v4_gl_reader_matches_the_escaped_source_group(self):
         source_key = "OK:20400:2024:10:ACTUALS:fund\\local:class|01"
         shown_label = portable.SOURCE_SYSTEM + r":OK:20400:2024:10:ACTUALS:fund\\local:class\p01"
