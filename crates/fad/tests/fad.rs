@@ -488,6 +488,7 @@ fn one_daemon_per_book_and_fa_gets_byte_identical_answers_through_it() {
         "bad.json",
         r#"{"effective_date":"2026-03-15","idempotency_key":"bad","legs":[{"side":"debit","account":"6000","amount":"5.00 USD"},{"side":"credit","account":"1000","amount":"4.99 USD"}]}"#,
     );
+    let expected_package = "a7".repeat(32);
     let asks: Vec<Vec<&str>> = vec![
         vec!["tb", "--period", "FY2026-P03", "--book", &b, "--json"],
         vec!["tb", "--period", "FY2026-P03", "--book", &b],
@@ -524,12 +525,33 @@ fn one_daemon_per_book_and_fa_gets_byte_identical_answers_through_it() {
             &b,
             "--json",
         ],
+        vec![
+            "close",
+            "status",
+            "--run",
+            "missing-issued-statement-package",
+            "--package-audience",
+            "auditor",
+            "--digest",
+            &expected_package,
+            "--book",
+            &b,
+            "--json",
+        ],
     ];
     let direct: Vec<(u8, String, String)> = asks.iter().map(|a| fa(a)).collect();
     assert_eq!(
         direct[4].0, 3,
         "the unbalanced post is refused: {:?}",
         direct[4]
+    );
+
+    let missing_package = direct.last().unwrap();
+    assert_eq!(missing_package.0, 6, "{missing_package:?}");
+    assert!(
+        missing_package
+            .1
+            .contains("the selected statement close does not exist")
     );
 
     let daemon = start(&book);

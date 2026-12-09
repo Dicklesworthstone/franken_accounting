@@ -1667,3 +1667,197 @@ fn prepare_close_macro_rehearses_the_complete_run_without_executing_it() {
         fixture.assert_unposted(&entries[index]);
     }
 }
+
+#[test]
+fn completed_close_statements_over_stdio_match_the_original_package() {
+    let fixture = Fixture::new();
+    let native = |args: &[&str]| {
+        let mut argv = args.to_vec();
+        argv.extend(["--book", &fixture.book_arg, "--json"]);
+        let (code, stdout) = cli(&argv);
+        assert_eq!(code, 0, "{args:?}: {stdout}");
+        stdout.lines().map(wire).collect::<Vec<_>>()
+    };
+    let certificate = |events: &[JsonValue]| {
+        events
+            .iter()
+            .find(|line| line["event"] == "report_certificate")
+            .unwrap()["data"]["oid"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let charge = fixture.dir.join("package-rent.json");
+    std::fs::write(&charge, intent("package-rent", "93.50 USD").to_string()).unwrap();
+    native(&[
+        "post",
+        "--intent",
+        charge.to_str().unwrap(),
+        "--evidence",
+        &fixture.evidence,
+    ]);
+    let controller = "package-controller";
+    for definition in ["balance-sheet", "income-statement"] {
+        let report = native(&["statement", definition, "--for", PERIOD, "--certify"]);
+        let oid = certificate(&report);
+        let planned = native(&[
+            "statement",
+            "issue",
+            "--certificate",
+            &oid,
+            "--issued-to",
+            "auditor",
+            "--dry-run",
+            "--as",
+            controller,
+        ]);
+        let plan = &planned[0]["data"];
+        let file = fixture.dir.join(format!("{definition}.plan"));
+        std::fs::write(&file, plan["bytes"].as_str().unwrap()).unwrap();
+        let approved = native(&[
+            "approve",
+            "--proposal",
+            plan["proposal_digest"].as_str().unwrap(),
+            "--as",
+            "package-approver",
+        ]);
+        native(&[
+            "statement",
+            "issue",
+            "--plan",
+            file.to_str().unwrap(),
+            "--approval",
+            approved[0]["data"]["approval_vid"].as_str().unwrap(),
+            "--as",
+            controller,
+        ]);
+    }
+    let run = "reviewed-issued-statements";
+    native(&[
+        "close",
+        "start",
+        "--run",
+        run,
+        "--period",
+        PERIOD,
+        "--tasks",
+        r#"{"statement_package":"auditor","transition":"close"}"#,
+        "--as",
+        controller,
+    ]);
+    let review = || certificate(&native(&["close", "dry-run", "--run", run, "--certify"]));
+    native(&[
+        "close",
+        "run",
+        "--run",
+        run,
+        "--rehearsal",
+        &review(),
+        "--as",
+        controller,
+        "--yes",
+    ]);
+    let transition = fixture.dir.join("finish-package.plan");
+    native(&[
+        "close",
+        "step",
+        "--run",
+        run,
+        "--task",
+        "finish",
+        "--key",
+        "finish-package",
+        "--reason",
+        "AuditComplete",
+        "--dry-run",
+        "--plan-out",
+        transition.to_str().unwrap(),
+        "--as",
+        controller,
+    ]);
+    native(&[
+        "close",
+        "step",
+        "--run",
+        run,
+        "--task",
+        "finish",
+        "--plan",
+        transition.to_str().unwrap(),
+        "--rehearsal",
+        &review(),
+        "--as",
+        controller,
+        "--yes",
+    ]);
+    let expected = native(&[
+        "close",
+        "status",
+        "--run",
+        run,
+        "--package-audience",
+        "auditor",
+    ]);
+    let data: Vec<_> = expected.iter().map(|line| line["data"].clone()).collect();
+    let original = data.last().unwrap();
+    let digest = original["digest"].as_str().unwrap().to_string();
+    assert_eq!(original["statements"].as_array().unwrap().len(), 2);
+    assert!(data[1]["lines"].to_string().contains("93.50"));
+
+    let before = head(&fixture.book_arg);
+    let principal = "read-only-package-auditor";
+    let mut reader = Mcp::start_with(
+        &fixture.book,
+        &[
+            "--cluster",
+            "fa.close",
+            "--principal",
+            principal,
+            "--grant",
+            "read",
+        ],
+    );
+    reader.discover();
+    let (error, status, _) = call_tool(&mut reader, "fa_close_status", json!({"run":run}));
+    assert!(!error, "{status}");
+    assert_eq!(wire(&status)["run"]["complete"], json!(true));
+    let (error, body, result) = call_tool(
+        &mut reader,
+        "fa_close_status",
+        json!({"run":run,"package_audience":"auditor","digest":digest}),
+    );
+    assert!(!error, "{body}");
+    assert_eq!(wire(&body), JsonValue::Array(data));
+    let metadata = envelope(&result);
+    assert_eq!(
+        metadata["events"],
+        json!(["statement", "statement", "completed_close_statements"])
+    );
+    assert_eq!(
+        metadata["coordinate"],
+        expected.last().unwrap()["coordinate"]
+    );
+    assert_eq!(metadata["authority"]["ops"], json!(["read"]));
+    for (arguments, reason) in [
+        (
+            json!({"run":run,"digest":digest}),
+            "--digest requires --package-audience",
+        ),
+        (
+            json!({"run":run,"package_audience":"lender"}),
+            "different audience",
+        ),
+        (
+            json!({"run":run,"package_audience":"auditor","digest":"00".repeat(32)}),
+            "expected commitment",
+        ),
+    ] {
+        let (error, refusal, _) = call_tool(&mut reader, "fa_close_status", arguments);
+        assert!(error && refusal.contains(reason), "{refusal}");
+    }
+    assert_eq!(reader.finish(), 0);
+    // Only the bound reader's documented access receipts may have advanced the book.
+    let accesses = access_receipts_since(&fixture.book_arg, before, principal);
+    assert!(!accesses.is_empty());
+    assert!(accesses.iter().all(|command| command == "close status"));
+}

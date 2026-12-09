@@ -4273,6 +4273,49 @@ mod tests {
     }
 
     #[test]
+    fn completed_close_status_round_trips_an_optional_audience_and_exact_commitment() {
+        let (mcp, reg) = embedded();
+        let tool = mcp.tool_by_wire("fa_close_status").unwrap();
+        let schema = tool.input_schema(&mcp, reg);
+        assert_eq!(schema["required"], json!(["run"]));
+        assert_eq!(
+            schema["properties"]["package_audience"]["type"],
+            json!("string")
+        );
+        assert_eq!(schema["properties"]["digest"]["type"], json!("string"));
+        assert!(!tool.is_dangerous(reg));
+        let digest = "17".repeat(32);
+        let command =
+            format!("fa close status --run march --package-audience auditor --digest {digest}");
+        let call = mcp.command_to_call(reg, &command).unwrap();
+        let arguments = json!({"run":"march","package_audience":"auditor","digest":digest});
+        assert_eq!(call.tool, "fa_close_status");
+        assert_eq!(call.arguments, arguments);
+        let invocation = tool.invocation(&mcp, reg, &arguments).unwrap();
+        assert_eq!(
+            invocation.argv,
+            [
+                "close",
+                "status",
+                "--run",
+                "march",
+                "--package-audience",
+                "auditor",
+                "--digest",
+                digest.as_str(),
+                "--json"
+            ]
+        );
+        assert!(invocation.stdin.is_none());
+        for invalid in [
+            json!({"run":"march","digest":17}),
+            json!({"run":"march","package_audience":["auditor"]}),
+        ] {
+            assert!(tool.invocation(&mcp, reg, &invalid).is_err());
+        }
+    }
+
+    #[test]
     fn year_end_close_reviews_and_singleton_drafts_use_agent_read_and_post() {
         use fa_cli::authority::{LaunchAuthority, LaunchProfile};
 
