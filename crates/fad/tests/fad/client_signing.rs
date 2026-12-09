@@ -135,22 +135,28 @@ fn client_signs_approval_while_fad_keeps_the_writer_lease_and_cannot_read_key_fi
         r#"{"accounts":[{"code":"1100","name":"Accounts Receivable","type":"Asset","unit":"USD"},{"code":"4000","name":"Sales","type":"Revenue","unit":"USD"}]}"#,
     );
     ok(&["chart", "import", &chart, "--book", &b, "--json"]);
-    let invoice = write(
-        &dir,
-        "invoice.json",
-        r#"{"effective_date":"2026-03-15","idempotency_key":"reviewed-invoice","legs":[{"side":"debit","account":"1100","amount":"10.00 USD"},{"side":"credit","account":"4000","amount":"10.00 USD"}]}"#,
-    );
-    let posted = ok(&[
-        "post",
-        "--intent",
-        &invoice,
-        "--evidence",
-        &evidence,
-        "--book",
-        &b,
-        "--json",
-    ]);
-    let target = field(&posted, "vid").unwrap();
+    let post_invoice = |name: &str| {
+        let invoice = write(
+            &dir,
+            &format!("{name}.json"),
+            &format!(
+                r#"{{"effective_date":"2026-03-15","idempotency_key":"{name}","legs":[{{"side":"debit","account":"1100","amount":"10.00 USD"}},{{"side":"credit","account":"4000","amount":"10.00 USD"}}]}}"#
+            ),
+        );
+        let posted = ok(&[
+            "post",
+            "--intent",
+            &invoice,
+            "--evidence",
+            &evidence,
+            "--book",
+            &b,
+            "--json",
+        ]);
+        field(&posted, "vid").unwrap().to_string()
+    };
+    let target = post_invoice("reviewed-invoice");
+    let second_target = post_invoice("second-review-invoice");
     let payment = write(
         &dir,
         "settlement.json",
@@ -171,6 +177,37 @@ fn client_signs_approval_while_fad_keeps_the_writer_lease_and_cannot_read_key_fi
     ]);
     let payment_digest = field(&exported, "review_digest").unwrap();
     let payment_proposal = field(&exported, "proposal_digest").unwrap();
+    let group = write(
+        &dir,
+        "group-settlement.json",
+        &format!(
+            r#"{{
+            "effective_date":"2026-03-15","idempotency_key":"group-payment","evidence":["{evidence}"],
+            "legs":[
+                {{"side":"debit","account":"1000","amount":"6.00 USD"}},
+                {{"side":"credit","account":"1100","amount":"3.00 USD"}},
+                {{"side":"credit","account":"1100","amount":"3.00 USD"}}
+            ],
+            "payments":[
+                {{"payment_leg":1,"targets":[{{"entry":"{target}","ordinal":0}}]}},
+                {{"payment_leg":2,"targets":[{{"entry":"{second_target}","ordinal":0}}]}}
+            ]
+        }}"#
+        ),
+    );
+    let group_path = dir.join("group.review").display().to_string();
+    let group_exported = ok(&[
+        "settle",
+        "--intent",
+        &group,
+        "--review-out",
+        &group_path,
+        "--book",
+        &b,
+        "--json",
+    ]);
+    let group_digest = field(&group_exported, "review_digest").unwrap();
+    let group_proposal = field(&group_exported, "proposal_digest").unwrap();
     let token = std::fs::read(&token_path).expect("issued holder token");
     let digest = "4a".repeat(32);
     let reg = registry().expect("verbs.toml");
@@ -357,13 +394,13 @@ fn client_signs_approval_while_fad_keeps_the_writer_lease_and_cannot_read_key_fi
             field(&reviewed, "recorded_at")
         );
         assert_eq!(daemon_head(&b), recorded_head + 1);
-        let sign_payment = |holder: &str, key: &str| {
+        let sign_payment = |review: &str, digest: &str, holder: &str, key: &str| {
             fa(&[
                 "approve",
                 "--review",
-                &payment_path,
+                review,
                 "--digest",
-                payment_digest,
+                digest,
                 "--sign-key",
                 key,
                 "--token",
@@ -375,24 +412,30 @@ fn client_signs_approval_while_fad_keeps_the_writer_lease_and_cannot_read_key_fi
                 "--json",
             ])
         };
-        let before = daemon_head(&b);
-        for (holder, key) in [(&scoped_token, &current_key), (&token_path, &wrong_key)] {
-            let (exit, denied, error) = sign_payment(holder, key);
-            assert_eq!(exit, 7, "{denied}{error}");
-            assert_eq!(daemon_head(&b), before);
+        for (path, digest, proposal) in [
+            (&payment_path, payment_digest, payment_proposal),
+            (&group_path, group_digest, group_proposal),
+        ] {
+            let before = daemon_head(&b);
+            for (holder, key) in [(&scoped_token, &current_key), (&token_path, &wrong_key)] {
+                let (exit, denied, error) = sign_payment(path, digest, holder, key);
+                assert_eq!(exit, 7, "{denied}{error}");
+                assert_eq!(daemon_head(&b), before);
+            }
+            let (exit, payment, error) = sign_payment(path, digest, &token_path, &current_key);
+            assert_eq!(exit, 0, "{payment}{error}");
+            assert_eq!(checked(&payment), vec!["approved"]);
+            assert_eq!(field(&payment, "already_recorded"), Some("false"));
+            assert_eq!(field(&payment, "approved_digest"), Some(proposal));
+            let (exit, retry, error) = sign_payment(path, digest, &token_path, &current_key);
+            assert_eq!(exit, 0, "{retry}{error}");
+            assert_eq!(field(&retry, "already_recorded"), Some("true"));
+            assert_eq!(
+                field(&retry, "approval_vid"),
+                field(&payment, "approval_vid")
+            );
+            assert_eq!(daemon_head(&b), before + 1);
         }
-        let (exit, payment, error) = sign_payment(&token_path, &current_key);
-        assert_eq!(exit, 0, "{payment}{error}");
-        assert_eq!(checked(&payment), vec!["approved"]);
-        assert_eq!(field(&payment, "approved_digest"), Some(payment_proposal));
-        let (exit, retry, error) = sign_payment(&token_path, &current_key);
-        assert_eq!(exit, 0, "{retry}{error}");
-        assert_eq!(field(&retry, "already_recorded"), Some("true"));
-        assert_eq!(
-            field(&retry, "approval_vid"),
-            field(&payment, "approval_vid")
-        );
-        assert_eq!(daemon_head(&b), before + 1);
         (approval_vid, recorded_at)
     }));
 

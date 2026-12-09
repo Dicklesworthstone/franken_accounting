@@ -410,28 +410,28 @@ pub(crate) fn detached_approval(ctx: &mut Ctx<'_>, args: &Args) -> Result<bool, 
         ctx.authority().is_some() || ctx.routed_through_daemon(),
     )?;
     let mut book = match &target {
-        SigningTarget::Digest(_) | SigningTarget::Settlement { .. } => {
-            ctx.books.open_admitted(args, |book| {
-                fa_policy::admit_base(
-                    &capability,
-                    &fa_policy::Intent {
-                        principal: capability.holder(),
-                        trunk: true,
-                        op: fa_policy::Op::Approve,
-                        book: book.context().book_id,
-                        legs: &[],
-                    },
-                )
-                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-                if let SigningTarget::Settlement { .. } = &target {
-                    fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None)
-                        .and_then(|()| fa_policy::require_class(&capability, None))
-                        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
-                }
-                book.admit_current(&capability)??;
-                Ok(())
-            })?
-        }
+        SigningTarget::Digest(_)
+        | SigningTarget::Settlement { .. }
+        | SigningTarget::SettlementGroup { .. } => ctx.books.open_admitted(args, |book| {
+            fa_policy::admit_base(
+                &capability,
+                &fa_policy::Intent {
+                    principal: capability.holder(),
+                    trunk: true,
+                    op: fa_policy::Op::Approve,
+                    book: book.context().book_id,
+                    legs: &[],
+                },
+            )
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            if is_review {
+                fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None)
+                    .and_then(|()| fa_policy::require_class(&capability, None))
+                    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            }
+            book.admit_current(&capability)??;
+            Ok(())
+        })?,
         SigningTarget::Entry(entry) => ctx.books.open_admitted(args, |book| {
             book.admit_entry_approval(&capability, entry.proposal())??;
             Ok(())
@@ -447,6 +447,9 @@ pub(crate) fn detached_approval(ctx: &mut Ctx<'_>, args: &Args) -> Result<bool, 
             }
             SigningTarget::Settlement { review, digest } => {
                 book.prepare_settlement_approval_signature(review, *digest, &capability)??
+            }
+            SigningTarget::SettlementGroup { review, digest } => {
+                book.prepare_settlement_group_approval_signature(review, *digest, &capability)??
             }
         };
         let body = request.approval.canonical_bytes().map_err(|error| {
@@ -474,6 +477,9 @@ pub(crate) fn detached_approval(ctx: &mut Ctx<'_>, args: &Args) -> Result<bool, 
             SigningTarget::Settlement { review, digest } => {
                 book.approve_settlement_detached(review, *digest, &capability, signature)??
             }
+            SigningTarget::SettlementGroup { review, digest } => {
+                book.approve_settlement_group_detached(review, *digest, &capability, signature)??
+            }
         };
         crate::cli::emit_approved(&ctx.out, &book, approved)?;
     }
@@ -487,6 +493,10 @@ pub(crate) enum SigningTarget {
     Entry(Box<fa::PostIntent>),
     Settlement {
         review: Box<fa::SettlementReview>,
+        digest: [u8; 32],
+    },
+    SettlementGroup {
+        review: Box<fa::SettlementGroupReview>,
         digest: [u8; 32],
     },
 }
@@ -514,31 +524,46 @@ pub(crate) fn signing_target(
     let digest =
         crate::cli::parse_digest(args.require("--digest", "<review_digest>")?, "--digest")?;
     let bytes = crate::cli::read_review_bytes(files, path, bound)?;
-    if bytes.starts_with(b"FA-SETTLEMENT-REVIEW\0") {
+    let (actual_digest, target) = if bytes.starts_with(b"FA-SETTLEMENT-GROUP-REVIEW\0") {
+        let review = fa::SettlementGroupReview::decode(&bytes).map_err(|error| {
+            usage(
+                format!("invalid settlement group review: {error}"),
+                APPROVAL_SIGNING_EXAMPLE,
+            )
+        })?;
+        (
+            review.digest(),
+            SigningTarget::SettlementGroup {
+                review: Box::new(review),
+                digest,
+            },
+        )
+    } else if bytes.starts_with(b"FA-SETTLEMENT-REVIEW\0") {
         let review = fa::SettlementReview::decode(&bytes).map_err(|error| {
             usage(
                 format!("invalid settlement review: {error}"),
                 APPROVAL_SIGNING_EXAMPLE,
             )
         })?;
-        if review
-            .digest()
-            .map_err(|error| Fail::Internal(error.to_string()))?
-            != digest
-        {
-            return Err(usage(
-                "settlement review digest does not match",
-                APPROVAL_SIGNING_EXAMPLE,
-            ));
-        }
-        return Ok(SigningTarget::Settlement {
-            review: Box::new(review),
-            digest,
-        });
+        (
+            review.digest(),
+            SigningTarget::Settlement {
+                review: Box::new(review),
+                digest,
+            },
+        )
+    } else {
+        return Ok(SigningTarget::Entry(Box::new(
+            crate::cli::checked_entry_approval_review(&bytes, digest)?,
+        )));
+    };
+    if actual_digest.map_err(|error| Fail::Internal(error.to_string()))? != digest {
+        return Err(usage(
+            "settlement review digest does not match",
+            APPROVAL_SIGNING_EXAMPLE,
+        ));
     }
-    Ok(SigningTarget::Entry(Box::new(
-        crate::cli::checked_entry_approval_review(&bytes, digest)?,
-    )))
+    Ok(target)
 }
 
 pub(crate) fn single_approval_digest(args: &Args) -> Result<[u8; 32], Fail> {
@@ -549,7 +574,7 @@ pub(crate) fn single_approval_digest(args: &Args) -> Result<[u8; 32], Fail> {
             .any(|flag| args.flag(flag).is_some())
     {
         return Err(usage(
-            "supply one --proposal digest or a native entry or single-payment settlement --review with its --digest; grouped proposals require direct signing",
+            "supply one --proposal digest or an entry or settlement --review with its --digest; lists of independent proposal digests require direct signing",
             APPROVAL_SIGNING_EXAMPLE,
         ));
     }

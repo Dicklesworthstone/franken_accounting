@@ -277,6 +277,43 @@ fn changed_first_or_later_allocation_never_publishes_a_partial_group_approval() 
             ..
         } = fixture();
         let cx = h.cx();
+        let reviewer = approver();
+        let key = fa_notary::SigningKey::from_seed(&[82; 32]);
+        h.runtime
+            .block_on(h.book.register_principal_key(
+                &cx,
+                reviewer.clone(),
+                &key,
+                None,
+                day("2026-03-20"),
+                b"group-review-key",
+                "Group settlement approval",
+            ))
+            .unwrap()
+            .unwrap();
+        let digest = review.digest().unwrap();
+        let head = h.head();
+        let request = h
+            .runtime
+            .block_on(
+                h.book
+                    .prepare_settlement_group_approval_signature(&cx, &review, digest, &reviewer),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(h.head(), head, "signature preparation publishes nothing");
+        assert_eq!(
+            request.approval.approved_proposal_digest,
+            review.proposal().proposal_digest().unwrap()
+        );
+        let signature = fa_policy::PrincipalSignature {
+            scheme: fa_policy::principal_key::SCHEME_ED25519,
+            generation: request.generation,
+            key_id: request.key_id,
+            bytes: key.sign(&fa_policy::principal_key::approval_message(
+                &request.approval.digest().unwrap(),
+            )),
+        };
         if change_later_leg {
             let proposal = h.proposal(
                 "competing-eur",
@@ -316,6 +353,20 @@ fn changed_first_or_later_allocation_never_publishes_a_partial_group_approval() 
             .unwrap_err();
         assert_eq!(refusal.code, fa_journal::refusal::code::PLAN_INVALIDATED);
         assert_eq!(h.head(), head);
+        let refusal = h
+            .runtime
+            .block_on(
+                h.book
+                    .approve_settlement_group_detached(&cx, &review, digest, &reviewer, signature),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refusal.code, fa_journal::refusal::code::PLAN_INVALIDATED);
+        assert_eq!(
+            h.head(),
+            head,
+            "a stale applying leg cannot publish a group signature"
+        );
         assert_eq!(h.open(invoice, 0), if change_later_leg { 100 } else { 90 });
         assert_eq!(h.open(bill, 1), if change_later_leg { 65 } else { 70 });
     }

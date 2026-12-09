@@ -10969,6 +10969,33 @@ impl Book {
             capability,
         )))
     }
+
+    /// Prepare the reviewer's signing request for the complete settlement group.
+    pub fn prepare_settlement_group_approval_signature(
+        &mut self,
+        review: &crate::SettlementGroupReview,
+        expected_review_digest: [u8; 32],
+        capability: &fa_policy::Capability,
+    ) -> Outcome<ApprovalSigningRequest> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.prepare_settlement_group_approval_signature(
+            &purposes, review, expected_review_digest, capability,
+        )))
+    }
+
+    /// Check every group allocation, then record one signature over the complete entry.
+    pub fn approve_settlement_group_detached(
+        &mut self,
+        review: &crate::SettlementGroupReview,
+        expected_review_digest: [u8; 32],
+        capability: &fa_policy::Capability,
+        signature: fa_policy::PrincipalSignature,
+    ) -> Outcome<fa_journal::Approved> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.approve_settlement_group_detached(
+            &purposes, review, expected_review_digest, capability, signature,
+        )))
+    }
 }
 
 /// Reads of one book under one admitted capability (see [`Book::read_scope`]):

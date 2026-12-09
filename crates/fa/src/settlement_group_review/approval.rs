@@ -47,6 +47,63 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         expected_review_digest: [u8; 32],
         capability: &Capability,
     ) -> Outcome<Approved> {
+        let digest = match self
+            .checked_group_approval(cx, review, expected_review_digest, capability)
+            .await?
+        {
+            Ok(digest) => digest,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        self.approve(cx, capability.clone(), digest).await
+    }
+
+    /// Prepare the registered reviewer's public signing transcript only after
+    /// checking every allocation against one current journal snapshot.
+    pub async fn prepare_settlement_group_approval_signature(
+        &mut self,
+        cx: &PurposeContexts,
+        review: &SettlementGroupReview,
+        expected_review_digest: [u8; 32],
+        capability: &Capability,
+    ) -> Outcome<crate::book::ApprovalSigningRequest> {
+        let digest = match self
+            .checked_group_approval(cx, review, expected_review_digest, capability)
+            .await?
+        {
+            Ok(digest) => digest,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        self.prepare_approval_signature(cx, capability, digest)
+    }
+
+    /// Recheck every applying leg under the writer handle, then verify and
+    /// record the detached signature over the entire proposal in one approval.
+    pub async fn approve_settlement_group_detached(
+        &mut self,
+        cx: &PurposeContexts,
+        review: &SettlementGroupReview,
+        expected_review_digest: [u8; 32],
+        capability: &Capability,
+        signature: fa_policy::PrincipalSignature,
+    ) -> Outcome<Approved> {
+        let digest = match self
+            .checked_group_approval(cx, review, expected_review_digest, capability)
+            .await?
+        {
+            Ok(digest) => digest,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        self.approve_detached(cx, capability.clone(), digest, signature)
+            .await
+    }
+
+    async fn checked_group_approval(
+        &mut self,
+        cx: &PurposeContexts,
+        review: &SettlementGroupReview,
+        expected_review_digest: [u8; 32],
+        capability: &Capability,
+    ) -> Outcome<[u8; 32]> {
         let book = self.context();
         if let Err(denial) = fa_policy::admit_read(capability, capability.holder(), book.book_id) {
             return Ok(Err(fa_journal::policy::refusal(&denial)));
@@ -109,7 +166,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         query.checkpoint().map_err(BookError::Context)?;
         // Retain the exclusive mutable book handle through publication. Native
         // reads are all pinned to one prefix; no Post capability is fabricated.
-        let checked = query.with_restriction(|| -> Outcome<[u8; 32]> {
+        query.with_restriction(|| -> Outcome<[u8; 32]> {
             let at = self.db.frontier().map_err(KernelError::from)?;
             if let Err(denial) = fa_policy::current(capability, at) {
                 return Ok(Err(fa_journal::policy::refusal(&denial)));
@@ -206,13 +263,6 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 .proposal()
                 .proposal_digest()
                 .map_err(KernelError::from)?))
-        })?;
-        let proposal_digest = match checked {
-            Ok(digest) => digest,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        // One ordinary approval transaction rechecks expiry/revocation and
-        // binds the current policy epoch. Never publish per-leg approvals.
-        self.approve(cx, capability.clone(), proposal_digest).await
+        })
     }
 }

@@ -221,6 +221,12 @@ pub(super) fn approve(
                 .canonical_bytes()
                 .map_err(|error| invalid(error.to_string()))?,
         )?,
+        principal::SigningTarget::SettlementGroup { review, .. } => reviewed(
+            review.proposal(),
+            review
+                .canonical_bytes()
+                .map_err(|error| invalid(error.to_string()))?,
+        )?,
     };
     // Freeze the complete review for both exchanges. In particular, a
     // settlement submission must recheck its original open-item witnesses.
