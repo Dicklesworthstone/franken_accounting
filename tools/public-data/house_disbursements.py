@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import calendar
 from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator
 import csv
 import datetime as dt
 from decimal import Decimal, localcontext
@@ -219,15 +220,14 @@ def service_date(value: str) -> dict:
         return {"literal": value, "parsed_iso": None, "status": "unparsed_as_published", "reason": str(error)}
 
 
-def decode_records(raw: bytes, kind: str, spec: dict) -> list[dict]:
+def iter_records(raw: bytes, kind: str, spec: dict) -> Iterator[dict]:
     verify_source(raw, kind, spec)
     expected_headers = DETAIL_HEADERS if kind == "detail" else SUMMARY_HEADERS
     try:
-        reader = csv.reader(io.StringIO(raw.decode(spec["encoding"], errors="strict"), newline=""), strict=True)
+        reader = csv.reader(io.TextIOWrapper(io.BytesIO(raw), encoding=spec["encoding"], newline=""), strict=True)
         original_headers = next(reader)
         headers = tuple(value.strip() for value in original_headers)
         require(headers == expected_headers, f"{kind} source header drift")
-        result = []
         previous_line = reader.line_num
         for ordinal, fields in enumerate(reader, 1):
             require(len(fields) == len(headers), f"{kind} record {ordinal} has an incorrect field count")
@@ -244,57 +244,83 @@ def decode_records(raw: bytes, kind: str, spec: dict) -> list[dict]:
                 if original["SORT SEQUENCE"] == "DETAIL":
                     require(original["DATA SOURCE"] in {"AP", "AR", "GL"},
                             f"detail record {ordinal}: unknown data source stream")
-            result.append({
+            yield {
                 "row_id": f"{spec['id']}:{kind}:{spec[kind]['sha256'][:16]}:{ordinal:06}",
                 "source_kind": kind, "source_sha256": spec[kind]["sha256"],
                 "record_ordinal": ordinal, "physical_line_start": previous_line + 1,
                 "physical_line_end": reader.line_num,
                 "record_sha256": sha256(json_bytes({"headers": original_headers, "fields": fields})),
                 "raw_fields": original,
-            })
+            }
             previous_line = reader.line_num
-        return result
     except (UnicodeError, csv.Error, StopIteration) as error:
         raise DataError(f"{kind} source encoding or CSV structure is invalid") from error
 
 
-def source_census(detail: list[dict], summary: list[dict], spec: dict) -> dict:
-    rows = [row["raw_fields"] for row in detail]
-    activity = [row for row in rows if row["SORT SEQUENCE"] == "DETAIL"]
-    amounts = [reference_minor(row["AMOUNT"]) for row in activity]
-    # The full publication is retained even when an unselected organization
-    # contains a malformed date. Its diagnostic is explicit in profile(); the
-    # required accounting date is enforced when that organization is prepared.
-    dates = [service_date(row["TRANSACTION DATE"])["parsed_iso"] for row in activity]
-    result = {
-        "record_count": len(rows), "detail_rows": len(activity),
-        "subtotal_rows": sum(row["SORT SEQUENCE"] == "SUBTOTAL" for row in rows),
-        "office_total_rows": sum(row["SORT SEQUENCE"] == "GRAND TOTAL FOR ORGANIZATION" for row in rows),
-        "summary_rows": len(summary), "organization_count": len({row["ORGANIZATION"] for row in activity}),
-        "positive_rows": sum(value > 0 for value in amounts),
-        "negative_rows": sum(value < 0 for value in amounts),
-        "zero_rows": sum(value == 0 for value in amounts),
-        "positive_minor": str(checked_minor(sum(value for value in amounts if value > 0))),
-        "negative_minor": str(checked_minor(sum(value for value in amounts if value < 0))),
-        "net_minor": str(checked_minor(sum(amounts))),
-        "duplicate_detail_rows": len(activity) - len({tuple(row.values()) for row in activity}),
-        "missing_transaction_dates": sum(not row["TRANSACTION DATE"].strip() for row in activity),
-        "outside_quarter_transaction_dates": sum(
-            date is not None and not spec["period_start"] <= date < spec["period_end"] for date in dates
-        ),
-        "unparsed_service_dates": sum(service_date(row[column])["status"] == "unparsed_as_published"
-                                      for row in activity for column in ("PERFORM START DT", "PERFORM END DT")),
-        "data_sources": dict(sorted(Counter(row["DATA SOURCE"] for row in activity).items())),
-    }
+def decode_records(raw: bytes, kind: str, spec: dict) -> list[dict]:
+    return list(iter_records(raw, kind, spec))
+
+
+def source_census(detail: Iterable[dict], summary: Iterable[dict], spec: dict) -> dict:
+    counts = Counter()
+    amounts = Counter()
+    streams = Counter()
+    organizations = set()
+    seen = set()
+    for record in detail:
+        row = record["raw_fields"]
+        counts["record_count"] += 1
+        kind = row["SORT SEQUENCE"]
+        if kind != "DETAIL":
+            counts["subtotal_rows" if kind == "SUBTOTAL" else "office_total_rows"] += 1
+            continue
+        counts["detail_rows"] += 1
+        amount = reference_minor(row["AMOUNT"])
+        sign = "positive" if amount > 0 else "negative" if amount < 0 else "zero"
+        counts[sign + "_rows"] += 1
+        amounts[sign] += amount
+        organizations.add(row["ORGANIZATION"])
+        streams[row["DATA SOURCE"]] += 1
+        # NUL was rejected during CSV validation. This key preserves all field
+        # boundaries and exact text, including blanks, with one allocation.
+        seen.add("\0".join(row.values()).encode("utf-8"))
+        timestamp = row["TRANSACTION DATE"]
+        if not timestamp.strip():
+            counts["missing_transaction_dates"] += 1
+        else:
+            date = service_date(timestamp)["parsed_iso"]
+            if date is not None and not spec["period_start"] <= date < spec["period_end"]:
+                counts["outside_quarter_transaction_dates"] += 1
+        for name in ("PERFORM START DT", "PERFORM END DT"):
+            if service_date(row[name])["status"] == "unparsed_as_published":
+                counts["unparsed_service_dates"] += 1
+
+    result = {name: counts[name] for name in (
+        "record_count", "detail_rows", "subtotal_rows", "office_total_rows", "positive_rows", "negative_rows",
+        "zero_rows", "missing_transaction_dates", "outside_quarter_transaction_dates", "unparsed_service_dates",
+    )}
+    result.update(summary_rows=sum(1 for _ in summary), organization_count=len(organizations),
+                  positive_minor=str(checked_minor(amounts["positive"])),
+                  negative_minor=str(checked_minor(amounts["negative"])), net_minor=str(checked_minor(sum(amounts.values()))),
+                  duplicate_detail_rows=counts["detail_rows"] - len(seen), data_sources=dict(sorted(streams.items())))
     require(result == spec["controls"], "full source census differs from independently pinned controls")
     return result
 
 
-def read_sources(detail: bytes, summary: bytes, spec: dict) -> tuple[list[dict], list[dict], dict]:
+def read_sources(detail: bytes, summary: bytes, spec: dict, *,
+                 organization: str | None = None) -> tuple[list[dict], list[dict], dict]:
     validate_spec(spec)
-    detail_rows = decode_records(detail, "detail", spec)
-    summary_rows = decode_records(summary, "summary", spec)
-    return detail_rows, summary_rows, source_census(detail_rows, summary_rows, spec)
+    detail_rows, summary_rows = [], []
+
+    def retain(records: Iterable[dict], selected: list[dict]) -> Iterator[dict]:
+        for record in records:
+            if organization is None or record["raw_fields"]["ORGANIZATION"] == organization:
+                selected.append(record)
+            yield record
+
+    census = source_census(retain(iter_records(detail, "detail", spec), detail_rows),
+                           retain(iter_records(summary, "summary", spec), summary_rows), spec)
+    return detail_rows, summary_rows, census
 
 
 def date_diagnostics(detail: list[dict], spec: dict) -> list[dict]:
@@ -504,8 +530,8 @@ def build_bundle(detail: bytes, summary: bytes, organization: str = DEFAULT_ORGA
                  *, spec: dict | None = None) -> dict[str, bytes]:
     """Return the complete immutable preparation; all accounting is still unrun."""
     spec = load_spec() if spec is None else spec
-    all_detail, all_summary, census = read_sources(detail, summary, spec)
-    records, summaries, controls = reconcile_organization(all_detail, all_summary, organization)
+    detail_rows, summary_rows, census = read_sources(detail, summary, spec, organization=organization)
+    records, summaries, controls = reconcile_organization(detail_rows, summary_rows, organization)
     pairs = {(row["program"], row["category"]): expense_account(row["program"], row["category"])
              for row in controls["category_qtd"]}
     require(len(set(pairs.values())) == len(pairs), "program/category account identity collision")

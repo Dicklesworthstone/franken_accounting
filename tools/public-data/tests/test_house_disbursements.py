@@ -153,6 +153,28 @@ class LiteralTests(unittest.TestCase):
 
 
 class SourceTests(unittest.TestCase):
+    def test_selected_office_retains_original_ordinals_and_checks_other_offices_in_the_census(self):
+        spec, detail, summary = fixture()
+        # Move the last published detail line and summary line to another office.
+        drows = list(csv.reader(io.StringIO(detail.decode(), newline="")))
+        srows = list(csv.reader(io.StringIO(summary.decode(), newline="")))
+        drows[-1][0] = srows[-1][0] = "OTHER OFFICE"
+        detail = csv_bytes(drows[0], drows[1:])
+        summary = csv_bytes(srows[0], srows[1:])
+        spec = repin(spec, detail, summary)
+        all_detail, all_summary, full_census = house.read_sources(detail, summary, spec)
+        selected, summaries, census = house.read_sources(detail, summary, spec, organization="OTHER OFFICE")
+        self.assertEqual((selected, summaries), ([all_detail[-1]], [all_summary[-1]]))
+        self.assertEqual(census, full_census)
+        self.assertEqual(census["duplicate_detail_rows"], 1)
+
+        # The modified detail is outside the selected office but still must
+        # agree with the independent full-publication gross controls.
+        drows[1][-1] = "100.26"
+        changed = csv_bytes(drows[0], drows[1:])
+        with self.assertRaisesRegex(house.DataError, "full source census"):
+            house.read_sources(changed, summary, repin(spec, changed, summary), organization="OTHER OFFICE")
+
     def test_pinned_manifest_has_full_publication_population(self):
         spec = house.load_spec()
         self.assertEqual(spec["detail"]["byte_length"], 26169448)
