@@ -157,10 +157,10 @@ verifying and extracting the original. Without `FA_BLMIS_GLANTZ_PDF`,
 the new full-source comparator tests explicitly skip their unavailable source;
 those skips are not evidence that extraction or native replay passed.
 
-### Verify a received ADS package offline
+### Issue and verify an exhibit audit package
 
 Obtain the checkpoint public key and exact signed checkpoint OID through your
-trusted channel. The original PDF, the complete ADS directory and `fa-verify`
+trusted channel. The original PDF, the complete ADS or SAF-T directory and `fa-verify`
 are sufficient inputs alongside Python, `pdftotext` and `b3sum`. The comparison opens
 no book and makes no network requests.
 
@@ -170,6 +170,12 @@ python3 -B scripts/blmis_replay.py verify-ads --account all \
   --key "$trusted_public_key" --expect-checkpoint "$selected_checkpoint_oid" \
   --fa-verify /path/to/fa-verify
 ```
+
+For SAF-T use `verify-saft` with the same arguments and the received SAF-T directory.
+Add `--with-saft` to the Glantz, Square One, or Magnify replay command to
+issue both formats at one checkpoint. The issuer reopens the resulting XML
+package through the independent recipient command and saves the verdict under
+`saft_recipient` in the replay report.
 
 Choose `--account 1ZA192` for the complete B-2 replay package, or `--account all`
 for the linked six-account replay package. The command re-extracts the pinned

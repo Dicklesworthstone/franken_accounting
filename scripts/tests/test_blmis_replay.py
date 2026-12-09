@@ -399,6 +399,39 @@ class BlmisReplayTests(unittest.TestCase):
         with self.assertRaisesRegex(replay.ledger.ReplayError, "source monetary fields"):
             replay.verify_recipient_rows(source_order, legs, absent_provenance=r"\N")
 
+    def test_original_saft_preserves_exhibit_text_and_refuses_migration_provenance(self):
+        import xml.etree.ElementTree as xml
+
+        namespace = replay.portable.SAFT_NAMESPACE
+        root = xml.Element(namespace + "AuditFile")
+        header = xml.SubElement(root, namespace + "Header")
+        xml.SubElement(header, namespace + "DefaultCurrencyCode").text = "USD"
+        xml.SubElement(header, namespace + "DefaultCurrencyScale").text = "2"
+        ledger = xml.SubElement(root, namespace + "GeneralLedgerEntries")
+        transaction = xml.SubElement(ledger, namespace + "Transaction")
+        row = dict(self.rows[0], description="cash & transfer | adjustment")
+        for field, value in (("TransactionID", "a" * 32), ("RecordedSeq", "21"),
+                             ("TransactionDate", row["date"]), ("EntryClass", "1"), ("Description", row["description"])):
+            xml.SubElement(transaction, namespace + field).text = value
+        for i, (account, amount) in enumerate(replay.source_entry_legs(row), 1):
+            line = xml.SubElement(transaction, namespace + "Line")
+            for field, value in (("RecordID", str(i)), ("AccountID", account), ("CurrencyCode", "USD"),
+                                 ("DebitAmount" if amount > 0 else "CreditAmount", replay.source.money(abs(amount))),
+                                 ("Memo", replay.source_citation(row, replay.source.SOURCE_ID))):
+                xml.SubElement(line, namespace + field).text = value
+            if i == 1:
+                xml.SubElement(line, "{urn:frankenaccounting:saft:extensions:v1}DimensionSetV1").text = "12:" + "b" * 32
+
+        def compare():
+            legs = list(replay.portable.saft_posting_rows(xml.tostring(root), require_migration=False))
+            return replay.verify_recipient_rows([row], legs, absent_provenance="")
+        self.assertEqual(compare()["displayed_text_legs_compared"], 2)
+        with self.assertRaisesRegex(ValueError, "MigratedFrom"):
+            list(replay.portable.saft_posting_rows(xml.tostring(root)))
+        xml.SubElement(transaction, namespace + "MigratedFrom").text = "another-source"
+        with self.assertRaisesRegex(replay.ledger.ReplayError, "provenance"):
+            compare()
+
     def test_signed_exhibit_key_and_pdf_role_belong_to_the_same_original(self):
         def blob(data):
             return pack("<I", len(data)) + data

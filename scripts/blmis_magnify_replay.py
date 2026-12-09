@@ -267,7 +267,7 @@ def register_parties(native: ledger.Native, output: Path) -> dict:
 
 
 def run_native(binary: Path, verifier: Path, output: Path, pdf: Path | None, *,
-               on_created: Callable[[], None] | None = None) -> dict:
+               on_created: Callable[[], None] | None = None, with_saft: bool = False) -> dict:
     manifest = source.prepare_pdf(output, pdf, on_created=on_created)
     source_rows, metadata = source.load_fixture(output / "extracted-source")
     rows = source.computation_order(source_rows)
@@ -368,6 +368,7 @@ def run_native(binary: Path, verifier: Path, output: Path, pdf: Path | None, *,
                        and document["recorded_at"] == intake["intake_recorded_at"],
                        "review or posting changed original document custody")
     selection = ledger.export_checkpointed_audit(native, output, rows[-1]["date"])
+    saft = replay.issue_exhibit_saft(native, output, selection, "magnify") if with_saft else None
     exports = [replay.verify_source_export(path, format_name, rows, posted, parties, source_id=source.SOURCE_ID)
                for path, format_name in ((output / "gl.csv", "csv-gl"), (output / "ads/GL_Detail.txt", "ads"))]
     verified = ledger.verify_checkpointed_ads(native, output / "ads", selection)
@@ -390,7 +391,7 @@ def run_native(binary: Path, verifier: Path, output: Path, pdf: Path | None, *,
             "record_silent_analytics": record_silent_analytics,
             "document_custody": native.document_custody, "original_document_readback": original_readback,
             "verified_register_periods": periods,
-            "export_source_oracles": exports, "ads_recipient_selection": selection,
+            "export_source_oracles": exports, "ads_recipient_selection": selection, **({"saft_recipient": saft} if with_saft else {}),
             "independent_verification": verified, "tamper_refusals": tamper_results,
             "commands": native.commands,
             "binaries": {"fa_sha256": ledger.sha256(native.binary), "fa_verify_sha256": ledger.sha256(native.verifier)},
@@ -419,6 +420,7 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="replay every source account using real fa and fa-verify")
     run.add_argument("--out", type=Path, required=True)
+    run.add_argument("--with-saft", action="store_true", help="also issue and verify SAF-T at the ADS checkpoint")
     run.add_argument("--pdf", type=Path, help="verified complete original PDF; otherwise download it")
     run.add_argument("--fa", type=Path, default=ROOT / "target/debug/fa")
     run.add_argument("--fa-verify", type=Path, default=ROOT / "target/debug/fa-verify")
@@ -434,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
 
     started = time.monotonic()
     try:
-        report = run_native(args.fa, args.fa_verify, args.out, args.pdf, on_created=created)
+        report = run_native(args.fa, args.fa_verify, args.out, args.pdf, on_created=created, with_saft=args.with_saft)
         report["elapsed_seconds"] = round(time.monotonic() - started, 3)
         ledger.write_json(args.out / "report.json", report)
         print(json.dumps({key: report[key] for key in ("status", "source_rows", "native_entries", "commands", "elapsed_seconds")}))

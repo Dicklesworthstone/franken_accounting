@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay Glantz or verify Glantz, Square One and Magnify ADS extracts offline.
+"""Replay Glantz or verify Glantz, Square One and Magnify audit extracts offline.
 
 The exhibit supplies transaction components and printed principal controls.
 The three-account analysis model is explicit; it is not BLMIS's original chart.
@@ -228,8 +228,12 @@ def check_source_leg(actual: dict, row: dict, account: str, signed: int, *,
                    and actual["amount"] == source.money(abs(signed))
                    and actual["currency"] == "USD" and actual["unit_scale"] == "2",
                    f"export changed source monetary fields for {row['row_id']}")
-    ledger.require(actual["description"] == row["description"]
-                   and actual["memo"] == source_citation(row, source_id)
+    description, memo = row["description"], source_citation(row, source_id)
+    if absent_provenance == r"\N":  # The lossless ADS profile escapes display text.
+        description = description.translate(portable.ADS_TEXT_ESCAPES)
+        memo = memo.translate(portable.ADS_TEXT_ESCAPES)
+    ledger.require(actual["description"] == description
+                   and actual["memo"] == memo
                    and actual["migrated_from"] == absent_provenance,
                    f"export changed source description, citation memo or original-entry provenance for {row['row_id']}")
 
@@ -280,35 +284,35 @@ def verify_recipient_rows(rows: list[dict], exported: list[dict], *, absent_prov
                           source_id: str = source.SOURCE_ID) -> dict:
     """Compare the signed recording order with the prepared exhibit posting order."""
     monetary = [row for row in rows if row["principal_movement_cents"]]
-    ledger.require(len(exported) == 2 * len(monetary), "ADS posting count differs from the selected source population")
+    ledger.require(len(exported) == 2 * len(monetary), "audit posting count differs from the selected source population")
     by_sequence: dict[int, list[dict]] = {}
     for leg in exported:
         seq = int(leg["recorded_seq"])
-        ledger.require(seq > 0 and str(seq) == leg["recorded_seq"], "invalid ADS recorded sequence")
+        ledger.require(seq > 0 and str(seq) == leg["recorded_seq"], "invalid audit recorded sequence")
         by_sequence.setdefault(seq, []).append(leg)
-    ledger.require(len(by_sequence) == len(monetary), "ADS requires one two-leg entry per source recording")
+    ledger.require(len(by_sequence) == len(monetary), "audit requires one two-leg entry per source recording")
     journal_ids = set()
     parties: dict[str, str] = {}
     for row, seq in zip(monetary, sorted(by_sequence), strict=True):
         legs = by_sequence[seq]
         ledger.require([leg["line_no"] for leg in legs] == ["1", "2"],
-                       f"ADS principal and counterpart order differs for {row['row_id']}")
+                       f"audit principal and counterpart order differs for {row['row_id']}")
         first, second = legs
         journal_id = first["entry_id"]
         ledger.require(journal_id == second["entry_id"] and journal_id not in journal_ids
                        and re.fullmatch(r"[0-9a-f]{32}", journal_id) is not None,
-                       f"ADS journal references do not identify one entry for {row['row_id']}")
+                       f"audit journal references do not identify one entry for {row['row_id']}")
         journal_ids.add(journal_id)
         dimensions = ledger.parse_dimension_set(first["dimension_set_v1"])
         ledger.require(len(dimensions) == 1 and dimensions[0]["dimension"] == PARTY_DIMENSION
                        and not ledger.parse_dimension_set(second["dimension_set_v1"]),
-                       f"ADS party attribution differs for {row['row_id']}")
+                       f"audit party attribution differs for {row['row_id']}")
         identity = dimensions[0]["value"]
         ledger.require(parties.setdefault(row["account"], identity) == identity,
-                       f"ADS changes the party value within source account {row['account']}")
+                       f"audit changes the party value within source account {row['account']}")
         for leg, (account, signed) in zip(legs, source_entry_legs(row), strict=True):
             check_source_leg(leg, row, account, signed, absent_provenance=absent_provenance, source_id=source_id)
-    ledger.require(len(set(parties.values())) == len(parties), "ADS shares a party value across distinct source accounts")
+    ledger.require(len(set(parties.values())) == len(parties), "audit shares a party value across distinct source accounts")
     return {"source_observations": len(rows), "zero_movement_observations": len(rows) - len(monetary),
             "entries": len(monetary), "monetary_and_dimension_legs": len(exported),
             "displayed_text_legs_compared": len(exported), "observed_party_values_by_source_account": parties}
@@ -362,8 +366,8 @@ def verify_original_pdf_citations(audit: portable.AuditPrefix, source_keys: dict
     return {"document_commit": pdf_commit, "role": "Source", "entries_citing_original_pdf": len(citing)}
 
 
-def verify_recipient_ads(verifier: Path, package: Path, pdf: Path, *,
-                         account: str, public_key: str, checkpoint: str) -> dict:
+def verify_recipient_audit(verifier: Path, package: Path, pdf: Path, *,
+                           account: str, public_key: str, checkpoint: str, format_name: str) -> dict:
     """Authenticate a complete received extract, then compare it to the pinned PDF."""
     if account == square_one.ACCOUNT:
         rows = square_one.read_pdf_rows(pdf)
@@ -380,14 +384,22 @@ def verify_recipient_ads(verifier: Path, package: Path, pdf: Path, *,
     cutoff = max(row["date"] for row in rows)
     binary = ledger.RuntimeFile.capture(verifier)
     package = package.resolve(strict=True)
-    ledger.require(all((package / name).is_file() and not (package / name).is_symlink()
-                       for name in portable.ADS_PUBLIC_FILES), "ADS package requires regular proof and export files")
-    audit = portable.verified_audit_prefix(package, binary, "ads", public_key.lower(), checkpoint.lower(), cutoff)
+    names = {"ads": portable.ADS_PUBLIC_FILES, "saft": portable.SAFT_PUBLIC_FILES}[format_name]
+    ledger.require(all((package / name).is_file() and not (package / name).is_symlink() for name in names),
+                   f"{format_name} package requires regular proof and export files")
+    audit = portable.verified_audit_prefix(package, binary, format_name, public_key.lower(), checkpoint.lower(), cutoff)
     monetary = [row for row in rows if row["principal_movement_cents"]]
-    audit.require_population(2 * len(monetary), len(monetary), "ads")
-    gl = package / "GL_Detail.txt"
-    exported = list(ledger.exported_rows(gl, "ads"))
-    absent = export_absent_provenance(gl, "ads")
+    audit.require_population(2 * len(monetary), len(monetary), format_name)
+    if format_name == "ads":
+        gl = package / "GL_Detail.txt"
+        exported = list(ledger.exported_rows(gl, format_name))
+        absent = export_absent_provenance(gl, format_name)
+    else:
+        gl = package / "SAF-T.xml"
+        xml = gl.read_bytes()
+        ledger.require(source.digest(xml) == audit.submitted[gl.name]["sha256"], "SAF-T XML changed after verification")
+        exported = list(portable.saft_posting_rows(xml, require_migration=False))
+        absent = ""
     book = bytes.fromhex(audit.manifest["book_id"])
     parties = {code: portable.source_vid(b"fa:vid:dimension-value:v1", book, b"party",
                                          f"BLMIS-{code}".encode())[::-1].hex() for code in {r["account"] for r in monetary}}
@@ -401,12 +413,34 @@ def verify_recipient_ads(verifier: Path, package: Path, pdf: Path, *,
         comparison["starred_withholding_observations"] = sum(row["star"] for row in rows)
     for pin in (binary, original):
         pin.check()
-    portable.proof_file_snapshot(package, names=portable.ADS_PUBLIC_FILES, expected=audit.submitted)
+    portable.proof_file_snapshot(package, names=names, expected=audit.submitted)
     return {"status": "PASS", "source_id": source_id, "source_account_selection": account,
-            "source_pdf_sha256": pdf_hash, "ads_gl_sha256": audit.submitted[gl.name]["sha256"],
-            "ads_bundle_sha256": audit.submitted["ADS_Proof.fab"]["sha256"], "proof_files": audit.submitted,
+            "source_pdf_sha256": pdf_hash, "format": format_name, f"{format_name}_gl_sha256": audit.submitted[gl.name]["sha256"],
+            f"{format_name}_bundle_sha256": audit.submitted[names[0]]["sha256"], "proof_files": audit.submitted,
             "verifier_sha256": binary.digest, "native_verifier_checks": len(audit.native["checks"]),
             "recipient_selection": audit.selection, "original_pdf_citations": citations, **comparison}
+
+
+def verify_recipient_ads(verifier: Path, package: Path, pdf: Path, *,
+                         account: str, public_key: str, checkpoint: str) -> dict:
+    return verify_recipient_audit(verifier, package, pdf, account=account, public_key=public_key,
+                                  checkpoint=checkpoint, format_name="ads")
+
+
+def issue_exhibit_saft(native: ledger.Native, output: Path, selection: dict, account: str) -> dict:
+    """Issue SAF-T from the same closed set of postings as the existing ADS export."""
+    package = output / "saft"
+    receipt = native.call("export", "saft", "--as-of", selection["effective_through"], "--state",
+                          selection["state_oid"], "--out", package, "--with-proofs")["data"]
+    proof = receipt["proof"]
+    ledger.require(receipt["account_scope"] is None and receipt["effective_through"] == selection["effective_through"]
+                   and receipt["known_at"] == proof["through_seq"] == selection["through_seq"]
+                   and proof["state"] == selection["state_oid"]
+                   and proof["checkpoint_public_key"] == selection["checkpoint_public_key"],
+                   "SAF-T exporter changed the selected checkpoint or fiscal cutoff")
+    return verify_recipient_audit(native.verifier, package, output / "source.pdf", account=account,
+                                  public_key=selection["checkpoint_public_key"], checkpoint=selection["checkpoint_oid"],
+                                  format_name="saft")
 
 
 def check_ledger(data: dict, rows: list[dict], posted: dict[str, dict], *, empty: bool = False,
@@ -717,7 +751,7 @@ def check_transfer_pairs(rows: list[dict], reports: dict[str, dict], posted: dic
 
 
 def run_native(binary: Path, verifier: Path, output: Path, pdf: Path | None, *,
-               on_created: Callable[[], None] | None = None) -> dict:
+               on_created: Callable[[], None] | None = None, with_saft: bool = False) -> dict:
     # PDF acquisition, exact extraction, printed controls and normalization
     # must succeed before the first native command can create a book.
     manifest = source.prepare_pdf(output, pdf, on_created=on_created)
@@ -799,6 +833,7 @@ def run_native(binary: Path, verifier: Path, output: Path, pdf: Path | None, *,
         native.call("verify", "registers", "--period", period)
     native.call("verify", "projections")
     selection = ledger.export_checkpointed_audit(native, output, rows[-1]["date"])
+    saft = issue_exhibit_saft(native, output, selection, source.ACCOUNT) if with_saft else None
     export_oracles = [verify_source_export(output / "gl.csv", "csv-gl", rows, posted, party),
                       verify_source_export(output / "ads/GL_Detail.txt", "ads", rows, posted, party)]
     verified = ledger.verify_checkpointed_ads(native, output / "ads", selection)
@@ -823,7 +858,7 @@ def run_native(binary: Path, verifier: Path, output: Path, pdf: Path | None, *,
             "export_source_oracles": export_oracles,
             "verified_register_periods": register_periods,
             "independent_verification": verified, "tamper_refusal": refused, "tamper_mutation": mutation,
-            "ads_recipient_selection": selection,
+            "ads_recipient_selection": selection, **({"saft_recipient": saft} if with_saft else {}),
             "dimension_tamper_refusal": dimension_refused, "dimension_tamper_mutation": dimension_mutation,
             "binaries": {"fa_sha256": ledger.sha256(native.binary), "fa_verify_sha256": ledger.sha256(native.verifier)},
             "driver_sha256": ledger.sha256(Path(__file__)),
@@ -849,7 +884,7 @@ def run_native(binary: Path, verifier: Path, output: Path, pdf: Path | None, *,
 
 
 def run_glantz_native(binary: Path, verifier: Path, output: Path, pdf: Path | None, *,
-                      on_created: Callable[[], None] | None = None) -> dict:
+                      on_created: Callable[[], None] | None = None, with_saft: bool = False) -> dict:
     """Replay all six published accounts without repairing inconsistent source cells."""
     manifest = source.prepare_glantz(output, pdf=pdf, on_created=on_created)
     original_rows, metadata = source.load_glantz_fixture(output)
@@ -953,6 +988,7 @@ def run_glantz_native(binary: Path, verifier: Path, output: Path, pdf: Path | No
                        and current["recorded_at"] == intake["intake_recorded_at"],
                        "review or posting changed the original source document custody")
     selection = ledger.export_checkpointed_audit(native, output, last_date)
+    saft = issue_exhibit_saft(native, output, selection, "all") if with_saft else None
     export_oracles = [verify_source_export(output / "gl.csv", "csv-gl", rows, posted, parties),
                       verify_source_export(output / "ads/GL_Detail.txt", "ads", rows, posted, parties)]
     verified = ledger.verify_checkpointed_ads(native, output / "ads", selection)
@@ -979,7 +1015,7 @@ def run_glantz_native(binary: Path, verifier: Path, output: Path, pdf: Path | No
             "unpaired_transfer_credit_scope": "The other 13 transfer rows retain trustee-credited principal as explicit inputs",
             "export_source_oracles": export_oracles, "verified_register_periods": register_periods,
             "independent_verification": verified, "tamper_refusals": tamper_results,
-            "ads_recipient_selection": selection,
+            "ads_recipient_selection": selection, **({"saft_recipient": saft} if with_saft else {}),
             "commands": native.commands,
             "binaries": {"fa_sha256": ledger.sha256(native.binary), "fa_verify_sha256": ledger.sha256(native.verifier)},
             "driver_sha256": ledger.sha256(Path(__file__)),
@@ -1014,14 +1050,16 @@ def main(argv: list[str] | None = None) -> int:
                      help="all replays all six published accounts and reports their source discrepancies explicitly")
     run.add_argument("--fa", type=Path, default=ROOT / "target/debug/fa")
     run.add_argument("--fa-verify", type=Path, default=ROOT / "target/debug/fa-verify")
-    verify = commands.add_parser("verify-ads", help="authenticate a received ADS package and compare it to the original exhibit")
-    verify.add_argument("--account", choices=(source.ACCOUNT, "all", square_one.ACCOUNT, "magnify"), required=True,
-                        help="original exhibit population that the complete package represents")
-    verify.add_argument("--pdf", type=Path, required=True, help="already acquired original PDF for the selected exhibit")
-    verify.add_argument("--package", type=Path, required=True, help="received ADS package directory")
-    verify.add_argument("--key", required=True, help="independently trusted checkpoint public key in hex")
-    verify.add_argument("--expect-checkpoint", required=True, help="independently selected signed checkpoint OID in hex")
-    verify.add_argument("--fa-verify", type=Path, default=ROOT / "target/debug/fa-verify")
+    run.add_argument("--with-saft", action="store_true", help="also issue and verify SAF-T at the ADS checkpoint")
+    for format_name in ("ads", "saft"):
+        verify = commands.add_parser(f"verify-{format_name}", help=f"verify {format_name} against the original exhibit")
+        verify.add_argument("--account", choices=(source.ACCOUNT, "all", square_one.ACCOUNT, "magnify"), required=True,
+                            help="original exhibit population that the complete package represents")
+        verify.add_argument("--pdf", type=Path, required=True, help="already acquired original PDF for the selected exhibit")
+        verify.add_argument("--package", type=Path, required=True, help="received signed audit package directory")
+        verify.add_argument("--key", required=True, help="independently trusted checkpoint public key in hex")
+        verify.add_argument("--expect-checkpoint", required=True, help="independently selected signed checkpoint OID in hex")
+        verify.add_argument("--fa-verify", type=Path, default=ROOT / "target/debug/fa-verify")
     args = parser.parse_args(argv)
     if not args.fa_verify.is_file() or (args.command == "run" and not args.fa.is_file()):
         error = ("Build fa and fa-verify first, or pass --fa and --fa-verify" if args.command == "run"
@@ -1036,13 +1074,14 @@ def main(argv: list[str] | None = None) -> int:
 
     started = time.monotonic()
     try:
-        if args.command == "verify-ads":
-            report = verify_recipient_ads(args.fa_verify, args.package, args.pdf, account=args.account,
-                                          public_key=args.key, checkpoint=args.expect_checkpoint)
+        if args.command in ("verify-ads", "verify-saft"):
+            report = verify_recipient_audit(args.fa_verify, args.package, args.pdf, account=args.account,
+                                            public_key=args.key, checkpoint=args.expect_checkpoint,
+                                            format_name=args.command.removeprefix("verify-"))
             print(json.dumps(report))
             return 0
         driver = run_glantz_native if args.account == "all" else run_native
-        report = driver(args.fa, args.fa_verify, args.out, args.pdf, on_created=output_created)
+        report = driver(args.fa, args.fa_verify, args.out, args.pdf, on_created=output_created, with_saft=args.with_saft)
         report["elapsed_seconds"] = round(time.monotonic() - started, 3)
         ledger.write_json(args.out / "report.json", report)
         print(json.dumps({field: report[field] for field in ("status", "source_rows", "native_entries", "commands", "elapsed_seconds")}))

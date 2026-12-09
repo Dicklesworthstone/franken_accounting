@@ -1028,14 +1028,14 @@ def saft_field(node: ET.Element, name: str, *, namespace: str = SAFT_NAMESPACE, 
     return children[0].text or ""
 
 
-def saft_transaction_elements(root: ET.Element):
+def saft_transaction_elements(root: ET.Element, *, require_migration: bool = True):
     seen = set()
     for transaction in root.findall(f"{SAFT_NAMESPACE}GeneralLedgerEntries/{SAFT_NAMESPACE}Transaction"):
         identity = saft_field(transaction, "TransactionID")
         require(identity not in seen, "SAF-T repeats a transaction identity")
         seen.add(identity)
         yield transaction, {"entry_id": identity, "recorded_seq": saft_field(transaction, "RecordedSeq"),
-                            "migrated_from": saft_field(transaction, "MigratedFrom")}
+                            "migrated_from": saft_field(transaction, "MigratedFrom", optional=not require_migration)}
 
 
 def saft_transactions(xml: bytes) -> Iterable[dict]:
@@ -1044,20 +1044,20 @@ def saft_transactions(xml: bytes) -> Iterable[dict]:
         yield fields
 
 
-def house_saft_rows(xml: bytes) -> Iterable[dict]:
+def saft_posting_rows(xml: bytes, *, require_migration: bool = True) -> Iterable[dict]:
     root = saft_root(xml)
     headers = root.findall(SAFT_NAMESPACE + "Header")
     require(len(headers) == 1 and saft_field(headers[0], "DefaultCurrencyCode") == "USD",
-            "House SAF-T requires its original USD denomination")
+            "source SAF-T requires its original USD denomination")
     scale = saft_field(headers[0], "DefaultCurrencyScale")
-    for transaction, identity in saft_transaction_elements(root):
+    for transaction, identity in saft_transaction_elements(root, require_migration=require_migration):
         entry = {**identity, "effective_date": saft_field(transaction, "TransactionDate"),
                  "entry_class": saft_field(transaction, "EntryClass"),
                  "description": saft_field(transaction, "Description")}
         for line in transaction.findall(SAFT_NAMESPACE + "Line"):
             debit = line.find(SAFT_NAMESPACE + "DebitAmount") is not None
             credit = line.find(SAFT_NAMESPACE + "CreditAmount") is not None
-            require(debit != credit, "House SAF-T line requires one signed side")
+            require(debit != credit, "SAF-T line requires one signed side")
             yield {**entry, "line_no": saft_field(line, "RecordID"), "account_code": saft_field(line, "AccountID"),
                    "side": "D" if debit else "C", "amount": saft_field(line, "DebitAmount" if debit else "CreditAmount"),
                    "currency": saft_field(line, "CurrencyCode"), "unit_scale": scale,
@@ -1281,7 +1281,7 @@ def house_audit_export(directory: Path, command: str, normalized: bytes, expecte
         xml = (directory / "SAF-T.xml").read_bytes()
         require(hashlib.sha256(xml).hexdigest() == submitted["SAF-T.xml"]["sha256"],
                 "House SAF-T XML changed after native admission")
-        exported = house_saft_rows(xml)
+        exported = saft_posting_rows(xml)
     else:
         detail = directory / "GL_Detail.txt"
         coordinate = tomllib.loads((directory / "ADS_Coordinate_Certificate.toml").read_text(encoding="utf-8"))
