@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Produce and verify portable public-ledger reports.
 
-Export a completed public_ledger.py replay or verify a received report or ADS
+Export a completed public_ledger.py replay or verify a received report, ADS or SAF-T
 package against the original publication. The standalone fa-verify authenticates
 the package and computes document commitments. This helper checks source
 citations and compares report cells or posting legs.
@@ -26,11 +26,12 @@ import sys
 import tempfile
 import time
 import tomllib
+import xml.etree.ElementTree as ET
 
 from public_ledger import (
     ADS_ESCAPED_FORMATS, DIMENSION_COLUMNS, PERIODS, SOURCE_SYSTEM, ReplayError, RuntimeFile, dimension_code,
     dimension_oracle, exported_rows, input_provenance, original_bytes, period_end, preparation_artifacts,
-    read_fact, require_ads_dimension_proof, require_ads_recipient_proof, source_leg_dimensions, verify_exported_legs,
+    read_fact, require_audit_dimension_proof, require_audit_recipient_proof, source_leg_dimensions, verify_exported_legs,
 )
 from public_ledger_source import BALANCE_BOUNDARIES, SourceError, amount_cents, read_agency
 
@@ -39,6 +40,8 @@ PUBLIC_FILES = ("report.fab", "checkpoint.bin", "report.receipt")
 HOUSE_PUBLIC_FILES = ("quarter.fab", "report.checkpoint", "quarter.receipt")
 ADS_PUBLIC_FILES = ("ADS_Proof.fab", "ADS_Proof.receipt", "ADS_Coordinate_Certificate.toml",
                     "GL_Detail.txt", "Chart_of_Accounts.txt", "Trial_Balance.txt")
+SAFT_PUBLIC_FILES = ("SAFT_Proof.fab", "SAFT_Proof.receipt", "SAF-T.xml")
+SAFT_NAMESPACE = "{urn:OECD:StandardAuditFile-Taxation/2.00}"
 MAX_PUBLIC_COMPRESSED_BYTES = 2 * 1024 * 1024
 NATIVE_REPORT_REGISTRIES = ("account_types", "entry_classes", "units", "foundations")
 SPREADSHEET_KIND = 18
@@ -965,7 +968,7 @@ def reconcile_omes_postings(manifest: dict, imports: list[dict], postings: dict[
     return {"entries": entries, "legs": legs, "tagged_legs": tagged}
 
 
-def ads_source_entries(manifest: dict, rows: Iterable[dict], *, escaped: bool) -> dict[str, tuple[str, int]]:
+def audit_source_entries(manifest: dict, rows: Iterable[dict], *, escaped: bool) -> dict[str, tuple[str, int]]:
     """Resolve the displayed migration labels before comparing every proven leg."""
     expected = {f"{SOURCE_SYSTEM}:{entry}": entry for run in manifest["runs"] for entry in run["entry_ids"]}
     if escaped:
@@ -977,20 +980,46 @@ def ads_source_entries(manifest: dict, rows: Iterable[dict], *, escaped: bool) -
         label = row["migrated_from"]
         identity = row["entry_id"]
         require(label in expected and re.fullmatch(r"[0-9a-f]{32}", identity) is not None,
-                "ADS displays a migration label or journal identity outside the original source preparation")
+                "audit extract displays a migration label or journal identity outside the original source preparation")
         coordinate = (identity, int(row["recorded_seq"]))
         require(identities.setdefault(expected[label], coordinate) == coordinate,
-                f"ADS divides source group {expected[label]} across journal entries or sequences")
+                f"audit extract divides source group {expected[label]} across journal entries or sequences")
     require(identities.keys() == set(expected.values())
             and len({identity for identity, _ in identities.values()}) == len(identities),
-            "ADS migration labels do not identify every prepared source entry exactly once")
+            "audit migration labels do not identify every prepared source entry exactly once")
     return identities
 
 
-def verify_omes_ads(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="Verify a complete OMES ADS package against its original CSV.",
+def saft_transactions(xml: bytes) -> Iterable[dict]:
+    """Read source labels from the exact XML accepted by the native SAF-T verifier."""
+    require(b"<!" not in xml, "unexpected declaration in the signed SAF-T profile")
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError as error:
+        raise ValueError(f"invalid SAF-T XML: {error}") from error
+    ns = SAFT_NAMESPACE
+    ledgers = root.findall(ns + "GeneralLedgerEntries")
+    require(root.tag == ns + "AuditFile" and len(ledgers) == 1, "expected one SAF-T general ledger")
+    seen = set()
+    for transaction in ledgers[0].findall(ns + "Transaction"):
+        def field(name: str) -> str:
+            nodes = transaction.findall(ns + name)
+            require(len(nodes) == 1 and len(nodes[0]) == 0 and nodes[0].text is not None,
+                    f"expected one SAF-T transaction {name}")
+            return nodes[0].text
+
+        identity = field("TransactionID")
+        require(identity not in seen, "SAF-T repeats a transaction identity")
+        seen.add(identity)
+        yield {"entry_id": identity, "recorded_seq": field("RecordedSeq"), "migrated_from": field("MigratedFrom")}
+
+
+def verify_omes_audit(argv: list[str], command: str) -> int:
+    files = {"ads": ADS_PUBLIC_FILES, "saft": SAFT_PUBLIC_FILES}[command]
+    bundle_name = files[0]
+    parser = argparse.ArgumentParser(description=f"Verify a complete OMES {command} package against its original CSV.",
                                      allow_abbrev=False)
-    parser.add_argument("--package", type=Path, required=True, help="received signed ADS directory")
+    parser.add_argument("--package", type=Path, required=True, help="received signed audit package directory")
     parser.add_argument("--source", type=Path, required=True, help="pinned distribution or complete agency CSV")
     parser.add_argument("--agency", required=True, help="five-digit OMES business-unit code")
     parser.add_argument("--balance-boundary", choices=BALANCE_BOUNDARIES, default="fund-class")
@@ -1003,25 +1032,27 @@ def verify_omes_ads(argv: list[str]) -> int:
             require(re.fullmatch(r"[0-9a-f]{64}", value) is not None, f"{name} must be 64 lowercase hex digits")
         require(re.fullmatch(r"[0-9]{5}", args.agency) is not None, "agency must be a five-digit OMES business-unit code")
         directory = args.package.resolve(strict=True)
-        submitted = proof_file_snapshot(directory, names=ADS_PUBLIC_FILES)
-        bundle = (directory / "ADS_Proof.fab").read_bytes()
-        require(hashlib.sha256(bundle).hexdigest() == submitted["ADS_Proof.fab"]["sha256"],
-                "ADS proof bundle changed during admission")
+        submitted = proof_file_snapshot(directory, names=files)
+        bundle = (directory / bundle_name).read_bytes()
+        require(hashlib.sha256(bundle).hexdigest() == submitted[bundle_name]["sha256"],
+                "audit proof bundle changed during admission")
         verifier = RuntimeFile.capture(args.fa_verify)
         cutoff = period_end(12)
         day = (dt.date.fromisoformat(cutoff) - dt.date(1970, 1, 1)).days
-        native = run_recipient_verifier(verifier, ["ads", str(directory), "--key", args.key,
+        native = run_recipient_verifier(verifier, [command, str(directory), "--key", args.key,
                                         "--through", str(day), "--expect-checkpoint", args.expect_checkpoint,
-                                        "--require-entry-ids"])
+                                        "--require-entry-ids", "--unit-definition", "0:USD:2"])
         source = RuntimeFile.capture(args.source)
         prepared, artifacts = preparation_artifacts(source.path, args.agency, balance_boundary=args.balance_boundary)
-        extract = require_ads_dimension_proof(native, prepared["monetary_rows"])
+        extract = require_audit_dimension_proof(native, prepared["monetary_rows"], command)
+        require(type(extract.get("denomination_rows")) is int and extract["denomination_rows"] == prepared["monetary_rows"],
+                "native audit verifier did not check every source row against USD at scale two")
         selection = {"account_scope": None, "effective_through": cutoff, "checkpoint_oid": args.expect_checkpoint,
                      "through_seq": extract["known_at_seq"]}
-        require_ads_recipient_proof(native, prepared["monetary_rows"], selection=selection)
+        require_audit_recipient_proof(native, prepared["monetary_rows"], selection=selection, command=command)
         bundle_manifest, body, prefix = authenticated_ads_prefix(bundle, native)
         require(bundle_manifest["branch_id"] == "0" * 32 and bundle_manifest["through_seq"] == selection["through_seq"],
-                "OMES ADS must cover the selected trunk prefix")
+                "OMES audit extract must cover the selected trunk prefix")
         book = bytes.fromhex(bundle_manifest["book_id"])
         records, witnesses = ads_migration_witnesses(body, prefix.value, bundle_manifest["leaf_count"])
         commitment = csv_bytes_commit(verifier, artifacts["original-agency.csv"])
@@ -1032,22 +1063,36 @@ def verify_omes_ads(argv: list[str]) -> int:
         require(imports is not None, "native migration source witnesses differ from the selected CSV normalization or census")
         entry_count = sum(len(run["entry_ids"]) for run in prepared["runs"])
         require(type(extract.get("authenticated_entry_ids")) is int and extract["authenticated_entry_ids"] == entry_count,
-                "native ADS verifier did not authenticate every displayed journal entry ID")
+                "native audit verifier did not authenticate every displayed journal entry ID")
         require(extract["entries"] == citations["original CSV"]["entries_citing_source"] == entry_count,
-                "proven ADS entries, original CSV citations and prepared source entries differ")
+                "proven audit entries, original CSV citations and prepared source entries differ")
 
-        detail = directory / "GL_Detail.txt"
-        coordinate = tomllib.loads((directory / "ADS_Coordinate_Certificate.toml").read_text(encoding="utf-8"))
-        displayed = ads_source_entries(prepared, exported_rows(detail, "ads"),
-                                       escaped=coordinate["format"] in ADS_ESCAPED_FORMATS)
+        if command == "ads":
+            detail = directory / "GL_Detail.txt"
+            coordinate = tomllib.loads((directory / "ADS_Coordinate_Certificate.toml").read_text(encoding="utf-8"))
+            displayed = audit_source_entries(prepared, exported_rows(detail, "ads"),
+                                             escaped=coordinate["format"] in ADS_ESCAPED_FORMATS)
+        else:
+            xml = (directory / "SAF-T.xml").read_bytes()
+            require(hashlib.sha256(xml).hexdigest() == submitted["SAF-T.xml"]["sha256"],
+                    "SAF-T XML changed since admission")
+            displayed = audit_source_entries(prepared, saft_transactions(xml), escaped=False)
         dimensions = source_dimension_identities(prepared["dimensions"], book)
         posting_comparison = reconcile_omes_postings(prepared, imports, postings, source_account_identities(prepared, book),
                                                      dimensions, displayed_entries=displayed)
-        entry_ids = {entry: identity for entry, (identity, _) in displayed.items()}
-        comparison = verify_exported_legs(prepared, entry_ids, dimensions, detail, "ads")
+        if command == "ads":
+            entry_ids = {entry: identity for entry, (identity, _) in displayed.items()}
+            comparison = verify_exported_legs(prepared, entry_ids, dimensions, detail, "ads")
+        else:
+            # Native replay binds each XML transaction ID, ordered monetary leg
+            # and dimension set. The source comparison above binds those same
+            # proposals to every original OMES source row and displayed label.
+            comparison = {"format": "saft", "transactions": len(displayed), "rows": extract["rows"],
+                          "dimension_rows": extract["dimension_rows"], "denomination_rows": extract["denomination_rows"],
+                          "xml_sha256": submitted["SAF-T.xml"]["sha256"]}
         require(prepared["input_sha256"] == source.digest, "original source CSV changed during verification")
         source.check()
-        proof_file_snapshot(directory, names=ADS_PUBLIC_FILES, expected=submitted)
+        proof_file_snapshot(directory, names=files, expected=submitted)
         verifier.check()
     except (OSError, ValueError, KeyError, ReplayError, SourceError, subprocess.SubprocessError) as error:
         print(json.dumps({"status": "FAIL", "error": str(error)}, sort_keys=True), file=sys.stderr)
@@ -1055,7 +1100,7 @@ def verify_omes_ads(argv: list[str]) -> int:
     print(json.dumps({"status": "PASS", "agency": args.agency, "balance_boundary": args.balance_boundary,
                       "source_observations": prepared["source_rows"], "zero_observations": len(prepared["zero_rows"]),
                       "source_input_sha256": source.digest, "agency_csv_sha256": prepared["original_selection_sha256"],
-                      "proof_bundle_sha256": submitted["ADS_Proof.fab"]["sha256"], "verifier_sha256": verifier.digest,
+                      "proof_bundle_sha256": submitted[bundle_name]["sha256"], "verifier_sha256": verifier.digest,
                       "native_verifier_checks": len(native["checks"]), "entries": entry_count,
                       "recipient_selection": selection, "original_source_citations": citations["original CSV"],
                       "normalized_imports": imports, "source_postings": posting_comparison,
@@ -1275,9 +1320,9 @@ def main(argv: list[str] | None = None) -> int:
         return verify_existing(argv[1:])
     if argv[:1] == ["verify-house"]:
         return verify_house(argv[1:])
-    if argv[:1] == ["verify-ads"]:
-        return verify_omes_ads(argv[1:])
-    parser = argparse.ArgumentParser(description=__doc__, epilog="Use verify, verify-house or verify-ads to check a received package.")
+    if argv[:1] in (["verify-ads"], ["verify-saft"]):
+        return verify_omes_audit(argv[1:], argv[0].removeprefix("verify-"))
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Use verify, verify-house, verify-ads or verify-saft to check a received package.")
     parser.add_argument("--run", required=True, type=Path, help="completed public-ledger output")
     parser.add_argument("--out", required=True, type=Path, help="new sibling proof directory")
     parser.add_argument("--fa", required=True, type=Path)

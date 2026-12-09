@@ -992,29 +992,39 @@ def verify_exported_legs(manifest: dict, entry_ids: dict[str, str], dimension_va
             "untagged_rows": len(seen) - tagged, "dimension_encoding": DIMENSION_ENCODING}
 
 
-def require_ads_dimension_proof(report: dict, rows: int) -> dict:
-    require(report.get("tool") == "fa-verify" and report.get("command") == "ads"
-            and report.get("verdict") == "verified", "ADS verification did not succeed")
-    checks = [check for check in report.get("checks", []) if check.get("check") == "ads_extract"]
+def require_audit_dimension_proof(report: dict, rows: int, command: str) -> dict:
+    require(command in ("ads", "saft"), "unsupported audit extract")
+    require(report.get("tool") == "fa-verify" and report.get("command") == command
+            and report.get("verdict") == "verified", f"{command} verification did not succeed")
+    checks = [check for check in report.get("checks", []) if check.get("check") == f"{command}_extract"]
     require(len(checks) == 1 and checks[0].get("result") == "pass",
-            "ADS verifier did not prove the extract")
+            f"{command} verifier did not prove the extract")
     detail = checks[0].get("detail", {})
     coverage = detail.get("dimension_rows")
     require(type(coverage) is int and coverage == rows and detail.get("rows") == rows,
-            "ADS verifier did not authenticate dimensions on every exported source row")
+            f"{command} verifier did not authenticate dimensions on every exported source row")
     return detail
 
 
-def require_ads_recipient_proof(report: dict, rows: int, *, selection: dict) -> None:
-    extract = require_ads_dimension_proof(report, rows)
+def require_ads_dimension_proof(report: dict, rows: int) -> dict:
+    return require_audit_dimension_proof(report, rows, "ads")
+
+
+def require_audit_recipient_proof(report: dict, rows: int, *, selection: dict, command: str) -> dict:
+    extract = require_audit_dimension_proof(report, rows, command)
     scope = {key: selection[key] for key in ("account_scope", "effective_through", "checkpoint_oid")}
     checks = [check for check in report["checks"] if check.get("check") == "recipient_selection"]
     require(len(checks) == 1 and checks[0].get("result") == "pass" and checks[0].get("detail") == scope,
-            "ADS verifier did not prove the requested recipient scope and checkpoint")
+            f"{command} verifier did not prove the requested recipient scope and checkpoint")
     require(extract.get("known_at_seq") == selection["through_seq"]
             and extract.get("effective_through") == selection["effective_through"]
             and extract.get("account_scope") == selection["account_scope"],
-            "ADS verified extract differs from the requested effective or recorded coordinate")
+            f"{command} verified extract differs from the requested effective or recorded coordinate")
+    return extract
+
+
+def require_ads_recipient_proof(report: dict, rows: int, *, selection: dict) -> None:
+    require_audit_recipient_proof(report, rows, selection=selection, command="ads")
 
 
 def export_checkpointed_audit(native: Native, output: Path, cutoff: str) -> dict:

@@ -52,11 +52,52 @@ class AdsRecipientTests(unittest.TestCase):
                               + f"{journal_id}|1|2024-04-30|52|12|101000|D|1.00|USD|2|Source|{shown_label}|\\N|\n",
                               encoding="utf-8")
             rows = list(portable.exported_rows(detail, "ads"))
-            self.assertEqual(portable.ads_source_entries(prepared, rows, escaped=True), {source_key: (journal_id, 52)})
+            self.assertEqual(portable.audit_source_entries(prepared, rows, escaped=True), {source_key: (journal_id, 52)})
             with self.assertRaisesRegex(ValueError, "migration label .*outside"):
-                portable.ads_source_entries(prepared, rows, escaped=False)
+                portable.audit_source_entries(prepared, rows, escaped=False)
             with self.assertRaisesRegex(ValueError, "across journal entries or sequences"):
-                portable.ads_source_entries(prepared, rows + [dict(rows[0], recorded_seq="53")], escaped=True)
+                portable.audit_source_entries(prepared, rows + [dict(rows[0], recorded_seq="53")], escaped=True)
+
+    def test_saft_source_labels_resolve_in_the_signed_namespace(self):
+        source_key = "OK:20400:2024:10:ACTUALS:research&care"
+        identity = "123456789abcdef0" * 2
+        tx = (f"<Transaction><TransactionID>{identity}</TransactionID><RecordedSeq>52</RecordedSeq>"
+              f"<MigratedFrom>{portable.SOURCE_SYSTEM}:{source_key.replace('&', '&amp;')}</MigratedFrom></Transaction>")
+
+        def read(contents, namespace="urn:OECD:StandardAuditFile-Taxation/2.00"):
+            xml = (f'<AuditFile xmlns="{namespace}"><GeneralLedgerEntries>{contents}'
+                   '</GeneralLedgerEntries></AuditFile>').encode()
+            prepared = {"runs": [{"entry_ids": [source_key]}]}
+            return portable.audit_source_entries(prepared, portable.saft_transactions(xml), escaped=False)
+
+        self.assertEqual(read(tx), {source_key: (identity, 52)})
+        with self.assertRaisesRegex(ValueError, "repeats a transaction"):
+            read(tx + tx)
+        with self.assertRaisesRegex(ValueError, "migration label .*outside"):
+            read(tx.replace("research&amp;care", "another-group"))
+        with self.assertRaisesRegex(ValueError, "expected one SAF-T general ledger"):
+            read(tx, "urn:other")
+        with self.assertRaisesRegex(ValueError, "expected one SAF-T transaction RecordedSeq"):
+            read(tx.replace("<RecordedSeq>52</RecordedSeq>", ""))
+        with self.assertRaisesRegex(ValueError, "unexpected declaration"):
+            list(portable.saft_transactions(b'<!DOCTYPE AuditFile><AuditFile/>'))
+
+    def test_saft_recipient_requires_the_signed_format_dimensions_and_requested_checkpoint(self):
+        scope = {"account_scope": None, "effective_through": "2024-06-30", "checkpoint_oid": "b" * 64}
+        selection = {**scope, "through_seq": 52}
+        extract = {"check": "saft_extract", "result": "pass", "detail": {
+            "entries": 2, "rows": 4, "dimension_rows": 4, "known_at_seq": 52,
+            "account_scope": None, "effective_through": scope["effective_through"],
+        }}
+        recipient = {"check": "recipient_selection", "result": "pass", "detail": scope}
+        report = {"tool": "fa-verify", "command": "saft", "verdict": "verified", "checks": [extract, recipient]}
+        self.assertEqual(ledger.require_audit_recipient_proof(report, 4, selection=selection, command="saft"),
+                         extract["detail"])
+        with self.assertRaises(ledger.ReplayError):
+            ledger.require_audit_recipient_proof(report, 4, selection=selection, command="ads")
+        for changed in ({"through_seq": 53}, {"effective_through": "2024-05-31"}, {"checkpoint_oid": "c" * 64}):
+            with self.subTest(changed=changed), self.assertRaises(ledger.ReplayError):
+                ledger.require_audit_recipient_proof(report, 4, selection={**selection, **changed}, command="saft")
 
     def test_balance_reader_collects_each_source_witness_once_across_cells(self):
         # Framing exercises the projection after native authentication.

@@ -140,6 +140,33 @@ This check uses the same three public proof files. OMES publishes monthly
 aggregates, so the comparison covers the reconstructed activity groups.
 [Run the shipped university example](../examples/public_ledger/university_source_bound/README.md#compare-with-the-original-source).
 
+### Check a received ADS or SAF-T general ledger against OMES
+
+The recipient can check either complete audit extract without opening the producer's
+book. Supply the original pinned agency CSV, the checkpoint key and checkpoint OID
+obtained independently, a local `fa-verify` with entry-ID and unit-definition
+support, and `b3sum` on `PATH`. For a source-bound museum book using fund/class
+grouping, the SAF-T command is:
+
+```bash
+python3 -B scripts/public_ledger_portable_proof.py verify-saft \
+  --package /path/to/signed-saft \
+  --source crates/fa-oracles/fixtures/public_ledger/omes-fy2024-q4-31500.csv \
+  --agency 31500 --balance-boundary fund-class \
+  --key "$CHECKPOINT_PUBLIC_KEY" --expect-checkpoint "$CHECKPOINT_OID" \
+  --fa-verify /path/to/fa-verify
+```
+
+Use `verify-ads` with the corresponding ADS directory for the same quarter.
+For SAF-T, keep `SAF-T.xml`, `SAFT_Proof.fab` and `SAFT_Proof.receipt` together.
+The native verifier checks the selected whole-book checkpoint, June 30 fiscal
+cutoff, transaction IDs, USD denomination, dimensions, account balances and
+ordered lines. The recipient reconstructs the normalized imports from the
+published CSV, then checks every source group against its signed proposal,
+recorded sequence and displayed migration label. This is an accounting and
+provenance check for FrankenAccounting's SAF-T profile. OECD schema validation
+is a separate operation.
+
 ## What the verifier checks
 
 The helper selects the requested retained dimension certificate from the
