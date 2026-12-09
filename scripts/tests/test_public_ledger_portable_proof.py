@@ -122,6 +122,71 @@ class AdsRecipientTests(unittest.TestCase):
                          ([(1, b"record 0"), (2, b"record 1")], [b"run A", b"run B"]))
 
 
+class HouseAuditExportTests(unittest.TestCase):
+    def setUp(self):
+        self.identity = "12" * 16
+        self.entries = {"house:batch": (self.identity, 37)}
+        self.expected = {"source_system": "house", "entry_count": 1, "leg_count": 2}
+        self.memo = "published|line\\item"
+        normalized = io.StringIO(newline="")
+        writer = csv.writer(normalized)
+        writer.writerow(["entry_id", "effective_date", "account_code", "side", "amount",
+                         "currency", "description", "memo"])
+        for code, side in (("travel", "D"), ("offset", "C")):
+            writer.writerow(["batch", "2026-06-30", code, side, "4.25", "USD", "Office & travel", self.memo])
+        self.normalized = normalized.getvalue().encode()
+
+    def test_dimensionless_ads_preserves_the_original_memo_and_signed_entry(self):
+        from house_disbursements_replay import live
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "ADS_Coordinate_Certificate.toml").write_text('format = "aicpa_ads_gl_v4"\n')
+            detail = directory / "GL_Detail.txt"
+            header = "|".join(ledger.ADS_GL_COLUMNS[:-1]) + "\n"
+            data = "".join(f"{self.identity}|{n}|2026-06-30|37|12|{code}|{side}|4.25|USD|2|Office & travel|"
+                           + r"house:batch|published\pline\\item" + "\n"
+                           for n, (code, side) in enumerate((("travel", "D"), ("offset", "C")), 1))
+
+            def compare(text):
+                detail.write_text(header + text, encoding="utf-8")
+                return portable.house_audit_export(directory, "ads", self.normalized, self.expected, self.entries, {})
+
+            self.assertEqual(compare(data), {"entries": 1, "legs": 2})
+            for before, after in (("published", "amended"), (self.identity, "43" * 16), ("|37|", "|38|")):
+                with self.subTest(after=after), self.assertRaises(live.CheckError):
+                    compare(data.replace(before, after))
+            with self.assertRaisesRegex(ledger.ReplayError, "does not declare native dimension"):
+                list(ledger.exported_rows(detail, "ads"))
+
+    def test_saft_reconciles_visible_lines_and_source_text_even_when_money_balances(self):
+        from house_disbursements_replay import live
+
+        xml = (f'<AuditFile xmlns="urn:OECD:StandardAuditFile-Taxation/2.00"><Header>'
+               f'<DefaultCurrencyCode>USD</DefaultCurrencyCode><DefaultCurrencyScale>2</DefaultCurrencyScale>'
+               f'</Header><GeneralLedgerEntries><Transaction><TransactionID>{self.identity}</TransactionID>'
+               f'<RecordedSeq>37</RecordedSeq><EntryClass>12</EntryClass><TransactionDate>2026-06-30</TransactionDate>'
+               f'<Description>Office &amp; travel</Description><MigratedFrom>house:batch</MigratedFrom>')
+        for n, account, amount in ((1, "travel", "DebitAmount"), (2, "offset", "CreditAmount")):
+            xml += (f'<Line><RecordID>{n}</RecordID><AccountID>{account}</AccountID><{amount}>4.25</{amount}>'
+                    f'<CurrencyCode>USD</CurrencyCode><Memo>{self.memo}</Memo></Line>')
+        xml += '</Transaction></GeneralLedgerEntries></AuditFile>'
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+
+            def compare(text):
+                data = text.encode()
+                (directory / "SAF-T.xml").write_bytes(data)
+                files = {"SAF-T.xml": {"sha256": hashlib.sha256(data).hexdigest()}}
+                return portable.house_audit_export(directory, "saft", self.normalized, self.expected, self.entries, files)
+
+            self.assertEqual(compare(xml), {"entries": 1, "legs": 2})
+            for before, after in (("4.25", "4.26"), (self.memo, "changed"), ("house:batch", "house:other"),
+                                  ("Office &amp; travel", "Other description"), (self.identity, "43" * 16)):
+                with self.subTest(after=after), self.assertRaises(live.CheckError):
+                    compare(xml.replace(before, after))
+
+
 def full_detail_proposal(index, date, period, source, postings, *, source_memos=False):
     # Clear posting fields with opaque text frames. Separate native tests
     # authenticate the source proposals before inspecting their fields.

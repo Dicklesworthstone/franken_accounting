@@ -167,6 +167,19 @@ recorded sequence and displayed migration label. This is an accounting and
 provenance check for FrankenAccounting's SAF-T profile. OECD schema validation
 is a separate operation.
 
+### Verify a House disbursement audit package
+
+Pass `--audit-format ads --audit-format saft` to `scripts/house_disbursements_replay.py` to issue both packages at the certified report’s checkpoint. An examiner can verify either package using the complete April–June 2026 detail and summary publications. Supply the exact organization from the publication and a checkpoint OID and public key obtained independently. The posting check uses `b3sum` to derive account identities from the signed book and the source chart.
+
+```sh
+python3 scripts/public_ledger_portable_proof.py verify-house-saft \
+  --package received/saft --fa-verify target/debug/fa-verify \
+  --key "$TRUSTED_KEY" --expect-checkpoint "$EXPECTED_CHECKPOINT" \
+  --detail raw-detail.csv --summary raw-summary.csv --organization "$HOUSE_OFFICE"
+```
+
+Use `verify-house-ads` with the ADS directory for the pipe-delimited export. Both commands match the two original publications to the Source citations on every journal entry. They reconcile the native postings and the visible journal lines, including entry IDs, recorded sequences, signed amounts, source dates, descriptions and memos. The output describes the office's published expenditure analysis with its modeled Equity counterpart and disclosed quarter-end date policy.
+
 ## What the verifier checks
 
 The helper selects the requested retained dimension certificate from the

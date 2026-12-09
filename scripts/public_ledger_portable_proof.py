@@ -31,7 +31,7 @@ import xml.etree.ElementTree as ET
 from public_ledger import (
     ADS_ESCAPED_FORMATS, DIMENSION_COLUMNS, PERIODS, SOURCE_SYSTEM, ReplayError, RuntimeFile, dimension_code,
     dimension_oracle, exported_rows, input_provenance, original_bytes, period_end, preparation_artifacts,
-    read_fact, require_audit_dimension_proof, require_audit_recipient_proof, source_leg_dimensions, verify_exported_legs,
+    read_fact, require_usd_audit_postings, source_leg_dimensions, verify_exported_legs,
 )
 from public_ledger_source import BALANCE_BOUNDARIES, SourceError, amount_cents, read_agency
 
@@ -49,6 +49,7 @@ SOURCE_ROLE = 1
 ENTRY_LEAF = 1
 SUPPLEMENTAL_EVIDENCE_LEAF = 5
 MIGRATION_CLASS = 12
+ADS_TEXT_ESCAPES = {code: f"\\u{code:04x}" for code in (*range(32), *range(127, 160))} | str.maketrans({"\\": r"\\", "|": r"\p", "\n": r"\n", "\r": r"\r"})
 
 
 def require(condition: bool, message: str) -> None:
@@ -972,9 +973,7 @@ def audit_source_entries(manifest: dict, rows: Iterable[dict], *, escaped: bool)
     """Resolve the displayed migration labels before comparing every proven leg."""
     expected = {f"{SOURCE_SYSTEM}:{entry}": entry for run in manifest["runs"] for entry in run["entry_ids"]}
     if escaped:
-        escapes = {code: f"\\u{code:04x}" for code in (*range(32), *range(127, 160))}
-        escapes.update(str.maketrans({"\\": r"\\", "|": r"\p", "\n": r"\n", "\r": r"\r"}))
-        expected = {label.translate(escapes): entry for label, entry in expected.items()}
+        expected = {label.translate(ADS_TEXT_ESCAPES): entry for label, entry in expected.items()}
     identities = {}
     for row in rows:
         label = row["migrated_from"]
@@ -990,28 +989,99 @@ def audit_source_entries(manifest: dict, rows: Iterable[dict], *, escaped: bool)
     return identities
 
 
-def saft_transactions(xml: bytes) -> Iterable[dict]:
-    """Read source labels from the exact XML accepted by the native SAF-T verifier."""
+def saft_root(xml: bytes) -> ET.Element:
     require(b"<!" not in xml, "unexpected declaration in the signed SAF-T profile")
     try:
         root = ET.fromstring(xml)
     except ET.ParseError as error:
         raise ValueError(f"invalid SAF-T XML: {error}") from error
-    ns = SAFT_NAMESPACE
-    ledgers = root.findall(ns + "GeneralLedgerEntries")
-    require(root.tag == ns + "AuditFile" and len(ledgers) == 1, "expected one SAF-T general ledger")
-    seen = set()
-    for transaction in ledgers[0].findall(ns + "Transaction"):
-        def field(name: str) -> str:
-            nodes = transaction.findall(ns + name)
-            require(len(nodes) == 1 and len(nodes[0]) == 0 and nodes[0].text is not None,
-                    f"expected one SAF-T transaction {name}")
-            return nodes[0].text
+    require(root.tag == SAFT_NAMESPACE + "AuditFile"
+            and len(root.findall(SAFT_NAMESPACE + "GeneralLedgerEntries")) == 1, "expected one SAF-T general ledger")
+    return root
 
-        identity = field("TransactionID")
+
+def saft_field(node: ET.Element, name: str, *, namespace: str = SAFT_NAMESPACE, optional: bool = False) -> str:
+    children = node.findall(namespace + name)
+    if optional and not children:
+        return ""
+    require(len(children) == 1 and len(children[0]) == 0 and (optional or children[0].text is not None),
+            f"expected one SAF-T transaction {name}")
+    return children[0].text or ""
+
+
+def saft_transaction_elements(root: ET.Element):
+    seen = set()
+    for transaction in root.findall(f"{SAFT_NAMESPACE}GeneralLedgerEntries/{SAFT_NAMESPACE}Transaction"):
+        identity = saft_field(transaction, "TransactionID")
         require(identity not in seen, "SAF-T repeats a transaction identity")
         seen.add(identity)
-        yield {"entry_id": identity, "recorded_seq": field("RecordedSeq"), "migrated_from": field("MigratedFrom")}
+        yield transaction, {"entry_id": identity, "recorded_seq": saft_field(transaction, "RecordedSeq"),
+                            "migrated_from": saft_field(transaction, "MigratedFrom")}
+
+
+def saft_transactions(xml: bytes) -> Iterable[dict]:
+    """Read source labels from the exact XML accepted by the native SAF-T verifier."""
+    for _, fields in saft_transaction_elements(saft_root(xml)):
+        yield fields
+
+
+def house_saft_rows(xml: bytes) -> Iterable[dict]:
+    root = saft_root(xml)
+    headers = root.findall(SAFT_NAMESPACE + "Header")
+    require(len(headers) == 1 and saft_field(headers[0], "DefaultCurrencyCode") == "USD",
+            "House SAF-T requires its original USD denomination")
+    scale = saft_field(headers[0], "DefaultCurrencyScale")
+    for transaction, identity in saft_transaction_elements(root):
+        entry = {**identity, "effective_date": saft_field(transaction, "TransactionDate"),
+                 "entry_class": saft_field(transaction, "EntryClass"),
+                 "description": saft_field(transaction, "Description")}
+        for line in transaction.findall(SAFT_NAMESPACE + "Line"):
+            debit = line.find(SAFT_NAMESPACE + "DebitAmount") is not None
+            credit = line.find(SAFT_NAMESPACE + "CreditAmount") is not None
+            require(debit != credit, "House SAF-T line requires one signed side")
+            yield {**entry, "line_no": saft_field(line, "RecordID"), "account_code": saft_field(line, "AccountID"),
+                   "side": "D" if debit else "C", "amount": saft_field(line, "DebitAmount" if debit else "CreditAmount"),
+                   "currency": saft_field(line, "CurrencyCode"), "unit_scale": scale,
+                   "memo": saft_field(line, "Memo"),
+                   "dimension_set_v1": saft_field(line, "DimensionSetV1", optional=True,
+                                                  namespace="{urn:frankenaccounting:saft:extensions:v1}")}
+
+
+@dataclass
+class AuditPrefix:
+    submitted: dict
+    native: dict
+    manifest: dict
+    prefix: bytes
+    records: list[tuple[int, bytes]]
+    witnesses: list[bytes]
+    selection: dict
+
+    def require_population(self, rows: int, entries: int, command: str, *, require_dimensions: bool = True) -> dict:
+        return require_usd_audit_postings(self.native, rows, entries, selection=self.selection, command=command,
+                                          require_dimensions=require_dimensions)
+
+
+def verified_audit_prefix(directory: Path, verifier: RuntimeFile, command: str, key: str,
+                          checkpoint_oid: str, cutoff: str) -> AuditPrefix:
+    for name, value in (("trusted public key", key), ("expected checkpoint OID", checkpoint_oid)):
+        require(re.fullmatch(r"[0-9a-f]{64}", value) is not None, f"{name} must be 64 lowercase hex digits")
+    files = {"ads": ADS_PUBLIC_FILES, "saft": SAFT_PUBLIC_FILES}[command]
+    submitted = proof_file_snapshot(directory, names=files)
+    bundle = (directory / files[0]).read_bytes()
+    require(hashlib.sha256(bundle).hexdigest() == submitted[files[0]]["sha256"],
+            "audit proof bundle changed during admission")
+    day = (dt.date.fromisoformat(cutoff) - dt.date(1970, 1, 1)).days
+    native = run_recipient_verifier(verifier, [command, str(directory), "--key", key,
+                                    "--through", str(day), "--expect-checkpoint", checkpoint_oid,
+                                    "--require-entry-ids", "--unit-definition", "0:USD:2"])
+    manifest, body, prefix = authenticated_ads_prefix(bundle, native)
+    require(manifest["branch_id"] == "0" * 32 and manifest["checkpoint_oid"] == checkpoint_oid,
+            "audit extract must cover the selected trunk checkpoint")
+    records, witnesses = ads_migration_witnesses(body, prefix.value, manifest["leaf_count"])
+    selection = {"account_scope": None, "effective_through": cutoff, "checkpoint_oid": checkpoint_oid,
+                 "through_seq": manifest["through_seq"]}
+    return AuditPrefix(submitted, native, manifest, prefix.value, records, witnesses, selection)
 
 
 def verify_omes_audit(argv: list[str], command: str) -> int:
@@ -1028,44 +1098,24 @@ def verify_omes_audit(argv: list[str], command: str) -> int:
     parser.add_argument("--expect-checkpoint", required=True, help="independently selected signed checkpoint OID")
     args = parser.parse_args(argv)
     try:
-        for name, value in (("trusted public key", args.key), ("expected checkpoint OID", args.expect_checkpoint)):
-            require(re.fullmatch(r"[0-9a-f]{64}", value) is not None, f"{name} must be 64 lowercase hex digits")
         require(re.fullmatch(r"[0-9]{5}", args.agency) is not None, "agency must be a five-digit OMES business-unit code")
         directory = args.package.resolve(strict=True)
-        submitted = proof_file_snapshot(directory, names=files)
-        bundle = (directory / bundle_name).read_bytes()
-        require(hashlib.sha256(bundle).hexdigest() == submitted[bundle_name]["sha256"],
-                "audit proof bundle changed during admission")
         verifier = RuntimeFile.capture(args.fa_verify)
-        cutoff = period_end(12)
-        day = (dt.date.fromisoformat(cutoff) - dt.date(1970, 1, 1)).days
-        native = run_recipient_verifier(verifier, [command, str(directory), "--key", args.key,
-                                        "--through", str(day), "--expect-checkpoint", args.expect_checkpoint,
-                                        "--require-entry-ids", "--unit-definition", "0:USD:2"])
+        audit = verified_audit_prefix(directory, verifier, command, args.key, args.expect_checkpoint, period_end(12))
+        submitted, selection = audit.submitted, audit.selection
         source = RuntimeFile.capture(args.source)
         prepared, artifacts = preparation_artifacts(source.path, args.agency, balance_boundary=args.balance_boundary)
-        extract = require_audit_dimension_proof(native, prepared["monetary_rows"], command)
-        require(type(extract.get("denomination_rows")) is int and extract["denomination_rows"] == prepared["monetary_rows"],
-                "native audit verifier did not check every source row against USD at scale two")
-        selection = {"account_scope": None, "effective_through": cutoff, "checkpoint_oid": args.expect_checkpoint,
-                     "through_seq": extract["known_at_seq"]}
-        require_audit_recipient_proof(native, prepared["monetary_rows"], selection=selection, command=command)
-        bundle_manifest, body, prefix = authenticated_ads_prefix(bundle, native)
-        require(bundle_manifest["branch_id"] == "0" * 32 and bundle_manifest["through_seq"] == selection["through_seq"],
-                "OMES audit extract must cover the selected trunk prefix")
-        book = bytes.fromhex(bundle_manifest["book_id"])
-        records, witnesses = ads_migration_witnesses(body, prefix.value, bundle_manifest["leaf_count"])
+        entry_count = sum(len(run["entry_ids"]) for run in prepared["runs"])
+        extract = audit.require_population(prepared["monetary_rows"], entry_count, command)
+        book = bytes.fromhex(audit.manifest["book_id"])
         commitment = csv_bytes_commit(verifier, artifacts["original-agency.csv"])
         citations, observed, _, postings = original_source_citations(
-            prefix.value, records, witnesses, book, selection["through_seq"], {"original CSV": commitment},
+            audit.prefix, audit.records, audit.witnesses, book, selection["through_seq"], {"original CSV": commitment},
         )
         imports = normalized_imports(verifier, prepared["runs"], artifacts, observed)
         require(imports is not None, "native migration source witnesses differ from the selected CSV normalization or census")
-        entry_count = sum(len(run["entry_ids"]) for run in prepared["runs"])
-        require(type(extract.get("authenticated_entry_ids")) is int and extract["authenticated_entry_ids"] == entry_count,
-                "native audit verifier did not authenticate every displayed journal entry ID")
-        require(extract["entries"] == citations["original CSV"]["entries_citing_source"] == entry_count,
-                "proven audit entries, original CSV citations and prepared source entries differ")
+        require(citations["original CSV"]["entries_citing_source"] == entry_count,
+                "original CSV citations differ from the prepared source entry census")
 
         if command == "ads":
             detail = directory / "GL_Detail.txt"
@@ -1101,7 +1151,7 @@ def verify_omes_audit(argv: list[str], command: str) -> int:
                       "source_observations": prepared["source_rows"], "zero_observations": len(prepared["zero_rows"]),
                       "source_input_sha256": source.digest, "agency_csv_sha256": prepared["original_selection_sha256"],
                       "proof_bundle_sha256": submitted[bundle_name]["sha256"], "verifier_sha256": verifier.digest,
-                      "native_verifier_checks": len(native["checks"]), "entries": entry_count,
+                      "native_verifier_checks": len(audit.native["checks"]), "entries": entry_count,
                       "recipient_selection": selection, "original_source_citations": citations["original CSV"],
                       "normalized_imports": imports, "source_postings": posting_comparison,
                       "export_comparison": comparison}, sort_keys=True))
@@ -1202,11 +1252,97 @@ def verify_house_journal(journal: RuntimeFile, normalized_csv: bytes, expected: 
     return {"sha256": journal.digest, **counts}
 
 
-def verify_house(argv: list[str]) -> int:
-    """Verify the complete selected office's published quarter without its book."""
+def house_audit_export(directory: Path, command: str, normalized: bytes, expected: dict,
+                      recorded_entries: dict[str, tuple[str, int]], submitted: dict) -> dict:
+    from house_disbursements_replay import check_export_rows
+
+    originals = csv.DictReader(io.StringIO(normalized.decode("utf-8"), newline=""), strict=True)
+    if command == "saft":
+        xml = (directory / "SAF-T.xml").read_bytes()
+        require(hashlib.sha256(xml).hexdigest() == submitted["SAF-T.xml"]["sha256"],
+                "House SAF-T XML changed after native admission")
+        exported = house_saft_rows(xml)
+    else:
+        detail = directory / "GL_Detail.txt"
+        coordinate = tomllib.loads((directory / "ADS_Coordinate_Certificate.toml").read_text(encoding="utf-8"))
+        exported = exported_rows(detail, "ads", require_dimensions=False)
+        if coordinate["format"] in ADS_ESCAPED_FORMATS:
+            # Compare against the writer's lossless encoding, including literal
+            # backslashes in source text. Each row remains a logical GL leg.
+            expected = {**expected, "source_system": expected["source_system"].translate(ADS_TEXT_ESCAPES)}
+            originals = ({key: value.translate(ADS_TEXT_ESCAPES) for key, value in row.items()} for row in originals)
+            recorded_entries = {label.translate(ADS_TEXT_ESCAPES): entry for label, entry in recorded_entries.items()}
+    return check_export_rows(exported, originals, expected, recorded_entries=recorded_entries)
+
+
+def load_house_sources(detail_path: Path, summary_path: Path, organization: str):
     sys.path.insert(0, str(ROOT / "tools/public-data"))
     import house_disbursements as house
 
+    spec = house.load_spec()
+    sources = {kind: RuntimeFile.capture(path) for kind, path in (("detail", detail_path), ("summary", summary_path))}
+    prepared = house.build_bundle(house.acquire_source("detail", spec, sources["detail"].path),
+                                  house.acquire_source("summary", spec, sources["summary"].path),
+                                  organization, spec=spec)
+    cutoff = dt.date.fromisoformat(spec["period_end"]) - dt.timedelta(days=1)
+    return sources, prepared, json.loads(prepared["expected_tb.json"]), cutoff
+
+
+def verify_house_audit(argv: list[str], command: str) -> int:
+    """Check a signed audit extract against both original House publications for one office."""
+    from house_disbursements_replay import live
+
+    parser = argparse.ArgumentParser(description=verify_house_audit.__doc__, allow_abbrev=False)
+    parser.add_argument("--package", type=Path, required=True)
+    parser.add_argument("--fa-verify", type=Path, required=True)
+    parser.add_argument("--key", required=True, help="independently trusted checkpoint public key")
+    parser.add_argument("--expect-checkpoint", required=True, help="independently selected signed checkpoint OID")
+    parser.add_argument("--detail", type=Path, required=True)
+    parser.add_argument("--summary", type=Path, required=True)
+    parser.add_argument("--organization", required=True, help="exact publisher organization label")
+    args = parser.parse_args(argv)
+    try:
+        directory = args.package.resolve(strict=True)
+        verifier = RuntimeFile.capture(args.fa_verify)
+        sources, prepared, expected, cutoff = load_house_sources(args.detail, args.summary, args.organization)
+        audit = verified_audit_prefix(directory, verifier, command, args.key, args.expect_checkpoint, cutoff.isoformat())
+        # House's model has no dimension annotations. The signed proposals
+        # below must have empty sets on every leg, including for legacy exports.
+        audit.require_population(expected["leg_count"], expected["entry_count"], command, require_dimensions=False)
+        book = bytes.fromhex(audit.manifest["book_id"])
+        documents = {kind: document_commit(verifier, source.path, kind=SPREADSHEET_KIND)
+                     for kind, source in sources.items()}
+        normalized = prepared["legacy.csv"]
+        commitment = csv_bytes_commit(verifier, normalized)
+        citations, _, _, postings = original_source_citations(
+            audit.prefix, audit.records, audit.witnesses, book, audit.selection["through_seq"], documents,
+            normalized_source=(commitment, expected["leg_count"], expected["entry_count"]),
+        )
+        account_codes = {source_vid(b"fa:vid:account:v1", book, row["code"].encode()).hex(): row["code"]
+                         for row in json.loads(prepared["chart.json"])["accounts"]}
+        posting_comparison, entries = reconcile_house_postings(postings[commitment], account_codes,
+                                                              normalized, expected["source_system"])
+        export_comparison = house_audit_export(directory, command, normalized, expected, entries, audit.submitted)
+        for source in sources.values():
+            source.check()
+        proof_file_snapshot(directory, names=tuple(audit.submitted), expected=audit.submitted)
+        verifier.check()
+        result = {"status": "PASS", "format": command, "book": book.hex(), "organization": args.organization,
+                  "recipient_selection": audit.selection, "source_stats": expected["source_stats"],
+                  "source_sha256": {kind: source.digest for kind, source in sources.items()},
+                  "original_source_citations": citations, "normalized_document_commit": commitment.hex(),
+                  "source_postings": posting_comparison, "export_comparison": export_comparison,
+                  "native_verifier_checks": len(audit.native["checks"]), "verifier_sha256": verifier.digest,
+                  "proof_files": audit.submitted}
+    except (OSError, ValueError, KeyError, ReplayError, live.CheckError, subprocess.SubprocessError) as error:
+        print(json.dumps({"status": "FAIL", "error": str(error)}, sort_keys=True), file=sys.stderr)
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+def verify_house(argv: list[str]) -> int:
+    """Verify the complete selected office's published quarter without its book."""
     parser = argparse.ArgumentParser(description=verify_house.__doc__)
     parser.add_argument("--artifacts", type=Path, required=True, help="directory with the three public House proof files")
     parser.add_argument("--fa-verify", type=Path, required=True)
@@ -1237,11 +1373,7 @@ def verify_house(argv: list[str]) -> int:
                                            "--expect", args.expect])
         record.update(native_verdict=accepted["verdict"], native_checks=len(accepted["checks"]))
 
-        spec = house.load_spec()
-        sources = {kind: RuntimeFile.capture(path) for kind, path in (("detail", args.detail), ("summary", args.summary))}
-        detail, summary = (house.acquire_source(kind, spec, sources[kind].path) for kind in sources)
-        prepared = house.build_bundle(detail, summary, args.organization, spec=spec)
-        expected = json.loads(prepared["expected_tb.json"])
+        sources, prepared, expected, cutoff = load_house_sources(args.detail, args.summary, args.organization)
         documents = {name: document_commit(verifier, source.path, kind=SPREADSHEET_KIND)
                      for name, source in sources.items()}
         source_commit = csv_bytes_commit(verifier, prepared["legacy.csv"])
@@ -1253,7 +1385,6 @@ def verify_house(argv: list[str]) -> int:
         require(closure["known_at"] == args.known_at and closure["branch"] == "0" * 32,
                 "authenticated recorded sequence or branch differs from the requested trunk report")
 
-        cutoff = dt.date.fromisoformat(spec["period_end"]) - dt.timedelta(days=1)
         control = next((row for row in expected["controls"] if row["at_date"] == cutoff.isoformat()), None)
         require(control is not None, "original House publications contain no quarter-end control")
         selected = {"period": control["period"], "account_nets": {}, "gross_cents": {}}
@@ -1318,11 +1449,13 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["verify"]:
         return verify_existing(argv[1:])
+    if argv[:1] in (["verify-house-ads"], ["verify-house-saft"]):
+        return verify_house_audit(argv[1:], argv[0].removeprefix("verify-house-"))
     if argv[:1] == ["verify-house"]:
         return verify_house(argv[1:])
     if argv[:1] in (["verify-ads"], ["verify-saft"]):
         return verify_omes_audit(argv[1:], argv[0].removeprefix("verify-"))
-    parser = argparse.ArgumentParser(description=__doc__, epilog="Use verify, verify-house, verify-ads or verify-saft to check a received package.")
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Use verify or verify-house for reports. For audit packages use verify-ads, verify-saft, verify-house-ads or verify-house-saft.")
     parser.add_argument("--run", required=True, type=Path, help="completed public-ledger output")
     parser.add_argument("--out", required=True, type=Path, help="new sibling proof directory")
     parser.add_argument("--fa", required=True, type=Path)

@@ -68,6 +68,73 @@ class ReplayDaemonTransport(unittest.TestCase):
                              [None, None, str(out), str(out), str(out), None])
 
 
+class SignedHouseAudit(unittest.TestCase):
+    def setUp(self):
+        self.selection = {"through_seq": 17, "effective_through": "2026-06-30", "account_scope": None,
+                          "checkpoint_oid": "a" * 64, "state_oid": "b" * 64,
+                          "checkpoint_public_key": "c" * 64}
+        self.expected = {"entry_count": 3, "leg_count": 6}
+
+    def verdict(self, format_name):
+        return {"tool": "fa-verify", "command": format_name, "verdict": "verified", "checks": [
+            {"check": "recipient_selection", "result": "pass",
+             "detail": {key: self.selection[key] for key in ("account_scope", "effective_through", "checkpoint_oid")}},
+            {"check": f"{format_name}_extract", "result": "pass",
+             "detail": {"entries": 3, "authenticated_entry_ids": 3, "rows": 6, "denomination_rows": 6,
+                        "account_scope": None, "effective_through": "2026-06-30", "known_at_seq": 17,
+                        "dimension_rows": None, "units": [{"code": "USD", "unit_id": 0}]}}]}
+
+    def test_signed_quarter_must_authenticate_each_entry_and_denomination_at_the_recipient_prefix(self):
+        for fmt in ("ads", "saft"):
+            verdict = self.verdict(fmt)
+            self.assertIs(replay.check_audit_verdict([verdict], fmt, self.selection, self.expected), verdict)
+            for check_index, field, replacement in (
+                (0, "checkpoint_oid", "d" * 64), (0, "effective_through", "2026-07-01"),
+                (0, "account_scope", "offset"), (1, "known_at_seq", 16), (1, "entries", 2),
+                (1, "authenticated_entry_ids", None), (1, "rows", 5), (1, "denomination_rows", 5),
+                (1, "units", [{"code": "EUR", "unit_id": 0}]),
+            ):
+                with self.subTest(format=fmt, field=field):
+                    changed = self.verdict(fmt)
+                    changed["checks"][check_index]["detail"][field] = replacement
+                    with self.assertRaises(replay.live.CheckError):
+                        replay.check_audit_verdict([changed], fmt, self.selection, self.expected)
+
+    def test_exports_pin_the_same_state_and_independently_select_the_key_cutoff_ids_and_usd(self):
+        with tempfile.TemporaryDirectory() as name:
+            native = mock.Mock(out=Path(name))
+
+            def export(args):
+                fmt, path = args[1], Path(args[args.index("--out") + 1])
+                self.assertEqual(args, ["export", fmt, "--as-of", "2026-06-30", "--state", "b" * 64,
+                                        "--out", str(path), "--with-proofs"])
+                path.mkdir()
+                for filename in ("ledger", "proof", "receipt"):
+                    (path / filename).write_bytes((fmt + filename).encode())
+                return {"data": {"format": fmt, "known_at": 17, "effective_through": "2026-06-30",
+                                 "entries": 3, "account_scope": None, "files": [{"name": "ledger"}],
+                                 "proof": {"state": "b" * 64, "through_seq": 17, "checkpoint_public_key": "c" * 64,
+                                           "bundle": "proof", "receipt": "receipt"}}}
+
+            def verify(args, *, verifier):
+                fmt = args[0]
+                self.assertTrue(verifier)
+                self.assertEqual(args, [fmt, str(native.out / fmt), "--key", "c" * 64, "--through", "20634",
+                                        "--expect-checkpoint", "a" * 64, "--require-entry-ids",
+                                        "--unit-definition", "0:USD:2"])
+                return [self.verdict(fmt)]
+
+            native.one.side_effect = export
+            native.execute.side_effect = verify
+            packages = replay.export_audits(native, ("ads", "saft"), self.selection, self.expected)
+            for fmt in ("ads", "saft"):
+                self.assertEqual(packages[fmt]["path"], fmt)
+                self.assertEqual(packages[fmt]["entries"], 3)
+                self.assertEqual(packages[fmt]["rows"], 6)
+                self.assertEqual(set(packages[fmt]["files"]), {"ledger", "proof", "receipt"})
+                self.assertEqual(packages[fmt]["files"]["proof"], replay.ledger.sha256(native.out / fmt / "proof"))
+
+
 class HouseReplayControls(unittest.TestCase):
     def source_rows(self):
         # Deliberately small test data; never presented as publisher evidence.

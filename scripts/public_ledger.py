@@ -884,7 +884,7 @@ def parse_dimension_set(text: str) -> list[dict]:
     return dimensions
 
 
-def exported_rows(path: Path, format_name: str):
+def exported_rows(path: Path, format_name: str, *, require_dimensions: bool = True):
     """Read monetary fields and exact IDs from the public workload's exports.
 
     CSV uses logical records. ADS text escaping never inserts a literal pipe
@@ -892,6 +892,7 @@ def exported_rows(path: Path, format_name: str):
     round-trip reader separately checks descriptions, memos and certificates.
     """
     require(format_name in ("csv-gl", "ads"), "unsupported public-ledger export oracle")
+    columns = CSV_GL_COLUMNS
     with path.open(encoding="utf-8", newline="") as stream:
         if format_name == "csv-gl":
             encoding = None
@@ -914,16 +915,19 @@ def exported_rows(path: Path, format_name: str):
             records = csv.reader(stream, strict=True)
         else:
             certificate = tomllib.loads((path.parent / "ADS_Coordinate_Certificate.toml").read_text(encoding="utf-8"))
-            require(certificate.get("dimension_encoding") == DIMENSION_ENCODING,
+            encoding = certificate.get("dimension_encoding")
+            require(encoding == DIMENSION_ENCODING or (encoding is None and not require_dimensions),
                     "ADS export does not declare native dimension identities")
+            if encoding is None:
+                columns = CSV_GL_COLUMNS[:-1]
             require(certificate.get("format") in ("aicpa_ads_gl_v2", *ADS_ESCAPED_FORMATS),
                     "ADS export uses an unknown text encoding")
-            require(stream.readline().rstrip("\r\n").split("|") == list(ADS_GL_COLUMNS),
-                    "ADS export lacks its complete dimension-bearing schema")
+            require(stream.readline().rstrip("\r\n").split("|") == list(ADS_GL_COLUMNS[:len(columns)]),
+                    "ADS export lacks its declared GL detail schema")
             records = (line.rstrip("\r\n").split("|") for line in stream)
         for fields in records:
-            require(len(fields) == len(CSV_GL_COLUMNS), "exported GL row has the wrong field count")
-            yield dict(zip(CSV_GL_COLUMNS, fields, strict=True))
+            require(len(fields) == len(columns), "exported GL row has the wrong field count")
+            yield dict(zip(columns, fields, strict=True))
 
 
 def source_leg_dimensions(row: dict, dimension_values: dict[str, dict[str, dict]]) -> list[dict]:
@@ -992,7 +996,7 @@ def verify_exported_legs(manifest: dict, entry_ids: dict[str, str], dimension_va
             "untagged_rows": len(seen) - tagged, "dimension_encoding": DIMENSION_ENCODING}
 
 
-def require_audit_dimension_proof(report: dict, rows: int, command: str) -> dict:
+def require_audit_extract(report: dict, rows: int, command: str, *, require_dimensions: bool) -> dict:
     require(command in ("ads", "saft"), "unsupported audit extract")
     require(report.get("tool") == "fa-verify" and report.get("command") == command
             and report.get("verdict") == "verified", f"{command} verification did not succeed")
@@ -1001,25 +1005,46 @@ def require_audit_dimension_proof(report: dict, rows: int, command: str) -> dict
             f"{command} verifier did not prove the extract")
     detail = checks[0].get("detail", {})
     coverage = detail.get("dimension_rows")
-    require(type(coverage) is int and coverage == rows and detail.get("rows") == rows,
-            f"{command} verifier did not authenticate dimensions on every exported source row")
+    require(type(detail.get("rows")) is int and detail["rows"] == rows,
+            f"{command} verifier did not authenticate every exported source row")
+    if require_dimensions or coverage is not None:
+        require(type(coverage) is int and coverage == rows,
+                f"{command} verifier did not authenticate dimensions on every exported source row")
     return detail
+
+
+def require_audit_dimension_proof(report: dict, rows: int, command: str) -> dict:
+    return require_audit_extract(report, rows, command, require_dimensions=True)
 
 
 def require_ads_dimension_proof(report: dict, rows: int) -> dict:
     return require_audit_dimension_proof(report, rows, "ads")
 
 
-def require_audit_recipient_proof(report: dict, rows: int, *, selection: dict, command: str) -> dict:
-    extract = require_audit_dimension_proof(report, rows, command)
+def require_audit_recipient_proof(report: dict, rows: int, *, selection: dict, command: str,
+                                  require_dimensions: bool = True) -> dict:
+    extract = require_audit_extract(report, rows, command, require_dimensions=require_dimensions)
     scope = {key: selection[key] for key in ("account_scope", "effective_through", "checkpoint_oid")}
     checks = [check for check in report["checks"] if check.get("check") == "recipient_selection"]
     require(len(checks) == 1 and checks[0].get("result") == "pass" and checks[0].get("detail") == scope,
             f"{command} verifier did not prove the requested recipient scope and checkpoint")
-    require(extract.get("known_at_seq") == selection["through_seq"]
+    require(type(extract.get("known_at_seq")) is int and extract["known_at_seq"] == selection["through_seq"]
             and extract.get("effective_through") == selection["effective_through"]
             and extract.get("account_scope") == selection["account_scope"],
             f"{command} verified extract differs from the requested effective or recorded coordinate")
+    return extract
+
+
+def require_usd_audit_postings(report: dict, rows: int, entries: int, *, selection: dict, command: str,
+                               require_dimensions: bool) -> dict:
+    extract = require_audit_recipient_proof(report, rows, selection=selection, command=command,
+                                           require_dimensions=require_dimensions)
+    require(type(extract.get("denomination_rows")) is int and extract["denomination_rows"] == rows
+            and extract.get("units") == [{"code": "USD", "unit_id": 0}],
+            "native audit verifier did not check every source row against USD at scale two")
+    require(type(extract.get("authenticated_entry_ids")) is int and type(extract.get("entries")) is int
+            and extract["authenticated_entry_ids"] == entries == extract["entries"],
+            "native audit verifier did not authenticate every displayed journal entry ID")
     return extract
 
 

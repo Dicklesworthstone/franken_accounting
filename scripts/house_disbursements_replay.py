@@ -14,6 +14,7 @@ import argparse
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 import csv
+from datetime import date
 import io
 import json
 from pathlib import Path
@@ -148,7 +149,49 @@ def monetary_twin(prepared: Path) -> bytes:
     return output.getvalue().encode("utf-8")
 
 
-def run(native: live.Native, prepared: Path, expected: dict) -> dict:
+def check_audit_verdict(events: list[dict], format_name: str, selection: dict, expected: dict) -> dict:
+    """Check the independent verifier's proven census and recipient-selected prefix."""
+    live.require(len(events) == 1, f"{format_name} verifier returned multiple or missing verdicts")
+    report = events[0]
+    try:
+        ledger.require_usd_audit_postings(report, expected["leg_count"], expected["entry_count"],
+                                         selection=selection, command=format_name, require_dimensions=False)
+    except ledger.ReplayError as error:
+        raise live.CheckError(str(error)) from error
+    return report
+
+
+def export_audits(native: live.Native, formats: tuple[str, ...], selection: dict, expected: dict) -> dict:
+    packages = {}
+    cutoff = selection["effective_through"]
+    day = (date.fromisoformat(cutoff) - date(1970, 1, 1)).days
+    for format_name in formats:
+        path = native.out / format_name
+        exported = live.body(native.one(["export", format_name, "--as-of", cutoff, "--state",
+                                         selection["state_oid"], "--out", str(path), "--with-proofs"]))
+        proof = exported["proof"]
+        live.require(exported["format"] == format_name and exported["known_at"] == selection["through_seq"]
+                     and exported["effective_through"] == cutoff and exported["account_scope"] is None
+                     and exported["entries"] == expected["entry_count"] and proof["state"] == selection["state_oid"]
+                     and proof["through_seq"] == selection["through_seq"]
+                     and proof["checkpoint_public_key"] == selection["checkpoint_public_key"],
+                     f"{format_name} exporter changed the report's scope or signed checkpoint")
+        names = {item["name"] for item in exported["files"]} | {proof["bundle"], proof["receipt"]}
+        live.require(names == {file.name for file in path.iterdir()},
+                     f"{format_name} package files differ from the export receipt")
+        hashes = {name: ledger.sha256(path / name) for name in sorted(names)}
+        verdict = check_audit_verdict(native.execute(
+            [format_name, str(path), "--key", selection["checkpoint_public_key"], "--through", str(day),
+             "--expect-checkpoint", selection["checkpoint_oid"], "--require-entry-ids",
+             "--unit-definition", "0:USD:2"], verifier=True), format_name, selection, expected)
+        live.require(all(ledger.sha256(path / name) == digest for name, digest in hashes.items()),
+                     f"{format_name} package changed during verification")
+        packages[format_name] = {"path": path.name, "files": hashes, "entries": expected["entry_count"],
+                                 "rows": expected["leg_count"], "verifier": verdict}
+    return packages
+
+
+def run(native: live.Native, prepared: Path, expected: dict, *, audit_formats: tuple[str, ...] = ()) -> dict:
     controls = expected["controls"]
     live.require(expected["unit"] == "USD" and expected["scale"] == 2 and len(controls) == 9,
                  "House replay requires the complete April–December scoped control chain")
@@ -294,7 +337,8 @@ def run(native: live.Native, prepared: Path, expected: dict) -> dict:
     live.require(retried["run_state"] == "Finalized" and native.head() == before
                  and retried["chunks"] == [{**row, "already_recorded": True} for row in first_receipts],
                  "post-finalization staging retry changed original receipts")
-    export_known_at = native.head()
+    state = live.body(native.one(["checkpoint", "create", "--grant", "witness"])) if audit_formats else None
+    export_known_at = state["through_seq"] if state is not None else native.head()
     export_files = {}
     for name, filename in (("csv-gl", "native.csv"), ("beancount", "journal.beancount"), ("hledger", "journal.hledger")):
         path = native.out / filename
@@ -309,7 +353,8 @@ def run(native: live.Native, prepared: Path, expected: dict) -> dict:
     check_tb(live.event_named(replay, "trial_balance"), quarter, known_at=export_known_at, book_id=native.book_id)
     live.require(live.body(live.event_named(replay, "report_replayed"))["output_digest"] == certificate["output_digest"],
                  "certified report replay changed its exact output digest")
-    state = live.body(native.one(["checkpoint", "create", "--grant", "witness"]))
+    if state is None:
+        state = live.body(native.one(["checkpoint", "create", "--grant", "witness"]))
     signed = live.body(native.one(["proof", "signed-checkpoint", "--state", state["oid"]]))
     checkpoint = native.out / "report.checkpoint"
     live.write_new(checkpoint, bytes.fromhex(signed["bytes"]))
@@ -326,7 +371,17 @@ def run(native: live.Native, prepared: Path, expected: dict) -> dict:
     bad = native.out / "tampered-quarter.fab"
     live.write_new(bad, bytes(tampered))
     native.execute([verify_args[0], str(bad), *verify_args[2:]], verifier=True, expected_exit=8)
+    audits = {}
+    if audit_formats:
+        live.require(state["public_key"] == signed["checkpoint_public_key"],
+                     "signed state key differs from the independently captured checkpoint key")
+        selection = {"account_scope": None, "effective_through": quarter["at_date"],
+                     "checkpoint_oid": state["checkpoint_oid"], "state_oid": state["oid"],
+                     "through_seq": export_known_at, "checkpoint_public_key": state["public_key"]}
+        audits = {"audit_selection": selection, "checkpoint_file": checkpoint.name,
+                  "audit_packages": export_audits(native, audit_formats, selection, expected)}
     return {
+        **audits,
         "status": "PASS", "organization": expected["organization"], "source_stats": expected["source_stats"],
         "source_receipt_sha256": ledger.sha256(prepared / "receipt.json"), "source_controls_sha256": ledger.sha256(prepared / "controls.json"),
         "entry_count": expected["entry_count"], "leg_count": expected["leg_count"], "native_export": exported,
@@ -360,6 +415,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fad", help="optional native daemon to amortize persistent-book reopens")
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--stage-group-size", type=int, default=64)
+    parser.add_argument("--audit-format", action="append", choices=("ads", "saft"), default=[],
+                        help="produce and independently verify this signed quarter-end audit package (repeatable)")
     args = parser.parse_args(argv)
     if args.timeout < 1 or not 1 <= args.stage_group_size <= 4096:
         parser.error("timeout must be positive and stage group size must be in 1..4096")
@@ -386,7 +443,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         native = live.Native(fa, verifier, output, args.timeout, fad, args.stage_group_size,
                              batch_approvals=True, batch_evidence=True, bind_source=True)
-        result = run(native, prepared, expected)
+        result = run(native, prepared, expected, audit_formats=tuple(dict.fromkeys(args.audit_format)))
         code = 0
     except KeyboardInterrupt:
         result["error"], code = "interrupted before all native checks completed", 130
