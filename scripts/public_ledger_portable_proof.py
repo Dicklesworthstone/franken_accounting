@@ -881,8 +881,7 @@ def recipient_normalization(verifier: RuntimeFile, source: RuntimeFile, agency: 
             result = {"balance_boundary": candidate, "imports": imports}
             if posting_scope is not None:
                 book, postings = posting_scope
-                accounts = {code: source_vid(b"fa:vid:account:v1", book, code.encode("utf-8"))
-                            for code in sorted({row["account"] for row in manifest["row_mapping"]})}
+                accounts = source_account_identities(manifest, book)
                 dimensions = source_dimension_identities(manifest["dimensions"], book)
                 result["source_postings"] = reconcile_omes_postings(manifest, imports, postings, accounts, dimensions)
             return result
@@ -906,6 +905,11 @@ def source_vid(domain: bytes, *parts: bytes) -> bytes:
     return bytes.fromhex(hex_digest[:32].decode("ascii"))
 
 
+def source_account_identities(manifest: dict, book: bytes) -> dict[str, bytes]:
+    return {code: source_vid(b"fa:vid:account:v1", book, code.encode("utf-8"))
+            for code in sorted({row["account"] for row in manifest["row_mapping"]})}
+
+
 def source_dimension_identities(source_dimensions: dict, book: bytes) -> dict:
     """Derive native VIDs from the authenticated book ID and original chartfield codes."""
     dimensions = {}
@@ -920,7 +924,8 @@ def source_dimension_identities(source_dimensions: dict, book: bytes) -> dict:
 
 
 def reconcile_omes_postings(manifest: dict, imports: list[dict], postings: dict[bytes, list[SourcePosting]],
-                            accounts: dict[str, bytes], dimension_values: dict) -> dict[str, int]:
+                            accounts: dict[str, bytes], dimension_values: dict, *,
+                            displayed_entries: dict[str, tuple[str, int]] | None = None) -> dict[str, int]:
     """Match native FullDetail groups within each independently matched import."""
     groups = defaultdict(list)
     for row in manifest["row_mapping"]:
@@ -945,6 +950,9 @@ def reconcile_omes_postings(manifest: dict, imports: list[dict], postings: dict[
             key, day, period, actual = read_source_posting(proposal, SOURCE_SYSTEM, source_memos=False)
             require(key in remaining, "OMES posting repeats or is outside the selected source groups")
             entry_id = remaining.pop(key)
+            if displayed_entries is not None:
+                require(displayed_entries.get(entry_id) == (posting.entry_vid[::-1].hex(), posting.recorded_at),
+                        f"displayed journal ID or recorded sequence differs from the signed posting for {entry_id}")
             month = int(entry_id.split(":")[3])
             expected_day = (dt.date.fromisoformat(period_end(month)) - epoch).days
             require(day == expected_day and period == f"FY2024-P{month:02}",
@@ -957,7 +965,7 @@ def reconcile_omes_postings(manifest: dict, imports: list[dict], postings: dict[
     return {"entries": entries, "legs": legs, "tagged_legs": tagged}
 
 
-def ads_source_entry_ids(manifest: dict, rows: Iterable[dict], *, escaped: bool) -> dict[str, str]:
+def ads_source_entries(manifest: dict, rows: Iterable[dict], *, escaped: bool) -> dict[str, tuple[str, int]]:
     """Resolve the displayed migration labels before comparing every proven leg."""
     expected = {f"{SOURCE_SYSTEM}:{entry}": entry for run in manifest["runs"] for entry in run["entry_ids"]}
     if escaped:
@@ -970,9 +978,11 @@ def ads_source_entry_ids(manifest: dict, rows: Iterable[dict], *, escaped: bool)
         identity = row["entry_id"]
         require(label in expected and re.fullmatch(r"[0-9a-f]{32}", identity) is not None,
                 "ADS displays a migration label or journal identity outside the original source preparation")
-        require(identities.setdefault(expected[label], identity) == identity,
-                f"ADS divides source group {expected[label]} across journal entries")
-    require(identities.keys() == set(expected.values()) and len(set(identities.values())) == len(identities),
+        coordinate = (identity, int(row["recorded_seq"]))
+        require(identities.setdefault(expected[label], coordinate) == coordinate,
+                f"ADS divides source group {expected[label]} across journal entries or sequences")
+    require(identities.keys() == set(expected.values())
+            and len({identity for identity, _ in identities.values()}) == len(identities),
             "ADS migration labels do not identify every prepared source entry exactly once")
     return identities
 
@@ -1001,7 +1011,8 @@ def verify_omes_ads(argv: list[str]) -> int:
         cutoff = period_end(12)
         day = (dt.date.fromisoformat(cutoff) - dt.date(1970, 1, 1)).days
         native = run_recipient_verifier(verifier, ["ads", str(directory), "--key", args.key,
-                                        "--through", str(day), "--expect-checkpoint", args.expect_checkpoint])
+                                        "--through", str(day), "--expect-checkpoint", args.expect_checkpoint,
+                                        "--require-entry-ids"])
         source = RuntimeFile.capture(args.source)
         prepared, artifacts = preparation_artifacts(source.path, args.agency, balance_boundary=args.balance_boundary)
         extract = require_ads_dimension_proof(native, prepared["monetary_rows"])
@@ -1014,26 +1025,25 @@ def verify_omes_ads(argv: list[str]) -> int:
         book = bytes.fromhex(bundle_manifest["book_id"])
         records, witnesses = ads_migration_witnesses(body, prefix.value, bundle_manifest["leaf_count"])
         commitment = csv_bytes_commit(verifier, artifacts["original-agency.csv"])
-        citations, observed, recorded_imports, _ = original_source_citations(
+        citations, observed, _, postings = original_source_citations(
             prefix.value, records, witnesses, book, selection["through_seq"], {"original CSV": commitment},
         )
         imports = normalized_imports(verifier, prepared["runs"], artifacts, observed)
         require(imports is not None, "native migration source witnesses differ from the selected CSV normalization or census")
         entry_count = sum(len(run["entry_ids"]) for run in prepared["runs"])
+        require(type(extract.get("authenticated_entry_ids")) is int and extract["authenticated_entry_ids"] == entry_count,
+                "native ADS verifier did not authenticate every displayed journal entry ID")
         require(extract["entries"] == citations["original CSV"]["entries_citing_source"] == entry_count,
                 "proven ADS entries, original CSV citations and prepared source entries differ")
 
         detail = directory / "GL_Detail.txt"
-        exported = list(exported_rows(detail, "ads"))
         coordinate = tomllib.loads((directory / "ADS_Coordinate_Certificate.toml").read_text(encoding="utf-8"))
-        entry_ids = ads_source_entry_ids(prepared, exported, escaped=coordinate["format"] in ADS_ESCAPED_FORMATS)
-        commits_by_entry = {entry_ids[entry]: bytes.fromhex(witness["document_commit"])
-                            for run, witness in zip(prepared["runs"], imports, strict=True)
-                            for entry in run["entry_ids"]}
-        displayed_imports = {(bytes.fromhex(row["entry_id"])[::-1], int(row["recorded_seq"])):
-                             commits_by_entry[row["entry_id"]] for row in exported}
-        require(displayed_imports == recorded_imports, "ADS journal IDs and recorded sequences do not match their verified source runs")
+        displayed = ads_source_entries(prepared, exported_rows(detail, "ads"),
+                                       escaped=coordinate["format"] in ADS_ESCAPED_FORMATS)
         dimensions = source_dimension_identities(prepared["dimensions"], book)
+        posting_comparison = reconcile_omes_postings(prepared, imports, postings, source_account_identities(prepared, book),
+                                                     dimensions, displayed_entries=displayed)
+        entry_ids = {entry: identity for entry, (identity, _) in displayed.items()}
         comparison = verify_exported_legs(prepared, entry_ids, dimensions, detail, "ads")
         require(prepared["input_sha256"] == source.digest, "original source CSV changed during verification")
         source.check()
@@ -1048,7 +1058,8 @@ def verify_omes_ads(argv: list[str]) -> int:
                       "proof_bundle_sha256": submitted["ADS_Proof.fab"]["sha256"], "verifier_sha256": verifier.digest,
                       "native_verifier_checks": len(native["checks"]), "entries": entry_count,
                       "recipient_selection": selection, "original_source_citations": citations["original CSV"],
-                      "normalized_imports": imports, "export_comparison": comparison}, sort_keys=True))
+                      "normalized_imports": imports, "source_postings": posting_comparison,
+                      "export_comparison": comparison}, sort_keys=True))
     return 0
 
 

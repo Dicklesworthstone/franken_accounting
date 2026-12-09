@@ -52,9 +52,11 @@ class AdsRecipientTests(unittest.TestCase):
                               + f"{journal_id}|1|2024-04-30|52|12|101000|D|1.00|USD|2|Source|{shown_label}|\\N|\n",
                               encoding="utf-8")
             rows = list(portable.exported_rows(detail, "ads"))
-            self.assertEqual(portable.ads_source_entry_ids(prepared, rows, escaped=True), {source_key: journal_id})
+            self.assertEqual(portable.ads_source_entries(prepared, rows, escaped=True), {source_key: (journal_id, 52)})
             with self.assertRaisesRegex(ValueError, "migration label .*outside"):
-                portable.ads_source_entry_ids(prepared, rows, escaped=False)
+                portable.ads_source_entries(prepared, rows, escaped=False)
+            with self.assertRaisesRegex(ValueError, "across journal entries or sequences"):
+                portable.ads_source_entries(prepared, rows + [dict(rows[0], recorded_seq="53")], escaped=True)
 
     def test_balance_reader_collects_each_source_witness_once_across_cells(self):
         # Framing exercises the projection after native authentication.
@@ -250,6 +252,32 @@ class OmesPostingTests(unittest.TestCase):
         self.postings[first], self.postings[second] = self.postings[second], self.postings[first]
         with self.assertRaisesRegex(ValueError, "ordered posting legs differ"):
             self.compare()
+
+    def test_identical_postings_in_one_commit_retain_their_original_source_identities(self):
+        first_run, second_run = self.manifest["runs"]
+        first_id, second_id = first_run["entry_ids"] + second_run["entry_ids"]
+        commit = next(iter(self.postings))
+        first = self.postings[commit][0]
+        first_legs = self.manifest["row_mapping"][:2]
+        self.manifest["row_mapping"] = first_legs + [dict(row, entry_id=second_id) for row in first_legs]
+        first_run["entry_ids"].append(second_id)
+        self.manifest["runs"] = [first_run]
+        second = full_detail_proposal(1, "2024-04-30", "FY2024-P10", portable.SOURCE_SYSTEM, [
+            (self.accounts["101000"], 100, ((3, bytes(range(16))), (7, bytes(range(32, 48))))),
+            (self.accounts["209900"], -100, ()),
+        ])
+        second = portable.SourcePosting(second.entry_vid, first.recorded_at, second.proposal_len, second.payload)
+        posted = {commit: [second, first]}
+        displayed = {first_id: (first.entry_vid[::-1].hex(), first.recorded_at),
+                     second_id: (second.entry_vid[::-1].hex(), second.recorded_at)}
+
+        def check(display):
+            return portable.reconcile_omes_postings(self.manifest, self.imports[:1], posted, self.accounts,
+                                                    self.dimensions, displayed_entries=display)
+
+        self.assertEqual(check(displayed), {"entries": 2, "legs": 4, "tagged_legs": 2})
+        with self.assertRaisesRegex(ValueError, "journal ID or recorded sequence"):
+            check({first_id: displayed[second_id], second_id: displayed[first_id]})
 
     def test_replacing_one_chartfield_preserves_amounts_and_fails_the_posting_check(self):
         row = self.manifest["row_mapping"][0]
