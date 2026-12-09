@@ -727,7 +727,7 @@ fn balance_sheet_solvency_portably_replays_signed_bases_exact_haircuts_and_effec
 }
 
 #[test]
-fn portable_solvency_refuses_instrument_valuations_even_outside_its_effective_window() {
+fn portable_solvency_refuses_undeclared_instrument_valuations_even_outside_its_effective_window() {
     use fa_model::valuation::{
         InlineValuationTerms, ValuationApplicabilityLaw, ValuationBasisLaw, ValuationSubject,
     };
@@ -762,7 +762,7 @@ fn portable_solvency_refuses_instrument_valuations_even_outside_its_effective_wi
 
     // A supported carrier transports the same authenticated prefix. Replacing
     // only its certificate bypasses the producer guard; the recipient must
-    // independently reject the instrument-bearing solvency source profile.
+    // independently reject an instrument without an original declaration.
     let carrier = f.certify(&round_request(&f, 2, Some(day(30))));
     let produced = produce(&mut f, &carrier.certificate);
     let key = f.book.checkpoint_public_key();
@@ -775,7 +775,7 @@ fn portable_solvency_refuses_instrument_valuations_even_outside_its_effective_wi
         Some(selected.certificate.digest()),
     )
     .unwrap_err();
-    assert_eq!(refused.predicate, "procedure_profile", "{refused:?}");
+    assert_eq!(refused.predicate, "procedure_valuation", "{refused:?}");
 
     let before = f.head();
     let cx = f.cx();

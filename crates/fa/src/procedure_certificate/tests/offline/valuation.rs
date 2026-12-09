@@ -392,3 +392,123 @@ fn account_valuations_outside_the_effective_cutoff_do_not_change_the_selected_me
         ));
     }
 }
+
+#[test]
+fn instrument_appraisals_verify_at_their_original_recorded_frontier() {
+    let mut f = Fixture::new(238);
+    liability_account(&mut f, "2000");
+    let (source, _) = f.post(1, "2000", "1000", 10_000, false);
+    let book = f.book.context().book_id;
+    let instrument = fa_model::instrument_vid(book, "BOND");
+    let mut term = adjustment(&f, "bond-impairment", "1000", -3_000, 10);
+    term.subject = ValuationSubject::Instrument {
+        instrument,
+        carrying_account: f.id("1000"),
+    };
+    valued_post(
+        &mut f,
+        source,
+        b"bond-appraisal",
+        5,
+        ("3000", "6000", 1),
+        &[term],
+        None,
+    );
+    // The earlier effective selection has valid book-basis arithmetic, but
+    // this recorded prefix cannot authenticate the declared instrument.
+    let early = f.certify(&solvency_request(&f, Some(2), 0));
+    let carrier = f.certify(&round_request(&f, 2, Some(day(2))));
+
+    let cx = f.cx();
+    let party = fa_model::PartySpec {
+        code: "CUSTODIAN".into(),
+        kind: fa_model::PartyKind::Bank,
+        name: f.book.seal_text(&cx, "Custodian").unwrap(),
+        identifiers: Vec::new(),
+        external_ids: Vec::new(),
+    };
+    let custodian = f
+        .runtime
+        .block_on(f.book.create_party(
+            &cx,
+            &party,
+            PRINCIPAL,
+            day(8),
+            b"bond-custodian",
+            &cap(&["schema_change"]),
+        ))
+        .unwrap()
+        .unwrap();
+    let spec = fa_model::InstrumentSpec {
+        code: "BOND".into(),
+        name: "Custodied bond".into(),
+        kind: fa_model::InstrumentKind::Security,
+        unit: f.unit,
+        held_at_party: custodian.target_vid,
+        mirrors_account: f.id("1000"),
+        external_ids: Vec::new(),
+    };
+    let created = f
+        .runtime
+        .block_on(f.book.create_instrument(
+            &cx,
+            &spec,
+            PRINCIPAL,
+            day(8),
+            b"bond-instrument",
+            &cap(&["schema_change"]),
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(created.target_vid, instrument);
+
+    let late = f.certify(&solvency_request(&f, Some(10), 0));
+    assert_eq!(late.report.findings.len(), 1);
+    assert_eq!(late.report.findings[0].statistic.value, 3_000);
+    let selected = f.certify(&solvency_request(&f, Some(2), 0));
+    assert_eq!(selected.report.findings, early.report.findings);
+    let key = f.book.checkpoint_public_key();
+    let doc = f.evidence[0].document_oid;
+    let valid = produce(&mut f, &late.certificate);
+    let excluded = produce(&mut f, &selected.certificate);
+    let covered = produce(&mut f, &carrier.certificate);
+    let refused = f
+        .runtime
+        .block_on(f.book.produce_procedure_report_bundle(
+            &cx,
+            PRINCIPAL,
+            &cap(&["read", "produce"]),
+            None,
+            &early.certificate,
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refused.code, fa_notary::code::SCOPE_UNSUPPORTED);
+    drop(f);
+    verify(&excluded, &selected.certificate, key);
+    let verified = verify(&valid, &late.certificate, key);
+    let procedure = verified.procedure.unwrap();
+    let VerifiedProcedureStatistic::ValuedInsolvencyDeficit {
+        amount,
+        instruments,
+        documents,
+        ..
+    } = &procedure.findings[0].statistic
+    else {
+        panic!("instrument-valued deficit")
+    };
+    assert_eq!(*amount, 3_000);
+    assert_eq!(instruments, &[instrument.0]);
+    assert_eq!(documents, &[doc.0]);
+    assert_eq!(procedure.comparisons, late.report.work.comparisons);
+    let forged = replace_certificate(&covered.bundle.bytes, &early.certificate);
+    let refused = verify_report_expected(
+        &forged,
+        &[key],
+        None,
+        None,
+        Some(early.certificate.digest()),
+    )
+    .unwrap_err();
+    assert_eq!(refused.predicate, "procedure_valuation");
+}

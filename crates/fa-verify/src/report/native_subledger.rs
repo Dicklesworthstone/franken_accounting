@@ -234,21 +234,27 @@ pub(super) fn party_code(body: &[u8]) -> Result<String, ReportError> {
         previous = Some(key);
         party_field(&mut r)?;
     }
-    let count = r.count(256, 65, "party.external_ids")?;
+    external_ids(&mut r)?;
+    r.finish("party declaration")?;
+    Ok(code)
+}
+
+/// Canonical external ID list shared by Party and Instrument controls.
+pub(super) fn external_ids(r: &mut Reader<'_>) -> Result<(), ReportError> {
+    let count = r.count(256, 65, "rea.external_ids")?;
     let mut previous = None;
     for _ in 0..count {
-        let system = text(&mut r, 64, "party.external_id.system")?;
-        let digest = party_field(&mut r)?;
+        let system = text(r, 64, "rea.external_id.system")?;
+        let digest = party_field(r)?;
         let key = (system, digest);
         if system.is_empty() || previous.is_some_and(|value| value >= key) {
             return Err(metadata_error(
-                "party external IDs are empty, duplicated or unordered",
+                "REA external IDs are empty, duplicated or unordered",
             ));
         }
         previous = Some(key);
     }
-    r.finish("party declaration")?;
-    Ok(code)
+    Ok(())
 }
 
 struct Designation {

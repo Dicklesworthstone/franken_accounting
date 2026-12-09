@@ -2746,14 +2746,29 @@ fn procedure_checks(report: &crate::report::VerifiedProcedure) -> Vec<Check> {
                         Json::List(documents.iter().map(|oid| h(oid)).collect()),
                     ),
                 ]);
-                let basis = if matches!(
-                    &finding.statistic,
-                    crate::report::VerifiedProcedureStatistic::ValuedInsolvencyDeficit { .. }
-                ) {
-                    ("valuation_basis", s("authenticated_account_schedule"))
-                } else {
-                    ("maturity_basis", s("authenticated_schedule"))
-                };
+                let basis =
+                    if let crate::report::VerifiedProcedureStatistic::ValuedInsolvencyDeficit {
+                        instruments,
+                        ..
+                    } = &finding.statistic
+                    {
+                        if instruments.is_empty() {
+                            ("valuation_basis", s("authenticated_account_schedule"))
+                        } else {
+                            details.push((
+                                "instruments",
+                                Json::List(
+                                    instruments
+                                        .iter()
+                                        .map(|id| s(format!("{id:032x}")))
+                                        .collect(),
+                                ),
+                            ));
+                            ("valuation_basis", s("authenticated_instrument_schedule"))
+                        }
+                    } else {
+                        ("maturity_basis", s("authenticated_schedule"))
+                    };
                 details.push(basis);
             }
             crate::report::VerifiedProcedureStatistic::CashFlowShortfall {
@@ -8501,6 +8516,7 @@ mod tests {
             accounts: vec![10, 20],
             entries: vec![11, 12],
             documents: vec![[7; 32]],
+            instruments: vec![],
         };
         let json = render(&run);
         assert!(json.contains("\"statistic\":\"insolvency_deficit\""));
@@ -8508,6 +8524,16 @@ mod tests {
         assert!(json.contains("\"valuation_basis\":\"authenticated_account_schedule\""));
         assert!(json.contains("\"legal_entity\":\"0000000000000000000000000000001e\""));
         assert!(json.contains(&format!("\"documents\":[\"{}\"]", "07".repeat(32))));
+        let VerifiedProcedureStatistic::ValuedInsolvencyDeficit { instruments, .. } =
+            &mut run.findings[0].statistic
+        else {
+            unreachable!()
+        };
+        instruments.push(31);
+        let json = render(&run);
+        assert!(json.contains("\"valuation_basis\":\"authenticated_instrument_schedule\""));
+        assert!(json.contains("\"instruments\":[\"0000000000000000000000000000001f\"]"));
+
         run.procedure = "aging.inventory".into();
         run.parameters = VerifiedProcedureParameters::InventoryAging { stale_days: 90 };
         run.findings[0].severity = 3;

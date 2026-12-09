@@ -4,6 +4,7 @@ use super::*;
 fn term(id: &str, account: u128, amount: i128) -> Term {
     Term {
         id: id.into(),
+        instrument: None,
         target: (account, 1, None),
         basis: 1,
         date_law: 1,
@@ -18,7 +19,13 @@ fn encoded(terms: &[Term]) -> Vec<u8> {
     let mut w = Writer::default();
     w.u16(1).count(terms.len());
     for t in terms {
-        w.bytes(t.id.as_bytes()).u8(1).u128(t.target.0);
+        w.bytes(t.id.as_bytes());
+        if let Some(instrument) = t.instrument {
+            w.u8(2).u128(instrument);
+        } else {
+            w.u8(1);
+        }
+        w.u128(t.target.0);
         w.u8(u8::from(t.target.2.is_some()));
         if let Some(entity) = t.target.2 {
             w.u128(entity);
@@ -183,6 +190,7 @@ fn supersession_keeps_prior_documents_and_replays_signed_delta_absolute_basis_an
             accounts: vec![10, 11, 20],
             entries: vec![1, 2, 3, 4, 5],
             documents,
+            instruments: vec![],
         }
     );
     let citations = finding.citation_order();
@@ -424,7 +432,7 @@ fn zero_book_balance_target_is_valued_and_absent_live_terms_retain_the_book_basi
 }
 
 #[test]
-fn canonical_decoder_refuses_unknown_laws_bad_order_and_instruments_before_population_filtering() {
+fn canonical_decoder_refuses_unknown_laws_bad_order_and_truncated_instrument_subjects() {
     let base = encoded(&[term("a", 10, -1)]);
     assert!(decode(&base).is_ok());
     for end in 0..base.len() {
@@ -460,13 +468,7 @@ fn canonical_decoder_refuses_unknown_laws_bad_order_and_instruments_before_popul
     let mut instrument = base;
     instrument[11] = 2;
     let mut context = Context::default();
-    assert_eq!(
-        context
-            .capture(99, 1, Some(&instrument), &[])
-            .unwrap_err()
-            .predicate,
-        "procedure_profile"
-    );
+    assert!(context.capture(99, 1, Some(&instrument), &[]).is_err());
 }
 
 #[test]
@@ -511,5 +513,122 @@ fn one_publications_documents_follow_every_distinct_valued_scope() {
             ((1, Some(20)), 20),
             ((2, Some(10)), 30)
         ]),
+    );
+}
+
+fn instrument_body(code: &str, account: u128, unit: u32) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.bytes(code.as_bytes())
+        .bytes(b"Custody account")
+        .u8(8)
+        .u32(unit)
+        .u128(30)
+        .u128(account)
+        .count(1)
+        .bytes(b"custodian")
+        .fixed(&[1; 32])
+        .u8(0)
+        .fixed(&[7; 24])
+        .bytes(&[9; 48]);
+    w.buf
+}
+
+#[test]
+fn instrument_valuations_bind_the_complete_declaration_from_the_original_book() {
+    let book = [7; 16];
+    let id = crate::report::metadata::framed_identity(b"fa:vid:instrument:v1", &[&book, b"BOND"]);
+    let mut p = Population::new();
+    p.post(1, 1, None, &[(10, true, 100), (20, false, 100)]);
+    let mut valuation = term("bond", 10, -30);
+    valuation.instrument = Some(id);
+    let doc = p.declare(1, &[valuation], 3);
+    let body = instrument_body("BOND", 10, 1);
+    p.context()
+        .bind_instruments([(book, [0; 16], body.as_slice())].into_iter())
+        .unwrap();
+    let (rows, entries, legs, comparisons) = p.replay(Some(10), 0).unwrap().unwrap();
+    assert_eq!((entries, legs, comparisons), (1, 2, 3));
+    let VerifiedProcedureStatistic::ValuedInsolvencyDeficit {
+        instruments,
+        amount,
+        documents,
+        ..
+    } = &rows[0].statistic
+    else {
+        panic!("expected valued deficit");
+    };
+    assert_eq!(*amount, 30);
+    assert_eq!(documents, &[doc]);
+    assert_eq!(instruments, &[id]);
+    for (source_book, branch, declaration) in [
+        (book, [0; 16], instrument_body("OTHER", 10, 1)),
+        (book, [0; 16], instrument_body("BOND", 11, 1)),
+        (book, [0; 16], instrument_body("BOND", 10, 2)),
+        ([8; 16], [0; 16], body.clone()),
+        (book, [8; 16], body.clone()),
+    ] {
+        assert!(
+            p.context()
+                .bind_instruments([(source_book, branch, declaration.as_slice())].into_iter())
+                .is_err()
+        );
+    }
+    let control = (book, [0; 16], body.as_slice());
+    assert!(
+        p.context()
+            .bind_instruments([control, control].into_iter())
+            .is_err()
+    );
+    assert!(p.context().bind_instruments(std::iter::empty()).is_err());
+    for end in 0..body.len() {
+        assert!(
+            p.context()
+                .bind_instruments([(book, [0; 16], &body[..end])].into_iter())
+                .is_err()
+        );
+    }
+    let mut trailing = body;
+    trailing.push(0);
+    assert!(
+        p.context()
+            .bind_instruments([(book, [0; 16], trailing.as_slice())].into_iter())
+            .is_err()
+    );
+}
+
+#[test]
+fn an_instrument_and_its_carrying_account_require_explicit_supersession() {
+    let book = [7; 16];
+    let id = crate::report::metadata::framed_identity(b"fa:vid:instrument:v1", &[&book, b"BOND"]);
+    let mut p = Population::new();
+    p.post(1, 1, None, &[(10, true, 100), (20, false, 100)]);
+    let mut valuation = term("bond", 10, -20);
+    valuation.instrument = Some(id);
+    p.declare(1, &[term("account", 10, -5), valuation], 4);
+    let body = instrument_body("BOND", 10, 1);
+    p.context()
+        .bind_instruments([(book, [0; 16], body.as_slice())].into_iter())
+        .unwrap();
+    assert!(p.replay(Some(10), 0).is_err());
+    p.context().terms.get_mut(&1).unwrap()[1].supersedes = Some("account".into());
+    let (rows, ..) = p.replay(Some(10), 0).unwrap().unwrap();
+    assert_eq!(rows[0].statistic.value(), 20);
+    let inputs = p.context().terms.get_mut(&1).unwrap();
+    inputs[1].supersedes = None;
+    inputs[0].supersedes = Some("bond".into());
+    let (rows, ..) = p.replay(Some(10), 0).unwrap().unwrap();
+    let VerifiedProcedureStatistic::ValuedInsolvencyDeficit {
+        instruments,
+        amount,
+        ..
+    } = &rows[0].statistic
+    else {
+        panic!("expected superseding account valuation")
+    };
+    assert_eq!(*amount, 5);
+    assert_eq!(
+        instruments,
+        &[id],
+        "a superseded instrument stays in the row's evidence history"
     );
 }

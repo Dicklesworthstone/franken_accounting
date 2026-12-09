@@ -19,9 +19,9 @@
 //! Inventory aging v3 uses authenticated inventory roles and credit relief
 //! within the selected effective window. Balance-sheet solvency v3 preserves
 //! signed contra-account balances and applies a declared haircut per native
-//! unit, or independently replays documented account valuation schedules with
-//! explicit dates, supersession and entity scope. Instrument subjects require
-//! authenticated REA metadata and remain outside the portable profile.
+//! unit, or independently replays documented valuation schedules with explicit
+//! dates, supersession and entity scope. Instrument subjects bind to their
+//! journaled REA declaration, carrying account and registered native unit.
 //! Cash-flow solvency v6 independently chooses the unscheduled as-of screen
 //! or the complete live inline maturity schedule. It preserves entity/unit
 //! partitions, installment settlement relief and recorded evidence intake;
@@ -922,6 +922,8 @@ pub enum VerifiedProcedureStatistic {
         accounts: Vec<u128>,
         entries: Vec<u128>,
         documents: Vec<[u8; 32]>,
+        /// Instrument subjects appearing in the row's active and superseded terms.
+        instruments: Vec<u128>,
     },
     /// An as-of book-liability screen, never a contractual maturity conclusion.
     CashFlowShortfall {

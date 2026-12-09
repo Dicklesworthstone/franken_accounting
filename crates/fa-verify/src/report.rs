@@ -2486,6 +2486,14 @@ fn verify_report_with_subledger_inputs(
                         &info.evidence,
                     )?;
                 }
+                context.bind_instruments(infos.iter().filter_map(
+                    |(&index, info)| match info.schema {
+                        Some((6, body)) => {
+                            Some((envelopes[index].book_id, envelopes[index].branch_id, body))
+                        }
+                        _ => None,
+                    },
+                ))?;
                 Some(context)
             } else {
                 None

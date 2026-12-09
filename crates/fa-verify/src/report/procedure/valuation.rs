@@ -2,7 +2,8 @@
 //!
 //! Source entries supply the complete dated inputs. Signed journal intake
 //! proves evidence commitments, not an appraisal's contents or economic truth.
-//! Instrument targets require a separate REA proof and are refused explicitly.
+//! Instrument targets bind to their book-scoped REA declaration and its
+//! original carrying account and native unit at the certificate frontier.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,6 +24,7 @@ type Replay = (Vec<VerifiedProcedureFinding>, u64, u64, u64);
 #[derive(Clone, Debug)]
 struct Term {
     id: String,
+    instrument: Option<u128>,
     target: Target,
     basis: u8,
     date_law: u8,
@@ -95,16 +97,11 @@ fn decode(bytes: &[u8]) -> Result<Vec<Term>, ReportError> {
                 "valuation ids must be nonempty and strictly ordered",
             ));
         }
-        match r.u8("valuation.subject")? {
-            1 => {}
-            2 => {
-                return Err(failed(
-                    "procedure_profile",
-                    "instrument valuation requires authenticated REA subject metadata; the portable profile supports account subjects only",
-                ));
-            }
+        let instrument = match r.u8("valuation.subject")? {
+            1 => None,
+            2 => Some(r.u128("valuation.instrument")?),
             _ => return Err(invalid("unknown valuation subject")),
-        }
+        };
         let account = r.u128("valuation.account")?;
         let entity = if r.present("valuation.entity")? {
             Some(r.u128("valuation.entity_id")?)
@@ -141,6 +138,7 @@ fn decode(bytes: &[u8]) -> Result<Vec<Term>, ReportError> {
         };
         terms.push(Term {
             id,
+            instrument,
             target: (account, unit, entity),
             basis,
             date_law,
@@ -207,6 +205,69 @@ impl Context {
         }
         self.authors.insert(entry, principal);
         self.evidence.insert(entry, evidence.to_vec());
+        Ok(())
+    }
+
+    /// Bind every instrument in the original prefix, including a declaration
+    /// attached to a future posting. REA identities are snapshot metadata, so
+    /// a CreateInstrument may follow the valuation but must be known at the
+    /// certificate frontier. An effective-date cutoff only selects postings.
+    pub(in crate::report) fn bind_instruments<'a>(
+        &self,
+        controls: impl Iterator<Item = ([u8; 16], [u8; 16], &'a [u8])>,
+    ) -> Result<(), ReportError> {
+        let mut required = BTreeMap::new();
+        for term in self.terms.values().flatten() {
+            if let Some(instrument) = term.instrument {
+                let expected = (term.target.0, term.target.1);
+                if required
+                    .insert(instrument, expected)
+                    .is_some_and(|prior| prior != expected)
+                {
+                    return Err(invalid(
+                        "one instrument names conflicting carrying accounts or units",
+                    ));
+                }
+            }
+        }
+        if required.is_empty() {
+            return Ok(());
+        }
+        let mut found = BTreeSet::new();
+        for (book, branch, body) in controls {
+            if book != self.book || branch != [0; 16] {
+                return Err(invalid(
+                    "instrument declaration is outside the original trunk schema",
+                ));
+            }
+            let mut r = Reader::new(body);
+            let code = text(&mut r, 64, "instrument.code")?;
+            let name = text(&mut r, 256, "instrument.name")?;
+            if code.is_empty() || name.is_empty() || !(1..=9).contains(&r.u8("instrument.kind")?) {
+                return Err(invalid("invalid instrument code, name or kind"));
+            }
+            let unit = r.u32("instrument.unit")?;
+            r.u128("instrument.held_at_party")?;
+            let account = r.u128("instrument.mirrors_account")?;
+            crate::report::native_subledger::external_ids(&mut r)?;
+            r.finish("instrument declaration")?;
+            let instrument = crate::report::metadata::framed_identity(
+                b"fa:vid:instrument:v1",
+                &[&self.book, code.as_bytes()],
+            );
+            if let Some(expected) = required.get(&instrument)
+                && (*expected != (account, unit) || !found.insert(instrument))
+            {
+                return Err(invalid(
+                    "instrument declaration is duplicated or differs from its valuation's carrying account or unit",
+                ));
+            }
+        }
+        if found.len() != required.len() {
+            return Err(invalid(
+                "instrument valuation lacks its original book-scoped CreateInstrument declaration",
+            ));
+        }
         Ok(())
     }
 
@@ -433,6 +494,7 @@ pub(super) fn replay_if_declared(
         accounts: BTreeSet<u128>,
         applied: BTreeMap<String, String>,
         documents: BTreeSet<[u8; 32]>,
+        instruments: BTreeSet<u128>,
         evidence_entries: BTreeSet<u128>,
     }
     let mut rows = BTreeMap::<Scope, Row>::new();
@@ -461,6 +523,7 @@ pub(super) fn replay_if_declared(
             let mut predecessor = Some(term.id.as_str());
             while let Some(id) = predecessor {
                 let (input, _, source) = declarations[id];
+                row.instruments.extend(input.instrument);
                 if row.evidence_entries.insert(source) {
                     row.documents
                         .extend(publication_documents[&source].iter().copied());
@@ -528,6 +591,7 @@ pub(super) fn replay_if_declared(
                 accounts: row.accounts.into_iter().collect(),
                 entries: entries.into_iter().collect(),
                 documents: row.documents.into_iter().collect(),
+                instruments: row.instruments.into_iter().collect(),
             },
             population,
             narrative: format!("unit {unit} signed balance-sheet deficit: book_asset_basis={}, asset_basis={}, adjusted_assets={adjusted}, book_liabilities={}, total_liabilities={}, insolvency_deficit={deficit} (haircut_bps={haircut_bps}; valuations=[{summary}]; technical solvency predicate)", row.book_assets, row.assets, row.book_liabilities, row.liabilities),

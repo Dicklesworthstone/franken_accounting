@@ -1086,22 +1086,21 @@ fn decode_run(bytes: &[u8]) -> Result<ProcedureRun, Refusal> {
 }
 
 impl ProcedureCertificate {
-    /// The balance-sheet profile accepts independently replayable account
-    /// valuations. Instrument targets still need authenticated REA metadata,
-    /// even when an effective cutoff excludes them. Inspect only the original
-    /// recorded prefix so later declarations cannot change its eligibility.
-    /// Cash-flow maturity schedules have an independent receipt-backed replay.
+    /// Bind instrument-valued terms to the original recorded REA declarations.
+    /// This checks every term in the prefix, including effective-cutoff
+    /// exclusions. Declarations can occur in any order within that frontier.
     pub(crate) fn check_offline_source_profile(
         &self,
         journal: &fa_notary::Journal,
     ) -> fa_journal::refusal::Outcome<()> {
-        let (unsupported_extension, message) = match self.report.procedure.as_str() {
-            "solvency.balance_sheet_test" => (
-                fa_model::entry::VALUATION_ADJUSTMENT_EXTENSION,
-                "portable balance-sheet solvency supports account valuation inputs; inline instrument valuation inputs require a separate authenticated REA closure",
-            ),
-            _ => return Ok(Ok(())),
-        };
+        use fa_model::rea::SCHEMA_CHANGE_CREATE_INSTRUMENT;
+        use fa_model::valuation::{InlineValuationTerms, ValuationSubject};
+
+        if self.report.procedure != "solvency.balance_sheet_test" {
+            return Ok(Ok(()));
+        }
+        let mut required = BTreeMap::new();
+        let mut declaration_leaves = Vec::new();
         for leaf in journal
             .leaves
             .iter()
@@ -1110,23 +1109,80 @@ impl ProcedureCertificate {
             let fa_notary::Record::Entry(entry) = leaf.record()? else {
                 continue;
             };
+            if matches!(
+                &entry.proposal.control,
+                Some(fa_model::ControlPayload::SchemaChange {
+                    kind: SCHEMA_CHANGE_CREATE_INSTRUMENT,
+                    ..
+                })
+            ) {
+                declaration_leaves.push(leaf);
+            }
             for (_, bytes) in entry
                 .proposal
                 .extensions
                 .iter()
-                .filter(|(tag, _)| *tag == unsupported_extension)
+                .filter(|(tag, _)| *tag == fa_model::entry::VALUATION_ADJUSTMENT_EXTENSION)
             {
-                let terms = fa_model::valuation::InlineValuationTerms::decode_list(bytes)
-                    .map_err(|error| fa_journal::KernelError::Model(error.into()))?;
-                if terms.iter().any(|term| {
-                    !matches!(
-                        term.subject,
-                        fa_model::valuation::ValuationSubject::Account(_)
-                    )
-                }) {
-                    return Ok(Err(offline_unsupported(message)));
+                for term in
+                    InlineValuationTerms::decode_list(bytes).map_err(fa_model::EntryError::from)?
+                {
+                    if let ValuationSubject::Instrument {
+                        instrument,
+                        carrying_account,
+                    } = term.subject
+                    {
+                        let expected = (carrying_account, term.unit);
+                        if required
+                            .insert(instrument, expected)
+                            .is_some_and(|prior| prior != expected)
+                        {
+                            return Ok(Err(offline_unsupported(
+                                "inline instrument valuations specify conflicting carrying accounts or units",
+                            )));
+                        }
+                    }
                 }
             }
+        }
+        if required.is_empty() {
+            return Ok(Ok(()));
+        }
+        let mut found = std::collections::BTreeSet::new();
+        for leaf in declaration_leaves {
+            let fa_notary::Record::Entry(entry) = leaf.record()? else {
+                continue;
+            };
+            let proposal = &entry.proposal;
+            let Some(fa_model::ControlPayload::SchemaChange {
+                canonical_bytes, ..
+            }) = &proposal.control
+            else {
+                continue;
+            };
+            if proposal.class != fa_model::EntryClass::SCHEMA_CONTROL
+                || proposal.branch_id != Id128::TRUNK
+                || proposal.book_id != self.book_id()
+            {
+                return Ok(Err(offline_unsupported(
+                    "instrument declaration is outside the original trunk schema",
+                )));
+            }
+            let spec = fa_model::InstrumentSpec::decode(canonical_bytes)
+                .map_err(fa_model::EntryError::from)?;
+            let instrument = fa_model::instrument_vid(self.book_id(), &spec.code);
+            if let Some(expected) = required.get(&instrument)
+                && (*expected != (spec.mirrors_account, spec.unit) || !found.insert(instrument))
+            {
+                return Ok(Err(offline_unsupported(
+                    "inline instrument valuation requires a unique original CreateInstrument with its carrying account and unit",
+                )));
+            }
+        }
+        if required.len() != found.len() {
+            return Ok(Err(offline_unsupported(
+                "inline instrument valuation lacks its original book-scoped CreateInstrument declaration",
+            )));
         }
         Ok(Ok(()))
     }
