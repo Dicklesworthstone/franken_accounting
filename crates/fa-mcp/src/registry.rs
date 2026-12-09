@@ -4204,6 +4204,42 @@ mod tests {
     }
 
     #[test]
+    fn customer_and_vendor_credit_tools_pass_each_native_open_item_allocation() {
+        let (mcp, reg) = embedded();
+        assert!(mcp.is_repeat("--credit-against"));
+        for (verb, control, account) in [
+            ("invoice", "receivable", "1200"),
+            ("bill", "payable", "2000"),
+        ] {
+            let tool = mcp.tool_for(verb, None).unwrap();
+            let schema = tool.input_schema(&mcp, reg);
+            assert_eq!(
+                schema["properties"]["credit_against"]["items"]["type"],
+                json!("string")
+            );
+            let targets = [
+                format!("{}:0=10.00 USD", "ab".repeat(16)),
+                format!("{}:0=15.00 USD", "cd".repeat(16)),
+            ];
+            let mut arguments = json!({
+                "party": "C-1", "number": "CM-1", "date": "2026-03-20",
+                "line": r#"amount="25.00 USD" account=4000"#,
+                "credit_against": targets, "dry_run": true,
+            });
+            arguments[control] = json!(account);
+            let call = tool.invocation(&mcp, reg, &arguments).unwrap();
+            let parsed = args::parse(&call.argv, &reg.value_flags(), &reg.switches()).unwrap();
+            assert_eq!(
+                parsed.flag_all("--credit-against"),
+                [targets[0].as_str(), targets[1].as_str()]
+            );
+            assert!(parsed.switch("--dry-run"));
+            arguments["credit_against"] = json!([5]);
+            assert!(tool.invocation(&mcp, reg, &arguments).is_err());
+        }
+    }
+
+    #[test]
     fn typed_settlements_preserve_every_explicit_difference_in_registry_invocations() {
         let (mcp, reg) = embedded();
         assert!(mcp.is_repeat("--difference"));

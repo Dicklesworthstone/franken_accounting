@@ -220,31 +220,33 @@ fn leg_json(
     obj(fields)
 }
 
-/// `--applies <entry vid>[:<leg ordinal>][=<amount>]`: one open item this
+/// `<entry vid>[:<leg ordinal>][=<amount>]`: one open item this
 /// document settles. The amount defaults to the whole document when it
-/// applies to exactly one item.
-fn applications(args: &Args, total: &str, example: &str) -> Result<Option<Json>, Fail> {
-    let raw = args.flag_all("--applies");
+/// applies to exactly one item. A targeted credit must allocate its entire
+/// gross amount; a cash settlement may retain unapplied cash.
+fn applications(args: &Args, flag: &str, total: &str, example: &str) -> Result<Option<Json>, Fail> {
+    let raw = args.flag_all(flag);
     if raw.is_empty() {
         return Ok(None);
     }
     let mut items = Vec::with_capacity(raw.len());
+    let mut credit_amounts = Vec::new();
     for one in &raw {
         let (target, amount) = match one.split_once('=') {
             Some((target, amount)) => (target, amount.to_string()),
             None if raw.len() == 1 => (*one, total.to_string()),
             None => {
                 return Err(usage(
-                    format!("--applies {one}: name the amount when several items are applied"),
+                    format!("{flag} {one}: name the amount when several items are applied"),
                     example.to_string(),
                 ));
             }
         };
         let amount = sum(std::slice::from_ref(&amount))
-            .map_err(|e| usage(format!("--applies {one}: {e}"), example.to_string()))?;
+            .map_err(|e| usage(format!("{flag} {one}: {e}"), example.to_string()))?;
         if is_zero(&amount) {
             return Err(usage(
-                format!("--applies {one}: a zero application settles nothing"),
+                format!("{flag} {one}: a zero application settles nothing"),
                 example.to_string(),
             ));
         }
@@ -253,7 +255,7 @@ fn applications(args: &Args, total: &str, example: &str) -> Result<Option<Json>,
                 entry,
                 ordinal.parse::<u16>().map_err(|_| {
                     usage(
-                        format!("--applies {one}: the leg ordinal is a small whole number"),
+                        format!("{flag} {one}: the leg ordinal is a small whole number"),
                         example.to_string(),
                     )
                 })?,
@@ -263,8 +265,22 @@ fn applications(args: &Args, total: &str, example: &str) -> Result<Option<Json>,
         items.push(obj(vec![
             ("entry", s(entry)),
             ("ordinal", Json::Int(i128::from(ordinal))),
-            ("amount", s(amount)),
+            ("amount", s(&amount)),
         ]));
+        if flag == "--credit-against" {
+            credit_amounts.push(amount);
+        }
+    }
+    if !credit_amounts.is_empty() {
+        let allocated = sum(&credit_amounts).map_err(|e| usage(e, example.to_string()))?;
+        if allocated != total {
+            return Err(usage(
+                format!(
+                    "the credit allocates {allocated} but its gross lines and tax total {total}"
+                ),
+                "allocate the exact gross credit across the named open items",
+            ));
+        }
     }
     Ok(Some(Json::Arr(items)))
 }
@@ -362,7 +378,7 @@ fn settle(ctx: &mut Ctx<'_>, args: &Args, kind: Settle) -> Result<(), Fail> {
         }
     }
     let differences = differences::prepare(args, kind, &amount, cash, control, entity, uses_fx)?;
-    let settles = applications(args, &amount, &example)?;
+    let settles = applications(args, "--applies", &amount, &example)?;
     let control_amount = if uses_fx {
         settles
             .as_ref()
@@ -640,6 +656,17 @@ fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
     fa_time::DateDay::parse(date)
         .map_err(|e| usage(format!("--date: {e}"), "--date YYYY-MM-DD"))?;
     let due_date = args.flag("--due-date");
+    let is_credit = args.flag("--credit-against").is_some();
+    if is_credit
+        && (due_date.is_some()
+            || args.flag("--fx-rate").is_some()
+            || args.flag("--fx-law").is_some())
+    {
+        return Err(usage(
+            "a targeted credit reduces an existing open item; it cannot add a new maturity or apply a purchase or sale valuation rate",
+            "name native open items in the book currency with --credit-against",
+        ));
+    }
     if let Some(due_date) = due_date {
         fa_time::DateDay::parse(due_date)
             .map_err(|e| usage(format!("--due-date: {e}"), "--due-date YYYY-MM-DD"))?;
@@ -662,11 +689,20 @@ fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
     }
     let control = args.require(kind.control_flag(), "<account code>")?;
     let default_account = args.flag(kind.line_flag());
+    let (document_kind, control_side, line_side) = if is_credit {
+        let document_kind = match kind {
+            Kind::Invoice => "customer-credit",
+            Kind::Bill => "vendor-credit",
+        };
+        (document_kind, kind.line_side(), kind.control_side())
+    } else {
+        (kind.verb(), kind.control_side(), kind.line_side())
+    };
     let number = args.flag("--number");
     let key = match (args.flag("--key"), number) {
         (Some(key), _) => key.to_string(),
         (None, Some(number)) => default_key(
-            kind.verb(),
+            document_kind,
             entity,
             kind.party_numbered().then_some(party),
             number,
@@ -730,6 +766,12 @@ fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
             ));
         }
         if let Some(line) = inventory::parse_line(&words, i, matches!(kind, Kind::Invoice))? {
+            if is_credit {
+                return Err(usage(
+                    "a credit memo cannot dispose of inventory or derive a return's cost from a sale price",
+                    "supply the credited amount and its account; account separately for any physical inventory return",
+                ));
+            }
             relief.push(line);
         }
         let amount = match (field("amount"), field("qty"), field("unit_price")) {
@@ -771,13 +813,7 @@ fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
         }
         let memo = (!memo.is_empty()).then(|| memo.join(" "));
         line_legs.push(leg_json(
-            kind.line_side(),
-            account,
-            &amount,
-            memo,
-            entity,
-            None,
-            None,
+            line_side, account, &amount, memo, entity, None, None,
         ));
         amounts.push(amount);
         match (field("tax_amount"), field("tax_account")) {
@@ -798,7 +834,7 @@ fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
                     ));
                 }
                 tax_legs.push(leg_json(
-                    kind.line_side(),
+                    line_side,
                     tax_account,
                     &tax,
                     Some(format!("Declared tax for line {}", i + 1)),
@@ -818,20 +854,20 @@ fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
     }
     let total = sum(&amounts).map_err(|e| usage(e, example.clone()))?;
     let mut legs = vec![leg_json(
-        kind.control_side(),
+        control_side,
         control,
         &total,
         None,
         entity,
         Some(party),
-        None,
+        applications(args, "--credit-against", &total, &example)?,
     )];
     legs.extend(line_legs);
     legs.extend(tax_legs);
     let description = args.flag("--description").map_or_else(
         || match number {
-            Some(number) => format!("{} {number}, {party}", capitalized(kind.verb())),
-            None => format!("{} {party}", capitalized(kind.verb())),
+            Some(number) => format!("{} {number}, {party}", capitalized(document_kind)),
+            None => format!("{} {party}", capitalized(document_kind)),
         },
         str::to_string,
     );

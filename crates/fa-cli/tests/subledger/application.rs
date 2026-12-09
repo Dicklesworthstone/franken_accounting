@@ -12,6 +12,230 @@ fn principal_open(f: &Fixture, account: &str, source: &str) -> String {
     text(item, "open")
 }
 
+#[test]
+fn applied_customer_and_vendor_credits_reduce_open_items_and_restore_on_reversal() {
+    let f = declared_tax_fixture();
+    for (verb, party, control_flag, control, line_flag, account, tax, subledger, side, net) in [
+        (
+            "invoice",
+            "C-1",
+            "--receivable",
+            "1200",
+            "--revenue",
+            "4000",
+            "2200",
+            "AR",
+            "credit",
+            "75.00 USD",
+        ),
+        (
+            "bill",
+            "V-1",
+            "--payable",
+            "2000",
+            "--expense",
+            "6000",
+            "1300",
+            "AP",
+            "debit",
+            "-75.00 USD",
+        ),
+    ] {
+        f.register(
+            subledger,
+            control,
+            if verb == "invoice" {
+                "receivables"
+            } else {
+                "payables"
+            },
+        );
+        let document = |number: &str| {
+            text(
+                &data(&f.ok(&[
+                    verb,
+                    "--party",
+                    party,
+                    "--number",
+                    number,
+                    "--date",
+                    "2026-03-14",
+                    control_flag,
+                    control,
+                    line_flag,
+                    account,
+                    "--line",
+                    r#"amount="50.00 USD""#,
+                    "--evidence",
+                    &f.evidence,
+                ])),
+                "vid",
+            )
+        };
+        let first = document("01");
+        let second = document("02");
+        let first_target = format!("{first}:0=10.0 USD");
+        let second_target = format!("{second}=15 USD");
+        let line = format!(r#"amount="23.00 USD" tax_amount="2.00 USD" tax_account={tax}"#);
+        // Same document number as the original, separate credit memo namespace.
+        let args = [
+            verb,
+            "--party",
+            party,
+            "--number",
+            "01",
+            "--date",
+            "2026-03-20",
+            control_flag,
+            control,
+            line_flag,
+            account,
+            "--line",
+            &line,
+            "--credit-against",
+            &first_target,
+            "--credit-against",
+            &second_target,
+            "--evidence",
+            &f.evidence,
+        ];
+        let before = f.head();
+        let path = f.dir.join(format!("{verb}-credit.plan"));
+        let path = path.to_str().unwrap();
+        let mut review = args.to_vec();
+        review.extend(["--dry-run", "--plan-out", path]);
+        let planned = data(&f.ok(&review));
+        assert_eq!(f.head(), before);
+        let legs = rows(&planned, "legs");
+        assert_eq!(legs.len(), 3);
+        assert_eq!(
+            (
+                text(&legs[0], "account"),
+                text(&legs[0], "side"),
+                text(&legs[0], "amount")
+            ),
+            (control.into(), side.into(), "25.00 USD".into())
+        );
+        let opposite = if side == "credit" { "debit" } else { "credit" };
+        for (leg, code, amount) in [
+            (&legs[1], account, "23.00 USD"),
+            (&legs[2], tax, "2.00 USD"),
+        ] {
+            assert_eq!(text(leg, "account"), code);
+            assert_eq!(text(leg, "side"), opposite);
+            assert_eq!(text(leg, "amount"), amount);
+        }
+        let plan = fa::PostPlan::decode(&std::fs::read(path).unwrap()).unwrap();
+        let applications = &plan.proposal().legs[0].settles;
+        assert_eq!(applications.len(), 2);
+        for (target, amount) in [(&first, 1000), (&second, 1500)] {
+            assert!(
+                applications
+                    .iter()
+                    .any(|a| format!("{:032x}", a.target.vid.0) == *target
+                        && a.ordinal == 0
+                        && a.amount.mantissa == amount)
+            );
+        }
+        let vid = text(&data(&f.ok(&["commit", "--plan", path])), "vid");
+        let after = f.head();
+        assert_eq!(text(&data(&f.ok(&args)), "vid"), vid);
+        assert_eq!(f.head(), after);
+        assert_eq!(principal_open(&f, control, &first), "40.00 USD");
+        assert_eq!(principal_open(&f, control, &second), "35.00 USD");
+        let report = f.verify(subledger, None);
+        assert_eq!(report.get("reconciled"), Some(&Json::Bool(true)));
+        assert_eq!(text(&rows(&report, "rows")[0], "net"), net);
+        f.ok(&[
+            "reverse",
+            &vid,
+            "--effective",
+            "2026-03-22",
+            "--reason",
+            "WrongAccount",
+            "--evidence",
+            &f.evidence,
+        ]);
+        assert_eq!(principal_open(&f, control, &first), "50.00 USD");
+        assert_eq!(principal_open(&f, control, &second), "50.00 USD");
+    }
+}
+
+#[test]
+fn targeted_credits_refuse_wrong_party_open_capacity_and_partial_or_ambiguous_terms() {
+    let f = Fixture::new();
+    f.register("AR", "1200", "receivables");
+    let invoice = text(&data(&f.invoice("C-1", "SRC", "10.00 USD")), "vid");
+    let small = format!("{invoice}=9.99 USD");
+    let before = f.head();
+    for (party, line, target, extra, exit) in [
+        ("C-2", r#"amount="10.00 USD""#, invoice.as_str(), None, 3),
+        ("C-1", r#"amount="10.01 USD""#, invoice.as_str(), None, 3),
+        ("C-1", r#"amount="10.00 USD""#, small.as_str(), None, 2),
+        (
+            "C-1",
+            r#"amount="10.00 USD""#,
+            invoice.as_str(),
+            Some(("--due-date", "2026-04-01")),
+            2,
+        ),
+        (
+            "C-1",
+            r#"amount="10.00 USD""#,
+            invoice.as_str(),
+            Some(("--fx-law", "SpotClose")),
+            2,
+        ),
+    ] {
+        let mut args = vec![
+            "invoice",
+            "--party",
+            party,
+            "--number",
+            "CM",
+            "--date",
+            "2026-03-20",
+            "--receivable",
+            "1200",
+            "--revenue",
+            "4000",
+            "--line",
+            line,
+            "--credit-against",
+            target,
+            "--evidence",
+            &f.evidence,
+        ];
+        if let Some((flag, value)) = extra {
+            args.extend([flag, value]);
+        }
+        let (status, output) = f.run(&args);
+        assert_eq!(status, exit, "{args:?}: {output}");
+        assert_eq!(f.head(), before);
+    }
+    // The single-target form defaults to the complete gross amount.
+    f.ok(&[
+        "invoice",
+        "--party",
+        "C-1",
+        "--number",
+        "CM",
+        "--date",
+        "2026-03-20",
+        "--receivable",
+        "1200",
+        "--revenue",
+        "4000",
+        "--line",
+        r#"amount="10.00 USD""#,
+        "--credit-against",
+        &invoice,
+        "--evidence",
+        &f.evidence,
+    ]);
+    assert_eq!(principal_open(&f, "1200", &invoice), "0.00 USD");
+}
+
 fn receipt<'a>(f: &'a Fixture, target: &'a str, number: &'a str) -> Vec<&'a str> {
     vec![
         "receipt",
