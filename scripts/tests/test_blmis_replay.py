@@ -399,6 +399,29 @@ class BlmisReplayTests(unittest.TestCase):
         with self.assertRaisesRegex(replay.ledger.ReplayError, "source monetary fields"):
             replay.verify_recipient_rows(source_order, legs, absent_provenance=r"\N")
 
+    def test_principal_reconstruction_preserves_transfers_and_printed_differences_at_zero_rows(self):
+        observations = [
+            ("A", "deposit", 100, 100), ("B", "withdraw", -35, -35),
+            ("A", "no-post", 0, 98), ("A", "transfer", -25, 73), ("A", "correction", 5, 80),
+        ]
+        rows = [{"account": account, "row_id": key, "principal_movement_cents": amount,
+                 "printed_balance_cents": printed, "pdf_page": 4, "source_line": index}
+                for index, (account, key, amount, printed) in enumerate(observations, 1)]
+        native = {"deposit": (replay.source.CASH_ACCOUNT, 100, 5),
+                  "withdraw": (replay.source.CASH_ACCOUNT, -35, 6),
+                  "transfer": (replay.source.TRANSFER_ACCOUNT, -25, 8),
+                  "correction": (replay.source.TRANSFER_ACCOUNT, 5, 9)}
+        accounts = replay.reconcile_exhibit_principal(rows, native)
+        a, b = accounts["A"], accounts["B"]
+        self.assertEqual((a["journal_entries"], a["source_observations"]), (3, 4))
+        self.assertEqual((a["cash_in_cents"], a["transfer_out_cents"], a["transfer_in_cents"]), (100, 25, 5))
+        self.assertEqual((b["cash_out_cents"], b["closing_principal_cents"]), (35, -35))
+        self.assertEqual((a["closing_principal_cents"], a["printed_closing_principal_cents"]), (80, 80))
+        self.assertEqual(a["observations_with_difference"], 2)
+        self.assertEqual([(x["row_id"], x["recorded_seq"], x["difference_cents"]) for x in a["difference_changes"]],
+                         [("no-post", None, 2), ("correction", 9, 0)])
+        self.assertEqual(b["difference_changes"], [])
+
     def test_original_saft_preserves_exhibit_text_and_refuses_migration_provenance(self):
         import xml.etree.ElementTree as xml
 

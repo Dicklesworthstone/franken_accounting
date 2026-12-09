@@ -280,8 +280,40 @@ def verify_source_export(path: Path, format_name: str, rows: list[dict],
                {"parties": sorted(identity["code"] for identity in party.values())})}
 
 
+def reconcile_exhibit_principal(rows: list[dict], movements: dict[str, tuple[str, int, int]]) -> dict:
+    """Fold authenticated principal legs in exhibit order, including each printed zero-movement observation."""
+    accounts = {}
+    for row in rows:
+        balance = accounts.setdefault(row["account"], {
+            "source_observations": 0, "journal_entries": 0, "cash_in_cents": 0, "cash_out_cents": 0,
+            "transfer_in_cents": 0, "transfer_out_cents": 0, "closing_principal_cents": 0,
+            "difference_from_printed_cents": 0, "observations_with_difference": 0, "difference_changes": [],
+        })
+        balance["source_observations"] += 1
+        sequence = None
+        if row["principal_movement_cents"]:
+            counterpart, signed, sequence = movements[row["row_id"]]
+            channel = {source.CASH_ACCOUNT: "cash", source.TRANSFER_ACCOUNT: "transfer"}[counterpart]
+            direction = "in" if signed > 0 else "out"
+            balance[f"{channel}_{direction}_cents"] += abs(signed)
+            balance["closing_principal_cents"] += signed
+            balance["journal_entries"] += 1
+        printed = row["printed_balance_cents"]
+        balance["printed_closing_principal_cents"] = printed
+        difference = balance["closing_principal_cents"] - printed
+        balance["observations_with_difference"] += int(difference != 0)
+        if difference != balance["difference_from_printed_cents"]:
+            balance["difference_changes"].append({
+                "row_id": row["row_id"], "pdf_page": row["pdf_page"], "source_line": row["source_line"],
+                "recorded_seq": sequence, "signed_principal_cents": balance["closing_principal_cents"],
+                "printed_principal_cents": printed, "difference_cents": difference,
+            })
+        balance["difference_from_printed_cents"] = difference
+    return accounts
+
+
 def verify_recipient_rows(rows: list[dict], exported: list[dict], *, absent_provenance: str,
-                          source_id: str = source.SOURCE_ID) -> dict:
+                          source_id: str = source.SOURCE_ID, check_principal: bool = False) -> dict:
     """Compare the signed recording order with the prepared exhibit posting order."""
     monetary = [row for row in rows if row["principal_movement_cents"]]
     ledger.require(len(exported) == 2 * len(monetary), "audit posting count differs from the selected source population")
@@ -292,6 +324,7 @@ def verify_recipient_rows(rows: list[dict], exported: list[dict], *, absent_prov
         by_sequence.setdefault(seq, []).append(leg)
     ledger.require(len(by_sequence) == len(monetary), "audit requires one two-leg entry per source recording")
     journal_ids = set()
+    movements = {}
     parties: dict[str, str] = {}
     for row, seq in zip(monetary, sorted(by_sequence), strict=True):
         legs = by_sequence[seq]
@@ -312,10 +345,14 @@ def verify_recipient_rows(rows: list[dict], exported: list[dict], *, absent_prov
                        f"audit changes the party value within source account {row['account']}")
         for leg, (account, signed) in zip(legs, source_entry_legs(row), strict=True):
             check_source_leg(leg, row, account, signed, absent_provenance=absent_provenance, source_id=source_id)
+        if check_principal:
+            amount = ledger.source.amount_cents(first["amount"])
+            movements[row["row_id"]] = (second["account_code"], amount if first["side"] == "C" else -amount, seq)
     ledger.require(len(set(parties.values())) == len(parties), "audit shares a party value across distinct source accounts")
     return {"source_observations": len(rows), "zero_movement_observations": len(rows) - len(monetary),
             "entries": len(monetary), "monetary_and_dimension_legs": len(exported),
-            "displayed_text_legs_compared": len(exported), "observed_party_values_by_source_account": parties}
+            "displayed_text_legs_compared": len(exported), "observed_party_values_by_source_account": parties,
+            **({"principal_by_account": reconcile_exhibit_principal(rows, movements)} if check_principal else {})}
 
 
 def verify_original_pdf_citations(audit: portable.AuditPrefix, source_keys: dict[int, str], commitment: bytes) -> dict:
@@ -367,7 +404,8 @@ def verify_original_pdf_citations(audit: portable.AuditPrefix, source_keys: dict
 
 
 def verify_recipient_audit(verifier: Path, package: Path, pdf: Path, *,
-                           account: str, public_key: str, checkpoint: str, format_name: str) -> dict:
+                           account: str, public_key: str, checkpoint: str, format_name: str,
+                           check_principal: bool = False) -> dict:
     """Authenticate a complete received extract, then compare it to the pinned PDF."""
     if account == square_one.ACCOUNT:
         rows = square_one.read_pdf_rows(pdf)
@@ -387,9 +425,20 @@ def verify_recipient_audit(verifier: Path, package: Path, pdf: Path, *,
     names = {"ads": portable.ADS_PUBLIC_FILES, "saft": portable.SAFT_PUBLIC_FILES}[format_name]
     ledger.require(all((package / name).is_file() and not (package / name).is_symlink() for name in names),
                    f"{format_name} package requires regular proof and export files")
-    audit = portable.verified_audit_prefix(package, binary, format_name, public_key.lower(), checkpoint.lower(), cutoff)
     monetary = [row for row in rows if row["principal_movement_cents"]]
-    audit.require_population(2 * len(monetary), len(monetary), format_name)
+    # Every modeled cash or credited-transfer movement has one equal opposing leg.
+    # Compute the external gross control from the original PDF before opening the extract.
+    turnover = None
+    if check_principal:
+        gross = sum(abs(row["cash_movement_cents"]) + abs(row["transfer_movement_cents"]) for row in rows)
+        turnover = (gross, gross)
+    audit = portable.verified_audit_prefix(package, binary, format_name, public_key.lower(), checkpoint.lower(),
+                                           cutoff, usd_turnover=turnover)
+    extract = audit.require_population(2 * len(monetary), len(monetary), format_name)
+    if turnover is not None:
+        ledger.require(extract.get("turnover") == [{"code": "USD", "unit_id": 0, "scale": 2,
+                       "debit_minor": str(turnover[0]), "credit_minor": str(turnover[1])}],
+                       "verifier did not confirm the external gross turnover in USD cents")
     if format_name == "ads":
         gl = package / "GL_Detail.txt"
         exported = list(ledger.exported_rows(gl, format_name))
@@ -403,7 +452,10 @@ def verify_recipient_audit(verifier: Path, package: Path, pdf: Path, *,
     book = bytes.fromhex(audit.manifest["book_id"])
     parties = {code: portable.source_vid(b"fa:vid:dimension-value:v1", book, b"party",
                                          f"BLMIS-{code}".encode())[::-1].hex() for code in {r["account"] for r in monetary}}
-    comparison = verify_recipient_rows(rows, exported, absent_provenance=absent, source_id=source_id)
+    comparison = verify_recipient_rows(rows, exported, absent_provenance=absent, source_id=source_id,
+                                      check_principal=check_principal)
+    if check_principal:
+        comparison["verified_turnover"] = extract["turnover"]
     ledger.require(comparison["observed_party_values_by_source_account"] == parties,
                    "signed party dimensions do not identify the selected exhibit accounts in this book")
     sequences = sorted({int(leg["recorded_seq"]) for leg in exported})
@@ -1056,6 +1108,8 @@ def main(argv: list[str] | None = None) -> int:
         verify.add_argument("--account", choices=(source.ACCOUNT, "all", square_one.ACCOUNT, "magnify"), required=True,
                             help="original exhibit population that the complete package represents")
         verify.add_argument("--pdf", type=Path, required=True, help="already acquired original PDF for the selected exhibit")
+        verify.add_argument("--check-principal", action="store_true",
+                            help="reconcile gross turnover and each account's principal against every printed balance")
         verify.add_argument("--package", type=Path, required=True, help="received signed audit package directory")
         verify.add_argument("--key", required=True, help="independently trusted checkpoint public key in hex")
         verify.add_argument("--expect-checkpoint", required=True, help="independently selected signed checkpoint OID in hex")
@@ -1077,7 +1131,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in ("verify-ads", "verify-saft"):
             report = verify_recipient_audit(args.fa_verify, args.package, args.pdf, account=args.account,
                                             public_key=args.key, checkpoint=args.expect_checkpoint,
-                                            format_name=args.command.removeprefix("verify-"))
+                                            format_name=args.command.removeprefix("verify-"), check_principal=args.check_principal)
             print(json.dumps(report))
             return 0
         driver = run_glantz_native if args.account == "all" else run_native

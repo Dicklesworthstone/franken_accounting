@@ -1084,7 +1084,7 @@ class AuditPrefix:
 
 
 def verified_audit_prefix(directory: Path, verifier: RuntimeFile, command: str, key: str,
-                          checkpoint_oid: str, cutoff: str) -> AuditPrefix:
+                          checkpoint_oid: str, cutoff: str, *, usd_turnover: tuple[int, int] | None = None) -> AuditPrefix:
     for name, value in (("trusted public key", key), ("expected checkpoint OID", checkpoint_oid)):
         require(re.fullmatch(r"[0-9a-f]{64}", value) is not None, f"{name} must be 64 lowercase hex digits")
     files = {"ads": ADS_PUBLIC_FILES, "saft": SAFT_PUBLIC_FILES}[command]
@@ -1093,9 +1093,12 @@ def verified_audit_prefix(directory: Path, verifier: RuntimeFile, command: str, 
     require(hashlib.sha256(bundle).hexdigest() == submitted[files[0]]["sha256"],
             "audit proof bundle changed during admission")
     day = (dt.date.fromisoformat(cutoff) - dt.date(1970, 1, 1)).days
-    native = run_recipient_verifier(verifier, [command, str(directory), "--key", key,
-                                    "--through", str(day), "--expect-checkpoint", checkpoint_oid,
-                                    "--require-entry-ids", "--unit-definition", "0:USD:2"])
+    args = [command, str(directory), "--key", key, "--through", str(day), "--expect-checkpoint", checkpoint_oid,
+            "--require-entry-ids", "--unit-definition", "0:USD:2"]
+    if usd_turnover is not None:
+        debits, credits = usd_turnover
+        args.extend(["--expect-turnover", f"USD:{debits}:{credits}"])
+    native = run_recipient_verifier(verifier, args)
     manifest, body, prefix = authenticated_ads_prefix(bundle, native)
     require(manifest["branch_id"] == "0" * 32 and manifest["checkpoint_oid"] == checkpoint_oid,
             "audit extract must cover the selected trunk checkpoint")

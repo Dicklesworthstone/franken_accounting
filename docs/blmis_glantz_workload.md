@@ -194,6 +194,16 @@ PDF and checks that each matched Original entry cites it under the Source role. 
 citation reports the first affected recorded sequence. Exit 0 with `PASS`
 requires the native proof, the complete source comparison and the PDF citations.
 
+Add `--check-principal` to either recipient command to reconstruct principal
+for every exhibit account. This option requires a verifier with `--expect-turnover`.
+The recipient computes independent gross debit and credit controls from the
+published cash and credited-transfer columns. The native verifier checks
+each total in USD cents. The recipient then folds the authenticated principal
+legs in exhibit order, compares each running balance with the printed figure,
+and reports each change in the difference with its PDF location. Observations
+with zero credited principal participate in the printed-balance comparison.
+Cash movements and trustee-credited transfers are reported separately.
+
 ### Observed native validation (2026-11-03)
 
 The complete PDF-first six-account command **exited 0 with `PASS`** after
