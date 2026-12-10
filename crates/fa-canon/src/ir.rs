@@ -80,6 +80,14 @@ pub enum Node {
         den: u128,
         law: Option<RoundingLaw>,
     },
+    /// Round a nonnegative operand to an integral billing step (`step >= 1`),
+    /// enforcing a minimum `min` rounded up to the next step, under `law`.
+    StepRound {
+        operand: Box<Node>,
+        step: u128,
+        min: u128,
+        law: RoundingLaw,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -355,6 +363,12 @@ fn node_unit(
             }
             node_unit(operand, parts, slot_units, depth.saturating_add(1))
         }
+        Node::StepRound { operand, step, .. } => {
+            if *step == 0 {
+                return Err(IrError("a step_round billing step must be nonzero".into()));
+            }
+            node_unit(operand, parts, slot_units, depth.saturating_add(1))
+        }
     }
 }
 
@@ -576,6 +590,10 @@ fn collect(node: &Node, parts: &Parts, deps: &mut Dependencies) {
             if let Some(law) = law {
                 deps.laws.insert(law.name().to_string());
             }
+            collect(operand, parts, deps);
+        }
+        Node::StepRound { operand, law, .. } => {
+            deps.laws.insert(law.name().to_string());
             collect(operand, parts, deps);
         }
     }
@@ -832,6 +850,16 @@ fn write_node(w: &mut Writer, node: &Node, units: &BTreeMap<UnitId, UnitRef>) {
             write_node(w, operand, units);
             w.u128(*num).u128(*den).u16(law.map_or(0, RoundingLaw::id));
         }
+        Node::StepRound {
+            operand,
+            step,
+            min,
+            law,
+        } => {
+            w.u8(8);
+            write_node(w, operand, units);
+            w.u128(*step).u128(*min).u16(law.id());
+        }
     }
 }
 
@@ -978,6 +1006,20 @@ fn read_node(
                 operand,
                 num,
                 den,
+                law,
+            }
+        }
+        8 => {
+            let operand = Box::new(read_node(r, registry, units, next)?);
+            let step = r.u128("rule.node.step")?;
+            let min = r.u128("rule.node.min")?;
+            let id = r.u16("rule.node.law")?;
+            let law = RoundingLaw::from_id(id)
+                .ok_or_else(|| IrError(format!("rounding law #{id} is not registered")))?;
+            Node::StepRound {
+                operand,
+                step,
+                min,
                 law,
             }
         }

@@ -343,3 +343,38 @@ reason = "Edition-detecting Sage GL convenience wrapper exercised by fa-formats 
 path = "fa_formats::legacy::parse_sage_trial_balance_csv"
 consumer = "crates/fa-cli/tests/legacy_migration.rs"
 reason = "Sage trial-balance CSV parser exercised by crates/fa-cli/tests/legacy_migration.rs for account-by-account migration tie-out (fa-txgy.2)."
+
+[[verification_item]]
+path = "fa_policy::bank_matching::pinned_bank_candidate"
+consumer = "crates/fa/src/bank/confirmation.rs"
+reason = "Exact brute-force bank-candidate oracle exercised across crates by crates/fa-registers/src/reconciliation.rs and crates/fa/src/bank/confirmation.rs tests to differentially prove indexed pinned_eligibility (fa-r8zg.3)."
+
+[[verification_item]]
+path = "fa_statements::concordat::multi_book::verify_multi_book_run"
+consumer = "crates/fa-statements/tests/multi_book.rs"
+reason = "Multi-book consolidation replay verifier exercised by crates/fa-statements/tests/multi_book.rs (fa-r8zg.2)."
+
+[[verification_item]]
+path = "fa_statements::concordat::multi_book::verify_multi_book_run_with_adjustments"
+consumer = "crates/fa-statements/tests/multi_book.rs"
+reason = "Adjusted multi-book consolidation replay verifier exercised by crates/fa-statements/tests/multi_book.rs (fa-r8zg.2)."
+
+[[verification_item]]
+path = "fa::consolidation::multi_book::verify_translated_multi_book_run"
+consumer = "crates/fa/tests/multi_book_translation.rs"
+reason = "Translated multi-book consolidation replay verifier exercised by crates/fa/tests/multi_book_translation.rs (fa-r8zg.2)."
+
+[[verification_item]]
+path = "fa::consolidation::multi_book::verify_translated_multi_book_run_with_adjustments"
+consumer = "crates/fa/tests/multi_book_translation.rs"
+reason = "Adjusted translated multi-book consolidation replay verifier exercised by crates/fa/tests/multi_book_translation.rs (fa-r8zg.2)."
+
+[[verification_item]]
+path = "fa::consolidation::multi_book::verify_translated_multi_book_run_with_closing"
+consumer = "crates/fa/tests/multi_book_translation.rs"
+reason = "Closing-attributed translated multi-book replay verifier exercised by crates/fa/tests/multi_book_translation.rs (fa-r8zg.2)."
+
+[[verification_item]]
+path = "fa::consolidation::multi_book::verify_translated_multi_book_run_with_closing_and_adjustments"
+consumer = "crates/fa/tests/multi_book_translation.rs"
+reason = "Closing-and-adjustment translated multi-book replay verifier exercised by crates/fa/tests/multi_book_translation.rs (fa-r8zg.2)."

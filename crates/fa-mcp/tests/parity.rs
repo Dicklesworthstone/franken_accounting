@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fa_cli::verbs::{Registry, registry};
-use fa_mcp::registry::{FORBIDDEN_ARGUMENTS, MACROS, McpRegistry, SOURCE, ToolSpec};
+use fa_mcp::registry::{ExclusionTier, FORBIDDEN_ARGUMENTS, MACROS, McpRegistry, SOURCE, ToolSpec};
 use fastmcp_rust::{JsonValue, json};
 
 fn embedded() -> (McpRegistry, &'static Registry) {
@@ -166,10 +166,24 @@ fn every_verb_and_subcommand_is_one_tool_or_a_registered_exclusion() {
             "only plan §15.4 registered host-only verbs are excluded: {e:?}"
         );
         assert!(e.reason.contains("host-only"), "{e:?}");
+        if e.tier == ExclusionTier::PendingConfirmPlan {
+            assert!(
+                e.owner_bead
+                    .as_deref()
+                    .is_some_and(|b| !b.trim().is_empty()),
+                "pending_confirm_plan exclusion missing owner_bead: {e:?}"
+            );
+        } else {
+            assert!(
+                e.owner_bead.is_none(),
+                "permanent_host_only exclusion must not carry owner_bead: {e:?}"
+            );
+        }
         table.push(format!(
-            "{} {:<24} -> (excluded: {})",
+            "{} {:<24} -> (excluded [{}]: {})",
             e.verb,
             e.subcommand.clone().unwrap_or_default(),
+            e.tier.as_str(),
             e.reason
         ));
     }
@@ -179,16 +193,111 @@ fn every_verb_and_subcommand_is_one_tool_or_a_registered_exclusion() {
             "fad {d} is neither a tool nor excluded"
         );
     }
+    let permanent_count = mcp
+        .excluded
+        .iter()
+        .filter(|e| e.tier == ExclusionTier::PermanentHostOnly)
+        .count();
+    let pending_count = mcp
+        .excluded
+        .iter()
+        .filter(|e| e.tier == ExclusionTier::PendingConfirmPlan)
+        .count();
     println!(
-        "fa-mcp parity: {} verbs, {} tools in {} clusters, {} exclusions",
+        "fa-mcp parity: {} verbs, {} tools in {} clusters, {} exclusions ({} permanent_host_only, {} pending_confirm_plan)",
         reg.verbs.len(),
         mcp.tools.len(),
         mcp.clusters.len(),
-        mcp.excluded.len()
+        mcp.excluded.len(),
+        permanent_count,
+        pending_count
     );
     for row in &table {
         println!("  {row}");
     }
+}
+
+#[test]
+fn verbs_partition_exposed_and_tiered_exclusions() {
+    let (mcp, reg) = embedded();
+    let mut exposed_units: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    for tool in &mcp.tools {
+        if tool.subcommands.is_empty() {
+            assert!(
+                exposed_units.insert((tool.verb.clone(), None)),
+                "duplicate exposed MCP mapping for `{}`",
+                tool.verb
+            );
+        } else {
+            for sub in &tool.subcommands {
+                assert!(
+                    exposed_units.insert((tool.verb.clone(), Some(sub.clone()))),
+                    "duplicate exposed MCP mapping for `{} {sub}`",
+                    tool.verb
+                );
+            }
+        }
+    }
+
+    let mut permanent_units: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    let mut pending_units: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    for ex in &mcp.excluded {
+        let key = (ex.verb.clone(), ex.subcommand.clone());
+        assert!(
+            !exposed_units.contains(&key),
+            "verb `{}` {:?} appears in both MCP tools and [[mcp.excluded]]",
+            ex.verb,
+            ex.subcommand
+        );
+        match ex.tier {
+            ExclusionTier::PermanentHostOnly => {
+                assert!(ex.owner_bead.is_none(), "{ex:?}");
+                assert!(permanent_units.insert(key), "duplicate exclusion {ex:?}");
+            }
+            ExclusionTier::PendingConfirmPlan => {
+                assert!(
+                    ex.owner_bead
+                        .as_deref()
+                        .is_some_and(|b| b.starts_with("fa-")),
+                    "pending_confirm_plan exclusion must cite an owner_bead: {ex:?}"
+                );
+                assert!(pending_units.insert(key), "duplicate exclusion {ex:?}");
+            }
+        }
+    }
+    assert!(
+        permanent_units.is_disjoint(&pending_units),
+        "permanent_host_only and pending_confirm_plan sets must be disjoint"
+    );
+
+    let mut all_cli_units: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    for verb in &reg.verbs {
+        if verb.subcommands.is_empty() {
+            all_cli_units.insert((verb.name.clone(), None));
+        } else {
+            for sub in &verb.subcommands {
+                all_cli_units.insert((verb.name.clone(), Some(sub.clone())));
+            }
+        }
+    }
+    for d in &reg.daemon.verbs {
+        all_cli_units.insert((reg.daemon.binary.clone(), Some(d.clone())));
+    }
+
+    let partitioned: BTreeSet<(String, Option<String>)> = exposed_units
+        .iter()
+        .chain(permanent_units.iter())
+        .chain(pending_units.iter())
+        .cloned()
+        .collect();
+    assert_eq!(
+        partitioned, all_cli_units,
+        "exposed_mcp ⊔ permanent_host_only ⊔ pending_confirm_plan must equal all CLI + daemon verbs"
+    );
+    assert!(
+        !permanent_units.is_empty() && !pending_units.is_empty(),
+        "expected both permanent_host_only and pending_confirm_plan tiers to be populated"
+    );
 }
 
 #[test]
@@ -655,7 +764,22 @@ fn closing_reads_lower_to_exact_history_and_mutations_remain_host_only() {
         )
         .unwrap();
     assert_eq!(translated.tool, "fa_close_consolidate");
-    assert_eq!(translated.arguments, branch_args);
+    assert_eq!(
+        translated.arguments,
+        json!({
+            "period": ["FY2026-P03"],
+            "branch": "scenario:group-sale",
+            "functional": true
+        })
+    );
+    // Repeat-flag array form returned by command_to_call also lowers identically.
+    assert_eq!(
+        consolidate
+            .invocation(&mcp, reg, &translated.arguments)
+            .unwrap()
+            .argv,
+        branch_consolidation.argv
+    );
 
     for (call, operations) in [
         (&route_call, &["read"][..]),
@@ -1924,4 +2048,153 @@ fn reconciliation_bundle_keeps_the_request_separate_from_certificate_stdin() {
             "{arguments:?}"
         );
     }
+}
+
+#[test]
+fn commodity_entry_lookup_recognize_and_audit_manifest_wire_cleanly() {
+    let (mcp, reg) = embedded();
+
+    // 1. fa.lots.commodity covers `fx commodity rate add` (post + inline JSON) and `fx commodity remeasure` (read).
+    let commodity = mcp.tool_for("fx", Some("commodity")).unwrap();
+    assert_eq!(commodity.wire_name(), "fa_lots_commodity");
+    let quote = json!({
+        "account": "1400",
+        "acquisition": "01".repeat(16),
+        "quantity_ordinal": 0,
+        "quantity_unit": "BBL",
+        "currency": "USD",
+        "rate_num": "7250",
+        "rate_den": "100",
+        "as_of": "2026-03-31",
+        "retrieved_at_ns": 1,
+        "source": "exchange-settlement"
+    });
+    let add_call = commodity
+        .invocation(
+            &mcp,
+            reg,
+            &json!({"action": "rate", "subaction": "add", "quote": quote}),
+        )
+        .unwrap();
+    assert!(add_call.stdin.is_some());
+    let add_parsed =
+        fa_cli::args::parse(&add_call.argv, &reg.value_flags(), &reg.switches()).unwrap();
+    assert_eq!(add_parsed.positional, ["fx", "commodity", "rate", "add"]);
+    assert_eq!(add_parsed.flag("--from-json"), Some("-"));
+    assert_eq!(
+        fa_cli::cli::bound_command_ops("fx", &add_parsed)
+            .unwrap()
+            .iter()
+            .map(|op| op.name())
+            .collect::<Vec<_>>(),
+        ["post"]
+    );
+    let mark_call = commodity
+        .invocation(
+            &mcp,
+            reg,
+            &json!({"action": "remeasure", "rate": format!("D:{}", "ab".repeat(32))}),
+        )
+        .unwrap();
+    assert!(mark_call.stdin.is_none());
+    let mark_parsed =
+        fa_cli::args::parse(&mark_call.argv, &reg.value_flags(), &reg.switches()).unwrap();
+    assert_eq!(mark_parsed.positional, ["fx", "commodity", "remeasure"]);
+    assert_eq!(
+        fa_cli::cli::bound_command_ops("fx", &mark_parsed)
+            .unwrap()
+            .iter()
+            .map(|op| op.name())
+            .collect::<Vec<_>>(),
+        ["read"]
+    );
+    assert!(
+        commodity
+            .invocation(
+                &mcp,
+                reg,
+                &json!({"action": "rate", "subaction": "add", "from_json_file": "/etc/passwd"}),
+            )
+            .is_err(),
+        "host path argument must be refused on fa_lots_commodity"
+    );
+
+    // 2. fa.search.lookup_entry covers `entry lookup` (read, avoiding reserved `principal`).
+    let lookup = mcp.tool_for("entry", Some("lookup")).unwrap();
+    assert_eq!(lookup.wire_name(), "fa_search_lookup_entry");
+    let lookup_call = lookup
+        .invocation(
+            &mcp,
+            reg,
+            &json!({"posting_principal": "poster-a", "idempotency_key": "k-1"}),
+        )
+        .unwrap();
+    let lookup_parsed =
+        fa_cli::args::parse(&lookup_call.argv, &reg.value_flags(), &reg.switches()).unwrap();
+    assert_eq!(
+        lookup_parsed.positional,
+        ["entry", "lookup", "poster-a", "k-1"]
+    );
+    assert_eq!(
+        fa_cli::cli::bound_command_ops("entry", &lookup_parsed)
+            .unwrap()
+            .iter()
+            .map(|op| op.name())
+            .collect::<Vec<_>>(),
+        ["read"]
+    );
+    assert!(
+        lookup
+            .invocation(
+                &mcp,
+                reg,
+                &json!({"principal": "poster-a", "idempotency_key": "k-1"}),
+            )
+            .is_err(),
+        "reserved launch-authority property `principal` must be refused"
+    );
+
+    // 3. fa.schedule.recognize covers `schedule recognize` (read-only forecast).
+    let recognize = mcp.tool_for("schedule", Some("recognize")).unwrap();
+    assert_eq!(recognize.wire_name(), "fa_schedule_recognize");
+    let rec_call = recognize
+        .invocation(
+            &mcp,
+            reg,
+            &json!({
+                "account": "2400",
+                "source": "01".repeat(16),
+                "leg": "1",
+                "start": "2026-01-01",
+                "end": "2026-03-31",
+            }),
+        )
+        .unwrap();
+    let rec_parsed =
+        fa_cli::args::parse(&rec_call.argv, &reg.value_flags(), &reg.switches()).unwrap();
+    assert_eq!(rec_parsed.positional, ["schedule", "recognize"]);
+    assert_eq!(
+        fa_cli::cli::bound_command_ops("schedule", &rec_parsed)
+            .unwrap()
+            .iter()
+            .map(|op| op.name())
+            .collect::<Vec<_>>(),
+        ["read"]
+    );
+
+    // 4. External-feed manifest tools live in fa.audit (keeping both fa.subledger and fa.audit <= 7 tools).
+    assert!(mcp.tools_of("fa.subledger").count() <= 7);
+    assert!(mcp.tools_of("fa.audit").count() <= 7);
+    assert_eq!(
+        mcp.tool_for("subledger", Some("manifest"))
+            .unwrap()
+            .wire_name(),
+        "fa_audit_external_feed_manifest"
+    );
+    assert_eq!(
+        mcp.tool_for("subledger", Some("verify-manifest"))
+            .unwrap()
+            .wire_name(),
+        "fa_audit_verify_external_feed_manifest"
+    );
 }

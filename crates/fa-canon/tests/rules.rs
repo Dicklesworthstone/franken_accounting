@@ -1158,3 +1158,67 @@ fn adjusting_business_intents_refuse_original_rules_with_or_without_authority() 
         }
     }
 }
+
+/// Exact billing-increment step rounding (`fa_money_core::step_round`) works
+/// through Canon parsing, static balance proof, IR serialization, evaluation,
+/// and typed refusal on invalid steps or negative operands (`fa-r8zg.3`).
+#[test]
+fn step_round_compiles_proves_balance_evaluates_and_rejects_invalid_inputs() {
+    let units = units();
+    let source = r#"
+        rule metered_bill v1 for event Sale {
+          let raw = event.resource("usage", "USD")
+          let billed = step_round(raw, 25, 100, Ceiling)
+          debit "1200" billed
+          credit "4000" billed
+        }
+    "#;
+    let rule = compile(source, &units).expect("step_round rule compiles and proves balanced");
+    assert!(rule.dependencies().laws.contains("Ceiling"));
+
+    // IR round-trip preserves exact bytes and digest.
+    let decoded = CompiledRule::decode(rule.ir(), &units).expect("step_round IR decodes");
+    assert_eq!(decoded.ir(), rule.ir());
+    assert_eq!(decoded.ir_digest(), rule.ir_digest());
+
+    // Below minimum (30 cents -> minimum 100 cents at step 25).
+    let low_event = event(EventKind::Sale, vec![("usage", usd(&units, 30))]);
+    let derived_low = evaluate(&decoded, &low_event, &Inputs::new()).unwrap();
+    assert_eq!(derived_low.legs.len(), 2);
+    assert_eq!(derived_low.legs[0].amount.mantissa, 100);
+    assert_eq!(derived_low.legs[1].amount.mantissa, 100);
+
+    // Above minimum (101 cents -> Ceiling to 125 cents at step 25).
+    let high_event = event(EventKind::Sale, vec![("usage", usd(&units, 101))]);
+    let derived_high = evaluate(&decoded, &high_event, &Inputs::new()).unwrap();
+    assert_eq!(derived_high.legs[0].amount.mantissa, 125);
+    assert_eq!(derived_high.legs[1].amount.mantissa, 125);
+
+    // Negative control 1: zero billing step refused at compile time.
+    let zero_step = source.replace("25, 100", "0, 100");
+    let err = compile(&zero_step, &units).unwrap_err();
+    assert!(err.message.contains("nonzero"), "{err}");
+
+    // Negative control 2: unregistered rounding law refused at compile time.
+    let bad_law = source.replace("Ceiling", "NotALaw");
+    let err = compile(&bad_law, &units).unwrap_err();
+    assert!(err.message.contains("NotALaw"), "{err}");
+
+    // Negative control 3: unbalanced rule citing step_round refused with exact residual.
+    let unbalanced = r#"
+        rule bad_bill v1 for event Sale {
+          let raw = event.resource("usage", "USD")
+          debit "1200" step_round(raw, 25, 100, Ceiling)
+          credit "4000" raw
+        }
+    "#;
+    let err = compile(unbalanced, &units).unwrap_err();
+    assert!(err.message.contains("step_round("), "{err}");
+
+    // Negative control 4: negative runtime operand refused with StepRoundNegative.
+    let neg_event = event(EventKind::Sale, vec![("usage", usd(&units, -10))]);
+    assert!(matches!(
+        evaluate(&decoded, &neg_event, &Inputs::new()),
+        Err(EvalError::StepRoundNegative { mantissa: -10, .. })
+    ));
+}

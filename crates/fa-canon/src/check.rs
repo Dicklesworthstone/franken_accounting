@@ -391,6 +391,37 @@ impl Checker<'_> {
                     unit: inner.unit,
                 })
             }
+            Expr::StepRound {
+                operand,
+                step: (step, step_pos),
+                min: (min, _),
+                law: (law_name, law_pos),
+                ..
+            } => {
+                let inner = self.amount(operand)?;
+                if *step == 0 {
+                    return Err(step_pos.error("`step_round` billing step must be nonzero"));
+                }
+                let law = RoundingLaw::from_name(law_name).ok_or_else(|| {
+                    law_pos.error(format!(
+                        "`{law_name}` is not a registered rounding law; one of {}",
+                        RoundingLaw::ALL
+                            .iter()
+                            .map(|l| l.name())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                })?;
+                Ok(Typed {
+                    node: Node::StepRound {
+                        operand: Box::new(inner.node),
+                        step: u128::from(*step),
+                        min: u128::from(*min),
+                        law,
+                    },
+                    unit: inner.unit,
+                })
+            }
         }
     }
 }
@@ -428,7 +459,8 @@ fn expr_pos(expr: &Expr) -> Pos {
         Expr::Literal(_, pos)
         | Expr::Name(_, pos)
         | Expr::Resource { pos, .. }
-        | Expr::Scale { pos, .. } => *pos,
+        | Expr::Scale { pos, .. }
+        | Expr::StepRound { pos, .. } => *pos,
         Expr::Add(left, _) | Expr::Sub(left, _) => expr_pos(left),
     }
 }

@@ -126,7 +126,7 @@ fn engine(
         EvalError::MissingResource { .. } => Failure::MissingResource,
         EvalError::AmbiguousResource { .. } => Failure::AmbiguousResource,
         EvalError::ResourceUnit { .. } => Failure::ResourceUnit,
-        EvalError::NegativeLeg { .. } => Failure::NegativeLeg,
+        EvalError::NegativeLeg { .. } | EvalError::StepRoundNegative { .. } => Failure::NegativeLeg,
         EvalError::Overflow { .. } => Failure::OutOfRange,
         EvalError::ReversalNotAfter { .. } => Failure::ReversalNotAfter,
         EvalError::Encode(message) => Failure::Syntax(message),

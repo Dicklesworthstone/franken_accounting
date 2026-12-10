@@ -27,6 +27,11 @@
 # =============================================================================
 set -u
 
+# macOS Homebrew Bash 5.3 stalls on large heredocs inside $(...) unless compat 5.0 is set.
+if [[ "${OSTYPE:-}" == darwin* ]] && (( ${BASH_VERSINFO[0]:-0} == 5 && ${BASH_VERSINFO[1]:-0} >= 1 )); then
+  export BASH_COMPAT=5.0
+fi
+
 SCRIPT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=lib/gate_verdict.sh
 . "$SCRIPT_ROOT/scripts/lib/gate_verdict.sh"

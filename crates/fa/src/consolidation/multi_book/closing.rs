@@ -8,7 +8,7 @@
 use super::{
     BookMemberInput, ConcordatError, GroupAdjustments, Id128, IntercompanyStockAttribution,
     MemberIntercompanyContribution, MultiBookConsolidationInput, MultiBookConsolidationRun, Oid,
-    Writer, add, consolidate_multi_book_with_adjustments,
+    Writer, add, consolidate_multi_book, consolidate_multi_book_with_adjustments,
     consolidate_multi_book_with_stock_attribution,
     consolidate_multi_book_with_stock_attribution_and_adjustments, domain_digest, invalid,
     magnitude,
@@ -308,7 +308,7 @@ fn consolidate_at_par(
     if closings.is_empty() {
         return match adjustments {
             Some(adjustments) => consolidate_multi_book_with_adjustments(input, adjustments),
-            None => super::consolidate_multi_book(input),
+            None => consolidate_multi_book(input),
         };
     }
     let mut reporting = input.clone();

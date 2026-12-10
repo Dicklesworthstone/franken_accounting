@@ -37,6 +37,9 @@ enum Atom {
     /// The form with this id in [`Forms`], times `num / den`, rounded by
     /// the law with this id.
     Rounded(u32, u128, u128, u16),
+    /// The form with this id in [`Forms`], step-rounded to `step` with
+    /// minimum `min`, under the law with this id.
+    StepRounded(u32, u128, u128, u16),
 }
 
 /// `constant + Σ coefficient·atom`, exact, with no zero coefficients.
@@ -156,6 +159,18 @@ impl Form {
                         RoundingLaw::from_id(*law).map_or("?", RoundingLaw::name)
                     );
                 }
+                Atom::StepRounded(id, step, min, law) => {
+                    out.push_str("step_round(");
+                    match forms.all.get(*id as usize) {
+                        Some(inner) => inner.render(parts, forms, out),
+                        None => out.push('?'),
+                    }
+                    let _ = write!(
+                        out,
+                        ", {step}, {min}, {})",
+                        RoundingLaw::from_id(*law).map_or("?", RoundingLaw::name)
+                    );
+                }
             }
         }
         if self.constant != 0 || first {
@@ -202,6 +217,20 @@ fn form(node: &Node, slots: &[Form], forms: &mut Forms) -> Option<Form> {
                 None => inner.times(*num)?,
                 Some(law) => Form::atom(Atom::Rounded(forms.intern(inner)?, *num, *den, law.id())),
             }
+        }
+        Node::StepRound {
+            operand,
+            step,
+            min,
+            law,
+        } => {
+            let inner = form(operand, slots, forms)?;
+            Form::atom(Atom::StepRounded(
+                forms.intern(inner)?,
+                *step,
+                *min,
+                law.id(),
+            ))
         }
     })
 }

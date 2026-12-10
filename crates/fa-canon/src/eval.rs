@@ -179,6 +179,11 @@ pub enum EvalError {
     Overflow {
         at: String,
     },
+    /// A `step_round` operand evaluated to a negative mantissa.
+    StepRoundNegative {
+        at: String,
+        mantissa: i128,
+    },
     NegativeLeg {
         account: String,
         amount: Amount,
@@ -237,6 +242,10 @@ impl fmt::Display for EvalError {
             Self::Overflow { at } => write!(
                 f,
                 "the amount for {at} leaves the exact i128 range; nothing is clamped"
+            ),
+            Self::StepRoundNegative { at, mantissa } => write!(
+                f,
+                "step_round for {at} received a negative quantity ({mantissa} minor units); step rounding requires a nonnegative amount"
             ),
             Self::NegativeLeg { account, amount } => write!(
                 f,
@@ -536,6 +545,7 @@ pub fn evaluate(
 /// that asked for it.
 enum Fault {
     Overflow,
+    StepRoundNegative(i128),
     Error(EvalError),
 }
 
@@ -543,6 +553,10 @@ impl Fault {
     fn at(self, at: &str) -> EvalError {
         match self {
             Self::Overflow => EvalError::Overflow { at: at.to_string() },
+            Self::StepRoundNegative(mantissa) => EvalError::StepRoundNegative {
+                at: at.to_string(),
+                mantissa,
+            },
             Self::Error(e) => e,
         }
     }
@@ -622,6 +636,25 @@ impl Frame<'_> {
                 } else {
                     i128::try_from(magnitude).map_err(|_| Fault::Overflow)
                 }
+            }
+            Node::StepRound {
+                operand,
+                step,
+                min,
+                law,
+            } => {
+                let value = self.value(operand)?;
+                if value < 0 {
+                    return Err(Fault::StepRoundNegative(value));
+                }
+                fa_money::bounded::step_round(
+                    Amount::new(UnitId(0), value).into(),
+                    *step,
+                    *min,
+                    *law,
+                )
+                .map(|amount| amount.mantissa)
+                .map_err(|_| Fault::Overflow)
             }
         }
     }

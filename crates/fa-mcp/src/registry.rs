@@ -310,10 +310,47 @@ pub struct Cluster {
     pub on_demand: bool,
 }
 
+/// Security-taxonomy tier for a CLI verb excluded from the MCP surface
+/// (plan §15.4, §14.2, §14.4, §14.5; bead fa-r8zg.10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ExclusionTier {
+    /// Constitutional host-only boundary (secret keys, host filesystem,
+    /// connector subprocess credentials, daemon lifecycle, intrinsic System
+    /// sweeps, or §14.4 Human-only governance). Never exposed to launch-bound
+    /// MCP sessions.
+    PermanentHostOnly,
+    /// Temporarily excluded awaiting `confirm_plan` (`fa-we7`) or `fad`-hosted
+    /// MCP session governance (`fa-z5u`). Must cite a live non-closed
+    /// `owner_bead` verified by `registry-check`.
+    PendingConfirmPlan,
+}
+
+impl ExclusionTier {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PermanentHostOnly => "permanent_host_only",
+            Self::PendingConfirmPlan => "pending_confirm_plan",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "permanent_host_only" => Ok(Self::PermanentHostOnly),
+            "pending_confirm_plan" => Ok(Self::PendingConfirmPlan),
+            other => Err(format!(
+                "unknown exclusion tier `{other}` (expected `permanent_host_only` or `pending_confirm_plan`)"
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Excluded {
     pub verb: String,
     pub subcommand: Option<String>,
+    pub tier: ExclusionTier,
+    pub owner_bead: Option<String>,
     pub reason: String,
 }
 
@@ -503,6 +540,19 @@ impl McpRegistry {
         {
             let verb = get_str(t, "verb", "excluded")?.to_string();
             let what = format!("excluded {verb}");
+            let tier_raw = get_str(t, "tier", &what)?;
+            let tier = ExclusionTier::parse(tier_raw)
+                .map_err(|e| format!("verbs.toml [mcp]: {what}: {e}"))?;
+            let owner_bead = match t.get("owner_bead") {
+                None => None,
+                Some(v) => Some(
+                    v.as_str()
+                        .ok_or_else(|| {
+                            format!("verbs.toml [mcp]: {what}: `owner_bead` must be a string")
+                        })?
+                        .to_string(),
+                ),
+            };
             excluded.push(Excluded {
                 subcommand: match t.get("subcommand") {
                     None => None,
@@ -514,6 +564,8 @@ impl McpRegistry {
                             .to_string(),
                     ),
                 },
+                tier,
+                owner_bead,
                 reason: get_str(t, "reason", &what)?.to_string(),
                 verb,
             });
@@ -817,6 +869,22 @@ impl McpRegistry {
                 return err(format!(
                     "{what}: a registered verb/subcommand (or daemon verb), a reason, no repeat"
                 ));
+            }
+            match e.tier {
+                ExclusionTier::PermanentHostOnly => {
+                    if e.owner_bead.is_some() {
+                        return err(format!(
+                            "{what}: `permanent_host_only` exclusions must not set `owner_bead`"
+                        ));
+                    }
+                }
+                ExclusionTier::PendingConfirmPlan => {
+                    if e.owner_bead.as_deref().is_none_or(|b| b.trim().is_empty()) {
+                        return err(format!(
+                            "{what}: `pending_confirm_plan` exclusions must set non-empty `owner_bead`"
+                        ));
+                    }
+                }
             }
         }
         // Coverage: every verb and subcommand is a tool in exactly one
@@ -2196,6 +2264,24 @@ mod tests {
                 "an exclusion without a reason",
                 with(|s| {
                     s.replace("reason = \"host-only: stops the daemon process that will host fa-mcp (plan §15.4 registered exclusion)\"", "reason = \"\"")
+                }),
+            ),
+            (
+                "an exclusion missing tier",
+                with(|s| {
+                    s.replace(
+                        "verb = \"fad\"\nsubcommand = \"stop\"\ntier = \"permanent_host_only\"",
+                        "verb = \"fad\"\nsubcommand = \"stop\"",
+                    )
+                }),
+            ),
+            (
+                "a pending_confirm_plan exclusion missing owner_bead",
+                with(|s| {
+                    s.replace(
+                        "verb = \"void-reserve\"\ntier = \"pending_confirm_plan\"\nowner_bead = \"fa-we7\"",
+                        "verb = \"void-reserve\"\ntier = \"pending_confirm_plan\"",
+                    )
                 }),
             ),
             (

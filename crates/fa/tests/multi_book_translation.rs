@@ -243,7 +243,7 @@ fn run(
 ) -> Result<TranslatedMultiBookRun, fa_statements::concordat::ConcordatError> {
     let cx = asupersync::Cx::detached_cancel_context();
     let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
-    consolidate_multi_book_with_translation(&mut budget, input, plans, units)
+    consolidate_multi_book_with_translation_and_closing(&mut budget, input, plans, units, &[])
 }
 fn value(statement: &Statement, code: &str) -> i128 {
     statement
@@ -306,11 +306,12 @@ fn adjusted_run(
 ) -> Result<TranslatedMultiBookRun, fa_statements::concordat::ConcordatError> {
     let cx = asupersync::Cx::detached_cancel_context();
     let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
-    consolidate_multi_book_with_translation_and_adjustments(
+    consolidate_multi_book_with_translation_closing_and_adjustments(
         &mut budget,
         input,
         plans,
         units,
+        &[],
         adjustments,
     )
 }
@@ -784,7 +785,16 @@ fn missing_foreign_evidence_wrong_classification_and_stale_scope_refuse() {
     assert!(run(&units, &source, std::slice::from_ref(&plan)).is_err());
     let cx = asupersync::Cx::detached_cancel_context();
     let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(0, 0), 4096);
-    assert!(consolidate_multi_book_with_translation(&mut budget, &input, &[plan], &units).is_err());
+    assert!(
+        consolidate_multi_book_with_translation_and_closing(
+            &mut budget,
+            &input,
+            &[plan],
+            &units,
+            &[],
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -2300,5 +2310,85 @@ fn at_par_closing_keeps_the_unclosed_peer_on_its_nominal_account() {
     assert_eq!(
         output.run.equity_reconciliations[0].non_controlling_interest_equity,
         2200
+    );
+}
+
+#[test]
+fn verify_translated_multi_book_with_closing_and_adjustments_rejects_tamper() {
+    let (units, mut input, plan) = fixture();
+    let closing = close_fixture_income(&mut input.members[0]);
+    let adjustments = group_expense(&input);
+    let cx = asupersync::Cx::detached_cancel_context();
+    let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
+
+    let run = consolidate_multi_book_with_translation_and_closing(
+        &mut budget,
+        &input,
+        std::slice::from_ref(&plan),
+        &units,
+        std::slice::from_ref(&closing),
+    )
+    .unwrap();
+    verify_translated_multi_book_run_with_closing(
+        &mut budget,
+        &input,
+        std::slice::from_ref(&plan),
+        &units,
+        std::slice::from_ref(&closing),
+        &run,
+    )
+    .unwrap();
+
+    // Negative control: tampering with a claimed translation CTA figure must fail replay verification.
+    let mut tampered = run.clone();
+    tampered.translations[0]
+        .statement
+        .cta_schedule
+        .ending_cumulative_cta_credit += 1;
+    assert!(
+        verify_translated_multi_book_run_with_closing(
+            &mut budget,
+            &input,
+            std::slice::from_ref(&plan),
+            &units,
+            std::slice::from_ref(&closing),
+            &tampered,
+        )
+        .is_err()
+    );
+
+    let adjusted = consolidate_multi_book_with_translation_closing_and_adjustments(
+        &mut budget,
+        &input,
+        std::slice::from_ref(&plan),
+        &units,
+        std::slice::from_ref(&closing),
+        &adjustments,
+    )
+    .unwrap();
+    verify_translated_multi_book_run_with_closing_and_adjustments(
+        &mut budget,
+        &input,
+        std::slice::from_ref(&plan),
+        &units,
+        std::slice::from_ref(&closing),
+        &adjustments,
+        &adjusted,
+    )
+    .unwrap();
+
+    let mut tampered_adjusted = adjusted.clone();
+    tampered_adjusted.group.input_digest.0[0] ^= 1;
+    assert!(
+        verify_translated_multi_book_run_with_closing_and_adjustments(
+            &mut budget,
+            &input,
+            &[plan],
+            &units,
+            &[closing],
+            &adjustments,
+            &tampered_adjusted,
+        )
+        .is_err()
     );
 }

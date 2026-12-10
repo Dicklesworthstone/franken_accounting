@@ -156,6 +156,9 @@ pub struct CheckSummary {
     /// Tools on the default MCP surface (plan §15.4: at most 40); tools of
     /// on-demand clusters are checked but not exposed by default.
     pub mcp_default_tools: usize,
+    pub mcp_excluded_permanent_host_only: usize,
+    pub mcp_excluded_pending_confirm_plan: usize,
+    pub bench_manifests_checked: usize,
     pub markers_checked: usize,
     pub evidence_logs: Vec<ArtifactVerificationLog>,
 }
@@ -568,7 +571,16 @@ pub fn check_verbs(text: &str, exits: &ExitCodes) -> Result<(usize, usize, usize
             "{F}: mcp.tool count {default_tools} on the default surface exceeds plan §15.4 limit of 40"
         ));
     }
+    let max_per_cluster = doc
+        .tables
+        .get("mcp")
+        .and_then(|t| t.get("max_tools_per_cluster"))
+        .and_then(Value::as_int)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(7);
     let mut seen_tools = BTreeSet::new();
+    let mut tools_per_cluster: BTreeMap<&str, usize> = BTreeMap::new();
     for t in tools {
         let cluster = req_str(F, t, "cluster")?;
         if !declared_clusters.contains(cluster) {
@@ -579,6 +591,13 @@ pub fn check_verbs(text: &str, exits: &ExitCodes) -> Result<(usize, usize, usize
         let tool_name = req_str(F, t, "name")?;
         if !seen_tools.insert((cluster, tool_name)) {
             return Err(format!("{F}: duplicate mcp.tool `{cluster}.{tool_name}`"));
+        }
+        let count = tools_per_cluster.entry(cluster).or_insert(0);
+        *count = count.saturating_add(1);
+        if *count > max_per_cluster {
+            return Err(format!(
+                "{F}: mcp.cluster `{cluster}` has {count} tools; plan §15.4 limit is {max_per_cluster}"
+            ));
         }
         let verb = req_str(F, t, "verb")?;
         let Some(declared_subs) = verb_subs.get(verb) else {
@@ -596,6 +615,342 @@ pub fn check_verbs(text: &str, exits: &ExitCodes) -> Result<(usize, usize, usize
         }
     }
     Ok((verbs.len(), tools.len(), default_tools))
+}
+
+/// Validate the two-tier MCP exclusion security taxonomy in `registries/verbs.toml`
+/// (plan §15.4, §14.2/§14.4/§14.5; bead `fa-r8zg.10`):
+/// - every `[[mcp.excluded]]` carries `tier` in `permanent_host_only | pending_confirm_plan`;
+/// - every exclusion carries a non-empty `reason`;
+/// - `permanent_host_only` rows must NOT set `owner_bead`;
+/// - `pending_confirm_plan` rows MUST set a non-empty `owner_bead`, and when
+///   `open_beads` is available (`.beads/issues.jsonl`), that bead MUST be live (non-closed);
+/// - no `(verb, subcommand)` appears in both `[[mcp.tool]]` and `[[mcp.excluded]]`,
+///   and no `(verb, subcommand)` is excluded twice.
+/// Returns `(permanent_host_only_count, pending_confirm_plan_count)`.
+pub fn check_mcp_exclusions(
+    text: &str,
+    open_beads: Option<&BTreeSet<String>>,
+) -> Result<(usize, usize), String> {
+    const F: &str = "verbs.toml";
+    let doc = toml::parse(text).map_err(|e| format!("{F}: {e}"))?;
+    let mut exposed: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    if let Some(tools) = doc.arrays.get("mcp.tool") {
+        for t in tools {
+            let verb = req_str(F, t, "verb")?.to_string();
+            let subs = req_str_array(F, t, "subcommands")?;
+            if subs.is_empty() {
+                exposed.insert((verb, None));
+            } else {
+                for sc in subs {
+                    exposed.insert((verb.clone(), Some(sc)));
+                }
+            }
+        }
+    }
+    let Some(excluded_rows) = doc.arrays.get("mcp.excluded") else {
+        return Ok((0, 0));
+    };
+    let mut seen: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    let mut permanent_count: usize = 0;
+    let mut pending_count: usize = 0;
+    for row in excluded_rows {
+        let verb = req_str(F, row, "verb")?;
+        let sub = match row.get("subcommand") {
+            None => None,
+            Some(v) => Some(
+                v.as_str()
+                    .ok_or_else(|| {
+                        format!("{F}: [[mcp.excluded]] on `{verb}` has non-string `subcommand`")
+                    })?
+                    .to_string(),
+            ),
+        };
+        let label = match &sub {
+            Some(s) => format!("{verb} {s}"),
+            None => verb.to_string(),
+        };
+        let key = (verb.to_string(), sub);
+        if !seen.insert(key.clone()) {
+            return Err(format!("{F}: duplicate [[mcp.excluded]] entry `{label}`"));
+        }
+        if exposed.contains(&key) {
+            return Err(format!(
+                "{F}: `{label}` appears in both [[mcp.tool]] and [[mcp.excluded]]"
+            ));
+        }
+        let reason = req_str(F, row, "reason")?;
+        if reason.trim().is_empty() {
+            return Err(format!(
+                "{F}: [[mcp.excluded]] `{label}` has an empty `reason`"
+            ));
+        }
+        let tier = req_str(F, row, "tier").map_err(|_| {
+            format!(
+                "{F}: [[mcp.excluded]] `{label}` missing required `tier` (`permanent_host_only` or `pending_confirm_plan`)"
+            )
+        })?;
+        let owner_bead = match row.get("owner_bead") {
+            None => None,
+            Some(v) => Some(
+                v.as_str()
+                    .ok_or_else(|| {
+                        format!("{F}: [[mcp.excluded]] `{label}` has non-string `owner_bead`")
+                    })?
+                    .to_string(),
+            ),
+        };
+        match tier {
+            "permanent_host_only" => {
+                if owner_bead.is_some() {
+                    return Err(format!(
+                        "{F}: [[mcp.excluded]] `{label}` has tier `permanent_host_only` and must not specify `owner_bead`"
+                    ));
+                }
+                permanent_count = permanent_count.saturating_add(1);
+            }
+            "pending_confirm_plan" => {
+                let Some(owner) = owner_bead.filter(|s| !s.trim().is_empty()) else {
+                    return Err(format!(
+                        "{F}: [[mcp.excluded]] `{label}` has tier `pending_confirm_plan` and requires a non-empty `owner_bead`"
+                    ));
+                };
+                if let Some(live) = open_beads
+                    && !live.contains(&owner)
+                {
+                    return Err(format!(
+                        "{F}: [[mcp.excluded]] `{label}` (`pending_confirm_plan`) cites closed or unknown `owner_bead` `{owner}` — promote to MCP tool or reclassify as `permanent_host_only`"
+                    ));
+                }
+                pending_count = pending_count.saturating_add(1);
+            }
+            other => {
+                return Err(format!(
+                    "{F}: [[mcp.excluded]] `{label}` has unknown tier `{other}` (expected `permanent_host_only` or `pending_confirm_plan`)"
+                ));
+            }
+        }
+    }
+    if let Some(verbs) = doc.arrays.get("verb") {
+        for v in verbs {
+            let name = req_str(F, v, "name")?;
+            let subs = req_str_array(F, v, "subcommands")?;
+            let units: Vec<(String, Option<String>)> = if subs.is_empty() {
+                vec![(name.to_string(), None)]
+            } else {
+                subs.into_iter()
+                    .map(|sc| (name.to_string(), Some(sc)))
+                    .collect()
+            };
+            for unit in units {
+                if !exposed.contains(&unit) && !seen.contains(&unit) {
+                    let label = match &unit.1 {
+                        Some(s) => format!("{} {s}", unit.0),
+                        None => unit.0.clone(),
+                    };
+                    return Err(format!(
+                        "{F}: `{label}` is neither an [[mcp.tool]] nor a registered [[mcp.excluded]] entry"
+                    ));
+                }
+            }
+        }
+    }
+    Ok((permanent_count, pending_count))
+}
+
+/// Verify every `bench/manifests/*.toml` pins `substrate_rev` to the exact
+/// `frankengraphdb` revision in `franken-stack.lock` (bead `fa-r8zg.14`).
+pub fn check_bench_manifest_pins(root: &Path) -> Result<usize, String> {
+    let lock_path = root.join("franken-stack.lock");
+    let manifests_dir = root.join("bench").join("manifests");
+    if !lock_path.is_file() || !manifests_dir.is_dir() {
+        return Ok(0);
+    }
+    let lock_text =
+        fs::read_to_string(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    let lock_doc = toml::parse(&lock_text).map_err(|e| format!("franken-stack.lock: {e}"))?;
+    let expected_rev = lock_doc
+        .arrays
+        .get("foundation")
+        .and_then(|rows| {
+            rows.iter().find_map(|row| {
+                let name = row.get("name").and_then(Value::as_str)?;
+                if name == "frankengraphdb" {
+                    row.get("rev").and_then(Value::as_str).map(str::to_string)
+                } else {
+                    None
+                }
+            })
+        })
+        .ok_or_else(|| {
+            "franken-stack.lock: missing [[foundation]] entry for `frankengraphdb` with `rev`"
+                .to_string()
+        })?;
+
+    let mut manifest_paths: Vec<PathBuf> = Vec::new();
+    for entry in
+        fs::read_dir(&manifests_dir).map_err(|e| format!("{}: {e}", manifests_dir.display()))?
+    {
+        let entry = entry.map_err(|e| format!("{}: {e}", manifests_dir.display()))?;
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("toml") {
+            manifest_paths.push(path);
+        }
+    }
+    manifest_paths.sort();
+    for path in &manifest_paths {
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .display()
+            .to_string();
+        let text = fs::read_to_string(path).map_err(|e| format!("{rel}: {e}"))?;
+        let doc = toml::parse(&text).map_err(|e| format!("{rel}: {e}"))?;
+        let rev = req_str(&rel, &doc.root, "substrate_rev")?;
+        if rev != expected_rev {
+            return Err(format!(
+                "{rel}: stale substrate_rev `{rev}`; franken-stack.lock pins frankengraphdb at `{expected_rev}`"
+            ));
+        }
+    }
+    Ok(manifest_paths.len())
+}
+
+/// Parse `[package] autotests = false` and `[[test]] path = "..."` (or default
+/// `tests/<name>.rs`) from a Cargo.toml manifest without relying on the strict
+/// registry TOML subset (Cargo manifests use dotted keys like `edition.workspace`).
+fn parse_cargo_test_targets(manifest: &str) -> (bool, BTreeSet<String>) {
+    let mut section = String::new();
+    let mut autotests_false = false;
+    let mut wired = BTreeSet::new();
+    let mut pending_name: Option<String> = None;
+    let mut pending_path: Option<String> = None;
+    let flush =
+        |wired: &mut BTreeSet<String>, name: &mut Option<String>, path: &mut Option<String>| {
+            if let Some(p) = path.take() {
+                wired.insert(p);
+            } else if let Some(n) = name.take() {
+                wired.insert(format!("tests/{n}.rs"));
+            }
+            *name = None;
+        };
+    for raw_line in manifest.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            if section == "[[test]]" {
+                flush(&mut wired, &mut pending_name, &mut pending_path);
+            }
+            section = line.to_string();
+            continue;
+        }
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        let key = lhs.trim();
+        let val = rhs.trim();
+        if section == "[package]" && key == "autotests" && val == "false" {
+            autotests_false = true;
+        } else if section == "[[test]]"
+            && let Some(unquoted) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        {
+            if key == "path" {
+                pending_path = Some(unquoted.to_string());
+            } else if key == "name" {
+                pending_name = Some(unquoted.to_string());
+            }
+        }
+    }
+    if section == "[[test]]" {
+        flush(&mut wired, &mut pending_name, &mut pending_path);
+    }
+    (autotests_false, wired)
+}
+
+/// Verify that no crate with `autotests = false` leaves top-level `tests/*.rs`
+/// integration test files unwired (neither declared in `[[test]]` nor included
+/// via `#[path = "..."]` / `mod <name>;` from a wired test target).
+pub fn check_no_orphaned_integration_tests(root: &Path) -> Result<usize, String> {
+    let mut checked_crates = 0usize;
+    for group in ["crates", "tools"] {
+        let dir = root.join(group);
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut crate_dirs: Vec<PathBuf> = fs::read_dir(&dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && p.join("Cargo.toml").is_file())
+            .collect();
+        crate_dirs.sort();
+        for crate_dir in crate_dirs {
+            let manifest_path = crate_dir.join("Cargo.toml");
+            let manifest_text = fs::read_to_string(&manifest_path)
+                .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+            let (autotests_false, wired) = parse_cargo_test_targets(&manifest_text);
+            if !autotests_false {
+                continue;
+            }
+            let tests_dir = crate_dir.join("tests");
+            if !tests_dir.is_dir() {
+                continue;
+            }
+            checked_crates += 1;
+            // Collect files included from any wired test hub via #[path = "..."] or `mod name;`.
+            let mut covered = wired.clone();
+            for rel_test in &wired {
+                let test_file = crate_dir.join(rel_test);
+                let Ok(src) = fs::read_to_string(&test_file) else {
+                    continue;
+                };
+                for line in src.lines() {
+                    let trimmed = line.trim();
+                    if let Some(after) = trimmed.strip_prefix("#[path")
+                        && let Some(start) = after.find('"')
+                        && let Some(end) = after[start + 1..].find('"')
+                    {
+                        let target = &after[start + 1..start + 1 + end];
+                        covered.insert(format!("tests/{target}"));
+                    }
+                    let mod_rest = trimmed
+                        .strip_prefix("pub mod ")
+                        .or_else(|| trimmed.strip_prefix("mod "));
+                    if let Some(rest) = mod_rest
+                        && let Some(name) = rest.strip_suffix(';')
+                    {
+                        let name = name.trim();
+                        if !name.is_empty()
+                            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        {
+                            covered.insert(format!("tests/{name}.rs"));
+                        }
+                    }
+                }
+            }
+            let mut entries: Vec<PathBuf> = fs::read_dir(&tests_dir)
+                .map_err(|e| format!("{}: {e}", tests_dir.display()))?
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("rs"))
+                .collect();
+            entries.sort();
+            for entry in entries {
+                let Some(fname) = entry.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let rel = format!("tests/{fname}");
+                if !covered.contains(&rel) {
+                    let display = entry.strip_prefix(root).unwrap_or(&entry).display();
+                    return Err(format!(
+                        "{display}: orphaned integration test under `autotests = false` — add a `[[test]]` entry in Cargo.toml or include it from consolidated_suite.rs"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(checked_crates)
 }
 
 /// Extract all `FA-<FAMILY>-<DIGITS>` markers from `text` matching one of the
@@ -914,7 +1269,13 @@ pub fn check_workspace_registries(root: &Path) -> Result<CheckSummary, String> {
     }
     let verbs_text = read("verbs.toml")?;
     let (verbs_checked, mcp_tools_checked, mcp_default_tools) = check_verbs(&verbs_text, &exits)?;
+    let (mcp_excluded_permanent_host_only, mcp_excluded_pending_confirm_plan) =
+        check_mcp_exclusions(&verbs_text, open_beads.as_ref())?;
     check_shipped_capabilities_verb_parity(&verbs_text, &invariants)?;
+    let bench_manifests_checked = check_bench_manifest_pins(root)?;
+    if root.join("crates").is_dir() {
+        check_no_orphaned_integration_tests(root)?;
+    }
 
     // 3. Cross-document claims_lint check.
     let mut known_markers = BTreeSet::new();
@@ -1055,6 +1416,9 @@ pub fn check_workspace_registries(root: &Path) -> Result<CheckSummary, String> {
         verbs_checked,
         mcp_tools_checked,
         mcp_default_tools,
+        mcp_excluded_permanent_host_only,
+        mcp_excluded_pending_confirm_plan,
+        bench_manifests_checked,
         markers_checked,
         evidence_logs,
     })
@@ -1978,13 +2342,16 @@ fn run() -> Result<(), String> {
     }
     if json {
         println!(
-            "{{\"event\":\"registry_check\",\"status\":\"ok\",\"files_checked\":{},\"invariants_live\":{},\"invariants_total\":{},\"refusals_checked\":{},\"verbs_checked\":{},\"mcp_tools_checked\":{},\"markers_checked\":{},\"evidence_artifacts_verified\":{}}}",
+            "{{\"event\":\"registry_check\",\"status\":\"ok\",\"files_checked\":{},\"invariants_live\":{},\"invariants_total\":{},\"refusals_checked\":{},\"verbs_checked\":{},\"mcp_tools_checked\":{},\"mcp_excluded_permanent_host_only\":{},\"mcp_excluded_pending_confirm_plan\":{},\"bench_manifests_checked\":{},\"markers_checked\":{},\"evidence_artifacts_verified\":{}}}",
             summary.files_checked,
             summary.invariants_live,
             summary.invariants_total,
             summary.refusals_checked,
             summary.verbs_checked,
             summary.mcp_tools_checked,
+            summary.mcp_excluded_permanent_host_only,
+            summary.mcp_excluded_pending_confirm_plan,
+            summary.bench_manifests_checked,
             summary.markers_checked,
             summary.evidence_logs.len()
         );
@@ -1999,13 +2366,16 @@ fn run() -> Result<(), String> {
             );
         }
         println!(
-            "registry-check: ok ({} TOML files, {}/{} live invariant clauses, {} refusals, {} verbs, {} MCP tools, {} doc markers, {} evidence artifacts)",
+            "registry-check: ok ({} TOML files, {}/{} live invariant clauses, {} refusals, {} verbs, {} MCP tools, {}+{} MCP exclusions, {} bench manifests, {} doc markers, {} evidence artifacts)",
             summary.files_checked,
             summary.invariants_live,
             summary.invariants_total,
             summary.refusals_checked,
             summary.verbs_checked,
             summary.mcp_tools_checked,
+            summary.mcp_excluded_permanent_host_only,
+            summary.mcp_excluded_pending_confirm_plan,
+            summary.bench_manifests_checked,
             summary.markers_checked,
             summary.evidence_logs.len()
         );
@@ -2432,6 +2802,9 @@ per_procedure_confusion = ["jet.round_amounts:90:0:0:1200"]
             "The ledger was verified against an external oracle on 50 fixtures.",
             "Every detector is calibrated on production financial statements.",
             "This formal proof establishes conservation across all currencies.",
+            "From a clean, committed checkout, retain a full gate proof and then evaluate the G1 release criteria.",
+            "Descriptions, source IDs and leg memos remain sealed in the public proof.",
+            "Site-specific density requires a measured claim for any mass-to-volume conversion.",
             "Balance queries execute in constant-time regardless of history depth.",
             "We observed exact agreement across three independent CLI implementations.",
         ] {
@@ -2440,6 +2813,14 @@ per_procedure_confusion = ["jet.round_amounts:90:0:0:1200"]
                     .expect_err(unbacked);
             assert!(err.to_string().contains("docs/planted.md"), "{err}");
         }
+
+        // The live repository README.md and docs/ tree must satisfy claims_lint without weakening rules.
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        verify_prose_claims_lint(repo_root, &artifacts, &invariants)
+            .expect("repository README.md and docs/ satisfy claims_lint.toml");
     }
 
     #[test]
@@ -2960,5 +3341,160 @@ per_procedure_confusion = ["jet.round_amounts:90:0:0:1200"]
         assert!(!ids.contains("fa-12"), "{ids:?}");
 
         assert_eq!(escape_json_str("a\"b\\c\nd\x01"), "a\\\"b\\\\c\\nd\\u0001");
+    }
+
+    #[test]
+    fn mcp_exclusion_tier_taxonomy_and_negative_controls() {
+        let root = default_workspace_root();
+        let verbs_text =
+            fs::read_to_string(root.join("registries/verbs.toml")).expect("verbs.toml");
+        let open_beads = load_open_beads(&root);
+        let (permanent, pending) = check_mcp_exclusions(&verbs_text, open_beads.as_ref())
+            .expect("live verbs.toml MCP exclusions satisfy tier taxonomy and live owner_bead");
+        assert!(
+            permanent > 0 && pending > 0,
+            "expected both tiers populated: {permanent}/{pending}"
+        );
+
+        // Planted negative control 1: missing `tier` field fails with exact verb/subcommand.
+        let missing_tier = verbs_text.replacen(
+            "verb = \"fad\"\nsubcommand = \"stop\"\ntier = \"permanent_host_only\"",
+            "verb = \"fad\"\nsubcommand = \"stop\"",
+            1,
+        );
+        let err = check_mcp_exclusions(&missing_tier, open_beads.as_ref())
+            .expect_err("missing tier must fail");
+        assert!(err.contains("fad stop") && err.contains("tier"), "{err}");
+
+        // Planted negative control 2: `pending_confirm_plan` missing `owner_bead` fails.
+        let missing_owner = verbs_text.replacen(
+            "verb = \"void-reserve\"\ntier = \"pending_confirm_plan\"\nowner_bead = \"fa-we7\"",
+            "verb = \"void-reserve\"\ntier = \"pending_confirm_plan\"",
+            1,
+        );
+        let err = check_mcp_exclusions(&missing_owner, open_beads.as_ref())
+            .expect_err("pending_confirm_plan without owner_bead must fail");
+        assert!(
+            err.contains("void-reserve") && err.contains("owner_bead"),
+            "{err}"
+        );
+
+        // Planted negative control 3: `pending_confirm_plan` citing a closed bead (`fa-o3zg`) fails.
+        let closed_owner = verbs_text.replacen(
+            "verb = \"void-reserve\"\ntier = \"pending_confirm_plan\"\nowner_bead = \"fa-we7\"",
+            "verb = \"void-reserve\"\ntier = \"pending_confirm_plan\"\nowner_bead = \"fa-o3zg\"",
+            1,
+        );
+        let mut closed_set = BTreeSet::new();
+        closed_set.insert("fa-we7".to_string());
+        closed_set.insert("fa-z5u".to_string());
+        let err = check_mcp_exclusions(&closed_owner, Some(&closed_set))
+            .expect_err("pending_confirm_plan citing closed bead must fail");
+        assert!(
+            err.contains("fa-o3zg") && err.contains("closed or unknown"),
+            "{err}"
+        );
+
+        // Planted negative control 4: verb present in both [[mcp.tool]] and [[mcp.excluded]] fails.
+        let overlap = format!(
+            "{verbs_text}\n[[mcp.excluded]]\nverb = \"tb\"\ntier = \"permanent_host_only\"\nreason = \"host-only: planted overlap\"\n"
+        );
+        let err = check_mcp_exclusions(&overlap, Some(&closed_set))
+            .expect_err("overlap between mcp.tool and mcp.excluded must fail");
+        assert!(err.contains("tb") && err.contains("both"), "{err}");
+
+        // Planted negative control 5: overflowing a cluster past plan §15.4's 7-tool ceiling fails check_verbs.
+        let exits = ExitCodes::embedded().expect("exit_codes.toml");
+        check_verbs(&verbs_text, &exits).expect("live verbs.toml satisfies cluster tool ceiling");
+        let overflow = verbs_text.replacen(
+            "cluster = \"fa.audit\"\nname = \"external_feed_manifest\"",
+            "cluster = \"fa.subledger\"\nname = \"external_feed_manifest\"",
+            1,
+        );
+        let err = check_verbs(&overflow, &exits)
+            .expect_err("cluster exceeding 7 tools must fail G0 registry-check");
+        assert!(
+            err.contains("fa.subledger") && err.contains("limit is 7"),
+            "{err}"
+        );
+
+        // Planted negative control 6: a verb subcommand mapped to neither [[mcp.tool]] nor [[mcp.excluded]] fails G0.
+        let unmapped = verbs_text.replacen(
+            "subcommands = [\"recurring\", \"asset\", \"sweep\", \"recognize\"]",
+            "subcommands = [\"recurring\", \"asset\", \"sweep\", \"recognize\", \"planted-unmapped\"]",
+            1,
+        );
+        let err = check_mcp_exclusions(&unmapped, open_beads.as_ref())
+            .expect_err("unmapped verb subcommand must fail G0 check_mcp_exclusions");
+        assert!(
+            err.contains("schedule planted-unmapped") && err.contains("neither"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn bench_manifest_substrate_rev_matches_stack_lock() {
+        let root = default_workspace_root();
+        let checked = check_bench_manifest_pins(&root)
+            .expect("all live bench/manifests/*.toml must match franken-stack.lock");
+        assert!(
+            checked >= 19,
+            "expected >= 19 bench manifests, saw {checked}"
+        );
+
+        // Planted negative control: stale substrate_rev `b323bd17...` must fail.
+        let tmp =
+            std::env::temp_dir().join(format!("fa-regcheck-manifest-neg-{}", std::process::id()));
+        let _ = fs::create_dir_all(tmp.join("bench/manifests"));
+        fs::write(
+            tmp.join("franken-stack.lock"),
+            "[[foundation]]\nname = \"frankengraphdb\"\nrev = \"1f854205dae212914a8a41ef53053b8b4d8e201a\"\n",
+        )
+        .expect("write lock");
+        fs::write(
+            tmp.join("bench/manifests/planted_stale.toml"),
+            "schema_version = 1\nsubstrate_rev = \"b323bd17ceaf81e97ce89e43d8d9f6d5151695cf\"\n",
+        )
+        .expect("write manifest");
+        let err = check_bench_manifest_pins(&tmp)
+            .expect_err("stale bench manifest substrate_rev must fail");
+        assert!(
+            err.contains("planted_stale.toml") && err.contains("b323bd17"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn autotests_false_refuses_orphaned_integration_tests() {
+        let root = default_workspace_root();
+        let checked = check_no_orphaned_integration_tests(&root)
+            .expect("no autotests=false crate in workspace may leave orphaned tests/*.rs");
+        assert!(
+            checked >= 3,
+            "expected >= 3 autotests=false crates, saw {checked}"
+        );
+
+        // Planted negative control: an unwired tests/*.rs under autotests = false must fail.
+        let tmp =
+            std::env::temp_dir().join(format!("fa-regcheck-orphan-test-{}", std::process::id()));
+        let crate_dir = tmp.join("crates").join("demo");
+        let _ = fs::create_dir_all(crate_dir.join("tests"));
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.0.1\"\nautotests = false\n\n[[test]]\nname = \"wired\"\npath = \"tests/wired.rs\"\n",
+        )
+        .expect("write Cargo.toml");
+        fs::write(crate_dir.join("tests/wired.rs"), "#[test]\nfn ok() {}\n").expect("write wired");
+        fs::write(
+            crate_dir.join("tests/planted_orphan.rs"),
+            "#[test]\nfn never_run() {}\n",
+        )
+        .expect("write orphan");
+        let err = check_no_orphaned_integration_tests(&tmp)
+            .expect_err("orphaned tests/*.rs must fail G0 check");
+        assert!(
+            err.contains("planted_orphan.rs") && err.contains("orphaned integration test"),
+            "{err}"
+        );
     }
 }

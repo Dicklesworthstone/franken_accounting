@@ -14,6 +14,7 @@
 //! expr    := term (('+' | '-') term)*
 //! term    := factor (('*' | '/') INT)* ['round' LAW]
 //! factor  := '(' expr ')' | "AMOUNT UNIT" | NAME | 'event' '.' 'resource' '(' "LABEL" ',' "UNIT" ')'
+//!          | 'step_round' '(' expr ',' INT ',' INT ',' LAW ')'
 //! ```
 
 use crate::CanonError;
@@ -139,6 +140,14 @@ pub(crate) enum Expr {
         operand: Box<Expr>,
         factors: Vec<(bool, u64)>,
         law: Option<(String, Pos)>,
+        pos: Pos,
+    },
+    /// `step_round(operand, step_mantissa, min_mantissa, LAW)`.
+    StepRound {
+        operand: Box<Expr>,
+        step: (u64, Pos),
+        min: (u64, Pos),
+        law: (String, Pos),
         pos: Pos,
     },
 }
@@ -536,6 +545,48 @@ impl Parser {
                         "an event exposes `resource(\"LABEL\", \"UNIT\")` and `occurred_on`",
                     )),
                 }
+            }
+            Token::Ident(w) if w == "step_round" && self.peek_symbol('(') => {
+                if depth >= MAX_DEPTH {
+                    return Err(pos.error(format!(
+                        "an expression nests at most {MAX_DEPTH} deep; name a part with `let`"
+                    )));
+                }
+                self.symbol('(')?;
+                let operand = Box::new(self.expr(depth.saturating_add(1))?);
+                self.symbol(',')?;
+                let step = match self.next("a positive integer billing step in minor units")? {
+                    (Token::Int(n), p) => (n, p),
+                    (_, p) => {
+                        return Err(p.error(
+                            "`step_round` expects an integer billing step in minor units as its second argument",
+                        ));
+                    }
+                };
+                self.symbol(',')?;
+                let min = match self.next("a nonnegative integer minimum in minor units")? {
+                    (Token::Int(n), p) => (n, p),
+                    (_, p) => {
+                        return Err(p.error(
+                            "`step_round` expects a nonnegative integer minimum in minor units as its third argument",
+                        ));
+                    }
+                };
+                self.symbol(',')?;
+                let law = match self.next("a rounding law")? {
+                    (Token::Ident(name), p) => (name, p),
+                    (_, p) => {
+                        return Err(p.error("expected a rounding law, such as `Ceiling` or `HalfUp`"));
+                    }
+                };
+                self.symbol(')')?;
+                Ok(Expr::StepRound {
+                    operand,
+                    step,
+                    min,
+                    law,
+                    pos,
+                })
             }
             Token::Ident(w) if KEYWORDS.contains(&w.as_str()) => {
                 Err(pos.error(format!("`{w}` is a keyword, not an amount")))

@@ -136,7 +136,7 @@ The check matches each ordered group to its signed import and checks the fiscal
 period, modeled dates, account, debit or credit side, exact USD cents, and
 department, project, product and fund identities. The receipt counts the
 matched entries, legs and tagged legs under `normalization.source_postings`.
-This check uses the same three public proof files. OMES publishes monthly
+This check uses the same three public bundle files. OMES publishes monthly
 aggregates, so the comparison covers the reconstructed activity groups.
 [Run the shipped university example](../examples/public_ledger/university_source_bound/README.md#compare-with-the-original-source).
 

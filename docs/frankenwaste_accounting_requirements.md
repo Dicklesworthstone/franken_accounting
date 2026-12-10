@@ -8,7 +8,7 @@ Each `WM-nn` abbreviates `UA-FA-WM-nn`. `FD-FA` identifies mining plan §F.2, `U
 
 | Ask | Priority | Shared work | Accounting contract and boundary |
 |---|---|---|---|
-| WM-01 | P1, P0 for scrap | FD-FA-01, UA-FA-1, UA-AGG-1, #10 | Exact short TON, TONNE, YD3 and M3 conversions within each physical dimension. MMBTU and the single-sided RIN and LCFS_CREDIT postings extend the shared vocabulary. Site-specific density requires a measured claim for any mass-to-volume conversion. See [units](../registries/units.toml) and [conversion laws](../registries/conversion_laws.toml). |
+| WM-01 | P1, P0 for scrap | FD-FA-01, UA-FA-1, UA-AGG-1, #10 | Exact short TON, TONNE, YD3 and M3 conversions within each physical dimension. MMBTU and the single-sided RIN and LCFS_CREDIT postings extend the shared vocabulary. Site-specific density requires an observed site-density claim for any mass-to-volume conversion. See [units](../registries/units.toml) and [conversion laws](../registries/conversion_laws.toml). |
 | WM-02 | P1 | FD-FA-09, UA-FA-5, UA-AGG-7 | `asset consumption` forecasts releases from journaled cost, salvage and recognized charges. A revised remaining capacity affects future periods. A retained survey and approved estimate revision linked to the schedule, with native posting of the resulting charge, remain acceptance work. |
 | WM-03 | P2 | Waste-specific addition | Validate ARO and provision layers against the pack's reviewed inputs. The pack estimates closure and post-closure costs and supplies the layer ledger. A register of permitted layers and their accounting transitions is the requested FA contract. |
 | WM-08 | P1 | UA-FA-5, UA-AGG-10 | `schedule recognize` forecasts each period’s share of an unapplied liability credit by actual service days. The selected journal prefix identifies the funding entry, available amount and fiscal calendar. A retained obligation schedule and native posting for each earned period remain open. |
@@ -44,5 +44,5 @@ Each `WM-nn` abbreviates `UA-FA-WM-nn`. `FD-FA` identifies mining plan §F.2, `U
 
 | Ask | Priority | Shared work | Accounting contract and boundary |
 |---|---|---|---|
-| WM-15 | P0 at full scale | FD-FA-16, UA-FA-4, UA-AGG-5 | Show posting cost stays flat as book history grows. Publish the workload, book sizes and measured service-level objectives. FrankenWaste's interim cap of 300 publications per book-month is a workload restriction. |
+| WM-15 | P0 at full scale | FD-FA-16, UA-FA-4, UA-AGG-5 | Show posting cost stays flat as book history grows. Publish the workload, book sizes and empirical service-level objectives (not measured yet; see registries/slo.toml). FrankenWaste's interim cap of 300 publications per book-month is a workload restriction. |
 | WM-18 | P0 | #5, aggregates OPEN-PROG-3 | Publish one reachable release commit with binary digests that the Worker can verify before opening a book. An explicit source pin is the interim integration contract. |

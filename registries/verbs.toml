@@ -4414,179 +4414,222 @@ doc = "Portable accounting proofs from recorded checkpoints (signed by the book'
 [[mcp.excluded]]
 verb = "rule"
 subcommand = "test"
+tier = "permanent_host_only"
 reason = "host-only in this slice: it reads a rule's golden corpus, a directory of case files, from the host filesystem; over MCP, fa_rules_rule evaluates a rule over a recorded event inline"
 
 [[mcp.excluded]]
 verb = "verify"
 subcommand = "export"
+tier = "permanent_host_only"
 reason = "host-only in this slice: it reads an exported file or ADS package directory from the host filesystem, and the MCP export tool returns exports inline, never as host files"
 
 [[mcp.excluded]]
 verb = "bank"
 subcommand = "fetch"
+tier = "permanent_host_only"
 reason = "host-only: it runs the host's `fwc` connector as a subprocess with the host's connector credentials; over MCP, fa_bank_import takes a saved payload inline with bank_format plaid-sync"
 
 [[mcp.excluded]]
 verb = "export"
 subcommand = "warehouse"
+tier = "permanent_host_only"
 reason = "host-only: it runs the host's `fwc` connector as a subprocess with the host's warehouse credentials; over MCP, fa_io_export returns exports inline"
 
 [[mcp.excluded]]
 verb = "void-reserve"
-reason = "host-only: a void releases the hold for good and needs --yes, which an MCP session never carries; fa_post_resolve with disposition posts is the safe alternative"
+tier = "pending_confirm_plan"
+owner_bead = "fa-we7"
+reason = "host-only until confirm_plan lands: a void releases the hold for good and needs --yes, which an MCP session never carries; fa_post_resolve with disposition posts is the safe alternative"
 
 [[mcp.excluded]]
 verb = "checkpoint"
 subcommand = "witness"
+tier = "permanent_host_only"
 reason = "host-only: a witness cosigns with its own key file on the host (fa-qtfd); no launch template or issued-token ceiling holds witness"
 
 [[mcp.excluded]]
 verb = "checkpoint"
 subcommand = "witness-key"
+tier = "permanent_host_only"
 reason = "host-only: writes a new secret key file on the host for a witness; MCP output is inline only and never carries a secret"
 
 [[mcp.excluded]]
 verb = "principal"
 subcommand = "key"
+tier = "permanent_host_only"
 reason = "host-only: a principal's signing key is made, read and held by the client on the host, never by fad or an MCP session (plan §14.5); a keyed principal's MCP approvals are refused FA-REF-205 and its MCP attestations FA-REF-206"
 
 [[mcp.excluded]]
 verb = "bank"
 subcommand = "unmatch"
-reason = "host-only: an independently authorized Human explicitly releases one exact confirmation with --yes; launch-bound sessions may inspect native metadata history but cannot release claims"
+tier = "pending_confirm_plan"
+owner_bead = "fa-we7"
+reason = "host-only until confirm_plan lands: an independently authorized Human explicitly releases one exact confirmation with --yes; launch-bound sessions may inspect native metadata history but cannot release claims"
 
 [[mcp.excluded]]
 verb = "bank"
 subcommand = "reconcile"
-reason = "host-only: an independently authorized Human reviews the exact source prefix and uses --yes with full-source authority to attest a statement close; launch-bound sessions inspect verified closes and drift through fa_bank_reconciliation"
+tier = "pending_confirm_plan"
+owner_bead = "fa-we7"
+reason = "host-only until confirm_plan lands: an independently authorized Human reviews the exact source prefix and uses --yes with full-source authority to attest a statement close; launch-bound sessions inspect verified closes and drift through fa_bank_reconciliation"
 
 [[mcp.excluded]]
 verb = "book"
 subcommand = "fork"
+tier = "permanent_host_only"
 reason = "host-only: forking the receivership needs receivership, which plan §14.4 reserves to Human authority and no launch-bound MCP template or issued-token ceiling holds; bound sessions read the receivership branch through fa_scenario_manage and --branch scenario:receivership"
 
 [[mcp.excluded]]
 verb = "case"
 subcommand = "open"
+tier = "permanent_host_only"
 reason = "host-only: opening a restatement case needs restate, which no launch-bound MCP template or issued token may hold (plan §14.4); bound sessions read cases through fa_case_read"
 
 [[mcp.excluded]]
 verb = "case"
 subcommand = "approve"
+tier = "permanent_host_only"
 reason = "host-only: approving a restatement case's manifest needs restate, which no launch-bound MCP template or issued token may hold (plan §14.4); approvers record approvals with fa approve, and bound sessions read cases through fa_case_read"
 
 [[mcp.excluded]]
 verb = "case"
 subcommand = "disclose"
+tier = "permanent_host_only"
 reason = "host-only: disclosing a restatement case needs restate, which no launch-bound MCP template or issued token may hold (plan §14.4); bound sessions read cases through fa_case_read"
 
 [[mcp.excluded]]
 verb = "case"
 subcommand = "close"
+tier = "permanent_host_only"
 reason = "host-only: closing a restatement case needs restate, which no launch-bound MCP template or issued token may hold (plan §14.4); bound sessions read cases through fa_case_read"
 
 [[mcp.excluded]]
 verb = "case"
 subcommand = "post"
+tier = "permanent_host_only"
 reason = "host-only: posting a restatement case's entries needs restate, which no launch-bound MCP template or issued token may hold (plan §14.4); bound sessions read cases through fa_case_read"
 
 [[mcp.excluded]]
 verb = "case"
 subcommand = "rehearse"
+tier = "permanent_host_only"
 reason = "host-only: rehearsing a restatement case needs restate, which no launch-bound MCP template or issued token may hold (plan §14.4); bound sessions read cases through fa_case_read"
 
 [[mcp.excluded]]
 verb = "case"
 subcommand = "determine"
+tier = "permanent_host_only"
 reason = "host-only: journaling a case's determination needs restate, which no launch-bound MCP template or issued token may hold (plan §14.4); bound sessions read cases through fa_case_read"
 
 [[mcp.excluded]]
 verb = "recover"
 subcommand = "projections"
+tier = "permanent_host_only"
 reason = "host-only: rebuilding leg projections requires schema_change on trunk, which neither launch-bound MCP templates nor their issued tokens may hold, and publishing needs --yes; a bound session verifies projections through fa_book_verify (plan §4.2/§15.4 registered exclusion)"
 
 [[mcp.excluded]]
 verb = "recover"
 subcommand = "outcomes"
+tier = "permanent_host_only"
 reason = "host-only: rebuilding the common idempotency namespace requires current whole-book read and schema_change on trunk, which launch-bound MCP templates and their issued tokens cannot hold; publication requires the host's --yes after an explicit dry-run preview (plan §5.9/§15.4 registered exclusion)"
 
 [[mcp.excluded]]
 verb = "fad"
 subcommand = "serve"
+tier = "permanent_host_only"
 reason = "host-only: controls the daemon process that will host fa-mcp (plan §15.4 registered exclusion)"
 
 [[mcp.excluded]]
 verb = "fad"
 subcommand = "status"
+tier = "permanent_host_only"
 reason = "host-only: reports on the daemon process, not on a book (plan §15.4 registered exclusion)"
 
 [[mcp.excluded]]
 verb = "fad"
 subcommand = "stop"
+tier = "permanent_host_only"
 reason = "host-only: stops the daemon process that will host fa-mcp (plan §15.4 registered exclusion)"
 
 [[mcp.excluded]]
 verb = "demo"
 subcommand = "init"
+tier = "permanent_host_only"
 reason = "host-only: creates a new demo book directory and key files on the host filesystem (plan §15.4 registered exclusion)"
 
 [[mcp.excluded]]
 verb = "party"
 subcommand = "identifiers"
+tier = "permanent_host_only"
 reason = "host-only: replacing a party's bank or tax identifiers is the business-email-compromise vector (plan §14.4); a Human operator with schema_change performs it on the host, never a launch-bound session (fa-lzrn)"
 
 [[mcp.excluded]]
 verb = "draft"
 subcommand = "promote"
-reason = "host-only: promotion needs a principal holding approve, distinct from the draft's owner, and --yes; a bound MCP session can hold neither (plan §15.2/§15.4 registered exclusion, fa-s7x)"
+tier = "pending_confirm_plan"
+owner_bead = "fa-we7"
+reason = "host-only until confirm_plan lands: promotion needs a principal holding approve, distinct from the draft's owner, and --yes; a bound MCP session can hold neither (plan §15.2/§15.4 registered exclusion, fa-s7x)"
 
 [[mcp.excluded]]
 verb = "close"
 subcommand = "map"
+tier = "permanent_host_only"
 reason = "host-only: changing the reviewed Revenue/Expense-to-Equity routing map requires schema_change, which neither launch-bound MCP templates nor their issued tokens may hold (plan §7.5/§15.4 registered exclusion)"
 
 [[mcp.excluded]]
 verb = "close"
 subcommand = "start"
-reason = "host-only: creating a close execution graph requires Close authority; a launch-bound session can rehearse its owned drafts and inspect run status but cannot authorize trunk close execution"
+tier = "pending_confirm_plan"
+owner_bead = "fa-z5u"
+reason = "host-only until fad-hosted MCP and confirm_plan land: creating a close execution graph requires Close authority; a launch-bound session can rehearse its owned drafts and inspect run status but cannot authorize trunk close execution"
 
 [[mcp.excluded]]
 verb = "close"
 subcommand = "run"
-reason = "host-only: resumable execution promotes independently reviewed drafts and requires current Close and approval authority plus explicit operator confirmation, as close step"
+tier = "pending_confirm_plan"
+owner_bead = "fa-z5u"
+reason = "host-only until fad-hosted MCP and confirm_plan land: resumable execution promotes independently reviewed drafts and requires current Close and approval authority plus explicit operator confirmation, as close step"
 
 [[mcp.excluded]]
 verb = "close"
 subcommand = "step"
-reason = "host-only: execution requires current Close authority and independent draft-promotion or period-transition approval; publication requires explicit operator confirmation"
+tier = "pending_confirm_plan"
+owner_bead = "fa-z5u"
+reason = "host-only until fad-hosted MCP and confirm_plan land: execution requires current Close authority and independent draft-promotion or period-transition approval; publication requires explicit operator confirmation"
 
 [[mcp.excluded]]
 verb = "capability"
 subcommand = "issue"
+tier = "permanent_host_only"
 reason = "host-only: issuing authority needs --grant issue_capability and writes the holder's secret token file on the host; a bound MCP session never issues capabilities (plan §14.2/§15.4 registered exclusion, fa-v62)"
 
 [[mcp.excluded]]
 verb = "capability"
 subcommand = "list"
+tier = "permanent_host_only"
 reason = "host-only: the operator's inventory of every grant in the book; a bound session reads its own authority through fa_orient_capabilities (plan §15.4 registered exclusion, fa-v62)"
 
 [[mcp.excluded]]
 verb = "produce"
+tier = "permanent_host_only"
 reason = "host-only: a production volume writes Bates-stamped load files and natives into a new directory on the host; MCP has inline output only (plan §13.2/§15.4 registered exclusion, fa-6l9)"
 
 [[mcp.excluded]]
 verb = "capability"
 subcommand = "show"
+tier = "permanent_host_only"
 reason = "host-only: the operator's view of one grant in the book; a bound session reads its own authority through fa_orient_capabilities (plan §15.4 registered exclusion, fa-v62)"
 
 [[mcp.excluded]]
 verb = "capability"
 subcommand = "revoke"
+tier = "permanent_host_only"
 reason = "host-only: revokes a capability commitment with --grant issue_capability and --yes, neither of which a bound MCP session can hold or supply (plan §14.2/§15.4 registered exclusion)"
 
 [[mcp.excluded]]
 verb = "schedule"
 subcommand = "sweep"
+tier = "permanent_host_only"
 reason = "host-only: sweeping due holds and scheduled reversals exercises the book's intrinsic System principal, which only the local book-key holder or fad --bootstrap-system holds (plan §5.4, §7.6, FA-CFG-02)"
 
 # ---- fa.orient --------------------------------------------------------------
@@ -5999,6 +6042,18 @@ flags = ["--as-known-at", "--limit", "--kind"]
 required = ["query"]
 dont = ["Don't read a high score as evidence of anything: BM25 ranks text, it states no finding, and no amount is parsed from a hit.", "Use the hit's id with the read tools (show entry, explain lineage, the steward tool's read for a document, or the findings show tool for a finding) to read the record itself; the snippet is only its matched text."]
 mistakes = ["Expecting a computed but unrecorded procedure run among the hits: only findings recorded at the frontier are indexed (record them first).", "Expecting a scanned image or PDF to match before its text is extracted: run the steward tool's extract action first.", "Expecting erased or subject-sealed text, or a document this session sees only redacted, to match: it is never indexed."]
+
+[[mcp.tool]]
+cluster = "fa.search"
+name = "lookup_entry"
+verb = "entry"
+subcommands = ["lookup"]
+positionals = ["posting_principal", "idempotency_key"]
+flags = []
+switches = []
+required = ["posting_principal", "idempotency_key"]
+dont = ["Supply the original posting principal and exact idempotency key to check visibility at HEAD under your current launch capability after grant rotation. An entry_lookup_unknown result is never evidence that a retry is safe."]
+mistakes = ["Passing principal instead of posting_principal, supplying a batch outcome key, or treating Unknown as proof that the original posting never committed."]
 
 [[mcp.tool]]
 cluster = "fa.query"
@@ -7983,8 +8038,8 @@ subcommands = ["detail", "manifest", "verify-manifest"]
 ops = ["read"]
 
 [[mcp.tool]]
-cluster = "fa.subledger"
-name = "manifest"
+cluster = "fa.audit"
+name = "external_feed_manifest"
 verb = "subledger"
 subcommands = ["manifest"]
 positionals = []
@@ -7998,8 +8053,8 @@ dont = ["Supply an independently retained source population with feed, extract_i
 mistakes = ["Generating the expected population from the delivered journal or treating preparation as document retention."]
 
 [[mcp.tool]]
-cluster = "fa.subledger"
-name = "verify_manifest"
+cluster = "fa.audit"
+name = "verify_external_feed_manifest"
 verb = "subledger"
 subcommands = ["verify-manifest"]
 positionals = ["document"]
@@ -8155,6 +8210,34 @@ required = []
 dont = ["Supply an exact unit-tagged quantity and explicit quantity and cost offset accounts; the selected account's journaled policy supplies the cost-flow law. SpecificId alone uses ordered target entry/ordinal pairs.", "Review and dry-run need the launch principal's current read and post authority. The Agent profile cannot post to trunk; a saved review cannot widen authority. The kernel refuses stale source bases, manual cost substitutions, missing bindings and unsupported branch or coupled batch contexts. To rehearse disposals atomically, prepare unchanged reviews at the same prefix and pass {review: bytes, review_digest} members to the batch tool. Source accounts must be distinct and uncoupled. Ordinary Original sale members may join when they have no settlement applications and touch none of those source accounts; holds, reversals, controls and other aggregate posting families refuse.", "Use inline review bytes and digest when resuming; MCP never reads a host review or writes an output path. Preserve a native plan for exact uncertain-ack retry."]
 mistakes = ["Supplying an arbitrary cost amount; cost is derived from authenticated lot history.", "Using a currency as the quantity unit, pooling dimensioned acquisitions, or selecting an ungoverned account."]
 
+[[mcp.tool]]
+cluster = "fa.lots"
+name = "commodity"
+verb = "fx"
+subcommands = ["commodity"]
+positionals = ["action", "subaction?"]
+flags = ["--from-json", "--rate"]
+switches = []
+stdin_property = "quote"
+stdin_kind = "object"
+stdin_via = "--from-json"
+required = ["action"]
+dont = ["Use action rate with subaction add and an inline quote object to retain a lot-bound commodity Rate document under post authority; host paths are refused.", "Use action remeasure with rate set to D:<oid> to run a read-only CommodityLotMark v1 valuation workpaper against the open long lot under whole-book read authority."]
+mistakes = ["Supplying a host path instead of inline quote JSON, passing floats for rate_num/rate_den, or applying one lot's quote across another grade or acquisition."]
+
+[[bound]]
+verbs = ["fx"]
+subcommands = ["commodity"]
+args = ["rate"]
+ops = ["post"]
+
+[[bound]]
+verbs = ["fx"]
+subcommands = ["commodity"]
+args = ["remeasure"]
+ops = ["read"]
+reach = "judged"
+
 [[bound]]
 verbs = ["chart"]
 subcommands = ["lot-policy"]
@@ -8285,6 +8368,18 @@ required = []
 dont = ["Use an immutable Amortization schedule with finite useful life. The kernel derives cumulative expense less live prior charges; preserve exact review or plan bytes for uncertain acknowledgments.", "After review_only:true, restore review hex and digest with draft naming an owned draft. Prepare first; selector overrides and native planning modes refuse with draft. Distinct schedules from distinct acquisition entries may share a depreciation/amortization draft; the complete source basis is rechecked on independent Human promotion on the host.", "Only inline review hex is accepted over MCP. Reviews do not confer authority or exempt current period, evidence or approval laws. Indefinite-life impairment, disposal, multi-entity or FX asset valuation are not in this profile."]
 mistakes = ["Using a depreciation schedule, overriding native amounts, or expecting automatic execution."]
 
+[[mcp.tool]]
+cluster = "fa.schedule"
+name = "recognize"
+verb = "schedule"
+subcommands = ["recognize"]
+positionals = []
+flags = ["--account", "--source", "--leg", "--start", "--end", "--rounding-law", "--as-known-at"]
+switches = []
+required = ["--account", "--source", "--leg", "--start", "--end"]
+dont = ["Name a credit-normal liability leaf holding an unapplied functional-currency credit, its funding entry VID and leg ordinal, and inclusive service start and end dates. This read-only forecast uses current whole-book read authority and records no releases."]
+mistakes = ["Selecting an exclusive end date, supplying a non-liability or already applied leg, or treating the forecast as a posted recognition entry."]
+
 [[bound]]
 verbs = ["schedule"]
 subcommands = ["asset"]
@@ -8414,11 +8509,13 @@ mistakes = ["Reading a current policy as the historical classification for an ea
 [[mcp.excluded]]
 verb = "cash-policy"
 subcommand = "define"
+tier = "permanent_host_only"
 reason = "host-only: preparing a classification activation requires rule_change authority outside the MCP launch ceiling; sessions inspect approved definitions with fa_proof_cash_policy"
 
 [[mcp.excluded]]
 verb = "cash-policy"
 subcommand = "activate"
+tier = "permanent_host_only"
 reason = "host-only: activation requires rule_change authority, two independent Human approvals and host confirmation; sessions report with fa_proof_gl policy_name"
 
 # ---------------------------------------------------------------------------

@@ -6,6 +6,7 @@
 mod api_lint;
 mod mutants;
 mod reachability;
+mod scc_check;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -141,6 +142,8 @@ fn parse_mutant_results(text: &str) -> Result<BTreeMap<String, String>, String> 
 fn run() -> Result<(), String> {
     let mut json = false;
     let mut mode = "summary";
+    let mut scc_crate: Option<String> = None;
+    let mut fail_on_cycle = false;
     let mut manifest_path: Option<PathBuf> = None;
     let mut results_path: Option<PathBuf> = None;
     let mut artifact_path: Option<PathBuf> = None;
@@ -153,6 +156,14 @@ fn run() -> Result<(), String> {
             "mutants" => mode = "mutants",
             "reachability" => mode = "reachability",
             "api-lint" => mode = "api-lint",
+            "scc-check" => mode = "scc-check",
+            "--crate" => {
+                let c = args
+                    .next()
+                    .ok_or_else(|| "xtask: --crate requires a workspace crate name".to_string())?;
+                scc_crate = Some(c);
+            }
+            "--fail-on-cycle" => fail_on_cycle = true,
             "--today" => {
                 let d = args
                     .next()
@@ -183,7 +194,7 @@ fn run() -> Result<(), String> {
             "--json" => json = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: xtask [summary|scoreboard|mutants|reachability|api-lint] [--manifest <path>] [--results <path>] [--artifact <path>] [--today YYYY-MM-DD] [--json]"
+                    "Usage: xtask [summary|scoreboard|mutants|reachability|api-lint|scc-check] [--crate <name>] [--fail-on-cycle] [--manifest <path>] [--results <path>] [--artifact <path>] [--today YYYY-MM-DD] [--json]"
                 );
                 return Ok(());
             }
@@ -204,6 +215,42 @@ fn run() -> Result<(), String> {
         println!(
             "xtask api-lint: ok ({scoped} capability-gated Book reads, {legacy} frozen legacy ratchet entries, client socket budget bounded)"
         );
+        return Ok(());
+    }
+    if mode == "scc-check" {
+        let root = default_workspace_root();
+        let default_targets = ["fa-cli", "fa", "fa-journal", "fa-registers"];
+        let selected: Vec<&str> = match &scc_crate {
+            Some(c) => vec![c.as_str()],
+            None => default_targets.to_vec(),
+        };
+        let reports = scc_check::analyze_workspace_crates(&root, &selected)?;
+        if json {
+            let items = reports
+                .iter()
+                .map(scc_check::CrateSccReport::to_json)
+                .collect::<Vec<_>>()
+                .join(",");
+            println!("{{\"event\":\"scc_check\",\"crates\":[{items}]}}");
+        } else {
+            for r in &reports {
+                println!(
+                    "scc-check crate={} modules={} max_loc={} ({}) boundary_edges={} non_trivial_sccs={}",
+                    r.crate_name,
+                    r.module_count,
+                    r.max_module_loc,
+                    r.max_module_path,
+                    r.boundary_edge_count,
+                    r.non_trivial_scc_count()
+                );
+                for cyc in &r.cycles {
+                    println!("  CYCLE: {}", cyc.join(" <-> "));
+                }
+            }
+        }
+        if fail_on_cycle {
+            scc_check::enforce_acyclic(&reports)?;
+        }
         return Ok(());
     }
     if mode == "mutants" {
@@ -368,5 +415,74 @@ mod tests {
         ] {
             assert!(parse_mutant_results(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn scc_check_acyclic_seams_and_cycle_negative_control() {
+        let base = std::env::temp_dir().join(format!("fa-xtask-scc-test-{}", std::process::id()));
+        // Positive control: strictly acyclic 3-module DAG (`crate -> mid -> leaf`).
+        let acyclic_src = base.join("acyclic").join("src");
+        fs::create_dir_all(&acyclic_src).expect("create acyclic src");
+        fs::write(
+            acyclic_src.join("lib.rs"),
+            "pub mod mid;\npub mod leaf;\npub fn entry() { crate::mid::call(); }\n",
+        )
+        .expect("write lib");
+        fs::write(
+            acyclic_src.join("mid.rs"),
+            "pub fn call() { crate::leaf::done(); }\n",
+        )
+        .expect("write mid");
+        fs::write(acyclic_src.join("leaf.rs"), "pub fn done() {}\n").expect("write leaf");
+
+        let ok_report =
+            scc_check::analyze_crate_dir("acyclic", &acyclic_src).expect("analyze acyclic");
+        assert_eq!(ok_report.module_count, 3);
+        assert_eq!(ok_report.non_trivial_scc_count(), 0);
+        assert_eq!(ok_report.boundary_edge_count, 2);
+        scc_check::enforce_acyclic(&[ok_report.clone()]).expect("acyclic DAG passes");
+        assert!(ok_report.to_json().contains("\"non_trivial_scc_count\":0"));
+
+        // Planted negative control: mutual cycle `mod_a <-> mod_b` MUST fail naming both modules.
+        let cyclic_src = base.join("cyclic").join("src");
+        fs::create_dir_all(&cyclic_src).expect("create cyclic src");
+        fs::write(
+            cyclic_src.join("lib.rs"),
+            "pub mod mod_a;\npub mod mod_b;\n",
+        )
+        .expect("write lib");
+        fs::write(
+            cyclic_src.join("mod_a.rs"),
+            "pub fn a() { crate::mod_b::b(); }\n",
+        )
+        .expect("write mod_a");
+        fs::write(
+            cyclic_src.join("mod_b.rs"),
+            "pub fn b() { crate::mod_a::a(); }\n",
+        )
+        .expect("write mod_b");
+
+        let bad_report =
+            scc_check::analyze_crate_dir("cyclic", &cyclic_src).expect("analyze cyclic");
+        assert_eq!(bad_report.non_trivial_scc_count(), 1);
+        assert_eq!(
+            bad_report.cycles[0],
+            vec!["mod_a".to_string(), "mod_b".to_string()]
+        );
+        let err = scc_check::enforce_acyclic(&[bad_report]).expect_err("mutual cycle must fail");
+        assert!(err.contains("mod_a") && err.contains("mod_b"), "{err}");
+
+        // Live workspace analysis runs cleanly on the target crates.
+        let root = default_workspace_root();
+        let live = scc_check::analyze_workspace_crates(
+            &root,
+            &["fa-cli", "fa", "fa-journal", "fa-registers"],
+        )
+        .expect("analyze live target crates");
+        assert_eq!(live.len(), 4);
+        assert!(
+            live.iter()
+                .all(|r| r.module_count >= 1 && r.max_module_loc > 0)
+        );
     }
 }

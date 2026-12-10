@@ -288,7 +288,7 @@ group to the corresponding normalized source group and checks the modeled
 effective date, fiscal period, and every leg's position, account, side, and
 exact USD cents. The receipt records the input hashes, exact cell and posting
 counts, and both citation counts. Descriptions, source IDs and leg memos remain
-sealed in the public proof. The report covers the documented expenditure analysis
+sealed in the public bundle. The report covers the documented expenditure analysis
 model under the recipient's supplied checkpoint key.
 
 To check the plaintext handoff as well, include `--journal /path/to/native.csv`.

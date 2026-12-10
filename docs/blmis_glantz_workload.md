@@ -192,7 +192,7 @@ to the exhibit row ID, and compares descriptions, page-and-line references
 and migration provenance. It computes the native commitment of the supplied
 PDF and checks that each matched Original entry cites it under the Source role. A missing
 citation reports the first affected recorded sequence. Exit 0 with `PASS`
-requires the native proof, the complete source comparison and the PDF citations.
+requires the native accumulator proof, the complete source comparison and the PDF citations.
 
 Add `--check-principal` to either recipient command to reconstruct principal
 for every exhibit account. This option requires a verifier with `--expect-turnover`.
