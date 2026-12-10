@@ -32,6 +32,7 @@ pub mod replay;
 mod report;
 mod report_history;
 pub mod scoped;
+pub mod zset_projection;
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet, btree_map};
@@ -101,6 +102,12 @@ pub use scoped::{
     ResolvedAccountSubtree, SUBTREE_COMMITMENT_DOMAIN, ScopedEntryObservation,
     ScopedPeriodActivity, ScopedReadWork, ScopedVisibleLeg, resolve_account_subtree_at,
     scoped_period_activity,
+};
+pub use zset_projection::{
+    BitemporalProjectionIndex, FENWICK_CHUNK_SIZE, IndexedRelationship, ProjectionKey,
+    ProjectionKind, ProjectionSlice, ProjectionWork, REL_KIND_CONTROLS, REL_KIND_OWNS,
+    REL_KIND_RELATED_TO, ZSET_PROJECTION_DIGEST_DOMAIN, ZSet, accumulate_pure_entry_delta,
+    zset_digest,
 };
 
 pub const FOLD_DIGEST_DOMAIN: &[u8] = b"fa:register-fold:v2";

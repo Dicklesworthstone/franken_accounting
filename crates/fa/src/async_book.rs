@@ -8888,6 +8888,84 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    /// Incrementally advance a derived bitemporal Z-set projection index via
+    /// `delta_since` through `target` (`fa-r8zg.8`, `FA-INV-04`).
+    pub fn advance_projection_index(
+        &self,
+        cx: &PurposeContexts,
+        index: &mut fa_registers::BitemporalProjectionIndex,
+        target: Option<CommitSeq>,
+    ) -> Result<fa_registers::ProjectionWork, BookError> {
+        self.query(cx, |db, book| Ok(index.advance_from_db(db, book, target)?))
+    }
+
+    /// Deterministically rebuild a derived bitemporal Z-set projection index
+    /// from the immutable journal through `known_at` (`FA-INV-04`, `fa-r8zg.8`).
+    pub fn rebuild_projection_index(
+        &self,
+        cx: &PurposeContexts,
+        known_at: Option<CommitSeq>,
+    ) -> Result<fa_registers::BitemporalProjectionIndex, BookError> {
+        self.query(cx, |db, book| {
+            Ok(fa_registers::BitemporalProjectionIndex::rebuild_from_db(
+                db, book, known_at,
+            )?)
+        })
+    }
+
+    /// Query active valid-time `CONTROLS` / `OWNS` / `RELATED_TO` edges from
+    /// an indexed Z-set projection in `O(log N + |tail| + |output|)`.
+    pub fn query_projection_controls(
+        index: &fa_registers::BitemporalProjectionIndex,
+        branch_id: fa_model::Id128,
+        known_at: CommitSeq,
+        effective_day: DateDay,
+    ) -> Result<
+        (
+            Vec<fa_registers::IndexedRelationship>,
+            fa_registers::ProjectionWork,
+        ),
+        BookError,
+    > {
+        Ok(fa_lantern::projection::query_active_controls(
+            index,
+            branch_id,
+            known_at,
+            effective_day,
+        )?)
+    }
+
+    /// Prove bit-for-bit equivalence between an incrementally maintained Z-set
+    /// index, a fresh `rebuild_from_db`, and a full `Snapshot::read` refold.
+    pub fn verify_projection_index(
+        &self,
+        cx: &PurposeContexts,
+        index: &fa_registers::BitemporalProjectionIndex,
+        known_at: Option<CommitSeq>,
+        effective_from: Option<DateDay>,
+        effective_through: Option<DateDay>,
+    ) -> Result<fa_registers::ProjectionSlice, BookError> {
+        self.query(cx, |db, book| {
+            let seq = fa_registers::resolve_known_at(db, known_at)?;
+            let _ = index.verify_against_full_refold(
+                db,
+                book,
+                fa_model::Id128::TRUNK,
+                seq,
+                effective_from,
+                effective_through,
+            )?;
+            let snapshot =
+                fa_lantern::Snapshot::read(db, &cx.query(), book, Some(seq), effective_through)?;
+            Ok(fa_lantern::projection::verify_projection_equivalence(
+                index,
+                &snapshot,
+                effective_from,
+                effective_through,
+            )?)
+        })
+    }
+
     /// Build a deterministic flow-of-funds exhibit (Markdown flowchart + zero-float SVG)
     /// over the money-flow projection anchored at `account` and `source` (`fa-cet`, `fa-949`).
     pub fn flow_of_funds_exhibit(

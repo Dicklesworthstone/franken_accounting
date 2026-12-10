@@ -92,7 +92,10 @@ pub fn evaluation_refusal(rule: &CompiledRule, event: &str, error: &EvalError) -
         EvalError::ReversalNotAfter { .. } => {
             "supply a reversal date after the effective date, or revise the rule's reverses".to_string()
         }
-        EvalError::Overflow { .. } | EvalError::NegativeLeg { .. } | EvalError::Encode(_) => {
+        EvalError::Overflow { .. }
+        | EvalError::StepRoundNegative { .. }
+        | EvalError::NegativeLeg { .. }
+        | EvalError::Encode(_) => {
             "revise the rule so every leg is a non-negative amount within range for this event"
                 .to_string()
         }
@@ -805,27 +808,6 @@ fn automatic_draft_event_at<V: Vfs + Clone>(
         return Err(corrupt("automatic event identity or digest"));
     }
     Ok(Ok(event_spec))
-}
-
-/// Prepare the complete automatic group inside an owned draft's source grant.
-/// The catalog and source declarations never leave this boundary: all members
-/// must derive and pass effect admission before any typed effects are returned.
-/// The facade supplies a generic sealed description, without source metadata.
-pub fn prepare_automatic_rules_in_draft<V: Vfs + Clone>(
-    db: &Database<V>,
-    book: &BookContext,
-    admission: &crate::draft::DraftSourceAdmission,
-    event: VId,
-    description: Erasable<String>,
-) -> Outcome<fa_intents::PostBatch> {
-    prepare_automatic_rules_with_inputs_in_draft(
-        db,
-        book,
-        admission,
-        event,
-        &RuleBatchInputs::new(),
-        description,
-    )
 }
 
 /// Prepare a complete group with caller-supplied inputs inside the same private

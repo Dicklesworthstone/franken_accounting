@@ -473,6 +473,115 @@ pub fn documents(snapshot: &Snapshot) -> Result<Documents, LanternError> {
     })
 }
 
+/// Pure unindexed reference fold of a pinned [`Snapshot`] into the exact
+/// bitemporal Z-set projection space (`fa-r8zg.8`), used to prove bit-for-bit
+/// equivalence against [`fa_registers::BitemporalProjectionIndex`] without
+/// trusting derived storage (`FA-INV-04`).
+pub fn zset_from_snapshot(
+    snapshot: &Snapshot,
+    effective_from: Option<DateDay>,
+    effective_through: Option<DateDay>,
+) -> Result<fa_registers::ProjectionSlice, LanternError> {
+    let mut full = fa_registers::ZSet::new();
+    for item in &snapshot.entries {
+        let approvers = item.approvers();
+        fa_registers::accumulate_pure_entry_delta(&item.entry, &approvers, &mut full)?;
+    }
+    let mut filtered = fa_registers::ZSet::new();
+    for (key, weight) in full.iter() {
+        if key.book_id != snapshot.coordinate.book_id || key.branch_id != fa_model::Id128::TRUNK {
+            continue;
+        }
+        let matches_effective = match &key.kind {
+            fa_registers::ProjectionKind::RelationshipEdge {
+                valid_from,
+                valid_to,
+                ..
+            } => {
+                let before_end = effective_through.is_none_or(|through| *valid_from <= through);
+                let after_start =
+                    effective_from.is_none_or(|start| valid_to.is_none_or(|end| end > start));
+                before_end && after_start
+            }
+            _ => {
+                let ge_start = effective_from.is_none_or(|start| key.effective_date >= start);
+                let le_end = effective_through.is_none_or(|through| key.effective_date <= through);
+                ge_start && le_end
+            }
+        };
+        if matches_effective {
+            filtered.add_weight(key.clone(), weight)?;
+        }
+    }
+    let digest = fa_registers::zset_digest(&filtered)?;
+    Ok(fa_registers::ProjectionSlice {
+        book_id: snapshot.coordinate.book_id,
+        branch_id: fa_model::Id128::TRUNK,
+        known_at: snapshot.coordinate.known_at,
+        effective_from,
+        effective_through,
+        zset: filtered,
+        digest,
+        work: fa_registers::ProjectionWork::default(),
+    })
+}
+
+/// Query the derived bitemporal Z-set projection index in
+/// `O(log N + |tail| + |output|)` at `(branch_id, known_at, effective)`
+/// without enumerating all book vertices (`fa-r8zg.8`).
+pub fn query_bitemporal_projection(
+    index: &fa_registers::BitemporalProjectionIndex,
+    branch_id: fa_model::Id128,
+    known_at: CommitSeq,
+    effective_from: Option<DateDay>,
+    effective_through: Option<DateDay>,
+) -> Result<fa_registers::ProjectionSlice, LanternError> {
+    Ok(index.query_at(branch_id, known_at, effective_from, effective_through)?)
+}
+
+/// Query active valid-time `CONTROLS` / `OWNS` / `RELATED_TO` edges at
+/// `(branch_id, known_at, effective_day)` from the derived Z-set index.
+pub fn query_active_controls(
+    index: &fa_registers::BitemporalProjectionIndex,
+    branch_id: fa_model::Id128,
+    known_at: CommitSeq,
+    effective_day: DateDay,
+) -> Result<
+    (
+        Vec<fa_registers::IndexedRelationship>,
+        fa_registers::ProjectionWork,
+    ),
+    LanternError,
+> {
+    Ok(index.active_relationships_at(branch_id, known_at, effective_day)?)
+}
+
+/// Verify bit-for-bit equivalence between the indexed Z-set projection and an
+/// independent full-journal [`Snapshot`] refold (`FA-INV-04`, `fa-r8zg.8`).
+pub fn verify_projection_equivalence(
+    index: &fa_registers::BitemporalProjectionIndex,
+    snapshot: &Snapshot,
+    effective_from: Option<DateDay>,
+    effective_through: Option<DateDay>,
+) -> Result<fa_registers::ProjectionSlice, LanternError> {
+    let indexed = query_bitemporal_projection(
+        index,
+        fa_model::Id128::TRUNK,
+        snapshot.coordinate.known_at,
+        effective_from,
+        effective_through,
+    )?;
+    let reference = zset_from_snapshot(snapshot, effective_from, effective_through)?;
+    if indexed.digest != reference.digest || indexed.zset != reference.zset {
+        return Err(fa_registers::RegisterError::ProjectionDrift(format!(
+            "indexed Lantern Z-set projection disagrees with full Snapshot refold at seq {}",
+            snapshot.coordinate.known_at.0
+        ))
+        .into());
+    }
+    Ok(indexed)
+}
+
 #[cfg(test)]
 mod scope_tests {
     use super::*;

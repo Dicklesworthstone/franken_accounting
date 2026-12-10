@@ -13692,3 +13692,293 @@ fn sync_reads_require_capability_and_context() {
         "cancelling Cx must abort maintained-register trial_balance_at_coordinate"
     );
 }
+
+#[test]
+fn zset_bitemporal_projection_matches_full_snapshot_refold_and_scales_incrementally() {
+    let book_id = Id128([0x88; 16]);
+    let mut book = Book::create_memory(
+        BookKeys::for_development(0x88),
+        BookSpec {
+            book_id,
+            name: "Z-set projection equivalence book".into(),
+            base_unit: fa_money::UnitRegistry::with_defaults()
+                .lookup("USD")
+                .unwrap(),
+            calendar: FiscalCalendar::monthly("zset-eq", 1, 1).unwrap(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        },
+        Entropy::deterministic(0x88),
+    )
+    .unwrap();
+    let usd = book.context().units.lookup("USD").unwrap();
+    let principal = VId(880);
+    let schema = Capability::embedded(
+        principal,
+        &["schema_change", "close", "read", "post", "witness"],
+    )
+    .unwrap();
+    let post_cap = Capability::embedded(principal, &["post"]).unwrap();
+    let jan_01 = DateDay::from_ymd(2026, 1, 1).unwrap();
+    let jan_15 = DateDay::from_ymd(2026, 1, 15).unwrap();
+    let jan_20 = DateDay::from_ymd(2026, 1, 20).unwrap();
+    let feb_15 = DateDay::from_ymd(2026, 2, 15).unwrap();
+    let feb_20 = DateDay::from_ymd(2026, 2, 20).unwrap();
+
+    book.install_chart(
+        &[
+            AccountSpec {
+                code: "1000".into(),
+                name: "Cash".into(),
+                account_type: fa_model::AccountType::ASSET.0,
+                normal_balance: 0,
+                is_leaf: true,
+                unit_policy: UnitPolicy::Single(usd),
+                parent_code: None,
+                limit: None,
+            },
+            AccountSpec {
+                code: "4000".into(),
+                name: "Revenue".into(),
+                account_type: fa_model::AccountType::REVENUE.0,
+                normal_balance: 1,
+                is_leaf: true,
+                unit_policy: UnitPolicy::Single(usd),
+                parent_code: None,
+                limit: None,
+            },
+        ],
+        principal,
+        jan_01,
+        b"zset-chart",
+        &schema,
+    )
+    .unwrap()
+    .unwrap();
+    book.create_periods(2026, principal, &schema)
+        .unwrap()
+        .unwrap();
+    for p in ["FY2026-P01", "FY2026-P02"] {
+        book.transition_period(
+            p,
+            fa_time::PeriodTransition::Open,
+            principal,
+            1,
+            format!("open-{p}").as_bytes(),
+            &schema,
+        )
+        .unwrap()
+        .unwrap();
+    }
+    let doc = fa_journal::Document {
+        book_id,
+        kind: 1,
+        mime: "text/plain".into(),
+        grade: 3,
+        retrieved_by: principal,
+        bytes: b"zset projection source".to_vec(),
+    };
+    book.add_document(&doc).unwrap().unwrap();
+    let ev = doc.evidence_ref(1);
+
+    // Record two real REA parties and a valid-time CONTROLS edge `[2026-01-15, 2026-02-15)`.
+    let holdco = book
+        .create_party(
+            &fa_model::PartySpec {
+                code: "HOLDCO".into(),
+                kind: fa_model::PartyKind::RelatedEntity,
+                name: book.seal_text("HoldCo LLC").unwrap(),
+                identifiers: Vec::new(),
+                external_ids: Vec::new(),
+            },
+            principal,
+            jan_01,
+            b"zset-party-holdco",
+            &schema,
+        )
+        .unwrap()
+        .unwrap()
+        .target_vid;
+    let opco = book
+        .create_party(
+            &fa_model::PartySpec {
+                code: "OPCO".into(),
+                kind: fa_model::PartyKind::RelatedEntity,
+                name: book.seal_text("OpCo Inc").unwrap(),
+                identifiers: Vec::new(),
+                external_ids: Vec::new(),
+            },
+            principal,
+            jan_01,
+            b"zset-party-opco",
+            &schema,
+        )
+        .unwrap()
+        .unwrap()
+        .target_vid;
+    book.record_relationship(
+        &fa_model::RelationshipSpec {
+            from: holdco,
+            to: opco,
+            kind: fa_model::RelationshipKind::Controls,
+            basis: "majority_voting_control".into(),
+            valid_from: jan_15,
+            valid_to: Some(feb_15),
+        },
+        principal,
+        jan_15,
+        b"zset-controls-edge",
+        &schema,
+    )
+    .unwrap()
+    .unwrap();
+
+    let cash = account_vid(book_id, "1000");
+    let rev = account_vid(book_id, "4000");
+    let post_batch = |book: &mut Book, start: u32, count: u32, day: DateDay| {
+        for i in start..(start + count) {
+            let amount = i128::from(i + 1) * 100;
+            let legs = vec![
+                LegPayload::simple(Side::Debit, cash, Amount::new(usd, amount)),
+                LegPayload::simple(Side::Credit, rev, Amount::new(usd, amount)),
+            ];
+            let proposal = EntryPayload {
+                schema_minor: fa_model::entry::SCHEMA_MINOR,
+                book_id,
+                branch_id: Id128::TRUNK,
+                class: EntryClass::ORIGINAL,
+                effective_date: day,
+                document_date: Some(day),
+                description: book.seal_text(&format!("zset sale {i}")).unwrap(),
+                effective_period: None,
+                unit_totals: EntryPayload::fold_unit_totals(&legs).unwrap(),
+                legs,
+                control: None,
+                base_totals: None,
+                idempotency_key: format!("zset-sale-{i}").into_bytes(),
+                origin: EntryOrigin::Intent {
+                    intent_oid: Oid([0x88; 32]),
+                    intent_kind: 1,
+                },
+                principal_ref: principal,
+                session_ref: None,
+                evidence: vec![ev.clone()],
+                supersession: Vec::new(),
+                pending: None,
+                external_ids: Vec::new(),
+                extensions: Vec::new(),
+                tags: Vec::new(),
+            };
+            book.post(PostRequest {
+                proposal,
+                approvals: Vec::new(),
+                plan_certificate: None,
+                capability: post_cap.clone(),
+            })
+            .unwrap()
+            .unwrap();
+        }
+    };
+
+    // Batch 1: 40 entries in January (> 2 Fenwick chunks of size 16).
+    post_batch(&mut book, 0, 40, jan_20);
+    let seq_batch1 = book.head().unwrap();
+
+    let mut index = fa_registers::BitemporalProjectionIndex::new(book_id);
+    let work1 = book.advance_projection_index(&mut index, None).unwrap();
+    assert_eq!(index.watermark(), seq_batch1);
+    assert!(work1.delta_commits_ingested >= 40);
+
+    // Exact bit-for-bit equivalence: incremental index == rebuild_from_db == full Snapshot::read refold.
+    let slice1 = book
+        .verify_projection_index(&index, Some(seq_batch1), None, None)
+        .unwrap();
+    assert!(
+        slice1.work.fenwick_blocks_read <= 4,
+        "expected O(log N) Fenwick blocks, saw {}",
+        slice1.work.fenwick_blocks_read
+    );
+    assert!(slice1.work.tail_deltas_read < fa_registers::FENWICK_CHUNK_SIZE as u64);
+
+    // Historical CONTROLS edge semantics preserved: active on Jan 20, inactive on Feb 20.
+    let (controls_jan, _) =
+        Book::query_projection_controls(&index, Id128::TRUNK, seq_batch1, jan_20).unwrap();
+    assert_eq!(controls_jan.len(), 1);
+    assert_eq!(controls_jan[0].from, holdco);
+    assert_eq!(controls_jan[0].to, opco);
+    assert_eq!(controls_jan[0].rel_kind, fa_registers::REL_KIND_CONTROLS);
+
+    let (controls_feb, _) =
+        Book::query_projection_controls(&index, Id128::TRUNK, seq_batch1, feb_20).unwrap();
+    assert!(controls_feb.is_empty());
+
+    // Batch 2: 20 more entries in February; incremental advance ingests ONLY the 20 new commits!
+    post_batch(&mut book, 40, 20, feb_20);
+    let seq_batch2 = book.head().unwrap();
+    let work2 = book.advance_projection_index(&mut index, None).unwrap();
+    assert_eq!(
+        work2.delta_commits_ingested, 20,
+        "incremental delta_since must ingest only the 20 new commits, not full history"
+    );
+    assert_eq!(work2.entries_decoded, 20);
+
+    // Both historical seq_batch1 and current seq_batch2 match independent full Snapshot refolds,
+    // including effective-date range filtering (February only).
+    let slice_hist = book
+        .verify_projection_index(&index, Some(seq_batch1), None, None)
+        .unwrap();
+    assert_eq!(slice_hist.digest, slice1.digest);
+    let slice_head = book
+        .verify_projection_index(&index, Some(seq_batch2), None, None)
+        .unwrap();
+    assert_ne!(slice_head.digest, slice1.digest);
+    let slice_feb_only = book
+        .verify_projection_index(&index, Some(seq_batch2), Some(feb_15), Some(feb_20))
+        .unwrap();
+    assert_eq!(
+        slice_feb_only.zset.weight_of(&fa_registers::ProjectionKey {
+            book_id,
+            branch_id: Id128::TRUNK,
+            effective_date: feb_20,
+            kind: fa_registers::ProjectionKind::AccountPostingIncidence {
+                account: cash,
+                unit_id: usd.0,
+            },
+        }),
+        20
+    );
+
+    // Deterministic rebuild equals incrementally maintained index byte-for-byte (FA-INV-04).
+    let rebuilt = book.rebuild_projection_index(Some(seq_batch2)).unwrap();
+    let rebuilt_slice = rebuilt
+        .query_at(Id128::TRUNK, seq_batch2, None, None)
+        .unwrap();
+    assert_eq!(rebuilt_slice.digest, slice_head.digest);
+
+    // Negative control: mutating the derived index is caught by verify_projection_index.
+    let mut poisoned = fa_registers::BitemporalProjectionIndex::new(book_id);
+    let mut fake_delta = fa_registers::ZSet::new();
+    fake_delta
+        .add_weight(
+            fa_registers::ProjectionKey {
+                book_id,
+                branch_id: Id128::TRUNK,
+                effective_date: jan_20,
+                kind: fa_registers::ProjectionKind::AccountPostingIncidence {
+                    account: cash,
+                    unit_id: usd.0,
+                },
+            },
+            999,
+        )
+        .unwrap();
+    poisoned
+        .append_commit_delta(seq_batch2, 1, fake_delta)
+        .unwrap();
+    assert!(
+        book.verify_projection_index(&poisoned, Some(seq_batch2), None, None)
+            .is_err(),
+        "poisoned derived Z-set projection must fail verification against full refold"
+    );
+}

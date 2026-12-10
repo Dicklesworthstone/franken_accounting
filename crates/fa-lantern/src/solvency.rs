@@ -422,7 +422,8 @@ fn cash_flow_citations(
 /// `fa:obligation-maturity:v1|v2` entry extensions when present on the snapshot.
 /// Debit-side receivable schedules are deliberately excluded: their maturity
 /// neither creates a liability nor guarantees an expected cash inflow.
-pub fn schedule_from_inline_extensions(
+#[cfg(test)]
+pub(crate) fn schedule_from_inline_extensions(
     procedure: &str,
     snapshot: &Snapshot,
     as_of: DateDay,
@@ -512,7 +513,8 @@ pub(crate) fn inline_obligations(
 
 /// Evaluate cash-flow solvency against an authenticated obligation/commitment
 /// maturity schedule (`fa-5dpd`).
-pub fn evaluate_cash_flow_solvency(
+#[cfg(test)]
+pub(crate) fn evaluate_cash_flow_solvency(
     procedure: &str,
     snapshot: &Snapshot,
     book: &BookContext,
