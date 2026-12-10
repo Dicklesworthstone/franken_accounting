@@ -15,6 +15,7 @@ set -euo pipefail
 usage() {
   cat <<'USAGE'
 Usage: bash scripts/local_proof.sh [--output DIR] [--resume-from PRIOR_DIR]
+                                   [--shards M --shard-index K [--shard-plan FILE]]
                                    [--publish-note] [--push-note]
 
 Run the repository-authoritative `bash scripts/check.sh`, preserve stdout and
@@ -32,6 +33,9 @@ fail() {
 
 output=""
 resume_from=""
+shards=""
+shard_index=""
+shard_plan=""
 publish_note=0
 push_note=0
 while [ "$#" -gt 0 ]; do
@@ -44,6 +48,21 @@ while [ "$#" -gt 0 ]; do
     --resume-from)
       [ "$#" -ge 2 ] || fail "--resume-from requires a directory"
       resume_from="$2"
+      shift 2
+      ;;
+    --shards)
+      [ "$#" -ge 2 ] || fail "--shards requires an integer >= 1"
+      shards="$2"
+      shift 2
+      ;;
+    --shard-index)
+      [ "$#" -ge 2 ] || fail "--shard-index requires a 0-based integer"
+      shard_index="$2"
+      shift 2
+      ;;
+    --shard-plan)
+      [ "$#" -ge 2 ] || fail "--shard-plan requires a JSON file"
+      shard_plan="$2"
       shift 2
       ;;
     --publish-note)
@@ -154,11 +173,48 @@ fi
   printf 'designated_workers=%s\n' "${FA_GATE_WORKERS:-hz2,vmi1152480}"
   printf 'warm=%s\n' "$pool_warm"
   if [ -n "$resume_from" ]; then printf 'resume_source=%s\n' "$source_id"; fi
+  if [ -f "$root/Cargo.lock" ]; then
+    printf 'cargo_lock_digest=%s\n' "$("${hash_command[@]}" "$root/Cargo.lock" | awk '{print $1}')"
+  fi
 } > "$output/tools.txt"
 
 export CHECK_LOG_DIR="$output/steps"
 mkdir "$CHECK_LOG_DIR"
 export CHECK_STEP_MANIFEST="$output/step-verdicts.jsonl"
+
+# Optional Graham LPT test sharding (fa-r8zg.6): keep shard manifests inside
+# steps/ so format-v3 proof inventory remains strictly compliant, and isolate
+# per-shard TMPDIR so parallel shards never collide on daemon sockets/temp books.
+if [ -n "$shards" ] || [ -n "$shard_index" ] || [ -n "$shard_plan" ]; then
+  [ -n "$shards" ] && [ -n "$shard_index" ] \
+    || fail "--shards and --shard-index must be supplied together"
+  [[ "$shards" =~ ^[1-9][0-9]*$ ]] || fail "--shards must be a positive integer"
+  [[ "$shard_index" =~ ^(0|[1-9][0-9]*)$ ]] || fail "--shard-index must be a nonnegative integer"
+  [ "$shard_index" -lt "$shards" ] || fail "--shard-index ($shard_index) must be < --shards ($shards)"
+  shard_plan_out="$output/steps/shard-plan.json"
+  if [ -n "$shard_plan" ]; then
+    [ -f "$shard_plan" ] || fail "--shard-plan file not found: $shard_plan"
+    cp "$shard_plan" "$shard_plan_out"
+  else
+    python3 -B "$root/scripts/test_shard_plan.py" plan --repo "$root" --shards "$shards" --output "$shard_plan_out" \
+      || fail "could not compute Graham LPT shard plan"
+  fi
+  shard_plan_digest="$(python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["plan_digest"])' "$shard_plan_out")" \
+    || fail "invalid shard plan JSON: $shard_plan_out"
+  python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); open(sys.argv[2],"w").write(json.dumps({"global_invalidation_digest":d.get("global_invalidation_digest",""),"crate_merkle_roots":d.get("crate_merkle_roots",{})},indent=2,sort_keys=True)+"\n")' \
+    "$shard_plan_out" "$output/steps/crate-merkle-closures.json" \
+    || fail "could not write per-crate Merkle closures"
+  {
+    printf 'shard_count=%s\n' "$shards"
+    printf 'shard_index=%s\n' "$shard_index"
+    printf 'shard_plan_digest=%s\n' "$shard_plan_digest"
+  } >> "$output/tools.txt"
+  shard_tmp="$(mktemp -d "${TMPDIR:-/tmp}/fa-shard-${shard_index}-of-${shards}.XXXXXX")" \
+    || fail "could not create isolated per-shard TMPDIR"
+  export TMPDIR="$shard_tmp"
+  export FA_TEST_SHARD_PLAN="$shard_plan_out"
+  export FA_TEST_SHARD_INDEX="$shard_index"
+fi
 
 started_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 t0_epoch="$(date +%s)"

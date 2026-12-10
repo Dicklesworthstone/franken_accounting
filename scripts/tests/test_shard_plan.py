@@ -1,0 +1,214 @@
+"""Unit and planted-negative-control tests for scripts/test_shard_plan.py (fa-r8zg.6)."""
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import test_shard_plan as tsp  # noqa: E402
+
+
+def write_shard_dir(
+    base: Path,
+    name: str,
+    passed_tests: list[str],
+    *,
+    commit: str = "a" * 40,
+    tree: str = "b" * 40,
+    check_blob: str = "c" * 40,
+    rustc: str = "rustc 1.91.0-nightly",
+    lock_digest: str = "d" * 64,
+    verdict: str = "pass",
+    tree_stable: str = "true",
+    step_status: str = "PASS",
+    plan_digest: str = "",
+    omit_ok_marker: bool = False,
+) -> Path:
+    sdir = base / name
+    (sdir / "steps").mkdir(parents=True)
+    manifest_lines = [
+        "format_version=3",
+        f"commit={commit}",
+        f"tree={tree}",
+        f"check_script_blob={check_blob}",
+        f"tree_stable={tree_stable}",
+        f"verdict={verdict}",
+        f"cargo_lock_digest={lock_digest}",
+    ]
+    if plan_digest:
+        manifest_lines.append(f"shard_plan_digest={plan_digest}")
+    (sdir / "manifest.txt").write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
+    (sdir / "tools.txt").write_text(
+        f"rustc={rustc}\ncargo_lock_digest={lock_digest}\n", encoding="utf-8"
+    )
+    (sdir / "step-verdicts.jsonl").write_text(
+        json.dumps({"step": "test", "status": step_status, "duration_secs": 2}) + "\n",
+        encoding="utf-8",
+    )
+    log_lines = [f"test {t} ... ok" for t in passed_tests]
+    if not omit_ok_marker:
+        log_lines.append(
+            f"test result: ok. {len(passed_tests)} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.23s"
+        )
+    (sdir / "steps" / "test.log").write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+    (sdir / "crate-merkle-closures.json").write_text(
+        json.dumps({"crate_merkle_roots": {"fa-money": "e" * 64}}), encoding="utf-8"
+    )
+    return sdir
+
+
+class TestShardPlanTest(unittest.TestCase):
+    def test_lpt_determinism_tie_breaking_and_graham_bound_on_skewed_workload(self) -> None:
+        # Adversarial skewed distribution: 1 heavy + 20 medium + 100 small binaries.
+        targets = [tsp.TestTarget("fa-journal", "lib", "fa_journal", 300, 120.0)]
+        for i in range(20):
+            targets.append(tsp.TestTarget(f"fa-med-{i:02d}", "test", f"med_{i:02d}", 25, 15.0))
+        for i in range(100):
+            targets.append(tsp.TestTarget(f"fa-sm-{i:03d}", "test", f"sm_{i:03d}", 5, 1.5))
+
+        plan_a = tsp.schedule_lpt(targets, shard_count=4)
+        plan_b = tsp.schedule_lpt(list(reversed(targets)), shard_count=4)
+
+        # Byte-for-byte determinism regardless of input order.
+        self.assertEqual(plan_a, plan_b)
+        self.assertEqual(plan_a["plan_digest"], plan_b["plan_digest"])
+        self.assertEqual(plan_a["total_targets"], 121)
+
+        # Graham's LPT theorem bound: C_max / C*_max <= 4/3 - 1/(3m) = 1.25 for m=4.
+        self.assertLessEqual(
+            plan_a["lpt_imbalance_ratio"],
+            plan_a["lpt_theoretical_ceiling"],
+            f"LPT ratio {plan_a['lpt_imbalance_ratio']} exceeded Graham bound {plan_a['lpt_theoretical_ceiling']}",
+        )
+        # Disjoint union of shard targets equals all 121 targets.
+        assigned = [t["target_id"] for s in plan_a["shards"] for t in s["targets"]]
+        self.assertEqual(len(assigned), 121)
+        self.assertEqual(len(set(assigned)), 121)
+
+    def test_live_workspace_plan_and_merkle_closures(self) -> None:
+        targets = tsp.parse_manifest_test_targets(ROOT)
+        self.assertGreater(len(targets), 100)
+        plan = tsp.schedule_lpt(targets, shard_count=4)
+        self.assertLessEqual(plan["lpt_imbalance_ratio"], plan["lpt_theoretical_ceiling"])
+        global_digest, merkle_roots = tsp.compute_crate_merkle_roots(
+            ROOT, "rustc 1.91.0-nightly", "x86_64-unknown-linux-gnu"
+        )
+        self.assertEqual(len(global_digest), 64)
+        self.assertIn("fa", merkle_roots)
+        self.assertIn("fa-registers", merkle_roots)
+        self.assertIn("fa-lantern", merkle_roots)
+        # Changing rustc fingerprint must invalidate every crate Merkle root.
+        _, shifted_roots = tsp.compute_crate_merkle_roots(
+            ROOT, "rustc 1.92.0-nightly", "x86_64-unknown-linux-gnu"
+        )
+        self.assertNotEqual(merkle_roots["fa"], shifted_roots["fa"])
+
+    def test_exact_set_cover_positive_and_planted_negative_controls(self) -> None:
+        expected = [f"crate_a::t_{i}" for i in range(6)]
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            s0 = write_shard_dir(base, "s0", expected[:3], plan_digest="p" * 64)
+            s1 = write_shard_dir(base, "s1", expected[3:], plan_digest="p" * 64)
+
+            # Positive control: exact disjoint cover passes with 0 deficit, 0 duplicates.
+            ok = tsp.verify_shard_set_cover([s0, s1], expected, expected_plan_digest="p" * 64)
+            self.assertEqual(ok["status"], "PASS", ok)
+            self.assertEqual(ok["set_cover_deficit"], 0)
+            self.assertEqual(ok["unexpected_duplicate_conflict"], 0)
+            self.assertEqual(ok["covered_tests"], 6)
+            self.assertEqual(ok["merkle_roots_recorded"], 2)
+
+            # Negative control 1: missing 1 test fails with set_cover_deficit=1.
+            s1_missing = write_shard_dir(base, "s1_missing", expected[4:], plan_digest="p" * 64)
+            bad_missing = tsp.verify_shard_set_cover(
+                [s0, s1_missing], expected, expected_plan_digest="p" * 64
+            )
+            self.assertEqual(bad_missing["status"], "FAIL")
+            self.assertEqual(bad_missing["set_cover_deficit"], 1)
+            self.assertEqual(bad_missing["missing_tests"], ["crate_a::t_3"])
+
+            # Negative control 2: duplicate test across shards fails with conflict=1.
+            s1_dup = write_shard_dir(base, "s1_dup", expected[2:], plan_digest="p" * 64)
+            bad_dup = tsp.verify_shard_set_cover(
+                [s0, s1_dup], expected, expected_plan_digest="p" * 64
+            )
+            self.assertEqual(bad_dup["status"], "FAIL")
+            self.assertEqual(bad_dup["unexpected_duplicate_conflict"], 1)
+            self.assertEqual(bad_dup["duplicate_conflicts"], ["crate_a::t_2"])
+
+            # Negative control 3: cross-tree mismatch between shards fails.
+            s1_drift = write_shard_dir(
+                base, "s1_drift", expected[3:], tree="9" * 40, plan_digest="p" * 64
+            )
+            bad_tree = tsp.verify_shard_set_cover(
+                [s0, s1_drift], expected, expected_plan_digest="p" * 64
+            )
+            self.assertEqual(bad_tree["status"], "FAIL")
+            self.assertTrue(any("disagree" in e for e in bad_tree["errors"]))
+
+            # Negative control 4: UNRUN step in any shard fails.
+            s1_unrun = write_shard_dir(
+                base, "s1_unrun", expected[3:], step_status="UNRUN", plan_digest="p" * 64
+            )
+            bad_unrun = tsp.verify_shard_set_cover(
+                [s0, s1_unrun], expected, expected_plan_digest="p" * 64
+            )
+            self.assertEqual(bad_unrun["status"], "FAIL")
+            self.assertTrue(any("UNRUN" in e for e in bad_unrun["errors"]))
+
+            # Negative control 5: missing `test result: ok.` positive marker fails.
+            s1_no_ok = write_shard_dir(
+                base, "s1_no_ok", expected[3:], omit_ok_marker=True, plan_digest="p" * 64
+            )
+            bad_no_ok = tsp.verify_shard_set_cover(
+                [s0, s1_no_ok], expected, expected_plan_digest="p" * 64
+            )
+            self.assertEqual(bad_no_ok["status"], "FAIL")
+            self.assertTrue(any("test result: ok." in e for e in bad_no_ok["errors"]))
+
+            # End-to-end shell wrapper test: local_proof_verify.sh --verify-shards.
+            import subprocess
+
+            expected_file = base / "test-list.log"
+            expected_file.write_text(
+                "\n".join(f"{t}: test" for t in expected) + "\n", encoding="utf-8"
+            )
+            ok_proc = subprocess.run(
+                [
+                    "bash",
+                    str(ROOT / "scripts" / "local_proof_verify.sh"),
+                    "--verify-shards",
+                    str(expected_file),
+                    str(s0),
+                    str(s1),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr + ok_proc.stdout)
+            self.assertEqual(json.loads(ok_proc.stdout)["status"], "PASS")
+
+            bad_proc = subprocess.run(
+                [
+                    "bash",
+                    str(ROOT / "scripts" / "local_proof_verify.sh"),
+                    "--verify-shards",
+                    str(expected_file),
+                    str(s0),
+                    str(s1_missing),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(bad_proc.returncode, 1)
+            self.assertEqual(json.loads(bad_proc.stdout)["set_cover_deficit"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

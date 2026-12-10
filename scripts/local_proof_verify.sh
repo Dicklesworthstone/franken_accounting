@@ -11,6 +11,7 @@ usage() {
   cat <<'USAGE'
 Usage: bash scripts/local_proof_verify.sh [--repository DIR] [--for-resume|--for-close|--genesis REV] [PROOF_DIR]
        bash scripts/local_proof_verify.sh [--repository DIR] [--for-close] --note COMMIT_OR_REF [PROOF_DIR]
+       bash scripts/local_proof_verify.sh [--repository DIR] --verify-shards EXPECTED_TESTS_FILE [--plan PLAN_JSON] SHARD_DIR...
 
 Options:
   --repository DIR  Require DIR's Git object database to contain the proof's
@@ -24,6 +25,10 @@ Options:
   --genesis REV     Report the observed Genesis criteria in a stable v3 proof
                     for REV's tree in --repository. Exit 0 only when all eleven
                     are satisfied, 1 on failure and 2 on incomplete evidence.
+  --verify-shards F Verify exact set-cover over M sharded format-v3 proof dirs
+                    against expected test list F (fa-r8zg.6). With --repository,
+                    each shard dir is also individually verified first.
+  --plan JSON       Optional Graham LPT shard plan JSON for --verify-shards.
   -h, --help        Show this help.
 
 Verification never reruns check.sh. It proves strict format, checksums,
@@ -43,6 +48,9 @@ for_resume=0
 for_close=0
 for_genesis=0
 genesis_revision=""
+verify_shards_file=""
+verify_shards_plan=""
+shard_dirs=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --repository)
@@ -63,18 +71,51 @@ while [ "$#" -gt 0 ]; do
       genesis_revision="$2"
       shift 2
       ;;
+    --verify-shards)
+      [ "$#" -ge 2 ] || fail "--verify-shards requires an expected-tests file"
+      verify_shards_file="$2"
+      shift 2
+      ;;
+    --plan)
+      [ "$#" -ge 2 ] || fail "--plan requires a shard plan JSON file"
+      verify_shards_plan="$2"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
       ;;
     -*) fail "unknown argument: $1" ;;
     *)
-      [ -z "$proof_arg" ] || fail "only one proof directory or commit may be supplied"
-      proof_arg="$1"
+      if [ -n "$verify_shards_file" ]; then
+        shard_dirs+=("$1")
+      else
+        [ -z "$proof_arg" ] || fail "only one proof directory or commit may be supplied"
+        proof_arg="$1"
+      fi
       shift
       ;;
   esac
 done
+if [ -n "$verify_shards_file" ]; then
+  [ "${#shard_dirs[@]}" -gt 0 ] || fail "--verify-shards requires at least one shard proof directory"
+  [ -f "$verify_shards_file" ] || fail "--verify-shards expected-tests file not found: $verify_shards_file"
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+  if [ -n "$repository" ]; then
+    for sdir in "${shard_dirs[@]}"; do
+      bash "$0" --repository "$repository" "$sdir" >/dev/null \
+        || fail "shard proof failed independent v3 verification: $sdir"
+    done
+  fi
+  plan_args=()
+  if [ -n "$verify_shards_plan" ]; then
+    plan_args=(--plan "$verify_shards_plan")
+  fi
+  exec python3 -B "$script_dir/test_shard_plan.py" verify-cover \
+    --expected-tests "$verify_shards_file" \
+    "${plan_args[@]}" \
+    "${shard_dirs[@]}"
+fi
 [ -n "$proof_arg" ] || [ -n "$note_arg" ] || { usage >&2; exit 2; }
 [ "$((for_resume + for_close + for_genesis))" -le 1 ] || fail "choose one specialized verification mode"
 if [ "$for_genesis" -eq 1 ]; then
