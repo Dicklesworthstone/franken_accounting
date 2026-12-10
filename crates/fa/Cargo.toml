@@ -109,6 +109,22 @@ name = "metamorphic"
 path = "tests/metamorphic.rs"
 
 [[test]]
+name = "multi_book_translation"
+path = "tests/multi_book_translation.rs"
+
+[[test]]
+name = "native_multi_book"
+path = "tests/native_multi_book.rs"
+
+[[test]]
+name = "native_multi_book_intercompany"
+path = "tests/native_multi_book_intercompany.rs"
+
+[[test]]
+name = "native_multi_book_translation"
+path = "tests/native_multi_book_translation.rs"
+
+[[test]]
 name = "query_pipeline"
 path = "tests/query_pipeline.rs"
 

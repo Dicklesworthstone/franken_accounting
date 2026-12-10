@@ -924,7 +924,10 @@ fn cross_period_capital_reversals_keep_historical_rates_and_attribute_current_ct
         .unwrap_err()
         .to_string();
     assert!(
-        mismatch.contains("controlling share of subsidiary capital"),
+        mismatch.contains("FA-REF-194")
+            && mismatch.contains("5600.00 USD")
+            && mismatch.contains("0.00 USD")
+            && mismatch.contains("contributed capital"),
         "{mismatch}"
     );
     fixture

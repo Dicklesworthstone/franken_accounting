@@ -462,21 +462,39 @@ fn observations(
     Ok(rows)
 }
 
+/// Inputs bundled for [`prepare`] to authenticate intercompany selections against
+/// one member book's closing and observation history.
+pub(super) struct PrepareInput<'a> {
+    pub(super) book_id: Id128,
+    pub(super) functional_unit: UnitId,
+    pub(super) period: &'a str,
+    pub(super) through: DateDay,
+    pub(super) source_digest: Oid,
+    pub(super) accounts: &'a [Account],
+    pub(super) required_accounts: &'a BTreeSet<u128>,
+    pub(super) entries: &'a [(VId, Entry, CommitSeq)],
+    pub(super) selections: &'a [NativeIntercompanySelection],
+    pub(super) closings: &'a IncomeClosings,
+}
+
 /// Authenticate selected roots, derive their complete reversal closure and prove
 /// gross role coverage before returning opaque source state.
 pub(super) fn prepare(
-    book_id: Id128,
-    functional_unit: UnitId,
-    period: &str,
-    through: DateDay,
-    source_digest: Oid,
-    accounts: &[Account],
-    required_accounts: &BTreeSet<u128>,
-    entries: &[(VId, Entry, CommitSeq)],
-    selections: &[NativeIntercompanySelection],
-    closings: &IncomeClosings,
+    ctx: &PrepareInput<'_>,
     entry_period: impl FnMut(&Entry) -> Result<String, BookError>,
 ) -> Outcome<PreparedIntercompany> {
+    let PrepareInput {
+        book_id,
+        functional_unit,
+        period,
+        through,
+        source_digest,
+        accounts,
+        required_accounts,
+        entries,
+        selections,
+        closings,
+    } = *ctx;
     if selections.len() > MAX_PAIRS {
         return Ok(Err(refused("too many native intercompany pair selections")));
     }
@@ -519,16 +537,18 @@ pub(super) fn prepare(
     let mut keys = BTreeSet::new();
     let mut roots = BTreeSet::new();
     let mut selected_accounts = BTreeSet::new();
-    let mut prepared = PreparedIntercompany::default();
-    prepared.closing_digest = closings.digest;
-    prepared.current_income_was_closed = rows.iter().any(|row| {
-        row.effective_date <= through
-            && row.period == period
-            && row.native_positive
-            && matches!(row.account_type, 4 | 5)
-            && row.root_class != EntryClass::CLOSING
-            && closings.covering(row).is_some()
-    });
+    let mut prepared = PreparedIntercompany {
+        closing_digest: closings.digest,
+        current_income_was_closed: rows.iter().any(|row| {
+            row.effective_date <= through
+                && row.period == period
+                && row.native_positive
+                && matches!(row.account_type, 4 | 5)
+                && row.root_class != EntryClass::CLOSING
+                && closings.covering(row).is_some()
+        }),
+        ..PreparedIntercompany::default()
+    };
     for selection in selections {
         if !keys.insert(&selection.pair_key) {
             return Ok(Err(refused(format!(

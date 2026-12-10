@@ -143,6 +143,18 @@ name = "migration_proofs"
 path = "tests/migration_proofs.rs"
 
 [[test]]
+name = "multi_book"
+path = "tests/multi_book.rs"
+
+[[test]]
+name = "multi_book_intercompany"
+path = "tests/multi_book_intercompany.rs"
+
+[[test]]
+name = "multi_book_translation"
+path = "tests/multi_book_translation.rs"
+
+[[test]]
 name = "notary"
 path = "tests/notary.rs"
 

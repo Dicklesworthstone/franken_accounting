@@ -377,16 +377,18 @@ fn source_at<V: Vfs + Clone>(
         Err(refusal) => return Ok(Err(refusal)),
     };
     let intercompany = match intercompany::prepare(
-        book.book_id,
-        spec.base_unit,
-        period,
-        end,
-        source_digest,
-        &accounts,
-        &required_accounts,
-        &entries,
-        selections,
-        &closings,
+        &intercompany::PrepareInput {
+            book_id: book.book_id,
+            functional_unit: spec.base_unit,
+            period,
+            through: end,
+            source_digest,
+            accounts: &accounts,
+            required_accounts: &required_accounts,
+            entries: &entries,
+            selections,
+            closings: &closings,
+        },
         |entry| Ok(fa_registers::entry_period(book, entry)?),
     )? {
         Ok(prepared) => prepared,

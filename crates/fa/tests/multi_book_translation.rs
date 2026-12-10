@@ -2236,7 +2236,27 @@ fn closing_attribution_precedes_reporting_adjustments_and_preserves_minority_all
     plan.income_close_state = IncomeCloseState::Closed;
     let baseline =
         run_with_closings(&units, &input, std::slice::from_ref(&plan), &closings).unwrap();
-    let adjustments = group_expense(&input);
+    // Group account 5000 is the service-fee intercompany elimination endpoint in
+    // income_pair_fixture, so a top-side adjustment against 5000 must be refused.
+    let reserved_adjustments = group_expense(&input);
+    let reserved_err = run_with_closings_and_adjustments(
+        &units,
+        &input,
+        std::slice::from_ref(&plan),
+        &closings,
+        &reserved_adjustments,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        reserved_err.contains("participates in intercompany"),
+        "{reserved_err}"
+    );
+    // Use an unreserved group expense account (5100) for the top-side adjustment.
+    input.accounts.push(account(5100, "GroupAdminExpense", 5));
+    let mut adjustments = reserved_adjustments;
+    adjustments.members[0].stock[1].account_id = 5100;
+    adjustments.members[0].income[0].account_id = 5100;
     let adjusted =
         run_with_closings_and_adjustments(&units, &input, &[plan], &closings, &adjustments)
             .unwrap();

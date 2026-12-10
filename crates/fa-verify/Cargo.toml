@@ -112,3 +112,15 @@ path = "tests/witness_index_cli.rs"
 [[test]]
 name = "witness_recorded_cli"
 path = "tests/witness_recorded_cli.rs"
+
+[[test]]
+name = "witness_recorded_rotation"
+path = "tests/witness_recorded_rotation.rs"
+
+[[test]]
+name = "witness_rotation_cli"
+path = "tests/witness_rotation_cli.rs"
+
+[[test]]
+name = "witness_rotation_composition_cli"
+path = "tests/witness_rotation_composition_cli.rs"
