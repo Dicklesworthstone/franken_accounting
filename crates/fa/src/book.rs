@@ -9733,22 +9733,33 @@ impl Book {
     }
 
     /// Incrementally advance a derived bitemporal Z-set projection index via
-    /// `delta_since` (`fa-r8zg.8`, `FA-INV-04`).
+    /// `delta_since` (`fa-r8zg.8`, `FA-INV-04`, Doctrine #8 capability-checked).
     pub fn advance_projection_index(
         &self,
+        capability: &fa_policy::Capability,
         index: &mut fa_registers::BitemporalProjectionIndex,
         target: Option<CommitSeq>,
-    ) -> Result<fa_registers::ProjectionWork, BookError> {
-        with_store!(&self.store, core => core.advance_projection_index(&self.purposes(), index, target))
+    ) -> Outcome<fa_registers::ProjectionWork> {
+        with_store!(&self.store, core => core.advance_projection_index(
+            &self.purposes(),
+            capability,
+            index,
+            target,
+        ))
     }
 
     /// Rebuild a derived bitemporal Z-set projection index deterministically
     /// from the immutable journal through `known_at` (`FA-INV-04`, `fa-r8zg.8`).
     pub fn rebuild_projection_index(
         &self,
+        capability: &fa_policy::Capability,
         known_at: Option<CommitSeq>,
-    ) -> Result<fa_registers::BitemporalProjectionIndex, BookError> {
-        with_store!(&self.store, core => core.rebuild_projection_index(&self.purposes(), known_at))
+    ) -> Outcome<fa_registers::BitemporalProjectionIndex> {
+        with_store!(&self.store, core => core.rebuild_projection_index(
+            &self.purposes(),
+            capability,
+            known_at,
+        ))
     }
 
     /// Query active valid-time relationship edges (`CONTROLS`, `OWNS`,
@@ -9777,13 +9788,15 @@ impl Book {
     /// a fresh journal rebuild, and an unindexed `Snapshot::read` refold.
     pub fn verify_projection_index(
         &self,
+        capability: &fa_policy::Capability,
         index: &fa_registers::BitemporalProjectionIndex,
         known_at: Option<CommitSeq>,
         effective_from: Option<DateDay>,
         effective_through: Option<DateDay>,
-    ) -> Result<fa_registers::ProjectionSlice, BookError> {
+    ) -> Outcome<fa_registers::ProjectionSlice> {
         with_store!(&self.store, core => core.verify_projection_index(
             &self.purposes(),
+            capability,
             index,
             known_at,
             effective_from,

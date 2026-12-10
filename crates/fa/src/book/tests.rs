@@ -13885,14 +13885,32 @@ fn zset_bitemporal_projection_matches_full_snapshot_refold_and_scales_incrementa
     post_batch(&mut book, 0, 40, jan_20);
     let seq_batch1 = book.head().unwrap();
 
+    let read_cap = Capability::embedded(principal, &["read"]).unwrap();
+    let scoped_read_cap = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .for_periods(&["FY2026-P01"])
+        .unwrap();
+
     let mut index = fa_registers::BitemporalProjectionIndex::new(book_id);
-    let work1 = book.advance_projection_index(&mut index, None).unwrap();
+    // Doctrine #8: period-scoped capability must be refused before observing whole-book projection.
+    assert_eq!(
+        book.advance_projection_index(&scoped_read_cap, &mut index, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    let work1 = book
+        .advance_projection_index(&read_cap, &mut index, None)
+        .unwrap()
+        .unwrap();
     assert_eq!(index.watermark(), seq_batch1);
     assert!(work1.delta_commits_ingested >= 40);
 
     // Exact bit-for-bit equivalence: incremental index == rebuild_from_db == full Snapshot::read refold.
     let slice1 = book
-        .verify_projection_index(&index, Some(seq_batch1), None, None)
+        .verify_projection_index(&read_cap, &index, Some(seq_batch1), None, None)
+        .unwrap()
         .unwrap();
     assert!(
         slice1.work.fenwick_blocks_read <= 4,
@@ -13916,7 +13934,10 @@ fn zset_bitemporal_projection_matches_full_snapshot_refold_and_scales_incrementa
     // Batch 2: 20 more entries in February; incremental advance ingests ONLY the 20 new commits!
     post_batch(&mut book, 40, 20, feb_20);
     let seq_batch2 = book.head().unwrap();
-    let work2 = book.advance_projection_index(&mut index, None).unwrap();
+    let work2 = book
+        .advance_projection_index(&read_cap, &mut index, None)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         work2.delta_commits_ingested, 20,
         "incremental delta_since must ingest only the 20 new commits, not full history"
@@ -13926,15 +13947,24 @@ fn zset_bitemporal_projection_matches_full_snapshot_refold_and_scales_incrementa
     // Both historical seq_batch1 and current seq_batch2 match independent full Snapshot refolds,
     // including effective-date range filtering (February only).
     let slice_hist = book
-        .verify_projection_index(&index, Some(seq_batch1), None, None)
+        .verify_projection_index(&read_cap, &index, Some(seq_batch1), None, None)
+        .unwrap()
         .unwrap();
     assert_eq!(slice_hist.digest, slice1.digest);
     let slice_head = book
-        .verify_projection_index(&index, Some(seq_batch2), None, None)
+        .verify_projection_index(&read_cap, &index, Some(seq_batch2), None, None)
+        .unwrap()
         .unwrap();
     assert_ne!(slice_head.digest, slice1.digest);
     let slice_feb_only = book
-        .verify_projection_index(&index, Some(seq_batch2), Some(feb_15), Some(feb_20))
+        .verify_projection_index(
+            &read_cap,
+            &index,
+            Some(seq_batch2),
+            Some(feb_15),
+            Some(feb_20),
+        )
+        .unwrap()
         .unwrap();
     assert_eq!(
         slice_feb_only.zset.weight_of(&fa_registers::ProjectionKey {
@@ -13950,7 +13980,10 @@ fn zset_bitemporal_projection_matches_full_snapshot_refold_and_scales_incrementa
     );
 
     // Deterministic rebuild equals incrementally maintained index byte-for-byte (FA-INV-04).
-    let rebuilt = book.rebuild_projection_index(Some(seq_batch2)).unwrap();
+    let rebuilt = book
+        .rebuild_projection_index(&read_cap, Some(seq_batch2))
+        .unwrap()
+        .unwrap();
     let rebuilt_slice = rebuilt
         .query_at(Id128::TRUNK, seq_batch2, None, None)
         .unwrap();
@@ -13977,7 +14010,7 @@ fn zset_bitemporal_projection_matches_full_snapshot_refold_and_scales_incrementa
         .append_commit_delta(seq_batch2, 1, fake_delta)
         .unwrap();
     assert!(
-        book.verify_projection_index(&poisoned, Some(seq_batch2), None, None)
+        book.verify_projection_index(&read_cap, &poisoned, Some(seq_batch2), None, None)
             .is_err(),
         "poisoned derived Z-set projection must fail verification against full refold"
     );

@@ -8888,15 +8888,52 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    /// Enforce Doctrine #8 (authorization precedes observation) for whole-book
+    /// projection-index reads before touching the commit stream or snapshot.
+    fn admit_whole_book_projection_read(
+        db: &fgdb::Database<V>,
+        book: &fa_journal::BookContext,
+        capability: &fa_policy::Capability,
+        known_at: Option<CommitSeq>,
+    ) -> Result<Result<(), fa_journal::Refusal>, BookError> {
+        if let Err(refusal) =
+            fa_journal::policy::admit_reads(db, book, capability.holder(), capability)?
+        {
+            return Ok(Err(refusal));
+        }
+        if let Err(denial) = fa_policy::reach(
+            capability,
+            &fa_policy::Reach {
+                branch: Some(fa_model::Id128::TRUNK),
+                observes: known_at.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
+                periods: None,
+                through: None,
+                accounts: None,
+            },
+            None,
+        ) {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        Ok(Ok(()))
+    }
+
     /// Incrementally advance a derived bitemporal Z-set projection index via
     /// `delta_since` through `target` (`fa-r8zg.8`, `FA-INV-04`).
     pub fn advance_projection_index(
         &self,
         cx: &PurposeContexts,
+        capability: &fa_policy::Capability,
         index: &mut fa_registers::BitemporalProjectionIndex,
         target: Option<CommitSeq>,
-    ) -> Result<fa_registers::ProjectionWork, BookError> {
-        self.query(cx, |db, book| Ok(index.advance_from_db(db, book, target)?))
+    ) -> Outcome<fa_registers::ProjectionWork> {
+        self.query(cx, |db, book| {
+            if let Err(refusal) =
+                Self::admit_whole_book_projection_read(db, book, capability, target)?
+            {
+                return Ok(Err(refusal));
+            }
+            Ok(Ok(index.advance_from_db(db, book, target)?))
+        })
     }
 
     /// Deterministically rebuild a derived bitemporal Z-set projection index
@@ -8904,12 +8941,18 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     pub fn rebuild_projection_index(
         &self,
         cx: &PurposeContexts,
+        capability: &fa_policy::Capability,
         known_at: Option<CommitSeq>,
-    ) -> Result<fa_registers::BitemporalProjectionIndex, BookError> {
+    ) -> Outcome<fa_registers::BitemporalProjectionIndex> {
         self.query(cx, |db, book| {
-            Ok(fa_registers::BitemporalProjectionIndex::rebuild_from_db(
-                db, book, known_at,
-            )?)
+            if let Err(refusal) =
+                Self::admit_whole_book_projection_read(db, book, capability, known_at)?
+            {
+                return Ok(Err(refusal));
+            }
+            Ok(Ok(
+                fa_registers::BitemporalProjectionIndex::rebuild_from_db(db, book, known_at)?,
+            ))
         })
     }
 
@@ -8940,12 +8983,18 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     pub fn verify_projection_index(
         &self,
         cx: &PurposeContexts,
+        capability: &fa_policy::Capability,
         index: &fa_registers::BitemporalProjectionIndex,
         known_at: Option<CommitSeq>,
         effective_from: Option<DateDay>,
         effective_through: Option<DateDay>,
-    ) -> Result<fa_registers::ProjectionSlice, BookError> {
+    ) -> Outcome<fa_registers::ProjectionSlice> {
         self.query(cx, |db, book| {
+            if let Err(refusal) =
+                Self::admit_whole_book_projection_read(db, book, capability, known_at)?
+            {
+                return Ok(Err(refusal));
+            }
             let seq = fa_registers::resolve_known_at(db, known_at)?;
             let _ = index.verify_against_full_refold(
                 db,
@@ -8957,12 +9006,12 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             )?;
             let snapshot =
                 fa_lantern::Snapshot::read(db, &cx.query(), book, Some(seq), effective_through)?;
-            Ok(fa_lantern::projection::verify_projection_equivalence(
+            Ok(Ok(fa_lantern::projection::verify_projection_equivalence(
                 index,
                 &snapshot,
                 effective_from,
                 effective_through,
-            )?)
+            )?))
         })
     }
 
