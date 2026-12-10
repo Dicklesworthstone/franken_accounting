@@ -1,0 +1,1117 @@
+//! `fa procedure`, `fa trace`, `fa jet`, and `fa benford` (plan §11, Appendix D).
+
+use fa::BookError;
+use fa_model::account_vid;
+use fa_time::DateDay;
+use fgdb_types::{CommitSeq, VId};
+
+use crate::args::Args;
+use crate::document;
+use crate::json::{Json, obj, s};
+use crate::notary;
+
+use super::{
+    Ctx, Fail, Rendering, admit_whole_book_read, emit_rendering, hex, known_at_read_flag,
+    parse_json, parse_vid, reject_future_whole_book_prefix, render_request, unhandled, usage,
+    write_rendering,
+};
+
+/// A procedure's registry or parameter refusal as a usage error naming the
+/// registry; a version mismatch is a parity defect of this build.
+fn lantern_usage(error: fa_lantern::LanternError) -> Fail {
+    use fa_lantern::LanternError as E;
+    match error {
+        E::Unregistered { procedure } => usage(
+            format!("`{procedure}` is not a registered procedure"),
+            "fa procedure list --json names every registered procedure id",
+        ),
+        E::Parameter {
+            procedure,
+            name,
+            message,
+        } => usage(
+            format!("{procedure}: {name}: {message}"),
+            "fa procedure list --json shows each procedure's registered parameters and inputs",
+        ),
+        E::Version {
+            procedure,
+            code,
+            registry,
+        } => Fail::Internal(format!(
+            "{procedure}: this build implements version {code} but procedures.toml registers {registry}"
+        )),
+        other => Fail::Internal(format!("procedure: {other}")),
+    }
+}
+
+fn tie_break_name(t: &fa_registry::procedures::TieBreak) -> &'static str {
+    use fa_registry::procedures::TieBreak as T;
+    match t {
+        T::EntryVid => "entry_vid",
+        T::AccountVid => "account_vid",
+        T::None => "none",
+    }
+}
+
+fn calibration_name(c: &fa_registry::procedures::Calibration) -> &'static str {
+    use fa_registry::procedures::Calibration as C;
+    match c {
+        C::Planted => "planted",
+        C::Corpus => "corpus",
+        C::Uncalibrated => "uncalibrated",
+    }
+}
+
+/// Select the current algorithm or an explicitly retained durable version.
+/// The version is part of the procedure id, not an unbound execution flag.
+pub(crate) fn procedure_selector(selector: &str) -> Result<(&str, Option<u16>), Fail> {
+    let Some((id, text)) = selector.split_once('@') else {
+        fa_lantern::bind(selector).map_err(lantern_usage)?;
+        return Ok((selector, None));
+    };
+    let version = text
+        .parse::<u16>()
+        .ok()
+        .filter(|version| *version > 0 && version.to_string() == text)
+        .ok_or_else(|| {
+            usage(
+                format!("invalid procedure version in `{selector}`"),
+                "fa procedure run jet.round_amounts@1 --json",
+            )
+        })?;
+    fa_lantern::bind_version(id, version).map_err(|error| match error {
+        fa_lantern::LanternError::Version { registry, .. } => usage(
+            format!("`{selector}` is not an available procedure version (current: {registry})"),
+            "use the current id shown by fa procedure list --json, or an explicitly retained version",
+        ),
+        other => lantern_usage(other),
+    })?;
+    Ok((id, Some(version)))
+}
+
+/// Refuse a date that the selected current or retained algorithm ignores.
+pub(crate) fn refuse_untaken_date(
+    selector: &str,
+    effective_through: Option<DateDay>,
+) -> Result<(), Fail> {
+    if effective_through.is_none() {
+        return Ok(());
+    }
+    let (id, version) = procedure_selector(selector)?;
+    let row = match version {
+        Some(version) => fa_lantern::bind_version(id, version),
+        None => fa_lantern::bind(id),
+    }
+    .map_err(lantern_usage)?;
+    match row.effective_through {
+        fa_registry::procedures::EffectiveThrough::NotTaken => Err(usage(
+            format!(
+                "{selector} folds every posting regardless of effective date; it does not take --effective-through"
+            ),
+            "omit --effective-through, or narrow the snapshot with --known-at <seq>; `fa procedure list --json` shows each procedure's effective_through",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Basis points as a percentage with two decimals: 9210 -> "92.10%".
+fn bps_percent(bps: u32) -> String {
+    format!("{}.{:02}%", bps / 100, bps % 100)
+}
+
+/// A corpus-calibrated procedure's measurement (lantern_calibration.toml,
+/// fa-4psc): the seeds and scale it rests on, its counts, and the 95% Wilson
+/// intervals of precision, recall and the clean-corpus flag rate.
+fn procedure_calibration_json(
+    calibration: &fa_registry::lantern_calibration::LanternCalibration,
+    m: &fa_registry::lantern_calibration::CalibrationRow,
+) -> Json {
+    let n = |v: u64| Json::Int(i128::from(v));
+    let bps = |v: u32| Json::Int(i128::from(v));
+    obj(vec![
+        ("seeds", n(calibration.seeds)),
+        ("scale", n(calibration.scale)),
+        ("true_positives", n(m.true_positives)),
+        ("false_positives", n(m.false_positives)),
+        ("false_negatives", n(m.false_negatives)),
+        ("precision_bps", bps(m.precision_bps)),
+        ("precision_lower_bps", bps(m.precision_lower_bps)),
+        ("precision_upper_bps", bps(m.precision_upper_bps)),
+        ("recall_bps", bps(m.recall_bps)),
+        ("recall_lower_bps", bps(m.recall_lower_bps)),
+        ("recall_upper_bps", bps(m.recall_upper_bps)),
+        ("clean_entries", n(m.clean_entries)),
+        ("clean_flagged", n(m.clean_flagged)),
+        ("clean_rate_bps", bps(m.clean_rate_bps)),
+        ("clean_rate_upper_bps", bps(m.clean_rate_upper_bps)),
+    ])
+}
+
+fn procedure_row_json(
+    row: &fa_registry::procedures::Procedure,
+    calibration: &fa_registry::lantern_calibration::LanternCalibration,
+) -> Json {
+    let measured = calibration
+        .row(&row.id)
+        .map_or(Json::Null, |m| procedure_calibration_json(calibration, m));
+    obj(vec![
+        ("id", s(&row.id)),
+        ("version", Json::Int(i128::from(row.version))),
+        ("claim", s(row.claim.name())),
+        ("evidence", s(&row.evidence)),
+        ("tie_break", s(tie_break_name(&row.tie_break))),
+        ("complexity", s(&row.complexity)),
+        ("calibration", s(calibration_name(&row.calibration))),
+        ("measured", measured),
+        ("summary", s(&row.summary)),
+        ("effective_through", s(row.effective_through.name())),
+        (
+            "inputs",
+            Json::Arr(
+                row.inputs
+                    .iter()
+                    .map(|i| {
+                        obj(vec![
+                            ("name", s(&i.name)),
+                            ("kind", s(&i.kind)),
+                            ("meaning", s(&i.meaning)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "parameters",
+            Json::Arr(
+                row.parameters
+                    .iter()
+                    .map(|p| {
+                        obj(vec![
+                            ("name", s(&p.name)),
+                            ("default", Json::Int(p.default)),
+                            ("meaning", s(&p.meaning)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
+/// A typed citation as one object: `kind` plus the handle fields, every
+/// field present and null when it does not apply.
+fn cite_json(c: &fa_lantern::Cite) -> Json {
+    use fa_lantern::Cite as C;
+    let vid = |v: &VId| s(format!("{:032x}", v.0));
+    let mut fields: Vec<(&str, Json)> = vec![
+        ("entry", Json::Null),
+        ("ordinal", Json::Null),
+        ("account", Json::Null),
+        ("period", Json::Null),
+        ("document", Json::Null),
+        ("principal", Json::Null),
+        ("approval", Json::Null),
+        ("attestation", Json::Null),
+    ];
+    let (kind, set): (&str, Vec<(&str, Json)>) = match c {
+        C::Entry(v) => ("entry", vec![("entry", vid(v))]),
+        C::Leg { entry, ordinal } => (
+            "leg",
+            vec![
+                ("entry", vid(entry)),
+                ("ordinal", Json::Int(i128::from(*ordinal))),
+            ],
+        ),
+        C::Account(v) => ("account", vec![("account", vid(v))]),
+        C::Period(code) => ("period", vec![("period", s(code.as_str()))]),
+        C::Document(oid) => ("document", vec![("document", s(hex(&oid.0)))]),
+        C::Principal(v) => ("principal", vec![("principal", vid(v))]),
+        C::Approval(v) => ("approval", vec![("approval", vid(v))]),
+        C::Attestation(v) => ("attestation", vec![("attestation", vid(v))]),
+    };
+    for (key, value) in set {
+        if let Some(slot) = fields.iter_mut().find(|(name, _)| *name == key) {
+            slot.1 = value;
+        }
+    }
+    fields.push(("kind", s(kind)));
+    obj(fields)
+}
+
+pub(crate) fn finding_json(f: &fa_lantern::Finding) -> Json {
+    obj(vec![
+        ("severity", s(f.severity.name())),
+        (
+            "statistic",
+            obj(vec![
+                ("name", s(&f.statistic.name)),
+                ("value", Json::Int(f.statistic.value)),
+                ("scale", Json::Int(i128::from(f.statistic.scale))),
+                ("population", Json::Int(i128::from(f.statistic.population))),
+            ]),
+        ),
+        ("cites", Json::Arr(f.cites.iter().map(cite_json).collect())),
+        ("narrative", s(&f.narrative)),
+    ])
+}
+
+pub(crate) fn finding_text(procedure: &str, finding: &fa_lantern::Finding) -> String {
+    let statistic = &finding.statistic;
+    let value = fa_formats::format_exact_decimal(statistic.value, statistic.scale);
+    format!(
+        "{} {procedure} {}={value} {}",
+        finding.severity.name(),
+        statistic.name,
+        finding.narrative,
+    )
+}
+
+/// `fa trace <law> ...` (plan §15.3 Forensics, §11.5 tracing laws): `fa
+/// procedure run trace.<law> ...` under the plan's spelling. The law is a
+/// registered tracing procedure's suffix (`libr`, `pro-rata`,
+/// `network-fifo`, `restitution-order`, ...); every flag is procedure run's.
+pub(super) fn trace_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    const FIX: &str = "fa trace libr --account 1000 --source <entry vid> --effective-through 2026-03-31 [--render md | --render svg --out <new-file>] --json";
+    let render_req = render_request(args, FIX)?;
+    if let Some(req) = render_req.as_ref() {
+        if req.fmd_bin.is_some()
+            || !matches!(
+                req.format,
+                fa::StatementRenderFormat::Markdown | fa::StatementRenderFormat::Svg
+            )
+        {
+            return Err(usage(
+                "`fa trace --render` renders Markdown (`md`) or SVG (`svg`) flow-of-funds exhibits without --fmd-bin",
+                FIX,
+            ));
+        }
+        if let Some(out_str) = req.out
+            && ctx.files.resolve(out_str).exists()
+        {
+            return Err(usage(
+                format!("cannot create rendering file {out_str}: file already exists"),
+                "choose a new --out path; an existing file is never overwritten",
+            ));
+        }
+    }
+    let [_, law] = args.positional.as_slice() else {
+        return Err(usage("fa trace takes one tracing law", FIX));
+    };
+    let id = format!("trace.{}", law.replace('-', "_"));
+    let laws: Vec<String> = fa_lantern::catalog::registered()
+        .map_err(lantern_usage)?
+        .into_iter()
+        .filter_map(|row| row.id.strip_prefix("trace.").map(|l| l.replace('_', "-")))
+        .collect();
+    if !laws
+        .iter()
+        .any(|l| l.replace('-', "_") == id["trace.".len()..])
+    {
+        return Err(usage(
+            format!("`{law}` is not a registered tracing law"),
+            format!(
+                "fa trace <{}> ... (fa procedure list --json)",
+                laws.join("|")
+            ),
+        ));
+    }
+    let mut run = args.clone();
+    run.flags.remove("--render");
+    run.flags.remove("--out");
+    run.flags.remove("--fmd-bin");
+    run.positional = vec!["procedure".into(), "run".into(), id];
+    let rendering = render_req
+        .as_ref()
+        .map(|request| {
+            let account_code = args
+                .flag("--account")
+                .ok_or_else(|| usage("`fa trace` requires --account <code>", FIX))?;
+            let source_raw = args
+                .flag("--source")
+                .ok_or_else(|| usage("`fa trace` requires --source <entry vid>", FIX))?;
+            let source_vid = parse_vid(
+                source_raw.strip_prefix("E:").unwrap_or(source_raw),
+                "--source",
+            )?;
+            let effective_through = args
+                .flag("--effective-through")
+                .map(DateDay::parse)
+                .transpose()
+                .map_err(|e| usage(format!("--effective-through: {e:?}"), FIX))?;
+            let who = ctx.principal(args);
+            let read_cap = ctx.capability(args, &["read"])?;
+            let mut resolved_known_at = None;
+            let book = ctx.books.open_admitted_unstamped(args, |book| {
+                let scope = book.read_scope(who, &read_cap)??;
+                let (known_at, requested_utc_ns) =
+                    known_at_read_flag(args, book, &ctx.out, &read_cap)?;
+                if requested_utc_ns.is_some() {
+                    return Err(usage(
+                        "procedures run at a recorded sequence, not at an instant",
+                        "--known-at HEAD or --known-at <commit sequence>",
+                    ));
+                }
+                scope.admit_whole_book(known_at)??;
+                reject_future_whole_book_prefix(book, known_at)?;
+                resolved_known_at = Some(known_at);
+                Ok(())
+            })?;
+            let known_at = resolved_known_at.flatten();
+            let account = account_vid(book.context().book_id, account_code);
+            let exhibit: fa::FlowOfFundsExhibit =
+                book.flow_of_funds_exhibit(account, source_vid, known_at, effective_through)?;
+            let (bytes, tick) = match request.format {
+                fa::StatementRenderFormat::Markdown => (exhibit.markdown.as_bytes().to_vec(), None),
+                fa::StatementRenderFormat::Svg => {
+                    let tick = book.corroborated_tick_at(CommitSeq(exhibit.known_at))?;
+                    (exhibit.svg.as_bytes().to_vec(), tick)
+                }
+                _ => unreachable!(),
+            };
+            Ok::<_, Fail>(Rendering {
+                bytes,
+                tick,
+                pdfa_valid: false,
+                ir_digest: exhibit.digest.0,
+                markdown: exhibit.markdown,
+                already_written: false,
+            })
+        })
+        .transpose()?;
+    procedure_cmd(ctx, &run)?;
+    if let (Some(request), Some(rendering)) = (render_req.as_ref(), rendering) {
+        write_rendering(&ctx.files, request, &rendering)?;
+        emit_rendering(&ctx.out, request, rendering);
+    }
+    Ok(())
+}
+
+/// `fa jet [--known-at HEAD|<seq>] [--effective-through YYYY-MM-DD]
+/// [--budget <units>]` (plan §15.3 Forensics, §11.2 journal-entry tests):
+/// every registered `jet.*` procedure at its registered defaults, at one
+/// coordinate.
+pub(super) fn jet_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    procedure_family(
+        ctx,
+        args,
+        "jet",
+        "fa jet [--known-at HEAD|<seq>] [--effective-through YYYY-MM-DD] --json",
+    )
+}
+
+/// `fa benford [--scope <account type>] [--known-at HEAD|<seq>]
+/// [--budget <units>]` (plan §15.3 Forensics, §11.3 digit tests, §15.6): the
+/// registered first-digit, second-digit and first-two-digits tests at their
+/// registered defaults, over every posting, or with `--scope` over the legs
+/// of one registered account type (their `account_type` parameter).
+pub(super) fn benford_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    const FIX: &str = "fa benford [--scope assets|liabilities|equity|revenue|expenses] [--known-at HEAD|<seq>] --json";
+    let Some(scope) = args.flag("--scope") else {
+        return procedure_family(ctx, args, "benford", FIX);
+    };
+    if args.flag_all("--scope").len() > 1 || args.flag("--param").is_some() {
+        return Err(usage(
+            "fa benford takes one --scope, and the scope is its only parameter",
+            FIX,
+        ));
+    }
+    // Plan §15.6 `fa benford --scope expenses`: every digit test over the
+    // legs of one registered account type (the procedures' `account_type`).
+    let tag = fa_model::AccountType::ALL
+        .iter()
+        .find(|(_, name, ..)| {
+            let name = name.to_ascii_lowercase();
+            let plural = match name.strip_suffix('y') {
+                Some(stem) if name != "equity" => format!("{stem}ies"),
+                _ => format!("{name}s"),
+            };
+            scope == name || scope == plural
+        })
+        .map(|(tag, ..)| *tag)
+        .ok_or_else(|| {
+            usage(
+                format!("--scope {scope} names no registered account type"),
+                FIX,
+            )
+        })?;
+    let mut scoped = args.clone();
+    scoped.flags.remove("--scope");
+    scoped
+        .flags
+        .insert("--param".into(), vec![format!("account_type={tag}")]);
+    procedure_family(ctx, &scoped, "benford", FIX)
+}
+
+/// Run every registered procedure of `family` in registry order, each
+/// reported as `fa procedure run` reports it, then a `procedure_family`
+/// summary. A procedure this book cannot run (an account role no account
+/// holds, or a declared input) is listed as refused with its fix, and the
+/// rest still run; any other failure stops the run. A date reaches only the
+/// procedures that take one. A pure read: `fa finding record <id>` retains
+/// one run.
+fn procedure_family(ctx: &mut Ctx<'_>, args: &Args, family: &str, fix: &str) -> Result<(), Fail> {
+    if args.positional.len() != 1 {
+        return Err(usage(
+            format!("fa {family} takes no positional argument"),
+            fix,
+        ));
+    }
+    let procedures = fa_registry::procedures::Procedures::embedded()
+        .map_err(|e| usage(e.to_string(), "fa procedure list --json"))?;
+    let prefix = format!("{family}.");
+    let members: Vec<_> = procedures
+        .rows
+        .iter()
+        .filter(|row| row.id.starts_with(&prefix))
+        .collect();
+    let mut ran = Vec::new();
+    let mut refused = Vec::new();
+    for row in members {
+        let mut run = args.clone();
+        run.positional = vec!["procedure".into(), "run".into(), row.id.clone()];
+        if matches!(
+            row.effective_through,
+            fa_registry::procedures::EffectiveThrough::NotTaken
+        ) {
+            run.flags.remove("--effective-through");
+        }
+        match procedure_cmd(ctx, &run) {
+            Ok(()) => ran.push(s(&row.id)),
+            Err(Fail::Book(BookError::Lantern(
+                error @ (fa_lantern::LanternError::RoleUnassigned { .. }
+                | fa_lantern::LanternError::Parameter { .. }),
+            ))) => refused.push(obj(vec![
+                ("procedure", s(&row.id)),
+                ("message", s(error.to_string())),
+                ("fix", error.fix_hint().map_or(Json::Null, s)),
+            ])),
+            Err(other) => return Err(other),
+        }
+    }
+    let human = format!(
+        "fa {family}: {} procedure(s) ran, {} refused",
+        ran.len(),
+        refused.len()
+    );
+    ctx.out.event(
+        "procedure_family",
+        vec![
+            ("family", s(family)),
+            ("ran", Json::Arr(ran)),
+            ("refused", Json::Arr(refused)),
+        ],
+        &human,
+    );
+    Ok(())
+}
+
+/// `fa procedure list`, `fa procedure run <id>`, and `fa procedure calibrate`:
+/// Lantern's registered procedures over the book's trunk, a pure read
+/// (plan §11; FA-INV-04: a finding is derived, never authoritative).
+pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    let out = &ctx.out;
+    let sub = args.positional.get(1).map(String::as_str);
+    let example = "fa procedure run jet.round_amounts --book <dir> --json";
+    let certify = args.switch("--certify") || args.flag("--certificate-out").is_some();
+    if certify && sub != Some("run") {
+        return Err(usage(
+            "procedure certificates require a run",
+            "fa procedure run jet.round_amounts --certify --json",
+        ));
+    }
+    if args.flag_all("--certificate-out").len() > 1
+        || args
+            .flag("--certificate-out")
+            .is_some_and(|path| path.is_empty() || path == "-")
+    {
+        return Err(usage(
+            "--certificate-out requires exactly one new file path",
+            "fa procedure run jet.round_amounts --certificate-out run.cert --json",
+        ));
+    }
+    match sub {
+        Some("list") => {
+            if let Some(extra) = args.positional.get(2) {
+                return Err(usage(
+                    format!("unexpected argument `{extra}`"),
+                    "fa procedure list --json",
+                ));
+            }
+            let rows = fa_lantern::catalog::registered().map_err(lantern_usage)?;
+            let calibration = fa_lantern::catalog::calibration().map_err(lantern_usage)?;
+            // Human mode lists one procedure per line; robot mode carries the
+            // same rows in the event alone (stdout is one JSON object a line).
+            for row in rows.iter().filter(|_| !out.json) {
+                let measured = calibration.row(&row.id).map_or(String::new(), |m| {
+                    format!(
+                        " [on fa-gen synthetic corpora, {} seeds: recall {} ({}-{}), precision {} ({}-{}), 95% Wilson; not a field estimate]",
+                        calibration.seeds,
+                        bps_percent(m.recall_bps),
+                        bps_percent(m.recall_lower_bps),
+                        bps_percent(m.recall_upper_bps),
+                        bps_percent(m.precision_bps),
+                        bps_percent(m.precision_lower_bps),
+                        bps_percent(m.precision_upper_bps),
+                    )
+                });
+                out.line(format!(
+                    "{} v{} {} {}{measured}",
+                    row.id,
+                    row.version,
+                    row.claim.name(),
+                    row.summary
+                ));
+            }
+            out.event(
+                "procedure_list",
+                vec![
+                    (
+                        "procedures",
+                        Json::Arr(
+                            rows.iter()
+                                .map(|row| procedure_row_json(row, &calibration))
+                                .collect(),
+                        ),
+                    ),
+                    ("count", Json::Int(rows.len() as i128)),
+                ],
+                &format!("{} registered procedure(s)", rows.len()),
+            );
+            Ok(())
+        }
+        Some("run") => {
+            let selector = args
+                .positional
+                .get(2)
+                .ok_or_else(|| usage("procedure run needs a procedure id", example))?;
+            let (id, version) = procedure_selector(selector)?;
+            if let Some(extra) = args.positional.get(3) {
+                return Err(usage(format!("unexpected argument `{extra}`"), example));
+            }
+            for flag in ["--effective-through", "--account", "--source", "--budget"] {
+                if args.flag_all(flag).len() > 1 {
+                    return Err(usage(
+                        format!("procedure run takes only one {flag}"),
+                        example,
+                    ));
+                }
+            }
+            let mut params = fa_lantern::Params::defaults(id).map_err(lantern_usage)?;
+            for assignment in args.flag_all("--param") {
+                let Some((name, value)) = assignment.split_once('=') else {
+                    return Err(usage(
+                        format!("--param `{assignment}` is not name=value"),
+                        "--param round_power=2",
+                    ));
+                };
+                let value: i128 = value.trim().parse().map_err(|_| {
+                    usage(
+                        format!("--param {name}: `{value}` is not an integer"),
+                        "--param name=<integer, in the parameter's registered unit>",
+                    )
+                })?;
+                params = params.set(name.trim(), value).map_err(lantern_usage)?;
+            }
+            let effective_through = match args.flag("--effective-through") {
+                None => None,
+                Some(d) => Some(DateDay::parse(d).map_err(|e| {
+                    usage(
+                        format!("--effective-through `{d}`: {e:?}"),
+                        "--effective-through YYYY-MM-DD",
+                    )
+                })?),
+            };
+            refuse_untaken_date(selector, effective_through)?;
+            // The run's work budget (fa-1tvm): the procedure stops at the
+            // first charge past it, and the run is refused with exit 3 and
+            // no finding.
+            let budget = args
+                .flag("--budget")
+                .map(|text| {
+                    text.parse::<u64>().ok().filter(|b| *b > 0).ok_or_else(|| {
+                        usage(
+                            format!("--budget `{text}` is not a positive count of work units"),
+                            "--budget 1000000 (work units: entries, legs and comparisons)",
+                        )
+                    })
+                })
+                .transpose()?;
+            let who = ctx.principal(args);
+            let bank = matches!(id, "recon.bank_statement_drift" | "graph.kiting");
+            // Declaration reconciliation validates retained pair and reversal
+            // history even for an uncertified historical read. Use the same
+            // admitted history preparation as its certified counterpart.
+            let protected_cap = if certify || bank || id == "recon.intercompany" {
+                let cap = ctx.capability(
+                    args,
+                    if certify {
+                        &["read", "produce"]
+                    } else {
+                        &["read"]
+                    },
+                )?;
+                let mut ops = vec![fa_policy::Op::Read];
+                if certify {
+                    ops.push(fa_policy::Op::Produce);
+                }
+                if bank {
+                    ops.push(fa_policy::Op::Reconcile);
+                }
+                if id == "graph.kiting" {
+                    ops.push(fa_policy::Op::Privileged);
+                }
+                for op in ops {
+                    fa_policy::require(&cap, op, "reading or certifying a procedure")
+                        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+                }
+                if certify {
+                    fa_policy::admit_direct_write(&cap)
+                        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+                }
+                fa_policy::reach(&cap, &fa_policy::Reach::whole_book(true), None)
+                    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+                Some(cap)
+            } else {
+                None
+            };
+            let read_cap = match &protected_cap {
+                Some(cap) => cap.clone(),
+                None => ctx.capability(args, &["read"])?,
+            };
+            let mut resolved_known_at = None;
+            let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+                let scope = book.read_scope(who, &read_cap)??;
+                let (at, requested_utc_ns) = known_at_read_flag(args, book, out, &read_cap)?;
+                if requested_utc_ns.is_some() {
+                    return Err(usage(
+                        "procedures run at a recorded sequence, not at an instant",
+                        "--known-at HEAD or --known-at <commit sequence>",
+                    ));
+                }
+                let _ = scope.admit_whole_book(at)??;
+                if let Some(seq) = at {
+                    let head = book.head()?;
+                    if seq > head {
+                        return Err(Fail::Refusal(fa_journal::Refusal::new(
+                            fa_journal::refusal::code::STRUCTURE,
+                            fa_journal::exit::USAGE,
+                            format!(
+                                "report prefix {} exceeds the current head {}",
+                                seq.0, head.0
+                            ),
+                            "plan §7.1 / §13.6 (reports select one retained prefix)",
+                            format!("select a recorded sequence at or before {}", head.0),
+                        )));
+                    }
+                }
+                resolved_known_at = Some(at);
+                Ok(())
+            })?;
+            let known_at = resolved_known_at.flatten();
+            if let Some(seq) = known_at {
+                out.at_prefix(&book, seq);
+            } else {
+                out.at_book(&book)?;
+            }
+            let inputs = fa_lantern::catalog::Inputs {
+                account: args
+                    .flag("--account")
+                    .map(|code| account_vid(book.context().book_id, code)),
+                source: args
+                    .flag("--source")
+                    .map(|text| parse_vid(text.strip_prefix("E:").unwrap_or(text), "--source"))
+                    .transpose()?,
+            };
+            let (run, artifact) = if let Some(cap) = &protected_cap {
+                let request = fa::ProcedureRequest {
+                    procedure: id.to_string(),
+                    version,
+                    parameters: params,
+                    inputs,
+                    known_at,
+                    effective_through,
+                    budget,
+                };
+                if certify {
+                    let certified = book.certify_procedure_with_history(who, cap, &request)??;
+                    let artifact = fa::ReportArtifact::try_from(&certified.certificate)?;
+                    (certified.report, Some(artifact))
+                } else {
+                    (book.run_procedure_with_history(who, cap, &request)??, None)
+                }
+            } else {
+                let built = match version {
+                    Some(version) => {
+                        fa_lantern::catalog::build_version(id, version, params, inputs)
+                    }
+                    None => fa_lantern::catalog::build(id, params, inputs),
+                }
+                .map_err(lantern_usage)?;
+                (
+                    book.run_procedure(built.as_ref(), known_at, effective_through, budget)?,
+                    None,
+                )
+            };
+            let retained = artifact
+                .as_ref()
+                .zip(protected_cap.as_ref())
+                .map(|(artifact, cap)| {
+                    notary::retain_report_artifact(&mut book, &ctx.files, args, artifact, cap)
+                })
+                .transpose()?;
+            let digest = artifact.as_ref().map(|artifact| hex(artifact.digest()));
+            out.known_at(run.coordinate.known_at);
+            out.effective(
+                run.coordinate
+                    .effective_through
+                    .map_or_else(|| "all".into(), |day| format!("through:{}", day.render())),
+            );
+            // Human mode prints one finding per line; robot mode carries
+            // them in the event alone (stdout is one JSON object a line).
+            for f in run.findings.iter().filter(|_| !out.json) {
+                out.line(finding_text(&run.procedure, f));
+            }
+            let human = format!(
+                "{}: {} finding(s) over {} entries",
+                run.procedure,
+                run.findings.len(),
+                run.population
+            );
+            out.event_with_certificate(
+                "procedure_run",
+                vec![
+                    ("procedure", s(&run.procedure)),
+                    ("version", Json::Int(i128::from(run.version))),
+                    ("claim", s(run.claim.name())),
+                    ("evidence", s(&run.evidence)),
+                    ("known_at", Json::Int(i128::from(run.coordinate.known_at.0))),
+                    (
+                        "effective_through",
+                        run.coordinate
+                            .effective_through
+                            .map_or(Json::Null, |d| s(d.render())),
+                    ),
+                    (
+                        "parameters",
+                        Json::Arr(
+                            run.parameters
+                                .iter()
+                                .map(|(k, v)| {
+                                    obj(vec![("name", s(k.as_str())), ("value", Json::Int(*v))])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "inputs",
+                        Json::Arr(
+                            run.inputs
+                                .iter()
+                                .map(|(k, v)| {
+                                    obj(vec![("name", s(k.as_str())), ("value", s(v.as_str()))])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("parameters_digest", s(hex(&run.parameters_digest))),
+                    ("inputs_digest", s(hex(&run.inputs_digest))),
+                    ("population", Json::Int(i128::from(run.population))),
+                    (
+                        "work",
+                        obj(vec![
+                            ("entries", Json::Int(i128::from(run.work.entries))),
+                            ("legs", Json::Int(i128::from(run.work.legs))),
+                            ("comparisons", Json::Int(i128::from(run.work.comparisons))),
+                        ]),
+                    ),
+                    (
+                        "findings",
+                        Json::Arr(run.findings.iter().map(finding_json).collect()),
+                    ),
+                    ("finding_count", Json::Int(run.findings.len() as i128)),
+                    ("findings_digest", s(hex(&run.findings_digest))),
+                ],
+                &human,
+                digest.as_deref(),
+            );
+            if let (Some(artifact), Some((bytes, retained))) = (artifact.as_ref(), retained) {
+                notary::emit_report_artifact(
+                    out,
+                    args,
+                    artifact,
+                    "fa:procedure-output:v1",
+                    &bytes,
+                    &retained,
+                );
+            }
+            Ok(())
+        }
+        Some("calibrate") => {
+            const CAL_EXAMPLE: &str = "fa procedure calibrate <procedure_id> --parameter <name> --file <calibration.json|-> [--alpha-bps 500] [--delta-bps 500] [--policy-epoch <64-hex>] --book <dir> --json";
+            let selector = args
+                .positional
+                .get(2)
+                .ok_or_else(|| usage("procedure calibrate needs a procedure id", CAL_EXAMPLE))?;
+            let (id, _version) = procedure_selector(selector)?;
+            if let Some(extra) = args.positional.get(3) {
+                return Err(usage(format!("unexpected argument `{extra}`"), CAL_EXAMPLE));
+            }
+            let param_name = args.require("--parameter", "<parameter_name>")?;
+            let file_path = args.require("--file", "<calibration.json|->")?;
+            let alpha_bps: u32 = match args.flag("--alpha-bps") {
+                Some(raw) => raw.parse::<u32>().map_err(|_| {
+                    usage(
+                        format!("--alpha-bps `{raw}` is not an integer in 1..=9999"),
+                        CAL_EXAMPLE,
+                    )
+                })?,
+                None => 500,
+            };
+            let delta_bps: u32 = match args.flag("--delta-bps") {
+                Some(raw) => raw.parse::<u32>().map_err(|_| {
+                    usage(
+                        format!("--delta-bps `{raw}` is not an integer in 1..=9999"),
+                        CAL_EXAMPLE,
+                    )
+                })?,
+                None => 500,
+            };
+            let requested_epoch = match args.flag("--policy-epoch") {
+                Some(raw) => Some(document::hex32(raw, "--policy-epoch")?),
+                None => None,
+            };
+            let capability = ctx.capability(args, &["read"])?;
+            let files = &ctx.files;
+            let mut parsed_doc = None;
+            let book = ctx.books.open_admitted(args, |book| {
+                admit_whole_book_read(book, &capability, &[], "calibrating a procedure threshold")?;
+                parsed_doc = Some(parse_json(file_path, &files.read_text(file_path)?)?);
+                Ok(())
+            })?;
+            let json_doc = parsed_doc.ok_or_else(|| {
+                Fail::Internal("calibration input JSON missing after admission".into())
+            })?;
+            let Json::Obj(fields) = &json_doc else {
+                return Err(usage(
+                    format!(
+                        "{file_path} must be a JSON object with `clean_scores` and `labeled_items`"
+                    ),
+                    CAL_EXAMPLE,
+                ));
+            };
+            for (k, _) in fields {
+                if !matches!(
+                    k.as_str(),
+                    "clean_scores" | "labeled_items" | "candidate_thresholds"
+                ) {
+                    return Err(usage(
+                        format!("unknown field `{k}` in calibration input"),
+                        "allowed fields: clean_scores, labeled_items, candidate_thresholds",
+                    ));
+                }
+            }
+            let clean_arr = fields
+                .iter()
+                .find(|(k, _)| k == "clean_scores")
+                .and_then(|(_, v)| match v {
+                    Json::Arr(items) => Some(items),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    usage(
+                        "`clean_scores` must be a non-empty array of integers",
+                        CAL_EXAMPLE,
+                    )
+                })?;
+            let mut clean_scores = Vec::with_capacity(clean_arr.len());
+            for item in clean_arr {
+                let Json::Int(v) = item else {
+                    return Err(usage(
+                        "`clean_scores` elements must be exact integers",
+                        CAL_EXAMPLE,
+                    ));
+                };
+                clean_scores.push(*v);
+            }
+            let labeled_arr = fields
+                .iter()
+                .find(|(k, _)| k == "labeled_items")
+                .and_then(|(_, v)| match v {
+                    Json::Arr(items) => Some(items),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    usage(
+                        "`labeled_items` must be an array of `{\"score\": <int>, \"anomaly\": <bool>}` objects",
+                        CAL_EXAMPLE,
+                    )
+                })?;
+            let mut labeled_items = Vec::with_capacity(labeled_arr.len());
+            for item in labeled_arr {
+                let Json::Obj(item_fields) = item else {
+                    return Err(usage(
+                        "each `labeled_items` entry must be `{\"score\": <int>, \"anomaly\": <bool>}`",
+                        CAL_EXAMPLE,
+                    ));
+                };
+                let score = item_fields
+                    .iter()
+                    .find(|(k, _)| k == "score")
+                    .and_then(|(_, v)| match v {
+                        Json::Int(n) => Some(*n),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        usage(
+                            "each `labeled_items` entry needs an integer `score`",
+                            CAL_EXAMPLE,
+                        )
+                    })?;
+                let anomaly = item_fields
+                    .iter()
+                    .find(|(k, _)| k == "anomaly")
+                    .and_then(|(_, v)| match v {
+                        Json::Bool(b) => Some(*b),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        usage(
+                            "each `labeled_items` entry needs a boolean `anomaly`",
+                            CAL_EXAMPLE,
+                        )
+                    })?;
+                labeled_items.push((score, anomaly));
+            }
+            let mut candidate_thresholds = Vec::new();
+            if let Some((_, val)) = fields.iter().find(|(k, _)| k == "candidate_thresholds") {
+                let Json::Arr(items) = val else {
+                    return Err(usage(
+                        "`candidate_thresholds` must be an array of integers",
+                        CAL_EXAMPLE,
+                    ));
+                };
+                for item in items {
+                    let Json::Int(n) = item else {
+                        return Err(usage(
+                            "`candidate_thresholds` elements must be exact integers",
+                            CAL_EXAMPLE,
+                        ));
+                    };
+                    candidate_thresholds.push(*n);
+                }
+            }
+            let card = book.calibrate_procedure_threshold(
+                id,
+                param_name,
+                &clean_scores,
+                &labeled_items,
+                &candidate_thresholds,
+                alpha_bps,
+                delta_bps,
+                requested_epoch,
+            )?;
+            out.at_book(&book)?;
+            let wilson_json = |w: &fa_lantern::WilsonIntervalBps| {
+                obj(vec![
+                    ("successes", Json::Int(i128::from(w.successes))),
+                    ("trials", Json::Int(i128::from(w.trials))),
+                    ("point_bps", Json::Int(i128::from(w.point_estimate_bps))),
+                    ("lower_bps", Json::Int(i128::from(w.lower_bps))),
+                    ("upper_bps", Json::Int(i128::from(w.upper_bps))),
+                ])
+            };
+            let metrics_json = |m: &fa_lantern::LabeledDetectorMetrics| {
+                obj(vec![
+                    ("true_positives", Json::Int(i128::from(m.true_positives))),
+                    ("false_positives", Json::Int(i128::from(m.false_positives))),
+                    ("true_negatives", Json::Int(i128::from(m.true_negatives))),
+                    ("false_negatives", Json::Int(i128::from(m.false_negatives))),
+                    ("precision", wilson_json(&m.precision)),
+                    ("recall", wilson_json(&m.recall)),
+                    ("clean_fpr", wilson_json(&m.clean_fpr)),
+                ])
+            };
+            let candidates_json: Vec<Json> = card
+                .candidates
+                .iter()
+                .map(|c| {
+                    obj(vec![
+                        ("threshold", Json::Int(c.threshold)),
+                        (
+                            "satisfies_conformal_bound",
+                            Json::Bool(c.satisfies_conformal_bound),
+                        ),
+                        ("metrics", metrics_json(&c.metrics)),
+                    ])
+                })
+                .collect();
+            let card_digest_hex = hex(&card.decision_card_digest);
+            out.event(
+                "procedure_calibrated",
+                vec![
+                    ("procedure", s(&card.procedure_id)),
+                    ("parameter", s(&card.parameter_name)),
+                    ("claim_class", s(card.claim_class.name())),
+                    (
+                        "pinned_fallback_threshold",
+                        Json::Int(card.pinned_fallback_threshold),
+                    ),
+                    ("selected_threshold", Json::Int(card.selected_threshold)),
+                    ("used_fallback", Json::Bool(card.decision_card.used_fallback())),
+                    ("decision_card_digest", s(&card_digest_hex)),
+                    (
+                        "conformal_bound",
+                        obj(vec![
+                            (
+                                "calibration_n",
+                                Json::Int(card.conformal_bound.calibration_n as i128),
+                            ),
+                            (
+                                "target_alpha_bps",
+                                Json::Int(i128::from(card.conformal_bound.target_alpha_bps)),
+                            ),
+                            (
+                                "delta_bps",
+                                Json::Int(i128::from(card.conformal_bound.delta_bps)),
+                            ),
+                            (
+                                "quantile_rank_1based",
+                                Json::Int(card.conformal_bound.quantile_rank_1based as i128),
+                            ),
+                            (
+                                "calibrated_threshold",
+                                Json::Int(card.conformal_bound.calibrated_threshold),
+                            ),
+                            (
+                                "marginal_fpr_bound_bps",
+                                Json::Int(i128::from(
+                                    card.conformal_bound.marginal_fpr_bound_bps,
+                                )),
+                            ),
+                            (
+                                "empirical_clean_fpr_bps",
+                                Json::Int(i128::from(
+                                    card.conformal_bound.empirical_clean_fpr_bps,
+                                )),
+                            ),
+                        ]),
+                    ),
+                    ("selected_metrics", metrics_json(&card.selected_metrics)),
+                    ("candidates", Json::Arr(candidates_json)),
+                ],
+                &format!(
+                    "{} ({}): selected threshold {} (fallback {}, used_fallback={}, marginal FPR bound {} bps, card {})",
+                    card.procedure_id,
+                    card.parameter_name,
+                    card.selected_threshold,
+                    card.pinned_fallback_threshold,
+                    card.decision_card.used_fallback(),
+                    card.conformal_bound.marginal_fpr_bound_bps,
+                    card_digest_hex
+                ),
+            );
+            Ok(())
+        }
+        _ => Err(unhandled("procedure", sub)),
+    }
+}
