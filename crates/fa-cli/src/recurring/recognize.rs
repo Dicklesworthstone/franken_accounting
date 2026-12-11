@@ -129,7 +129,15 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ctx.capability(args, &["read"])?
     };
     let who = cap.holder();
-    let (mut book, at) = ctx.books.open_whole_book_at(args, &ctx.out, &cap)?;
+    let (mut book, selected) = ctx.books.open_whole_book_at(args, &ctx.out, &cap)?;
+    // Opening a bound session records an AccessEvent after admitting the
+    // report prefix. Current-only plans must observe the prefix that now
+    // includes that event, just as the native batch rehearsal will.
+    let at = if plan.is_some() {
+        book.read_scope(who, &cap)??.admit_whole_book(None)??
+    } else {
+        selected
+    };
     book.prepare_report_history(who, &cap, Some(at))??;
     let account = account_vid(book.context().book_id, code);
     let funding = book.open_items_report(Some(account), Some(at))?;
@@ -328,6 +336,9 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 &description,
                 retained.proposal.evidence.clone(),
             )?;
+            proposal
+                .tags
+                .push(book.service_recognition_basis_tag(at, &cap)?);
             proposal.legs = vec![debit, credit];
             proposal.unit_totals = EntryPayload::fold_unit_totals(&proposal.legs)
                 .map_err(|error| usage(error.to_string(), USAGE))?;

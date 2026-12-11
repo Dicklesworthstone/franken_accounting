@@ -706,6 +706,19 @@ fn named_changes(differs: [bool; 6]) -> Vec<&'static str> {
         .collect()
 }
 
+// A service release has an extra, whole-account precondition: no unattributed
+// debit may have refunded the funding. Ordinary SETTLES checks can only see
+// applications to a specific target. Bind the observation and observer to
+// every generated member, independently of user-supplied idempotency keys.
+const SERVICE_RECOGNITION_TAG: &str = "fa.service_recognition.v1";
+
+fn recognition_basis(at: CommitSeq, capability: &[u8; 32]) -> [u8; 32] {
+    fa_model::domain_digest(
+        b"fa:service-recognition:basis:v1",
+        &[&at.0.to_le_bytes(), capability],
+    )
+}
+
 /// One open book.
 pub struct Book {
     runtime: Runtime,
@@ -4241,6 +4254,23 @@ impl Book {
         Ok(Ok(Replanned { plan, changed }))
     }
 
+    /// Bind a generated service release to the prefix and capability that
+    /// established the funding was live and wholly unapplied. This tag can
+    /// restrict a rehearsal, never authorize a posting.
+    pub fn service_recognition_basis_tag(
+        &self,
+        at: CommitSeq,
+        capability: &fa_journal::Capability,
+    ) -> Result<fa_model::Tag, BookError> {
+        let commitment = capability
+            .commitment()
+            .map_err(|e| KernelError::Corrupt(format!("recognition capability: {e}")))?;
+        Ok(fa_model::Tag {
+            key: SERVICE_RECOGNITION_TAG.into(),
+            value: self.seal_tag_bytes(recognition_basis(at, &commitment).to_vec())?,
+        })
+    }
+
     /// Rehearse an atomic batch without publishing any member or consuming keys.
     /// Every member runs the posting laws against the earlier members' staged
     /// effects, so an invoice and its application can be reviewed together.
@@ -4252,9 +4282,40 @@ impl Book {
         capability: &fa_journal::Capability,
     ) -> Outcome<fa_intents::BatchPlan> {
         let purposes = self.purposes();
-        with_store!(&mut self.store, core => self.runtime.block_on(
+        let result = with_store!(&mut self.store, core => self.runtime.block_on(
             core.plan_batch_with_history(&purposes, batch, capability)
-        ))
+        ))?;
+        let plan = match result {
+            Ok(plan) => plan,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        // Check after native admission, against the actual rehearsal snapshot.
+        // This includes replan_batch and explicit rehearsal of a cloned batch.
+        // Exact recorded retries take the separate commit_batch_plan path.
+        let certificate = plan.certificate();
+        for tag in plan
+            .batch()
+            .members()
+            .iter()
+            .flat_map(|member| &member.proposal().tags)
+            .filter(|tag| tag.key == SERVICE_RECOGNITION_TAG)
+        {
+            let basis =
+                recognition_basis(certificate.snapshot_seq, &certificate.capability_commitment);
+            if !matches!(
+                tag.value.open(&self.context().seal_key, basis.len()),
+                Ok(fa_model::TagValue::Bytes(bytes)) if bytes.as_slice() == basis
+            ) {
+                return Ok(Err(Refusal::new(
+                    fa_journal::refusal::code::PLAN_INVALIDATED,
+                    fa_journal::refusal::exit::CONFLICT,
+                    "service revenue requires a fresh check of the funding account and authority",
+                    "plan §5.8 (same-snapshot batch), service recognition",
+                    "rerun fa schedule recognize --dry-run with the original service selectors and read and post authority, then review the new plan",
+                )));
+            }
+        }
+        Ok(Ok(plan))
     }
 
     /// Commit an exact reviewed batch and retain its certificate atomically.

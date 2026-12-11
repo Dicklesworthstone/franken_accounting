@@ -449,8 +449,12 @@ each nonzero release it debits the liability against the original funding leg
 and credits the revenue leaf on the last covered day of the fiscal period.
 Both legs keep the funding dimensions. The entry cites the funding evidence.
 Only commit publishes the batch. All releases must fit the native batch limits
-and satisfy the posting rules for every affected period. A changed funding
-balance requires a fresh review. Historical forecasts remain read-only.
+and satisfy the posting rules for every affected period. Each release binds
+the book sequence and authority used to inspect the liability. If either
+changes before commit, run `schedule recognize` again. This checks for
+refunds even when a debit has no link to the funding entry. A retry after a
+successful commit still returns the original receipt. Historical forecasts
+remain read-only.
 
 ### Timed holds and scheduled reversals
 

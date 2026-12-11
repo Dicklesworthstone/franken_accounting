@@ -233,6 +233,51 @@ fn recognition_rejects_a_stale_batch_after_a_competing_application() -> std::io:
 }
 
 #[test]
+fn recognition_rechecks_unattributed_refunds_instead_of_refreshing_posting_intents()
+-> std::io::Result<()> {
+    let f = ReleaseBook::new("recognition-unattributed", "1.00")?;
+    f.ok(&["period", "open", "FY2024-P03"]);
+    let path = f.dir.join("release.plan").display().to_string();
+    f.ok(&f.plan_args(&path));
+    let stale = |args: &[&str]| {
+        let before = f.head();
+        let (code, out, err) = f.run(args);
+        assert_eq!(code, 6, "{out} {err}");
+        let refusal = json::parse(out.trim()).unwrap();
+        assert_eq!(text(&refusal, "refusal_id"), "FA-REF-034");
+        let detail = refusal.get("detail").unwrap();
+        assert_eq!(detail.get("fresh_plan"), Some(&Json::Null));
+        let replan = detail.get("replan_refusal").unwrap();
+        assert_eq!(text(replan, "refusal_id"), "FA-REF-034");
+        assert!(text(replan, "fix").contains("schedule recognize"));
+        assert_eq!(f.head(), before);
+    };
+    // Post alone could rehearse these ordinary Adjusting entries, but could
+    // not observe the liability account used to authorize the release.
+    stale(&["commit", "--plan", &path]);
+    let refund = write(
+        &f.dir,
+        "unattributed.json",
+        r#"{"effective_date":"2024-02-28","idempotency_key":"unattributed-refund","legs":[
+            {"side":"debit","account":"2300","amount":"0.25 USD","dimensions":{"department":"OPS"}},
+            {"side":"credit","account":"1000","amount":"0.25 USD"}
+        ]}"#,
+    );
+    f.ok(&["post", "--intent", &refund, "--evidence", &f.evidence]);
+    // No SETTLES link means the funding leg itself is still completely open.
+    // A plain native replan could apply all 1.00 and over-release by 0.25.
+    stale(&["commit", "--plan", &path, "--grant", "read"]);
+    let after_refund = f.head();
+    let fresh = f.dir.join("fresh.plan").display().to_string();
+    let (code, out, err) = f.run(&f.plan_args(&fresh));
+    assert_eq!(code, 2, "{out} {err}");
+    assert!(out.contains("cannot be attributed"), "{out} {err}");
+    assert!(!Path::new(&fresh).exists());
+    assert_eq!(f.head(), after_refund);
+    Ok(())
+}
+
+#[test]
 fn recognition_skips_zero_releases_and_admits_planning_before_source_observation()
 -> std::io::Result<()> {
     let f = ReleaseBook::new("recognition-tiny", "0.01")?;
