@@ -505,6 +505,44 @@ fn stock_portions(pair: &StockIntercompanyPair) -> impl Iterator<Item = (Id128, 
     })
 }
 
+/// One identifiable fair-value or pre-acquisition allocation leg in an
+/// acquisition-date consolidation elimination (plan §12.3, ASC 805 / IFRS 3,
+/// bead `fa-consolidation-acquisition-allocation-7jbc`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcquisitionAllocationComponent {
+    pub entity_id: Id128,
+    pub account_id: u128,
+    /// `0` = Debit (e.g., PP&E / intangible fair-value step-up, pre-acquisition
+    /// retained-earnings elimination), `1` = Credit (e.g., deferred tax liability,
+    /// debt fair-value adjustment).
+    pub side: u8,
+    /// Strictly positive exact integer mantissa in the allocation's unit.
+    pub mantissa: i128,
+    pub label: String,
+}
+
+/// Immutable acquisition-date purchase price allocation bound to an ownership
+/// link when consideration differs from the controlling share of historical
+/// contributed capital (plan §12.3, bead `fa-consolidation-acquisition-allocation-7jbc`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcquisitionAllocationSpec {
+    pub unit_id: u32,
+    /// Controlling consideration carried on the parent's `investment_in_subsidiary`
+    /// account (`> 0`).
+    pub consideration_mantissa: i128,
+    /// Pre-acquisition subsidiary contributed capital eliminated (`> 0`).
+    pub historical_equity_mantissa: i128,
+    /// Goodwill Asset leaf account ID (required when `goodwill_mantissa > 0`).
+    pub goodwill_account_id: Option<u128>,
+    /// Recognized goodwill (`>= 0`; `0` for no-goodwill purchase price mismatches).
+    pub goodwill_mantissa: i128,
+    /// Identifiable allocation components whose net debit plus `goodwill_mantissa`
+    /// MUST equal `consideration_mantissa - controlling_share(historical_equity_mantissa, ownership_bps)`.
+    pub components: Vec<AcquisitionAllocationComponent>,
+    /// Retained reviewed evidence document OID binding this allocation.
+    pub evidence_oid: Oid,
+}
+
 /// Ownership link from a parent entity to a consolidated subsidiary (plan §12.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnershipSpec {
@@ -525,6 +563,9 @@ pub struct OwnershipSpec {
     pub nci_income_account_id: Option<u128>,
     /// Registered rounding law used when splitting subsidiary equity/earnings into controlling vs NCI.
     pub rounding_law: RoundingLaw,
+    /// Optional evidence-bound acquisition-date purchase price allocation.
+    /// `None` preserves the exact equal-capital elimination law.
+    pub acquisition_allocation: Option<AcquisitionAllocationSpec>,
 }
 
 /// One member entity/book fold participating in a consolidation run.
@@ -2790,9 +2831,111 @@ fn consolidate_inner(
     }
 
     // Derive investment-vs-capital eliminations and the NCI's shares.
+    // Validate acquisition allocations up front and remove any pre-acquisition
+    // subsidiary equity adjustments from the post-acquisition NCI reserve basis.
+    let mut nci_adjusted_nets: Option<BTreeMap<(Id128, u128, u32), i128>> = None;
+    for spec in &sorted_ownership {
+        let Some(alloc) = &spec.acquisition_allocation else {
+            continue;
+        };
+        if !units.contains(&alloc.unit_id) {
+            return Err(ConcordatError::Input(format!(
+                "acquisition allocation for subsidiary {} names unit {} outside the consolidation units",
+                spec.subsidiary_entity.to_hex(),
+                alloc.unit_id
+            )));
+        }
+        if alloc.evidence_oid == Oid([0; 32]) {
+            return Err(ConcordatError::Input(format!(
+                "acquisition allocation for subsidiary {} lacks a bound evidence document OID",
+                spec.subsidiary_entity.to_hex()
+            )));
+        }
+        if alloc.consideration_mantissa <= 0 || alloc.historical_equity_mantissa <= 0 {
+            return Err(ConcordatError::Input(format!(
+                "acquisition allocation for subsidiary {} requires positive consideration and historical equity",
+                spec.subsidiary_entity.to_hex()
+            )));
+        }
+        if alloc.goodwill_mantissa < 0 {
+            return Err(ConcordatError::Input(format!(
+                "acquisition allocation for subsidiary {} cannot carry negative goodwill ({})",
+                spec.subsidiary_entity.to_hex(),
+                alloc.goodwill_mantissa
+            )));
+        }
+        if let Some(gw_acct) = alloc.goodwill_account_id {
+            leaf_account(&accounts, gw_acct, "goodwill")?;
+            let gw = accounts[&gw_acct];
+            if gw.account_type != 1 {
+                return Err(ConcordatError::Input(format!(
+                    "goodwill account `{}` must be an Asset leaf account",
+                    gw.code
+                )));
+            }
+        } else if alloc.goodwill_mantissa > 0 {
+            return Err(ConcordatError::Input(format!(
+                "acquisition allocation for subsidiary {} has positive goodwill {} without goodwill_account_id",
+                spec.subsidiary_entity.to_hex(),
+                alloc.goodwill_mantissa
+            )));
+        }
+        for comp in &alloc.components {
+            if comp.mantissa <= 0 || !matches!(comp.side, 0 | 1) || comp.label.trim().is_empty() {
+                return Err(ConcordatError::Input(format!(
+                    "acquisition allocation component for subsidiary {} requires side 0|1, positive mantissa, and non-empty label",
+                    spec.subsidiary_entity.to_hex()
+                )));
+            }
+            if comp.entity_id != spec.parent_entity && comp.entity_id != spec.subsidiary_entity {
+                return Err(ConcordatError::Input(format!(
+                    "acquisition allocation component `{}` targets entity {} outside the parent/subsidiary link",
+                    comp.label,
+                    comp.entity_id.to_hex()
+                )));
+            }
+            leaf_account(
+                &accounts,
+                comp.account_id,
+                "acquisition allocation component",
+            )?;
+            let acct = accounts[&comp.account_id];
+            if comp.account_id == spec.investment_account_id
+                || spec
+                    .subsidiary_equity_account_ids
+                    .contains(&comp.account_id)
+                || spec.nci_equity_account_id == Some(comp.account_id)
+                || alloc.goodwill_account_id == Some(comp.account_id)
+            {
+                return Err(ConcordatError::Input(format!(
+                    "acquisition allocation component `{}` cannot overlap investment, contributed capital, NCI, or goodwill accounts",
+                    comp.label
+                )));
+            }
+            if spec.ownership_bps < 10_000
+                && comp.entity_id == spec.subsidiary_entity
+                && acct.account_type == 3
+            {
+                let adjusted = nci_adjusted_nets.get_or_insert_with(|| member_nets.clone());
+                let delta = if comp.side == 0 {
+                    comp.mantissa
+                } else {
+                    comp.mantissa.checked_neg().ok_or(ConcordatError::Overflow(
+                        "acquisition component reserve adjustment",
+                    ))?
+                };
+                let slot = adjusted
+                    .entry((comp.entity_id, comp.account_id, alloc.unit_id))
+                    .or_insert(0);
+                *slot = slot.checked_add(delta).ok_or(ConcordatError::Overflow(
+                    "acquisition component reserve sum",
+                ))?;
+            }
+        }
+    }
     let mut attribution_remaining = MAX_NCI_ATTRIBUTION_CELLS;
     let stock_attribution = attribute_nci(
-        &member_nets,
+        nci_adjusted_nets.as_ref().unwrap_or(&member_nets),
         &accounts,
         &attribution_order,
         true,
@@ -2867,7 +3010,11 @@ fn consolidate_inner(
                     recognize(unit_id, share, share)?;
                 }
             }
-            if legs.is_empty() {
+            let active_alloc = spec
+                .acquisition_allocation
+                .as_ref()
+                .filter(|alloc| alloc.unit_id == unit_id);
+            if legs.is_empty() && active_alloc.is_none() {
                 eliminations.extend(allocations);
                 continue;
             }
@@ -2876,22 +3023,115 @@ fn consolidate_inner(
             let nci_share = sub_equity_credit
                 .checked_sub(controlling_share)
                 .ok_or(ConcordatError::Overflow("nci share subtraction"))?;
-            // Credit parent's investment account by `controlling_share`; the
-            // parent's investment balance is proved against the sum of these
-            // shares once every link has been derived.
+            let mut extra_equity_impact = 0i128;
+            let eliminated_investment = if let Some(alloc) = active_alloc {
+                if sub_equity_credit != alloc.historical_equity_mantissa {
+                    return Err(ConcordatError::Input(format!(
+                        "acquisition allocation for subsidiary {} binds historical equity {}, but live contributed capital in unit {} is {}",
+                        spec.subsidiary_entity.to_hex(),
+                        alloc.historical_equity_mantissa,
+                        unit_id,
+                        sub_equity_credit
+                    )));
+                }
+                let mut ordered_components: Vec<&AcquisitionAllocationComponent> =
+                    alloc.components.iter().collect();
+                ordered_components.sort_by(|a, b| {
+                    a.entity_id
+                        .cmp(&b.entity_id)
+                        .then(a.account_id.cmp(&b.account_id))
+                        .then(a.side.cmp(&b.side))
+                        .then(a.label.cmp(&b.label))
+                });
+                let mut components_net_debit = 0i128;
+                for comp in ordered_components {
+                    let signed_debit = if comp.side == 0 {
+                        legs.push(EliminationLeg {
+                            entity_id: comp.entity_id,
+                            account_id: comp.account_id,
+                            unit_id,
+                            debits: comp.mantissa,
+                            credits: 0,
+                        });
+                        comp.mantissa
+                    } else {
+                        legs.push(EliminationLeg {
+                            entity_id: comp.entity_id,
+                            account_id: comp.account_id,
+                            unit_id,
+                            debits: 0,
+                            credits: comp.mantissa,
+                        });
+                        comp.mantissa
+                            .checked_neg()
+                            .ok_or(ConcordatError::Overflow("acquisition component credit"))?
+                    };
+                    components_net_debit = components_net_debit
+                        .checked_add(signed_debit)
+                        .ok_or(ConcordatError::Overflow("acquisition components sum"))?;
+                    if matches!(accounts[&comp.account_id].account_type, 3..=5) {
+                        let credit_delta = signed_debit
+                            .checked_neg()
+                            .ok_or(ConcordatError::Overflow("acquisition equity delta"))?;
+                        extra_equity_impact = extra_equity_impact
+                            .checked_add(credit_delta)
+                            .ok_or(ConcordatError::Overflow("acquisition equity sum"))?;
+                    }
+                }
+                let excess = alloc
+                    .consideration_mantissa
+                    .checked_sub(controlling_share)
+                    .ok_or(ConcordatError::Overflow("acquisition excess"))?;
+                let allocated = components_net_debit
+                    .checked_add(alloc.goodwill_mantissa)
+                    .ok_or(ConcordatError::Overflow("acquisition allocated total"))?;
+                if allocated != excess {
+                    return Err(ConcordatError::Input(format!(
+                        "acquisition allocation for subsidiary {} does not balance: consideration {} - controlling share {} = {}, but components net debit {} + goodwill {} = {}",
+                        spec.subsidiary_entity.to_hex(),
+                        alloc.consideration_mantissa,
+                        controlling_share,
+                        excess,
+                        components_net_debit,
+                        alloc.goodwill_mantissa,
+                        allocated
+                    )));
+                }
+                if alloc.goodwill_mantissa > 0 {
+                    let gw_acct = alloc.goodwill_account_id.ok_or_else(|| {
+                        ConcordatError::Input(
+                            "positive goodwill requires goodwill_account_id".into(),
+                        )
+                    })?;
+                    legs.push(EliminationLeg {
+                        entity_id: spec.parent_entity,
+                        account_id: gw_acct,
+                        unit_id,
+                        debits: alloc.goodwill_mantissa,
+                        credits: 0,
+                    });
+                }
+                alloc.consideration_mantissa
+            } else {
+                controlling_share
+            };
+            // Credit parent's investment account by `eliminated_investment`
+            // (`controlling_share` for equal-capital, or `consideration_mantissa`
+            // under an evidence-bound acquisition allocation); the parent's
+            // investment balance is proved against the sum once every link is derived.
             let expected = investment_expected
                 .get_mut(&(spec.parent_entity, spec.investment_account_id, unit_id))
                 .ok_or(ConcordatError::Overflow("investment expectation"))?;
             expected.0 = expected
                 .0
-                .checked_add(controlling_share)
+                .checked_add(eliminated_investment)
                 .ok_or(ConcordatError::Overflow("expected controlling equity"))?;
             push_reversing_leg(
                 &mut legs,
                 spec.parent_entity,
                 spec.investment_account_id,
                 unit_id,
-                controlling_share,
+                eliminated_investment,
             )?;
             if nci_share != 0 {
                 let nci_acct = spec.nci_equity_account_id.ok_or_else(|| {
@@ -2914,6 +3154,7 @@ fn consolidate_inner(
             let entry_elim = eliminated_sub_equity_by_unit.entry(unit_id).or_insert(0);
             *entry_elim = entry_elim
                 .checked_sub(sub_equity_credit)
+                .and_then(|v| v.checked_add(extra_equity_impact))
                 .ok_or(ConcordatError::Overflow("eliminated sub equity total"))?;
 
             let entry = EliminationEntry {
@@ -3855,6 +4096,7 @@ mod tests {
                 nci_equity_account_id: Some(3200),
                 nci_income_account_id: Some(5900),
                 rounding_law: RoundingLaw::HalfEven,
+                acquisition_allocation: None,
             }],
             // Every movement fell in the period: its activity is the stock.
             income: IncomeInput {
@@ -4007,6 +4249,7 @@ mod tests {
             nci_equity_account_id: Some(3200),
             nci_income_account_id: Some(5900),
             rounding_law: RoundingLaw::HalfEven,
+            acquisition_allocation: None,
         };
         let input = ConsolidationInput {
             consolidation_book_id: Id128([0x10; 16]),
@@ -4254,6 +4497,7 @@ mod tests {
                 nci_equity_account_id: Some(3200),
                 nci_income_account_id: Some(5900),
                 rounding_law: RoundingLaw::HalfEven,
+                acquisition_allocation: None,
             }],
             income: IncomeInput {
                 periods: vec!["FY2026-P03".into()],
@@ -4356,6 +4600,7 @@ mod tests {
             nci_equity_account_id: Some(3200),
             nci_income_account_id: Some(5900),
             rounding_law: RoundingLaw::HalfEven,
+            acquisition_allocation: None,
         };
         ConsolidationInput {
             consolidation_book_id: Id128([0x32; 16]),
@@ -5102,6 +5347,7 @@ mod tests {
                 nci_equity_account_id: Some(3200),
                 nci_income_account_id: Some(5900),
                 rounding_law: RoundingLaw::HalfEven,
+                acquisition_allocation: None,
             }],
             income: IncomeInput {
                 periods: vec!["FY2026-P03".into()],
@@ -5353,6 +5599,7 @@ mod tests {
                         nci_equity_account_id: Some(3200),
                         nci_income_account_id: Some(5900),
                         rounding_law: s_law,
+                        acquisition_allocation: None,
                     },
                     OwnershipSpec {
                         parent_entity: p,
@@ -5363,6 +5610,7 @@ mod tests {
                         nci_equity_account_id: Some(3200),
                         nci_income_account_id: Some(5900),
                         rounding_law: p_law,
+                        acquisition_allocation: None,
                     },
                 ],
                 income: IncomeInput {
@@ -5615,5 +5863,198 @@ mod tests {
         };
         let encoded = bridge.canonical_bytes().unwrap();
         assert_eq!(BookToBookBridge::decode(&encoded).unwrap(), bridge);
+    }
+
+    /// Unit proof for `fa-consolidation-acquisition-allocation-7jbc`:
+    /// 1. No-goodwill purchase price mismatch (ConocoPhillips 8-K scale: consideration
+    ///    16,558M vs historical capital 8,088M, goodwill 0, identifiable fair-value
+    ///    step-up + DTL + pre-acq RE reconciling exact 8,470M excess).
+    /// 2. Goodwill acquisition (Occidental scale: goodwill 5,885M + identifiable net-asset
+    ///    step-up reconciling consideration).
+    /// 3. Planted negative controls: unbound/missing allocation refuses InvestmentEquityMismatch,
+    ///    unbalanced allocation (1-cent defect), zero evidence OID, and stale historical equity
+    ///    all refuse cleanly.
+    #[test]
+    fn acquisition_date_allocations_reconcile_no_goodwill_and_goodwill_and_refuse_tamper() {
+        let p = Id128([0xaa; 16]);
+        let s = Id128([0xbb; 16]);
+        let mut chart = consolidation_chart();
+        chart.push(account(1600, "1600", "PP&E", 1));
+        chart.push(account(1700, "1700", "Goodwill", 1));
+        chart.push(account(2400, "2400", "Deferred Tax Liability", 2));
+        chart.push(account(3300, "3300", "Retained Earnings", 3));
+
+        // 1. ConocoPhillips-style no-goodwill purchase price mismatch:
+        // Parent invested 16_558_00 (100% of sub); Sub has contributed capital 8_088_00
+        // and pre-acquisition retained earnings 1_500_00, plus PP&E 9_588_00.
+        // Excess over contributed capital = 8_470_00 = Dr PP&E step-up 9_000_00
+        // + Cr DTL 2_030_00 + Dr pre-acq RE 1_500_00 + Dr Goodwill 0.
+        let parent_member = member(
+            p,
+            vec![
+                bal(1000, 1, 3_442_00, 0),
+                bal(1500, 1, 16_558_00, 0),
+                bal(3000, 1, 0, 20_000_00),
+            ],
+        );
+        let sub_member = member(
+            s,
+            vec![
+                bal(1600, 1, 9_588_00, 0),
+                bal(3100, 1, 0, 8_088_00),
+                bal(3300, 1, 0, 1_500_00),
+            ],
+        );
+        let base_input = |alloc: Option<AcquisitionAllocationSpec>| ConsolidationInput {
+            consolidation_book_id: Id128([0x77; 16]),
+            branch_id: Id128::TRUNK,
+            known_at: 10,
+            period: "FY2026-P03".into(),
+            effective_through: DateDay(90),
+            accounts: chart.clone(),
+            units: vec![1],
+            members: vec![parent_member.clone(), sub_member.clone()],
+            intercompany_pairs: vec![],
+            intercompany_accounts: vec![],
+            ownership: vec![OwnershipSpec {
+                parent_entity: p,
+                subsidiary_entity: s,
+                ownership_bps: 10_000,
+                investment_account_id: 1500,
+                subsidiary_equity_account_ids: vec![3100],
+                nci_equity_account_id: None,
+                nci_income_account_id: None,
+                rounding_law: RoundingLaw::HalfEven,
+                acquisition_allocation: alloc,
+            }],
+            income: IncomeInput {
+                periods: vec!["FY2026-P03".into()],
+                effective_from: DateDay(60),
+                members: vec![member(p, vec![]), member(s, vec![])],
+            },
+        };
+
+        // Without an allocation, mismatch refuses InvestmentEquityMismatch.
+        assert!(matches!(
+            consolidate(&base_input(None)),
+            Err(ConcordatError::InvestmentEquityMismatch { .. })
+        ));
+
+        let no_goodwill = AcquisitionAllocationSpec {
+            unit_id: 1,
+            consideration_mantissa: 16_558_00,
+            historical_equity_mantissa: 8_088_00,
+            goodwill_account_id: None,
+            goodwill_mantissa: 0,
+            components: vec![
+                AcquisitionAllocationComponent {
+                    entity_id: s,
+                    account_id: 1600,
+                    side: 0,
+                    mantissa: 9_000_00,
+                    label: "PP&E fair-value step-up".into(),
+                },
+                AcquisitionAllocationComponent {
+                    entity_id: s,
+                    account_id: 2400,
+                    side: 1,
+                    mantissa: 2_030_00,
+                    label: "Deferred tax liability on step-up".into(),
+                },
+                AcquisitionAllocationComponent {
+                    entity_id: s,
+                    account_id: 3300,
+                    side: 0,
+                    mantissa: 1_500_00,
+                    label: "Eliminate pre-acquisition retained earnings".into(),
+                },
+            ],
+            evidence_oid: Oid([0x42; 32]),
+        };
+        let run = consolidate(&base_input(Some(no_goodwill.clone())))
+            .expect("no-goodwill allocation reconciles");
+        assert_eq!(run.equity_reconciliations.len(), 1);
+        assert_eq!(
+            run.equity_reconciliations[0].consolidated_total_equity,
+            20_000_00
+        );
+        // Consolidated Assets = Cash 3_442_00 + PP&E (9_588_00 + 9_000_00) = 22_030_00;
+        // Consolidated Liabilities = DTL 2_030_00; Consolidated Equity = 20_000_00.
+        let bs_val = |code: &str| {
+            run.balance_sheet
+                .lines
+                .iter()
+                .find(|l| l.code == code && l.unit_id == 1)
+                .unwrap()
+                .amounts[0]
+        };
+        assert_eq!(bs_val("total_assets"), 22_030_00);
+        assert_eq!(bs_val("total_liabilities"), 2_030_00);
+        assert_eq!(bs_val("total_equity"), 20_000_00);
+
+        // Component permutation invariance (canonical leg ordering -> identical bytes).
+        let mut permuted = no_goodwill.clone();
+        permuted.components.reverse();
+        assert_eq!(
+            consolidate(&base_input(Some(permuted)))
+                .unwrap()
+                .canonical_bytes()
+                .unwrap(),
+            run.canonical_bytes().unwrap()
+        );
+
+        // 2. Occidental-style positive goodwill allocation (5_885_00 goodwill + 2_585_00 net components).
+        let with_goodwill = AcquisitionAllocationSpec {
+            unit_id: 1,
+            consideration_mantissa: 16_558_00,
+            historical_equity_mantissa: 8_088_00,
+            goodwill_account_id: Some(1700),
+            goodwill_mantissa: 5_885_00,
+            components: vec![
+                AcquisitionAllocationComponent {
+                    entity_id: s,
+                    account_id: 1600,
+                    side: 0,
+                    mantissa: 1_085_00,
+                    label: "Identifiable PP&E step-up".into(),
+                },
+                AcquisitionAllocationComponent {
+                    entity_id: s,
+                    account_id: 3300,
+                    side: 0,
+                    mantissa: 1_500_00,
+                    label: "Pre-acquisition retained earnings".into(),
+                },
+            ],
+            evidence_oid: Oid([0x43; 32]),
+        };
+        let gw_run =
+            consolidate(&base_input(Some(with_goodwill.clone()))).expect("goodwill reconciles");
+        let gw_bs = |code: &str| {
+            gw_run
+                .balance_sheet
+                .lines
+                .iter()
+                .find(|l| l.code == code && l.unit_id == 1)
+                .unwrap()
+                .amounts[0]
+        };
+        // Assets = Cash 3_442_00 + PP&E 10_673_00 + Goodwill 5_885_00 = 20_000_00.
+        assert_eq!(gw_bs("total_assets"), 20_000_00);
+        assert_eq!(gw_bs("total_liabilities"), 0);
+        assert_eq!(gw_bs("total_equity"), 20_000_00);
+
+        // 3. Planted negative controls: 1-cent imbalance, zero evidence OID, stale equity.
+        let mut bad_balance = with_goodwill.clone();
+        bad_balance.goodwill_mantissa += 1;
+        assert!(consolidate(&base_input(Some(bad_balance))).is_err());
+
+        let mut bad_ev = with_goodwill.clone();
+        bad_ev.evidence_oid = Oid([0; 32]);
+        assert!(consolidate(&base_input(Some(bad_ev))).is_err());
+
+        let mut stale_eq = with_goodwill;
+        stale_eq.historical_equity_mantissa -= 1;
+        assert!(consolidate(&base_input(Some(stale_eq))).is_err());
     }
 }

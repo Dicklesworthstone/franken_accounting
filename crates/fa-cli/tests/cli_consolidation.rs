@@ -512,6 +512,7 @@ fn multi_book_consolidation_and_verify_e2e() {
             nci_equity_account_id: Some(7),
             nci_income_account_id: Some(10),
             rounding_law: RoundingLaw::HalfEven,
+            acquisition_allocation: None,
         }],
     };
     let plan = CurrentRateMemberTranslation {

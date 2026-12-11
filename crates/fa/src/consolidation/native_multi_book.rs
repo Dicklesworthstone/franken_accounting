@@ -723,6 +723,7 @@ fn group_at<V: Vfs + Clone>(
             nci_equity_account_id: nci,
             nci_income_account_id: nci_income,
             rounding_law: CONSOLIDATION_ROUNDING,
+            acquisition_allocation: None,
         });
         let Some((investment_code, _)) = account_names.get(&investment) else {
             return Ok(Err(refused(

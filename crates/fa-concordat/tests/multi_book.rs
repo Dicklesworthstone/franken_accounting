@@ -119,6 +119,7 @@ fn ownership() -> OwnershipSpec {
         nci_equity_account_id: Some(3200),
         nci_income_account_id: Some(5900),
         rounding_law: RoundingLaw::HalfEven,
+        acquisition_allocation: None,
     }
 }
 

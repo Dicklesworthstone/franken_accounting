@@ -1755,6 +1755,7 @@ mod tests {
                 nci_equity_account_id: Some(7),
                 nci_income_account_id: Some(10),
                 rounding_law: RoundingLaw::HalfEven,
+                acquisition_allocation: None,
             }],
         };
         let plan = CurrentRateMemberTranslation {

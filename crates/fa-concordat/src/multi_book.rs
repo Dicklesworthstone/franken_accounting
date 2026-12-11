@@ -1464,6 +1464,11 @@ pub fn verify_ownership_partition(
 ) -> Result<Vec<OwnershipPartitionWitness>, ConcordatError> {
     let mut by_sub: BTreeMap<Id128, u32> = BTreeMap::new();
     for spec in ownership {
+        if spec.acquisition_allocation.is_some() {
+            return Err(invalid(
+                "acquisition allocations are not yet supported in cross-book multi-book consolidation; use single-book multi-entity consolidation",
+            ));
+        }
         if spec.ownership_bps == 0 || spec.ownership_bps > 10_000 {
             return Err(invalid(format!(
                 "ownership partition defect for subsidiary {:032x}: share {} bps outside 1..=10000",
@@ -1824,6 +1829,7 @@ mod tests {
                 nci_equity_account_id: Some(3200),
                 nci_income_account_id: Some(5900),
                 rounding_law: RoundingLaw::HalfEven,
+                acquisition_allocation: None,
             }],
         };
         let run = consolidate_multi_book(&input).expect("multi-book consolidation succeeds");
@@ -1968,6 +1974,7 @@ mod tests {
                 nci_equity_account_id: Some(3200),
                 nci_income_account_id: Some(5900),
                 rounding_law: RoundingLaw::HalfEven,
+                acquisition_allocation: None,
             }],
         };
 
@@ -2017,6 +2024,7 @@ mod tests {
             nci_equity_account_id: Some(3200),
             nci_income_account_id: Some(5900),
             rounding_law: RoundingLaw::HalfEven,
+            acquisition_allocation: None,
         });
         assert!(
             verify_ownership_partition(&over_own.ownership).is_err(),

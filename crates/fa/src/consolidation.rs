@@ -29,15 +29,16 @@ pub mod native_multi_book;
 use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::fs::Vfs;
+use fa_concordat::{
+    AcquisitionAllocationComponent, AcquisitionAllocationSpec, ConcordatError, ConsolidationInput,
+    EntityMemberInput, IncomeInput, IntercompanyPairKind, MatchedIntercompanyPair, OwnershipSpec,
+    consolidate, consolidate_declared,
+};
 pub use fa_concordat::{
     AdjustmentLayerLeg, BOOK_TO_BOOK_BRIDGE_FORMAT, BookKind, BookToBookBridge,
     BookToBookBridgeRow, BookToBookInput, BookToBookReasonCode, BridgeExplanation,
     ConsolidatedEquityReconciliation, ConsolidationRun, EliminationEntry, EliminationLeg,
     reconcile_book_to_book,
-};
-use fa_concordat::{
-    ConcordatError, ConsolidationInput, EntityMemberInput, IncomeInput, IntercompanyPairKind,
-    MatchedIntercompanyPair, OwnershipSpec, consolidate, consolidate_declared,
 };
 use fa_journal::KernelError;
 use fa_journal::genesis::{BookContext, BookSpec, UnitPolicy};
@@ -221,7 +222,7 @@ fn concordat_refusal(
             "every intercompany balance and charge needs its counterparty's side in the same unit: post the missing side under the counterparty's legal_entity, or correct the one recorded on the wrong account (fa tb shows each account); a sale into inventory leaves unrealized profit, which consolidation does not eliminate yet (fa-76hy)"
         }
         ConcordatError::InvestmentEquityMismatch { .. } => {
-            "a parent's investment at cost equals its share of each subsidiary's contributed capital: check the OWNS stake (fa party ownership) and the investment_in_subsidiary and contributed_capital roles; goodwill and pre-acquisition retained earnings are not modeled yet (fa-76hy)"
+            "a parent's investment at cost equals its share of each subsidiary's contributed capital, or an immutable reviewed acquisition allocation (`fa entity acquisition-allocation`) reconciles consideration, historical capital, identifiable fair-value components, and goodwill: check the OWNS stake (fa party ownership), investment_in_subsidiary and contributed_capital roles, or record the acquisition allocation with reviewed evidence"
         }
         _ => {
             "correct the named roles, ownership or balances and run the consolidation again; nothing is posted to balance it"
@@ -938,6 +939,7 @@ fn consolidate_at_basis<V: Vfs + Clone>(
         .iter()
         .map(|e| (entity_id(book, &e.code), e.code.clone()))
         .collect();
+    let active_allocations = fa_journal::active_allocations_by_link(db, book, at, through)?;
     let mut ownership = Vec::new();
     for (owned, (parent, bps)) in &parent_of {
         let parent_net = |account: u128| {
@@ -967,15 +969,77 @@ fn consolidate_at_basis<V: Vfs + Clone>(
                 )));
             }
         };
+        let parent_id = entity_id(book, parent);
+        let owned_id = entity_id(book, owned);
+        let matching_allocs: Vec<_> = active_allocations
+            .iter()
+            .filter(|((p, s, _), _)| *p == parent_id && *s == owned_id)
+            .map(|(_, ctrl)| ctrl)
+            .collect();
+        let acquisition_allocation = match matching_allocs.as_slice() {
+            [] => None,
+            [ctrl] => {
+                if ctrl.spec.ownership_bps != *bps {
+                    return Ok(Err(refusal(
+                        format!(
+                            "acquisition allocation for {parent} -> {owned} binds {} bps, but active OWNS stake on {} is {} bps",
+                            ctrl.spec.ownership_bps,
+                            through.render(),
+                            bps
+                        ),
+                        "record a matching reviewed acquisition allocation for the active OWNS stake before certifying",
+                    )));
+                }
+                if functional && ctrl.spec.unit_id != spec.base_unit.0 {
+                    return Ok(Err(refusal(
+                        format!(
+                            "acquisition allocation for {parent} -> {owned} uses unit {}, not functional base unit {}",
+                            ctrl.spec.unit_id, spec.base_unit.0
+                        ),
+                        "record the acquisition allocation in the book's functional base unit",
+                    )));
+                }
+                Some(AcquisitionAllocationSpec {
+                    unit_id: ctrl.spec.unit_id,
+                    consideration_mantissa: ctrl.spec.consideration_mantissa,
+                    historical_equity_mantissa: ctrl.spec.historical_equity_mantissa,
+                    goodwill_account_id: ctrl.spec.goodwill_account_id,
+                    goodwill_mantissa: ctrl.spec.goodwill_mantissa,
+                    components: ctrl
+                        .spec
+                        .components
+                        .iter()
+                        .map(|c| AcquisitionAllocationComponent {
+                            entity_id: c.entity_id,
+                            account_id: c.account_id,
+                            side: c.side,
+                            mantissa: c.mantissa,
+                            label: c.label.clone(),
+                        })
+                        .collect(),
+                    evidence_oid: ctrl.spec.evidence_oid,
+                })
+            }
+            many => {
+                return Ok(Err(refusal(
+                    format!(
+                        "{parent} -> {owned} has {} active acquisition allocations across different units; consolidation supports one unit per ownership link",
+                        many.len()
+                    ),
+                    "record acquisition allocation in the link's single reporting unit",
+                )));
+            }
+        };
         ownership.push(OwnershipSpec {
-            parent_entity: entity_id(book, parent),
-            subsidiary_entity: entity_id(book, owned),
+            parent_entity: parent_id,
+            subsidiary_entity: owned_id,
             ownership_bps: *bps,
             investment_account_id: investment,
             subsidiary_equity_account_ids: capital.clone(),
             nci_equity_account_id: nci,
             nci_income_account_id: nci_income,
             rounding_law: CONSOLIDATION_ROUNDING,
+            acquisition_allocation,
         });
     }
     let declared_inputs = if declared {
