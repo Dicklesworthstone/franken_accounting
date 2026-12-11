@@ -306,7 +306,10 @@ fn no_goodwill_purchase_price_mismatch_reconciles() {
 
         // Produce and independently verify offline bundle.
         let cp = ok_last_data(&book, &["checkpoint", "create", "--grant", "witness"]);
-        let signed = ok_last_data(&book, &["proof", "signed-checkpoint", "--state", text(&cp, "oid")]);
+        let signed = ok_last_data(
+            &book,
+            &["proof", "signed-checkpoint", "--state", text(&cp, "oid")],
+        );
         let key: [u8; 32] = unhex(text(&signed, "checkpoint_public_key"))
             .try_into()
             .expect("32-byte key");
@@ -471,7 +474,10 @@ fn certified_goodwill_replays_and_verifies() {
 
     // Produce a verifiable bundle and verify via BOTH fa_verify library AND standalone fa-verify binary!
     let cp = ok_last_data(&book, &["checkpoint", "create", "--grant", "witness"]);
-    let signed = ok_last_data(&book, &["proof", "signed-checkpoint", "--state", text(&cp, "oid")]);
+    let signed = ok_last_data(
+        &book,
+        &["proof", "signed-checkpoint", "--state", text(&cp, "oid")],
+    );
     let key_hex = text(&signed, "checkpoint_public_key").to_string();
     let key: [u8; 32] = unhex(&key_hex).try_into().expect("32-byte key");
     let bundle_path = dir.join("gw-p01.fab");
@@ -796,7 +802,15 @@ fn unbound_allocation_refuses_before_certificate() {
             &agent_tok,
         ],
     );
-    assert_eq!(code, 3, "agent direct write must refuse:\n{stdout}");
+    assert_eq!(
+        code, 7,
+        "agent direct write must safety-block (exit 7):\n{stdout}"
+    );
+    assert!(stdout.contains("FA-REF-011"), "{stdout}");
+    assert!(
+        stdout.contains("\"book\":null"),
+        "must refuse before book observation:\n{stdout}"
+    );
 
     let scoped_tok = dir.join("scoped.token").display().to_string();
     ok_events(
@@ -822,16 +836,15 @@ fn unbound_allocation_refuses_before_certificate() {
     );
     let (code, stdout, _) = run_fa(
         &book,
-        &[
-            "entity",
-            "acquisition-allocations",
-            "--token",
-            &scoped_tok,
-        ],
+        &["entity", "acquisition-allocations", "--token", &scoped_tok],
     );
     assert_eq!(
-        code, 3,
-        "period-scoped token must refuse whole-book acquisition-allocations:\n{stdout}"
+        code, 7,
+        "period-scoped token must safety-block whole-book acquisition-allocations (exit 7):\n{stdout}"
+    );
+    assert!(
+        stdout.contains("\"book\":null"),
+        "must refuse before book observation:\n{stdout}"
     );
 
     // Now have a distinct reviewer attest the AgentUpload document and verify admission succeeds!
@@ -856,7 +869,10 @@ fn unbound_allocation_refuses_before_certificate() {
     );
     let retained = format!("C:{}", text(cert_events[1].get("data").unwrap(), "oid"));
     let cp = ok_last_data(&book, &["checkpoint", "create", "--grant", "witness"]);
-    let signed = ok_last_data(&book, &["proof", "signed-checkpoint", "--state", text(&cp, "oid")]);
+    let signed = ok_last_data(
+        &book,
+        &["proof", "signed-checkpoint", "--state", text(&cp, "oid")],
+    );
     let key_hex = text(&signed, "checkpoint_public_key").to_string();
     let bundle_path = dir.join("neg.fab");
     let receipt_path = dir.join("neg.receipt");
