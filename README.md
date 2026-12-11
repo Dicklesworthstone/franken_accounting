@@ -428,6 +428,30 @@ rehearsals, and a Human must independently prepare and review a plan before
 trunk publication. Accrue and Defer are the first rule-backed Adjusting family;
 broader business-intent dispatch remains open on `fa-c34`.
 
+### Recognizing prepaid service revenue
+
+Select a live, wholly unapplied credit on a deferred revenue liability by
+its funding entry and zero-based leg. The inclusive dates define the service
+term. The forecast allocates by actual service days using cumulative rounding,
+so that all periods together release exactly the original credit.
+
+```bash
+fa schedule recognize --account DEFERRED --source <funding-vid> --leg 1 \
+  --start 2026-01-15 --end 2026-03-14 --book ./books/myco --json
+fa schedule recognize --account DEFERRED --source <funding-vid> --leg 1 \
+  --start 2026-01-15 --end 2026-03-14 --revenue SERVICE --key contract-42 \
+  --dry-run --plan-out contract-42.plan --book ./books/myco --json
+fa commit --plan contract-42.plan --grant read --book ./books/myco --json
+```
+
+The second command prepares one atomic batch at the current book head. For
+each nonzero release it debits the liability against the original funding leg
+and credits the revenue leaf on the last covered day of the fiscal period.
+Both legs keep the funding dimensions. The entry cites the funding evidence.
+Only commit publishes the batch. All releases must fit the native batch limits
+and satisfy the posting rules for every affected period. A changed funding
+balance requires a fresh review. Historical forecasts remain read-only.
+
 ### Timed holds and scheduled reversals
 
 The CLI and MCP accept the kernel's timed accounting inputs. A Pending intent

@@ -1,5 +1,301 @@
 use super::*;
 
+struct ReleaseBook {
+    dir: PathBuf,
+    book: PathBuf,
+    funding: String,
+    evidence: String,
+}
+
+impl ReleaseBook {
+    fn new(name: &str, amount: &str) -> std::io::Result<Self> {
+        let dir = tmp(name)?;
+        let book = dir.join("book");
+        let mut fixture = Self {
+            dir,
+            book,
+            funding: String::new(),
+            evidence: String::new(),
+        };
+        fixture.ok(&["book", "create", "--name", "Daily Service"]);
+        let chart = write(
+            &fixture.dir,
+            "chart.json",
+            r#"{"accounts":[
+                {"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
+                {"code":"2300","name":"Deferred service","type":"Liability","unit":"USD"},
+                {"code":"4000","name":"Service revenue","type":"Revenue","unit":"USD"}
+            ]}"#,
+        );
+        fixture.ok(&["chart", "import", &chart]);
+        fixture.ok(&["period", "create", "--fiscal-year", "2024"]);
+        fixture.ok(&["period", "open", "FY2024-P02"]);
+        fixture.ok(&[
+            "dimension",
+            "add",
+            "department",
+            "OPS",
+            "--name",
+            "Operations",
+            "--from",
+            "2024-01-01",
+        ]);
+        for account in ["2300", "4000"] {
+            fixture.ok(&["dimension", "require", "department", account]);
+        }
+        fixture.evidence = source_doc(&fixture.dir, &fixture.book);
+        let intent = write(
+            &fixture.dir,
+            "funding.json",
+            &format!(
+                r#"{{"effective_date":"2024-02-27","idempotency_key":"prepay","legs":[
+                    {{"side":"debit","account":"1000","amount":"{amount} USD"}},
+                    {{"side":"credit","account":"2300","amount":"{amount} USD","dimensions":{{"department":"OPS"}}}}
+                ]}}"#,
+            ),
+        );
+        let posted = fixture.ok(&["post", "--intent", &intent, "--evidence", &fixture.evidence]);
+        fixture.funding = field(&posted, "vid").unwrap().to_string();
+        Ok(fixture)
+    }
+
+    fn run(&self, args: &[&str]) -> (i32, String, String) {
+        let mut args = args.to_vec();
+        args.push("--json");
+        fa(Some(&self.book), &args)
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let (code, out, err) = self.run(args);
+        assert_eq!(code, 0, "{args:?}: {out} {err}");
+        out
+    }
+
+    fn head(&self) -> u64 {
+        field(&self.ok(&["book", "info"]), "known_at")
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    fn selectors(&self) -> Vec<&str> {
+        vec![
+            "schedule",
+            "recognize",
+            "--account",
+            "2300",
+            "--source",
+            &self.funding,
+            "--leg",
+            "1",
+            "--start",
+            "2024-02-28",
+            "--end",
+            "2024-03-01",
+        ]
+    }
+
+    fn plan_args<'a>(&'a self, path: &'a str) -> Vec<&'a str> {
+        let mut args = self.selectors();
+        args.extend([
+            "--revenue",
+            "4000",
+            "--key",
+            "service-release",
+            "--dry-run",
+            "--plan-out",
+            path,
+        ]);
+        args
+    }
+}
+
+#[test]
+fn recognition_plans_one_atomic_settlement_batch_and_retries_its_exact_receipt()
+-> std::io::Result<()> {
+    let f = ReleaseBook::new("recognition-release", "1.00")?;
+    let path = f.dir.join("release.plan").display().to_string();
+    let args = f.plan_args(&path);
+    let before = f.head();
+    // February is open, March is not. The later member must refuse the
+    // complete plan without publishing February or leaking a usable plan.
+    let (code, out, err) = f.run(&args);
+    assert_ne!(code, 0, "{out} {err}");
+    assert!(out.contains("batch member 1"), "{out} {err}");
+    assert!(!Path::new(&path).exists());
+    assert_eq!(f.head(), before);
+
+    f.ok(&["period", "open", "FY2024-P03"]);
+    let before = f.head();
+    let forecast = doc(&f.ok(&f.selectors()));
+    let planned = f.ok(&args);
+    assert_eq!(field(&planned, "event"), Some("batch_plan"));
+    let planned = doc(&planned);
+    let members = arr(&planned, "members");
+    assert_eq!(members.len(), 2);
+    for (index, (period, date, amount)) in [
+        ("FY2024-P02", "2024-02-29", "0.67 USD"),
+        ("FY2024-P03", "2024-03-01", "0.33 USD"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let entry = &members[index];
+        assert_eq!(text(entry, "class"), "Adjusting");
+        assert_eq!(text(entry, "period"), period);
+        assert_eq!(text(entry, "effective_date"), date);
+        assert_eq!(text(&arr(entry, "evidence")[0], "document_oid"), f.evidence);
+        let legs = arr(entry, "legs");
+        assert_eq!(legs.len(), 2);
+        assert_eq!(text(&legs[0], "account"), "2300");
+        assert_eq!(text(&legs[1], "account"), "4000");
+        assert_eq!(text(&legs[0], "amount"), amount);
+        assert_eq!(text(&legs[1], "amount"), amount);
+        assert_eq!(arr(&legs[0], "dimensions").len(), 1);
+        assert_eq!(arr(&legs[0], "dimensions"), arr(&legs[1], "dimensions"));
+        let applications = arr(&legs[0], "settles");
+        assert_eq!(applications.len(), 1);
+        assert_eq!(text(&applications[0], "entry"), f.funding);
+        assert_eq!(
+            text(&applications[0], "entry_digest"),
+            text(&forecast, "funding_digest")
+        );
+        assert_eq!(int(&applications[0], "ordinal"), Some(1));
+        assert_eq!(text(&applications[0], "amount"), amount);
+        assert!(arr(&legs[1], "settles").is_empty());
+    }
+    assert_ne!(text(&members[0], "vid"), text(&members[1], "vid"));
+    let saved = fa::BatchPlan::decode(&std::fs::read(&path)?).unwrap();
+    assert_eq!(saved.prepared_entries().len(), 2);
+    assert_eq!(saved.certificate().snapshot_seq.0, before);
+    assert_eq!(f.head(), before, "the review writes no releases");
+
+    let commit = ["commit", "--plan", &path, "--grant", "read"];
+    let posted = doc(&f.ok(&commit));
+    assert_eq!(posted.get("already_recorded"), Some(&Json::Bool(false)));
+    assert_eq!(text(&posted, "plan_digest"), text(&planned, "plan_digest"));
+    assert_eq!(f.head(), before + 1);
+    for (period, amount) in [("FY2024-P02", "0.67 USD"), ("FY2024-P03", "0.33 USD")] {
+        let activity = doc(&f.ok(&["tb", "--period", period, "--activity"]));
+        let rows = arr(&activity, "rows");
+        let deferred = rows.iter().find(|row| text(row, "code") == "2300").unwrap();
+        let earned = rows.iter().find(|row| text(row, "code") == "4000").unwrap();
+        assert_eq!(text(deferred, "debits"), amount);
+        assert_eq!(text(earned, "credits"), amount);
+    }
+    let retry = doc(&f.ok(&commit));
+    assert_eq!(retry.get("already_recorded"), Some(&Json::Bool(true)));
+    for key in ["outcome", "members", "recorded_at", "certificate_digest"] {
+        assert_eq!(retry.get(key), posted.get(key), "{key}");
+    }
+    let other = f.dir.join("repeat.plan").display().to_string();
+    assert_eq!(f.run(&f.plan_args(&other)).0, 2, "funding is exhausted");
+    assert!(!Path::new(&other).exists());
+    assert_eq!(f.head(), before + 1);
+    Ok(())
+}
+
+#[test]
+fn recognition_rejects_a_stale_batch_after_a_competing_application() -> std::io::Result<()> {
+    let f = ReleaseBook::new("recognition-stale", "1.00")?;
+    f.ok(&["period", "open", "FY2024-P03"]);
+    let path = f.dir.join("stale.plan").display().to_string();
+    f.ok(&f.plan_args(&path));
+    let refund = write(
+        &f.dir,
+        "refund.json",
+        &format!(
+            r#"{{"effective_date":"2024-02-28","idempotency_key":"partial-refund","legs":[
+                {{"side":"debit","account":"2300","amount":"0.25 USD","dimensions":{{"department":"OPS"}},
+                  "settles":[{{"entry":"{}","ordinal":1,"amount":"0.25 USD"}}]}},
+                {{"side":"credit","account":"1000","amount":"0.25 USD"}}
+            ]}}"#,
+            f.funding,
+        ),
+    );
+    f.ok(&["post", "--intent", &refund, "--evidence", &f.evidence]);
+    let after_refund = f.head();
+    let (code, out, err) = f.run(&["commit", "--plan", &path, "--grant", "read"]);
+    assert_eq!(code, 6, "{out} {err}");
+    assert!(out.contains("FA-REF-034"), "{out}");
+    let fresh = f.dir.join("fresh.plan").display().to_string();
+    assert_eq!(f.run(&f.plan_args(&fresh)).0, 2);
+    assert!(!Path::new(&fresh).exists());
+    let open = doc(&f.ok(&["open-items", "--account", "2300"]));
+    let item = arr(&open, "items")
+        .iter()
+        .find(|row| text(row, "entry") == f.funding)
+        .unwrap();
+    assert_eq!(text(item, "open"), "0.75 USD");
+    assert_eq!(text(item, "applied"), "0.25 USD");
+    assert_eq!(f.head(), after_refund);
+    Ok(())
+}
+
+#[test]
+fn recognition_skips_zero_releases_and_admits_planning_before_source_observation()
+-> std::io::Result<()> {
+    let f = ReleaseBook::new("recognition-tiny", "0.01")?;
+    f.ok(&["period", "open", "FY2024-P03"]);
+    let token = f.dir.join("reader.token").display().to_string();
+    f.ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "recognition-reader",
+        "--profile",
+        "human",
+        "--op",
+        "read",
+        "--out",
+        &token,
+        "--grant",
+        "issue_capability",
+    ]);
+    let before = f.head();
+    let path = f.dir.join("tiny.plan").display().to_string();
+    let mut denied = f.plan_args(&path);
+    denied.extend(["--token", &token]);
+    let (code, out, err) = f.run(&denied);
+    assert_eq!(code, 7, "{out} {err}");
+    let refusal = json::parse(out.trim()).unwrap();
+    assert_eq!(refusal.get("book"), Some(&Json::Null));
+    assert_eq!(refusal.get("coordinate"), Some(&Json::Null));
+    assert!(!Path::new(&path).exists());
+    for extra in [
+        vec!["--revenue", "4000", "--key", "unreviewed"],
+        vec!["--dry-run", "--revenue", "1000", "--key", "cash"],
+        vec!["--dry-run", "--revenue", "4000"],
+        vec!["--dry-run", "--key", "missing-account"],
+        vec![
+            "--dry-run",
+            "--revenue",
+            "4000",
+            "--key",
+            "historical",
+            "--as-known-at",
+            "HEAD",
+        ],
+        vec!["--plan-out", &path],
+    ] {
+        let mut args = f.selectors();
+        args.extend(extra);
+        let (code, out, err) = f.run(&args);
+        assert_eq!(code, 2, "{args:?}: {out} {err}");
+    }
+    assert!(!Path::new(&path).exists());
+    assert_eq!(f.head(), before);
+    // HalfEven rounds the cumulative 2/3-cent target to one cent in
+    // February. March has no effect and must not get a zero-value entry.
+    let planned = doc(&f.ok(&f.plan_args(&path)));
+    let members = arr(&planned, "members");
+    assert_eq!(members.len(), 1);
+    assert_eq!(text(&members[0], "period"), "FY2024-P02");
+    assert_eq!(text(&arr(&members[0], "legs")[0], "amount"), "0.01 USD");
+    assert_eq!(f.head(), before);
+    Ok(())
+}
+
 #[test]
 fn recognition_forecast_binds_live_funding_and_refuses_an_unattributed_refund()
 -> std::io::Result<()> {

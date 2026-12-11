@@ -1,6 +1,9 @@
-//! Read-only preview for a prepayment earned evenly by service day.
+//! Forecast a prepayment earned evenly by service day, or prepare its exact
+//! native batch plan. Only the ordinary commit command publishes that plan.
+use fa::{PostBatch, PostIntent};
 use fa_model::{
-    AccountType, EntryClass, account_vid,
+    AccountType, EntryClass, EntryPayload, LegPayload, Settlement, account_vid, domain_digest,
+    limits::MAX_IDEMPOTENCY_KEY_BYTES,
     service_recognition::{MAX_SERVICE_PERIODS, daily_releases},
 };
 use fa_money::{Amount, RoundingLaw, Side, UnitKind};
@@ -10,7 +13,7 @@ use crate::args::Args;
 use crate::cli::{Ctx, Fail, hex, parse_vid, render_amount, usage};
 use crate::json::{Json, obj, s};
 
-const USAGE: &str = "fa schedule recognize --account <deferred revenue liability> --source <funding entry VID> --leg <ordinal> --start <first service date> --end <last service date, inclusive> [--rounding-law HalfEven] [--as-known-at SEQ]";
+const USAGE: &str = "fa schedule recognize --account <deferred revenue liability> --source <funding entry VID> --leg <ordinal> --start <first service date> --end <last service date, inclusive> [--rounding-law HalfEven] [--as-known-at SEQ | --revenue <code> --key <batch key> --dry-run [--plan-out <new file>]]";
 
 pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if args.positional.as_slice() != ["schedule", "recognize"] {
@@ -29,6 +32,9 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 | "--end"
                 | "--rounding-law"
                 | "--as-known-at"
+                | "--revenue"
+                | "--key"
+                | "--plan-out"
                 | "--book"
                 | "--keys"
                 | "--as"
@@ -47,11 +53,42 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if args.switches.iter().any(|name| {
         !matches!(
             name.as_str(),
-            "--json" | "--no-color" | "--help" | "--version"
+            "--json" | "--no-color" | "--help" | "--version" | "--dry-run"
         )
     }) {
-        return Err(usage("unsupported recognition forecast switch", USAGE));
+        return Err(usage("unsupported recognition switch", USAGE));
     }
+    crate::cli::check_post_planning_options(args)?;
+    let plan = if args.switch("--dry-run") {
+        if args.flag("--as-known-at").is_some() {
+            return Err(usage(
+                "a release plan requires current funding and period state, not a historical prefix",
+                USAGE,
+            ));
+        }
+        let revenue = args.require("--revenue", "<credit-normal revenue account>")?;
+        let key = args.require("--key", "<batch idempotency key>")?;
+        if revenue.trim().is_empty()
+            || key.trim().is_empty()
+            || key.len() > MAX_IDEMPOTENCY_KEY_BYTES
+        {
+            return Err(usage(
+                format!(
+                    "release planning needs a revenue account and a nonblank batch key of at most {MAX_IDEMPOTENCY_KEY_BYTES} bytes"
+                ),
+                USAGE,
+            ));
+        }
+        Some((revenue, key))
+    } else {
+        if args.flag("--revenue").is_some() || args.flag("--key").is_some() {
+            return Err(usage(
+                "--revenue and --key require --dry-run to prepare a release plan",
+                USAGE,
+            ));
+        }
+        None
+    };
     let code = args.require("--account", "<deferred revenue liability account>")?;
     let source = args.require("--source", "<32-hex funding entry VID>")?;
     if source.len() != 32 || !source.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -79,7 +116,18 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let rounding = RoundingLaw::from_name(args.flag("--rounding-law").unwrap_or("HalfEven"))
         .ok_or_else(|| usage("choose a registered rounding law", USAGE))?;
-    let cap = ctx.capability(args, &["read"])?;
+    let cap = if plan.is_some() {
+        let cap = ctx.capability(args, &["read", "post"])?;
+        fa_policy::require(
+            &cap,
+            fa_policy::Op::Post,
+            "planning service revenue releases",
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        cap
+    } else {
+        ctx.capability(args, &["read"])?
+    };
     let who = cap.holder();
     let (mut book, at) = ctx.books.open_whole_book_at(args, &ctx.out, &cap)?;
     book.prepare_report_history(who, &cap, Some(at))??;
@@ -209,6 +257,93 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let releases = daily_releases(amount.into(), start, end, rounding, periods)
         .map_err(|error| usage(error, USAGE))?;
+    if let Some((revenue_code, key)) = plan {
+        let revenue = account_vid(book.context().book_id, revenue_code);
+        if !scope.accounts_at(at)??.iter().any(|row| {
+            row.vid == revenue
+                && row.is_leaf
+                && row.account_type == AccountType::REVENUE.0
+                && row.normal_balance == 1
+        }) {
+            return Err(usage(
+                "--revenue must name a credit-normal revenue leaf in this book",
+                USAGE,
+            ));
+        }
+        let source = retained
+            .proposal
+            .legs
+            .get(usize::from(ordinal))
+            .ok_or_else(|| {
+                Fail::Internal("funding leg disappeared from its retained entry".into())
+            })?;
+        let target = retained.entry_ref(entry);
+        let mut members = Vec::with_capacity(releases.len());
+        for part in &releases {
+            // Rounding can defer a whole period's earnings to the next one.
+            // A zero target difference has no monetary effect to publish.
+            if part.charge.mantissa == 0 {
+                continue;
+            }
+            let charge: Amount = part.charge.into();
+            let mut debit = LegPayload::simple(Side::Debit, account, charge);
+            debit.dimension_set = source.dimension_set.clone();
+            debit.settles.push(Settlement {
+                target,
+                ordinal,
+                amount: charge,
+            });
+            let mut credit = LegPayload::simple(Side::Credit, revenue, charge);
+            credit.dimension_set = source.dimension_set.clone();
+            let member_key = domain_digest(
+                b"fa:service-recognition:member:v1",
+                &[
+                    key.as_bytes(),
+                    &target.vid.0.to_le_bytes(),
+                    &target.entry_digest,
+                    &ordinal.to_le_bytes(),
+                    &revenue.0.to_le_bytes(),
+                    &start.0.to_le_bytes(),
+                    &end.0.to_le_bytes(),
+                    rounding.name().as_bytes(),
+                    part.period.as_bytes(),
+                ],
+            );
+            let effective = part
+                .end
+                .pred()
+                .map_err(|error| usage(error.to_string(), USAGE))?;
+            let description = format!(
+                "Service revenue from {start} through {last}, {} service days in {} ({})",
+                part.days,
+                part.period,
+                rounding.name(),
+            );
+            let mut proposal = crate::asset::charge_template(
+                &book,
+                who,
+                &part.period,
+                effective,
+                hex(&member_key).into_bytes(),
+                &description,
+                retained.proposal.evidence.clone(),
+            )?;
+            proposal.legs = vec![debit, credit];
+            proposal.unit_totals = EntryPayload::fold_unit_totals(&proposal.legs)
+                .map_err(|error| usage(error.to_string(), USAGE))?;
+            members.push(
+                PostIntent::new(proposal, Vec::new())
+                    .map_err(|error| usage(error.to_string(), USAGE))?,
+            );
+        }
+        let batch = PostBatch::new(key.as_bytes().to_vec(), members)
+            .map_err(|error| usage(error.to_string(), USAGE))?;
+        // Every settlement is against the same authenticated funding leg.
+        // Native staging sees preceding applications and checks all periods
+        // together. The resulting certificate binds the exact book prefix.
+        let prepared = book.plan_batch(batch, &cap)??;
+        return crate::cli::emit_batch_plan(&ctx.out, &book, &ctx.files, args, &prepared, &cap);
+    }
     let mut rows = Vec::with_capacity(releases.len());
     for part in releases {
         rows.push(obj(vec![
