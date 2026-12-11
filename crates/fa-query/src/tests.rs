@@ -609,6 +609,187 @@ fn a_pipeline_refuses_unbound_calls_ambiguous_names_and_unsupported_shapes() {
     );
 }
 
+#[test]
+fn lineage_net_is_a_pure_entry_stage_after_the_native_source() {
+    // The plan's example is valid profile syntax. The substrate separately
+    // checks whether kind/reason_code exist in the stored graph schema.
+    let text = "MATCH (e:Entry)-[s:SUPERSEDES {kind:'Restates'}]->(t:Entry) \
+                CALL fa.lineage_net(t) YIELD net_legs \
+                RETURN t, e, s.reason_code, net_legs \
+                FOR PERIOD 'FY2024-Q4' AS KNOWN AT 42;";
+    let (profile, query) = native(text);
+    assert_eq!(profile.known_at, KnownAt::Seq(42));
+    assert!(query.open_amount().is_none());
+    assert!(query.aggregation().is_none());
+    assert_eq!(
+        query.statement(42),
+        "MATCH (e:Entry)-[s:SUPERSEDES {kind:'Restates'}]->(t:Entry), (t)-[:IN_PERIOD]->(__fa_period:Period) FOR SYSTEM_TIME AS OF SEQ 42 WHERE __fa_period.code = 'FY2024-Q4' RETURN t AS __fa_c0, e AS __fa_c1, s.reason_code AS __fa_c2"
+    );
+    let stage = query.lineage_net().unwrap();
+    assert_eq!(stage.input_columns(), 3);
+    assert_eq!(stage.parameter(), "__fa_rows");
+    assert_eq!(stage.columns(), ["t", "e", "s.reason_code", "net_legs"]);
+    assert_eq!(
+        stage.statement(42),
+        "UNWIND $__fa_rows AS __fa_row FOR SYSTEM_TIME AS OF SEQ 42 WITH __fa_row.c0 AS __fa_c0, __fa_row.c1 AS __fa_c1, __fa_row.c2 AS __fa_c2, __fa_row.net_legs AS net_legs RETURN __fa_c0, __fa_c1, __fa_c2, net_legs;"
+    );
+    let (certified, same) = native(&format!("EXPLAIN (CERTIFICATE) {text}"));
+    assert!(certified.certify);
+    assert_eq!(query, same);
+    let (_, aliased) = native(
+        "MATCH (e:Entry) CALL fa.lineage_net(e) YIELD net_legs RETURN net_legs AS positions;",
+    );
+    assert_eq!(aliased.lineage_net().unwrap().columns(), ["positions"]);
+}
+
+#[test]
+fn lineage_source_selectors_and_carried_properties_survive_historical_range_binding() {
+    let (_, query) = native(
+        "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry) WHERE e.class = 3 \
+         CALL fa.lineage_net(t) YIELD net_legs WHERE s.reason_code = 2 \
+         RETURN t AS target, s.reason_code AS reason, net_legs AS positions \
+         ORDER BY reason DESC SKIP 1 LIMIT 5 FOR PERIOD 'A'..'B' \
+         EFFECTIVE BETWEEN '2026-01-01' AND '2026-03-31' AS KNOWN AT 17",
+    );
+    assert!(query.period_range());
+    let bound = query.bind_period_range(100, 200);
+    assert!(!bound.period_range());
+    assert_eq!(query.lineage_net(), bound.lineage_net());
+    let source = bound.statement(17);
+    assert!(source.contains("(t)-[:IN_PERIOD]->(__fa_period:Period)"));
+    assert!(source.contains("__fa_period.period_start >= 100 AND __fa_period.period_end <= 200"));
+    assert!(source.contains(&format!(
+        "t._fa_effective_day >= {} AND t._fa_effective_day <= {}",
+        DateDay::parse("2026-01-01").unwrap().0,
+        DateDay::parse("2026-03-31").unwrap().0,
+    )));
+    assert!(source.contains("AND (e.class = 3)"));
+    assert!(source.ends_with("RETURN t AS __fa_c0, s.reason_code AS __fa_c1"));
+    assert!(!source.contains("s.reason_code = 2"));
+    assert_eq!(query.bound_period_range(&source, 17), Some((100, 200)));
+    let stage = bound.lineage_net().unwrap();
+    assert_eq!(stage.input_columns(), 2);
+    assert_eq!(stage.columns(), ["target", "reason", "positions"]);
+    assert_eq!(
+        stage.statement(17),
+        "UNWIND $__fa_rows AS __fa_row FOR SYSTEM_TIME AS OF SEQ 17 WITH __fa_row.c0 AS __fa_c0, __fa_row.c1 AS __fa_c1, __fa_row.net_legs AS net_legs WHERE __fa_c1 = 2 RETURN __fa_c0 AS target, __fa_c1 AS reason, net_legs AS positions ORDER BY reason DESC SKIP 1 LIMIT 5"
+    );
+    let (_, with_legs) = native(
+        "MATCH (e:Entry)-[:HAS_LEG]->(l:Leg), (other:Entry)-[:HAS_LEG]->(m:Leg) \
+         CALL fa.lineage_net(e) YIELD net_legs RETURN l.side, m.side, net_legs \
+         FOR PERIOD 'FY2026-P03' EFFECTIVE AT '2026-03-31'",
+    );
+    let source = with_legs.statement(7);
+    assert!(source.contains("(e)-[:IN_PERIOD]->(__fa_period:Period)"));
+    assert!(source.contains("e._fa_effective_day <="));
+    assert!(!source.contains("l._fa_effective_day"));
+    assert!(!source.contains("m._fa_effective_day"));
+    assert!(!source.contains("other._fa_effective_day"));
+}
+
+#[test]
+fn lineage_net_requires_an_entry_binding_and_one_unambiguous_yield() {
+    let good = "MATCH (e:Entry) CALL fa.lineage_net(e) YIELD net_legs RETURN net_legs";
+    for text in [
+        good.replace("fa.lineage_net(e)", "fa.lineage_net(m)"),
+        good.replace("fa.lineage_net(e)", "fa.lineage_net('e')"),
+        good.replace("(e:Entry)", "(e:Leg)"),
+        good.replace("(e:Entry)", "(e:Account)"),
+        good.replace("YIELD net_legs", "YIELD open, age_days"),
+        good.replace("YIELD net_legs", "YIELD net_legs AS positions"),
+        good.replace("YIELD net_legs", "YIELD net_legs, root"),
+        good.replace("(e:Entry)", "(e:Entry), (net_legs:Account)"),
+        good.replace("(e:Entry)", "(e:Entry)-[net_legs:SUPERSEDES]->(t:Entry)"),
+        good.replace("RETURN net_legs", "RETURN net_legs AS e"),
+        good.replace("RETURN net_legs", "RETURN e.class AS net_legs"),
+        good.replace("RETURN net_legs", "RETURN *"),
+        good.replace("RETURN net_legs", "WITH net_legs RETURN net_legs"),
+        good.replace("RETURN net_legs", "MATCH (x:Entry) RETURN net_legs"),
+        good.replace(
+            "RETURN net_legs",
+            "CALL fa.lineage_net(e) YIELD net_legs RETURN net_legs",
+        ),
+        good.replace(
+            "RETURN net_legs",
+            "CALL fa.open_amount(e) YIELD open, age_days RETURN net_legs",
+        ),
+        format!("EXPLAIN (CERTIFICATE) {good} AT BRANCH 'scenario:forecast'"),
+    ] {
+        assert_eq!(refused(&text).law, Law::Profile, "{text}");
+    }
+    let (scenario, _) = native(&format!("{good} AT BRANCH 'scenario:forecast'"));
+    assert!(!scenario.certify);
+    let (_, names) = native(
+        "MATCH (e:Entry), (open:Account) CALL fa.lineage_net(e) YIELD net_legs \
+         RETURN open.code, e.net_legs AS source_name, net_legs AS positions ORDER BY source_name",
+    );
+    assert_eq!(
+        names.lineage_net().unwrap().columns(),
+        ["open.code", "source_name", "positions"]
+    );
+    let (_, map) = native(
+        "MATCH (e:Entry) CALL fa.lineage_net(e) YIELD net_legs \
+         RETURN {net_legs: e.class} AS source, net_legs AS positions",
+    );
+    assert!(
+        map.statement(9)
+            .ends_with("RETURN e AS __fa_c0, e.class AS __fa_c1")
+    );
+    assert!(
+        map.lineage_net()
+            .unwrap()
+            .statement(9)
+            .contains("RETURN {net_legs: __fa_c1} AS source, net_legs AS positions")
+    );
+}
+
+#[test]
+fn lineage_net_and_its_aliases_remain_opaque_to_native_amount_operations() {
+    let prefix = "MATCH (e:Entry) CALL fa.lineage_net(e) YIELD net_legs";
+    for suffix in [
+        "WHERE net_legs IS NOT NULL RETURN net_legs",
+        "RETURN net_legs ORDER BY net_legs",
+        "RETURN net_legs AS positions ORDER BY positions",
+        "RETURN net_legs AS positions, positions",
+        "RETURN net_legs AS positions LIMIT positions",
+        "RETURN net_legs AS positions, {result: positions}",
+        "RETURN net_legs[0]",
+        "RETURN net_legs[0].net_debit",
+        "RETURN net_legs.net_debit",
+        "RETURN net_legs + 1",
+        "RETURN net_legs = []",
+        "RETURN SIZE(net_legs)",
+        "RETURN COUNT(net_legs)",
+        "RETURN SUM(net_legs)",
+        "RETURN [net_legs]",
+        "RETURN {positions: net_legs}",
+        "RETURN {outer: {positions: net_legs}}",
+        "RETURN CASE WHEN e.class = 3 THEN net_legs ELSE [] END",
+    ] {
+        let text = format!("{prefix} {suffix}");
+        let refusal = refused(&text);
+        assert_eq!(refusal.law, Law::Amount, "{text}");
+        assert!(refusal.message.contains("opaque"), "{text}: {refusal:?}");
+    }
+    let prefix = "MATCH (e:Entry)-[:HAS_LEG]->(l:Leg) CALL fa.lineage_net(e) YIELD net_legs";
+    for suffix in [
+        "RETURN SUM(l.amount), net_legs",
+        "WHERE l.amount > 0 RETURN net_legs",
+        "RETURN l.amount AS amount, net_legs ORDER BY amount",
+    ] {
+        let text = format!("{prefix} {suffix}");
+        assert_eq!(refused(&text).law, Law::Amount, "{text}");
+    }
+    let (_, projected) = native(&format!(
+        "{prefix} RETURN l.amount AS amount, l.unit_id AS unit, net_legs"
+    ));
+    assert!(projected.statement(4).contains("l.amount AS __fa_c1"));
+    assert_eq!(
+        projected.lineage_net().unwrap().columns(),
+        ["amount", "unit", "net_legs"]
+    );
+}
+
 /// Plan §7.4: a restatement view is a known-at selector of one period's
 /// report. It compiles to the one system-time clause, the sequence the
 /// caller resolves, and refuses without a period, beside another known-at

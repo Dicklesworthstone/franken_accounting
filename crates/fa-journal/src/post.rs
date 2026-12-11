@@ -6545,13 +6545,16 @@ pub fn explain_entry_lineage<V: asupersync::fs::Vfs + Clone>(
     };
     let mut entries = Vec::new();
     let all_rows = crate::op_witness::vertices_at(db, seq)?;
+    let mut migration_runs = BTreeMap::new();
     for row in all_rows {
         if !row.labels.contains(&label::ENTRY) {
             continue;
         }
         let entry = crate::entry_storage::decode_at(db, &row, seq)?;
         let created_at = row.created_at;
-        if entry.proposal.book_id == book.book_id {
+        if entry.proposal.book_id == book.book_id
+            && migration::visible_at(db, &entry, seq, &mut migration_runs)?
+        {
             entries.push((row.vid, entry, created_at));
         }
     }

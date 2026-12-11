@@ -38,6 +38,9 @@
 //! - one `CALL fa.open_amount(l) YIELD open, age_days` inside a MATCH
 //!   pipeline with an explicit `EFFECTIVE AT` cutoff: source values and a
 //!   native row continuation, with unit provenance retained for exact sums;
+//! - one `CALL fa.lineage_net(e) YIELD net_legs` inside a MATCH pipeline:
+//!   the complete historical correction component's exact net positions,
+//!   carried as an opaque value through a native row continuation;
 //! - `EXPLAIN (CERTIFICATE)` leading the statement: the caller certifies the
 //!   result, as `fa query --certify` does.
 //!
@@ -52,7 +55,7 @@ mod law;
 mod lex;
 mod pipeline;
 
-pub use pipeline::OpenAmount;
+pub use pipeline::{LineageNet, OpenAmount};
 
 pub use aggregate::{Aggregation, Column, Function, Value};
 
@@ -191,11 +194,13 @@ pub struct Native {
     /// day bounds ([`Native::bind_period_range`]).
     period_range: bool,
     open_amount: Option<OpenAmount>,
+    lineage_net: Option<LineageNet>,
 }
 
 impl Native {
-    /// The native source statement at `known_at`. With [`Self::open_amount`],
-    /// the caller derives per-row values before running its continuation.
+    /// The native source statement at `known_at`. With [`Self::open_amount`]
+    /// or [`Self::lineage_net`], the caller derives per-row values before
+    /// running its continuation.
     #[must_use]
     pub fn statement(&self, known_at: u64) -> String {
         format!(
@@ -233,6 +238,7 @@ impl Native {
             aggregation: self.aggregation.clone(),
             period_range: false,
             open_amount: self.open_amount.clone(),
+            lineage_net: self.lineage_net.clone(),
         }
     }
 
@@ -277,6 +283,15 @@ impl Native {
     #[must_use]
     pub fn open_amount(&self) -> Option<&OpenAmount> {
         self.open_amount.as_ref()
+    }
+
+    /// A pure per-row palimpsest procedure between this native source read
+    /// and a second native continuation. Source selectors choose entries;
+    /// the caller folds each entry's complete connected component at the
+    /// recorded prefix and supplies its opaque exact net positions.
+    #[must_use]
+    pub fn lineage_net(&self) -> Option<&LineageNet> {
+        self.lineage_net.as_ref()
     }
 }
 
@@ -392,7 +407,7 @@ pub fn rewrite(text: &str) -> Result<Profiled, Refusal> {
     let selection = if lexed.word(0, "CALL") {
         call(&lexed, &selectors)?
     } else {
-        Selection::Native(native(&lexed, &selectors)?)
+        Selection::Native(native(&lexed, &selectors, None)?)
     };
     Ok(Profiled {
         known_at: selectors.known_at.unwrap_or(KnownAt::Head),
@@ -1129,7 +1144,11 @@ pub(crate) fn clause_word(lexed: &Lexed<'_>, i: usize) -> bool {
     lexed.root(i) && !is_name_position(lexed, i) && CLAUSES.iter().any(|c| lexed.word(i, c))
 }
 
-fn native(lexed: &Lexed<'_>, selectors: &Selectors) -> Result<Native, Refusal> {
+fn native(
+    lexed: &Lexed<'_>,
+    selectors: &Selectors,
+    selector_entry: Option<&str>,
+) -> Result<Native, Refusal> {
     if !lexed.word(0, "MATCH") {
         return Err(Refusal::new(
             Law::Profile,
@@ -1195,14 +1214,18 @@ fn native(lexed: &Lexed<'_>, selectors: &Selectors) -> Result<Native, Refusal> {
             .filter_map(|n| n.var.as_deref())
             .collect();
         if let Some(code) = &selectors.period {
-            match (legs.as_slice(), entries.as_slice()) {
-                ([leg], _) => {
+            match (selector_entry, legs.as_slice(), entries.as_slice()) {
+                (Some(entry), _, _) => {
+                    head.truncate(head.trim_end().len());
+                    head.push_str(&format!(", ({entry})-[:IN_PERIOD]->(__fa_period:Period)"));
+                }
+                (None, [leg], _) => {
                     head.truncate(head.trim_end().len());
                     head.push_str(&format!(
                         ", (__fa_entry:Entry)-[:HAS_LEG]->({leg}), (__fa_entry)-[:IN_PERIOD]->(__fa_period:Period)"
                     ));
                 }
-                ([], [entry]) => {
+                (None, [], [entry]) => {
                     head.truncate(head.trim_end().len());
                     head.push_str(&format!(", ({entry})-[:IN_PERIOD]->(__fa_period:Period)"));
                 }
@@ -1224,21 +1247,25 @@ fn native(lexed: &Lexed<'_>, selectors: &Selectors) -> Result<Native, Refusal> {
             }
         }
         if let Some(effective) = &selectors.effective {
-            let [leg] = legs.as_slice() else {
-                return Err(Refusal::new(
-                    Law::Profile,
-                    0,
-                    "EFFECTIVE selects legs by effective date: bind exactly one leg (l:Leg) in the first MATCH",
-                    "MATCH (l:Leg)-[:POSTS_TO]->(a:Account) RETURN a.code, COUNT(*) AS legs EFFECTIVE AT '2026-03-31'",
-                ));
+            let selected = match (selector_entry, legs.as_slice()) {
+                (Some(entry), _) => entry,
+                (None, [leg]) => *leg,
+                _ => {
+                    return Err(Refusal::new(
+                        Law::Profile,
+                        0,
+                        "EFFECTIVE selects legs by effective date: bind exactly one leg (l:Leg) in the first MATCH",
+                        "MATCH (l:Leg)-[:POSTS_TO]->(a:Account) RETURN a.code, COUNT(*) AS legs EFFECTIVE AT '2026-03-31'",
+                    ));
+                }
             };
             // Both bounds inclusive, as BETWEEN has always compiled.
             filters.push(match effective {
                 EffectiveSelector::AsOf(through) => {
-                    format!("{leg}._fa_effective_day <= {}", through.0)
+                    format!("{selected}._fa_effective_day <= {}", through.0)
                 }
                 EffectiveSelector::Range { start, end } => format!(
-                    "{leg}._fa_effective_day >= {} AND {leg}._fa_effective_day <= {}",
+                    "{selected}._fa_effective_day >= {} AND {selected}._fa_effective_day <= {}",
                     start.0,
                     end.0 - 1
                 ),
@@ -1285,6 +1312,7 @@ fn native(lexed: &Lexed<'_>, selectors: &Selectors) -> Result<Native, Refusal> {
             .as_deref()
             .is_some_and(|code| code.contains("..")),
         open_amount: None,
+        lineage_net: None,
     })
 }
 

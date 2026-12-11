@@ -8,6 +8,11 @@
 //! v2 query certificate binds both reads and the regenerated parameters. Non-items
 //! (including Pending legs) yield NULL, which a native `open IS NOT NULL`
 //! or age predicate may exclude before an exact aggregate.
+//! A per-row `fa.lineage_net` call projects exact native-unit positions of
+//! the selected Entry's complete lineage at that recorded prefix. Civil
+//! selectors choose the Entry; they never cut corrections out of its fold.
+//! Its opaque vector retains account, unit and dimension identities, and
+//! staged migration entries yield NULL until their run becomes visible.
 //!
 //! The rows are the graph as recorded at that sequence: every committed
 //! vertex and edge, pending holds and staged migration chunks included. A
@@ -399,7 +404,7 @@ fn result_of(
 
 /// The native evidence of one execution. A pipeline retains its source
 /// read as well as its continuation; neither stage alone certifies the
-/// journal-derived open amounts between them.
+/// journal-derived accounting values between them.
 struct ExecutedQuery {
     rows: QueryRows,
     native: NativeResultCertificate,
@@ -429,7 +434,7 @@ fn execute<V: Vfs + Clone>(
         None => native,
     };
     let statement = native.statement(seq.0);
-    if let Some(procedure) = native.open_amount() {
+    if let Some(procedure) = pipeline::Procedure::of(native) {
         return pipeline::execute(db, cx, book, native, procedure, seq);
     }
     let (result, certificate) = match db.execute_certified(
