@@ -172,6 +172,59 @@ impl Book {
             .and_then(|view| view.ok_or_else(|| unknown(name))))
     }
 
+    /// Derive the stable idempotency key for a counterfactual invoice in the
+    /// owned scenario `name` under `Post` plan authority (without requiring
+    /// whole-book `Read` or disclosing any other intent payload).
+    ///
+    /// Legacy pre-namespace invoices keep their raw key when already retained
+    /// in `name` so exact retries and stock/service switches never create a
+    /// second sale; new invoices use `H("fa:scenario-invoice-key:v1" ‖ vid ‖ key)`.
+    pub fn scope_scenario_invoice_key(
+        &self,
+        capability: &fa_journal::Capability,
+        name: &str,
+        key: &[u8],
+    ) -> Outcome<Vec<u8>> {
+        if let Err(refusal) = self.admit_scenario_plan(capability)? {
+            return Ok(Err(refusal));
+        }
+        let Some(view) = self.scenario_internal(name)? else {
+            return Ok(Err(Refusal::new(
+                code::SCENARIO_UNKNOWN,
+                exit::REFUSAL,
+                format!("this book has no scenario named `{name}`"),
+                "plan §15.2 (counterfactual invoices)",
+                "select an existing owned scenario with --scenario <name>",
+            )));
+        };
+        if view.body.owner != capability.holder() {
+            return Ok(Err(Refusal::new(
+                code::CAPABILITY,
+                exit::SAFETY,
+                "only the scenario's owner may prepare its invoices",
+                "plan §15.2 (a scenario is its owner's counterfactual intent log)",
+                "fork your own scenario with fa scenario fork <name>",
+            )));
+        }
+        if view
+            .intents
+            .iter()
+            .any(|planned| planned.intent.proposal().idempotency_key == key)
+        {
+            return Ok(Ok(key.to_vec()));
+        }
+        let digest = domain_digest(
+            b"fa:scenario-invoice-key:v1",
+            &[&view.vid.0.to_le_bytes(), key],
+        );
+        let mut hex = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        Ok(Ok(hex.into_bytes()))
+    }
+
     /// Derive a disposal solely from this scenario's fork and prior intents.
     /// Submit its proposal with [`Book::run_in_scenario`]; trunk refuses it.
     pub fn prepare_lot_disposal_in_scenario(
@@ -900,17 +953,34 @@ fn scratch_request(
     intent: fa_journal::PostIntent,
     planner: &fa_journal::Capability,
 ) -> Outcome<PostRequest> {
-    let principal = intent.proposal().principal_ref;
-    let observes_roles = intent.proposal().class == fa_model::EntryClass::CLOSING
-        || intent.proposal().extensions.iter().any(|(tag, _)| {
+    let proposal = intent.proposal();
+    let principal = proposal.principal_ref;
+    let source_bound_fx = proposal.class != fa_model::EntryClass::REVERSAL
+        && proposal.base_totals.as_ref().is_some_and(|totals| {
+            matches!(
+                fa_journal::FxLawId::from_oid(&totals.fx_law_oid),
+                Some(
+                    fa_journal::FxLawId::SettlementCarryingBasis
+                        | fa_journal::FxLawId::SettlementAllocatedCarrying
+                        | fa_journal::FxLawId::SettlementSpotCarrying
+                )
+            )
+        });
+    let observes_roles = proposal.class == fa_model::EntryClass::CLOSING
+        || source_bound_fx
+        || proposal.extensions.iter().any(|(tag, _)| {
             matches!(
                 *tag,
                 fa_model::entry::PRIOR_PERIOD_ADJUSTMENT_EXTENSION
                     | fa_model::entry::LOT_DISPOSAL_EXTENSION
+                    | fa_model::entry::FX_REVALUATION_EXTENSION
+                    | fa_model::entry::FX_SETTLEMENT_VALUATION_EXTENSION
+                    | fa_model::entry::FX_SETTLEMENT_TERMS_EXTENSION
+                    | fa_model::entry::ASSET_CHARGE_EXTENSION
             )
         });
     if observes_roles
-        && let Err(denial) = fa_policy::admit_read(planner, principal, intent.proposal().book_id)
+        && let Err(denial) = fa_policy::admit_read(planner, principal, proposal.book_id)
             .and_then(|()| fa_policy::reach(planner, &fa_policy::Reach::whole_book(true), None))
     {
         return Ok(Err(fa_journal::policy::refusal(&denial)));

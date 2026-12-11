@@ -7925,14 +7925,16 @@ pub(crate) fn plan_document_into_scenario(
     let who = ctx.principal(args);
     // A dependent EntryRef binds its scenario target, including its seal.
     let reads_target = !batch_plan::dependency_targets(doc)?.is_empty();
-    // A PPA rehearsal reads retained-earnings role history. These implied
-    // ops apply only to the embedded owner; a bound capability is unchanged.
-    let implied: &[&str] = if doc.get("relates_to").is_some() || args.flag("--relates-to").is_some()
-    {
-        &["read", "post"]
-    } else {
-        crate::fx::posting_ops(doc)
-    };
+    // A PPA rehearsal reads retained-earnings role history; dependent targets
+    // materialize the owned scenario via `book.scenario`. These implied ops
+    // apply only to the embedded owner; a bound capability or explicit `--grant`
+    // is unchanged.
+    let implied: &[&str] =
+        if reads_target || doc.get("relates_to").is_some() || args.flag("--relates-to").is_some() {
+            &["read", "post"]
+        } else {
+            crate::fx::posting_ops(doc)
+        };
     let capability = ctx.capability(args, implied)?;
     let out = &ctx.out;
     // Current authority to run intents in a scenario is admitted before the

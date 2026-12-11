@@ -518,41 +518,7 @@ pub(crate) fn scope_scenario_invoice_key(
     name: &str,
     key: &[u8],
 ) -> Result<Vec<u8>, Fail> {
-    book.admit_scenario_plan(capability)??;
-    let view = book.scenario(capability, name)??.ok_or_else(|| {
-        fa_journal::Refusal::new(
-            fa_journal::refusal::code::SCENARIO_UNKNOWN,
-            fa_journal::exit::REFUSAL,
-            format!("this book has no scenario named `{name}`"),
-            "plan §15.2 (counterfactual invoices)",
-            "select an existing owned scenario with --scenario <name>",
-        )
-    })?;
-    if view.body.owner != capability.holder() {
-        return Err(fa_journal::Refusal::new(
-            fa_journal::refusal::code::CAPABILITY,
-            fa_journal::exit::SAFETY,
-            "only the scenario's owner may prepare its invoices",
-            "plan §15.2 (a scenario is its owner's counterfactual intent log)",
-            "fork your own scenario with fa scenario fork <name>",
-        )
-        .into());
-    }
-    if view
-        .intents
-        .iter()
-        .any(|planned| planned.intent.proposal().idempotency_key == key)
-    {
-        return Ok(key.to_vec());
-    }
-    // A hypothetical invoice never collides with the real invoice or the
-    // same external number in a different scenario. Native disposal keys
-    // are subsequently confined by their existing scenario namespace.
-    Ok(hex(&fa_model::domain_digest(
-        b"fa:scenario-invoice-key:v1",
-        &[&view.vid.0.to_le_bytes(), key],
-    ))
-    .into_bytes())
+    Ok(book.scope_scenario_invoice_key(capability, name, key)??)
 }
 
 /// Compose the complete counterfactual sale in an isolated scenario history.
