@@ -5,7 +5,7 @@
 //! A certificate binds four things:
 //! - the profile statement, as written;
 //! - the substrate's `NativeResultCertificate` for each native read the
-//!   profile compiled (one in v1, both open_amount stages in v2);
+//!   profile compiled (one in v1, both per-row accounting stages in v2);
 //! - a source `ReportCertificate`: the whole-book stock trial balance at the
 //!   same sequence, which binds the chart, calendar, periods, units and
 //!   journal prefix the read saw;
@@ -13,8 +13,8 @@
 //!
 //! Replay replays the source and compiles the statement again; the profile
 //! must still emit exactly the certified native statements. In v2 it also
-//! replays the source rows and folds historical open items to regenerate
-//! every named continuation parameter at the explicit effective cutoff. The
+//! replays the source rows and folds historical open items or complete
+//! lineage components to regenerate every named continuation parameter. The
 //! complete parameter transcript must match its commitment before the second
 //! native read is replayed. The recomputed result must equal the certified
 //! bytes. A digest alone is never a replay.
@@ -188,7 +188,7 @@ fn output_tagged(output: &[u8]) -> bool {
 
 impl QueryCertificate {
     /// Ordinary reads retain their original v1 encoding. A two-stage
-    /// open_amount pipeline is v2; no v1 certificate is re-encoded as v2.
+    /// accounting pipeline is v2; no v1 certificate is re-encoded as v2.
     #[must_use]
     pub fn format(&self) -> &'static [u8] {
         if self.pipeline.is_some() {
@@ -223,7 +223,7 @@ impl QueryCertificate {
         &self.native
     }
 
-    /// The source native read of an open_amount pipeline, absent for v1.
+    /// The source native read of an accounting pipeline, absent for v1.
     #[must_use]
     pub fn pipeline_source(&self) -> Option<&NativeResultCertificate> {
         self.pipeline.as_ref().map(|evidence| &evidence.source)
@@ -279,7 +279,7 @@ impl QueryCertificate {
             ));
         }
         let (native, _) = compiled(&self.statement, self.known_at())?;
-        let source_native = match (native.open_amount(), &self.pipeline) {
+        let source_native = match (pipeline::Procedure::of(&native), &self.pipeline) {
             (None, None) => &self.native,
             (Some(procedure), Some(evidence)) => {
                 if self.native.statement != procedure.statement(self.known_at().0)

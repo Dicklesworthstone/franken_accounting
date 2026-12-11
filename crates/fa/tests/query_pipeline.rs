@@ -7,3 +7,6 @@ pub use fa::{Book, BookKeys, Entropy, query};
 
 #[path = "../src/query/pipeline/tests.rs"]
 mod tests;
+
+#[path = "../src/query/pipeline/lineage_migration_tests.rs"]
+mod lineage_migration_tests;

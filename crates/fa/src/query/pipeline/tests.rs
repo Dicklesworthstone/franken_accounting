@@ -1,4 +1,4 @@
-use crate::query::{QueryCell, QueryRows, code};
+use crate::query::{QUERY_CERTIFICATE_FORMAT_V2, QueryCell, QueryCertificate, QueryRows, code};
 use crate::{Book, BookKeys, Entropy};
 use fa_journal::{AccountSpec, BookSpec, Capability, Document, PostRequest, Refusal, UnitPolicy};
 use fa_model::{
@@ -171,6 +171,293 @@ impl Fixture {
         };
         self.book.query_native(&native, seq, None).unwrap()
     }
+
+    fn lineage(&self, text: &str, seq: CommitSeq) -> QueryRows {
+        let profiled = fa_query::rewrite(text).unwrap();
+        let fa_query::Selection::Native(native) = profiled.selection else {
+            panic!("native lineage pipeline");
+        };
+        self.book
+            .query_native(&native, seq, profiled.period.as_deref())
+            .unwrap()
+            .unwrap()
+    }
+}
+
+fn lineage_field<'a>(position: &'a QueryCell, name: &str) -> &'a QueryCell {
+    let QueryCell::Map(fields) = position else {
+        panic!("a lineage position is a map: {position:?}");
+    };
+    &fields.iter().find(|(key, _)| key == name).unwrap().1
+}
+
+fn lineage_position<'a>(net: &'a QueryCell, account: &str, unit: UnitId) -> &'a QueryCell {
+    let QueryCell::List(positions) = net else {
+        panic!("lineage positions are a list: {net:?}");
+    };
+    positions
+        .iter()
+        .find(|position| {
+            lineage_field(position, "account") == &QueryCell::Vertex(account_vid(BOOK, account))
+                && lineage_field(position, "unit_id") == &QueryCell::Int(i128::from(unit.0))
+        })
+        .unwrap()
+}
+
+#[test]
+fn lineage_pipeline_preserves_wide_exact_amounts_units_and_pending_exclusion() {
+    let mut f = Fixture::new();
+    // This admitted mantissa exceeds native decimal's exact range. Lineage
+    // projects it without going through that lossy/narrow mirror.
+    let wide = 10_i128.pow(28) + 123;
+    let invoice = f.post(f.proposal("wide", "2026-03-01", f.usd, "ar", "sales", wide));
+    let eur = f.post(f.proposal("euro", "2026-03-02", f.eur, "ar", "sales", 7));
+    let mut pending = f.proposal("held", "2026-03-03", f.usd, "ar", "cash", 900);
+    pending.class = EntryClass::PENDING;
+    pending.pending = Some(Pending {
+        timeout_ns: None,
+        resolution_of: None,
+        disposition: None,
+    });
+    let pending = f.post(pending);
+    let at = f.book.head().unwrap();
+    let rows = f.lineage(
+        "MATCH (e:Entry) CALL fa.lineage_net(e) YIELD net_legs RETURN e AS entry, net_legs AS positions FOR PERIOD 'FY2026-P03'",
+        at,
+    );
+    assert_eq!(rows.columns, ["entry", "positions"]);
+    assert_eq!(rows.rows.len(), 3);
+    let positions = |entry: EntryRef| {
+        &rows
+            .rows
+            .iter()
+            .find(|row| row[0] == QueryCell::Vertex(entry.vid))
+            .unwrap()[1]
+    };
+    let ar = lineage_position(positions(invoice), "ar", f.usd);
+    assert_eq!(
+        lineage_field(ar, "net"),
+        &QueryCell::Text("100000000000000000000000001.23 USD".into())
+    );
+    assert_eq!(lineage_field(ar, "debits"), lineage_field(ar, "net"));
+    assert_eq!(
+        lineage_field(ar, "credits"),
+        &QueryCell::Text("0.00 USD".into())
+    );
+    assert_eq!(
+        lineage_field(ar, "dimensions"),
+        &QueryCell::List(Vec::new())
+    );
+    let sales = lineage_position(positions(eur), "sales", f.eur);
+    assert_eq!(
+        lineage_field(sales, "net"),
+        &QueryCell::Text("-0.07 EUR".into())
+    );
+    assert_eq!(positions(pending), &QueryCell::List(Vec::new()));
+    assert_eq!(f.book.head().unwrap(), at, "the pipeline is read-only");
+}
+
+#[test]
+fn lineage_selectors_choose_the_target_without_cutting_later_corrections() {
+    let mut f = Fixture::new();
+    let original = f.proposal("original", "2026-03-01", f.usd, "ar", "sales", 10_000);
+    let root = f.post(original.clone());
+    let before = f.book.head().unwrap();
+    let target_query = "MATCH (t:Entry) CALL fa.lineage_net(t) YIELD net_legs RETURN t, net_legs FOR PERIOD 'FY2026-P03' EFFECTIVE AT '2026-03-31'";
+    let before_rows = f.lineage(target_query, before);
+    assert_eq!(before_rows.rows.len(), 1);
+    assert_eq!(
+        lineage_field(
+            lineage_position(&before_rows.rows[0][1], "ar", f.usd),
+            "net"
+        ),
+        &QueryCell::Text("100.00 USD".into())
+    );
+    f.book
+        .transition_period(
+            "FY2026-P04",
+            PeriodTransition::Open,
+            PRINCIPAL,
+            1,
+            b"open-april-lineage",
+            &cap(&["close"]),
+        )
+        .unwrap()
+        .unwrap();
+    let mut reversal = original;
+    reversal.class = EntryClass::REVERSAL;
+    reversal.effective_date = day("2026-04-01");
+    reversal.idempotency_key = b"lineage-reversal".to_vec();
+    reversal.supersession = vec![Supersession {
+        target: root,
+        kind: SupersessionKind::Reverses,
+        reason_code: 1,
+    }];
+    for leg in &mut reversal.legs {
+        leg.side = match leg.side {
+            Side::Debit => Side::Credit,
+            Side::Credit => Side::Debit,
+        };
+    }
+    reversal.unit_totals = EntryPayload::fold_unit_totals(&reversal.legs).unwrap();
+    let reversal_ref = f.post(reversal.clone());
+    let reversed = f.book.head().unwrap();
+    // Both Entries are bound, but the selectors belong to the CALL target,
+    // not the later-effective reversal selected through its lineage edge.
+    let edge_query = "MATCH (e:Entry)-[:SUPERSEDES]->(t:Entry) CALL fa.lineage_net(t) YIELD net_legs RETURN t, e, net_legs FOR PERIOD 'FY2026-P03' EFFECTIVE AT '2026-03-31'";
+    let rows = f.lineage(edge_query, reversed);
+    assert_eq!(rows.rows.len(), 1);
+    assert_eq!(rows.rows[0][0], QueryCell::Vertex(root.vid));
+    assert_eq!(rows.rows[0][1], QueryCell::Vertex(reversal_ref.vid));
+    let ar = lineage_position(&rows.rows[0][2], "ar", f.usd);
+    assert_eq!(
+        lineage_field(ar, "net"),
+        &QueryCell::Text("0.00 USD".into())
+    );
+    assert_eq!(
+        lineage_field(ar, "debits"),
+        &QueryCell::Text("100.00 USD".into())
+    );
+    assert_eq!(
+        lineage_field(ar, "credits"),
+        &QueryCell::Text("100.00 USD".into())
+    );
+    assert_eq!(f.lineage(target_query, before), before_rows);
+
+    reversal.effective_date = day("2026-04-02");
+    reversal.idempotency_key = b"lineage-revival".to_vec();
+    reversal.supersession[0].target = reversal_ref;
+    for leg in &mut reversal.legs {
+        leg.side = match leg.side {
+            Side::Debit => Side::Credit,
+            Side::Credit => Side::Debit,
+        };
+    }
+    reversal.unit_totals = EntryPayload::fold_unit_totals(&reversal.legs).unwrap();
+    f.post(reversal);
+    let revived = f.book.head().unwrap();
+    let after = f.lineage(edge_query, revived);
+    assert_eq!(after.rows.len(), 1);
+    assert_eq!(
+        lineage_field(lineage_position(&after.rows[0][2], "ar", f.usd), "net"),
+        &QueryCell::Text("100.00 USD".into())
+    );
+    assert_eq!(f.lineage(edge_query, reversed), rows);
+    assert_eq!(f.book.head().unwrap(), revived);
+}
+
+#[test]
+fn lineage_certificate_replays_its_historical_fold_and_refuses_repaired_forgery() {
+    let mut f = Fixture::new();
+    let mut proposal = f.proposal(
+        "lineage-original",
+        "2026-03-01",
+        f.usd,
+        "ar",
+        "sales",
+        10_000,
+    );
+    let root = f.post(proposal.clone());
+    let before = f.book.head().unwrap();
+    let statement = |at: CommitSeq| {
+        format!(
+            "MATCH (e:Entry) WHERE e.class = {} CALL fa.lineage_net(e) YIELD net_legs RETURN e, net_legs AS positions AS KNOWN AT {}",
+            EntryClass::ORIGINAL.0,
+            at.0
+        )
+    };
+    let certify = |f: &Fixture, at: CommitSeq| {
+        f.book
+            .certify_query(PRINCIPAL, &cap(&["read", "produce"]), &statement(at))
+            .unwrap()
+            .unwrap()
+    };
+    let certified = certify(&f, before);
+    let certificate = &certified.certificate;
+    assert_eq!(certified.rows.rows.len(), 1);
+    assert_eq!(certified.rows.rows[0][0], QueryCell::Vertex(root.vid));
+    assert_eq!(certificate.format(), QUERY_CERTIFICATE_FORMAT_V2);
+    assert_eq!(certificate.known_at(), before);
+    assert_eq!(certificate.native().plan.snapshot_seq, before);
+    assert_eq!(
+        certificate.pipeline_source().unwrap().plan.snapshot_seq,
+        before
+    );
+    assert_ne!(
+        certificate.native().statement,
+        certificate.pipeline_source().unwrap().statement
+    );
+    let bytes = certificate.canonical_bytes().unwrap();
+    assert_eq!(QueryCertificate::decode(&bytes).unwrap(), *certificate);
+    assert_eq!(
+        f.book
+            .replay_query(PRINCIPAL, &cap(&["read"]), certificate)
+            .unwrap()
+            .unwrap(),
+        certified.rows
+    );
+    assert_eq!(f.book.head().unwrap(), before);
+
+    proposal.class = EntryClass::REVERSAL;
+    proposal.effective_date = DateDay::parse("2026-03-02").unwrap();
+    proposal.idempotency_key = b"lineage-reversal".to_vec();
+    proposal.supersession = vec![Supersession {
+        target: root,
+        kind: SupersessionKind::Reverses,
+        reason_code: 1,
+    }];
+    for leg in &mut proposal.legs {
+        leg.side = match leg.side {
+            Side::Debit => Side::Credit,
+            Side::Credit => Side::Debit,
+        };
+    }
+    proposal.unit_totals = EntryPayload::fold_unit_totals(&proposal.legs).unwrap();
+    f.post(proposal);
+    let after = f.book.head().unwrap();
+    assert_eq!(
+        f.book
+            .replay_query(PRINCIPAL, &cap(&["read"]), certificate)
+            .unwrap()
+            .unwrap(),
+        certified.rows
+    );
+    assert_eq!(certify(&f, before).certificate, *certificate);
+    let current = certify(&f, after);
+    assert_ne!(current.rows.rows, certified.rows.rows);
+    assert_ne!(
+        current.certificate.parameters_digest(),
+        certificate.parameters_digest()
+    );
+
+    // Rebuild a hostile v2 transcript through public accessors and repair
+    // its outer hash. Valid framing must not replace the historical fold.
+    let mut w = fa_model::Writer::new();
+    w.bytes(QUERY_CERTIFICATE_FORMAT_V2)
+        .bytes(&certificate.source_certificate().canonical_bytes().unwrap())
+        .str(certificate.statement())
+        .bytes(&certificate.pipeline_source().unwrap().canonical_bytes())
+        .fixed(&[0x5a; 32])
+        .bytes(&certificate.native().canonical_bytes())
+        .bytes(certificate.output());
+    let mut forged = w.finish().unwrap();
+    let digest = fa_model::domain_digest(b"fa:query-certificate-digest:v2", &[&forged]);
+    forged.extend_from_slice(&digest);
+    let decoded = QueryCertificate::decode(&forged).expect("valid framing and repaired hash");
+    let refusal = f
+        .book
+        .replay_query(PRINCIPAL, &cap(&["read"]), &decoded)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refusal.code, "FA-REF-150");
+    assert_eq!(refusal.exit, fa_journal::exit::VERIFICATION);
+    assert!(
+        refusal.message.contains(
+            "the regenerated lineage_net parameters differ from their certified commitment"
+        ),
+        "{refusal:?}"
+    );
+    assert_eq!(f.book.head().unwrap(), after, "replay never publishes");
 }
 
 #[test]

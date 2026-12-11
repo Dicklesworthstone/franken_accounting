@@ -3038,6 +3038,46 @@ query workflow as ordinary v1 queries, whose bytes remain unchanged.
 Certification requires current whole-book read and produce authority and a
 recorded sequence on trunk; scenario and draft queries remain uncertified.
 
+The same native pipeline supports complete correction-lineage positions:
+
+```gql
+MATCH (e:Entry)-[:SUPERSEDES]->(t:Entry)
+CALL fa.lineage_net(t) YIELD net_legs
+RETURN t AS target, e AS correction, net_legs
+FOR PERIOD 'FY2026-P03' AS KNOWN AT 120
+```
+
+The period and effective-date selectors choose the call's target Entry,
+even when the pattern binds other Entries or Legs. The fold then includes
+its complete connected lineage at the recorded prefix, including corrections
+dated into later periods. Reversals, revivals, paired replacements and delta
+corrections follow the same laws as `fa explain lineage`. Pending holds do
+not contribute posted amounts. A staged or abandoned migration chunk yields
+`NULL`; activation is determined by its run's state at the selected prefix.
+
+`net_legs` is an ordered list of position maps. Each map carries `account`
+(vertex), `unit_id`, `dimensions` (a list of `{dimension, value}` identities),
+and `debits`, `credits`, `net` as exact tagged amount text such as `100.00 USD`
+or `-0.07 EUR`. Positions remain separate by account, native unit and complete
+dimension set. Positive net is a debit; zero-net positions retain their gross
+debits and credits. Every admitted i128 amount is represented exactly, including
+amounts outside the native decimal range. No functional-currency conversion
+is inferred.
+
+The vector is opaque to GQL: project `net_legs` directly, optionally with an
+alias. Predicates, ordering, indexing, property access, functions, aggregates
+and container expressions over it refuse at rewrite time. Other carried
+properties keep normal native row semantics and the amount law. One Entry
+call is allowed after `MATCH`/`WHERE`; its continuation uses the same clause
+set and 10,000-source-row/64 KiB-parameter bounds as `open_amount`. A shared
+lineage index and component cache avoid folding the same component for every
+matched row.
+
+Certification uses v2 with a lineage-specific parameter commitment. Replay
+re-reads the source and regenerates its positions from the historical journal
+before accepting the continuation. Existing ordinary v1 and open-amount v2
+certificate encodings remain unchanged.
+
 ```gql
 -- Target: correlated valid-time graph selection still needs later fa-5c1 slices.
 -- The bounded open_amount form above is available with an explicit civil-date cutoff.

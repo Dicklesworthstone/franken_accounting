@@ -1,14 +1,15 @@
-//! Per-row open amounts over a certified native source, then an ordinary
+//! Per-row accounting folds over a certified native source, then an ordinary
 //! native row continuation. No GQL predicate or projection is evaluated here.
 //! A v2 query certificate retains both native reads and commits to the
 //! complete derived parameter transcript. Replay regenerates that transcript
 //! from the first read and the historical journal fold, never supplied values.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use fa_model::domain_digest;
-use fa_money::UnitId;
-use fa_query::OpenAmount;
+use fa_money::{Amount, UnitId};
+use fa_query::{LineageNet, OpenAmount};
 use fgdb_types::CanonicalDecimal;
 
 use super::*;
@@ -18,6 +19,54 @@ use super::*;
 /// different grouping, ordering or pagination semantics.
 const MAX_PARAMETER_BYTES: usize = 64 * 1024;
 const PARAMETER_DOMAIN: &[u8] = b"fa:query-open-amount-parameters:v1";
+const LINEAGE_PARAMETER_DOMAIN: &[u8] = b"fa:query-lineage-net-parameters:v1";
+
+/// Both procedures share native row semantics and replay, but their derived
+/// values have distinct commitment domains. Existing open-amount transcripts
+/// retain their original bytes and domain.
+#[derive(Clone, Copy)]
+pub(super) enum Procedure<'a> {
+    OpenAmount(&'a OpenAmount),
+    LineageNet(&'a LineageNet),
+}
+
+impl<'a> Procedure<'a> {
+    pub(super) fn of(native: &'a Native) -> Option<Self> {
+        native
+            .open_amount()
+            .map(Self::OpenAmount)
+            .or_else(|| native.lineage_net().map(Self::LineageNet))
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::OpenAmount(_) => "open_amount",
+            Self::LineageNet(_) => "lineage_net",
+        }
+    }
+
+    pub(super) fn statement(self, seq: u64) -> String {
+        match self {
+            Self::OpenAmount(procedure) => procedure.statement(seq),
+            Self::LineageNet(procedure) => procedure.statement(seq),
+        }
+    }
+
+    fn columns(self) -> &'a [String] {
+        match self {
+            Self::OpenAmount(procedure) => procedure.columns(),
+            Self::LineageNet(procedure) => procedure.columns(),
+        }
+    }
+
+    fn parameters_digest(self, parameters: &GqlParameters) -> [u8; 32] {
+        let domain = match self {
+            Self::OpenAmount(_) => PARAMETER_DOMAIN,
+            Self::LineageNet(_) => LINEAGE_PARAMETER_DOMAIN,
+        };
+        domain_digest(domain, &[&parameters.canonical_bytes()])
+    }
+}
 
 /// The first native read and every named, typed value passed to the second.
 /// The continuation's own native certificate independently binds these values.
@@ -27,17 +76,13 @@ pub(super) struct Evidence {
     pub parameters_digest: [u8; 32],
 }
 
-fn parameters_digest(parameters: &GqlParameters) -> [u8; 32] {
-    domain_digest(PARAMETER_DOMAIN, &[&parameters.canonical_bytes()])
-}
-
 fn invalid(why: impl Into<String>) -> Refusal {
     Refusal::new(
         code::QUERY_PROFILE,
         exit::REFUSAL,
         why,
         CITE,
-        "narrow the MATCH or its pre-CALL WHERE; open_amount accepts at most 10,000 source rows and one 64 KiB native parameter",
+        "narrow the MATCH or its pre-CALL WHERE; per-row procedures accept at most 10,000 source rows and one 64 KiB native parameter",
     )
 }
 
@@ -143,12 +188,197 @@ fn parameters(
     Ok(parameters)
 }
 
+/// Keep every position's unit and dimension identity beside its exact signed
+/// amount. Native decimals cannot represent every admitted i128 mantissa, so
+/// lineage money uses the same tagged text as the public amount formatter.
+/// The profile permits projecting this vector, never arithmetic over it.
+fn net_legs(
+    book: &BookContext,
+    positions: &[fa_palimpsest::NetPosition],
+) -> Result<GraphValue, Refusal> {
+    let amount = |unit: UnitId, mantissa: i128| {
+        let text = Amount::new(unit, mantissa)
+            .try_render(&book.units)
+            .map_err(|error| invalid(format!("cannot render a lineage amount: {error}")))?;
+        CanonicalScalar::ucs_basic_text(&text)
+            .map(GraphValue::Scalar)
+            .map_err(|error| invalid(format!("cannot encode a lineage amount: {error}")))
+    };
+    let mut values = Vec::with_capacity(positions.len());
+    let mut bytes = 16_usize;
+    for position in positions {
+        let dimensions = position
+            .dimension_set
+            .iter()
+            .map(|(dimension, value)| {
+                GraphValue::map(vec![
+                    (
+                        "dimension".into(),
+                        GraphValue::Scalar(CanonicalScalar::Int(i64::from(*dimension))),
+                    ),
+                    ("value".into(), GraphValue::Vertex(*value)),
+                ])
+                .ok_or_else(|| invalid("duplicate lineage dimension fields"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let value = GraphValue::map(vec![
+            ("account".into(), GraphValue::Vertex(position.account_ref)),
+            (
+                "unit_id".into(),
+                GraphValue::Scalar(CanonicalScalar::Int(i64::from(position.unit.0))),
+            ),
+            ("dimensions".into(), GraphValue::List(dimensions.into())),
+            ("debits".into(), amount(position.unit, position.debits)?),
+            ("credits".into(), amount(position.unit, position.credits)?),
+            ("net".into(), amount(position.unit, position.net_debit)?),
+        ])
+        .ok_or_else(|| invalid("duplicate lineage position fields"))?;
+        bytes = bytes
+            .checked_add(
+                value
+                    .canonical_bytes()
+                    .map_err(|_| invalid("a lineage position exceeds native value bounds"))?
+                    .len(),
+            )
+            .filter(|bytes| *bytes <= MAX_PARAMETER_BYTES)
+            .ok_or_else(|| invalid("the lineage_net vector exceeds its 64 KiB parameter bound"))?;
+        values.push(value);
+    }
+    Ok(GraphValue::List(values.into()))
+}
+
+fn lineage_parameters(
+    book: &BookContext,
+    procedure: &LineageNet,
+    rows: Vec<Vec<QueryValue>>,
+    entries: &[(VId, fa_model::Entry, CommitSeq)],
+    seq: CommitSeq,
+) -> Result<GqlParameters, Refusal> {
+    if rows.len() as u64 > MAX_QUERY_ROWS {
+        return Err(invalid("lineage_net exceeds its 10,000 source row bound"));
+    }
+    let mut requested = BTreeSet::new();
+    for row in &rows {
+        if row.len() != procedure.input_columns() {
+            return Err(invalid(
+                "the native source returned an unexpected column count",
+            ));
+        }
+        let Some(GraphAggregateValue::Value(GraphValue::Vertex(entry))) = row.first() else {
+            return Err(invalid("lineage_net's source is not an Entry vertex"));
+        };
+        requested.insert(*entry);
+    }
+    let index = fa_palimpsest::LineageIndex::new(entries, Some(seq));
+    // A source may select many entries from the same connected lineage.
+    // Fold it once, sharing the result only among requested members; source
+    // row multiplicity and native continuation order are left intact.
+    let mut components: BTreeMap<VId, Rc<GraphValue>> = BTreeMap::new();
+    let mut values = Vec::with_capacity(rows.len());
+    let mut parameter_bytes = 16_usize;
+    for row in rows {
+        let GraphAggregateValue::Value(GraphValue::Vertex(entry)) = &row[0] else {
+            return Err(invalid("lineage_net's source is not an Entry vertex"));
+        };
+        let positions = match components.get(entry) {
+            Some(value) => Rc::clone(value),
+            None => {
+                let report = index.explain(*entry).map_err(|error| {
+                    invalid(format!("cannot fold the selected lineage: {error}"))
+                })?;
+                match report {
+                    Some(report) => {
+                        let value = Rc::new(net_legs(book, &report.net_positions)?);
+                        for member in &report.entries {
+                            if requested.contains(&member.vid) {
+                                components.insert(member.vid, Rc::clone(&value));
+                            }
+                        }
+                        value
+                    }
+                    // Raw graph rows retain staged, abandoned and summarized
+                    // migration chunks. They are absent from the accounting
+                    // entry stream at this prefix: absence is not a zero.
+                    None => {
+                        let value = Rc::new(GraphValue::Scalar(CanonicalScalar::Null));
+                        components.insert(*entry, Rc::clone(&value));
+                        value
+                    }
+                }
+            }
+        };
+        let mut fields = Vec::with_capacity(row.len() + 1);
+        for (i, value) in row.into_iter().enumerate() {
+            let GraphAggregateValue::Value(value) = value else {
+                return Err(invalid(
+                    "the lineage_net source unexpectedly aggregated a carried value",
+                ));
+            };
+            fields.push((format!("c{i}").into_boxed_str(), value));
+        }
+        fields.push(("net_legs".into(), positions.as_ref().clone()));
+        let value =
+            GraphValue::map(fields).ok_or_else(|| invalid("duplicate carried row fields"))?;
+        parameter_bytes = parameter_bytes
+            .checked_add(
+                value
+                    .canonical_bytes()
+                    .map_err(|_| invalid("a carried row exceeds native value bounds"))?
+                    .len(),
+            )
+            .filter(|bytes| *bytes <= MAX_PARAMETER_BYTES)
+            .ok_or_else(|| {
+                invalid("the lineage_net continuation exceeds its 64 KiB parameter bound")
+            })?;
+        values.push(value);
+    }
+    let parameters = GqlParameters::new()
+        .with_list(procedure.parameter(), values)
+        .map_err(|error| {
+            invalid(format!(
+                "the native continuation refused its bounded parameter: {error}"
+            ))
+        })?;
+    if parameters.canonical_bytes().len() > MAX_PARAMETER_BYTES {
+        return Err(invalid(
+            "the lineage_net continuation exceeds its 64 KiB parameter bound",
+        ));
+    }
+    Ok(parameters)
+}
+
+fn derive_parameters<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    procedure: Procedure<'_>,
+    rows: Vec<Vec<QueryValue>>,
+    seq: CommitSeq,
+) -> Result<Result<GqlParameters, Refusal>, BookError> {
+    match procedure {
+        Procedure::OpenAmount(procedure) => {
+            let snapshot = fa_registers::open_items::history::open_items_as_of(
+                db,
+                book,
+                None,
+                procedure.effective_through(),
+                Some(seq),
+            )?;
+            Ok(parameters(book, procedure, rows, &snapshot.items))
+        }
+        Procedure::LineageNet(procedure) => {
+            crate::certificate::context_at(db, book, seq)?;
+            let entries = fa_registers::entries_at(db, book, seq)?;
+            Ok(lineage_parameters(book, procedure, rows, &entries, seq))
+        }
+    }
+}
+
 pub(super) fn execute<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &QueryCx,
     book: &BookContext,
     native: &Native,
-    procedure: &OpenAmount,
+    procedure: Procedure<'_>,
     seq: CommitSeq,
 ) -> Result<Result<ExecutedQuery, Refusal>, BookError> {
     let source = native.statement(seq.0);
@@ -166,16 +396,9 @@ pub(super) fn execute<V: Vfs + Clone>(
         Err(error) => return Ok(Err(native_refusal(&source, &error))),
     };
     let QueryResult::Rows { rows, .. } = result else {
-        return Ok(Err(invalid("the open_amount source is not a native read")));
+        return Ok(Err(invalid("the pipeline source is not a native read")));
     };
-    let snapshot = fa_registers::open_items::history::open_items_as_of(
-        db,
-        book,
-        None,
-        procedure.effective_through(),
-        Some(seq),
-    )?;
-    let parameters = match parameters(book, procedure, rows, &snapshot.items) {
+    let parameters = match derive_parameters(db, book, procedure, rows, seq)? {
         Ok(parameters) => parameters,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -199,7 +422,7 @@ pub(super) fn execute<V: Vfs + Clone>(
             native: certificate,
             pipeline: Some(Evidence {
                 source: source_certificate,
-                parameters_digest: parameters_digest(&parameters),
+                parameters_digest: procedure.parameters_digest(&parameters),
             }),
         }),
     )
@@ -217,9 +440,9 @@ pub(super) fn replay<V: Vfs + Clone>(
     evidence: &Evidence,
     continuation: &NativeResultCertificate,
 ) -> Result<Result<QueryRows, Refusal>, BookError> {
-    let Some(procedure) = native.open_amount() else {
+    let Some(procedure) = Procedure::of(native) else {
         return Ok(Err(invalid(
-            "pipeline evidence needs an open_amount statement",
+            "pipeline evidence needs a per-row accounting procedure",
         )));
     };
     let result = match db.replay(
@@ -241,21 +464,15 @@ pub(super) fn replay<V: Vfs + Clone>(
             "the replayed pipeline source is not a native read",
         )));
     };
-    let snapshot = fa_registers::open_items::history::open_items_as_of(
-        db,
-        book,
-        None,
-        procedure.effective_through(),
-        Some(seq),
-    )?;
-    let parameters = match parameters(book, procedure, rows, &snapshot.items) {
+    let parameters = match derive_parameters(db, book, procedure, rows, seq)? {
         Ok(parameters) => parameters,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    if parameters_digest(&parameters) != evidence.parameters_digest {
-        return Ok(Err(invalid(
-            "the regenerated open_amount parameters differ from their certified commitment",
-        )));
+    if procedure.parameters_digest(&parameters) != evidence.parameters_digest {
+        return Ok(Err(invalid(format!(
+            "the regenerated {} parameters differ from their certified commitment",
+            procedure.name()
+        ))));
     }
     let result = match db.replay(
         cx,
@@ -276,7 +493,7 @@ pub(super) fn replay<V: Vfs + Clone>(
 
 fn finish(
     native: &Native,
-    procedure: &OpenAmount,
+    procedure: Procedure<'_>,
     book: &BookContext,
     seq: CommitSeq,
     result: QueryResult,
@@ -304,3 +521,6 @@ pub(super) mod tests;
 
 #[cfg(test)]
 mod bounds_tests;
+
+#[cfg(test)]
+mod lineage_migration_tests;
