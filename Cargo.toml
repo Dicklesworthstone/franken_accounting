@@ -27,6 +27,7 @@ members = [
     "crates/fa-palimpsest",
     "crates/fa-registers",
     "crates/fa-statements",
+    "crates/fa-concordat",
     "crates/fa-steward",
     "crates/fa-reference",
     "crates/fa-oracles",

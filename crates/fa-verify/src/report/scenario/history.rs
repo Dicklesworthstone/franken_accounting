@@ -265,6 +265,7 @@ fn selected_group(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn plans<'a>(
     cert: &ScenarioCertificate<'_>,
     expected: &ScenarioExpectation,
@@ -836,8 +837,8 @@ mod tests {
         trailing.push(0);
         assert!(plan_record(&trailing).is_err());
         assert!(plan_record(&group(b"nested", &[bytes])).is_err());
-        assert!(plan_record(&group(b"", &[first.clone()])).is_err());
-        assert!(plan_record(&group(&[0; 65], &[first.clone()])).is_err());
+        assert!(plan_record(&group(b"", std::slice::from_ref(&first))).is_err());
+        assert!(plan_record(&group(&[0; 65], std::slice::from_ref(&first))).is_err());
         assert!(plan_record(&group(b"empty", &[])).is_err());
         let oversized = group(b"large", &[member(&vec![0; 64 * 1024], b"planner")]);
         assert!(plan_record(&oversized).is_err());

@@ -70,6 +70,7 @@ pub mod ed25519;
 pub mod envelope;
 pub mod evidence;
 pub mod migration_balance;
+pub mod multi_book;
 pub(crate) mod principal_keys;
 pub mod proof;
 pub mod report;
@@ -77,6 +78,7 @@ pub use report::scenario as scenario_report;
 pub mod saft;
 pub mod scope;
 pub mod sha512;
+pub mod solvency;
 pub mod state;
 pub mod tree;
 

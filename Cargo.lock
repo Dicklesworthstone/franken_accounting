@@ -790,6 +790,7 @@ version = "0.0.1"
 dependencies = [
  "asupersync",
  "fa-canon",
+ "fa-concordat",
  "fa-docket",
  "fa-formats",
  "fa-intents",
@@ -877,6 +878,17 @@ dependencies = [
  "fa-verify",
  "fgdb",
  "fgdb-types",
+]
+
+[[package]]
+name = "fa-concordat"
+version = "0.0.1"
+dependencies = [
+ "fa-model",
+ "fa-money",
+ "fa-registry",
+ "fa-statements",
+ "fa-time",
 ]
 
 [[package]]

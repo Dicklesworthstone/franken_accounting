@@ -1457,4 +1457,72 @@ mod tests {
             "bank matcher: {count} lines, {count} cash legs; indexed={indexed:?}, exhaustive={exhaustive:?}, exhaustive_visits={visits}; outputs identical"
         );
     }
+
+    /// Acceptance test for `fa-r8zg.3`: `pinned_bank_candidate` exact match,
+    /// date-window boundary, reference normalization/mismatch, ambiguous
+    /// reference refusal, and deterministic replayable `DecisionCard`.
+    #[test]
+    fn pinned_bank_candidate_decision_card() {
+        let stmt = line(1, 50_000, 100, "INV-2026-0042");
+        let exact_match = entry(10, 50_000, 100, "  inv-2026-0042  ");
+        let exact_tie = entry(14, 50_000, 100, "INV-2026-0042");
+        let boundary_ok = entry(11, 50_000, 103, "INV-2026-0042");
+        let boundary_out = entry(12, 50_000, 104, "INV-2026-0042");
+        let wrong_ref = entry(13, 50_000, 100, "INV-2026-9999");
+
+        assert!(pinned_bank_candidate(&stmt, &exact_match, 3).unwrap());
+        assert!(pinned_bank_candidate(&stmt, &boundary_ok, 3).unwrap());
+        assert!(!pinned_bank_candidate(&stmt, &boundary_out, 3).unwrap());
+        assert!(!pinned_bank_candidate(&stmt, &wrong_ref, 3).unwrap());
+
+        // Tied candidates (same amount, normalized reference, and booking date) break ties
+        // deterministically by lowest entry_ordinal regardless of input slice order, and
+        // emit a replayable DecisionCard recording both candidates and passing fallback checks.
+        let cfg = config(true);
+        let run_a = match_bank_lines(
+            std::slice::from_ref(&stmt),
+            &[exact_match.clone(), exact_tie.clone()],
+            &cfg,
+            VId(99),
+        )
+        .unwrap();
+        let run_b = match_bank_lines(
+            std::slice::from_ref(&stmt),
+            &[exact_tie.clone(), exact_match.clone()],
+            &cfg,
+            VId(99),
+        )
+        .unwrap();
+        assert_eq!(run_a.len(), 1);
+        assert_eq!(run_a[0].matched_entry_ordinal, Some(10));
+        assert_eq!(run_b[0].matched_entry_ordinal, Some(10));
+        assert_eq!(run_a[0].decision_card.candidates.len(), 2);
+        run_a[0].decision_card.validate_fallback().unwrap();
+
+        // Identical invocation replays bit-for-bit.
+        let run_a_repeat = match_bank_lines(
+            std::slice::from_ref(&stmt),
+            &[exact_match.clone(), exact_tie],
+            &cfg,
+            VId(99),
+        )
+        .unwrap();
+        assert_eq!(run_a, run_a_repeat, "decision card must replay bit-for-bit");
+
+        // Incompatible reference / out-of-window entries yield no match under config window.
+        let far_out = entry(
+            15,
+            50_000,
+            100 + cfg.max_date_window_days + 1,
+            "INV-2026-0042",
+        );
+        let unmatched = match_bank_lines(
+            std::slice::from_ref(&stmt),
+            &[far_out, wrong_ref],
+            &cfg,
+            VId(99),
+        )
+        .unwrap();
+        assert_eq!(unmatched[0].matched_entry_ordinal, None);
+    }
 }

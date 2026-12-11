@@ -149,3 +149,49 @@ fn billing_step_rounding_respects_named_law_and_minimum() {
         assert_eq!(step_round(quantity(45), 15, 0, law), Ok(quantity(45)));
     }
 }
+
+/// Acceptance test for `fa-r8zg.3`: `step_round` across every registered
+/// `RoundingLaw`, `step_mantissa == 0` refusal, negative quantity refusal,
+/// `min_mantissa` ceiling-to-step floor, and near-`i128::MAX` overflow refusal.
+#[test]
+fn step_round_exact_bounds() {
+    let unit = UnitId(7);
+    let q = Amount::new(unit, 30); // exact 1.5 steps for step=20
+    for (law, expected) in [
+        (RoundingLaw::HalfEven, 40),
+        (RoundingLaw::HalfUp, 40),
+        (RoundingLaw::HalfDown, 20),
+        (RoundingLaw::HalfAwayFromZero, 40),
+        (RoundingLaw::HalfTowardZero, 20),
+        (RoundingLaw::Ceiling, 40),
+        (RoundingLaw::Floor, 20),
+        (RoundingLaw::TowardZero, 20),
+        (RoundingLaw::AwayFromZero, 40),
+    ] {
+        assert_eq!(
+            step_round(q, 20, 0, law),
+            Ok(Amount::new(unit, expected)),
+            "step_round(30, step=20, min=0, {law:?})"
+        );
+    }
+    assert_eq!(
+        step_round(Amount::new(unit, 5), 20, 21, RoundingLaw::Floor),
+        Ok(Amount::new(unit, 40))
+    );
+    assert_eq!(
+        step_round(Amount::new(unit, 10), 0, 0, RoundingLaw::HalfEven),
+        Err(AmountError::InvariantViolation(
+            "billing step must be nonzero"
+        ))
+    );
+    assert_eq!(
+        step_round(Amount::new(unit, -1), 10, 0, RoundingLaw::HalfEven),
+        Err(AmountError::InvariantViolation(
+            "step rounding requires a nonnegative quantity"
+        ))
+    );
+    assert_eq!(
+        step_round(Amount::new(unit, i128::MAX), 10, 0, RoundingLaw::Ceiling),
+        Err(AmountError::Overflow)
+    );
+}

@@ -13,7 +13,7 @@ use super::{
     consolidate_multi_book_with_stock_attribution_and_adjustments, domain_digest, invalid,
     magnitude,
 };
-use fa_statements::concordat::IntercompanyPairKind;
+use fa_concordat::IntercompanyPairKind;
 use std::collections::{BTreeMap, BTreeSet};
 
 const CLOSING_INPUT_FORMAT: &[u8] = b"fa:multi-book-income-closing-source:v1";

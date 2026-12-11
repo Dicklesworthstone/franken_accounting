@@ -564,7 +564,9 @@ fn successful_rotation_does_not_accept_a_stale_bundle_or_another_signature_artif
     let incoming: [u8; 32] = decode(fixture::vectors::WITNESS_B).try_into().unwrap();
     let id = signer_key_id(&incoming);
     let row = case.candidate.bytes[218..]
-        .chunks_exact(102)
+        .as_chunks::<102>()
+        .0
+        .iter()
         .find(|row| row[..32] == id)
         .unwrap();
     subset.extend_from_slice(&1u32.to_le_bytes());

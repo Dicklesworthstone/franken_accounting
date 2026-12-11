@@ -496,11 +496,16 @@ name = "fa-money"
 version = "0.0.1"
 dependencies = [
  "asupersync",
+ "fa-money-core",
  "fa-registry",
  "fsym-bigint",
  "fsym-budget",
  "fsym-rational",
 ]
+
+[[package]]
+name = "fa-money-core"
+version = "0.0.1"
 
 [[package]]
 name = "fa-palimpsest"

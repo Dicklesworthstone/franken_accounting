@@ -1,0 +1,20 @@
+[package]
+name = "fa-concordat"
+version = "0.0.1"
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Concordat: multi-book adjustment layers, book-to-book reconciliation bridges, intercompany pair matching, deterministic elimination derivation, and consolidated equity reconciliation (plan §12.2, §12.3, §18.1, FA-INV-13; bead fa-r8zg.9)."
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+fa-model = { path = "../fa-model", version = "=0.0.1" }
+fa-money = { path = "../fa-money", version = "=0.0.1" }
+fa-statements = { path = "../fa-statements", version = "=0.0.1" }
+fa-time = { path = "../fa-time", version = "=0.0.1" }
+
+[dev-dependencies]
+fa-registry = { path = "../fa-registry", version = "=0.0.1" }

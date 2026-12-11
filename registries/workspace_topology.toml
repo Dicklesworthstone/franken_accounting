@@ -129,7 +129,7 @@ planned = false
 name = "fa-concordat"
 layer = "analytics"
 path = "crates/fa-concordat"
-planned = true
+planned = false
 
 [[crate]]
 name = "fa-lantern"

@@ -60,7 +60,7 @@ pub struct VerifiedDocumentProduction {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DocumentProductionError {
-    Evidence(EvidenceProductionError),
+    Evidence(Box<EvidenceProductionError>),
     Limit(&'static str),
     Order { position: usize },
     ConflictingCitation,
@@ -101,7 +101,7 @@ impl fmt::Display for DocumentProductionError {
 impl core::error::Error for DocumentProductionError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::Evidence(error) => Some(error),
+            Self::Evidence(error) => Some(error.as_ref()),
             _ => None,
         }
     }
@@ -109,7 +109,7 @@ impl core::error::Error for DocumentProductionError {
 
 impl From<EvidenceProductionError> for DocumentProductionError {
     fn from(error: EvidenceProductionError) -> Self {
-        Self::Evidence(error)
+        Self::Evidence(Box::new(error))
     }
 }
 

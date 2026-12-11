@@ -2,11 +2,11 @@
 #![forbid(unsafe_code)]
 
 use fa::consolidation::multi_book::*;
+use fa_concordat::{IntercompanyPairKind, OwnershipSpec};
 use fa_journal::{FxRateDocument, FxRatePurpose, FxRateTerms};
 use fa_model::{Id128, Oid};
 use fa_money::rate::{ArithmeticBudget, BudgetLimits};
 use fa_money::{RoundingLaw, UnitId, UnitRegistry};
-use fa_statements::concordat::{IntercompanyPairKind, OwnershipSpec};
 use fa_statements::{Account, AccountBalance, Statement};
 use fa_time::DateDay;
 
@@ -240,10 +240,16 @@ fn run(
     units: &UnitRegistry,
     input: &MultiBookConsolidationInput,
     plans: &[CurrentRateMemberTranslation],
-) -> Result<TranslatedMultiBookRun, fa_statements::concordat::ConcordatError> {
+) -> Result<TranslatedMultiBookRun, fa_concordat::ConcordatError> {
     let cx = asupersync::Cx::detached_cancel_context();
     let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
-    consolidate_multi_book_with_translation_and_closing(&mut budget, input, plans, units, &[])
+    consolidate_multi_book_translated(
+        &mut budget,
+        input,
+        plans,
+        units,
+        TranslatedConsolidationOptions::default(),
+    )
 }
 fn value(statement: &Statement, code: &str) -> i128 {
     statement
@@ -303,16 +309,18 @@ fn adjusted_run(
     input: &MultiBookConsolidationInput,
     plans: &[CurrentRateMemberTranslation],
     adjustments: &GroupAdjustments,
-) -> Result<TranslatedMultiBookRun, fa_statements::concordat::ConcordatError> {
+) -> Result<TranslatedMultiBookRun, fa_concordat::ConcordatError> {
     let cx = asupersync::Cx::detached_cancel_context();
     let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
-    consolidate_multi_book_with_translation_closing_and_adjustments(
+    consolidate_multi_book_translated(
         &mut budget,
         input,
         plans,
         units,
-        &[],
-        adjustments,
+        TranslatedConsolidationOptions {
+            adjustments: Some(adjustments),
+            closings: &[],
+        },
     )
 }
 
@@ -786,12 +794,12 @@ fn missing_foreign_evidence_wrong_classification_and_stale_scope_refuse() {
     let cx = asupersync::Cx::detached_cancel_context();
     let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(0, 0), 4096);
     assert!(
-        consolidate_multi_book_with_translation_and_closing(
+        consolidate_multi_book_translated(
             &mut budget,
             &input,
             &[plan],
             &units,
-            &[],
+            TranslatedConsolidationOptions::default(),
         )
         .is_err()
     );
@@ -1297,7 +1305,6 @@ fn income_pair_fixture() -> (
 ) {
     let (units, mut input, plan) = fixture();
     let usd = units.lookup("USD").unwrap().0;
-    let cad = units.lookup("CAD").unwrap().0;
     input.members[0].accounts.push(account(8, "ServiceFee", 4));
     input.members[0].mapping.entries.push(AccountMapping {
         source_account_id: 8,
@@ -1793,10 +1800,19 @@ fn run_with_closings(
     input: &MultiBookConsolidationInput,
     plans: &[CurrentRateMemberTranslation],
     closings: &[MemberIncomeClosing],
-) -> Result<TranslatedMultiBookRun, fa_statements::concordat::ConcordatError> {
+) -> Result<TranslatedMultiBookRun, fa_concordat::ConcordatError> {
     let cx = asupersync::Cx::detached_cancel_context();
     let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
-    consolidate_multi_book_with_translation_and_closing(&mut budget, input, plans, units, closings)
+    consolidate_multi_book_translated(
+        &mut budget,
+        input,
+        plans,
+        units,
+        TranslatedConsolidationOptions {
+            adjustments: None,
+            closings,
+        },
+    )
 }
 
 fn run_with_closings_and_adjustments(
@@ -1805,16 +1821,18 @@ fn run_with_closings_and_adjustments(
     plans: &[CurrentRateMemberTranslation],
     closings: &[MemberIncomeClosing],
     adjustments: &GroupAdjustments,
-) -> Result<TranslatedMultiBookRun, fa_statements::concordat::ConcordatError> {
+) -> Result<TranslatedMultiBookRun, fa_concordat::ConcordatError> {
     let cx = asupersync::Cx::detached_cancel_context();
     let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
-    consolidate_multi_book_with_translation_closing_and_adjustments(
+    consolidate_multi_book_translated(
         &mut budget,
         input,
         plans,
         units,
-        closings,
-        adjustments,
+        TranslatedConsolidationOptions {
+            adjustments: Some(adjustments),
+            closings,
+        },
     )
 }
 
@@ -2341,12 +2359,15 @@ fn verify_translated_multi_book_with_closing_and_adjustments_rejects_tamper() {
     let cx = asupersync::Cx::detached_cancel_context();
     let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
 
-    let run = consolidate_multi_book_with_translation_and_closing(
+    let run = consolidate_multi_book_translated(
         &mut budget,
         &input,
         std::slice::from_ref(&plan),
         &units,
-        std::slice::from_ref(&closing),
+        TranslatedConsolidationOptions {
+            adjustments: None,
+            closings: std::slice::from_ref(&closing),
+        },
     )
     .unwrap();
     verify_translated_multi_book_run_with_closing(
@@ -2377,13 +2398,15 @@ fn verify_translated_multi_book_with_closing_and_adjustments_rejects_tamper() {
         .is_err()
     );
 
-    let adjusted = consolidate_multi_book_with_translation_closing_and_adjustments(
+    let adjusted = consolidate_multi_book_translated(
         &mut budget,
         &input,
         std::slice::from_ref(&plan),
         &units,
-        std::slice::from_ref(&closing),
-        &adjustments,
+        TranslatedConsolidationOptions {
+            adjustments: Some(&adjustments),
+            closings: std::slice::from_ref(&closing),
+        },
     )
     .unwrap();
     verify_translated_multi_book_run_with_closing_and_adjustments(

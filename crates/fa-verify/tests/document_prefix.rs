@@ -181,9 +181,11 @@ fn document_identity_kind_length_and_every_byte_are_bound_to_original_citations(
             &unbound.checkpoint,
             &unbound.scope()
         ),
-        Err(DocumentProductionError::Evidence(
-            EvidenceProductionError::Evidence { leaf_index: 1, .. }
-        ))
+        Err(DocumentProductionError::Evidence(err))
+            if matches!(
+                err.as_ref(),
+                EvidenceProductionError::Evidence { leaf_index: 1, .. }
+            )
     ));
 }
 
@@ -207,9 +209,11 @@ fn empty_citation_sets_do_not_allow_unauthenticated_prefixes_or_future_horizons(
         future.known_at += 1;
         assert!(matches!(
             verify_document_prefix_for(b"invalid", &[], &j.checkpoint, &future),
-            Err(DocumentProductionError::Evidence(
-                EvidenceProductionError::Production(ProductionError::Request(_))
-            ))
+            Err(DocumentProductionError::Evidence(err))
+                if matches!(
+                    err.as_ref(),
+                    EvidenceProductionError::Production(ProductionError::Request(_))
+                )
         ));
     }
 }
@@ -238,9 +242,11 @@ fn total_input_budget_and_document_count_are_checked_before_crypto_or_hashing() 
     docs[0].bytes = &chunk[..chunk.len() - b"invalid".len()];
     assert!(matches!(
         verify_document_prefix_for(b"invalid", &docs, &j.checkpoint, &j.scope()),
-        Err(DocumentProductionError::Evidence(
-            EvidenceProductionError::Production(ProductionError::Prefix(_))
-        ))
+        Err(DocumentProductionError::Evidence(err))
+            if matches!(
+                err.as_ref(),
+                EvidenceProductionError::Production(ProductionError::Prefix(_))
+            )
     ));
     let excessive = vec![
         DocumentContent {

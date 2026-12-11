@@ -22,7 +22,7 @@ mod adjustments;
 mod intercompany;
 mod translation;
 
-pub use fa_statements::concordat::IntercompanyPairKind;
+pub use fa_concordat::IntercompanyPairKind;
 pub use intercompany::{
     NativeConsolidationSelection, NativeIntercompanyClosingAttribution,
     NativeIntercompanyContribution, NativeIntercompanyPair, NativeIntercompanySelection,
@@ -34,6 +34,7 @@ pub use translation::{
 use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::fs::Vfs;
+use fa_concordat::OwnershipSpec;
 use fa_journal::genesis::BookContext;
 use fa_journal::rows::PeriodRow;
 use fa_journal::{KernelError, Refusal};
@@ -41,7 +42,6 @@ use fa_model::symbols::label;
 use fa_model::{Id128, Oid, RelationshipKind, Writer, domain_digest, legal_entity_vid, period_vid};
 use fa_money::{UnitId, UnitRegistry};
 use fa_policy::Capability;
-use fa_statements::concordat::OwnershipSpec;
 use fa_statements::{Account, AccountBalance};
 use fa_time::{DateDay, PeriodKind};
 use fgdb::Database;
@@ -50,10 +50,8 @@ use fgdb_types::{CommitSeq, VId};
 
 use super::multi_book::{
     AccountMapping, BookMemberInput, BookSnapshot, ChartMapping, MemberBinding,
-    MultiBookConsolidationInput, consolidate_multi_book_with_closing,
-    consolidate_multi_book_with_closing_and_adjustments,
-    consolidate_multi_book_with_translation_and_closing,
-    consolidate_multi_book_with_translation_closing_and_adjustments,
+    MultiBookConsolidationInput, TranslatedConsolidationOptions, consolidate_multi_book_translated,
+    consolidate_multi_book_with_closing, consolidate_multi_book_with_closing_and_adjustments,
 };
 use super::{BookKind, CONSOLIDATION_ROUNDING, Consolidation, GroupMember};
 use crate::{AsyncBook, BookError, Outcome};
@@ -797,23 +795,16 @@ fn group_at<V: Vfs + Clone>(
             fa_money::rate::BudgetLimits::uniform(10_000_000, 0),
             4096,
         );
-        match &adjustments {
-            Some(adjustments) => consolidate_multi_book_with_translation_closing_and_adjustments(
-                &mut budget,
-                &input,
-                &translation_plans,
-                &book.units,
-                &intercompany.closings,
-                adjustments,
-            ),
-            None => consolidate_multi_book_with_translation_and_closing(
-                &mut budget,
-                &input,
-                &translation_plans,
-                &book.units,
-                &intercompany.closings,
-            ),
-        }
+        consolidate_multi_book_translated(
+            &mut budget,
+            &input,
+            &translation_plans,
+            &book.units,
+            TranslatedConsolidationOptions {
+                adjustments: adjustments.as_ref(),
+                closings: &intercompany.closings,
+            },
+        )
         .map(|translated| (translated.group.clone(), Some(translated)))
     };
     let (run, translated) = match evaluated {

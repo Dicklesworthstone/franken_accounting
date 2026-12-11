@@ -29,6 +29,16 @@ pub mod native_multi_book;
 use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::fs::Vfs;
+pub use fa_concordat::{
+    AdjustmentLayerLeg, BOOK_TO_BOOK_BRIDGE_FORMAT, BookKind, BookToBookBridge,
+    BookToBookBridgeRow, BookToBookInput, BookToBookReasonCode, BridgeExplanation,
+    ConsolidatedEquityReconciliation, ConsolidationRun, EliminationEntry, EliminationLeg,
+    reconcile_book_to_book,
+};
+use fa_concordat::{
+    ConcordatError, ConsolidationInput, EntityMemberInput, IncomeInput, IntercompanyPairKind,
+    MatchedIntercompanyPair, OwnershipSpec, consolidate, consolidate_declared,
+};
 use fa_journal::KernelError;
 use fa_journal::genesis::{BookContext, BookSpec, UnitPolicy};
 use fa_journal::refusal::{Refusal, exit};
@@ -41,16 +51,6 @@ use fa_model::{
 use fa_money::UnitId;
 use fa_money::rounding::RoundingLaw;
 use fa_policy::Capability;
-pub use fa_statements::concordat::{
-    AdjustmentLayerLeg, BOOK_TO_BOOK_BRIDGE_FORMAT, BookKind, BookToBookBridge,
-    BookToBookBridgeRow, BookToBookInput, BookToBookReasonCode, BridgeExplanation,
-    ConsolidatedEquityReconciliation, ConsolidationRun, EliminationEntry, EliminationLeg,
-    reconcile_book_to_book,
-};
-use fa_statements::concordat::{
-    ConcordatError, ConsolidationInput, EntityMemberInput, IncomeInput, IntercompanyPairKind,
-    MatchedIntercompanyPair, OwnershipSpec, consolidate, consolidate_declared,
-};
 use fa_statements::{Account, AccountBalance};
 use fa_time::DateDay;
 use fgdb::Database;

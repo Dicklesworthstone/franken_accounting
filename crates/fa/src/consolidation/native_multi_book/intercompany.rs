@@ -9,6 +9,7 @@ use super::super::multi_book::{
     IntercompanyClosingAttribution, MemberIncomeClosing, MemberIntercompanyContribution,
 };
 use asupersync::fs::Vfs;
+use fa_concordat::IntercompanyPairKind;
 use fa_journal::account_role::AccountRoles;
 use fa_journal::genesis::BookContext;
 use fa_journal::{KernelError, Refusal};
@@ -16,7 +17,6 @@ use fa_model::{Entry, EntryClass, EntryRef, Id128, Oid, Writer, YearEndCloseBasi
 use fa_money::{Side, UnitId};
 use fa_policy::Capability;
 use fa_statements::Account;
-use fa_statements::concordat::IntercompanyPairKind;
 use fa_time::DateDay;
 use fgdb::Database;
 use fgdb_types::context::PurposeContexts;

@@ -430,7 +430,7 @@ fn external_feed_cli_selects_source_batches_by_inclusive_effective_window() {
     let after = population_result(empty, VALID.as_bytes(), VALID_DIGEST, true);
     assert_eq!(after.exit, 0, "{}{}", after.stdout, after.stderr);
     let at = population_result(
-        &empty.replace("11 20", "10 20"),
+        empty.replace("11 20", "10 20"),
         VALID.as_bytes(),
         VALID_DIGEST,
         true,

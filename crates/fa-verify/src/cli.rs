@@ -5975,8 +5975,8 @@ fn ads_checks(report: &AdsReport, name: &'static str) -> Vec<Check> {
                             ("code", s(&total.code)),
                             ("unit_id", n(u64::from(total.unit_id))),
                             ("scale", n(u64::from(total.scale))),
-                            ("debit_minor", s(&total.debits.to_string())),
-                            ("credit_minor", s(&total.credits.to_string())),
+                            ("debit_minor", s(total.debits.to_string())),
+                            ("credit_minor", s(total.credits.to_string())),
                         ])
                     })
                     .collect(),

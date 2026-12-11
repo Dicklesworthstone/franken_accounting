@@ -33,13 +33,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use fa_concordat::ConcordatError;
 use fa_journal::{FxLawId, FxRateDocument};
 use fa_model::{EncodeError, Id128, Oid, Writer, domain_digest};
 use fa_money::rate::ArithmeticBudget;
 use fa_money::unit::UnitKind;
 use fa_money::{Amount, Side, UnitId, UnitRegistry};
 use fa_registers::{TranslatedStatement, TranslationInputLine, TranslationItemKind};
-use fa_statements::concordat::ConcordatError;
 use fa_statements::{Account, AccountBalance};
 use fa_time::DateDay;
 use fgdb_types::VId;
@@ -52,15 +52,16 @@ pub use closing::{
     verify_multi_book_run_with_closing_and_adjustments,
 };
 
-pub use fa_statements::concordat::multi_book::{
+pub use fa_concordat::multi_book::{
     AccountMapping, BookMemberInput, BookSnapshot, ChartMapping, GroupAdjustmentMember,
     GroupAdjustments, IntercompanyStockAttribution, MemberBinding, MemberIntercompanyContribution,
-    MultiBookConsolidationInput, MultiBookConsolidationRun, OpeningIntercompanyContribution,
-    consolidate_multi_book, consolidate_multi_book_with_adjustments,
-    consolidate_multi_book_with_openings, consolidate_multi_book_with_openings_and_adjustments,
+    MultiBookConsolidationInput, MultiBookConsolidationOptions, MultiBookConsolidationRun,
+    OpeningIntercompanyContribution, OwnershipPartitionWitness, consolidate_multi_book,
+    consolidate_multi_book_with_adjustments, consolidate_multi_book_with_options,
     consolidate_multi_book_with_stock_attribution,
     consolidate_multi_book_with_stock_attribution_and_adjustments, verify_multi_book_run,
-    verify_multi_book_run_with_adjustments,
+    verify_multi_book_run_with_adjustments, verify_multi_book_run_with_options,
+    verify_ownership_partition,
 };
 
 pub const TRANSLATED_MULTI_BOOK_FORMAT: &[u8] = b"fa:translated-multi-book-consolidation:v1";
@@ -266,56 +267,201 @@ fn require_currency(units: &UnitRegistry, id: u32) -> Result<(), ConcordatError>
     }
 }
 
-/// Translate foreign members, map local charts, match exact reciprocal pairs,
-/// and derive shared elimination/NCI/statement results. A plan is required for
-/// every foreign member and forbidden for a reporting-currency member.
-///
-/// The input digest binds ORIGINAL functional-currency folds, while the nested
-/// group digest binds their derived reporting-currency population. Replaying
-/// requires the same source evidence, mappings, opening amounts and rate docs.
-pub fn consolidate_multi_book_with_translation(
-    budget: &mut ArithmeticBudget<'_, impl Sized>,
-    input: &MultiBookConsolidationInput,
-    plans: &[CurrentRateMemberTranslation],
-    units: &UnitRegistry,
-) -> Result<TranslatedMultiBookRun, ConcordatError> {
-    consolidate_translated_group(budget, input, plans, units, None, &[])
+/// Canonical typed options for translated multi-book consolidation (`fa-r8zg.2`),
+/// unifying optional group top-side adjustments and authenticated closing
+/// attribution through one reachable entry point.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TranslatedConsolidationOptions<'a> {
+    pub adjustments: Option<&'a GroupAdjustments>,
+    pub closings: &'a [MemberIncomeClosing],
 }
 
-/// Translate the original member folds, then include independently admitted
-/// group adjustments already denominated in reporting currency. Adjustments
-/// affect ownership/NCI but never change member translation carry or CTA.
-pub fn consolidate_multi_book_with_translation_and_adjustments(
-    budget: &mut ArithmeticBudget<'_, impl Sized>,
-    input: &MultiBookConsolidationInput,
-    plans: &[CurrentRateMemberTranslation],
-    units: &UnitRegistry,
-    adjustments: &GroupAdjustments,
-) -> Result<TranslatedMultiBookRun, ConcordatError> {
-    consolidate_translated_group(budget, input, plans, units, Some(adjustments), &[])
+/// Exact Čech cocycle / CTA balance-sheet closure witness for one translated member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CocycleMemberAudit {
+    pub entity_id: Id128,
+    pub expected_cta_mantissa: i128,
+    pub observed_cta_mantissa: i128,
+    pub delta_cta_mantissa: i128,
+    pub line_count: usize,
 }
 
-/// Translate members while retaining authenticated Closing allocations on
-/// their actual nominal/retained accounts. Closing never enters period income.
-pub fn consolidate_multi_book_with_translation_and_closing(
-    budget: &mut ArithmeticBudget<'_, impl Sized>,
-    input: &MultiBookConsolidationInput,
-    plans: &[CurrentRateMemberTranslation],
-    units: &UnitRegistry,
-    closings: &[MemberIncomeClosing],
-) -> Result<TranslatedMultiBookRun, ConcordatError> {
-    consolidate_translated_group(budget, input, plans, units, None, closings)
+/// Complete exact Čech cocycle & commutator residual audit over a translated
+/// multi-book consolidation run (zero floats, checked `i128` arithmetic).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CocycleAuditReport {
+    pub run_digest: Oid,
+    pub source_input_digest: Oid,
+    pub group_input_digest: Oid,
+    pub members: Vec<CocycleMemberAudit>,
 }
 
-pub fn consolidate_multi_book_with_translation_closing_and_adjustments(
+/// Independently audit exact Čech cocycle / CTA conservation across every
+/// translated member of a [`TranslatedMultiBookRun`] (`fa-r8zg.2`), checking:
+/// 1. Exact per-kind line footing (`Asset`, `Liability`, `ContributedEquity`,
+///    `Revenue`, `Expense`, `Dividend`) against reported statement totals;
+/// 2. Exact net-income and retained-earnings roll-forward conservation;
+/// 3. Exact CTA roll-forward decomposition (`delta_cta == opening + income_spread + equity_dividend_spread`)
+///    and balance-sheet closure (`assets - liabilities == contributed + ending_re + ending_cta`).
+pub fn audit_translated_cocycle(
+    run: &TranslatedMultiBookRun,
+) -> Result<CocycleAuditReport, ConcordatError> {
+    let run_digest = run
+        .digest()
+        .map_err(|e| invalid(format!("translated run digest encode failed: {e}")))?;
+    let mut members = Vec::with_capacity(run.translations.len());
+    for tr in &run.translations {
+        let st = &tr.statement;
+        let mut assets = 0i128;
+        let mut liabilities = 0i128;
+        let mut contributed = 0i128;
+        let mut revenue = 0i128;
+        let mut expense = 0i128;
+        let mut dividends = 0i128;
+        for line in &st.lines {
+            let rep = line.reporting_amount.mantissa;
+            match (line.kind, line.side) {
+                (TranslationItemKind::Asset, Side::Debit) => {
+                    assets = add(assets, rep, "cocycle assets")?;
+                }
+                (TranslationItemKind::Asset, Side::Credit) => {
+                    assets = sub(assets, rep, "cocycle assets")?;
+                }
+                (TranslationItemKind::Liability, Side::Credit) => {
+                    liabilities = add(liabilities, rep, "cocycle liabilities")?;
+                }
+                (TranslationItemKind::Liability, Side::Debit) => {
+                    liabilities = sub(liabilities, rep, "cocycle liabilities")?;
+                }
+                (TranslationItemKind::ContributedEquity { .. }, Side::Credit) => {
+                    contributed = add(contributed, rep, "cocycle contributed equity")?;
+                }
+                (TranslationItemKind::ContributedEquity { .. }, Side::Debit) => {
+                    contributed = sub(contributed, rep, "cocycle contributed equity")?;
+                }
+                (TranslationItemKind::Revenue, Side::Credit) => {
+                    revenue = add(revenue, rep, "cocycle revenue")?;
+                }
+                (TranslationItemKind::Revenue, Side::Debit) => {
+                    revenue = sub(revenue, rep, "cocycle revenue")?;
+                }
+                (TranslationItemKind::Expense, Side::Debit) => {
+                    expense = add(expense, rep, "cocycle expense")?;
+                }
+                (TranslationItemKind::Expense, Side::Credit) => {
+                    expense = sub(expense, rep, "cocycle expense")?;
+                }
+                (TranslationItemKind::Dividend { .. }, Side::Debit) => {
+                    dividends = add(dividends, rep, "cocycle dividends")?;
+                }
+                (TranslationItemKind::Dividend { .. }, Side::Credit) => {
+                    dividends = sub(dividends, rep, "cocycle dividends")?;
+                }
+            }
+        }
+        let member_hex = format!("{:032x}", u128::from_be_bytes(tr.entity_id.0));
+        if assets != st.total_assets_reporting
+            || liabilities != st.total_liabilities_reporting
+            || contributed != st.total_contributed_equity_reporting
+            || revenue != st.total_revenue_reporting
+            || expense != st.total_expense_reporting
+            || dividends != st.total_dividends_reporting
+        {
+            return Err(invalid(format!(
+                "cocycle footing mismatch for member_id={member_hex} run_digest={:02x?}",
+                &run_digest.0[..4],
+            )));
+        }
+        let expected_ni = sub(revenue, expense, "cocycle net income")?;
+        if expected_ni != st.translated_net_income_reporting {
+            return Err(invalid(format!(
+                "cocycle net income mismatch for member_id={member_hex}: expected={expected_ni} observed={}",
+                st.translated_net_income_reporting,
+            )));
+        }
+        let expected_re = sub(
+            add(
+                st.prior_retained_earnings_reporting,
+                expected_ni,
+                "cocycle retained earnings before dividends",
+            )?,
+            dividends,
+            "cocycle ending retained earnings",
+        )?;
+        if expected_re != st.ending_retained_earnings_reporting {
+            return Err(invalid(format!(
+                "cocycle retained earnings mismatch for member_id={member_hex}: expected={expected_re} observed={}",
+                st.ending_retained_earnings_reporting,
+            )));
+        }
+        let net_assets = sub(assets, liabilities, "cocycle net assets")?;
+        let non_cta_equity = add(contributed, expected_re, "cocycle non-CTA equity")?;
+        let expected_cta = sub(net_assets, non_cta_equity, "cocycle expected CTA")?;
+        let cta = &st.cta_schedule;
+        if expected_cta != cta.ending_cumulative_cta_credit {
+            return Err(invalid(format!(
+                "cocycle CTA conservation defect for member_id={member_hex}: expected_cta_mantissa={expected_cta} observed_cta_mantissa={} input_digest={:02x?} run_digest={:02x?}",
+                cta.ending_cumulative_cta_credit,
+                &run.source_input_digest.0[..4],
+                &run_digest.0[..4],
+            )));
+        }
+        let expected_delta = sub(
+            cta.ending_cumulative_cta_credit,
+            cta.prior_cumulative_cta_credit,
+            "cocycle delta CTA",
+        )?;
+        let decomposed_delta = add(
+            add(
+                cta.opening_net_assets_retranslation,
+                cta.period_net_income_spread,
+                "cocycle delta components",
+            )?,
+            cta.equity_and_dividend_spread,
+            "cocycle delta components",
+        )?;
+        if cta.delta_cta_credit != expected_delta || cta.delta_cta_credit != decomposed_delta {
+            return Err(invalid(format!(
+                "cocycle CTA decomposition defect for member_id={member_hex}: expected_cta_mantissa={expected_delta} observed_cta_mantissa={} decomposed={decomposed_delta}",
+                cta.delta_cta_credit,
+            )));
+        }
+        members.push(CocycleMemberAudit {
+            entity_id: tr.entity_id,
+            expected_cta_mantissa: expected_cta,
+            observed_cta_mantissa: cta.ending_cumulative_cta_credit,
+            delta_cta_mantissa: cta.delta_cta_credit,
+            line_count: st.lines.len(),
+        });
+    }
+    Ok(CocycleAuditReport {
+        run_digest,
+        source_input_digest: run.source_input_digest,
+        group_input_digest: run.group.input_digest,
+        members,
+    })
+}
+
+/// Canonical unified translated multi-book consolidation entry point (`fa-r8zg.2`).
+/// Translates foreign members, maps local charts, matches exact reciprocal pairs,
+/// derives eliminations/NCI/statements, and proves Čech cocycle conservation.
+pub fn consolidate_multi_book_translated(
     budget: &mut ArithmeticBudget<'_, impl Sized>,
     input: &MultiBookConsolidationInput,
     plans: &[CurrentRateMemberTranslation],
     units: &UnitRegistry,
-    closings: &[MemberIncomeClosing],
-    adjustments: &GroupAdjustments,
+    options: TranslatedConsolidationOptions<'_>,
 ) -> Result<TranslatedMultiBookRun, ConcordatError> {
-    consolidate_translated_group(budget, input, plans, units, Some(adjustments), closings)
+    let run = consolidate_translated_group(
+        budget,
+        input,
+        plans,
+        units,
+        options.adjustments,
+        options.closings,
+    )?;
+    audit_translated_cocycle(&run)?;
+    Ok(run)
 }
 
 struct IntercompanyPlacement<'a> {
@@ -422,8 +568,7 @@ fn consolidate_translated_group(
                     pair.stock_net = 0;
                     continue;
                 }
-                if pair.kind
-                    == fa_statements::concordat::IntercompanyPairKind::ReciprocalRevenueExpense
+                if pair.kind == fa_concordat::IntercompanyPairKind::ReciprocalRevenueExpense
                     && carried_pair_keys.contains(pair.pair_key.as_str())
                 {
                     let prior = sub(
@@ -825,7 +970,7 @@ fn translate_member(
         .intercompany
         .iter()
         .filter(|pair| {
-            pair.kind == fa_statements::concordat::IntercompanyPairKind::ReciprocalRevenueExpense
+            pair.kind == fa_concordat::IntercompanyPairKind::ReciprocalRevenueExpense
                 && placement.closing.affected_keys.contains(&pair.pair_key)
         })
         .collect();
@@ -965,18 +1110,15 @@ fn translate_member(
             pair.income_net = current;
         } else {
             let rate_doc = match pair.kind {
-                fa_statements::concordat::IntercompanyPairKind::ReciprocalReceivablePayable => {
+                fa_concordat::IntercompanyPairKind::ReciprocalReceivablePayable => {
                     &plan.closing_rate
                 }
-                fa_statements::concordat::IntercompanyPairKind::ReciprocalRevenueExpense => {
-                    &plan.average_rate
-                }
+                fa_concordat::IntercompanyPairKind::ReciprocalRevenueExpense => &plan.average_rate,
             };
             let rate = rate_doc
                 .to_rate(budget)
                 .map_err(|error| invalid(error.to_string()))?;
-            if pair.kind == fa_statements::concordat::IntercompanyPairKind::ReciprocalRevenueExpense
-            {
+            if pair.kind == fa_concordat::IntercompanyPairKind::ReciprocalRevenueExpense {
                 pair.stock_net = if plan.income_close_state == IncomeCloseState::Closed {
                     0
                 } else {
@@ -997,8 +1139,7 @@ fn translate_member(
                 *net = translated_net(amount, side)?;
             }
         }
-        if pair.kind == fa_statements::concordat::IntercompanyPairKind::ReciprocalReceivablePayable
-        {
+        if pair.kind == fa_concordat::IntercompanyPairKind::ReciprocalReceivablePayable {
             // Optional non-income rows preserve the declared period
             // contribution for exact cross-book matching. They do not enter
             // the income statement, and no balancing counterpart is invented.
@@ -1045,7 +1186,7 @@ fn intercompany_openings(
     }
     let mut result = BTreeMap::new();
     for pair in &member.intercompany {
-        if pair.kind != fa_statements::concordat::IntercompanyPairKind::ReciprocalRevenueExpense {
+        if pair.kind != fa_concordat::IntercompanyPairKind::ReciprocalRevenueExpense {
             continue;
         }
         let closing = closings.pair(member.entity_id, &pair.pair_key);
@@ -1345,6 +1486,31 @@ impl TranslatedMultiBookRun {
     }
 }
 
+/// Unified replay and Čech cocycle verifier for translated multi-book runs
+/// (`fa-r8zg.2`). Recomputes every normalized amount, source binding, FX
+/// schedule, ownership partition, and CTA decomposition before comparing the
+/// complete result byte-for-byte.
+pub fn verify_translated_multi_book_run_with_options(
+    budget: &mut ArithmeticBudget<'_, impl Sized>,
+    input: &MultiBookConsolidationInput,
+    plans: &[CurrentRateMemberTranslation],
+    units: &UnitRegistry,
+    options: TranslatedConsolidationOptions<'_>,
+    claimed: &TranslatedMultiBookRun,
+) -> Result<CocycleAuditReport, ConcordatError> {
+    let audit = audit_translated_cocycle(claimed)?;
+    let replayed = consolidate_multi_book_translated(budget, input, plans, units, options)?;
+    if replayed != *claimed {
+        return Err(invalid(format!(
+            "translated multi-book run differs from its replayed sources (expected input_digest={:02x?} observed={:02x?} run_digest={:02x?})",
+            &replayed.source_input_digest.0[..4],
+            &claimed.source_input_digest.0[..4],
+            &audit.run_digest.0[..4],
+        )));
+    }
+    Ok(audit)
+}
+
 /// Recompute every normalized amount, source binding and FX schedule before
 /// comparing the complete result. A digest copied onto changed output fails.
 pub fn verify_translated_multi_book_run(
@@ -1354,12 +1520,14 @@ pub fn verify_translated_multi_book_run(
     units: &UnitRegistry,
     claimed: &TranslatedMultiBookRun,
 ) -> Result<(), ConcordatError> {
-    let replayed = consolidate_multi_book_with_translation(budget, input, plans, units)?;
-    if replayed != *claimed {
-        return Err(invalid(
-            "translated multi-book run differs from its replayed sources",
-        ));
-    }
+    verify_translated_multi_book_run_with_options(
+        budget,
+        input,
+        plans,
+        units,
+        TranslatedConsolidationOptions::default(),
+        claimed,
+    )?;
     Ok(())
 }
 
@@ -1372,18 +1540,17 @@ pub fn verify_translated_multi_book_run_with_adjustments(
     adjustments: &GroupAdjustments,
     claimed: &TranslatedMultiBookRun,
 ) -> Result<(), ConcordatError> {
-    let replayed = consolidate_multi_book_with_translation_and_adjustments(
+    verify_translated_multi_book_run_with_options(
         budget,
         input,
         plans,
         units,
-        adjustments,
+        TranslatedConsolidationOptions {
+            adjustments: Some(adjustments),
+            closings: &[],
+        },
+        claimed,
     )?;
-    if replayed != *claimed {
-        return Err(invalid(
-            "translated run differs from its replayed group adjustments",
-        ));
-    }
     Ok(())
 }
 
@@ -1397,13 +1564,17 @@ pub fn verify_translated_multi_book_run_with_closing(
     closings: &[MemberIncomeClosing],
     claimed: &TranslatedMultiBookRun,
 ) -> Result<(), ConcordatError> {
-    let replayed =
-        consolidate_multi_book_with_translation_and_closing(budget, input, plans, units, closings)?;
-    if replayed != *claimed {
-        return Err(invalid(
-            "translated run differs from its replayed Closing sources",
-        ));
-    }
+    verify_translated_multi_book_run_with_options(
+        budget,
+        input,
+        plans,
+        units,
+        TranslatedConsolidationOptions {
+            adjustments: None,
+            closings,
+        },
+        claimed,
+    )?;
     Ok(())
 }
 
@@ -1416,18 +1587,275 @@ pub fn verify_translated_multi_book_run_with_closing_and_adjustments(
     adjustments: &GroupAdjustments,
     claimed: &TranslatedMultiBookRun,
 ) -> Result<(), ConcordatError> {
-    let replayed = consolidate_multi_book_with_translation_closing_and_adjustments(
+    verify_translated_multi_book_run_with_options(
         budget,
         input,
         plans,
         units,
-        closings,
-        adjustments,
+        TranslatedConsolidationOptions {
+            adjustments: Some(adjustments),
+            closings,
+        },
+        claimed,
     )?;
-    if replayed != *claimed {
-        return Err(invalid(
-            "translated run differs from its replayed Closing sources and adjustments",
-        ));
-    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fa_concordat::OwnershipSpec;
+    use fa_journal::{FxRateDocument, FxRatePurpose, FxRateTerms};
+    use fa_money::RoundingLaw;
+    use fa_money::rate::BudgetLimits;
+
+    /// Acceptance test for `fa-r8zg.2`: unified translated multi-book
+    /// consolidation, exact Čech cocycle / CTA balance-sheet closure audit, and
+    /// planted negative controls (zero-net-effect perturbation, wrong historical
+    /// rate OID, and CTA drift).
+    #[test]
+    fn translated_multi_book_consolidation_and_cocycle_verify() {
+        let units = UnitRegistry::with_defaults();
+        let usd = units.lookup("USD").unwrap().0;
+        let cad = units.lookup("CAD").unwrap().0;
+        let acct = |id: u128, code: &str, kind: u8| Account {
+            id,
+            code: code.into(),
+            name: code.into(),
+            account_type: kind,
+            is_leaf: true,
+        };
+        let bal = |account_id: u128, unit_id: u32, debits: i128, credits: i128| AccountBalance {
+            account_id,
+            unit_id,
+            debits,
+            credits,
+        };
+        let chart = vec![
+            acct(1, "Cash", 1),
+            acct(2, "Investment", 1),
+            acct(3, "Liability", 2),
+            acct(4, "Capital", 3),
+            acct(5, "Retained", 3),
+            acct(6, "CTA", 3),
+            acct(7, "NCI", 3),
+            acct(8, "Revenue", 4),
+            acct(9, "Expense", 5),
+            acct(10, "NCIIncome", 5),
+        ];
+        let map = ChartMapping {
+            version: 1,
+            entries: chart
+                .iter()
+                .map(|a| AccountMapping {
+                    source_account_id: a.id,
+                    group_account_id: a.id,
+                })
+                .collect(),
+        };
+        let parent = Id128([1; 16]);
+        let sub = Id128([2; 16]);
+        let d_open = DateDay::from_ymd(2026, 1, 1).unwrap();
+        let d_end = DateDay::from_ymd(2026, 1, 31).unwrap();
+        let make_rate =
+            |num: u128, den: u128, at: DateDay, purpose: FxRatePurpose, source: &str| {
+                FxRateDocument::new(
+                    FxRateTerms {
+                        base_unit: UnitId(usd),
+                        quote_unit: UnitId(cad),
+                        rate_num: num,
+                        rate_den: den,
+                        rounding: RoundingLaw::HalfEven,
+                    },
+                    at,
+                    1,
+                    purpose,
+                    source,
+                )
+                .unwrap()
+            };
+        let closing_rate = make_rate(3, 4, d_end, FxRatePurpose::PeriodClose, "central-bank");
+        let average_rate = make_rate(18, 25, d_end, FxRatePurpose::PeriodAverage, "central-bank");
+        let hist_rate = make_rate(7, 10, d_open, FxRatePurpose::SpotClose, "central-bank");
+        let sub_chart: Vec<Account> = chart.iter().filter(|a| a.id != 6).cloned().collect();
+        let sub_map = ChartMapping {
+            version: 1,
+            entries: sub_chart
+                .iter()
+                .map(|a| AccountMapping {
+                    source_account_id: a.id,
+                    group_account_id: a.id,
+                })
+                .collect(),
+        };
+        let input = MultiBookConsolidationInput {
+            consolidation_book_id: Id128([99; 16]),
+            branch_id: Id128::TRUNK,
+            known_at: 10,
+            period: "FY2026-P01".into(),
+            effective_from: d_open,
+            effective_through: d_end,
+            reporting_unit: usd,
+            accounts: chart.clone(),
+            members: vec![
+                BookMemberInput {
+                    entity_id: parent,
+                    snapshot: BookSnapshot {
+                        book_id: Id128([11; 16]),
+                        branch_id: Id128::TRUNK,
+                        known_at: 5,
+                        period: "FY2026-P01".into(),
+                        effective_from: d_open,
+                        effective_through: d_end,
+                        source_digest: Oid([11; 32]),
+                    },
+                    functional_unit: usd,
+                    accounts: chart.clone(),
+                    mapping: map,
+                    stock: vec![
+                        bal(1, usd, 3_000, 0),
+                        bal(2, usd, 5_600, 0),
+                        bal(4, usd, 0, 8_600),
+                    ],
+                    income: Vec::new(),
+                    intercompany: Vec::new(),
+                },
+                BookMemberInput {
+                    entity_id: sub,
+                    snapshot: BookSnapshot {
+                        book_id: Id128([12; 16]),
+                        branch_id: Id128::TRUNK,
+                        known_at: 6,
+                        period: "FY2026-P01".into(),
+                        effective_from: d_open,
+                        effective_through: d_end,
+                        source_digest: Oid([12; 32]),
+                    },
+                    functional_unit: cad,
+                    accounts: sub_chart,
+                    mapping: sub_map,
+                    stock: vec![
+                        bal(1, cad, 14_000, 0),
+                        bal(3, cad, 0, 2_000),
+                        bal(4, cad, 0, 10_000),
+                        bal(8, cad, 0, 5_000),
+                        bal(9, cad, 3_000, 0),
+                    ],
+                    income: vec![bal(8, cad, 0, 5_000), bal(9, cad, 3_000, 0)],
+                    intercompany: Vec::new(),
+                },
+            ],
+            ownership: vec![OwnershipSpec {
+                parent_entity: parent,
+                subsidiary_entity: sub,
+                ownership_bps: 8_000,
+                investment_account_id: 2,
+                subsidiary_equity_account_ids: vec![4],
+                nci_equity_account_id: Some(7),
+                nci_income_account_id: Some(10),
+                rounding_law: RoundingLaw::HalfEven,
+            }],
+        };
+        let plan = CurrentRateMemberTranslation {
+            entity_id: sub,
+            cta_account_id: 6,
+            retained_earnings_account_id: 5,
+            closing_rate,
+            average_rate,
+            historical_rates: vec![hist_rate],
+            equity_layers: vec![EquityTranslationLayer {
+                account_id: 4,
+                historical_date: d_open,
+                net: -10_000,
+                dividend: false,
+                activity_date: d_open,
+            }],
+            opening: TranslationOpening {
+                source_digest: Oid([31; 32]),
+                retained_earnings_functional_credit: 0,
+                retained_earnings_reporting_credit: 0,
+                cumulative_cta_credit: 0,
+            },
+            income_close_state: IncomeCloseState::Unclosed,
+            intercompany_opening: Vec::new(),
+        };
+
+        let cx = asupersync::Cx::detached_cancel_context();
+        let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
+        let opts = TranslatedConsolidationOptions::default();
+        let run = consolidate_multi_book_translated(
+            &mut budget,
+            &input,
+            std::slice::from_ref(&plan),
+            &units,
+            opts,
+        )
+        .expect("translated multi-book consolidation must succeed");
+        let audit = verify_translated_multi_book_run_with_options(
+            &mut budget,
+            &input,
+            std::slice::from_ref(&plan),
+            &units,
+            opts,
+            &run,
+        )
+        .expect("cocycle audit and full replay must verify");
+        assert_eq!(audit.members.len(), 1);
+        assert_eq!(
+            audit.members[0].expected_cta_mantissa,
+            audit.members[0].observed_cta_mantissa
+        );
+        assert_eq!(audit.members[0].observed_cta_mantissa, 560);
+
+        // Negative control 1: zero-net-effect perturbation on subsidiary (shift
+        // revenue +200 and expense +200 so net income and equity stay identical).
+        let mut zero_net = input.clone();
+        zero_net.members[1].stock[3].credits = 5_200;
+        zero_net.members[1].stock[4].debits = 3_200;
+        zero_net.members[1].income[0].credits = 5_200;
+        zero_net.members[1].income[1].debits = 3_200;
+        assert!(
+            verify_translated_multi_book_run_with_options(
+                &mut budget,
+                &zero_net,
+                std::slice::from_ref(&plan),
+                &units,
+                opts,
+                &run,
+            )
+            .is_err(),
+            "zero-net-effect perturbation must fail exact digest & replay verification"
+        );
+
+        // Negative control 2: wrong historical rate document OID (same numeric rate, different source commit).
+        let mut wrong_rate = plan.clone();
+        wrong_rate.historical_rates[0] =
+            make_rate(7, 10, d_open, FxRatePurpose::SpotClose, "rogue-source");
+        assert!(
+            verify_translated_multi_book_run_with_options(
+                &mut budget,
+                &input,
+                std::slice::from_ref(&wrong_rate),
+                &units,
+                opts,
+                &run,
+            )
+            .is_err(),
+            "substituted historical rate OID must be refused"
+        );
+
+        // Negative control 3: direct CTA cocycle tamper caught immediately by audit_translated_cocycle.
+        let mut bad_cta = run.clone();
+        bad_cta.translations[0]
+            .statement
+            .cta_schedule
+            .ending_cumulative_cta_credit = bad_cta.translations[0]
+            .statement
+            .cta_schedule
+            .ending_cumulative_cta_credit
+            .saturating_add(1);
+        let err = audit_translated_cocycle(&bad_cta)
+            .expect_err("1-mantissa CTA defect must fail cocycle conservation");
+        assert!(err.to_string().contains("expected_cta_mantissa="), "{err}");
+    }
 }
