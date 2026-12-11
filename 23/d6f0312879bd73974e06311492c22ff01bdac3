@@ -1,0 +1,14 @@
+tier0 v1
+verdict=pass
+commit=23d6f0312879bd73974e06311492c22ff01bdac3
+tree=450c86a009675e6cc3053f145872d2189fb10c70
+lane=remote
+host=mac-studio:Darwin-arm64
+worker=hz3
+toolchain=rustc 1.100.0-nightly (908501772 2026-08-30)
+fmt_status=PASS
+fmt_seconds=7
+check_status=PASS
+check_seconds=1177
+log_dir=/var/folders/vt/n2xyn_s51b97_j3yh2qbqcnc0000gn/T//fa-tier0.nTCHsC
+recorded_utc=2026-12-11T09:57:19Z
