@@ -836,22 +836,127 @@ fn lineage_metadata_inline_maps_require_complete_unique_scalar_literals() {
 }
 
 #[test]
-fn lineage_metadata_source_where_is_refused_without_splitting_boolean_predicates() {
-    for predicate in [
-        "s.kind = 'Reverses'",
-        "e.class = 3 AND s.reason_code = 2",
-        "s.kind = 'Reverses' OR e.class = 3",
+fn lineage_metadata_source_where_moves_whole_boolean_predicates_to_native_rows() {
+    for (predicate, rewritten, ordinary) in [
+        ("s.kind = 'Reverses'", "__fa_s0_kind = 'Reverses'", false),
+        (
+            "s.kind IN ['Reverses', 'Reclassifies']",
+            "__fa_s0_kind IN ['Reverses', 'Reclassifies']",
+            false,
+        ),
+        (
+            "e.class = 3 AND s.reason_code = 2",
+            "__fa_c3 = 3 AND __fa_s0_reason_code = 2",
+            true,
+        ),
+        (
+            "s.kind = 'Reverses' OR e.class = 3",
+            "__fa_s0_kind = 'Reverses' OR __fa_c3 = 3",
+            true,
+        ),
     ] {
         let text = format!(
             "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry) WHERE {predicate} \
              CALL fa.lineage_net(t) YIELD net_legs RETURN net_legs",
         );
-        let refusal = refused(&text);
-        assert_eq!(refusal.law, Law::Profile);
-        assert!(refusal.message.contains("move kind/reason_code WHERE"));
-        assert!(refusal.fix.contains("after CALL"));
-        assert!(text[refusal.at..].starts_with("s."));
+        let (_, query) = native(&text);
+        assert!(!query.statement(21).contains("WHERE"));
+        let mut source = "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry) FOR SYSTEM_TIME AS OF SEQ 21 RETURN t AS __fa_c0, e AS __fa_c1, s AS __fa_c2".to_string();
+        if ordinary {
+            source.push_str(", e.class AS __fa_c3");
+        }
+        assert_eq!(query.statement(21), source);
+        assert!(query.lineage_net().unwrap().statement(21).ends_with(&format!(
+            "WHERE ({rewritten}) RETURN net_legs",
+        )));
     }
+}
+
+#[test]
+fn lineage_metadata_source_filters_compose_with_inline_later_and_native_filters() {
+    let text = "  /* offset */ EXPLAIN (CERTIFICATE) \
+        MATCH (e:Entry)-[s:SUPERSEDES {kind:'Reverses'}]->(t:Entry) \
+        WHERE s.reason_code = 4 OR e.class = 3 /* keep the whole OR */ \
+        MATCH (t)-[:IN_PERIOD]->(p:Period) WHERE p.code = 'A' \
+        MATCH (other:Entry)-[other_s:SUPERSEDES {reason_code:2}]->(other_t:Entry) \
+        WHERE other_s.kind = 'Reclassifies' OR p.code = 'B' \
+        CALL fa.lineage_net(t) YIELD net_legs \
+        WHERE s.kind = 'Reverses' OR p.code = 'EXISTS { MATCH s.kind }' \
+        RETURN e.class, p.code, other_s.reason_code, net_legs ORDER BY p.code";
+    let (profile, query) = native(text);
+    assert!(profile.certify);
+    assert_eq!(
+        query.statement(22),
+        "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry) MATCH (t)-[:IN_PERIOD]->(p:Period) FOR SYSTEM_TIME AS OF SEQ 22 WHERE p.code = 'A' MATCH (other:Entry)-[other_s:SUPERSEDES]->(other_t:Entry) RETURN t AS __fa_c0, e AS __fa_c1, s AS __fa_c2, other AS __fa_c3, other_t AS __fa_c4, other_s AS __fa_c5, e.class AS __fa_c6, p.code AS __fa_c7",
+    );
+    let stage = query.lineage_net().unwrap();
+    assert_eq!(stage.supersessions().len(), 2);
+    assert!(stage.statement(22).ends_with(
+        "WHERE (__fa_s0_kind = 'Reverses' AND __fa_s1_reason_code = 2 AND (__fa_s0_reason_code = 4 OR __fa_c6 = 3) AND (__fa_s1_kind = 'Reclassifies' OR __fa_c7 = 'B')) AND (__fa_s0_kind = 'Reverses' OR __fa_c7 = 'EXISTS { MATCH s.kind }') RETURN __fa_c6, __fa_c7, __fa_s1_reason_code, net_legs ORDER BY __fa_c7",
+    ));
+    // Metadata-free WHERE predicates retain their native source position,
+    // including quoted words that resemble metadata accesses or clauses.
+    let (_, unchanged) = native(
+        "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry) WHERE e.class = 3 OR 's.kind' = 'MATCH' \
+         CALL fa.lineage_net(t) YIELD net_legs RETURN s.reason_code, net_legs",
+    );
+    assert!(unchanged.statement(22).contains("WHERE e.class = 3 OR 's.kind' = 'MATCH' RETURN"));
+    assert!(!unchanged.lineage_net().unwrap().statement(22).contains(" WHERE "));
+}
+
+#[test]
+fn lineage_metadata_deferred_where_refuses_graph_reads_and_later_bindings() {
+    let head = "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry) WHERE ";
+    let tail = " CALL fa.lineage_net(t) YIELD net_legs RETURN net_legs";
+    for predicate in [
+        "s.kind = 'Reverses' AND EXISTS { MATCH (x:Entry) RETURN x }",
+        "s.kind = 'Reverses' AND COUNT { MATCH (x:Entry) RETURN x } > 0",
+        "s.kind = 'Reverses' AND {result: EXISTS { MATCH (x:Entry) RETURN x }}.result",
+        "s.kind = 'Reverses' AND (e)-[:SUPERSEDES]->(t)",
+        "s.kind = 'Reverses' AND (e)-->(t)",
+        "s.kind = 'Reverses' AND (t)<--(e)",
+        "s.kind = 'Reverses' AND ()-->(t)",
+        "s.kind = 'Reverses' AND ()--(t)",
+        "s.kind = 'Reverses' AND ()<--(t)",
+    ] {
+        let text = format!("{head}{predicate}{tail}");
+        let refusal = refused(&text);
+        assert_eq!(refusal.law, Law::Profile, "{text}");
+        assert!(
+            refusal.message.contains("graph") && refusal.fix.contains("preceding MATCH"),
+            "{refusal:?}",
+        );
+    }
+    for expression in [
+        "ALL(s IN [{kind:'X'}] WHERE s.kind = 'X')",
+        "ANY(s IN [{kind:'X'}] WHERE s.kind = 'X')",
+        "ALL(e IN [t] WHERE e.class = 3)",
+        "[s IN [{kind:'X'}] | s.kind]",
+        "REDUCE(s = 0, x IN [1] | s + x)",
+    ] {
+        let source = format!("{head}s.kind = 'Reverses' AND {expression}{tail}");
+        assert!(refused(&source).message.contains("local iterator bindings"));
+        let continuation = format!(
+            "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry) CALL fa.lineage_net(t) YIELD net_legs RETURN {expression}, s.kind, net_legs",
+        );
+        assert!(refused(&continuation).message.contains("local iterator bindings"));
+    }
+    let (_, fresh) = native(
+        "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry) CALL fa.lineage_net(t) YIELD net_legs \
+         RETURN ALL(x IN [{kind:'Reverses'}] WHERE x.kind = s.kind), \
+         REDUCE(total = 0, item IN [1,2] | total + item), net_legs",
+    );
+    assert!(fresh.lineage_net().unwrap().statement(22).ends_with(
+        "RETURN ALL(x IN [{kind:'Reverses'}] WHERE x.kind = __fa_s0_kind), REDUCE(total = 0, item IN [1,2] | total + item), net_legs",
+    ));
+    let forward = format!(
+        "{head}s.kind = 'Reverses' OR p.code = 'P' MATCH (t)-[:IN_PERIOD]->(p:Period){tail}",
+    );
+    assert!(refused(&forward).message.contains("later MATCH"));
+    let yield_read = format!("{head}s.kind = 'Reverses' AND net_legs IS NOT NULL{tail}");
+    assert!(refused(&yield_read).message.contains("before CALL yields it"));
+    let pattern = "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry {class:s.reason_code}) CALL fa.lineage_net(t) YIELD net_legs RETURN net_legs";
+    assert!(refused(pattern).message.contains("not other pattern expressions"));
 }
 
 #[test]

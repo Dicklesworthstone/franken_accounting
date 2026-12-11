@@ -42,8 +42,9 @@
 //!   the complete historical correction component's exact net positions,
 //!   carried as an opaque value through a native row continuation. Named
 //!   single-hop `Entry`→`Entry` `SUPERSEDES` edges expose journal-derived
-//!   `kind` and `reason_code` in that continuation; inline metadata filters
-//!   are lowered there too, so retained edges need no historical rewrite;
+//!   `kind` and `reason_code` in that continuation. Inline metadata filters
+//!   and complete metadata-bearing source `WHERE` predicates are lowered
+//!   there too, so retained edges need no historical rewrite;
 //! - `EXPLAIN (CERTIFICATE)` leading the statement: the caller certifies the
 //!   result, as `fa query --certify` does.
 //!

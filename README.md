@@ -3136,6 +3136,40 @@ re-reads the source and regenerates its positions from the historical journal
 before accepting the continuation. Existing ordinary v1 and open-amount v2
 certificate encodings remain unchanged.
 
+Named `SUPERSEDES` edges between explicitly bound Entries also expose the
+journal's correction kind and reason in this pipeline (plan §15.5):
+
+```gql
+MATCH (e:Entry)-[s:SUPERSEDES {kind:'Restates'}]->(t:Entry)
+CALL fa.lineage_net(t) YIELD net_legs
+RETURN t AS target, e AS correction, s.reason_code AS reason, net_legs
+FOR PERIOD 'FY2026-P03' AS KNOWN AT 120
+```
+
+`s.kind` is the exact registered kind name, such as `Reverses`, `Replaces`,
+`Reclassifies`, `Revises` or `Restates`; `s.reason_code` is the integer recorded
+in that target's supersession payload. These values are derived from immutable
+Entries, including older books whose edges have no metadata properties. The
+edge identity, both endpoints and the target Entry digest must agree. Each
+named edge in a multi-edge query receives its own authenticated metadata.
+
+An inline metadata map accepts a literal `kind`, `reason_code`, or both.
+Metadata expressions also work in `WHERE` before or after the call, for example
+`WHERE s.kind = 'Reverses' AND s.reason_code = 4`. A pre-call predicate using
+metadata moves as a complete expression to the native continuation, preserving
+its `OR` and `AND` grouping and carrying ordinary properties from the original
+snapshot. Ordinary pre-call predicates stay in the source. Deferred predicates
+cannot contain nested graph reads or local iterator bindings. Continuation
+iterators must use names distinct from MATCH bindings and `net_legs`. The
+metadata scalars support native projection, filtering, ordering and pagination.
+The 10,000-row source bound
+applies before metadata filtering, including inline maps; narrow the native
+pattern or its ordinary pre-call predicates when needed. The 64 KiB parameter
+bound includes the derived metadata. Certificate
+replay regenerates both properties at the recorded prefix and checks a
+separate metadata commitment. Existing metadata-free lineage certificates retain their
+original source, continuation and parameter commitment.
+
 ```gql
 -- Target: correlated valid-time graph selection still needs later fa-5c1 slices.
 -- The bounded open_amount form above is available with an explicit civil-date cutoff.

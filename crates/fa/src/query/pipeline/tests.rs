@@ -9,6 +9,8 @@ use fa_money::{Amount, Side, UnitId, UnitRegistry};
 use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fgdb_types::{CommitSeq, VId};
 
+#[path = "checkpoint_tests.rs"]
+mod checkpoint_tests;
 #[path = "metadata_tests.rs"]
 mod metadata_tests;
 
@@ -31,22 +33,32 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) fn new() -> Self {
+        Self::create(None)
+    }
+
+    fn in_directory(directory: &std::path::Path) -> Self {
+        Self::create(Some(directory))
+    }
+
+    fn create(directory: Option<&std::path::Path>) -> Self {
         let units = UnitRegistry::embedded().unwrap();
         let usd = units.lookup("USD").unwrap();
         let eur = units.lookup("EUR").unwrap();
-        let mut book = Book::create_memory(
-            BookKeys::for_development(0x95),
-            BookSpec {
-                book_id: BOOK,
-                name: "Per-row native accounting".into(),
-                base_unit: usd,
-                calendar: FiscalCalendar::monthly("cal", 1, 1).unwrap(),
-                time_zone_policy: None,
-                entities: Vec::new(),
-                opening_date: None,
-            },
-            Entropy::deterministic(149),
-        )
+        let spec = BookSpec {
+            book_id: BOOK,
+            name: "Per-row native accounting".into(),
+            base_unit: usd,
+            calendar: FiscalCalendar::monthly("cal", 1, 1).unwrap(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        };
+        let keys = BookKeys::for_development(0x95);
+        let entropy = Entropy::deterministic(149);
+        let mut book = match directory {
+            Some(directory) => Book::create_dir(directory, keys, spec, entropy),
+            None => Book::create_memory(keys, spec, entropy),
+        }
         .unwrap();
         let chart = ["ar", "cash", "sales"]
             .into_iter()

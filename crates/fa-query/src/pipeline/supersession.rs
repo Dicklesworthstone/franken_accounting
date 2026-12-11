@@ -1,6 +1,7 @@
 //! Journal-backed properties of a bounded monetary SUPERSEDES binding.
 //! Old native edges contain no properties. Lift inline metadata predicates
-//! into the existing row continuation instead of filtering those edges out
+//! and complete metadata-bearing source WHERE clauses into the existing row
+//! continuation instead of filtering those edges out
 //! before their immutable Entry payloads can be read. Native GQL still owns
 //! every predicate, projection, ordering and aggregation.
 
@@ -13,7 +14,7 @@ use crate::{Law, Refusal, clause_word, lex};
 use super::SupersessionMetadata;
 
 const FIELDS: &[&str] = &["kind", "reason_code"];
-const FIX: &str = "MATCH (e:Entry)-[s:SUPERSEDES {kind:'Restates'}]->(t:Entry) CALL fa.lineage_net(t) YIELD net_legs RETURN t, e, s.reason_code, net_legs; use metadata WHERE filters after CALL; the source is bounded before metadata filtering";
+const FIX: &str = "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry) WHERE s.kind = 'Restates' CALL fa.lineage_net(t) YIELD net_legs RETURN t, e, s.reason_code, net_legs; metadata predicates use only scalar row expressions; bind graph facts in the preceding MATCH; source and parameter bounds apply before metadata filtering";
 
 fn refused(lexed: &Lexed<'_>, at: usize, message: &str) -> Refusal {
     Refusal::new(
@@ -260,6 +261,182 @@ fn append_filters(continuation: String, filters: &[String]) -> Result<String, Re
     ))
 }
 
+/// Root WHERE clauses before the pure procedure. Inner MATCH stages only
+/// accumulate bindings; moving a complete scalar predicate past those joins
+/// preserves its boolean expression and row multiplicity.
+fn source_predicates(lexed: &Lexed<'_>, call: usize) -> Vec<Range<usize>> {
+    (0..call)
+        .filter(|&at| clause_word(lexed, at) && lexed.word(at, "WHERE"))
+        .map(|start| {
+            let end = (start + 1..call)
+                .find(|&at| clause_word(lexed, at))
+                .unwrap_or(call);
+            start..end
+        })
+        .collect()
+}
+
+fn source_bindings(lexed: &Lexed<'_>, before: usize) -> BTreeSet<String> {
+    let mut bindings = crate::law::nodes(lexed, 0, before)
+        .into_iter()
+        .filter_map(|node| node.var)
+        .collect::<BTreeSet<_>>();
+    for at in 0..before {
+        if lexed.root(at)
+            && lexed.punct(at, '[')
+            && lexed.kind(at + 1) == Some(Kind::Word)
+            && (lexed.punct(at + 2, ':') || lexed.punct(at + 2, ']'))
+        {
+            bindings.insert(lexed.str(at + 1).to_string());
+        }
+    }
+    bindings
+}
+
+fn predicate_name_position(lexed: &Lexed<'_>, at: usize) -> bool {
+    (at > 0
+        && (lexed.punct(at - 1, '.')
+            || (lexed.word(at - 1, "AS") && !(at >= 2 && lexed.punct(at - 2, '.')))))
+        || (lexed.punct(at + 1, ':')
+            && lexed.tokens[at].parent.is_some_and(|parent| {
+                lexed.punct(parent, '{') && (at == parent + 1 || lexed.punct(at - 1, ','))
+            }))
+}
+
+/// A local iterator declaration must not shadow any carried MATCH binding:
+/// lexical carrying would otherwise substitute the outer value in its body.
+/// Fresh local names in an existing continuation retain their native scope
+/// and statement bytes. Newly deferred source predicates use the narrower
+/// scalar-only profile and refuse all local binders.
+fn check_local_bindings(
+    lexed: &Lexed<'_>,
+    range: Range<usize>,
+    protected: Option<&BTreeSet<String>>,
+) -> Result<(), Refusal> {
+    for at in range {
+        if lexed.kind(at) != Some(Kind::Word) || predicate_name_position(lexed, at) {
+            continue;
+        }
+        let mut locals = Vec::new();
+        if lexed.word(at + 1, "IN")
+            && lexed.tokens[at]
+                .parent
+                .is_some_and(|parent| lexed.punct(parent, '[') && at == parent + 1)
+        {
+            locals.push(at);
+        }
+        if lexed.punct(at + 1, '(')
+            && ["ALL", "ANY", "NONE", "SINGLE", "FILTER", "REDUCE"]
+                .iter()
+                .any(|name| lexed.word(at, name))
+        {
+            if lexed.kind(at + 2) == Some(Kind::Word) {
+                locals.push(at + 2);
+            }
+            if lexed.word(at, "REDUCE") {
+                // REDUCE(acc = initial, item IN values | expression).
+                // Only the name immediately after the argument comma is a
+                // second binder; an IN in the initial scalar is membership.
+                for item in at + 3..lexed.tokens.len() {
+                    if lexed.tokens[item].parent == Some(at + 1)
+                        && lexed.punct(item - 1, ',')
+                        && lexed.kind(item) == Some(Kind::Word)
+                        && lexed.word(item + 1, "IN")
+                    {
+                        locals.push(item);
+                    }
+                }
+            }
+        }
+        for local in locals {
+            if protected.is_none_or(|names| names.contains(lexed.str(local))) {
+                return Err(refused(
+                    lexed,
+                    local,
+                    if protected.is_some() {
+                        "local iterator bindings in a metadata continuation cannot shadow MATCH bindings or procedure yields; choose fresh local names"
+                    } else {
+                        "a deferred metadata WHERE cannot introduce local iterator bindings or list comprehensions; use scalar expressions over the existing MATCH bindings"
+                    },
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_deferred_predicate(
+    lexed: &Lexed<'_>,
+    predicate: &Range<usize>,
+    all_bindings: &BTreeSet<String>,
+) -> Result<(), Refusal> {
+    check_local_bindings(lexed, predicate.start + 1..predicate.end, None)?;
+    let before = source_bindings(lexed, predicate.start);
+    for at in predicate.start + 1..predicate.end {
+        let word = lexed.kind(at) == Some(Kind::Word) && !predicate_name_position(lexed, at);
+        if word && lexed.str(at) == "net_legs" {
+            return Err(refused(
+                lexed,
+                at,
+                "a source metadata WHERE cannot observe net_legs before CALL yields it; return the opaque positions directly after CALL",
+            ));
+        }
+        if word
+            && !lexed.punct(at + 1, '.')
+            && [
+                "EXISTS", "MATCH", "CALL", "RETURN", "WITH", "UNION", "UNWIND", "OPTIONAL",
+                "YIELD",
+            ]
+            .iter()
+            .any(|keyword| lexed.word(at, keyword))
+        {
+            return Err(refused(
+                lexed,
+                at,
+                "a metadata WHERE is deferred as one complete row predicate: nested graph reads and subqueries are unsupported; bind their graph facts in the preceding MATCH",
+            ));
+        }
+        // Pattern predicates can read the graph without spelling MATCH.
+        // Bracketed relationships and bare single-hop walks are not scalar
+        // row expressions and cannot move across the accounting fold.
+        let bracketed_walk = at > 0 && lexed.punct(at - 1, '-') && lexed.punct(at, '[');
+        let bare_hop = (lexed.punct(at, '-')
+            && lexed.punct(at + 1, '-')
+            && (lexed.punct(at + 2, '>') || lexed.punct(at + 2, '(')))
+            || (lexed.punct(at, '<')
+                && lexed.punct(at + 1, '-')
+                && lexed.punct(at + 2, '-')
+                && lexed.punct(at + 3, '('));
+        let bare_walk = at >= 2
+            && lexed.punct(at - 1, ')')
+            && bare_hop
+            && (lexed.punct(at - 2, '(')
+                || lexed.punct(at - 2, '}')
+                || (at >= 3
+                    && lexed.kind(at - 2) == Some(Kind::Word)
+                    && (lexed.punct(at - 3, '(') || lexed.punct(at - 3, ':'))));
+        if bracketed_walk || bare_walk {
+            return Err(refused(
+                lexed,
+                at,
+                "a metadata WHERE cannot defer a graph-pattern predicate; bind the relationship in the preceding MATCH",
+            ));
+        }
+        if word
+            && !lexed.punct(at + 1, '(')
+            && all_bindings.contains(lexed.str(at))
+            && !before.contains(lexed.str(at))
+        {
+            return Err(refused(
+                lexed,
+                at,
+                "a deferred metadata WHERE cannot reference a graph binding introduced by a later MATCH; move WHERE after that binding",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Returns the native source prefix, rewritten native continuation, and the
 /// immutable identity columns needed to derive its additional scalar fields.
 /// With no metadata access all original statement bytes remain unchanged.
@@ -270,6 +447,7 @@ pub(super) fn prepare(
     inputs: &mut Vec<String>,
 ) -> Result<(String, String, Vec<SupersessionMetadata>), Refusal> {
     let candidates = edges(lexed, call);
+    let predicates = source_predicates(lexed, call);
     let mut metadata = Vec::new();
     let mut names = Vec::new();
     let mut filters = Vec::new();
@@ -308,11 +486,13 @@ pub(super) fn prepare(
                 "a metadata edge binding must name exactly one relationship pattern and cannot also name a vertex",
             ));
         }
-        if let Some(&at) = references.iter().find(|&&at| at < call) {
+        if let Some(&at) = references.iter().find(|&&at| {
+            at < call && !predicates.iter().any(|predicate| predicate.contains(&at))
+        }) {
             return Err(refused(
                 lexed,
                 at,
-                "supersession metadata is derived after the native source: move kind/reason_code WHERE expressions after CALL fa.lineage_net; inline literal metadata maps are supported",
+                "supersession metadata in the source is supported only by literal relationship maps or complete WHERE predicates, not other pattern expressions",
             ));
         }
         let index = metadata.len();
@@ -329,7 +509,33 @@ pub(super) fn prepare(
         });
         names.push(name);
     }
+    if !names.is_empty() {
+        let mut all_bindings = source_bindings(lexed, call);
+        for predicate in predicates {
+            if !names.iter().any(|name| {
+                !accesses(lexed, name, predicate.start + 1..predicate.end).is_empty()
+            }) {
+                continue;
+            }
+            check_deferred_predicate(lexed, &predicate, &all_bindings)?;
+            let text = lexed.text
+                [lexed.tokens[predicate.start].end..lexed.tokens[predicate.end].start]
+                .trim();
+            filters.push(format!("({})", replace_properties(text, &names)?));
+            removals.push(
+                lexed.tokens[predicate.start].start..lexed.tokens[predicate.end].start,
+            );
+        }
+        all_bindings.insert("net_legs".to_string());
+        let row_expression = lex::lex(continuation)?;
+        check_local_bindings(
+            &row_expression,
+            0..row_expression.tokens.len(),
+            Some(&all_bindings),
+        )?;
+    }
     let mut prefix = lexed.text[..lexed.tokens[call].start].to_string();
+    removals.sort_unstable_by_key(|range| range.start);
     for range in removals.into_iter().rev() {
         prefix.replace_range(range, "");
     }

@@ -396,3 +396,55 @@ fn lineage_metadata_keeps_current_authority_and_known_at_caveats() {
         "refused reads cannot publish an outcome"
     );
 }
+
+#[test]
+fn lineage_metadata_before_call_preserves_complete_predicates_and_carried_properties() {
+    let (f, _, _, reclassified, reclassification) = mixed_corrections();
+    let at = f.book.head().unwrap();
+    let source = "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry)-[:IN_PERIOD]->(p:Period)";
+    let predicate = "s.kind = 'Reverses' AND p.code = 'FY2026-P03' OR s.reason_code = 2";
+    let returned = "RETURN t, e, s.kind AS kind, s.reason_code AS reason, p.code AS period, net_legs ORDER BY reason DESC";
+    let before = format!(
+        "{source} WHERE {predicate} CALL fa.lineage_net(t) YIELD net_legs WHERE s.kind = 'Reclassifies' {returned}"
+    );
+    let after = format!(
+        "{source} CALL fa.lineage_net(t) YIELD net_legs WHERE ({predicate}) AND s.kind = 'Reclassifies' {returned}"
+    );
+    let issued = certify(&f, &before, at);
+    let equivalent = certify(&f, &after, at);
+    assert_eq!(issued.rows.columns, equivalent.rows.columns);
+    assert_eq!(issued.rows.rows, equivalent.rows.rows);
+    assert_eq!(issued.rows.rows.len(), 1);
+    let row = &issued.rows.rows[0];
+    assert_eq!(row[0], QueryCell::Vertex(reclassified.vid));
+    assert_eq!(row[1], QueryCell::Vertex(reclassification.vid));
+    assert_eq!(row[2], QueryCell::Text("Reclassifies".into()));
+    assert_eq!(row[3], QueryCell::Int(2));
+    assert_eq!(row[4], QueryCell::Text("FY2026-P03".into()));
+    assert_eq!(
+        lineage_field(lineage_position(&row[5], "ar", f.usd), "net"),
+        &QueryCell::Text("150.00 USD".into())
+    );
+    assert_eq!(
+        f.book
+            .replay_query(PRINCIPAL, &cap(&["read"]), &issued.certificate)
+            .unwrap()
+            .unwrap(),
+        issued.rows
+    );
+
+    // The first predicate contains OR; the second contains an ordinary
+    // historical property. Moving complete predicates must retain both AND
+    // boundaries, and inline metadata remains another independent condition.
+    let multiple = "MATCH (e:Entry)-[s:SUPERSEDES {kind:'Reclassifies'}]->(t:Entry) WHERE s.reason_code = 4 OR s.reason_code = 2 MATCH (t)-[:IN_PERIOD]->(p:Period) WHERE p.code = 'FY2026-P03' AND s.reason_code = 2 CALL fa.lineage_net(t) YIELD net_legs RETURN t, e, s.kind AS kind, s.reason_code AS reason, p.code AS period, net_legs ORDER BY reason DESC";
+    let multiple = certify(&f, multiple, at);
+    assert_eq!(multiple.rows.rows, issued.rows.rows);
+    assert_eq!(
+        f.book
+            .replay_query(PRINCIPAL, &cap(&["read"]), &multiple.certificate)
+            .unwrap()
+            .unwrap(),
+        multiple.rows
+    );
+    assert_eq!(f.book.head().unwrap(), at);
+}
