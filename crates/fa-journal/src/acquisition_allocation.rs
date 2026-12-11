@@ -461,10 +461,11 @@ pub fn acquisition_allocations_at<V: Vfs + Clone>(
             })?;
             let stored = crate::attestation::verify_attestation_row(&rev_row).map_err(corrupt)?;
             if stored.attestation.book_id != book.book_id
-                || stored.attestation.subject != fa_model::Subject::Document(spec.evidence_oid)
+                || stored.attestation.subject
+                    != crate::attestation::Subject::Document(spec.evidence_oid)
                 || !matches!(
                     stored.attestation.claim,
-                    fa_model::AttestationClaim::Reviewed { .. }
+                    crate::AttestationClaim::Reviewed { .. }
                 )
                 || stored.attestation.principal == doc.retrieved_by
             {
@@ -751,7 +752,7 @@ pub async fn record_acquisition_allocation<V: Vfs + Clone>(
     let mut batch = WriteBatch::new(relation::EVIDENCED_BY);
     batch.create_vertex(evid, vec![label::ENTRY], entry_mirrors(&entry)?);
     batch.add_edge(
-        fa_model::edge_id(relation::EVIDENCED_BY, evid, doc_row.vid),
+        crate::rows::edge_id(relation::EVIDENCED_BY, evid, doc_row.vid),
         evid,
         doc_row.vid,
         vec![],

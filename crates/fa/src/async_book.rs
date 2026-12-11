@@ -929,11 +929,11 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(admitted) => admitted,
             Err(r) => return Ok(Err(r)),
         };
-        if let Err(denial) = fa_policy::reach(
-            capability,
-            &fa_policy::Reach::whole_book(known_at.is_none()),
-            known_at,
-        ) {
+        let mut reach = fa_policy::Reach::whole_book(true);
+        if let Some(seq) = known_at {
+            reach.observes = fa_policy::Observes::At(seq);
+        }
+        if let Err(denial) = fa_policy::reach(capability, &reach, None) {
             return Ok(Err(fa_journal::policy::refusal(&denial)));
         }
         let at = match known_at {

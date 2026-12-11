@@ -5889,6 +5889,12 @@ mod tests {
         // and pre-acquisition retained earnings 1_500_00, plus PP&E 9_588_00.
         // Excess over contributed capital = 8_470_00 = Dr PP&E step-up 9_000_00
         // + Cr DTL 2_030_00 + Dr pre-acq RE 1_500_00 + Dr Goodwill 0.
+        let member = |entity_id: Id128, balances: Vec<AccountBalance>| EntityMemberInput {
+            entity_id,
+            book_id: entity_id,
+            known_at: 10,
+            balances,
+        };
         let parent_member = member(
             p,
             vec![
@@ -5988,8 +5994,8 @@ mod tests {
                 .unwrap()
                 .amounts[0]
         };
-        assert_eq!(bs_val("total_assets"), 22_030_00);
-        assert_eq!(bs_val("total_liabilities"), 2_030_00);
+        assert_eq!(bs_val("assets"), 22_030_00);
+        assert_eq!(bs_val("liabilities"), 2_030_00);
         assert_eq!(bs_val("total_equity"), 20_000_00);
 
         // Component permutation invariance (canonical leg ordering -> identical bytes).
@@ -6040,8 +6046,8 @@ mod tests {
                 .amounts[0]
         };
         // Assets = Cash 3_442_00 + PP&E 10_673_00 + Goodwill 5_885_00 = 20_000_00.
-        assert_eq!(gw_bs("total_assets"), 20_000_00);
-        assert_eq!(gw_bs("total_liabilities"), 0);
+        assert_eq!(gw_bs("assets"), 20_000_00);
+        assert_eq!(gw_bs("liabilities"), 0);
         assert_eq!(gw_bs("total_equity"), 20_000_00);
 
         // 3. Planted negative controls: 1-cent imbalance, zero evidence OID, stale equity.

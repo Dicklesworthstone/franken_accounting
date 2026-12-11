@@ -3,9 +3,9 @@
 //! intercompany calculations never scan unrelated units for every group link.
 
 use super::{
-    AcquisitionAllocation, AcquisitionComponent, Balances, ConsolidationElimination,
-    ConsolidationEquity, ConsolidationLeg, ConsolidationPair, Entity, Ownership, ReportError,
-    Totals, add, entity_hex, invalid, metadata, negate, subtract,
+    AcquisitionComponent, Balances, ConsolidationElimination, ConsolidationEquity,
+    ConsolidationLeg, ConsolidationPair, Entity, Ownership, ReportError, Totals, add, entity_hex,
+    invalid, metadata, negate, subtract,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -862,6 +862,7 @@ pub(super) fn derive(
 
 #[cfg(test)]
 mod tests {
+    use super::super::AcquisitionAllocation;
     use super::*;
 
     fn declared_fee(key: &str, amount: i128) -> ConsolidationPair {
