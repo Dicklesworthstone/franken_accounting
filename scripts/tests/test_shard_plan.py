@@ -209,6 +209,69 @@ class TestShardPlanTest(unittest.TestCase):
             self.assertEqual(bad_proc.returncode, 1)
             self.assertEqual(json.loads(bad_proc.stdout)["set_cover_deficit"], 1)
 
+            # Negative control 6: `test result: FAILED.` in test.log fails even if ok lines exist.
+            s1_failed = write_shard_dir(base, "s1_failed", expected[3:], plan_digest="p" * 64)
+            with (s1_failed / "steps" / "test.log").open("a", encoding="utf-8") as fh:
+                fh.write("test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n")
+            bad_failed = tsp.verify_shard_set_cover(
+                [s0, s1_failed], expected, expected_plan_digest="p" * 64
+            )
+            self.assertEqual(bad_failed["status"], "FAIL")
+            self.assertTrue(any("FAILED" in e for e in bad_failed["errors"]))
+
+            # Negative control 7: truncated / mid-run killed binary (`running` banners > `ok.` lines).
+            s1_trunc = write_shard_dir(base, "s1_trunc", expected[3:], plan_digest="p" * 64)
+            (s1_trunc / "steps" / "test.log").write_text(
+                "running 3 tests\n"
+                + "\n".join(f"test {t} ... ok" for t in expected[3:])
+                + "\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+                + "running 5 tests\n",
+                encoding="utf-8",
+            )
+            bad_trunc = tsp.verify_shard_set_cover(
+                [s0, s1_trunc], expected, expected_plan_digest="p" * 64
+            )
+            self.assertEqual(bad_trunc["status"], "FAIL")
+            self.assertTrue(any("mid-run" in e for e in bad_trunc["errors"]))
+
+            # Negative control 8: corrupt JSONL in step-verdicts.jsonl fails cleanly (no crash).
+            s1_corrupt = write_shard_dir(base, "s1_corrupt", expected[3:], plan_digest="p" * 64)
+            (s1_corrupt / "step-verdicts.jsonl").write_text("{not valid json\n", encoding="utf-8")
+            bad_corrupt = tsp.verify_shard_set_cover(
+                [s0, s1_corrupt], expected, expected_plan_digest="p" * 64
+            )
+            self.assertEqual(bad_corrupt["status"], "FAIL")
+            self.assertTrue(any("invalid JSON" in e for e in bad_corrupt["errors"]))
+
+    def test_recursive_mod_test_counting_and_check_sh_shard_guard(self) -> None:
+        import os
+        import subprocess
+
+        targets = {
+            (t.package, t.target_name): t for t in tsp.parse_manifest_test_targets(ROOT)
+        }
+        # Split fa-cli integration binaries declare tests inside #[path = "..."] / mod submodules.
+        self.assertIn(("fa-cli", "cli_lot_disposal"), targets)
+        self.assertGreaterEqual(
+            targets[("fa-cli", "cli_lot_disposal")].test_count,
+            30,
+            "recursive mod/#[path] test discovery must count tests inside split submodules",
+        )
+
+        # scripts/check.sh must fail closed when only one of FA_TEST_SHARD_PLAN / INDEX is set.
+        env = os.environ.copy()
+        env["FA_TEST_SHARD_PLAN"] = "/nonexistent/plan.json"
+        env.pop("FA_TEST_SHARD_INDEX", None)
+        proc = subprocess.run(
+            ["bash", str(ROOT / "scripts" / "check.sh"), "--quick"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("FA_TEST_SHARD_PLAN", proc.stderr + proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

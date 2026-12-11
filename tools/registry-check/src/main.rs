@@ -785,6 +785,25 @@ fn git_rev_parse_commit(git_root: &Path, rev: &str) -> Result<Option<String>, St
     Ok(if sha.is_empty() { None } else { Some(sha) })
 }
 
+fn git_is_ancestor(git_root: &Path, ancestor: &str, descendant: &str) -> Result<bool, String> {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(git_root)
+        .arg("merge-base")
+        .arg("--is-ancestor")
+        .arg(ancestor)
+        .arg(descendant)
+        .status()
+        .map_err(|e| format!("git merge-base in {}: {e}", git_root.display()))?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        other => Err(format!(
+            "git merge-base --is-ancestor {ancestor} {descendant} failed with status {other:?}"
+        )),
+    }
+}
+
 fn git_commits_behind(
     git_root: &Path,
     from_commit: &str,
@@ -887,6 +906,11 @@ pub fn check_bench_manifest_pins_with_beads(
         match incumbent_status {
             Some("pending_bootstrap") => {
                 let owner = req_str(&rel, &doc.root, "incumbent_owner")?;
+                if !owner.starts_with("fa-") {
+                    return Err(format!(
+                        "{rel}: incumbent_owner `{owner}` must be a valid `fa-*` bead ID"
+                    ));
+                }
                 if let Some(open) = open_beads
                     && !open.contains(owner)
                 {
@@ -972,6 +996,22 @@ pub fn check_evidence_artifact_freshness(
                 }
             }
             Some(resolved) => {
+                if !git_is_ancestor(root, &resolved, &head)? {
+                    rows.push(ArtifactFreshnessRow {
+                        artifact_id: art.id.clone(),
+                        artifact_commit: art.git_commit.clone(),
+                        head_commit: head.clone(),
+                        commits_behind: None,
+                        freshness_status: "not_ancestor".to_string(),
+                    });
+                    if max_commits_behind.is_some() {
+                        violations.push(format!(
+                            "{}: git_commit `{}` is not an ancestor of HEAD ({head})",
+                            art.id, art.git_commit
+                        ));
+                    }
+                    continue;
+                }
                 let behind = git_commits_behind(root, &resolved, &head)?;
                 let status = match max_commits_behind {
                     Some(limit) => {
@@ -3882,13 +3922,72 @@ per_procedure_confusion = ["jet.round_amounts:90:0:0:1200"]
         );
 
         let mut stale_artifacts = artifacts.clone();
-        stale_artifacts.artifacts[0].git_commit = c0;
+        stale_artifacts.artifacts[0].git_commit = c0.clone();
         let stale_id = stale_artifacts.artifacts[0].id.clone();
         let err = check_evidence_artifact_freshness(&tmp, &stale_artifacts, Some(1))
             .expect_err("artifact 3 commits behind with max=1 must fail");
         assert!(
             err.contains(&stale_id) && err.contains("stale by 3 commits"),
             "{err}"
+        );
+
+        // Diverged non-ancestor commit must be rejected even with large threshold.
+        assert!(
+            Command::new("git")
+                .args([
+                    "-C",
+                    &tmp.to_string_lossy(),
+                    "checkout",
+                    "-q",
+                    "-b",
+                    "side",
+                    &c0
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(tmp.join("side.txt"), "diverged\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-C", &tmp.to_string_lossy(), "add", "side.txt"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-C",
+                    &tmp.to_string_lossy(),
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=t@e.invalid",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "side",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let c_side = git_rev_parse_commit(&tmp, "HEAD").unwrap().unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-C", &tmp.to_string_lossy(), "checkout", "-q", &c_head])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut diverged_artifacts = fresh_artifacts.clone();
+        diverged_artifacts.artifacts[0].git_commit = c_side;
+        let div_err = check_evidence_artifact_freshness(&tmp, &diverged_artifacts, Some(100))
+            .expect_err("diverged non-ancestor commit must fail release freshness");
+        assert!(
+            div_err.contains(&stale_id) && div_err.contains("not an ancestor of HEAD"),
+            "{div_err}"
         );
 
         // If running inside a full git checkout, also assert live advisory report & >100-commit gate.

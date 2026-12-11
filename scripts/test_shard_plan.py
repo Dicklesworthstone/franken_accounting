@@ -40,6 +40,8 @@ PLAN_SCHEMA_VERSION = 1
 TEST_LINE_RE = re.compile(r"^\s*(.+): test$", re.M)
 PASS_LINE_RE = re.compile(r"^test\s+(\S+)(?: - should panic)?\s+\.\.\.\s+(ok|FAILED)$", re.M)
 RESULT_OK_RE = re.compile(r"^test result: ok\.\s+(\d+)\s+passed;\s+0\s+failed;", re.M)
+RESULT_FAILED_RE = re.compile(r"^test result: FAILED\.", re.M)
+RUNNING_BANNER_RE = re.compile(r"^running \d+ tests?$", re.M)
 RUNNING_TARGET_RE = re.compile(r"^\s*Running\s+(?:unittests\s+src/(\S+)|tests/(\S+)\.rs)\s+\(([^)]+)\)", re.M)
 FINISHED_IN_RE = re.compile(r"finished in ([0-9]+(?:\.[0-9]+)?)s")
 
@@ -165,12 +167,50 @@ def parse_manifest_test_targets(repo: Path) -> list[TestTarget]:
     return sorted(targets, key=lambda t: (t.package, t.target_kind, t.target_name))
 
 
-def count_test_attrs_in_file(path: Path) -> int:
+MOD_DECL_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", re.M)
+PATH_ATTR_RE = re.compile(r'^\s*#\[path\s*=\s*"([^"]+)"\]\s*$')
+
+
+def count_test_attrs_in_file(path: Path, visited: set[Path] | None = None) -> int:
+    """Count `#[test]` attributes in `path` and any `#[path]` / `mod name;` submodules."""
+    resolved = path.resolve()
+    seen = visited if visited is not None else set()
+    if resolved in seen:
+        return 0
+    seen.add(resolved)
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return 0
-    return len(re.findall(r"#\[(?:core::prelude::v1::)?test\b", text))
+    total = len(re.findall(r"#\[(?:core::prelude::v1::)?test\b", text))
+    parent = path.parent
+    stem_dir = parent / path.stem
+    pending_path: str | None = None
+    for line in text.splitlines():
+        pm = PATH_ATTR_RE.match(line)
+        if pm:
+            pending_path = pm.group(1)
+            continue
+        mm = MOD_DECL_RE.match(line)
+        if mm:
+            mod_name = mm.group(1)
+            if pending_path is not None:
+                candidates = [parent / pending_path]
+                pending_path = None
+            else:
+                candidates = [
+                    parent / f"{mod_name}.rs",
+                    parent / mod_name / "mod.rs",
+                    stem_dir / f"{mod_name}.rs",
+                    stem_dir / mod_name / "mod.rs",
+                ]
+            for cand in candidates:
+                if cand.is_file():
+                    total += count_test_attrs_in_file(cand, seen)
+                    break
+        elif line.strip() and not line.strip().startswith("#[") and not line.strip().startswith("//"):
+            pending_path = None
+    return total
 
 
 def count_test_attrs(src_dir: Path) -> int:
@@ -401,22 +441,40 @@ def verify_shard_set_cover(
             for lineno, raw in enumerate(step_file.read_text(encoding="utf-8").splitlines(), 1):
                 if not raw.strip():
                     continue
-                rec = json.loads(raw)
+                try:
+                    rec = json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    errors.append(
+                        f"shard[{idx}] ({sdir.name}): step-verdicts.jsonl:{lineno} invalid JSON: {exc}"
+                    )
+                    continue
                 st = rec.get("status")
                 if st != "PASS":
                     errors.append(
                         f"shard[{idx}] ({sdir.name}): step-verdicts.jsonl:{lineno} step `{rec.get('step')}` has status `{st}`"
                     )
 
-        # Verify positive `test result: ok.` marker and extract executed passed test names.
+        # Verify positive `test result: ok.` marker, zero `test result: FAILED.`,
+        # and every started test binary completed cleanly (no mid-run SIGKILL/truncation).
         test_log = sdir / "steps" / "test.log"
         passed_in_shard: list[str] = []
         if not test_log.is_file():
             errors.append(f"shard[{idx}] ({sdir.name}): missing steps/test.log")
         else:
             log_text = test_log.read_text(encoding="utf-8", errors="replace")
-            if not RESULT_OK_RE.search(log_text):
+            ok_matches = RESULT_OK_RE.findall(log_text)
+            if not ok_matches:
                 errors.append(f"shard[{idx}] ({sdir.name}): steps/test.log lacks positive `test result: ok. N passed; 0 failed;` marker")
+            if RESULT_FAILED_RE.search(log_text):
+                errors.append(f"shard[{idx}] ({sdir.name}): steps/test.log contains `test result: FAILED.`")
+            running_count = max(
+                len(RUNNING_TARGET_RE.findall(log_text)),
+                len(RUNNING_BANNER_RE.findall(log_text)),
+            )
+            if running_count > len(ok_matches):
+                errors.append(
+                    f"shard[{idx}] ({sdir.name}): steps/test.log started {running_count} test binaries but only {len(ok_matches)} finished ok (truncated or killed mid-run)"
+                )
             for m in PASS_LINE_RE.finditer(log_text):
                 tname, status = m.group(1), m.group(2)
                 if status != "ok":
@@ -432,8 +490,12 @@ def verify_shard_set_cover(
             sdir / "crate-merkle-closures.json",
         ):
             if merkle_path.is_file():
-                mdata = json.loads(merkle_path.read_text(encoding="utf-8"))
-                merkle_roots_recorded += len(mdata.get("crate_merkle_roots", {}))
+                try:
+                    mdata = json.loads(merkle_path.read_text(encoding="utf-8"))
+                except json.JSONDecodeError as exc:
+                    errors.append(f"shard[{idx}] ({sdir.name}): invalid {merkle_path.name}: {exc}")
+                else:
+                    merkle_roots_recorded += len(mdata.get("crate_merkle_roots", {}))
                 break
 
         shard_summaries.append(

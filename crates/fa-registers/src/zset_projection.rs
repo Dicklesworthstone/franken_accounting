@@ -23,7 +23,7 @@ use fa_journal::KernelError;
 use fa_journal::genesis::BookContext;
 use fa_model::rea::{ReaControlOp, RelationshipKind, RelationshipSpec};
 use fa_model::symbols::label;
-use fa_model::{ControlPayload, Entry, EntryClass, Id128, Writer};
+use fa_model::{ControlPayload, Entry, EntryClass, EntryOrigin, Id128, Writer};
 use fa_money::Side;
 use fa_time::DateDay;
 use fgdb::Database;
@@ -31,7 +31,7 @@ use fgdb_crypto::Hasher;
 use fgdb_delta_types::DeltaRow;
 use fgdb_types::{CommitSeq, VId};
 
-use crate::{RegisterError, entries_at};
+use crate::{RegisterError, entry_from_row, resolve_known_at};
 
 /// Domain separator for canonical Z-set projection digests.
 pub const ZSET_PROJECTION_DIGEST_DOMAIN: &[u8] = b"fa:zset-projection:v1";
@@ -269,6 +269,16 @@ pub struct ProjectionSlice {
     pub work: ProjectionWork,
 }
 
+/// One buffered unfinalized migration chunk held until its `FINALIZE` control
+/// commits (`FA-INV-07`, plan §8.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StagedMigrationChunk {
+    vid: VId,
+    created_at: CommitSeq,
+    entry: Entry,
+    approvers: Vec<VId>,
+}
+
 /// Derived bitemporal Z-set projection index maintained incrementally via
 /// `delta_since` with Fenwick-tree prefix checkpoints over `CommitSeq` chunks.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -285,6 +295,12 @@ pub struct BitemporalProjectionIndex {
     bit: Vec<ZSet<ProjectionKey>>,
     /// Number of completed chunks currently folded into `bit`.
     completed_chunks: usize,
+    /// Staged migration chunks not yet finalized at `watermark` (`FA-INV-07`).
+    /// Never emitted into `commits` until their `MigrationControl::FINALIZE`
+    /// commits at a strictly later sequence.
+    staged_migrations: BTreeMap<VId, Vec<StagedMigrationChunk>>,
+    /// Migration runs already finalized at `<= watermark`.
+    finalized_migrations: BTreeSet<VId>,
     /// Pending commits in the active partial chunk (`< FENWICK_CHUNK_SIZE`).
     /// Indices `completed_chunks * FENWICK_CHUNK_SIZE .. commits.len()`.
     total_rebuilds: u64,
@@ -302,6 +318,8 @@ impl BitemporalProjectionIndex {
             commits: Vec::new(),
             bit: vec![ZSet::new()],
             completed_chunks: 0,
+            staged_migrations: BTreeMap::new(),
+            finalized_migrations: BTreeSet::new(),
             total_rebuilds: 0,
             last_advance_commits: 0,
             last_advance_entries: 0,
@@ -408,7 +426,9 @@ impl BitemporalProjectionIndex {
 
     /// Incrementally advance this derived index from `self.watermark` through
     /// `target` (defaulting to `db.frontier()`) using FrankenGraphDB's
-    /// `delta_since` cursor. Visits only commits in `(watermark, target]`.
+    /// `delta_since` cursor. Visits only commits in `(watermark, target]`,
+    /// upholding `FA-INV-07` (migration chunks remain invisible until their
+    /// `FINALIZE` control commits at a strictly later sequence).
     pub fn advance_from_db<V: asupersync::fs::Vfs + Clone>(
         &mut self,
         db: &Database<V>,
@@ -420,10 +440,7 @@ impl BitemporalProjectionIndex {
                 "zset projection book_id mismatch".into(),
             ));
         }
-        let basis = match target {
-            Some(seq) => seq,
-            None => db.frontier()?,
-        };
+        let basis = resolve_known_at(db, target)?;
         if basis < self.watermark {
             return Err(RegisterError::ProjectionDrift(format!(
                 "zset projection target {} precedes watermark {}",
@@ -456,6 +473,13 @@ impl BitemporalProjectionIndex {
                         DeltaRow::CreateVertex {
                             vid, labels, props, ..
                         } if labels.contains(&label::ENTRY) => {
+                            if labels.contains(&label::ENTRY_FRAGMENT) {
+                                return Err(KernelError::Corrupt(
+                                    "zset delta Entry vertex is dual-labeled as ENTRY_FRAGMENT"
+                                        .into(),
+                                )
+                                .into());
+                            }
                             let root = db.vertex_at(*vid, seq)?.ok_or_else(|| {
                                 KernelError::Corrupt(
                                     "zset delta Entry lacks its creating row".into(),
@@ -471,8 +495,7 @@ impl BitemporalProjectionIndex {
                                 )
                                 .into());
                             }
-                            let entry = fa_journal::entry_storage::decode_at(db, &root, basis)?;
-                            if entry.proposal.book_id == book.book_id {
+                            if let Some(entry) = entry_from_row(db, &root, book, seq)? {
                                 entries_decoded = entries_decoded
                                     .checked_add(1)
                                     .ok_or(RegisterError::Overflow)?;
@@ -493,18 +516,86 @@ impl BitemporalProjectionIndex {
             }
             commit_entries.sort_by_key(|(vid, _)| *vid);
             let mut delta = ZSet::new();
-            let count = u64::try_from(commit_entries.len()).map_err(|_| RegisterError::Overflow)?;
-            for (_, entry) in &commit_entries {
-                accumulate_entry_delta(db, seq, entry, &mut delta)?;
+            let mut finalized_here: Vec<VId> = Vec::new();
+            let mut active_count = 0u64;
+            for (vid, entry) in commit_entries {
+                let approvers = decode_entry_approvers(db, seq, &entry)?;
+                if let EntryOrigin::Migration { run_ref, .. } = &entry.proposal.origin {
+                    if self.finalized_migrations.contains(run_ref) {
+                        return Err(KernelError::Corrupt(
+                            "zset projection saw migration chunk after finalization".into(),
+                        )
+                        .into());
+                    }
+                    self.staged_migrations.entry(*run_ref).or_default().push(
+                        StagedMigrationChunk {
+                            vid,
+                            created_at: seq,
+                            entry,
+                            approvers,
+                        },
+                    );
+                    continue;
+                }
+                if let Some(ControlPayload::MigrationControl { run_ref, kind, .. }) =
+                    &entry.proposal.control
+                {
+                    match *kind {
+                        fa_journal::migration::kind::FINALIZE => {
+                            if !self.finalized_migrations.insert(*run_ref) {
+                                return Err(KernelError::Corrupt(
+                                    "duplicate migration finalization".into(),
+                                )
+                                .into());
+                            }
+                            finalized_here.push(*run_ref);
+                        }
+                        fa_journal::migration::kind::ABANDON => {
+                            self.staged_migrations.remove(run_ref);
+                        }
+                        _ => {}
+                    }
+                }
+                accumulate_pure_entry_delta(&entry, &approvers, &mut delta)?;
+                active_count = active_count.checked_add(1).ok_or(RegisterError::Overflow)?;
             }
-            self.append_commit_delta(seq, count, delta)?;
+            if !finalized_here.is_empty() {
+                let mut run_vis = BTreeMap::new();
+                for run_ref in finalized_here {
+                    if let Some(mut chunks) = self.staged_migrations.remove(&run_ref) {
+                        chunks.sort_by_key(|c| (c.created_at, c.vid));
+                        for chunk in chunks {
+                            if chunk.created_at >= seq {
+                                return Err(KernelError::Corrupt(
+                                    "visible migration chunk lacks a later finalization".into(),
+                                )
+                                .into());
+                            }
+                            if !fa_journal::migration::visible_at(
+                                db,
+                                &chunk.entry,
+                                seq,
+                                &mut run_vis,
+                            )? {
+                                continue;
+                            }
+                            accumulate_pure_entry_delta(
+                                &chunk.entry,
+                                &chunk.approvers,
+                                &mut delta,
+                            )?;
+                            active_count =
+                                active_count.checked_add(1).ok_or(RegisterError::Overflow)?;
+                        }
+                    }
+                }
+            }
+            self.append_commit_delta(seq, active_count, delta)?;
             commits_ingested = commits_ingested
                 .checked_add(1)
                 .ok_or(RegisterError::Overflow)?;
             cursor = seq;
         }
-        // If commits occurred with no delta batches returned up to basis, ensure
-        // watermark matches `basis` only when the delta cursor reached it.
         if cursor != basis {
             return Err(RegisterError::ProjectionDrift(format!(
                 "zset projection delta_since ended at {} before requested basis {}",
@@ -517,32 +608,84 @@ impl BitemporalProjectionIndex {
     }
 
     /// Discard derived state and deterministically rebuild from the immutable
-    /// journal stream through `known_at` (`FA-INV-04`).
+    /// journal stream through `known_at` (`FA-INV-04`, `FA-INV-07`).
     pub fn rebuild_from_db<V: asupersync::fs::Vfs + Clone>(
         db: &Database<V>,
         book: &BookContext,
         known_at: Option<CommitSeq>,
     ) -> Result<Self, RegisterError> {
-        let seq = match known_at {
-            Some(s) => s,
-            None => db.frontier()?,
-        };
-        let raw_entries = entries_at(db, book, seq)?;
-        let mut by_seq: BTreeMap<CommitSeq, Vec<(VId, Entry)>> = BTreeMap::new();
-        for (vid, entry, recorded_at) in raw_entries {
-            if entry.proposal.book_id == book.book_id {
-                by_seq.entry(recorded_at).or_default().push((vid, entry));
+        let seq = resolve_known_at(db, known_at)?;
+        let rows = fa_journal::op_witness::vertices_at(db, seq)?;
+        let mut all_entries: Vec<(VId, Entry, CommitSeq)> = Vec::new();
+        for row in &rows {
+            if let Some(entry) = entry_from_row(db, row, book, seq)? {
+                all_entries.push((row.vid, entry, row.created_at));
             }
         }
-        let mut index = Self::new(book.book_id);
+        all_entries.sort_by_key(|(vid, _, created_at)| (*created_at, vid.0));
+
+        let activated = crate::migration_activations(&all_entries)?;
+        let mut abandoned: BTreeSet<VId> = BTreeSet::new();
+        for (_, entry, _) in &all_entries {
+            if let Some(ControlPayload::MigrationControl {
+                run_ref,
+                kind: fa_journal::migration::kind::ABANDON,
+                ..
+            }) = &entry.proposal.control
+            {
+                abandoned.insert(*run_ref);
+            }
+        }
+        let mut by_seq: BTreeMap<CommitSeq, Vec<(VId, Entry, Vec<VId>)>> = BTreeMap::new();
+        let mut staged: BTreeMap<VId, Vec<StagedMigrationChunk>> = BTreeMap::new();
+        let mut run_vis = BTreeMap::new();
         let mut decoded = 0u64;
+
+        for (vid, entry, recorded_at) in all_entries {
+            decoded = decoded.checked_add(1).ok_or(RegisterError::Overflow)?;
+            let approvers = decode_entry_approvers(db, recorded_at, &entry)?;
+            if let EntryOrigin::Migration { run_ref, .. } = &entry.proposal.origin {
+                if let Some(&finalized_at) = activated.get(run_ref) {
+                    if finalized_at <= recorded_at {
+                        return Err(KernelError::Corrupt(
+                            "visible migration chunk lacks a later finalization".into(),
+                        )
+                        .into());
+                    }
+                    if fa_journal::migration::visible_at(db, &entry, seq, &mut run_vis)? {
+                        by_seq
+                            .entry(finalized_at)
+                            .or_default()
+                            .push((vid, entry, approvers));
+                    }
+                } else if !abandoned.contains(run_ref) {
+                    staged
+                        .entry(*run_ref)
+                        .or_default()
+                        .push(StagedMigrationChunk {
+                            vid,
+                            created_at: recorded_at,
+                            entry,
+                            approvers,
+                        });
+                }
+            } else {
+                by_seq
+                    .entry(recorded_at)
+                    .or_default()
+                    .push((vid, entry, approvers));
+            }
+        }
+
+        let mut index = Self::new(book.book_id);
+        index.staged_migrations = staged;
+        index.finalized_migrations = activated.keys().copied().collect();
         for (commit_seq, mut list) in by_seq {
-            list.sort_by_key(|(vid, _)| *vid);
+            list.sort_by_key(|(vid, _, _)| *vid);
             let mut delta = ZSet::new();
             let count = u64::try_from(list.len()).map_err(|_| RegisterError::Overflow)?;
-            for (_, entry) in &list {
-                accumulate_entry_delta(db, commit_seq, entry, &mut delta)?;
-                decoded = decoded.checked_add(1).ok_or(RegisterError::Overflow)?;
+            for (_, entry, approvers) in &list {
+                accumulate_pure_entry_delta(entry, approvers, &mut delta)?;
             }
             index.append_commit_delta(commit_seq, count, delta)?;
         }
@@ -642,7 +785,12 @@ impl BitemporalProjectionIndex {
         known_at: CommitSeq,
         effective_day: DateDay,
     ) -> Result<(Vec<IndexedRelationship>, ProjectionWork), RegisterError> {
-        let slice = self.query_at(branch_id, known_at, None, Some(effective_day))?;
+        let slice = self.query_at(
+            branch_id,
+            known_at,
+            Some(effective_day),
+            Some(effective_day),
+        )?;
         let mut edges = Vec::new();
         for (key, weight) in slice.zset.iter() {
             if weight <= 0 {
@@ -714,11 +862,21 @@ pub struct IndexedRelationship {
     pub multiplicity: i128,
 }
 
-fn key_matches_effective(
+/// Effective-date window filter shared between `BitemporalProjectionIndex::query_at`
+/// and Lantern's unindexed `zset_from_snapshot` reference fold so the two can
+/// never drift. An inverted window (`effective_from > effective_through`) matches
+/// nothing, including open-ended `RelationshipEdge`s.
+#[must_use]
+pub fn key_matches_effective(
     key: &ProjectionKey,
     effective_from: Option<DateDay>,
     effective_through: Option<DateDay>,
 ) -> bool {
+    if let (Some(start), Some(through)) = (effective_from, effective_through)
+        && start > through
+    {
+        return false;
+    }
     match &key.kind {
         ProjectionKind::RelationshipEdge {
             valid_from,
@@ -832,10 +990,12 @@ pub fn accumulate_pure_entry_delta(
         canonical_bytes,
     }) = &proposal.control
         && ReaControlOp::is_rea_schema_change_kind(*kind)
-        && let Ok(ReaControlOp::RecordRelationship(spec)) =
-            ReaControlOp::decode(*kind, canonical_bytes)
     {
-        add_relationship_key(book_id, branch_id, &spec, 1, delta)?;
+        let op = ReaControlOp::decode(*kind, canonical_bytes)
+            .map_err(|e| KernelError::Corrupt(format!("zset REA control payload: {e}")))?;
+        if let ReaControlOp::RecordRelationship(spec) = op {
+            add_relationship_key(book_id, branch_id, &spec, 1, delta)?;
+        }
     }
 
     Ok(())
@@ -873,12 +1033,11 @@ pub(crate) fn add_relationship_key(
     )
 }
 
-fn accumulate_entry_delta<V: asupersync::fs::Vfs + Clone>(
+fn decode_entry_approvers<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     seq: CommitSeq,
     entry: &Entry,
-    delta: &mut ZSet<ProjectionKey>,
-) -> Result<(), RegisterError> {
+) -> Result<Vec<VId>, RegisterError> {
     let mut approvers = Vec::with_capacity(entry.approvals.len());
     for a in &entry.approvals {
         let Some(row) = db.vertex_at(a.approval_vid, seq)? else {
@@ -896,7 +1055,7 @@ fn accumulate_entry_delta<V: asupersync::fs::Vfs + Clone>(
             .map_err(|e| KernelError::Corrupt(format!("zset approval payload: {e}")))?;
         approvers.push(approval.principal);
     }
-    accumulate_pure_entry_delta(entry, &approvers, delta)
+    Ok(approvers)
 }
 
 #[cfg(test)]
@@ -1097,6 +1256,21 @@ mod tests {
             after_valid_to
                 .iter()
                 .all(|e| e.rel_kind != REL_KIND_CONTROLS)
+        );
+
+        // Inverted effective-date window `[200, 100]` matches nothing, including
+        // open-ended `OWNS` relationship edges.
+        let inverted = index
+            .query_at(
+                trunk,
+                CommitSeq(100),
+                Some(DateDay(200)),
+                Some(DateDay(100)),
+            )
+            .unwrap();
+        assert!(
+            inverted.zset.is_empty(),
+            "inverted effective window must match zero keys"
         );
 
         // Negative control: querying past watermark fails cleanly.

@@ -35,10 +35,10 @@ else
   gate_fail "web-engine-no-unsafe — web/engine/src/main.rs missing #![forbid(unsafe_code)]"
 fi
 
-# 2. Build native std-only `fa-verify` on the host using the real toolchain
-#    cargo (`rustup which cargo`) so RCH shims never cross-compile an incompatible
-#    remote ELF binary; parity tests then compare WASM stdout bit-for-bit
-#    against native `fa-verify`.
+# 2. Always ensure the native std-only `fa-verify` binary matches the exact
+#    working tree (0.2s incremental no-op when fresh) using the host toolchain
+#    cargo (`rustup which cargo`) so RCH shims never cross-compile an ELF binary
+#    and a stale target/debug/fa-verify never masks drift.
 native_bin=""
 host_cargo=""
 if command -v rustup >/dev/null 2>&1; then
@@ -47,16 +47,16 @@ fi
 if [ -z "$host_cargo" ] && command -v cargo >/dev/null 2>&1; then
   host_cargo="$(command -v cargo)"
 fi
-if [ -x "$ROOT/target/debug/fa-verify" ]; then
-  native_bin="$ROOT/target/debug/fa-verify"
-elif [ -x "$ROOT/target/release/fa-verify" ]; then
-  native_bin="$ROOT/target/release/fa-verify"
-elif [ -n "$host_cargo" ]; then
+if [ -n "$host_cargo" ]; then
   if (cd "$ROOT" && RCH_ENABLED=false "$host_cargo" build --locked -Z bindeps -Z git=shallow-deps -p fa-verify --bin fa-verify >/dev/null 2>&1); then
     if [ -x "$ROOT/target/debug/fa-verify" ]; then
       native_bin="$ROOT/target/debug/fa-verify"
     fi
   fi
+elif [ -x "$ROOT/target/debug/fa-verify" ]; then
+  native_bin="$ROOT/target/debug/fa-verify"
+elif [ -x "$ROOT/target/release/fa-verify" ]; then
+  native_bin="$ROOT/target/release/fa-verify"
 fi
 
 if [ -n "$native_bin" ]; then

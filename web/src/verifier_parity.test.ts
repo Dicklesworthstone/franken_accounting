@@ -113,6 +113,8 @@ describe("fa-web & fa-verify WASM parity against native fa-verify (fa-r8zg.11)",
   test("web/engine enforces #![forbid(unsafe_code)] with zero unsafe tokens", () => {
     const mainRs = readFileSync(join(WEB_ROOT, "engine", "src", "main.rs"), "utf8");
     expect(mainRs).toContain("#![forbid(unsafe_code)]");
+    const withoutForbid = mainRs.replaceAll("#![forbid(unsafe_code)]", "");
+    expect(/\bunsafe\b/.test(withoutForbid)).toBe(false);
     const cargoToml = readFileSync(join(WEB_ROOT, "engine", "Cargo.toml"), "utf8");
     expect(cargoToml).toContain('unsafe_code = "forbid"');
   });
@@ -179,6 +181,7 @@ describe("fa-web & fa-verify WASM parity against native fa-verify (fa-r8zg.11)",
         manifest.expected_certificate,
       );
       expect(nativeFlip.code).toBe(wasmFlip.code);
+      expect(nativeFlip.stdout).toBe(new TextDecoder().decode(wasmFlip.stdout));
     }
 
     // Planted tamper control 2: wrong expected certificate digest.
@@ -195,6 +198,7 @@ describe("fa-web & fa-verify WASM parity against native fa-verify (fa-r8zg.11)",
         wrongExpect,
       );
       expect(nativeWrongExpect.code).toBe(wasmWrongExpect.code);
+      expect(nativeWrongExpect.stdout).toBe(new TextDecoder().decode(wasmWrongExpect.stdout));
     }
 
     // Planted tamper control 3: untrusted public signer key.
@@ -211,6 +215,7 @@ describe("fa-web & fa-verify WASM parity against native fa-verify (fa-r8zg.11)",
         manifest.expected_certificate,
       );
       expect(nativeWrongKey.code).toBe(wasmWrongKey.code);
+      expect(nativeWrongKey.stdout).toBe(new TextDecoder().decode(wasmWrongKey.stdout));
     }
   });
 

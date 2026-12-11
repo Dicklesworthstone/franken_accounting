@@ -492,24 +492,7 @@ pub fn zset_from_snapshot(
         if key.book_id != snapshot.coordinate.book_id || key.branch_id != fa_model::Id128::TRUNK {
             continue;
         }
-        let matches_effective = match &key.kind {
-            fa_registers::ProjectionKind::RelationshipEdge {
-                valid_from,
-                valid_to,
-                ..
-            } => {
-                let before_end = effective_through.is_none_or(|through| *valid_from <= through);
-                let after_start =
-                    effective_from.is_none_or(|start| valid_to.is_none_or(|end| end > start));
-                before_end && after_start
-            }
-            _ => {
-                let ge_start = effective_from.is_none_or(|start| key.effective_date >= start);
-                let le_end = effective_through.is_none_or(|through| key.effective_date <= through);
-                ge_start && le_end
-            }
-        };
-        if matches_effective {
+        if fa_registers::key_matches_effective(key, effective_from, effective_through) {
             filtered.add_weight(key.clone(), weight)?;
         }
     }

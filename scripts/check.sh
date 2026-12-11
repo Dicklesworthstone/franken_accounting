@@ -82,6 +82,13 @@ for arg in "$@"; do
   esac
 done
 
+if [ -n "${FA_TEST_SHARD_PLAN:-}" ] || [ -n "${FA_TEST_SHARD_INDEX:-}" ]; then
+  if [ -z "${FA_TEST_SHARD_PLAN:-}" ] || [ -z "${FA_TEST_SHARD_INDEX:-}" ]; then
+    printf 'FAIL check.sh: FA_TEST_SHARD_PLAN and FA_TEST_SHARD_INDEX must be set together\n'
+    exit 2
+  fi
+fi
+
 LOG_DIR="${CHECK_LOG_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/fa-check.XXXXXX")}"
 mkdir -p "$LOG_DIR"
 STEP_MANIFEST="${CHECK_STEP_MANIFEST:-$LOG_DIR/step-verdicts.jsonl}"
@@ -561,7 +568,57 @@ cargo_test_jobs() {
     gate_unrun "$label — rch is not installed; compiling steps go through rch (AGENTS.md); log: $log"
     return
   fi
-  if ! list_test_jobs >"$jobs" 2>"$job_dir/list.err" || [ ! -s "$jobs" ]; then
+  if [ -n "${FA_TEST_SHARD_PLAN:-}" ] || [ -n "${FA_TEST_SHARD_INDEX:-}" ]; then
+    if [ -z "${FA_TEST_SHARD_PLAN:-}" ] || [ -z "${FA_TEST_SHARD_INDEX:-}" ]; then
+      finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      record_step_verdict "$label" "FAIL" "$started" "$finished" "$(($(date +%s) - t0))" "$log"
+      gate_fail "$label — FA_TEST_SHARD_PLAN and FA_TEST_SHARD_INDEX must be set together"
+      return
+    fi
+    if ! python3 -B -c '
+import json, sys
+plan_path, idx_raw = sys.argv[1], sys.argv[2]
+isolated = {}
+for spec in sys.argv[3:]:
+    pkg, sel, test = spec.split()
+    isolated.setdefault((pkg, sel), []).append(test)
+plan = json.load(open(plan_path, encoding="utf-8"))
+idx = int(idx_raw)
+shards = plan.get("shards", [])
+if not (0 <= idx < len(shards)):
+    sys.exit(f"shard index {idx} out of range 0..{len(shards)}")
+targets = shards[idx].get("targets", [])
+if not targets:
+    sys.exit(f"shard {idx} has no assigned test targets")
+for t in targets:
+    pkg = t["package"]
+    kind = t["target_kind"]
+    tname = t["target_name"]
+    if kind == "lib":
+        suffix, selector, args, alone = "lib", "--lib", ["--lib"], ["--lib"]
+    elif kind == "bin":
+        suffix, selector, args, alone = f"bin.{tname}", f"--bin={tname}", ["--bin", tname], ["--bin", tname]
+    elif kind == "test":
+        suffix, selector, args, alone = f"test.{tname}", f"--test={tname}", ["--test", tname], ["--test", tname]
+    else:
+        sys.exit(f"unknown shard target_kind: {kind}")
+    slow = isolated.get((pkg, selector), [])
+    skips = ["--", "--exact"] + [a for test in slow for a in ("--skip", test)] if slow else []
+    print(f"{pkg}.{suffix}\t" + " ".join(["-p", pkg, *args, *skips]))
+    for test in slow:
+        tlabel = test.replace("::", ".")
+        capture = ["--show-output"] if (pkg, test) == ("fa-registers", "multi_seed_campaign_tier1") else []
+        print(f"{pkg}.{suffix}.isolated.{tlabel}\t" + " ".join(["-p", pkg, *alone, "--", "--exact", test, *capture]))
+    if kind == "lib":
+        print(f"{pkg}.doc\t-p {pkg} --doc")
+' "$FA_TEST_SHARD_PLAN" "$FA_TEST_SHARD_INDEX" "${TEST_ISOLATED[@]}" >"$jobs" 2>"$job_dir/list.err" || [ ! -s "$jobs" ]; then
+      cp "$job_dir/list.err" "$log"
+      finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      record_step_verdict "$label" "FAIL" "$started" "$finished" "$(($(date +%s) - t0))" "$log"
+      gate_fail "$label — cannot expand FA_TEST_SHARD_PLAN shard ${FA_TEST_SHARD_INDEX}: $(head -c 300 "$job_dir/list.err"); log: $log"
+      return
+    fi
+  elif ! list_test_jobs >"$jobs" 2>"$job_dir/list.err" || [ ! -s "$jobs" ]; then
     cp "$job_dir/list.err" "$log"
     finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     record_step_verdict "$label" "FAIL" "$started" "$finished" "$(($(date +%s) - t0))" "$log"

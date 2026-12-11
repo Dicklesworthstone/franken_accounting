@@ -587,7 +587,11 @@ fn typed_scenario_fx_uses_current_authority_then_refuses_revoked_and_post_only_t
     let before = open(&f.book).head().unwrap();
     let (code, out, err) = f.bound("post-only.token", &args);
     assert_eq!(code, 7, "{out}\n{err}");
-    assert_eq!(text(&doc(&out), "refusal_id"), "FA-REF-023");
+    assert_eq!(text(&doc(&out), "refusal_id"), "FA-REF-011");
+    assert!(
+        text(&doc(&out), "message").contains("`read`"),
+        "post-only token must be refused for missing read op: {out}"
+    );
     assert_eq!(open(&f.book).head().unwrap(), before);
 
     ok(&f.book, &["scenario", "discard", SCENARIO]);

@@ -13863,7 +13863,7 @@ fn zset_bitemporal_projection_matches_full_snapshot_refold_and_scales_incrementa
                 },
                 principal_ref: principal,
                 session_ref: None,
-                evidence: vec![ev.clone()],
+                evidence: vec![ev],
                 supersession: Vec::new(),
                 pending: None,
                 external_ids: Vec::new(),
@@ -14013,5 +14013,178 @@ fn zset_bitemporal_projection_matches_full_snapshot_refold_and_scales_incrementa
         book.verify_projection_index(&read_cap, &poisoned, Some(seq_batch2), None, None)
             .is_err(),
         "poisoned derived Z-set projection must fail verification against full refold"
+    );
+}
+
+#[test]
+fn zset_bitemporal_projection_honors_migration_activation_abandonment_and_window_bounds() {
+    use fa_journal::migration::kind;
+
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
+
+    // 1. OpeningOnly: staged chunk is invisible until FINALIZE, stays invisible on ABANDON,
+    // and historical known_at queries before FINALIZE remain invisible after FINALIZE (FA-INV-07).
+    for outcome in [kind::ABANDON, kind::FINALIZE] {
+        let (mut book, usd, evidence, body) = certificate_migration_fixture(false);
+        let cash = account_vid(body.book_id, "1000");
+        let run = certificate_open_run(&mut book, evidence, &body);
+        certificate_stage_chunk(&mut book, evidence, &body, "FY2026-OPEN", body.opening_date);
+        let seq_staged = book.head().unwrap();
+
+        let mut inc_index = fa_registers::BitemporalProjectionIndex::new(body.book_id);
+        book.advance_projection_index(&read_cap, &mut inc_index, None)
+            .unwrap()
+            .unwrap();
+        let staged_slice = book
+            .verify_projection_index(&read_cap, &inc_index, Some(seq_staged), None, None)
+            .unwrap()
+            .unwrap();
+        let cash_key = fa_registers::ProjectionKey {
+            book_id: body.book_id,
+            branch_id: Id128::TRUNK,
+            effective_date: body.opening_date,
+            kind: fa_registers::ProjectionKind::AccountPostingIncidence {
+                account: cash,
+                unit_id: usd.0,
+            },
+        };
+        assert_eq!(
+            staged_slice.zset.weight_of(&cash_key),
+            0,
+            "staged migration chunk must be invisible before finalization"
+        );
+
+        // Also start a rebuilt index at seq_staged so we prove rebuild -> advance continuity.
+        let mut rebuilt_then_advanced = book
+            .rebuild_projection_index(&read_cap, Some(seq_staged))
+            .unwrap()
+            .unwrap();
+
+        // Future CommitSeq must be refused cleanly without mutating watermark.
+        let future_seq = CommitSeq(seq_staged.0 + 999);
+        assert!(
+            book.advance_projection_index(&read_cap, &mut inc_index, Some(future_seq))
+                .is_err(),
+            "future CommitSeq must be refused"
+        );
+        assert_eq!(inc_index.watermark(), seq_staged);
+
+        // Inverted effective-date window must yield an empty Z-set on both paths.
+        let inverted = book
+            .verify_projection_index(
+                &read_cap,
+                &inc_index,
+                Some(seq_staged),
+                Some(DateDay::from_ymd(2026, 2, 1).unwrap()),
+                Some(DateDay::from_ymd(2026, 1, 1).unwrap()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(inverted.zset.support_len(), 0);
+
+        // Transition the migration run (FINALIZE or ABANDON) and advance both indexes.
+        certificate_transition_run(&mut book, run, outcome);
+        let seq_after = book.head().unwrap();
+        book.advance_projection_index(&read_cap, &mut inc_index, None)
+            .unwrap()
+            .unwrap();
+        book.advance_projection_index(&read_cap, &mut rebuilt_then_advanced, None)
+            .unwrap()
+            .unwrap();
+
+        let after_inc = book
+            .verify_projection_index(&read_cap, &inc_index, Some(seq_after), None, None)
+            .unwrap()
+            .unwrap();
+        let after_rebuilt_adv = book
+            .verify_projection_index(
+                &read_cap,
+                &rebuilt_then_advanced,
+                Some(seq_after),
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_inc.digest, after_rebuilt_adv.digest);
+
+        // Fresh full rebuild at seq_after must match byte-for-byte.
+        let fresh_rebuilt = book
+            .rebuild_projection_index(&read_cap, Some(seq_after))
+            .unwrap()
+            .unwrap();
+        let after_fresh = fresh_rebuilt
+            .query_at(Id128::TRUNK, seq_after, None, None)
+            .unwrap();
+        assert_eq!(after_inc.digest, after_fresh.digest);
+
+        let expected_weight = if outcome == kind::FINALIZE { 1 } else { 0 };
+        assert_eq!(after_inc.zset.weight_of(&cash_key), expected_weight);
+
+        // Historical query at seq_staged MUST remain invisible even after FINALIZE.
+        let hist_before_finalize = book
+            .verify_projection_index(&read_cap, &inc_index, Some(seq_staged), None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hist_before_finalize.zset.weight_of(&cash_key), 0);
+    }
+
+    // 2. Non-sole FullDetail (Ruling 3675 F3): pre-opening chunk stays invisible even after
+    // FINALIZE while opening-day chunk becomes visible, matching Snapshot::read bit-for-bit.
+    let (mut book, usd, evidence, body) = certificate_migration_fixture(true);
+    let cash = account_vid(body.book_id, "1000");
+    let pre_opening = DateDay::from_ymd(2025, 12, 15).unwrap();
+    let run = certificate_open_run(&mut book, evidence, &body);
+    certificate_stage_chunk(&mut book, evidence, &body, "FY2026-OPEN", body.opening_date);
+    certificate_stage_chunk(&mut book, evidence, &body, "FY2025-P12", pre_opening);
+    certificate_transition_run(&mut book, run, kind::FINALIZE);
+    let seq_final = book.head().unwrap();
+
+    let mut full_detail_index = fa_registers::BitemporalProjectionIndex::new(body.book_id);
+    book.advance_projection_index(&read_cap, &mut full_detail_index, None)
+        .unwrap()
+        .unwrap();
+    let verified = book
+        .verify_projection_index(&read_cap, &full_detail_index, Some(seq_final), None, None)
+        .unwrap()
+        .unwrap();
+    let pre_key = fa_registers::ProjectionKey {
+        book_id: body.book_id,
+        branch_id: Id128::TRUNK,
+        effective_date: pre_opening,
+        kind: fa_registers::ProjectionKind::AccountPostingIncidence {
+            account: cash,
+            unit_id: usd.0,
+        },
+    };
+    let open_key = fa_registers::ProjectionKey {
+        book_id: body.book_id,
+        branch_id: Id128::TRUNK,
+        effective_date: body.opening_date,
+        kind: fa_registers::ProjectionKind::AccountPostingIncidence {
+            account: cash,
+            unit_id: usd.0,
+        },
+    };
+    assert_eq!(
+        verified.zset.weight_of(&pre_key),
+        0,
+        "pre-opening non-sole FullDetail chunk must remain excluded after FINALIZE"
+    );
+    assert_eq!(
+        verified.zset.weight_of(&open_key),
+        1,
+        "opening-day FullDetail chunk must activate on FINALIZE"
+    );
+    let rebuilt_full = book
+        .rebuild_projection_index(&read_cap, Some(seq_final))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rebuilt_full
+            .query_at(Id128::TRUNK, seq_final, None, None)
+            .unwrap()
+            .digest,
+        verified.digest
     );
 }

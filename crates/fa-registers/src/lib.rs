@@ -107,7 +107,7 @@ pub use zset_projection::{
     BitemporalProjectionIndex, FENWICK_CHUNK_SIZE, IndexedRelationship, ProjectionKey,
     ProjectionKind, ProjectionSlice, ProjectionWork, REL_KIND_CONTROLS, REL_KIND_OWNS,
     REL_KIND_RELATED_TO, ZSET_PROJECTION_DIGEST_DOMAIN, ZSet, accumulate_pure_entry_delta,
-    zset_digest,
+    key_matches_effective, zset_digest,
 };
 
 pub const FOLD_DIGEST_DOMAIN: &[u8] = b"fa:register-fold:v2";
