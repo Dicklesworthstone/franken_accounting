@@ -7671,6 +7671,37 @@ fn instant_certificates_keep_their_original_frontier_and_tick_brackets() {
         time.resolution.source_grade(),
         "uncorroborated_daemon_clock"
     );
+    let read = Capability::embedded(VId(1), &["read"]).unwrap();
+    let scope = book.read_scope(VId(1), &read).unwrap().unwrap();
+    let replay = scope
+        .resolve_known_at_instant_at(base + 105, Some(frontier))
+        .unwrap()
+        .unwrap();
+    assert_eq!(&replay, evidence, "replay must keep the old open bucket");
+    let live = scope
+        .resolve_known_at_instant_at(base + 105, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(&live, time, "a fresh read must see the new upper tick");
+    let narrow = read.clone().for_periods(&["FY2026-P03"]).unwrap();
+    let restricted = book.read_scope(VId(1), &narrow).unwrap().unwrap();
+    assert_eq!(
+        restricted
+            .resolve_known_at_instant_at(base + 99, Some(frontier))
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011",
+        "whole-book authority is checked before missing tick evidence"
+    );
+    assert_eq!(
+        scope
+            .resolve_known_at_instant_at(base + 105, Some(CommitSeq(current.0 + 1)))
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-151"
+    );
     assert_eq!(closed.report.unit_totals[&usd.0], (450_000, 450_000));
     assert_eq!(
         book.trial_balance(

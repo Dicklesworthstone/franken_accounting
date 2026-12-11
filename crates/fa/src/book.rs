@@ -11065,6 +11065,45 @@ impl ReadScope<'_> {
         Ok(Ok(seq))
     }
 
+    /// Resolve a journal instant at its original observation frontier. A
+    /// later tick may close an originally open bucket, so replay must retain
+    /// the observed frontier as well as the sequence used for the report.
+    /// Pass `None` for a new observation. Reading the ticks and checking their
+    /// current integrity requires whole-book reach on the live source.
+    pub fn resolve_known_at_instant_at(
+        &self,
+        requested_utc_ns: u64,
+        frontier: Option<CommitSeq>,
+    ) -> Outcome<fa_journal::InstantSelection> {
+        if let Err(refusal) = self.admit_current_source()? {
+            return Ok(Err(refusal));
+        }
+        let head = match self.admit_whole_book(None)? {
+            Ok(head) => head,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let at = frontier.unwrap_or(head);
+        if let Err(refusal) = self.admit_whole_book(Some(at))? {
+            return Ok(Err(refusal));
+        }
+        let time = with_store!(&self.book.store, core => core.query(&self.purposes, |db, book| {
+            Ok(fa_journal::resolve_instant_at(
+                db,
+                &self.purposes.query(),
+                book,
+                requested_utc_ns,
+                Some(at),
+            )?)
+        }))?;
+        if let Ok(selection) = &time
+            && let Err(refusal) =
+                self.admit_whole_book(Some(CommitSeq(selection.resolution.resolved_seq)))?
+        {
+            return Ok(Err(refusal));
+        }
+        Ok(time)
+    }
+
     /// Validate `coordinate.branch` and resolve `coordinate.known_at` without
     /// bypassing authorization or observing storage before admission.
     fn resolve_coordinate_known_at(&self, coordinate: &crate::Coordinate) -> Outcome<CommitSeq> {
@@ -11089,24 +11128,9 @@ impl ReadScope<'_> {
         match coordinate.known_at {
             crate::SystemSelector::Head => self.frontier(None),
             crate::SystemSelector::AsOfSeq(seq) => self.frontier(Some(seq)),
-            crate::SystemSelector::AsOfTime(utc_ns) => {
-                // Resolving an instant inspects book-wide TimeEvidence ticks;
-                // require whole-book admission at current head BEFORE scanning.
-                let head = match self.admit_whole_book(None)? {
-                    Ok(head) => head,
-                    Err(refusal) => return Ok(Err(refusal)),
-                };
-                let selection = with_store!(&self.book.store, core => core.query(&self.purposes, |db, book| {
-                    Ok(fa_journal::resolve_instant_at(
-                        db,
-                        &self.purposes.query(),
-                        book,
-                        utc_ns,
-                        Some(head),
-                    )?)
-                }))?;
-                Ok(selection.map(|sel| CommitSeq(sel.resolution.resolved_seq)))
-            }
+            crate::SystemSelector::AsOfTime(utc_ns) => Ok(self
+                .resolve_known_at_instant_at(utc_ns, None)?
+                .map(|sel| CommitSeq(sel.resolution.resolved_seq))),
         }
     }
 
