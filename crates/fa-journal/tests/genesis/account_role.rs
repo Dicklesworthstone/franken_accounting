@@ -466,9 +466,9 @@ mod outcome_keys {
             b"legacy-role-source",
             EntryClass::ORIGINAL,
         );
-        let target = outcome_recovery_tests::write_legacy(&mut h, source);
+        let target = write_legacy_entry(&mut h, source);
         let reversal = h.reversal_of_entry(target, b"legacy-role-reversal");
-        outcome_recovery_tests::write_legacy(&mut h, reversal);
+        write_legacy_entry(&mut h, reversal);
         let original = request(&h, b"legacy-role-change", true);
         let recorded = write_legacy_role(&mut h, &original, Vec::new(), None);
         let original_row = h.db.vertex(recorded.control.entry.vid).unwrap().unwrap();

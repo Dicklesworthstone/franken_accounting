@@ -395,9 +395,9 @@ fn legacy_activation_retries_survive_recovery_and_reopen_without_claim_rewrites(
             b"activation-old-source",
             EntryClass::ORIGINAL,
         );
-        let target = outcome_recovery_tests::write_legacy(&mut h, source);
+        let target = write_legacy_entry(&mut h, source);
         let reversal = h.reversal_of_entry(target, b"activation-old-reversal");
-        outcome_recovery_tests::write_legacy(&mut h, reversal);
+        write_legacy_entry(&mut h, reversal);
         let mut old = request(&h, kind, b"legacy-activation");
         approve(&mut h, &mut old);
         let recorded = write_legacy(&mut h, &old);

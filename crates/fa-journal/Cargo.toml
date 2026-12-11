@@ -53,6 +53,34 @@ name = "genesis"
 path = "tests/genesis.rs"
 
 [[test]]
+name = "genesis_carrying"
+path = "tests/genesis_carrying.rs"
+
+[[test]]
+name = "genesis_closing_drafts"
+path = "tests/genesis_closing_drafts.rs"
+
+[[test]]
+name = "genesis_controls"
+path = "tests/genesis_controls.rs"
+
+[[test]]
+name = "genesis_disposal_assets"
+path = "tests/genesis_disposal_assets.rs"
+
+[[test]]
+name = "genesis_fx_invoices"
+path = "tests/genesis_fx_invoices.rs"
+
+[[test]]
+name = "genesis_outcome_keys_a"
+path = "tests/genesis_outcome_keys_a.rs"
+
+[[test]]
+name = "genesis_outcome_keys_b"
+path = "tests/genesis_outcome_keys_b.rs"
+
+[[test]]
 name = "policy"
 path = "tests/policy.rs"
 

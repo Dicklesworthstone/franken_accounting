@@ -926,7 +926,7 @@ fn retained_translation_claims_still_read_and_return_their_exact_recorded_outcom
             25,
             b"retained-translation",
         );
-        let entry = outcome_recovery_tests::write_legacy(&mut h, original.clone());
+        let entry = write_legacy_entry(&mut h, original.clone());
         let head = h.db.frontier().unwrap();
         assert_eq!(
             read_entry(&h.db, entry.vid).unwrap().unwrap().0.proposal,
@@ -972,7 +972,7 @@ fn a_retained_adjustment_can_reverse_later_using_its_original_translation_quote(
             25,
             b"retained-adjustment",
         );
-        let target = outcome_recovery_tests::write_legacy(&mut h, original.clone());
+        let target = write_legacy_entry(&mut h, original.clone());
         let cx = h.ctx();
         let coverage = h
             .runtime
@@ -1181,13 +1181,7 @@ fn base_currency_reclassification_and_retained_foreign_outcomes_keep_their_seman
         &mut producer,
         &[("1288", 1, 0), ("1388", 1, 0), ("4088", 4, 1)],
     );
-    chart_outcome_keys::copy_legacy_installation(
-        &mut h,
-        &producer,
-        chart.control_entry,
-        Vec::new(),
-        None,
-    );
+    copy_legacy_installation(&mut h, &producer, chart.control_entry, Vec::new(), None);
     assert!(
         h.db.vertex(fa_journal::outcome::coverage_vid(h.book.book_id))
             .unwrap()
@@ -1202,9 +1196,9 @@ fn base_currency_reclassification_and_retained_foreign_outcomes_keep_their_seman
         b"legacy-foreign-source",
         EntryClass::ORIGINAL,
     );
-    let target = outcome_recovery_tests::write_legacy(&mut h, original);
+    let target = write_legacy_entry(&mut h, original);
     let proposal = native_foreign_reclassification(&h, target, b"legacy-foreign-reclass");
-    let entry = outcome_recovery_tests::write_legacy(&mut h, proposal.clone());
+    let entry = write_legacy_entry(&mut h, proposal.clone());
     let head = h.db.frontier().unwrap();
     assert_eq!(
         read_entry(&h.db, entry.vid).unwrap().unwrap().0.proposal,

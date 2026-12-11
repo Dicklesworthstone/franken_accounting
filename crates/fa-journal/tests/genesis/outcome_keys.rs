@@ -4,62 +4,6 @@
 
 use super::*;
 
-/// The original dedicated control writer, before common outcome claims.
-/// Preserve its original bytes and projections rather than deleting a claim
-/// from a modern publication to manufacture a legacy fixture.
-pub(super) fn write_legacy_transition(
-    h: &mut Harness,
-    code: &str,
-    transition: PeriodTransition,
-    key: &[u8],
-) -> VId {
-    let period = fa_journal::policy::calendar_period(&h.book, code).unwrap();
-    let pvid = period_vid(&h.book.calendar.id, code);
-    let from = PeriodRow::decode(&h.db.vertex(pvid).unwrap().unwrap())
-        .unwrap()
-        .state;
-    let to = fa_time::period::transition(from, transition).unwrap();
-    let proposal = transition_proposal(
-        &h.book,
-        &period,
-        from,
-        to,
-        PRINCIPAL,
-        1,
-        key,
-        Erasable::seal(
-            &"period".to_string(),
-            None,
-            &h.book.seal_key,
-            [3; 32],
-            [4; 24],
-        ),
-    );
-    let entry = proposal.seal(Vec::new(), None).unwrap();
-    let vid = entry_vid(h.book.book_id, &PRINCIPAL.0.to_le_bytes(), key);
-    let mut batch = fgdb::WriteBatch::new(relation::IN_PERIOD);
-    batch.create_vertex(
-        vid,
-        vec![fa_model::symbols::label::ENTRY],
-        fa_model::entry_mirrors(&entry).unwrap(),
-    );
-    batch.compare_and_set_vertex_property(
-        pvid,
-        property::STATE,
-        Some(CanonicalScalar::Int(i64::from(from.tag()))),
-        CanonicalScalar::Int(i64::from(to.tag())),
-        fgdb::WriteMismatchPolicy::AbortWrite,
-    );
-    batch.add_edge(edge_id(relation::IN_PERIOD, vid, pvid), vid, pvid, vec![]);
-    let cx = h.ctx();
-    let mut txn = h.db.begin(&cx.txn()).unwrap();
-    txn.write_ordered(&mut h.db, vec![batch]).unwrap();
-    h.runtime
-        .block_on(txn.commit(&mut h.db, &cx.commit()))
-        .unwrap();
-    vid
-}
-
 fn outcome_id(h: &Harness, proposal: &EntryPayload) -> VId {
     fa_model::intent_outcome_vid(
         h.book.book_id,
@@ -636,9 +580,9 @@ fn recovered_legacy_keys_protect_period_controls_after_durable_reopen() {
         b"legacy-period-source",
         EntryClass::ORIGINAL,
     );
-    let target = outcome_recovery_tests::write_legacy(&mut h, original);
+    let target = write_legacy_entry(&mut h, original);
     let reversal = h.reversal_of_entry(target, b"legacy-period-occupied");
-    outcome_recovery_tests::write_legacy(&mut h, reversal);
+    write_legacy_entry(&mut h, reversal);
     let cx = h.ctx();
     let cap = Capability::embedded(PRINCIPAL, &["read", "schema_change"]).unwrap();
     let prepared = h

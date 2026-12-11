@@ -6,87 +6,8 @@ use fa_model::symbols::label;
 use fgdb::WriteBatch;
 use fgdb_types::CommitSeq;
 
-/// The earlier native writer's original Entry/projections, with no common
-/// claim. This is used only in a separately constructed legacy genesis.
-pub(super) fn write_legacy(h: &mut Harness, proposal: EntryPayload) -> EntryRef {
-    let vid = match proposal.class {
-        EntryClass::REVERSAL => reversal_vid(proposal.supersession[0].target.vid),
-        _ => entry_vid(
-            h.book.book_id,
-            &proposal.principal_ref.0.to_le_bytes(),
-            &proposal.idempotency_key,
-        ),
-    };
-    let entry = proposal.seal(Vec::new(), None).unwrap();
-    let mut rows = WriteBatch::new(relation::HAS_LEG);
-    rows.create_vertex(
-        vid,
-        vec![label::ENTRY],
-        fa_model::entry_mirrors(&entry).unwrap(),
-    );
-    let mut accounts = WriteBatch::new(relation::POSTS_TO);
-    let mut units = WriteBatch::new(relation::IN_UNIT);
-    for (index, leg) in entry.proposal.legs.iter().enumerate() {
-        assert!(leg.dimension_set.is_empty());
-        let ordinal = u16::try_from(index).unwrap();
-        let lvid = leg_vid(vid, ordinal);
-        let mut props =
-            fa_model::leg_mirrors(leg, ordinal, entry.proposal.effective_date, &h.book.units)
-                .unwrap();
-        props.push((
-            property::APPLIED,
-            fa_journal::rows::mantissa_scalar("legacy applied", 0).unwrap(),
-        ));
-        rows.create_vertex(lvid, vec![label::LEG], props);
-        rows.add_edge(
-            edge_id(relation::HAS_LEG, vid, lvid),
-            vid,
-            lvid,
-            vec![(property::ORDINAL, CanonicalScalar::Int(i64::from(ordinal)))],
-        );
-        accounts.add_edge(
-            edge_id(relation::POSTS_TO, lvid, leg.account_ref),
-            lvid,
-            leg.account_ref,
-            vec![],
-        );
-        let unit = h.book.units.get(leg.amount.unit).unwrap();
-        let uvid = fa_model::unit_vid(h.book.book_id, &format!("{}@v{}", unit.code, unit.version));
-        units.add_edge(edge_id(relation::IN_UNIT, lvid, uvid), lvid, uvid, vec![]);
-    }
-    let mut periods = WriteBatch::new(relation::IN_PERIOD);
-    let pvid = period_vid(&h.book.calendar.id, &h.march);
-    periods.add_edge(edge_id(relation::IN_PERIOD, vid, pvid), vid, pvid, vec![]);
-    let mut evidence = WriteBatch::new(relation::EVIDENCED_BY);
-    for source in &entry.proposal.evidence {
-        let doc = document_vid(&source.document_oid);
-        evidence.add_edge(edge_id(relation::EVIDENCED_BY, vid, doc), vid, doc, vec![]);
-    }
-    let mut supersedes = WriteBatch::new(relation::SUPERSEDES);
-    for target in &entry.proposal.supersession {
-        supersedes.add_edge(
-            edge_id(relation::SUPERSEDES, vid, target.target.vid),
-            vid,
-            target.target.vid,
-            vec![],
-        );
-    }
-    // fgdb refuses an empty batch: an entry without evidence or
-    // supersession writes neither relation.
-    let mut batches = vec![rows, accounts, units, periods];
-    if !entry.proposal.evidence.is_empty() {
-        batches.push(evidence);
-    }
-    if !entry.proposal.supersession.is_empty() {
-        batches.push(supersedes);
-    }
-    let cx = h.ctx();
-    let mut txn = h.db.begin(&cx.txn()).unwrap();
-    txn.write_ordered(&mut h.db, batches).unwrap();
-    h.runtime
-        .block_on(txn.commit(&mut h.db, &cx.commit()))
-        .unwrap();
-    entry.entry_ref(vid)
+fn write_legacy(h: &mut Harness, proposal: EntryPayload) -> EntryRef {
+    write_legacy_entry(h, proposal)
 }
 
 fn legacy_pair() -> (Harness, EntryPayload, EntryPayload) {

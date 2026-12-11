@@ -337,9 +337,9 @@ fn legacy_lifecycle_retries_survive_recovery_and_reopen_without_claim_rewrites()
     for kind in [Kind::Open, Kind::Close, Kind::Promote] {
         let mut h = harness_legacy();
         let source = h.proposal(h.rent_legs(100), b"chart-old-source", EntryClass::ORIGINAL);
-        let target = outcome_recovery_tests::write_legacy(&mut h, source);
+        let target = write_legacy_entry(&mut h, source);
         let reversal = h.reversal_of_entry(target, b"chart-old-reversal");
-        outcome_recovery_tests::write_legacy(&mut h, reversal);
+        write_legacy_entry(&mut h, reversal);
         let old = request(&h, kind, b"legacy-lifecycle");
         let recorded = write_legacy(&mut h, &old, Vec::new(), None);
         let original_row = h.db.vertex(recorded.control_entry).unwrap().unwrap();
@@ -562,100 +562,6 @@ fn installation_refused(h: &mut Harness, request: &ChartRequest, expected: &str)
     assert_eq!(h.db.edges_at(head).unwrap(), edges);
 }
 
-/// Copy one original chart publication into a separate legacy fixture, omitting
-/// its modern key claim before publication. No committed object is rewritten.
-fn legacy_chart_batches(
-    producer: &Harness,
-    target: VId,
-    approvals: Vec<ApprovalRef>,
-    plan: Option<Oid>,
-) -> (Vec<fgdb::WriteBatch>, fa_journal::genesis::ChartInstalled) {
-    let (entry, sequence) = read_entry(&producer.db, target).unwrap().unwrap();
-    let claim = fa_model::intent_outcome_vid(
-        producer.book.book_id,
-        &entry.proposal.principal_ref.0.to_le_bytes(),
-        &entry.proposal.idempotency_key,
-    );
-    assert!(matches!(
-        entry.proposal.control,
-        Some(ControlPayload::SchemaChange { kind: 1, .. })
-    ));
-    let entry = entry.proposal.seal(approvals, plan).unwrap();
-    let mut vertices = fgdb::WriteBatch::new(relation::IN_BOOK);
-    let mut created = std::collections::BTreeSet::new();
-    let mut accounts = 0;
-    let mut rows = producer.db.vertices_at(sequence).unwrap();
-    rows.sort_by_key(|row| row.birth_ordinal);
-    for row in rows {
-        if row.created_at != sequence || row.vid == claim {
-            continue;
-        }
-        assert!(
-            row.labels
-                .iter()
-                .all(|kind| matches!(*kind, label::ENTRY | label::ACCOUNT | label::LIMIT_CELL))
-        );
-        accounts += usize::from(row.labels.contains(&label::ACCOUNT));
-        assert!(created.insert(row.vid));
-        let props = if row.vid == target {
-            fa_model::entry_mirrors(&entry).unwrap()
-        } else {
-            row.props
-        };
-        vertices.create_vertex(row.vid, row.labels, props);
-    }
-    assert!(created.contains(&target));
-    let mut edges = std::collections::BTreeMap::new();
-    for edge in producer.db.edges_at(sequence).unwrap() {
-        if created.contains(&edge.entry.src) {
-            assert!(matches!(
-                edge.entry.relation,
-                relation::IN_BOOK | relation::CHILD_OF
-            ));
-            edges
-                .entry(edge.entry.relation)
-                .or_insert_with(|| fgdb::WriteBatch::new(edge.entry.relation))
-                .add_edge(edge.entry.eid, edge.entry.src, edge.entry.dst, edge.props);
-        }
-    }
-    let mut batches = vec![vertices];
-    batches.extend(edges.into_values());
-    (
-        batches,
-        fa_journal::genesis::ChartInstalled {
-            recorded_at: sequence,
-            control_entry: target,
-            accounts,
-        },
-    )
-}
-
-fn publish_legacy_chart(
-    runtime: &Runtime,
-    db: &mut Database<MemVfs>,
-    ctx: &PurposeContexts,
-    batches: Vec<fgdb::WriteBatch>,
-    mut recorded: fa_journal::genesis::ChartInstalled,
-) -> fa_journal::genesis::ChartInstalled {
-    let mut txn = db.begin(&ctx.txn()).unwrap();
-    txn.write_ordered(db, batches).unwrap();
-    recorded.recorded_at = runtime.block_on(txn.commit(db, &ctx.commit())).unwrap();
-    recorded
-}
-
-pub(super) fn write_legacy_chart_bootstrap(
-    runtime: &Runtime,
-    db: &mut Database<MemVfs>,
-    ctx: &PurposeContexts,
-    book: &BookContext,
-) -> fa_journal::genesis::ChartInstalled {
-    let producer = harness();
-    assert_eq!(producer.book.book_id, book.book_id);
-    let target = entry_vid(book.book_id, &PRINCIPAL.0.to_le_bytes(), b"chart-1");
-    let (batches, recorded) = legacy_chart_batches(&producer, target, Vec::new(), None);
-    publish_legacy_chart(runtime, db, ctx, batches, recorded)
-}
-
 fn write_legacy_installation(
     h: &mut Harness,
     request: &ChartRequest,
@@ -665,19 +571,6 @@ fn write_legacy_installation(
     let mut producer = harness();
     let produced = install_admitted(&mut producer, request).unwrap();
     copy_legacy_installation(h, &producer, produced.control_entry, approvals, plan)
-}
-
-pub(super) fn copy_legacy_installation(
-    h: &mut Harness,
-    producer: &Harness,
-    target: VId,
-    approvals: Vec<ApprovalRef>,
-    plan: Option<Oid>,
-) -> fa_journal::genesis::ChartInstalled {
-    assert_eq!(producer.book.book_id, h.book.book_id);
-    let (batches, recorded) = legacy_chart_batches(producer, target, approvals, plan);
-    let ctx = h.ctx();
-    publish_legacy_chart(&h.runtime, &mut h.db, &ctx, batches, recorded)
 }
 
 #[test]
@@ -851,9 +744,9 @@ fn legacy_chart_installations_retry_before_and_after_outcome_recovery() {
         b"install-legacy-source",
         EntryClass::ORIGINAL,
     );
-    let target = outcome_recovery_tests::write_legacy(&mut h, source);
+    let target = write_legacy_entry(&mut h, source);
     let reversal = h.reversal_of_entry(target, b"install-legacy-reversal");
-    outcome_recovery_tests::write_legacy(&mut h, reversal);
+    write_legacy_entry(&mut h, reversal);
     let old = chart_request(&h, b"install-legacy");
     let recorded = write_legacy_installation(&mut h, &old, Vec::new(), None);
     let original_row = h.db.vertex(recorded.control_entry).unwrap().unwrap();

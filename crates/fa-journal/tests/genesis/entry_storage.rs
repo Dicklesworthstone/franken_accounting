@@ -257,7 +257,7 @@ fn previous_native_inline_entries_above_four_kib_remain_readable() {
     let canonical = proposal.clone().seal(Vec::new(), None).unwrap();
     let bytes = canonical.encode().unwrap();
     assert!(bytes.len() > 4096 && bytes.len() < 12_000);
-    let reference = super::outcome_recovery_tests::write_legacy(&mut h, proposal.clone());
+    let reference = super::write_legacy_entry(&mut h, proposal.clone());
     let row = h.db.vertex(reference.vid).unwrap().unwrap();
     let at = row.created_at;
     assert_eq!(entry_storage::payload_at(&h.db, &row, at).unwrap(), bytes);

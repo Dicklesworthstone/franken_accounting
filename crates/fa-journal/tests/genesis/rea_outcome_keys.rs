@@ -602,10 +602,10 @@ fn legacy_rea_retries_survive_recovery_without_rewriting_their_birth() {
 fn recovered_legacy_reversal_key_refuses_every_rea_control_after_reopen() {
     let mut h = harness_legacy();
     let original = h.proposal(h.rent_legs(100), b"REA-legacy-source", EntryClass::ORIGINAL);
-    let target = outcome_recovery_tests::write_legacy(&mut h, original);
+    let target = write_legacy_entry(&mut h, original);
     let key = b"REA-legacy-reversal-key";
     let reversal = h.reversal_of_entry(target, key);
-    let reversal = outcome_recovery_tests::write_legacy(&mut h, reversal);
+    let reversal = write_legacy_entry(&mut h, reversal);
     let common_key = fa_model::intent_outcome_vid(h.book.book_id, &PRINCIPAL.0.to_le_bytes(), key);
     let normal_entry = entry_vid(h.book.book_id, &PRINCIPAL.0.to_le_bytes(), key);
     assert!(h.db.vertex(common_key).unwrap().is_none());

@@ -1056,9 +1056,64 @@ fn scenario_batch_authority_precedes_malformed_group_claim_observation() {
             .code,
         code::CAPABILITY
     );
-    assert!(execute_batch(&mut h, &batch, &request).is_err());
+    // Without a matching TARGET_REF, witness_named_key treats the planted
+    // INTENT_OUTCOME as a key conflict from metadata alone without reading FA_PAYLOAD.
+    let conflict = execute_batch(&mut h, &batch, &request)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (conflict.code, conflict.exit),
+        (code::IDEMPOTENCY_CONFLICT, exit::CONFLICT)
+    );
     assert_eq!(h.db.frontier().unwrap(), head);
     assert_eq!(h.db.vertices().unwrap(), rows);
+
+    // Also arm a corrupt scenario record linked into the scenario so an
+    // authorized observer genuinely hits Err(Corrupt), while every denied or
+    // partially-scoped capability still refuses CAPABILITY before observation.
+    let scenario = fa_model::scenario_vid(h.book.book_id, NAME);
+    let corrupt_record = fa_journal::scenario::batch_record_vid(
+        h.book.book_id,
+        PRINCIPAL,
+        scenario,
+        batch.idempotency_key(),
+    );
+    let mut corrupt = fgdb::WriteBatch::new(relation::IN_CASE);
+    corrupt.create_vertex(
+        corrupt_record,
+        vec![label::ENTRY],
+        vec![(
+            property::FA_PAYLOAD,
+            CanonicalScalar::bytes(vec![0]).unwrap(),
+        )],
+    );
+    corrupt.add_edge(
+        edge_id(relation::IN_CASE, corrupt_record, scenario),
+        corrupt_record,
+        scenario,
+        vec![],
+    );
+    h.write_raw(corrupt);
+    let armed_head = h.db.frontier().unwrap();
+    let armed_rows = h.db.vertices().unwrap();
+    assert_eq!(
+        admit_scenario_batch(&h.db, &h.book, NAME, &changed, &limited.capability)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        code::CAPABILITY
+    );
+    assert_eq!(
+        execute_batch(&mut h, &changed, &limited)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        code::CAPABILITY
+    );
+    assert!(admit_scenario_batch(&h.db, &h.book, NAME, &batch, &request.capability).is_err());
+    assert!(execute_batch(&mut h, &batch, &request).is_err());
+    assert_eq!(h.db.frontier().unwrap(), armed_head);
+    assert_eq!(h.db.vertices().unwrap(), armed_rows);
 }
 
 #[test]

@@ -1,5 +1,5 @@
 use super::*;
-use fa_journal::period_creation::{PeriodCreation, creation_vid};
+use fa_journal::period_creation::creation_vid;
 use fa_journal::refusal::{Outcome, code};
 use fa_model::ApprovalRef;
 use fa_model::symbols::label;
@@ -70,101 +70,6 @@ fn refused_without_publication(h: &mut Harness, request: &CreationRequest, expec
     assert_eq!(h.db.edges_at(head).unwrap(), edges);
 }
 
-/// Reproduce the old writer's original native publication, excluding its
-/// modern claim before anything is committed to the legacy store. The source
-/// prefix preserves closed birth states even when its current periods opened.
-fn legacy_batches(
-    producer: &Harness,
-    year: i32,
-    approvals: Vec<ApprovalRef>,
-    plan: Option<Oid>,
-) -> (Vec<WriteBatch>, Vec<PeriodDef>) {
-    let target = creation_vid(&producer.book, year);
-    let (entry, sequence) = read_entry(&producer.db, target).unwrap().unwrap();
-    let claim = fa_model::intent_outcome_vid(
-        producer.book.book_id,
-        &entry.proposal.principal_ref.0.to_le_bytes(),
-        &year.to_le_bytes(),
-    );
-    let Some(ControlPayload::SchemaChange {
-        kind: 13,
-        canonical_bytes,
-    }) = &entry.proposal.control
-    else {
-        panic!("period birth control");
-    };
-    let periods = PeriodCreation::decode(canonical_bytes)
-        .unwrap()
-        .definitions();
-    let entry = entry.proposal.seal(approvals, plan).unwrap();
-    let mut vertices = WriteBatch::new(relation::IN_BOOK);
-    let mut created = std::collections::BTreeSet::new();
-    for row in producer.db.vertices_at(sequence).unwrap() {
-        if row.created_at != sequence || row.vid == claim {
-            continue;
-        }
-        assert!(
-            row.labels
-                .iter()
-                .all(|kind| matches!(*kind, label::ENTRY | label::PERIOD | label::LIMIT_CELL))
-        );
-        assert!(created.insert(row.vid));
-        let props = if row.vid == target {
-            fa_model::entry_mirrors(&entry).unwrap()
-        } else {
-            row.props
-        };
-        vertices.create_vertex(row.vid, row.labels, props);
-    }
-    assert!(created.contains(&target));
-    let mut edges = WriteBatch::new(relation::IN_BOOK);
-    let mut edge_count = 0;
-    for edge in producer.db.edges_at(sequence).unwrap() {
-        if created.contains(&edge.entry.src) {
-            assert_eq!(edge.entry.relation, relation::IN_BOOK);
-            assert_eq!(edge.entry.dst, book_root());
-            edges.add_edge(edge.entry.eid, edge.entry.src, edge.entry.dst, edge.props);
-            edge_count += 1;
-        }
-    }
-    assert_eq!(edge_count, periods.len() + 1);
-    (vec![vertices, edges], periods)
-}
-
-fn publish_legacy(
-    runtime: &Runtime,
-    db: &mut Database<MemVfs>,
-    ctx: &PurposeContexts,
-    batches: Vec<WriteBatch>,
-) -> CommitSeq {
-    let mut txn = db.begin(&ctx.txn()).unwrap();
-    txn.write_ordered(db, batches).unwrap();
-    runtime.block_on(txn.commit(db, &ctx.commit())).unwrap()
-}
-
-pub(super) fn write_legacy_bootstrap(
-    runtime: &Runtime,
-    db: &mut Database<MemVfs>,
-    ctx: &PurposeContexts,
-    book: &BookContext,
-) -> (CommitSeq, Vec<PeriodDef>) {
-    let producer = harness();
-    assert_eq!(producer.book.book_id, book.book_id);
-    assert_eq!(producer.book.calendar, book.calendar);
-    let (batches, periods) = legacy_batches(&producer, 2026, Vec::new(), None);
-    let sequence = publish_legacy(runtime, db, ctx, batches);
-    assert!(
-        db.vertex(fa_model::intent_outcome_vid(
-            book.book_id,
-            &PRINCIPAL.0.to_le_bytes(),
-            &2026_i32.to_le_bytes(),
-        ))
-        .unwrap()
-        .is_none()
-    );
-    (sequence, periods)
-}
-
 fn write_legacy(
     h: &mut Harness,
     request: &CreationRequest,
@@ -173,9 +78,9 @@ fn write_legacy(
 ) -> (CommitSeq, Vec<PeriodDef>) {
     let mut producer = harness();
     record(&mut producer, request).unwrap();
-    let (batches, periods) = legacy_batches(&producer, request.year, approvals, plan);
+    let (batches, periods) = legacy_period_batches(&producer, request.year, approvals, plan);
     let ctx = h.ctx();
-    let sequence = publish_legacy(&h.runtime, &mut h.db, &ctx, batches);
+    let sequence = publish_legacy_batches(&h.runtime, &mut h.db, &ctx, batches);
     assert!(h.db.vertex(outcome(h, request)).unwrap().is_none());
     (sequence, periods)
 }
@@ -423,10 +328,10 @@ fn legacy_period_creation_retries_survive_recovery_and_durable_reopen() {
         b"legacy-period-source",
         EntryClass::ORIGINAL,
     );
-    let source_ref = outcome_recovery_tests::write_legacy(&mut h, source);
+    let source_ref = write_legacy_entry(&mut h, source);
     let mut reversal = h.reversal_of_entry(source_ref, &2027_i32.to_le_bytes());
     reversal.principal_ref = another.principal;
-    outcome_recovery_tests::write_legacy(&mut h, reversal);
+    write_legacy_entry(&mut h, reversal);
     let ctx = h.ctx();
     let prepared = h
         .runtime

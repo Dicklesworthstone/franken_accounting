@@ -389,9 +389,9 @@ fn authentic_legacy_open_retries_survive_recovery_and_reopen_without_backfill() 
         b"migration-old-target",
         EntryClass::ORIGINAL,
     );
-    let target = outcome_recovery_tests::write_legacy(&mut h, original);
+    let target = write_legacy_entry(&mut h, original);
     let reversal = h.reversal_of_entry(target, b"migration-old-reversal");
-    outcome_recovery_tests::write_legacy(&mut h, reversal);
+    write_legacy_entry(&mut h, reversal);
     let (body, request) = opening_request(&h, "legacy-run", b"legacy-open-key");
     let done = write_legacy_open(&mut h, &body, &request);
     let original_row = h.db.vertex(done.control_entry).unwrap().unwrap();

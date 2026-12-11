@@ -420,9 +420,9 @@ fn legacy_registration_retries_survive_outcome_recovery_and_durable_reopen() {
         let mut legs = h.rent_legs(100);
         legs[1].account_ref = h.revenue;
         let source = h.proposal(legs, b"old-registration-source", EntryClass::ORIGINAL);
-        let target = outcome_recovery_tests::write_legacy(&mut h, source);
+        let target = write_legacy_entry(&mut h, source);
         let reversal = h.reversal_of_entry(target, b"old-registration-reversal");
-        outcome_recovery_tests::write_legacy(&mut h, reversal);
+        write_legacy_entry(&mut h, reversal);
         let old = request(&h, kind, b"old-registration");
         let recorded = write_legacy(&mut h, &old, Vec::new(), None);
         let original_row = h.db.vertex(recorded.control_entry).unwrap().unwrap();
@@ -929,9 +929,9 @@ mod dimension_lifecycle {
                 b"legacy-dimension-source",
                 EntryClass::ORIGINAL,
             );
-            let target = outcome_recovery_tests::write_legacy(&mut h, source);
+            let target = write_legacy_entry(&mut h, source);
             let reversal = h.reversal_of_entry(target, b"legacy-dimension-reversal");
-            outcome_recovery_tests::write_legacy(&mut h, reversal);
+            write_legacy_entry(&mut h, reversal);
             let original = request(&h, kind, b"legacy-dimension-change");
             let evid = write_legacy_change(&mut h, &original, Vec::new(), None);
             let original_row = h.db.vertex(evid).unwrap().unwrap();
