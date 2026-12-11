@@ -874,14 +874,14 @@ example = "fa instrument add operating.json --book ./books/myco --json"
 
 [[verb]]
 name = "entity"
-summary = "REA legal entities (plan §4.1, §4.5): record a reporting entity with its jurisdiction, functional unit and life span (lifting a code declared at book creation to its full specification), or list them."
+summary = "REA legal entities and acquisition-date consolidation allocations (plan §4.1, §4.5, §12.3): record a reporting entity with its jurisdiction, functional unit and life span, list entities, or record/list reviewed acquisition-date purchase price allocations."
 writes = true
-subcommands = ["add", "list"]
-flags = ["--key", "--date"]
+subcommands = ["add", "list", "acquisition-allocation", "acquisition-allocations"]
+flags = ["--key", "--date", "--as-known-at"]
 switches = []
-events = ["rea_recorded", "legal_entities"]
+events = ["rea_recorded", "legal_entities", "acquisition_allocation_recorded", "acquisition_allocations"]
 exits = [0, 2, 3, 4, 5, 6, 7]
-usage = ["entity add <entity.json|->   ({\"code\": \"ACME-DE\", \"name\": \"Acme GmbH\", \"jurisdiction\": \"DE\", \"functional_unit\": \"USD\", \"formed\": \"2019-04-01\", \"dissolved\": null, \"external_ids\": [{\"system\": \"lei\", \"id\": \"5299001ABCDEF\"}]}; a code declared with fa book create --entity keeps its declared name)", "entity list", "add is a journaled SchemaChange control under schema_change authority; the default key is entity:<code>. Parties and legal entities are what fa party relate names.", "functional_unit must be the book's base unit: one functional currency per book (plan §0.4); a subsidiary in another currency is its own book, consolidated."]
+usage = ["entity add <entity.json|->   ({\"code\": \"ACME-DE\", \"name\": \"Acme GmbH\", \"jurisdiction\": \"DE\", \"functional_unit\": \"USD\", \"formed\": \"2019-04-01\", \"dissolved\": null, \"external_ids\": [{\"system\": \"lei\", \"id\": \"5299001ABCDEF\"}]}; a code declared with fa book create --entity keeps its declared name)", "entity list", "entity acquisition-allocation <allocation.json|-> [--key K]   ({\"parent\": \"PARENT\", \"subsidiary\": \"SUB\", \"acquisition_date\": \"2026-01-01\", \"ownership_bps\": 10000, \"consideration\": \"16558.00 USD\", \"historical_equity\": \"8088.00 USD\", \"goodwill_account\": \"1800\", \"goodwill\": \"0.00 USD\", \"components\": [{\"entity\": \"SUB\", \"account\": \"1500\", \"side\": \"debit\", \"amount\": \"8000.00 USD\", \"label\": \"PP&E fair-value step-up\"}], \"evidence\": \"D:<64-hex>\"}; records an immutable, evidence-bound reviewed acquisition-date purchase price allocation (SchemaChange kind 28) reconciling consideration, historical contributed capital, identifiable fair-value components, and goodwill for consolidation under schema_change authority; default key is acq-alloc:<parent>:<subsidiary>:<date>:<unit>)", "entity acquisition-allocations [--as-known-at HEAD|<seq>]   (list admitted acquisition-date consolidation allocations at known_at under whole-book read authority)", "add and acquisition-allocation are journaled SchemaChange controls under schema_change authority; the default key of add is entity:<code>. Parties and legal entities are what fa party relate names.", "functional_unit must be the book's base unit: one functional currency per book (plan §0.4); a subsidiary in another currency is its own book, consolidated."]
 example = "fa entity add acme-de.json --book ./books/myco --json"
 
 [[verb]]
@@ -2563,6 +2563,18 @@ book = true
 doc = "The book's legal entities at known_at, in code order: each with its jurisdiction, functional unit, life span and the number of external ids it was created with."
 fields = ["known_at:seq", "entities:[legal_entity_summary]"]
 
+[[event]]
+name = "acquisition_allocation_recorded"
+book = true
+doc = "An immutable reviewed acquisition-date consolidation allocation recorded as a SchemaChange control (kind = 28, plan §12.3): names the acquiring parent, acquired subsidiary, acquisition date, exact reporting unit, controlling basis points, consideration, historical contributed capital, optional goodwill account and amount, identifiable component count, bound evidence OID, control entry id, recorded sequence, and idempotent replay flag."
+fields = ["parent:string", "subsidiary:string", "acquisition_date:date", "unit:string", "ownership_bps:int", "consideration:string", "historical_equity:string", "goodwill_account:string?", "goodwill:string", "components:int", "evidence:string", "control_entry:hex", "recorded_at:seq", "already_recorded:bool"]
+
+[[event]]
+name = "acquisition_allocations"
+book = true
+doc = "Admitted acquisition-date consolidation allocations at known_at, in recorded order."
+fields = ["known_at:seq", "allocations:[acquisition_allocation_summary]"]
+
 
 [[event]]
 name = "effective_ownership"
@@ -3447,6 +3459,11 @@ fields = ["code:string", "kind:string", "vid:hex", "dimension_id:int", "dimensio
 name = "legal_entity_summary"
 doc = "One legal entity: its code, name, jurisdiction, functional unit, formed and dissolved dates, the count of external ids it was created with, its vertex id and recorded sequence."
 fields = ["code:string", "name:string", "jurisdiction:string", "functional_unit:string?", "formed:date?", "dissolved:date?", "external_ids:int", "vid:hex", "created_at:seq"]
+
+[[shape]]
+name = "acquisition_allocation_summary"
+doc = "One admitted acquisition-date consolidation allocation control: parent and subsidiary entity codes, acquisition date, reporting unit, ownership basis points, exact consideration, historical contributed capital, optional goodwill account and amount, identifiable component count, bound evidence OID, control entry id, and recorded sequence."
+fields = ["parent:string", "subsidiary:string", "acquisition_date:date", "unit:string", "ownership_bps:int", "consideration:string", "historical_equity:string", "goodwill_account:string?", "goodwill:string", "components:int", "evidence:string", "control_entry:hex", "recorded_at:seq"]
 
 
 [[shape]]
@@ -5563,16 +5580,16 @@ mistakes = ["A JSON number in amount or proportion: write \"60.00 USD\" or \"0.3
 cluster = "fa.rea"
 name = "entity"
 verb = "entity"
-subcommands = ["add", "list"]
+subcommands = ["add", "list", "acquisition-allocation", "acquisition-allocations"]
 selector = "action"
 positionals = ["file?"]
-flags = ["--key"]
+flags = ["--key", "--as-known-at"]
 stdin_property = "entity"
 stdin_kind = "object"
 stdin_via = "file"
 required = []
-dont = ["Don't rename a legal entity declared at book creation: lifting it keeps its declared name.", "Don't state a dissolution on or before formation: dissolved is strictly after formed."]
-mistakes = ["Passing a host path as file: supply the entity object inline as entity.", "Using a jurisdiction name instead of a code such as US-DE or GB."]
+dont = ["Don't rename a legal entity declared at book creation: lifting it keeps its declared name.", "Don't state a dissolution on or before formation: dissolved is strictly after formed.", "Don't record an acquisition allocation without reviewed evidence: self-sourced uploads require independent review before admission, and components net debit + goodwill must equal consideration minus controlling share of historical equity exactly."]
+mistakes = ["Passing a host path as file: supply the entity or acquisition-allocation object inline as entity.", "Using a jurisdiction name instead of a code such as US-DE or GB.", "Supplying JSON numbers for money fields in acquisition-allocation: write exact strings with units such as \"16558.00 USD\"."]
 
 
 [[mcp.tool]]
@@ -7533,6 +7550,11 @@ subcommands = ["add"]
 ops = ["schema_change"]
 
 [[bound]]
+verbs = ["entity"]
+subcommands = ["acquisition-allocation"]
+ops = ["schema_change"]
+
+[[bound]]
 verbs = ["instrument"]
 subcommands = ["profile"]
 ops = ["schema_change"]
@@ -7540,6 +7562,11 @@ ops = ["schema_change"]
 [[bound]]
 verbs = ["party", "instrument", "entity"]
 subcommands = ["list"]
+ops = ["read"]
+
+[[bound]]
+verbs = ["entity"]
+subcommands = ["acquisition-allocations"]
 ops = ["read"]
 
 [[bound]]
