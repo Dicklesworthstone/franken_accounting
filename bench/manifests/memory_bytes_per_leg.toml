@@ -11,6 +11,8 @@ toolchain = "nightly-2026-08-31"
 substrate_rev = "1f854205dae212914a8a41ef53053b8b4d8e201a"
 fixture_seed = 42
 incumbent_sha = "6deef75"
+incumbent_status = "pending_bootstrap"
+incumbent_owner = "fa-0hs4.17"
 incumbent_in_same_invocation = true
 variance_budget_pct = 10
 

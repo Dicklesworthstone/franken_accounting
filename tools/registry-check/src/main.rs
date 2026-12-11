@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode as ProcessExitCode;
+use std::process::{Command, ExitCode as ProcessExitCode};
 
 use fa_registry::account_roles::AccountRoles;
 use fa_registry::document_stores::DocumentStores;
@@ -146,6 +146,15 @@ const EXPECTED_REGISTRIES: &[&str] = &[
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactFreshnessRow {
+    pub artifact_id: String,
+    pub artifact_commit: String,
+    pub head_commit: String,
+    pub commits_behind: Option<u64>,
+    pub freshness_status: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckSummary {
     pub files_checked: usize,
     pub invariants_live: usize,
@@ -161,6 +170,7 @@ pub struct CheckSummary {
     pub bench_manifests_checked: usize,
     pub markers_checked: usize,
     pub evidence_logs: Vec<ArtifactVerificationLog>,
+    pub artifact_freshness: Vec<ArtifactFreshnessRow>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -626,6 +636,7 @@ pub fn check_verbs(text: &str, exits: &ExitCodes) -> Result<(usize, usize, usize
 ///   `open_beads` is available (`.beads/issues.jsonl`), that bead MUST be live (non-closed);
 /// - no `(verb, subcommand)` appears in both `[[mcp.tool]]` and `[[mcp.excluded]]`,
 ///   and no `(verb, subcommand)` is excluded twice.
+///
 /// Returns `(permanent_host_only_count, pending_confirm_plan_count)`.
 pub fn check_mcp_exclusions(
     text: &str,
@@ -757,9 +768,61 @@ pub fn check_mcp_exclusions(
     Ok((permanent_count, pending_count))
 }
 
+fn git_rev_parse_commit(git_root: &Path, rev: &str) -> Result<Option<String>, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(git_root)
+        .arg("rev-parse")
+        .arg("--verify")
+        .arg("--quiet")
+        .arg(format!("{rev}^{{commit}}"))
+        .output()
+        .map_err(|e| format!("git rev-parse in {}: {e}", git_root.display()))?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok(if sha.is_empty() { None } else { Some(sha) })
+}
+
+fn git_commits_behind(
+    git_root: &Path,
+    from_commit: &str,
+    head_commit: &str,
+) -> Result<u64, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(git_root)
+        .arg("rev-list")
+        .arg("--count")
+        .arg(format!("{from_commit}..{head_commit}"))
+        .output()
+        .map_err(|e| format!("git rev-list in {}: {e}", git_root.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git rev-list --count {from_commit}..{head_commit} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u64>()
+        .map_err(|e| format!("parse git rev-list count: {e}"))
+}
+
 /// Verify every `bench/manifests/*.toml` pins `substrate_rev` to the exact
-/// `frankengraphdb` revision in `franken-stack.lock` (bead `fa-r8zg.14`).
+/// `frankengraphdb` revision in `franken-stack.lock`, and validates
+/// `incumbent_sha` against live git history unless explicitly marked
+/// `incumbent_status = "pending_bootstrap"` with an open owner bead (`fa-r8zg.14`).
 pub fn check_bench_manifest_pins(root: &Path) -> Result<usize, String> {
+    let open_beads = load_open_beads(root);
+    check_bench_manifest_pins_with_beads(root, open_beads.as_ref())
+}
+
+pub fn check_bench_manifest_pins_with_beads(
+    root: &Path,
+    open_beads: Option<&BTreeSet<String>>,
+) -> Result<usize, String> {
     let lock_path = root.join("franken-stack.lock");
     let manifests_dir = root.join("bench").join("manifests");
     if !lock_path.is_file() || !manifests_dir.is_dir() {
@@ -786,6 +849,7 @@ pub fn check_bench_manifest_pins(root: &Path) -> Result<usize, String> {
                 .to_string()
         })?;
 
+    let has_git = root.join(".git").exists();
     let mut manifest_paths: Vec<PathBuf> = Vec::new();
     for entry in
         fs::read_dir(&manifests_dir).map_err(|e| format!("{}: {e}", manifests_dir.display()))?
@@ -811,8 +875,141 @@ pub fn check_bench_manifest_pins(root: &Path) -> Result<usize, String> {
                 "{rel}: stale substrate_rev `{rev}`; franken-stack.lock pins frankengraphdb at `{expected_rev}`"
             ));
         }
+        let incumbent_sha = req_str(&rel, &doc.root, "incumbent_sha")?;
+        let incumbent_status = doc
+            .root
+            .get("incumbent_status")
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| format!("{rel}: `incumbent_status` must be a string"))
+            })
+            .transpose()?;
+        match incumbent_status {
+            Some("pending_bootstrap") => {
+                let owner = req_str(&rel, &doc.root, "incumbent_owner")?;
+                if let Some(open) = open_beads
+                    && !open.contains(owner)
+                {
+                    return Err(format!(
+                        "{rel}: incumbent_status = \"pending_bootstrap\" names closed/unknown owner bead `{owner}`"
+                    ));
+                }
+                if doc.tables.contains_key("baseline") {
+                    return Err(format!(
+                        "{rel}: manifest with incumbent_status = \"pending_bootstrap\" cannot publish a [baseline] table"
+                    ));
+                }
+            }
+            None | Some("pinned") => {
+                if !has_git {
+                    return Err(format!(
+                        "{rel}: incumbent_sha `{incumbent_sha}` cannot be verified without a git repository or explicit incumbent_status = \"pending_bootstrap\""
+                    ));
+                }
+                if git_rev_parse_commit(root, incumbent_sha)?.is_none() {
+                    return Err(format!(
+                        "{rel}: nonexistent incumbent_sha `{incumbent_sha}` does not resolve in git history (pin a real commit or declare incumbent_status = \"pending_bootstrap\" with incumbent_owner)"
+                    ));
+                }
+            }
+            Some(other) => {
+                return Err(format!(
+                    "{rel}: invalid incumbent_status `{other}` (expected \"pinned\" or \"pending_bootstrap\")"
+                ));
+            }
+        }
     }
     Ok(manifest_paths.len())
+}
+
+/// Compute exact commit distance from each registered `evidence_artifacts.toml`
+/// row's `git_commit` to `HEAD` (`fa-r8zg.14`). When `max_commits_behind` is
+/// `Some(limit)`, fails if any artifact is missing from git history or exceeds
+/// `limit` commits behind `HEAD`.
+pub fn check_evidence_artifact_freshness(
+    root: &Path,
+    artifacts: &EvidenceArtifacts,
+    max_commits_behind: Option<u64>,
+) -> Result<Vec<ArtifactFreshnessRow>, String> {
+    if !root.join(".git").exists() {
+        if max_commits_behind.is_some() {
+            return Err(format!(
+                "evidence_artifacts.toml freshness check requires a git repository at {}",
+                root.display()
+            ));
+        }
+        return Ok(artifacts
+            .artifacts
+            .iter()
+            .map(|a| ArtifactFreshnessRow {
+                artifact_id: a.id.clone(),
+                artifact_commit: a.git_commit.clone(),
+                head_commit: String::new(),
+                commits_behind: None,
+                freshness_status: "no_git".to_string(),
+            })
+            .collect());
+    }
+    let head = git_rev_parse_commit(root, "HEAD")?
+        .ok_or_else(|| format!("unable to resolve HEAD commit in {}", root.display()))?;
+    let mut rows = Vec::with_capacity(artifacts.artifacts.len());
+    let mut violations = Vec::new();
+    for art in &artifacts.artifacts {
+        match git_rev_parse_commit(root, &art.git_commit)? {
+            None => {
+                rows.push(ArtifactFreshnessRow {
+                    artifact_id: art.id.clone(),
+                    artifact_commit: art.git_commit.clone(),
+                    head_commit: head.clone(),
+                    commits_behind: None,
+                    freshness_status: "missing_commit".to_string(),
+                });
+                if max_commits_behind.is_some() {
+                    violations.push(format!(
+                        "{}: git_commit `{}` does not resolve in git history (HEAD={head})",
+                        art.id, art.git_commit
+                    ));
+                }
+            }
+            Some(resolved) => {
+                let behind = git_commits_behind(root, &resolved, &head)?;
+                let status = match max_commits_behind {
+                    Some(limit) => {
+                        if behind > limit {
+                            violations.push(format!(
+                                "{}: stale by {behind} commits (max allowed {limit}; artifact_commit={}, HEAD={head})",
+                                art.id, art.git_commit
+                            ));
+                            "stale"
+                        } else {
+                            "fresh"
+                        }
+                    }
+                    None => {
+                        if behind == 0 {
+                            "fresh"
+                        } else {
+                            "stale"
+                        }
+                    }
+                };
+                rows.push(ArtifactFreshnessRow {
+                    artifact_id: art.id.clone(),
+                    artifact_commit: art.git_commit.clone(),
+                    head_commit: head.clone(),
+                    commits_behind: Some(behind),
+                    freshness_status: status.to_string(),
+                });
+            }
+        }
+    }
+    if !violations.is_empty() {
+        return Err(format!(
+            "evidence_artifacts.toml release freshness failed:\n  {}",
+            violations.join("\n  ")
+        ));
+    }
+    Ok(rows)
 }
 
 /// Parse `[package] autotests = false` and `[[test]] path = "..."` (or default
@@ -1272,7 +1469,8 @@ pub fn check_workspace_registries(root: &Path) -> Result<CheckSummary, String> {
     let (mcp_excluded_permanent_host_only, mcp_excluded_pending_confirm_plan) =
         check_mcp_exclusions(&verbs_text, open_beads.as_ref())?;
     check_shipped_capabilities_verb_parity(&verbs_text, &invariants)?;
-    let bench_manifests_checked = check_bench_manifest_pins(root)?;
+    let bench_manifests_checked = check_bench_manifest_pins_with_beads(root, open_beads.as_ref())?;
+    let artifact_freshness = check_evidence_artifact_freshness(root, &evidence_artifacts, None)?;
     if root.join("crates").is_dir() {
         check_no_orphaned_integration_tests(root)?;
     }
@@ -1421,6 +1619,7 @@ pub fn check_workspace_registries(root: &Path) -> Result<CheckSummary, String> {
         bench_manifests_checked,
         markers_checked,
         evidence_logs,
+        artifact_freshness,
     })
 }
 
@@ -2279,6 +2478,7 @@ fn run() -> Result<(), String> {
     let mut root = default_workspace_root();
     let mut json = false;
     let mut g0 = false;
+    let mut release_freshness_max: Option<u64> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--root" => {
@@ -2287,10 +2487,24 @@ fn run() -> Result<(), String> {
                 })?;
                 root = PathBuf::from(val);
             }
+            "--release-freshness" => {
+                let val = args.next().ok_or_else(|| {
+                    "registry-check: --release-freshness requires a max commits-behind integer"
+                        .to_string()
+                })?;
+                let parsed = val.parse::<u64>().map_err(|_| {
+                    format!(
+                        "registry-check: --release-freshness `{val}` is not a nonnegative integer"
+                    )
+                })?;
+                release_freshness_max = Some(parsed);
+            }
             "--json" => json = true,
             "--g0" => g0 = true,
             "-h" | "--help" => {
-                println!("Usage: registry-check [--root <workspace-root>] [--g0] [--json]");
+                println!(
+                    "Usage: registry-check [--root <workspace-root>] [--g0] [--release-freshness <max-commits>] [--json]"
+                );
                 return Ok(());
             }
             other => {
@@ -2299,6 +2513,51 @@ fn run() -> Result<(), String> {
         }
     }
     let summary = check_workspace_registries(&root)?;
+    if let Some(max_behind) = release_freshness_max {
+        let artifacts_text = fs::read_to_string(root.join("registries/evidence_artifacts.toml"))
+            .map_err(|e| format!("registries/evidence_artifacts.toml: {e}"))?;
+        let artifacts = EvidenceArtifacts::from_text(&artifacts_text).map_err(|e| e.to_string())?;
+        let rows = check_evidence_artifact_freshness(&root, &artifacts, Some(max_behind))?;
+        if json {
+            let mut rows_json = String::new();
+            for (idx, row) in rows.iter().enumerate() {
+                if idx > 0 {
+                    rows_json.push(',');
+                }
+                let behind_val = row
+                    .commits_behind
+                    .map_or_else(|| "null".to_string(), |n| n.to_string());
+                rows_json.push_str(&format!(
+                    "{{\"artifact_id\":\"{}\",\"artifact_commit\":\"{}\",\"head_commit\":\"{}\",\"commits_behind\":{},\"freshness_status\":\"{}\"}}",
+                    escape_json_str(&row.artifact_id),
+                    escape_json_str(&row.artifact_commit),
+                    escape_json_str(&row.head_commit),
+                    behind_val,
+                    escape_json_str(&row.freshness_status),
+                ));
+            }
+            println!(
+                "{{\"event\":\"evidence_artifact_freshness\",\"status\":\"ok\",\"max_commits_behind\":{},\"artifacts\":[{}]}}",
+                max_behind, rows_json
+            );
+        } else {
+            println!(
+                "registry-check --release-freshness {max_behind}: ok ({} artifacts within threshold)",
+                rows.len()
+            );
+            for row in &rows {
+                println!(
+                    "  {} status={} commits_behind={:?} commit={} head={}",
+                    row.artifact_id,
+                    row.freshness_status,
+                    row.commits_behind,
+                    row.artifact_commit,
+                    row.head_commit
+                );
+            }
+        }
+        return Ok(());
+    }
     if g0 {
         let report = check_g0_report(&root)?;
         if json {
@@ -2341,8 +2600,13 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     if json {
+        let stale_count = summary
+            .artifact_freshness
+            .iter()
+            .filter(|r| r.freshness_status != "fresh")
+            .count();
         println!(
-            "{{\"event\":\"registry_check\",\"status\":\"ok\",\"files_checked\":{},\"invariants_live\":{},\"invariants_total\":{},\"refusals_checked\":{},\"verbs_checked\":{},\"mcp_tools_checked\":{},\"mcp_excluded_permanent_host_only\":{},\"mcp_excluded_pending_confirm_plan\":{},\"bench_manifests_checked\":{},\"markers_checked\":{},\"evidence_artifacts_verified\":{}}}",
+            "{{\"event\":\"registry_check\",\"status\":\"ok\",\"files_checked\":{},\"invariants_live\":{},\"invariants_total\":{},\"refusals_checked\":{},\"verbs_checked\":{},\"mcp_tools_checked\":{},\"mcp_excluded_permanent_host_only\":{},\"mcp_excluded_pending_confirm_plan\":{},\"bench_manifests_checked\":{},\"markers_checked\":{},\"evidence_artifacts_verified\":{},\"evidence_artifacts_stale\":{}}}",
             summary.files_checked,
             summary.invariants_live,
             summary.invariants_total,
@@ -2353,7 +2617,8 @@ fn run() -> Result<(), String> {
             summary.mcp_excluded_pending_confirm_plan,
             summary.bench_manifests_checked,
             summary.markers_checked,
-            summary.evidence_logs.len()
+            summary.evidence_logs.len(),
+            stale_count
         );
     } else {
         for log in &summary.evidence_logs {
@@ -3433,35 +3698,222 @@ per_procedure_confusion = ["jet.round_amounts:90:0:0:1200"]
     }
 
     #[test]
-    fn bench_manifest_substrate_rev_matches_stack_lock() {
+    fn bench_manifest_substrate_and_incumbent_pin_controls() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
         let root = default_workspace_root();
         let checked = check_bench_manifest_pins(&root)
-            .expect("all live bench/manifests/*.toml must match franken-stack.lock");
+            .expect("all live bench/manifests/*.toml must pass substrate & incumbent pin checks");
         assert!(
             checked >= 19,
             "expected >= 19 bench manifests, saw {checked}"
         );
 
-        // Planted negative control: stale substrate_rev `b323bd17...` must fail.
-        let tmp =
-            std::env::temp_dir().join(format!("fa-regcheck-manifest-neg-{}", std::process::id()));
-        let _ = fs::create_dir_all(tmp.join("bench/manifests"));
+        let open_beads: BTreeSet<String> = ["fa-0hs4.17".to_string()].into_iter().collect();
+
+        // Helper to build a uniquely named temp workspace for manifest controls.
+        let make_fixture = |tag: &str, manifest_body: &str| -> PathBuf {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = std::env::temp_dir().join(format!(
+                "fa-regcheck-manifest-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&tmp);
+            fs::create_dir_all(tmp.join("bench/manifests")).expect("mkdir");
+            fs::write(
+                tmp.join("franken-stack.lock"),
+                "[[foundation]]\nname = \"frankengraphdb\"\nrev = \"1f854205dae212914a8a41ef53053b8b4d8e201a\"\n",
+            )
+            .expect("write lock");
+            fs::write(tmp.join("bench/manifests/sample.toml"), manifest_body)
+                .expect("write manifest");
+            tmp
+        };
+
+        // Positive control 1: pending_bootstrap with open owner bead and no [baseline] passes.
+        let pos_bootstrap = make_fixture(
+            "pos-bootstrap",
+            "schema_version = 1\nsubstrate_rev = \"1f854205dae212914a8a41ef53053b8b4d8e201a\"\nincumbent_sha = \"6deef75\"\nincumbent_status = \"pending_bootstrap\"\nincumbent_owner = \"fa-0hs4.17\"\n",
+        );
+        assert_eq!(
+            check_bench_manifest_pins_with_beads(&pos_bootstrap, Some(&open_beads))
+                .expect("pending_bootstrap with open owner must pass"),
+            1
+        );
+
+        // Positive control 2: real pinned git commit in an initialized git repo passes.
+        let pos_pinned = make_fixture(
+            "pos-pinned",
+            "schema_version = 1\nsubstrate_rev = \"1f854205dae212914a8a41ef53053b8b4d8e201a\"\nincumbent_sha = \"placeholder\"\n",
+        );
+        let init = Command::new("git")
+            .args(["-C", pos_pinned.to_str().unwrap(), "init", "-q"])
+            .status()
+            .expect("git init");
+        assert!(init.success());
+        for args in [
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&pos_pinned)
+                .args(args)
+                .status()
+                .expect("git setup");
+            assert!(st.success());
+        }
+        let fixture_head = git_rev_parse_commit(&pos_pinned, "HEAD")
+            .expect("fixture head")
+            .expect("fixture commit");
         fs::write(
-            tmp.join("franken-stack.lock"),
-            "[[foundation]]\nname = \"frankengraphdb\"\nrev = \"1f854205dae212914a8a41ef53053b8b4d8e201a\"\n",
+            pos_pinned.join("bench/manifests/sample.toml"),
+            format!(
+                "schema_version = 1\nsubstrate_rev = \"1f854205dae212914a8a41ef53053b8b4d8e201a\"\nincumbent_sha = \"{fixture_head}\"\n"
+            ),
         )
-        .expect("write lock");
-        fs::write(
-            tmp.join("bench/manifests/planted_stale.toml"),
-            "schema_version = 1\nsubstrate_rev = \"b323bd17ceaf81e97ce89e43d8d9f6d5151695cf\"\n",
-        )
-        .expect("write manifest");
-        let err = check_bench_manifest_pins(&tmp)
-            .expect_err("stale bench manifest substrate_rev must fail");
+        .expect("update pinned manifest");
+        assert_eq!(
+            check_bench_manifest_pins_with_beads(&pos_pinned, Some(&open_beads))
+                .expect("valid pinned incumbent_sha must pass"),
+            1
+        );
+
+        // Planted negative control 1: stale substrate_rev `b323bd17...` must fail naming both SHAs.
+        let neg_stale = make_fixture(
+            "neg-stale",
+            "schema_version = 1\nsubstrate_rev = \"b323bd17ceaf81e97ce89e43d8d9f6d5151695cf\"\nincumbent_sha = \"6deef75\"\nincumbent_status = \"pending_bootstrap\"\nincumbent_owner = \"fa-0hs4.17\"\n",
+        );
+        let err = check_bench_manifest_pins_with_beads(&neg_stale, Some(&open_beads))
+            .expect_err("stale substrate_rev must fail");
         assert!(
-            err.contains("planted_stale.toml") && err.contains("b323bd17"),
+            err.contains("sample.toml") && err.contains("b323bd17") && err.contains("1f854205"),
             "{err}"
         );
+
+        // Planted negative control 2: dead incumbent_sha `6deef75` without pending_bootstrap must fail.
+        fs::write(
+            pos_pinned.join("bench/manifests/sample.toml"),
+            "schema_version = 1\nsubstrate_rev = \"1f854205dae212914a8a41ef53053b8b4d8e201a\"\nincumbent_sha = \"6deef75\"\n",
+        )
+        .expect("write dead incumbent");
+        let err = check_bench_manifest_pins_with_beads(&pos_pinned, Some(&open_beads))
+            .expect_err("nonexistent incumbent_sha without pending_bootstrap must fail");
+        assert!(
+            err.contains("6deef75") && err.contains("nonexistent incumbent_sha"),
+            "{err}"
+        );
+
+        // Planted negative control 3: pending_bootstrap with closed owner bead or [baseline] must fail.
+        let neg_owner = make_fixture(
+            "neg-owner",
+            "schema_version = 1\nsubstrate_rev = \"1f854205dae212914a8a41ef53053b8b4d8e201a\"\nincumbent_sha = \"6deef75\"\nincumbent_status = \"pending_bootstrap\"\nincumbent_owner = \"fa-closed-999\"\n",
+        );
+        let err = check_bench_manifest_pins_with_beads(&neg_owner, Some(&open_beads))
+            .expect_err("closed pending_bootstrap owner must fail");
+        assert!(err.contains("fa-closed-999"), "{err}");
+
+        let neg_baseline = make_fixture(
+            "neg-baseline",
+            "schema_version = 1\nsubstrate_rev = \"1f854205dae212914a8a41ef53053b8b4d8e201a\"\nincumbent_sha = \"6deef75\"\nincumbent_status = \"pending_bootstrap\"\nincumbent_owner = \"fa-0hs4.17\"\n\n[baseline]\nsamples = 5\n",
+        );
+        let err = check_bench_manifest_pins_with_beads(&neg_baseline, Some(&open_beads))
+            .expect_err("pending_bootstrap with [baseline] must fail");
+        assert!(err.contains("[baseline]"), "{err}");
+    }
+
+    #[test]
+    fn evidence_artifact_freshness_controls() {
+        let root = default_workspace_root();
+        let artifacts_text = fs::read_to_string(root.join("registries/evidence_artifacts.toml"))
+            .expect("evidence_artifacts.toml");
+        let artifacts = EvidenceArtifacts::from_text(&artifacts_text).expect("parse artifacts");
+
+        // Self-contained git fixture with two commits (commit_old -> commit_head, lag = 2)
+        // so positive & negative freshness controls run identically on git and tarball workers.
+        let tmp =
+            std::env::temp_dir().join(format!("fa-regcheck-freshness-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir");
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["commit", "--allow-empty", "-q", "-m", "c0"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&tmp)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let c0 = git_rev_parse_commit(&tmp, "HEAD").unwrap().unwrap();
+        for msg in ["c1", "c2", "c3"] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&tmp)
+                    .args(["commit", "--allow-empty", "-q", "-m", msg])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let c_head = git_rev_parse_commit(&tmp, "HEAD").unwrap().unwrap();
+
+        let mut fresh_artifacts = artifacts.clone();
+        for art in &mut fresh_artifacts.artifacts {
+            art.git_commit = c_head.clone();
+        }
+        let fresh_rows = check_evidence_artifact_freshness(&tmp, &fresh_artifacts, Some(0))
+            .expect("artifacts pinned at HEAD must pass max_commits_behind=0");
+        assert_eq!(fresh_rows.len(), artifacts.artifacts.len());
+        assert!(
+            fresh_rows
+                .iter()
+                .all(|r| r.commits_behind == Some(0) && r.freshness_status == "fresh")
+        );
+
+        let mut stale_artifacts = artifacts.clone();
+        stale_artifacts.artifacts[0].git_commit = c0;
+        let stale_id = stale_artifacts.artifacts[0].id.clone();
+        let err = check_evidence_artifact_freshness(&tmp, &stale_artifacts, Some(1))
+            .expect_err("artifact 3 commits behind with max=1 must fail");
+        assert!(
+            err.contains(&stale_id) && err.contains("stale by 3 commits"),
+            "{err}"
+        );
+
+        // If running inside a full git checkout, also assert live advisory report & >100-commit gate.
+        if root.join(".git").exists() {
+            let advisory = check_evidence_artifact_freshness(&root, &artifacts, None)
+                .expect("advisory freshness report must succeed");
+            assert_eq!(advisory.len(), artifacts.artifacts.len());
+            assert!(
+                advisory
+                    .iter()
+                    .all(|row| !row.head_commit.is_empty() && row.commits_behind.is_some()),
+                "every registered artifact commit must resolve in live git history: {advisory:?}"
+            );
+            let live_err = check_evidence_artifact_freshness(&root, &artifacts, Some(100))
+                .expect_err("live historical artifacts >100 commits behind HEAD must fail release freshness");
+            assert!(
+                live_err.contains("FA-ART-CAL-01") && live_err.contains("stale by"),
+                "{live_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn bench_manifest_substrate_rev_matches_stack_lock() {
+        bench_manifest_substrate_and_incumbent_pin_controls();
     }
 
     #[test]
