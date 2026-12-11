@@ -1,11 +1,12 @@
 # Kernel-law mutation campaign record (fa-0hs4.15): every registries/mutants.toml row
-# applied by scripts/mutants_execute.sh in a standalone clone, each killed_by test run
-# alone through rch. A kill proves the named tests notice this one mutation at this
-# revision; it does not prove they cover the law. Results file: kernel_laws.results.
-commit = "b953dae5f3c52cf0090a40939000b5f6b2597a7b"
-tree = "ee6a39a13ed3ae024723be70c45562626cadaaaf"
+# applied sequentially via scripts/mutants_ledger.py, each killed_by test verified
+# green unmutated and run alone mutated through rch. A kill proves the named tests
+# notice this one mutation at this revision; it does not prove they cover the law.
+# Results file: kernel_laws.results.
+commit = "23d6f0312879bd73974e06311492c22ff01bdac3"
+tree = "450c86a009675e6cc3053f145872d2189fb10c70"
 toolchain = "rustc 1.100.0-nightly (908501772 2026-08-30)"
-worker = "vmi1227854"
+worker = "hz3"
 mutants = 38
 killed = 38
 
@@ -14,385 +15,473 @@ id = "MUT-001"
 verdict = "KILLED"
 law = "FA-INV-06.core"
 file = "crates/fa-money/src/amount.rs"
+row_digest = "78d2e9ec749091186d83cf5b88ba2a454624038d57a4dbaad21af73ce12619b5"
 [[mutant.kill]]
 test = "fa-money::lib::amount::tests::checked_arithmetic_refuses_overflow_and_unit_mixing"
 excerpt = "test amount::tests::checked_arithmetic_refuses_overflow_and_unit_mixing ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 13126ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 4596ms"
+log_digest = "636566fdd17d3199dad36526d83f6c568abfe29aea38029ddaf43b3406761775"
 
 [[mutant]]
 id = "MUT-002"
 verdict = "KILLED"
 law = "FA-INV-01.per-unit"
 file = "crates/fa-money/src/amount.rs"
+row_digest = "811be9aa538f47dfca81de5c123e02ad41c8f49c7f3cf6614658966982520b71"
 [[mutant.kill]]
 test = "fa-money::lib::amount::tests::negative_legs_are_refused_with_the_other_side"
 excerpt = "test amount::tests::negative_legs_are_refused_with_the_other_side ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 7324ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 4338ms"
+log_digest = "5ec78d3e49edfa4ffafb68c06ae1e046aa13b69558f0a6e784c32aee4b1d0dd1"
 
 [[mutant]]
 id = "MUT-003"
 verdict = "KILLED"
 law = "FA-INV-06.core"
 file = "crates/fa-money/src/amount.rs"
+row_digest = "a69c3c66d22dfdca044df089355048301b22c224a700e138d07a40b89efb2add"
 [[mutant.kill]]
 test = "fa-money::lib::amount::tests::mul_rate_and_convert_are_exact_then_rounded"
 excerpt = "test amount::tests::mul_rate_and_convert_are_exact_then_rounded ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 7145ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 4806ms"
+log_digest = "52864b1d496fdff6dd64e2c27bf24d536bbe5f7dfe5d7a43202d13c523a7aacf"
 
 [[mutant]]
 id = "MUT-004"
 verdict = "KILLED"
 law = "FA-INV-06.core"
-file = "crates/fa-money/src/rounding.rs"
+file = "crates/fa-money-core/src/rounding.rs"
+row_digest = "82da11f8dd861508dd9c21ce167a953723dea0b4c4796b80e78851077d1acbcb"
 [[mutant.kill]]
 test = "fa-money::lib::rounding::tests::tie_behaviour_matches_the_registered_meanings"
 excerpt = "test rounding::tests::tie_behaviour_matches_the_registered_meanings ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 7300ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 4943ms"
+log_digest = "fe70c995e6a8de0d9ceb8124a016570e6190313661e5c3895d41aa804f45ac17"
 
 [[mutant]]
 id = "MUT-005"
 verdict = "KILLED"
 law = "FA-INV-06.core"
-file = "crates/fa-money/src/rounding.rs"
+file = "crates/fa-money-core/src/rounding.rs"
+row_digest = "8e56aaaeb627d5d38e8a80c58cc05758f7682dc6ffe48331ab14587fc410460d"
 [[mutant.kill]]
 test = "fa-money::lib::rounding::tests::tie_behaviour_matches_the_registered_meanings"
 excerpt = "test rounding::tests::tie_behaviour_matches_the_registered_meanings ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 7236ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 5392ms"
+log_digest = "fe70c995e6a8de0d9ceb8124a016570e6190313661e5c3895d41aa804f45ac17"
 
 [[mutant]]
 id = "MUT-006"
 verdict = "KILLED"
 law = "FA-INV-06.core"
-file = "crates/fa-money/src/rounding.rs"
+file = "crates/fa-money-core/src/rounding.rs"
+row_digest = "eec343c4332536f8ba7721e6f8b450971d0ba18231e1eafe3e8f06b2c8ae9400"
 [[mutant.kill]]
 test = "fa-money::lib::rounding::tests::exact_values_never_move_and_ids_round_trip"
 excerpt = "test rounding::tests::exact_values_never_move_and_ids_round_trip ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 13152ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 4574ms"
+log_digest = "e943e2c634ac25147a280864ab0cf6d28b798415a05a0525e16c42398c24aa4f"
 
 [[mutant]]
 id = "MUT-007"
 verdict = "KILLED"
 law = "FA-INV-06.core"
-file = "crates/fa-money/src/rounding.rs"
+file = "crates/fa-money-core/src/rounding.rs"
+row_digest = "86af51f1583f27bfe8e5cede0016fae8e81d73b49be2afe69c46d10d9ad2bb28"
 [[mutant.kill]]
 test = "fa-money::lib::rounding::tests::tie_behaviour_matches_the_registered_meanings"
 excerpt = "test rounding::tests::tie_behaviour_matches_the_registered_meanings ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 16279ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 4600ms"
+log_digest = "fe70c995e6a8de0d9ceb8124a016570e6190313661e5c3895d41aa804f45ac17"
 
 [[mutant]]
 id = "MUT-008"
 verdict = "KILLED"
 law = "FA-INV-06.core"
-file = "crates/fa-money/src/allocation.rs"
+file = "crates/fa-money-core/src/allocation.rs"
+row_digest = "a85d6004e731b61cef15eb4c299b325e80908ee38251260e92a2b3fcbe8f229f"
 [[mutant.kill]]
 test = "fa-money::lib::allocation::tests::deterministic_ties_go_to_the_lowest_index"
 excerpt = "test allocation::tests::deterministic_ties_go_to_the_lowest_index ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 11346ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 4576ms"
+log_digest = "5b6302d5d0d1c810da853d87dfab438f27887d41b7464f381a9350e81ce5f976"
 
 [[mutant]]
 id = "MUT-009"
 verdict = "KILLED"
 law = "FA-INV-06.core"
-file = "crates/fa-money/src/allocation.rs"
+file = "crates/fa-money-core/src/allocation.rs"
+row_digest = "94f1cdc6f84d16623bd01333e6b9bba838506cefc719980dca04cbd45cce0aa4"
 [[mutant.kill]]
 test = "fa-money::lib::allocation::tests::conserves_total_on_a_grid"
 excerpt = "test allocation::tests::conserves_total_on_a_grid ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 7121ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 4582ms"
+log_digest = "ca923c9676a68bb1fb14303da12c93ad371f57974ef33fdf492683dabee35ea3"
 
 [[mutant]]
 id = "MUT-010"
 verdict = "KILLED"
 law = "FA-INV-01.base-residual"
 file = "crates/fa-money/src/valuation.rs"
+row_digest = "ede24af563e1b8a1cdf214a0fdfc74a7509d13851eb31b1c5b121f4633786ae0"
 [[mutant.kill]]
 test = "fa-money::lib::valuation::tests::mixed_base_rounding_residual_preserves_at_par_valuations"
 excerpt = "test valuation::tests::mixed_base_rounding_residual_preserves_at_par_valuations ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 7145ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 4583ms"
+log_digest = "a7dafbdd03b1bf32516615cf8b96df907bafdeb1ea8ddeeb9a55040a88190d10"
 
 [[mutant]]
 id = "MUT-011"
 verdict = "KILLED"
 law = "FA-INV-06.core"
 file = "crates/fa-money/src/valuation.rs"
+row_digest = "45745da96b4fdfc0df1a9714a8085c05be3faa13683b5c4e086489fa41eaf6fa"
 [[mutant.kill]]
 test = "fa-money::lib::valuation::tests::multiple_foreign_units_are_refused_in_single_rate_valuation"
 excerpt = "test valuation::tests::multiple_foreign_units_are_refused_in_single_rate_valuation ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 13139ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 4646ms"
+log_digest = "70a07fd7d780af656f2be4c1650eddcf6766530da53f6c166254a93e608f7f52"
 
 [[mutant]]
 id = "MUT-012"
 verdict = "KILLED"
 law = "FA-INV-01.per-unit"
 file = "crates/fa-money/src/valuation.rs"
+row_digest = "0a761bd0bda0b018f12257296ef465404fb8aad7880104d49254156c61b47a27"
 [[mutant.kill]]
 test = "fa-money::lib::valuation::tests::native_imbalance_is_never_absorbed_as_rounding"
 excerpt = "test valuation::tests::native_imbalance_is_never_absorbed_as_rounding ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 6673ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 4610ms"
+log_digest = "81c8bfd052b0ce8ec37bf92f79206e8390e463bd372bc9d57302725c5d3fc3fb"
 
 [[mutant]]
 id = "MUT-013"
 verdict = "KILLED"
 law = "FA-INV-01.base"
 file = "crates/fa-money/src/valuation.rs"
+row_digest = "9df9d0dfc5a03085f611b3c19ede30dfee1b2fbd168253b59ba6e219cb875c06"
 [[mutant.kill]]
 test = "fa-money::lib::valuation::tests::fa_p7r_counterexample_balances_without_a_new_leg"
 excerpt = "test valuation::tests::fa_p7r_counterexample_balances_without_a_new_leg ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 10161ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 4599ms"
+log_digest = "f23b486be2dd460e91ba33fd4378a39bf21060eab12662bb97587534f9ba31a5"
 
 [[mutant]]
 id = "MUT-014"
 verdict = "KILLED"
 law = "FA-INV-03.core"
 file = "crates/fa-time/src/period.rs"
+row_digest = "967069b3fb85f456fa08049ebae0052118ed26891c9e2dc19193867b5888a07d"
 [[mutant.kill]]
 test = "fa-time::lib::period::tests::december_31_resolves_by_discriminator"
 excerpt = "test period::tests::december_31_resolves_by_discriminator ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 4822ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 2799ms"
+log_digest = "19878f39fcee6f51eb2bd3da3801e4382a5ba2ae08f456717b75c4ee263d6ce0"
 
 [[mutant]]
 id = "MUT-015"
 verdict = "KILLED"
 law = "FA-INV-03.core"
 file = "crates/fa-time/src/period.rs"
+row_digest = "7d97da510809ad0adb97541edaa68fbf0168fd2a286de39ecd3195bfd4bcc923"
 [[mutant.kill]]
 test = "fa-time::lib::period::tests::state_machine_matches_the_matrix"
 excerpt = "test period::tests::state_machine_matches_the_matrix ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 5387ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 2833ms"
+log_digest = "ebb666e9b3dfa0bda20cc68b6a6ddd8edef6269228376f0dc57c4681c7630e9b"
 
 [[mutant]]
 id = "MUT-016"
 verdict = "KILLED"
 law = "FA-INV-03.core"
 file = "crates/fa-time/src/period.rs"
+row_digest = "23081a35da1a8a604859148431e2a312f43d8b9513e9285065a037943dd1b213"
 [[mutant.kill]]
 test = "fa-time::lib::period::tests::december_31_resolves_by_discriminator"
 excerpt = "test period::tests::december_31_resolves_by_discriminator ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 4952ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 2818ms"
+log_digest = "19878f39fcee6f51eb2bd3da3801e4382a5ba2ae08f456717b75c4ee263d6ce0"
 
 [[mutant]]
 id = "MUT-017"
 verdict = "KILLED"
 law = "FA-INV-04.core"
 file = "crates/fa-registers/src/lib.rs"
+row_digest = "c84000f693248ded76ae8550f8ad28962b4a8da861e06f7611746ba7a308326c"
 [[mutant.kill]]
 test = "fa-registers::lib::tests::cell_net_uses_checked_subtraction_and_detects_overflow"
 excerpt = "test tests::cell_net_uses_checked_subtraction_and_detects_overflow ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 25151ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 44523ms"
+log_digest = "f6baa0effd2d4ea12b6c5b6c7b1554a798be529bc5f8ff6197909fc388547aa0"
 
 [[mutant]]
 id = "MUT-018"
 verdict = "KILLED"
 law = "FA-INV-04.core"
 file = "crates/fa-registers/src/lib.rs"
+row_digest = "2bffda07712c075cbb8378ae85e725954d148940b5934004bc5114f6a5795a7e"
 [[mutant.kill]]
 test = "fa-registers::lib::tests::stock_candidates_include_prior_years_and_special_periods"
 excerpt = "test tests::stock_candidates_include_prior_years_and_special_periods ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 17731ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 9508ms"
+log_digest = "5c782aeb1d2576cabe98503f34edd5afe828cbf4ff919ee8f032474c8fa14edf"
 
 [[mutant]]
 id = "MUT-019"
 verdict = "KILLED"
 law = "FA-INV-04.core"
 file = "crates/fa-registers/src/lib.rs"
+row_digest = "6cfb53c155ef189525aaa16e585594179fcfd7f3b927510ce8817690e70b59cd"
 [[mutant.kill]]
 test = "fa-registers::lib::tests::fold_digest_is_a_function_of_cells_and_watermark"
 excerpt = "test tests::fold_digest_is_a_function_of_cells_and_watermark ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 13425ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 9186ms"
+log_digest = "b203a0ff4b62eab69baa705412129bc39cd16a72a1be6045681c01420f7cf85d"
 
 [[mutant]]
 id = "MUT-020"
 verdict = "KILLED"
 law = "FA-INV-08.reversed-once"
 file = "crates/fa-registers/src/open_items.rs"
+row_digest = "0ac8784e8f61d2b71d150dbd8f0326e6a268398a74e5d76c2836d1a4e65d85c4"
 [[mutant.kill]]
 test = "fa-registers::lib::open_items::tests::liveness_is_parity_over_arbitrarily_long_chains_and_cycles_are_corruption"
 excerpt = "test open_items::tests::liveness_is_parity_over_arbitrarily_long_chains_and_cycles_are_corruption ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 13150ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 9164ms"
+log_digest = "cf8fdbf011a77bec62efaa109405846fbd815e39328678a3e3e987a30ac66476"
 
 [[mutant]]
 id = "MUT-021"
 verdict = "KILLED"
 law = "FA-INV-04.open-amount"
 file = "crates/fa-registers/src/open_items.rs"
+row_digest = "6b41396f0a28ec39616875fcd16b9c6ca10aefd6d9f3d725cefcd9203b0f0acc"
 [[mutant.kill]]
 test = "fa-registers::tests/differential.rs::kernel_and_oracle_agree_on_a_generated_history"
 excerpt = "test kernel_and_oracle_agree_on_a_generated_history ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 88194ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 24751ms"
+log_digest = "bfc6f0c11c93cf1fb806226b1839200a74049895d31dc8de47d05341c1fbe135"
 
 [[mutant]]
 id = "MUT-022"
 verdict = "KILLED"
 law = "FA-INV-14.public-commitment"
 file = "crates/fa-notary/src/lib.rs"
+row_digest = "92434097b292f1bed901dc938fb7fe45aa818bad65b661579d47ae5a0d5c9779"
 [[mutant.kill]]
 test = "fa-notary::lib::document::tests::producer_paths_match_kernel_commitments_and_the_independent_verifier"
 excerpt = "test document::tests::producer_paths_match_kernel_commitments_and_the_independent_verifier ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 20733ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 29157ms"
+log_digest = "9143575c8b92dc4e8dec7011e7e8c965c4cb475bde9d70f26ad242e36c5557a7"
 
 [[mutant]]
 id = "MUT-023"
 verdict = "KILLED"
 law = "FA-INV-14.public-commitment"
 file = "crates/fa-notary/src/lib.rs"
+row_digest = "c664d8eb03c23c648a288d8c8c6bae7eea9e62bf4795a2dd3f28923b0f92e8bc"
 [[mutant.kill]]
 test = "fa-notary::lib::document::tests::producer_paths_match_kernel_commitments_and_the_independent_verifier"
 excerpt = "test document::tests::producer_paths_match_kernel_commitments_and_the_independent_verifier ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 22252ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 12932ms"
+log_digest = "9143575c8b92dc4e8dec7011e7e8c965c4cb475bde9d70f26ad242e36c5557a7"
 
 [[mutant]]
 id = "MUT-024"
 verdict = "KILLED"
 law = "FA-INV-14.leaf-envelope"
 file = "crates/fa-notary/src/tree.rs"
+row_digest = "6c39eb51ffc64b5dfb944f4e7180174f92b771b69bd5033e612bb59804920b5b"
 [[mutant.kill]]
 test = "fa-notary::lib::tree::tests::incremental_roots_and_peaks_equal_the_definition_at_every_size"
 excerpt = "test tree::tests::incremental_roots_and_peaks_equal_the_definition_at_every_size ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 13091ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 13132ms"
+log_digest = "e3af2391942b8b79a5f7913747445f26531e3b696958bf090b70654825c10ba6"
 
 [[mutant]]
 id = "MUT-025"
 verdict = "KILLED"
 law = "FA-INV-07.migration-disjoint"
 file = "crates/fa-verify/src/migration_balance.rs"
+row_digest = "e2b71c66ab2931d2cb84c7d52e729f121d7e3ed30baee99860307532a2513750"
 [[mutant.kill]]
 test = "fa-verify::lib::migration_balance::tests::open_abandoned_and_finalized_runs_have_different_proven_balances"
 excerpt = "test migration_balance::tests::open_abandoned_and_finalized_runs_have_different_proven_balances ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 25117ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 58442ms"
+log_digest = "b14e40bc6afb98536576a97ddfae4193e1900bbef908d686bdf020eae1cc8eff"
 
 [[mutant]]
 id = "MUT-026"
 verdict = "KILLED"
 law = "FA-INV-07.migration-disjoint"
 file = "crates/fa-verify/src/migration_balance.rs"
+row_digest = "86ff2cd0076a1417ad443e43ab870b2f3c15f33195d9871c265d29e388818c0c"
 [[mutant.kill]]
 test = "fa-verify::lib::migration_balance::tests::every_migration_mode_obeys_its_historical_visibility_and_inclusive_cutoff"
 excerpt = "test migration_balance::tests::every_migration_mode_obeys_its_historical_visibility_and_inclusive_cutoff ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 28218ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 44912ms"
+log_digest = "157ff1c020941aa7cc9df879709868a197d902f338cc1e080069936440fcffa9"
 
 [[mutant]]
 id = "MUT-027"
 verdict = "KILLED"
 law = "FA-INV-07.migration-disjoint"
 file = "crates/fa-verify/src/migration_balance.rs"
+row_digest = "f0cf7c4c3449116d06c8f1c7dff79ecefea6319edd175bf454fe139626f39b47"
 [[mutant.kill]]
 test = "fa-verify::lib::migration_balance::tests::every_migration_mode_obeys_its_historical_visibility_and_inclusive_cutoff"
 excerpt = "test migration_balance::tests::every_migration_mode_obeys_its_historical_visibility_and_inclusive_cutoff ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 28194ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 46046ms"
+log_digest = "157ff1c020941aa7cc9df879709868a197d902f338cc1e080069936440fcffa9"
 
 [[mutant]]
 id = "MUT-028"
 verdict = "KILLED"
 law = "FA-INV-04.outsider-recomputation"
 file = "crates/fa-verify/src/migration_balance.rs"
+row_digest = "c555fdfcefc50508292df254f87e87900f34a4f01fcf41eb33899e2009fb645a"
 [[mutant.kill]]
 test = "fa-verify::lib::migration_balance::tests::controls_and_bodies_cannot_be_omitted_duplicated_or_substituted"
 excerpt = "test migration_balance::tests::controls_and_bodies_cannot_be_omitted_duplicated_or_substituted ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 34508ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 52123ms"
+log_digest = "2e856d4ec16470920f90c34c0464579ce6eeb06da70129b06cdbcbfd0c7bbf61"
 
 [[mutant]]
 id = "MUT-029"
 verdict = "KILLED"
 law = "FA-INV-10.core"
 file = "crates/fa-policy/src/admit.rs"
+row_digest = "156d73e45d2abfd8b50a421806ad0f916a415632c4ca98ba992d5838fa2b0789"
 [[mutant.kill]]
 test = "fa-policy::lib::admit::tests::admission_order_is_holder_then_agent_then_op_then_ceilings"
 excerpt = "test admit::tests::admission_order_is_holder_then_agent_then_op_then_ceilings ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 8892ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 8566ms"
+log_digest = "98d4bd82390d0c77ab8d7cbe1a1941896732b872c39a6d04af7fdd890cbceb1a"
 
 [[mutant]]
 id = "MUT-030"
 verdict = "KILLED"
 law = "FA-INV-10.core"
 file = "crates/fa-policy/src/admit.rs"
+row_digest = "9e10f5d8634cc30de9d10f69bc0d66afa01803e4ffc0d6fbfecf02e30f81410f"
 [[mutant.kill]]
 test = "fa-policy::lib::admit::tests::admission_order_is_holder_then_agent_then_op_then_ceilings"
 excerpt = "test admit::tests::admission_order_is_holder_then_agent_then_op_then_ceilings ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 7924ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 4620ms"
+log_digest = "98d4bd82390d0c77ab8d7cbe1a1941896732b872c39a6d04af7fdd890cbceb1a"
 
 [[mutant]]
 id = "MUT-031"
 verdict = "KILLED"
 law = "FA-INV-10.core"
 file = "crates/fa-policy/src/admit.rs"
+row_digest = "a0748a72c836bd45c2430f0d926771896c4d5c0114dd8f6da1f93bfb42e1a311"
 [[mutant.kill]]
 test = "fa-policy::lib::admit::tests::ceilings_bound_every_leg_and_a_bounded_token_admits_only_its_units"
 excerpt = "test admit::tests::ceilings_bound_every_leg_and_a_bounded_token_admits_only_its_units ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 11693ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 4576ms"
+log_digest = "bfd201a6d0beaf08333a89bd800a88fdcaf8e182fe4b8db3d9c4d06e545a86b1"
 
 [[mutant]]
 id = "MUT-032"
 verdict = "KILLED"
 law = "FA-INV-15.availability"
 file = "crates/fa-escrow/src/lib.rs"
+row_digest = "c7c427617472167c01704da6bb28b79f47cfcb066a66fc63ac7c5b90be519302"
 [[mutant.kill]]
 test = "fa-escrow::lib::tests::escrow_availability_and_balancing_headroom_follow_normal_sign"
 excerpt = "test tests::escrow_availability_and_balancing_headroom_follow_normal_sign ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 8778ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 2920ms"
+log_digest = "98bb4ed59755aeac0739e7b2baa1ed4e787d4978bc6aae9535a77df7b4943a54"
+[[mutant.kill]]
+test = "fa-journal::lib::limit::tests::admissible_is_the_room_on_the_legs_side"
+excerpt = "test limit::tests::admissible_is_the_room_on_the_legs_side ... FAILED"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 32142ms"
+log_digest = "ed6829d1c3f07d07faf3aece42825670d574e855982e394d8a4a9d3ae8443f6b"
 
 [[mutant]]
 id = "MUT-033"
 verdict = "KILLED"
 law = "FA-INV-15.availability"
 file = "crates/fa-escrow/src/lib.rs"
+row_digest = "7815967b6934c4e175c0288e631547bee2e9981d6bca20f18da5409c90861cc4"
 [[mutant.kill]]
 test = "fa-escrow::lib::tests::escrow_availability_and_balancing_headroom_follow_normal_sign"
 excerpt = "test tests::escrow_availability_and_balancing_headroom_follow_normal_sign ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 4339ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 16144ms"
+log_digest = "98bb4ed59755aeac0739e7b2baa1ed4e787d4978bc6aae9535a77df7b4943a54"
+[[mutant.kill]]
+test = "fa-journal::lib::limit::tests::admissible_is_the_room_on_the_legs_side"
+excerpt = "test limit::tests::admissible_is_the_room_on_the_legs_side ... FAILED"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 35563ms"
+log_digest = "ed6829d1c3f07d07faf3aece42825670d574e855982e394d8a4a9d3ae8443f6b"
 
 [[mutant]]
 id = "MUT-034"
 verdict = "KILLED"
 law = "FA-INV-07.core"
 file = "crates/fa-model/src/entry.rs"
+row_digest = "1f876e835e9e8499904bec559f01ada17349743b1009f21431253737f9e8d56b"
 [[mutant.kill]]
 test = "fa-model::lib::entry::tests::structural_rules_are_enforced"
 excerpt = "test entry::tests::structural_rules_are_enforced ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 11794ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 5203ms"
+log_digest = "b9f5e19d37d8d7194df8a16e07b2aa7ef19922ddbe98a7c664dbbe932d32014a"
 
 [[mutant]]
 id = "MUT-035"
 verdict = "KILLED"
 law = "FA-INV-03.core"
 file = "crates/fa-journal/src/post.rs"
+row_digest = "3eaac930f9e1c577447de2c2ea8d6a2fb44191de13b7328cf3384707b1d2a857"
 [[mutant.kill]]
 test = "fa-registers::tests/differential.rs::kernel_and_oracle_agree_on_a_generated_history"
 excerpt = "test kernel_and_oracle_agree_on_a_generated_history ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 62229ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 35618ms"
+log_digest = "bfc6f0c11c93cf1fb806226b1839200a74049895d31dc8de47d05341c1fbe135"
 [[mutant.kill]]
 test = "fa-registers::tests/differential.rs::kernel_and_oracle_agree_on_generated_histories_across_seeds"
 excerpt = "test kernel_and_oracle_agree_on_generated_histories_across_seeds ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 5370ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 2294ms"
+log_digest = "b5a72acdcdbf064e62d7cea28b775188b29c4983a651569d6b8f1c6dc6381d2d"
 
 [[mutant]]
 id = "MUT-036"
 verdict = "KILLED"
 law = "FA-INV-11.core"
 file = "crates/fa-cli/src/cli.rs"
+row_digest = "0d75e3302d86fa210cfe4db210ac5800bf18394634c3f0f2035632d83902764c"
 [[mutant.kill]]
 test = "fa-cli::tests/polish_bar.rs::verify_determinism"
 excerpt = "test verify_determinism ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 41532ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 115747ms"
+log_digest = "4d2bfffc1b91320f4af1b3b9dac9abfc8ae8310e0e10ad10d824c6344acf55b6"
 
 [[mutant]]
 id = "MUT-037"
 verdict = "KILLED"
 law = "FA-INV-15.availability"
 file = "crates/fa-journal/src/limit.rs"
+row_digest = "c2828779da185b405ef1ec513e0eea5c4b8c9dfaff022dd092fe32f37ac15ef8"
 [[mutant.kill]]
 test = "fa-formats::tests/tigerbeetle.rs::corpus_runs_through_kernel"
 excerpt = "test corpus_runs_through_kernel ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 65676ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 37719ms"
+log_digest = "e0f6c532552de208c67caed7feb81cbbf17cdf69e1f7edbb882ea8e0af61e8dd"
 
 [[mutant]]
 id = "MUT-038"
 verdict = "KILLED"
 law = "FA-INV-03.witness-race"
 file = "crates/fa-journal/src/post.rs"
+row_digest = "07da8736f040375a029ce9970dcd4e56b8bc706c0c2c9d4ce1e1b6bd6e3fe022"
 [[mutant.kill]]
 test = "fa-registers::tests/differential.rs::serial_equivalence_oracle"
 excerpt = "test serial_equivalence_oracle ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 73172ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 56041ms"
+log_digest = "b55ec61d8202d2021c2eedc3e39fe90c164bd2f35f0b1b1e45f7e6ae04d76b8e"
 [[mutant.kill]]
 test = "fa-conformance::tests/substrate.rs::post_vs_close_conflicts_in_both_commit_orders_including_an_empty_period"
 excerpt = "test post_vs_close_conflicts_in_both_commit_orders_including_an_empty_period ... FAILED"
-remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 154156ms"
+remote = "rch::hook::transfer_orchestration: Remote command finished: exit=101 in 92555ms"
+log_digest = "02e16c7ec61f7c1d253f8a6687adcb3e4456dfb996843c2aa66492db31278789"
