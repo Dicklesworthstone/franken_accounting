@@ -1197,6 +1197,67 @@ impl Schema {
                     ));
                 }
             }
+            // An acquisition-date purchase price allocation (kind = 28) binds
+            // identifiable fair-value and goodwill elimination inputs without
+            // mutating the chart or periods. Validate its canonical wire frame
+            // here; consolidation replay independently verifies its balance
+            // equation, bound evidence commitment, and live ledger balances.
+            28 => {
+                if &r.fixed::<{ b"fa:acquisition-allocation:v1".len() }>(
+                    "acquisition_allocation.format",
+                )? != b"fa:acquisition-allocation:v1"
+                {
+                    return Err(failed(
+                        "schema_history",
+                        "unknown acquisition-allocation format",
+                    ));
+                }
+                let parent = r.fixed::<16>("acquisition_allocation.parent")?;
+                let subsidiary = r.fixed::<16>("acquisition_allocation.subsidiary")?;
+                let _acquisition_date = r.i32("acquisition_allocation.date")?;
+                let _unit_id = r.u32("acquisition_allocation.unit")?;
+                let ownership_bps = r.u16("acquisition_allocation.ownership_bps")?;
+                let consideration = r.i128("acquisition_allocation.consideration")?;
+                let historical_equity = r.i128("acquisition_allocation.historical_equity")?;
+                let goodwill_account = r
+                    .present("acquisition_allocation.has_goodwill_account")?
+                    .then(|| r.u128("acquisition_allocation.goodwill_account"))
+                    .transpose()?;
+                let goodwill = r.i128("acquisition_allocation.goodwill")?;
+                let evidence_oid = r.fixed::<32>("acquisition_allocation.evidence_oid")?;
+                if parent == subsidiary
+                    || !(1..=10_000).contains(&ownership_bps)
+                    || consideration <= 0
+                    || historical_equity <= 0
+                    || goodwill < 0
+                    || (goodwill > 0 && goodwill_account.is_none())
+                    || evidence_oid == [0; 32]
+                {
+                    return Err(failed(
+                        "schema_history",
+                        "invalid acquisition-allocation bounds",
+                    ));
+                }
+                let count = r.count(256, 53, "acquisition_allocation.components")?;
+                for _ in 0..count {
+                    let entity_id = r.fixed::<16>("acquisition_allocation.component.entity")?;
+                    let account_id = r.u128("acquisition_allocation.component.account")?;
+                    let side = r.u8("acquisition_allocation.component.side")?;
+                    let mantissa = r.i128("acquisition_allocation.component.mantissa")?;
+                    let label = text(&mut r, 256, "acquisition_allocation.component.label")?;
+                    if !matches!(side, 0 | 1)
+                        || mantissa <= 0
+                        || label.trim().is_empty()
+                        || (entity_id != parent && entity_id != subsidiary)
+                        || goodwill_account == Some(account_id)
+                    {
+                        return Err(failed(
+                            "schema_history",
+                            "invalid acquisition-allocation component",
+                        ));
+                    }
+                }
+            }
             // Existing REA controls, role/closing/FX declarations,
             // dimension values (17), requirements (18) and closes (19), and
             // Canon rule versions (20) change neither the immutable account

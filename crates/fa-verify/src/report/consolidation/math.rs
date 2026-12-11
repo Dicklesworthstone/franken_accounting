@@ -3,8 +3,9 @@
 //! intercompany calculations never scan unrelated units for every group link.
 
 use super::{
-    Balances, ConsolidationElimination, ConsolidationEquity, ConsolidationLeg, ConsolidationPair,
-    Entity, Ownership, ReportError, Totals, add, entity_hex, invalid, metadata, negate, subtract,
+    AcquisitionAllocation, AcquisitionComponent, Balances, ConsolidationElimination,
+    ConsolidationEquity, ConsolidationLeg, ConsolidationPair, Entity, Ownership, ReportError,
+    Totals, add, entity_hex, invalid, metadata, negate, subtract,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -518,8 +519,82 @@ pub(super) fn derive(
         .then(|| activity_nets.without_pairs(income_pairs))
         .transpose()?;
     let order = attribution_order(members, ownership)?;
+    let mut nci_adjusted_cells: Option<BTreeMap<(Entity, u128, u32), i128>> = None;
+    for link in ownership {
+        let Some(alloc) = &link.acquisition_allocation else {
+            continue;
+        };
+        if !units.contains(&alloc.unit_id) {
+            return Err(invalid(
+                "acquisition allocation unit is outside the consolidation unit universe",
+            ));
+        }
+        if alloc.evidence_oid == [0; 32]
+            || alloc.consideration_mantissa <= 0
+            || alloc.historical_equity_mantissa <= 0
+            || alloc.goodwill_mantissa < 0
+            || alloc.parent != link.parent
+            || alloc.subsidiary != link.subsidiary
+            || alloc.ownership_bps != link.bps
+        {
+            return Err(invalid("invalid acquisition allocation metadata"));
+        }
+        if let Some(gw_acct) = alloc.goodwill_account_id {
+            let Some(acct) = schema.accounts.get(&gw_acct) else {
+                return Err(invalid("goodwill account is unknown"));
+            };
+            if !acct.is_leaf || acct.account_type != 1 {
+                return Err(invalid("goodwill account must be an Asset leaf account"));
+            }
+        } else if alloc.goodwill_mantissa > 0 {
+            return Err(invalid("positive goodwill requires goodwill_account_id"));
+        }
+        for comp in &alloc.components {
+            if !matches!(comp.side, 0 | 1)
+                || comp.mantissa <= 0
+                || comp.label.trim().is_empty()
+                || (comp.entity_id != link.parent && comp.entity_id != link.subsidiary)
+            {
+                return Err(invalid("invalid acquisition allocation component"));
+            }
+            let Some(acct) = schema.accounts.get(&comp.account_id) else {
+                return Err(invalid(
+                    "acquisition allocation component account is unknown",
+                ));
+            };
+            if !acct.is_leaf
+                || comp.account_id == link.investment
+                || link.capital.contains(&comp.account_id)
+                || link.nci == Some(comp.account_id)
+                || alloc.goodwill_account_id == Some(comp.account_id)
+            {
+                return Err(invalid(
+                    "acquisition allocation component account must be a non-overlapping leaf",
+                ));
+            }
+            if link.bps < 10_000 && comp.entity_id == link.subsidiary && acct.account_type == 3 {
+                let adjusted = nci_adjusted_cells.get_or_insert_with(|| stock_nets.cells.clone());
+                let delta = if comp.side == 0 {
+                    comp.mantissa
+                } else {
+                    negate(comp.mantissa)?
+                };
+                let cell = adjusted
+                    .entry((comp.entity_id, comp.account_id, alloc.unit_id))
+                    .or_default();
+                *cell = add(*cell, delta)?;
+            }
+        }
+    }
+    let adjusted_stock_nets = nci_adjusted_cells.map(Nets::from_cells);
     let mut attribution_work = 0;
-    let stock_shares = attribute(&stock_nets, schema, &order, true, &mut attribution_work)?;
+    let stock_shares = attribute(
+        adjusted_stock_nets.as_ref().unwrap_or(&stock_nets),
+        schema,
+        &order,
+        true,
+        &mut attribution_work,
+    )?;
     let activity_shares = attribute(&activity_nets, schema, &order, false, &mut attribution_work)?;
     let mut eliminations = stock_pairs
         .iter()
@@ -573,17 +648,92 @@ pub(super) fn derive(
                     *debit = subtract(*debit, share)?;
                 }
             }
-            if capital == 0 {
+            let active_alloc = link
+                .acquisition_allocation
+                .as_ref()
+                .filter(|alloc| alloc.unit_id == unit);
+            if legs.is_empty() && active_alloc.is_none() {
                 eliminations.extend(allocations);
                 continue;
             }
             let controlling = controlling_share(capital, link.bps)?;
             let minority = subtract(capital, controlling)?;
+            let mut extra_equity_impact = 0;
+            let eliminated_investment = if let Some(alloc) = active_alloc {
+                if capital != alloc.historical_equity_mantissa {
+                    return Err(invalid(
+                        "acquisition allocation historical equity disagrees with live contributed capital",
+                    ));
+                }
+                let mut ordered_components: Vec<&AcquisitionComponent> =
+                    alloc.components.iter().collect();
+                ordered_components.sort_by(|a, b| {
+                    a.entity_id
+                        .cmp(&b.entity_id)
+                        .then(a.account_id.cmp(&b.account_id))
+                        .then(a.side.cmp(&b.side))
+                        .then(a.label.cmp(&b.label))
+                });
+                let mut components_net_debit = 0;
+                for comp in ordered_components {
+                    let signed_debit = if comp.side == 0 {
+                        legs.push(ConsolidationLeg {
+                            entity_id: comp.entity_id,
+                            account_id: comp.account_id,
+                            unit_id: unit,
+                            debits: comp.mantissa,
+                            credits: 0,
+                        });
+                        comp.mantissa
+                    } else {
+                        legs.push(ConsolidationLeg {
+                            entity_id: comp.entity_id,
+                            account_id: comp.account_id,
+                            unit_id: unit,
+                            debits: 0,
+                            credits: comp.mantissa,
+                        });
+                        negate(comp.mantissa)?
+                    };
+                    components_net_debit = add(components_net_debit, signed_debit)?;
+                    if matches!(schema.accounts[&comp.account_id].account_type, 3..=5) {
+                        extra_equity_impact = add(extra_equity_impact, negate(signed_debit)?)?;
+                    }
+                }
+                let excess = subtract(alloc.consideration_mantissa, controlling)?;
+                let allocated = add(components_net_debit, alloc.goodwill_mantissa)?;
+                if allocated != excess {
+                    return Err(invalid(
+                        "acquisition allocation components and goodwill do not reconcile consideration minus controlling capital",
+                    ));
+                }
+                if alloc.goodwill_mantissa > 0 {
+                    let gw_acct = alloc
+                        .goodwill_account_id
+                        .ok_or_else(|| invalid("positive goodwill requires goodwill_account_id"))?;
+                    legs.push(ConsolidationLeg {
+                        entity_id: link.parent,
+                        account_id: gw_acct,
+                        unit_id: unit,
+                        debits: alloc.goodwill_mantissa,
+                        credits: 0,
+                    });
+                }
+                alloc.consideration_mantissa
+            } else {
+                controlling
+            };
             let expected = expected_investments
                 .get_mut(&(link.parent, link.investment, unit))
                 .ok_or_else(|| invalid("investment expectation is absent"))?;
-            *expected = add(*expected, controlling)?;
-            reversing(&mut legs, link.parent, link.investment, unit, controlling)?;
+            *expected = add(*expected, eliminated_investment)?;
+            reversing(
+                &mut legs,
+                link.parent,
+                link.investment,
+                unit,
+                eliminated_investment,
+            )?;
             if minority != 0 {
                 let nci = link
                     .nci
@@ -593,7 +743,7 @@ pub(super) fn derive(
                 *recognized = add(*recognized, minority)?;
             }
             let eliminated = eliminated_capital.entry(unit).or_default();
-            *eliminated = subtract(*eliminated, capital)?;
+            *eliminated = add(subtract(*eliminated, capital)?, extra_equity_impact)?;
             let sub = entity_hex(&link.subsidiary);
             eliminations.push(balanced(ConsolidationElimination {
                 code: format!("ELIM-EQ-{sub}-U{unit}"),
@@ -918,6 +1068,7 @@ mod tests {
                 capital: vec![3],
                 nci: None,
                 nci_income: None,
+                acquisition_allocation: None,
             })
             .collect();
         let result = derive(
@@ -977,6 +1128,7 @@ mod tests {
             capital: vec![3],
             nci: Some(7),
             nci_income: Some(8),
+            acquisition_allocation: None,
         }];
         let result = derive(
             &schema(),
@@ -1034,6 +1186,7 @@ mod tests {
                 capital: vec![3],
                 nci: Some(7),
                 nci_income: Some(8),
+                acquisition_allocation: None,
             })
             .collect()
     }
@@ -1204,5 +1357,181 @@ mod tests {
         );
         links[1].subsidiary = [4; 16];
         assert!(attribution_order(&members, &links).is_err());
+    }
+
+    #[test]
+    fn acquisition_allocations_reconcile_offline_with_and_without_goodwill_and_reject_tamper() {
+        let mut s = schema();
+        for (id, code, kind) in [(9, "ppe", 1), (10, "dtl", 2), (11, "goodwill", 1)] {
+            s.accounts.insert(
+                id,
+                metadata::Account {
+                    code: code.into(),
+                    name: code.into(),
+                    account_type: kind,
+                    normal_balance: u8::from(matches!(kind, 2..=4)),
+                    is_leaf: true,
+                    unit_policy: -1,
+                    limit: None,
+                    created_at: 1,
+                },
+            );
+        }
+        let (parent, sub) = ([1; 16], [2; 16]);
+        let members = BTreeMap::from([("P".into(), parent), ("S".into(), sub)]);
+        // Case 1: No-goodwill purchase price mismatch (16558 consideration vs 8088 capital,
+        // reconciled via PP&E step-up +8000, pre-acq RE elimination +2470, DTL -2000; 0 goodwill).
+        let stock_no_gw = BTreeMap::from([
+            ((parent, 1, 0), (3_442, 0)),
+            ((parent, 2, 0), (16_558, 0)),
+            ((parent, 3, 0), (0, 20_000)),
+            ((sub, 9, 0), (10_558, 0)),
+            ((sub, 3, 0), (0, 8_088)),
+            ((sub, 4, 0), (0, 2_470)),
+        ]);
+        let alloc_no_gw = AcquisitionAllocation {
+            parent,
+            subsidiary: sub,
+            acquisition_date: 20_000,
+            unit_id: 0,
+            ownership_bps: 10_000,
+            consideration_mantissa: 16_558,
+            historical_equity_mantissa: 8_088,
+            goodwill_account_id: None,
+            goodwill_mantissa: 0,
+            components: vec![
+                AcquisitionComponent {
+                    entity_id: sub,
+                    account_id: 9,
+                    side: 0,
+                    mantissa: 8_000,
+                    label: "PP&E fair-value step-up".into(),
+                },
+                AcquisitionComponent {
+                    entity_id: sub,
+                    account_id: 4,
+                    side: 0,
+                    mantissa: 2_470,
+                    label: "Pre-acquisition retained earnings".into(),
+                },
+                AcquisitionComponent {
+                    entity_id: sub,
+                    account_id: 10,
+                    side: 1,
+                    mantissa: 2_000,
+                    label: "Deferred tax liability".into(),
+                },
+            ],
+            evidence_oid: [0xAB; 32],
+        };
+        let links_no_gw = [Ownership {
+            parent,
+            subsidiary: sub,
+            bps: 10_000,
+            investment: 2,
+            capital: vec![3],
+            nci: None,
+            nci_income: None,
+            acquisition_allocation: Some(alloc_no_gw.clone()),
+        }];
+        let res_no_gw = derive(
+            &s,
+            &[0],
+            &members,
+            &links_no_gw,
+            &BTreeSet::new(),
+            &stock_no_gw,
+            &Balances::new(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(res_no_gw.stock[&(2, 0)], (16_558, 16_558));
+        assert_eq!(res_no_gw.stock[&(9, 0)], (18_558, 0));
+        assert_eq!(res_no_gw.stock[&(10, 0)], (0, 2_000));
+        assert_eq!(res_no_gw.stock[&(4, 0)], (2_470, 2_470));
+        assert_eq!(res_no_gw.equity[0].consolidated_total_equity, 20_000);
+
+        // Case 2: Certified goodwill (5885 goodwill + 1000 PP&E step-up).
+        let stock_gw = BTreeMap::from([
+            ((parent, 1, 0), (13_115, 0)),
+            ((parent, 2, 0), (16_885, 0)),
+            ((parent, 3, 0), (0, 30_000)),
+            ((sub, 9, 0), (10_000, 0)),
+            ((sub, 3, 0), (0, 10_000)),
+        ]);
+        let alloc_gw = AcquisitionAllocation {
+            parent,
+            subsidiary: sub,
+            acquisition_date: 20_000,
+            unit_id: 0,
+            ownership_bps: 10_000,
+            consideration_mantissa: 16_885,
+            historical_equity_mantissa: 10_000,
+            goodwill_account_id: Some(11),
+            goodwill_mantissa: 5_885,
+            components: vec![AcquisitionComponent {
+                entity_id: sub,
+                account_id: 9,
+                side: 0,
+                mantissa: 1_000,
+                label: "Identifiable asset step-up".into(),
+            }],
+            evidence_oid: [0xCD; 32],
+        };
+        let links_gw = [Ownership {
+            parent,
+            subsidiary: sub,
+            bps: 10_000,
+            investment: 2,
+            capital: vec![3],
+            nci: None,
+            nci_income: None,
+            acquisition_allocation: Some(alloc_gw.clone()),
+        }];
+        let res_gw = derive(
+            &s,
+            &[0],
+            &members,
+            &links_gw,
+            &BTreeSet::new(),
+            &stock_gw,
+            &Balances::new(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(res_gw.stock[&(2, 0)], (16_885, 16_885));
+        assert_eq!(res_gw.stock[&(11, 0)], (5_885, 0));
+        assert_eq!(res_gw.stock[&(9, 0)], (11_000, 0));
+        assert_eq!(res_gw.equity[0].consolidated_total_equity, 30_000);
+
+        // Negative control: 1-cent imbalance is refused offline.
+        let mut tampered = alloc_gw;
+        tampered.goodwill_mantissa += 1;
+        let bad_links = [Ownership {
+            parent,
+            subsidiary: sub,
+            bps: 10_000,
+            investment: 2,
+            capital: vec![3],
+            nci: None,
+            nci_income: None,
+            acquisition_allocation: Some(tampered),
+        }];
+        assert!(
+            derive(
+                &s,
+                &[0],
+                &members,
+                &bad_links,
+                &BTreeSet::new(),
+                &stock_gw,
+                &Balances::new(),
+                &[],
+                &[],
+            )
+            .is_err()
+        );
     }
 }

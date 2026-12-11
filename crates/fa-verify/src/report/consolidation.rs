@@ -1,12 +1,13 @@
 //! Independent one-book consolidation from a complete authenticated journal.
 //!
-//! Roles and valid-time ownership are replayed from schema controls, while
-//! legal-entity declarations are explicit Book parameters. Eliminations and
-//! noncontrolling interests are derived here; no producer-supplied elimination
-//! or statement amount is used as an input. Cross-book translation, goodwill,
-//! inventory-profit elimination are outside this method. In a single-parent
-//! ownership tree, each subsidiary's controlling earnings and reserves flow
-//! to its parent before that parent's noncontrolling share is calculated.
+//! Roles, valid-time ownership, and reviewed acquisition-date allocations are
+//! replayed from schema controls, while legal-entity declarations are explicit
+//! Book parameters. Eliminations and noncontrolling interests are derived here;
+//! no producer-supplied elimination or statement amount is used as an input.
+//! Cross-book translation and inventory-profit elimination are outside this
+//! method. In a single-parent ownership tree, each subsidiary's controlling
+//! earnings and reserves flow to its parent before that parent's noncontrolling
+//! share is calculated.
 
 mod declared;
 mod math;
@@ -26,6 +27,7 @@ const RUN_FORMAT: &[u8] = b"fa:consolidation-run:v1";
 const PARAMETERS_SOURCE: &str =
     "certificate-bound-report-parameters; genesis-registration-not-proved";
 const ROLE_FORMAT: &[u8] = b"fa:account-role:v1";
+const ALLOCATION_FORMAT: &[u8] = b"fa:acquisition-allocation:v1";
 const ROLES: &[&str] = &[
     "contributed_capital",
     "dividends",
@@ -98,6 +100,30 @@ pub struct VerifiedConsolidation {
     pub book_parameters_source: &'static str,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AcquisitionComponent {
+    entity_id: Entity,
+    account_id: u128,
+    side: u8,
+    mantissa: i128,
+    label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AcquisitionAllocation {
+    parent: Entity,
+    subsidiary: Entity,
+    acquisition_date: i32,
+    unit_id: u32,
+    ownership_bps: u16,
+    consideration_mantissa: i128,
+    historical_equity_mantissa: i128,
+    goodwill_account_id: Option<u128>,
+    goodwill_mantissa: i128,
+    components: Vec<AcquisitionComponent>,
+    evidence_oid: [u8; 32],
+}
+
 struct Ownership {
     parent: Entity,
     subsidiary: Entity,
@@ -106,6 +132,7 @@ struct Ownership {
     capital: Vec<u128>,
     nci: Option<u128>,
     nci_income: Option<u128>,
+    acquisition_allocation: Option<AcquisitionAllocation>,
 }
 
 fn invalid(why: impl Into<String>) -> ReportError {
@@ -150,6 +177,7 @@ fn gcd(mut a: u128, mut b: u128) -> u128 {
 struct History {
     parents: BTreeMap<String, (String, u16)>,
     roles: BTreeMap<String, Vec<u128>>,
+    allocations: BTreeMap<(Entity, Entity, u32), AcquisitionAllocation>,
 }
 
 fn controls(
@@ -174,6 +202,7 @@ fn controls(
     let mut latest = BTreeMap::new();
     let mut parents = BTreeMap::new();
     let mut relationships = BTreeSet::new();
+    let mut allocations = BTreeMap::new();
     for (_, info) in ordered {
         let Some((kind, raw)) = info.schema else {
             continue;
@@ -256,6 +285,77 @@ fn controls(
                     "a subsidiary requires exactly one active group parent",
                 ));
             }
+        } else if kind == 28 {
+            if r.fixed::<{ ALLOCATION_FORMAT.len() }>("consolidation.allocation_format")?
+                .as_slice()
+                != ALLOCATION_FORMAT
+            {
+                return Err(invalid("unsupported acquisition-allocation control"));
+            }
+            let parent = r.fixed::<16>("consolidation.allocation_parent")?;
+            let subsidiary = r.fixed::<16>("consolidation.allocation_subsidiary")?;
+            let acquisition_date = r.i32("consolidation.allocation_date")?;
+            let unit_id = r.u32("consolidation.allocation_unit")?;
+            let ownership_bps = r.u16("consolidation.allocation_bps")?;
+            let consideration_mantissa = r.i128("consolidation.allocation_consideration")?;
+            let historical_equity_mantissa =
+                r.i128("consolidation.allocation_historical_equity")?;
+            let goodwill_account_id = r
+                .present("consolidation.allocation_has_goodwill_account")?
+                .then(|| r.u128("consolidation.allocation_goodwill_account"))
+                .transpose()?;
+            let goodwill_mantissa = r.i128("consolidation.allocation_goodwill")?;
+            let evidence_oid = r.fixed::<32>("consolidation.allocation_evidence_oid")?;
+            let count = r.count(256, 53, "consolidation.allocation_components")?;
+            let mut components = Vec::with_capacity(count);
+            for _ in 0..count {
+                let entity_id = r.fixed::<16>("consolidation.allocation_comp_entity")?;
+                let account_id = r.u128("consolidation.allocation_comp_account")?;
+                let side = r.u8("consolidation.allocation_comp_side")?;
+                let mantissa = r.i128("consolidation.allocation_comp_mantissa")?;
+                let label = text(&mut r, 256, "consolidation.allocation_comp_label")?.to_string();
+                components.push(AcquisitionComponent {
+                    entity_id,
+                    account_id,
+                    side,
+                    mantissa,
+                    label,
+                });
+            }
+            r.finish("consolidation acquisition-allocation control")?;
+            if parent == subsidiary
+                || !(1..=10_000).contains(&ownership_bps)
+                || consideration_mantissa <= 0
+                || historical_equity_mantissa <= 0
+                || goodwill_mantissa < 0
+                || (goodwill_mantissa > 0 && goodwill_account_id.is_none())
+                || evidence_oid == [0; 32]
+            {
+                return Err(invalid("invalid acquisition-allocation control bounds"));
+            }
+            if !info.evidence.iter().any(|(oid, _, _)| oid == &evidence_oid) {
+                return Err(invalid(
+                    "acquisition-allocation control does not bind its cited evidence OID",
+                ));
+            }
+            if acquisition_date <= through {
+                allocations.insert(
+                    (parent, subsidiary, unit_id),
+                    AcquisitionAllocation {
+                        parent,
+                        subsidiary,
+                        acquisition_date,
+                        unit_id,
+                        ownership_bps,
+                        consideration_mantissa,
+                        historical_equity_mantissa,
+                        goodwill_account_id,
+                        goodwill_mantissa,
+                        components,
+                        evidence_oid,
+                    },
+                );
+            }
         }
     }
     for start in parents.keys() {
@@ -290,7 +390,11 @@ fn controls(
             "group member identity differs from the declared book",
         ));
     }
-    Ok(History { parents, roles })
+    Ok(History {
+        parents,
+        roles,
+        allocations,
+    })
 }
 
 fn role<'a>(history: &'a History, name: &str) -> &'a [u128] {
@@ -310,6 +414,7 @@ fn ownership(
     history: &History,
     members: &BTreeMap<String, Entity>,
     stock: &Balances,
+    functional_base_unit: Option<u32>,
 ) -> Result<Vec<Ownership>, ReportError> {
     let partial = history.parents.values().any(|(_, bps)| *bps < 10_000);
     let nci = single_role(history, "noncontrolling_interest", partial)?;
@@ -331,19 +436,50 @@ fn ownership(
     let mut links = Vec::with_capacity(history.parents.len());
     for (subsidiary, (parent, bps)) in &history.parents {
         let parent = members[parent];
+        let sub_entity = members[subsidiary];
         let investment = match carried.get(&parent) {
             None => investments[0],
             Some(accounts) if accounts.len() == 1 => *accounts.first().expect("one account"),
             _ => return Err(invalid("one parent carries several investment accounts")),
         };
+        let matching_allocs: Vec<_> = history
+            .allocations
+            .iter()
+            .filter(|((p, s, _), _)| *p == parent && *s == sub_entity)
+            .map(|(_, alloc)| alloc)
+            .collect();
+        let acquisition_allocation = match matching_allocs.as_slice() {
+            [] => None,
+            [alloc] => {
+                if alloc.ownership_bps != *bps {
+                    return Err(invalid(
+                        "acquisition allocation ownership_bps disagrees with active OWNS stake",
+                    ));
+                }
+                if let Some(base_unit) = functional_base_unit
+                    && alloc.unit_id != base_unit
+                {
+                    return Err(invalid(
+                        "acquisition allocation unit disagrees with functional base unit",
+                    ));
+                }
+                Some((*alloc).clone())
+            }
+            _ => {
+                return Err(invalid(
+                    "ownership link has active acquisition allocations across multiple units",
+                ));
+            }
+        };
         links.push(Ownership {
             parent,
-            subsidiary: members[subsidiary],
+            subsidiary: sub_entity,
             bps: *bps,
             investment,
             capital: capital.to_vec(),
             nci,
             nci_income,
+            acquisition_allocation,
         });
     }
     links.sort_by_key(|link| (link.parent, link.subsidiary));
@@ -588,7 +724,12 @@ pub(super) fn replay(
             ));
         }
     }
-    let links = ownership(&history, &members, &stock)?;
+    let links = ownership(
+        &history,
+        &members,
+        &stock,
+        cert.functional.then_some(spec.base),
+    )?;
     // Bound the product of independently bounded inputs before deriving any
     // ownership allocations. A small book with many zero-valued units and
     // capital-role accounts must not create an unbounded verification loop.
