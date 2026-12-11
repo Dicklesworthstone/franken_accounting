@@ -894,42 +894,54 @@ fn supported_target_is_little_endian_and_pins_canonical_vector_digests() {
         "trial balance canonical bytes digest drifted on {}",
         std::env::consts::ARCH
     );
-    // The cb423209 foundations registry binds the adopted FastMCP, FrankenSymPy
-    // and FrankenGraphDB revisions. Reinstating the 74861677 lock reproduces
-    // all three previous certificates. See docs/NEGATIVE_EVIDENCE.md.
+    // GOLDEN-CHANGE: 59b0bdb0 (fixed to compile in 0c2da333) appended 8
+    // resource units (id 13..=20: TON..LCFS_CREDIT) to registries/units.toml.
+    // Fresh books created via UnitRegistry::embedded() bind 21 units at
+    // genesis (shifting unit_table_digest, bundle, and report_registries_for_book)
+    // and Statement::evaluate emits lines for all 21 book units (the 8 new
+    // units are all-zero; USD amounts, fold, and tb_bytes are unchanged).
+    // Prior fixture blob: 32a5c2c3abe116622a334ad6ada79824d74b151b.
+    // Prior cb423209 tb_cert / bs_bytes / bs_cert / is_bytes / is_cert / bundle:
+    // b2fe8ceb629d4275339171e19a8e722035355af26c36d53ca0ad96ee4e48aeb5
+    // 07056cf31603a110dfc06a047bf9593f962c2c2c776b4ad9144acab766976dd7
+    // 45e895783177dd653fe1419965189626e79cbad0dac572276aebc42b0d9ff02a
+    // 13ae72509784041793acb4953e665fd241923901c8103d14aa543dabebe67f9e
+    // f4749b6a512432da620d940dd090de2da8aecca2d159b19316beefb5237e0516
+    // da2b4248297b57f06adddaa4d0bc9f8773a6a338003309fece4aa8201869937f
+    // See docs/NEGATIVE_EVIDENCE.md.
     assert_eq!(
         hex32(&book_run_1.tb_cert_digest),
-        "b2fe8ceb629d4275339171e19a8e722035355af26c36d53ca0ad96ee4e48aeb5",
+        "f8839001fa8dee9d21b9bfe6ccf6543da965da060c76dd165f8318cda1b29a61",
         "trial balance certificate digest drifted on {}",
         std::env::consts::ARCH
     );
     assert_eq!(
         hex32(&book_run_1.bs_bytes_digest),
-        "07056cf31603a110dfc06a047bf9593f962c2c2c776b4ad9144acab766976dd7",
+        "3a28105ce44fedb2db736c56120053d33cad2316fe0dd12c2df4ddc1e6e20913",
         "balance sheet canonical bytes digest drifted on {}",
         std::env::consts::ARCH
     );
     assert_eq!(
         hex32(&book_run_1.bs_cert_digest),
-        "45e895783177dd653fe1419965189626e79cbad0dac572276aebc42b0d9ff02a",
+        "073caec76f34def0aaf81ab4a162bc4667cd7b7e8d23a4f54f9e3c1538ba96f4",
         "balance sheet certificate digest drifted on {}",
         std::env::consts::ARCH
     );
     assert_eq!(
         hex32(&book_run_1.is_bytes_digest),
-        "13ae72509784041793acb4953e665fd241923901c8103d14aa543dabebe67f9e",
+        "a5997eea701966342620a2d1fd0c58e1baa537d0b137860669be983acdd133ba",
         "income statement canonical bytes digest drifted on {}",
         std::env::consts::ARCH
     );
     assert_eq!(
         hex32(&book_run_1.is_cert_digest),
-        "f4749b6a512432da620d940dd090de2da8aecca2d159b19316beefb5237e0516",
+        "d141b5b9c7e0ea232c472236a3144f59342c4cad3819423c68dc612308efb92d",
         "income statement certificate digest drifted on {}",
         std::env::consts::ARCH
     );
     assert_eq!(
         hex32(&book_run_1.bundle_digest),
-        "da2b4248297b57f06adddaa4d0bc9f8773a6a338003309fece4aa8201869937f",
+        "3d8306edbc4ff638ab39a4052a306277f8ba7b08cc33f9f999aca0cf7e0392b5",
         "evidence bundle (.fab) digest drifted on {}",
         std::env::consts::ARCH
     );

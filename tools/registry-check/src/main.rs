@@ -4032,7 +4032,7 @@ per_procedure_confusion = ["jet.round_amounts:90:0:0:1200"]
             "{div_err}"
         );
 
-        // If running inside a full git checkout, also assert live advisory report & >100-commit gate.
+        // If running inside a full git checkout, also assert live advisory report & <=100-commit freshness gate.
         if root.join(".git").exists() {
             let advisory = check_evidence_artifact_freshness(&root, &artifacts, None)
                 .expect("advisory freshness report must succeed");
@@ -4043,11 +4043,14 @@ per_procedure_confusion = ["jet.round_amounts:90:0:0:1200"]
                     .all(|row| !row.head_commit.is_empty() && row.commits_behind.is_some()),
                 "every registered artifact commit must resolve in live git history: {advisory:?}"
             );
-            let live_err = check_evidence_artifact_freshness(&root, &artifacts, Some(100))
-                .expect_err("live historical artifacts >100 commits behind HEAD must fail release freshness");
+            let live_fresh = check_evidence_artifact_freshness(&root, &artifacts, Some(100))
+                .expect("refreshed live evidence artifacts must pass 100-commit release freshness");
+            assert_eq!(live_fresh.len(), artifacts.artifacts.len());
             assert!(
-                live_err.contains("FA-ART-CAL-01") && live_err.contains("stale by"),
-                "{live_err}"
+                live_fresh
+                    .iter()
+                    .all(|row| row.commits_behind.is_some_and(|n| n <= 100)),
+                "every registered artifact must be <=100 commits behind HEAD: {live_fresh:?}"
             );
         }
     }

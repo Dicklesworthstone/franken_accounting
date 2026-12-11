@@ -4430,3 +4430,46 @@ under the original producer recovered the same certificate and sequence-16
 publication. The retry recorded one new access event. A capped reader can
 rehearse its admitted sequence. Certification still requires current Produce
 authority, and an unrecorded future sequence is refused before access logging.
+
+## 2026-12-11 — live refresh of FA-ART-CAL/LAB/LEAN uncovered resource-unit and DPOR drift (fa-r8zg.14)
+
+Executing all six registered evidence-artifact producers live on `c0f0907e`
+(`vmi1227854` Linux x86-64 and local macOS Lean 4.12.0) confirmed four
+unchanged witnesses (`FA-ART-LEAN-01`, `FA-ART-CAL-01`, `FA-ART-LAB-02`,
+`FA-ART-LAB-03`) and exposed two genuine witness drifts that had gone unrun
+since `eee09d9a` and `cb423209`:
+
+1. **`FA-ART-LAB-04` and `crates/fa/tests/cross_target_determinism.rs`:**
+   Commit `59b0bdb0` ("Support exact resource units and credit postings while
+   preserving legacy report registries", fixed to compile in `0c2da333`)
+   appended eight resource units (`id = 13..=20`: `TON`, `TONNE`, `KG`, `YD3`,
+   `M3`, `MMBTU`, `RIN`, `LCFS_CREDIT`) to `registries/units.toml`. Fresh books
+   created via `UnitRegistry::embedded()` bind 21 units at genesis (updating
+   `unit_table_digest`, the `.fab` bundle, and `report_registries_for_book`),
+   and `Statement::evaluate` emits zero lines for all 21 book units instead of
+   13. All 36 Genesis seeds, `seed_manifest_sha256`, `schedule_count = 36`,
+   `explored_interleavings = 1`, 4/4 live-vs-lab equalities, the cross-target
+   register `fold` (`3f81b988...`), `tb_bytes` (`12f6deb3...`), all four
+   arithmetic/allocation/FX corpus pins, and the planted encoding negative
+   remained byte-identical.
+2. **`FA-ART-LAB-01` (`prepared_post_and_close_preserve_witnesses_under_dpor_guided_exploration`):**
+   Between `eee09d9a` and `c0f0907e`, `cb423209` upgraded `fgdb` from
+   `b323bd17` to `1f854205` and added indexed historical controls, `47a8b993`
+   added `current_at` revocation checks, and `59b0bdb0` added eight genesis
+   unit rows. Those access-trace changes shifted `DporExplorer`'s derived
+   backtracking seeds on runs 1..11 (`seed_manifest_sha256` moved from
+   `81320602...` to `898b9b03...`). Run 0 (`d58907e9...`), run 12
+   (`0fb79417...`), `schedule_count = 13`, `explored_interleavings = 2`,
+   zero violations, and both outcomes (post wins and close wins) remained
+   byte-identical.
+
+All six manifests, `registries/evidence_artifacts.toml`, and
+`crates/fa/tests/cross_target_determinism.rs` are updated from the live
+producer outputs at `c0f0907e`, and the live-checkout assertion in
+`tools/registry-check/src/main.rs` now requires `Some(100)` release freshness
+to pass while preserving both synthetic stale (>100) and diverged non-ancestor
+negative controls. Prior git blobs retained for attribution:
+- `evidence/lab_campaign/post_vs_close_witness_race.toml`: `d0fea8524a3941a62c8b08af8ee76bcb6063a717`
+- `evidence/lab_campaign/genesis_lab_and_live.toml`: `9c9644d32f7bf4e3b873068e500aae021911983d`
+- `registries/evidence_artifacts.toml`: `24968c2f2dbdbf4259c13c6e6452ea0c9e1070d9`
+- `crates/fa/tests/cross_target_determinism.rs`: `32a5c2c3abe116622a334ad6ada79824d74b151b`
