@@ -384,8 +384,7 @@ fn check_deferred_predicate(
         if word
             && !lexed.punct(at + 1, '.')
             && [
-                "EXISTS", "MATCH", "CALL", "RETURN", "WITH", "UNION", "UNWIND", "OPTIONAL",
-                "YIELD",
+                "EXISTS", "MATCH", "CALL", "RETURN", "WITH", "UNION", "UNWIND", "OPTIONAL", "YIELD",
             ]
             .iter()
             .any(|keyword| lexed.word(at, keyword))
@@ -486,9 +485,10 @@ pub(super) fn prepare(
                 "a metadata edge binding must name exactly one relationship pattern and cannot also name a vertex",
             ));
         }
-        if let Some(&at) = references.iter().find(|&&at| {
-            at < call && !predicates.iter().any(|predicate| predicate.contains(&at))
-        }) {
+        if let Some(&at) = references
+            .iter()
+            .find(|&&at| at < call && !predicates.iter().any(|predicate| predicate.contains(&at)))
+        {
             return Err(refused(
                 lexed,
                 at,
@@ -512,9 +512,10 @@ pub(super) fn prepare(
     if !names.is_empty() {
         let mut all_bindings = source_bindings(lexed, call);
         for predicate in predicates {
-            if !names.iter().any(|name| {
-                !accesses(lexed, name, predicate.start + 1..predicate.end).is_empty()
-            }) {
+            if !names
+                .iter()
+                .any(|name| !accesses(lexed, name, predicate.start + 1..predicate.end).is_empty())
+            {
                 continue;
             }
             check_deferred_predicate(lexed, &predicate, &all_bindings)?;
@@ -522,9 +523,7 @@ pub(super) fn prepare(
                 [lexed.tokens[predicate.start].end..lexed.tokens[predicate.end].start]
                 .trim();
             filters.push(format!("({})", replace_properties(text, &names)?));
-            removals.push(
-                lexed.tokens[predicate.start].start..lexed.tokens[predicate.end].start,
-            );
+            removals.push(lexed.tokens[predicate.start].start..lexed.tokens[predicate.end].start);
         }
         all_bindings.insert("net_legs".to_string());
         let row_expression = lex::lex(continuation)?;

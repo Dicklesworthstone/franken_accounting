@@ -198,7 +198,10 @@ pub struct Native {
     /// day bounds ([`Native::bind_period_range`]).
     period_range: bool,
     open_amount: Option<OpenAmount>,
-    lineage_net: Option<LineageNet>,
+    // The optional lineage stage owns several variable-sized plans. Keep
+    // its allocation behind this private boundary so ordinary selections
+    // do not carry that plan's full inline size.
+    lineage_net: Option<Box<LineageNet>>,
 }
 
 impl Native {
@@ -295,7 +298,7 @@ impl Native {
     /// recorded prefix and supplies its opaque exact net positions.
     #[must_use]
     pub fn lineage_net(&self) -> Option<&LineageNet> {
-        self.lineage_net.as_ref()
+        self.lineage_net.as_deref()
     }
 }
 

@@ -433,12 +433,12 @@ pub(crate) fn compile(
             columns,
         });
     } else {
-        source.lineage_net = Some(LineageNet {
+        source.lineage_net = Some(Box::new(LineageNet {
             input_columns: inputs.len(),
             continuation,
             columns,
             supersessions,
-        });
+        }));
     }
     Ok(source)
 }

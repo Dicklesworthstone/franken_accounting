@@ -866,9 +866,13 @@ fn lineage_metadata_source_where_moves_whole_boolean_predicates_to_native_rows()
             source.push_str(", e.class AS __fa_c3");
         }
         assert_eq!(query.statement(21), source);
-        assert!(query.lineage_net().unwrap().statement(21).ends_with(&format!(
-            "WHERE ({rewritten}) RETURN net_legs",
-        )));
+        assert!(
+            query
+                .lineage_net()
+                .unwrap()
+                .statement(21)
+                .ends_with(&format!("WHERE ({rewritten}) RETURN net_legs",))
+        );
     }
 }
 
@@ -900,8 +904,18 @@ fn lineage_metadata_source_filters_compose_with_inline_later_and_native_filters(
         "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry) WHERE e.class = 3 OR 's.kind' = 'MATCH' \
          CALL fa.lineage_net(t) YIELD net_legs RETURN s.reason_code, net_legs",
     );
-    assert!(unchanged.statement(22).contains("WHERE e.class = 3 OR 's.kind' = 'MATCH' RETURN"));
-    assert!(!unchanged.lineage_net().unwrap().statement(22).contains(" WHERE "));
+    assert!(
+        unchanged
+            .statement(22)
+            .contains("WHERE e.class = 3 OR 's.kind' = 'MATCH' RETURN")
+    );
+    assert!(
+        !unchanged
+            .lineage_net()
+            .unwrap()
+            .statement(22)
+            .contains(" WHERE ")
+    );
 }
 
 #[test]
@@ -939,7 +953,11 @@ fn lineage_metadata_deferred_where_refuses_graph_reads_and_later_bindings() {
         let continuation = format!(
             "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry) CALL fa.lineage_net(t) YIELD net_legs RETURN {expression}, s.kind, net_legs",
         );
-        assert!(refused(&continuation).message.contains("local iterator bindings"));
+        assert!(
+            refused(&continuation)
+                .message
+                .contains("local iterator bindings")
+        );
     }
     let (_, fresh) = native(
         "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry) CALL fa.lineage_net(t) YIELD net_legs \
@@ -954,9 +972,17 @@ fn lineage_metadata_deferred_where_refuses_graph_reads_and_later_bindings() {
     );
     assert!(refused(&forward).message.contains("later MATCH"));
     let yield_read = format!("{head}s.kind = 'Reverses' AND net_legs IS NOT NULL{tail}");
-    assert!(refused(&yield_read).message.contains("before CALL yields it"));
+    assert!(
+        refused(&yield_read)
+            .message
+            .contains("before CALL yields it")
+    );
     let pattern = "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry {class:s.reason_code}) CALL fa.lineage_net(t) YIELD net_legs RETURN net_legs";
-    assert!(refused(pattern).message.contains("not other pattern expressions"));
+    assert!(
+        refused(pattern)
+            .message
+            .contains("not other pattern expressions")
+    );
 }
 
 #[test]
