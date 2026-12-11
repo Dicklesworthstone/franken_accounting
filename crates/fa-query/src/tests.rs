@@ -611,8 +611,8 @@ fn a_pipeline_refuses_unbound_calls_ambiguous_names_and_unsupported_shapes() {
 
 #[test]
 fn lineage_net_is_a_pure_entry_stage_after_the_native_source() {
-    // The plan's example is valid profile syntax. The substrate separately
-    // checks whether kind/reason_code exist in the stored graph schema.
+    // The plan's example derives metadata from the immutable payloads, so
+    // old native edges need no kind/reason_code property backfill.
     let text = "MATCH (e:Entry)-[s:SUPERSEDES {kind:'Restates'}]->(t:Entry) \
                 CALL fa.lineage_net(t) YIELD net_legs \
                 RETURN t, e, s.reason_code, net_legs \
@@ -623,15 +623,21 @@ fn lineage_net_is_a_pure_entry_stage_after_the_native_source() {
     assert!(query.aggregation().is_none());
     assert_eq!(
         query.statement(42),
-        "MATCH (e:Entry)-[s:SUPERSEDES {kind:'Restates'}]->(t:Entry), (t)-[:IN_PERIOD]->(__fa_period:Period) FOR SYSTEM_TIME AS OF SEQ 42 WHERE __fa_period.code = 'FY2024-Q4' RETURN t AS __fa_c0, e AS __fa_c1, s.reason_code AS __fa_c2"
+        "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry), (t)-[:IN_PERIOD]->(__fa_period:Period) FOR SYSTEM_TIME AS OF SEQ 42 WHERE __fa_period.code = 'FY2024-Q4' RETURN t AS __fa_c0, e AS __fa_c1, s AS __fa_c2"
     );
     let stage = query.lineage_net().unwrap();
     assert_eq!(stage.input_columns(), 3);
     assert_eq!(stage.parameter(), "__fa_rows");
     assert_eq!(stage.columns(), ["t", "e", "s.reason_code", "net_legs"]);
+    let metadata = &stage.supersessions()[0];
+    assert_eq!(metadata.correction_column(), 1);
+    assert_eq!(metadata.target_column(), 0);
+    assert_eq!(metadata.edge_column(), 2);
+    assert_eq!(metadata.kind_parameter(), "s0_kind");
+    assert_eq!(metadata.reason_code_parameter(), "s0_reason_code");
     assert_eq!(
         stage.statement(42),
-        "UNWIND $__fa_rows AS __fa_row FOR SYSTEM_TIME AS OF SEQ 42 WITH __fa_row.c0 AS __fa_c0, __fa_row.c1 AS __fa_c1, __fa_row.c2 AS __fa_c2, __fa_row.net_legs AS net_legs RETURN __fa_c0, __fa_c1, __fa_c2, net_legs;"
+        "UNWIND $__fa_rows AS __fa_row FOR SYSTEM_TIME AS OF SEQ 42 WITH __fa_row.c0 AS __fa_c0, __fa_row.c1 AS __fa_c1, __fa_row.c2 AS __fa_c2, __fa_row.net_legs AS net_legs, __fa_row.s0_kind AS __fa_s0_kind, __fa_row.s0_reason_code AS __fa_s0_reason_code WHERE __fa_s0_kind = 'Restates' RETURN __fa_c0, __fa_c1, __fa_s0_reason_code, net_legs;"
     );
     let (certified, same) = native(&format!("EXPLAIN (CERTIFICATE) {text}"));
     assert!(certified.certify);
@@ -640,6 +646,7 @@ fn lineage_net_is_a_pure_entry_stage_after_the_native_source() {
         "MATCH (e:Entry) CALL fa.lineage_net(e) YIELD net_legs RETURN net_legs AS positions;",
     );
     assert_eq!(aliased.lineage_net().unwrap().columns(), ["positions"]);
+    assert!(aliased.lineage_net().unwrap().supersessions().is_empty());
 }
 
 #[test]
@@ -664,15 +671,15 @@ fn lineage_source_selectors_and_carried_properties_survive_historical_range_bind
         DateDay::parse("2026-03-31").unwrap().0,
     )));
     assert!(source.contains("AND (e.class = 3)"));
-    assert!(source.ends_with("RETURN t AS __fa_c0, s.reason_code AS __fa_c1"));
+    assert!(source.ends_with("RETURN t AS __fa_c0, e AS __fa_c1, s AS __fa_c2"));
     assert!(!source.contains("s.reason_code = 2"));
     assert_eq!(query.bound_period_range(&source, 17), Some((100, 200)));
     let stage = bound.lineage_net().unwrap();
-    assert_eq!(stage.input_columns(), 2);
+    assert_eq!(stage.input_columns(), 3);
     assert_eq!(stage.columns(), ["target", "reason", "positions"]);
     assert_eq!(
         stage.statement(17),
-        "UNWIND $__fa_rows AS __fa_row FOR SYSTEM_TIME AS OF SEQ 17 WITH __fa_row.c0 AS __fa_c0, __fa_row.c1 AS __fa_c1, __fa_row.net_legs AS net_legs WHERE __fa_c1 = 2 RETURN __fa_c0 AS target, __fa_c1 AS reason, net_legs AS positions ORDER BY reason DESC SKIP 1 LIMIT 5"
+        "UNWIND $__fa_rows AS __fa_row FOR SYSTEM_TIME AS OF SEQ 17 WITH __fa_row.c0 AS __fa_c0, __fa_row.c1 AS __fa_c1, __fa_row.c2 AS __fa_c2, __fa_row.net_legs AS net_legs, __fa_row.s0_kind AS __fa_s0_kind, __fa_row.s0_reason_code AS __fa_s0_reason_code WHERE __fa_s0_reason_code = 2 RETURN __fa_c0 AS target, __fa_s0_reason_code AS reason, net_legs AS positions ORDER BY reason DESC SKIP 1 LIMIT 5"
     );
     let (_, with_legs) = native(
         "MATCH (e:Entry)-[:HAS_LEG]->(l:Leg), (other:Entry)-[:HAS_LEG]->(m:Leg) \
@@ -685,6 +692,193 @@ fn lineage_source_selectors_and_carried_properties_survive_historical_range_bind
     assert!(!source.contains("l._fa_effective_day"));
     assert!(!source.contains("m._fa_effective_day"));
     assert!(!source.contains("other._fa_effective_day"));
+}
+
+#[test]
+fn lineage_metadata_filters_remain_native_conjunctions_with_carried_values() {
+    let (_, query) = native(
+        "MATCH (e:Entry)-[s:SUPERSEDES {kind:'Reverses', reason_code:4}]->(t:Entry)-[:IN_PERIOD]->(p:Period) \
+         WHERE e.class = 3 CALL fa.lineage_net(t) YIELD net_legs \
+         WHERE s.reason_code = 2 OR p.code = 'A' \
+         RETURN p.code, s.kind AS correction_kind, s.reason_code, 's.kind:s.reason_code' AS literal, net_legs \
+         ORDER BY s.reason_code DESC, correction_kind SKIP 1 LIMIT 2",
+    );
+    assert_eq!(
+        query.statement(12),
+        "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry)-[:IN_PERIOD]->(p:Period) FOR SYSTEM_TIME AS OF SEQ 12 WHERE e.class = 3 RETURN t AS __fa_c0, e AS __fa_c1, s AS __fa_c2, p.code AS __fa_c3",
+    );
+    let stage = query.lineage_net().unwrap();
+    assert_eq!(stage.supersessions().len(), 1);
+    assert_eq!(stage.input_columns(), 4);
+    assert_eq!(
+        stage.columns(),
+        [
+            "p.code",
+            "correction_kind",
+            "s.reason_code",
+            "literal",
+            "net_legs"
+        ],
+    );
+    let statement = stage.statement(12);
+    assert!(statement.contains(
+        "WHERE (__fa_s0_kind = 'Reverses' AND __fa_s0_reason_code = 4) AND (__fa_s0_reason_code = 2 OR __fa_c3 = 'A')",
+    ));
+    assert!(statement.ends_with(
+        "RETURN __fa_c3, __fa_s0_kind AS correction_kind, __fa_s0_reason_code, 's.kind:s.reason_code' AS literal, net_legs ORDER BY __fa_s0_reason_code DESC, correction_kind SKIP 1 LIMIT 2",
+    ));
+}
+
+#[test]
+fn lineage_metadata_binds_each_directed_edge_and_reuses_shared_entry_columns() {
+    let (_, query) = native(
+        "MATCH (e:Entry)-[sa:SUPERSEDES {kind:'Reverses'}]->(t:Entry), \
+         (t:Entry)<-[sb:SUPERSEDES {reason_code:2}]-(other:Entry) \
+         CALL fa.lineage_net(t) YIELD net_legs \
+         RETURN sa.kind, sb.kind, sa.reason_code, sb.reason_code, net_legs",
+    );
+    assert_eq!(
+        query.statement(8),
+        "MATCH (e:Entry)-[sa:SUPERSEDES]->(t:Entry), (t:Entry)<-[sb:SUPERSEDES]-(other:Entry) FOR SYSTEM_TIME AS OF SEQ 8 RETURN t AS __fa_c0, e AS __fa_c1, sa AS __fa_c2, other AS __fa_c3, sb AS __fa_c4",
+    );
+    let stage = query.lineage_net().unwrap();
+    assert_eq!(stage.input_columns(), 5);
+    assert_eq!(stage.supersessions().len(), 2);
+    let first = &stage.supersessions()[0];
+    let second = &stage.supersessions()[1];
+    assert_eq!(first.correction_column(), 1);
+    assert_eq!(first.target_column(), 0);
+    assert_eq!(first.edge_column(), 2);
+    assert_eq!(second.correction_column(), 3);
+    assert_eq!(second.target_column(), 0);
+    assert_eq!(second.edge_column(), 4);
+    assert_eq!(second.kind_parameter(), "s1_kind");
+    assert_eq!(second.reason_code_parameter(), "s1_reason_code");
+    assert!(stage.statement(8).ends_with(
+        "WHERE __fa_s0_kind = 'Reverses' AND __fa_s1_reason_code = 2 RETURN __fa_s0_kind, __fa_s1_kind, __fa_s0_reason_code, __fa_s1_reason_code, net_legs",
+    ));
+}
+
+#[test]
+fn lineage_metadata_removes_only_map_bytes_at_original_comment_and_selector_offsets() {
+    let text = "  /* prefix */ EXPLAIN (CERTIFICATE) \
+                MATCH (e:Entry {class:3})-[s:SUPERSEDES /* map */ {kind:'Re''states', reason_code:2}]->(t:Entry) \
+                FOR PERIOD 'FY2026-P03' CALL fa.lineage_net(t) YIELD net_legs \
+                RETURN s.reason_code AS reason, net_legs;";
+    let (profile, query) = native(text);
+    assert!(profile.certify);
+    assert!(query.statement(9).starts_with(
+        "MATCH (e:Entry {class:3})-[s:SUPERSEDES]->(t:Entry), (t)-[:IN_PERIOD]->(__fa_period:Period)",
+    ));
+    assert!(
+        query
+            .statement(9)
+            .contains("__fa_period.code = 'FY2026-P03'")
+    );
+    assert!(query.lineage_net().unwrap().statement(9).ends_with(
+        "WHERE __fa_s0_kind = 'Re''states' AND __fa_s0_reason_code = 2 RETURN __fa_s0_reason_code AS reason, net_legs;",
+    ));
+}
+
+#[test]
+fn lineage_metadata_refuses_ambiguous_or_nonmonetary_relationship_witnesses() {
+    let good = "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry) CALL fa.lineage_net(t) YIELD net_legs RETURN s.kind, s.reason_code, net_legs";
+    for text in [
+        good.replace("(e:Entry)", "(e:BankUnmatch)"),
+        good.replace("(e:Entry)", "(e)"),
+        good.replace("(e:Entry)", "(e:Entry|BankUnmatch)"),
+        good.replace("-[s:SUPERSEDES]->", "-[s:SUPERSEDES]-"),
+        good.replace("-[s:SUPERSEDES]->", "<-[s:SUPERSEDES]->"),
+        good.replace("[s:SUPERSEDES]", "[s:SUPERSEDES|IN_BOOK]"),
+        good.replace("[s:SUPERSEDES]", "[s:IN_BOOK|SUPERSEDES]"),
+        good.replace("[s:SUPERSEDES]", "[s:SUPERSEDES*1..2]"),
+        good.replace("->(t:Entry)", "->{1,2}(t:Entry)"),
+        good.replace(" CALL", ", (e:Entry)-[s:SUPERSEDES]->(other:Entry) CALL"),
+        good.replace(" CALL", ", (a:Account)-[s:IN_BOOK]->(b:Book) CALL"),
+        good.replace(" CALL", ", (s:Entry) CALL"),
+        good.replace("RETURN s.kind", "RETURN s.kind.extra"),
+        good.replace("RETURN s.kind", "RETURN s.kind[0]"),
+        good.replace("RETURN s.kind", "RETURN e.s.kind"),
+    ] {
+        assert_eq!(refused(&text).law, Law::Profile, "{text}");
+    }
+    let anonymous = "MATCH (e:Entry)-[:SUPERSEDES {kind:'Reverses'}]->(t:Entry) CALL fa.lineage_net(t) YIELD net_legs RETURN net_legs";
+    assert!(refused(anonymous).message.contains("named directed"));
+}
+
+#[test]
+fn lineage_metadata_inline_maps_require_complete_unique_scalar_literals() {
+    let good = "MATCH (e:Entry)-[s:SUPERSEDES {kind:'Reverses',reason_code:2}]->(t:Entry) CALL fa.lineage_net(t) YIELD net_legs RETURN s.kind, net_legs";
+    for replacement in [
+        "kind:Reverses",
+        "kind:'Reverses' + 'suffix'",
+        "kind:2",
+        "kind:'Reverses',kind:'Restates'",
+        "reason_code:2,reason_code:4",
+        "reason_code:'2'",
+        "reason_code:2 + 2",
+        "reason_code:-1",
+        "reason_code:65536",
+        "kind:'Reverses',disposition:1",
+        "kind:'Reverses',",
+    ] {
+        let text = good.replace("kind:'Reverses',reason_code:2", replacement);
+        assert_eq!(refused(&text).law, Law::Profile, "{text}");
+    }
+    for replacement in [
+        "reason_code:0",
+        "reason_code:65535",
+        "kind:'UnregisteredKind'",
+    ] {
+        let (_, query) = native(&good.replace("kind:'Reverses',reason_code:2", replacement));
+        assert_eq!(query.lineage_net().unwrap().supersessions().len(), 1);
+    }
+}
+
+#[test]
+fn lineage_metadata_source_where_is_refused_without_splitting_boolean_predicates() {
+    for predicate in [
+        "s.kind = 'Reverses'",
+        "e.class = 3 AND s.reason_code = 2",
+        "s.kind = 'Reverses' OR e.class = 3",
+    ] {
+        let text = format!(
+            "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry) WHERE {predicate} \
+             CALL fa.lineage_net(t) YIELD net_legs RETURN net_legs",
+        );
+        let refusal = refused(&text);
+        assert_eq!(refusal.law, Law::Profile);
+        assert!(refusal.message.contains("move kind/reason_code WHERE"));
+        assert!(refusal.fix.contains("after CALL"));
+        assert!(text[refusal.at..].starts_with("s."));
+    }
+}
+
+#[test]
+fn lineage_without_metadata_retains_original_source_and_continuation_bytes() {
+    let (_, query) = native(
+        "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry) WHERE e.class = 3 \
+         CALL fa.lineage_net(t) YIELD net_legs RETURN t, e, s, net_legs",
+    );
+    assert_eq!(
+        query.statement(11),
+        "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry) FOR SYSTEM_TIME AS OF SEQ 11 WHERE e.class = 3 RETURN t AS __fa_c0, e AS __fa_c1, s AS __fa_c2",
+    );
+    let stage = query.lineage_net().unwrap();
+    assert!(stage.supersessions().is_empty());
+    assert_eq!(
+        stage.statement(11),
+        "UNWIND $__fa_rows AS __fa_row FOR SYSTEM_TIME AS OF SEQ 11 WITH __fa_row.c0 AS __fa_c0, __fa_row.c1 AS __fa_c1, __fa_row.c2 AS __fa_c2, __fa_row.net_legs AS net_legs RETURN __fa_c0, __fa_c1, __fa_c2, net_legs",
+    );
+    let (_, ordinary) = native(
+        "MATCH (e:Entry) CALL fa.lineage_net(e) YIELD net_legs RETURN e.kind, e.reason_code, net_legs",
+    );
+    assert!(ordinary.lineage_net().unwrap().supersessions().is_empty());
+    assert!(
+        ordinary
+            .statement(11)
+            .ends_with("RETURN e AS __fa_c0, e.kind AS __fa_c1, e.reason_code AS __fa_c2",)
+    );
 }
 
 #[test]

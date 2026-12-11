@@ -1,5 +1,5 @@
-//! Large canonical Entries exercise the production posting and batch paths.
-//! Fragment boundaries must never split an accounting entry or change its legs.
+//! Canonical Entry roots and fragments exercise production posting and batches.
+//! Storage versions cannot rewrite an Entry or split its accounting legs.
 
 use super::*;
 use fa_journal::entry_storage;
@@ -7,6 +7,53 @@ use fa_model::symbols::label;
 
 fn large_legs(h: &Harness) -> Vec<LegPayload> {
     (1..=256).flat_map(|amount| h.rent_legs(amount)).collect()
+}
+
+#[test]
+fn coherent_entry_root_rewrite_and_restoration_are_not_original_publications() {
+    let mut h = harness();
+    let proposal = h.proposal(h.rent_legs(100), b"original-root", EntryClass::ORIGINAL);
+    let posted = h.post(h.request(proposal, &["post"])).unwrap();
+    let intact = posted.recorded_at();
+    let vid = posted.entry_ref().vid;
+    let root = h.db.vertex_at(vid, intact).unwrap().unwrap();
+    let original = entry_storage::decode_at(&h.db, &root, intact).unwrap();
+    assert!(original.encode().unwrap().len() <= 4096);
+    assert!(entry_storage::is_original(&h.db, &root).unwrap());
+
+    let mut proposal = original.proposal.clone();
+    proposal.legs = h.rent_legs(200);
+    proposal.unit_totals = EntryPayload::fold_unit_totals(&proposal.legs).unwrap();
+    let changed = proposal
+        .seal(original.approvals.clone(), original.plan_certificate)
+        .unwrap();
+    assert_ne!(changed.entry_digest, original.entry_digest);
+
+    // Both adversarial roots have fully coherent payloads and mirrors. The
+    // second write even restores the exact original canonical Entry bytes.
+    for candidate in [&changed, &original] {
+        let mut rewrite = fgdb::WriteBatch::new(relation::HAS_LEG);
+        for (key, value) in entry_storage::stored_mirrors(candidate).unwrap() {
+            rewrite.set_vertex_property(vid, key, Some(value));
+        }
+        h.write_raw(rewrite);
+        let at = h.db.frontier().unwrap();
+        let rewritten = h.db.vertex_at(vid, at).unwrap().unwrap();
+        assert!(rewritten.created_at > intact);
+        assert!(entry_storage::mirrors_match(&rewritten, candidate).unwrap());
+        assert_eq!(
+            entry_storage::decode_at(&h.db, &rewritten, at).unwrap(),
+            *candidate
+        );
+        assert!(!entry_storage::is_original(&h.db, &rewritten).unwrap());
+
+        let historical = h.db.vertex_at(vid, intact).unwrap().unwrap();
+        assert!(entry_storage::is_original(&h.db, &historical).unwrap());
+        assert_eq!(
+            entry_storage::decode_at(&h.db, &historical, intact).unwrap(),
+            original
+        );
+    }
 }
 
 #[test]

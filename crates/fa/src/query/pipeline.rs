@@ -14,12 +14,15 @@ use fgdb_types::CanonicalDecimal;
 
 use super::*;
 
+mod supersession;
+
 /// One native list parameter is bounded by the pinned foundation to 64 KiB.
 /// We refuse a larger source rather than truncate it or execute batches with
 /// different grouping, ordering or pagination semantics.
 const MAX_PARAMETER_BYTES: usize = 64 * 1024;
 const PARAMETER_DOMAIN: &[u8] = b"fa:query-open-amount-parameters:v1";
 const LINEAGE_PARAMETER_DOMAIN: &[u8] = b"fa:query-lineage-net-parameters:v1";
+const LINEAGE_METADATA_PARAMETER_DOMAIN: &[u8] = b"fa:query-lineage-net-supersession-parameters:v1";
 
 /// Both procedures share native row semantics and replay, but their derived
 /// values have distinct commitment domains. Existing open-amount transcripts
@@ -62,7 +65,10 @@ impl<'a> Procedure<'a> {
     fn parameters_digest(self, parameters: &GqlParameters) -> [u8; 32] {
         let domain = match self {
             Self::OpenAmount(_) => PARAMETER_DOMAIN,
-            Self::LineageNet(_) => LINEAGE_PARAMETER_DOMAIN,
+            Self::LineageNet(procedure) if procedure.supersessions().is_empty() => {
+                LINEAGE_PARAMETER_DOMAIN
+            }
+            Self::LineageNet(_) => LINEAGE_METADATA_PARAMETER_DOMAIN,
         };
         domain_digest(domain, &[&parameters.canonical_bytes()])
     }
@@ -252,11 +258,21 @@ fn lineage_parameters(
     procedure: &LineageNet,
     rows: Vec<Vec<QueryValue>>,
     entries: &[(VId, fa_model::Entry, CommitSeq)],
+    additional_metadata: &BTreeMap<VId, fa_model::Entry>,
     seq: CommitSeq,
 ) -> Result<GqlParameters, Refusal> {
     if rows.len() as u64 > MAX_QUERY_ROWS {
         return Err(invalid("lineage_net exceeds its 10,000 source row bound"));
     }
+    let metadata_entries = if procedure.supersessions().is_empty() {
+        BTreeMap::new()
+    } else {
+        entries
+            .iter()
+            .map(|(vid, entry, _)| (*vid, entry))
+            .chain(additional_metadata.iter().map(|(vid, entry)| (*vid, entry)))
+            .collect::<BTreeMap<_, _>>()
+    };
     let mut requested = BTreeSet::new();
     for row in &rows {
         if row.len() != procedure.input_columns() {
@@ -307,7 +323,10 @@ fn lineage_parameters(
                 }
             }
         };
-        let mut fields = Vec::with_capacity(row.len() + 1);
+        let mut fields = Vec::with_capacity(row.len() + 1 + 2 * procedure.supersessions().len());
+        for metadata in procedure.supersessions() {
+            fields.extend(supersession::fields(metadata, &row, &metadata_entries)?);
+        }
         for (i, value) in row.into_iter().enumerate() {
             let GraphAggregateValue::Value(value) = value else {
                 return Err(invalid(
@@ -368,7 +387,16 @@ fn derive_parameters<V: Vfs + Clone>(
         Procedure::LineageNet(procedure) => {
             crate::certificate::context_at(db, book, seq)?;
             let entries = fa_registers::entries_at(db, book, seq)?;
-            Ok(lineage_parameters(book, procedure, rows, &entries, seq))
+            let additional_metadata =
+                supersession::authenticate_endpoints(db, book, procedure, &rows, &entries, seq)?;
+            Ok(lineage_parameters(
+                book,
+                procedure,
+                rows,
+                &entries,
+                &additional_metadata,
+                seq,
+            ))
         }
     }
 }

@@ -9,6 +9,8 @@ use fa_time::{DateDay, EffectiveSelector};
 use crate::lex::{Kind, Lexed};
 use crate::{Law, Native, Refusal, Selectors, aggregate, clause_word, law, lex, native};
 
+mod supersession;
+
 const FIX: &str = "MATCH (l:Leg)-[:IN_UNIT]->(u:Unit) CALL fa.open_amount(l) YIELD open, age_days WHERE age_days > 90 RETURN u.code, SUM(open) AS exposure EFFECTIVE AT '2026-03-31'";
 const LINEAGE_FIX: &str = "MATCH (e:Entry)-[:SUPERSEDES]->(t:Entry) CALL fa.lineage_net(t) YIELD net_legs RETURN t, e, net_legs FOR PERIOD 'FY2026-P03'";
 
@@ -55,6 +57,7 @@ impl OpenAmount {
         continuation_statement(
             self.input_columns,
             &["open", "age_days"],
+            &[],
             &self.continuation,
             known_at,
         )
@@ -79,6 +82,49 @@ pub struct LineageNet {
     input_columns: usize,
     continuation: String,
     columns: Vec<String>,
+    supersessions: Vec<SupersessionMetadata>,
+}
+
+/// One journal-backed metadata projection for a named `SUPERSEDES` edge.
+/// The source read carries its correction Entry, target Entry and edge
+/// identity. The caller authenticates those identities against the historical
+/// payload before supplying the two scalar fields to the continuation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SupersessionMetadata {
+    correction_column: usize,
+    target_column: usize,
+    edge_column: usize,
+    kind_parameter: String,
+    reason_code_parameter: String,
+}
+
+impl SupersessionMetadata {
+    #[must_use]
+    pub const fn correction_column(&self) -> usize {
+        self.correction_column
+    }
+
+    #[must_use]
+    pub const fn target_column(&self) -> usize {
+        self.target_column
+    }
+
+    #[must_use]
+    pub const fn edge_column(&self) -> usize {
+        self.edge_column
+    }
+
+    /// Map field carrying the exact registered kind name as text.
+    #[must_use]
+    pub fn kind_parameter(&self) -> &str {
+        &self.kind_parameter
+    }
+
+    /// Map field carrying the journal's literal u16 reason code as an integer.
+    #[must_use]
+    pub fn reason_code_parameter(&self) -> &str {
+        &self.reason_code_parameter
+    }
 }
 
 impl LineageNet {
@@ -95,12 +141,21 @@ impl LineageNet {
         "__fa_rows"
     }
 
+    /// Metadata derived from immutable payloads, never from optional edge
+    /// properties. The source row bound applies before any inline metadata
+    /// filter is evaluated in the continuation.
+    #[must_use]
+    pub fn supersessions(&self) -> &[SupersessionMetadata] {
+        &self.supersessions
+    }
+
     /// Native row continuation at the source's recorded prefix.
     #[must_use]
     pub fn statement(&self, known_at: u64) -> String {
         continuation_statement(
             self.input_columns,
             &["net_legs"],
+            &self.supersessions,
             &self.continuation,
             known_at,
         )
@@ -116,6 +171,7 @@ impl LineageNet {
 fn continuation_statement(
     input_columns: usize,
     yields: &[&str],
+    supersessions: &[SupersessionMetadata],
     continuation: &str,
     known_at: u64,
 ) -> String {
@@ -127,6 +183,11 @@ fn continuation_statement(
             .iter()
             .map(|name| format!("__fa_row.{name} AS {name}")),
     );
+    for metadata in supersessions {
+        for field in [metadata.kind_parameter(), metadata.reason_code_parameter()] {
+            carried.push(format!("__fa_row.{field} AS __fa_{field}"));
+        }
+    }
     format!(
         "UNWIND $__fa_rows AS __fa_row FOR SYSTEM_TIME AS OF SEQ {known_at} WITH {} {continuation}",
         carried.join(", "),
@@ -331,10 +392,19 @@ pub(crate) fn compile(
     };
     let columns = output_columns(lexed, returned, procedure == Procedure::LineageNet)?;
     let mut inputs = vec![input.to_string()];
+    let (prefix, continuation, supersessions) = if procedure == Procedure::LineageNet {
+        supersession::prepare(lexed, call, &continuation, &mut inputs)?
+    } else {
+        (
+            lexed.text[..call_start].trim().to_string(),
+            continuation,
+            Vec::new(),
+        )
+    };
     let continuation = carry(&continuation, &bindings, &mut inputs, procedure)?;
     let source = format!(
         "{} RETURN {}",
-        lexed.text[..call_start].trim(),
+        prefix,
         inputs
             .iter()
             .enumerate()
@@ -367,6 +437,7 @@ pub(crate) fn compile(
             input_columns: inputs.len(),
             continuation,
             columns,
+            supersessions,
         });
     }
     Ok(source)

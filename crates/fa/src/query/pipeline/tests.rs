@@ -9,6 +9,9 @@ use fa_money::{Amount, Side, UnitId, UnitRegistry};
 use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fgdb_types::{CommitSeq, VId};
 
+#[path = "metadata_tests.rs"]
+mod metadata_tests;
+
 const BOOK: Id128 = Id128([0x95; 16]);
 const PRINCIPAL: VId = VId(7);
 

@@ -23,6 +23,17 @@ pub fn is_stored_entry_payload(encoded: &[u8]) -> bool {
     object::is_payload_for(ObjectKind::Entry, encoded)
 }
 
+/// Whether an authorized Entry root is its immutable first publication.
+/// Native `created_at` starts the current content version, not necessarily
+/// the vertex's lifetime. Two historical point reads distinguish an original
+/// root from a coherent rewrite or an exact restoration of its earlier bytes.
+/// Callers admit the root and selector before this check and separately ensure
+/// that the supplied row belongs to that prefix. Unavailable native history
+/// propagates as a read error; this check never scans or reconstructs a journal.
+pub fn is_original<V: Vfs + Clone>(db: &Database<V>, row: &VertexRow) -> Result<bool, KernelError> {
+    crate::outcome::original(db, row)
+}
+
 /// A control retry may share its ordinary key namespace with a monetary
 /// Entry. Reject another class from selection mirrors before observing any
 /// fragments under authority that admitted only the requested control.
