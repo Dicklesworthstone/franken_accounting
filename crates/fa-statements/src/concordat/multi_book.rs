@@ -26,9 +26,12 @@ use super::{
     ConcordatError, ConsolidationInput, ConsolidationRun, EntityMemberInput, IncomeInput,
     IntercompanyPairKind, MAX_ENTITIES, MAX_IC_PAIRS, MatchedIntercompanyPair,
     OpeningIntercompanyPair, OwnershipSpec, StockIntercompanyEndpoint, StockIntercompanyPair,
-    consolidate_declared_with_stock_attribution,
+    consolidate_declared_with_acquisitions,
 };
 use crate::{Account, AccountBalance};
+
+pub(super) mod acquisition;
+pub use acquisition::{AcquisitionAllocation, AcquisitionComponent};
 
 pub const MULTI_BOOK_INPUT_FORMAT: &[u8] = b"fa:multi-book-consolidation-input:v1";
 pub const MULTI_BOOK_RUN_FORMAT: &[u8] = b"fa:multi-book-consolidation-run:v1";
@@ -1356,6 +1359,23 @@ fn merge_adjustment_rows(
     Ok(())
 }
 
+fn derived_accounts(
+    input: &MultiBookConsolidationInput,
+    sources: &PreparedSources<'_>,
+) -> BTreeSet<u128> {
+    let mut reserved = BTreeSet::new();
+    for owner in &input.ownership {
+        reserved.insert(owner.investment_account_id);
+        reserved.extend(owner.subsidiary_equity_account_ids.iter().copied());
+        reserved.extend(owner.nci_equity_account_id);
+        reserved.extend(owner.nci_income_account_id);
+    }
+    for endpoints in sources.pairs.values() {
+        reserved.extend(endpoints.iter().map(|endpoint| endpoint.group_account));
+    }
+    reserved
+}
+
 fn apply_group_adjustments(
     input: &MultiBookConsolidationInput,
     adjustments: &GroupAdjustments,
@@ -1377,16 +1397,7 @@ fn apply_group_adjustments(
     }
     let accounts = chart_index(&input.accounts, "group adjustment chart")?;
     let mapping = accounts.keys().map(|&id| (id, id)).collect();
-    let mut reserved = BTreeSet::new();
-    for owner in &input.ownership {
-        reserved.insert(owner.investment_account_id);
-        reserved.extend(owner.subsidiary_equity_account_ids.iter().copied());
-        reserved.extend(owner.nci_equity_account_id);
-        reserved.extend(owner.nci_income_account_id);
-    }
-    for endpoints in sources.pairs.values() {
-        reserved.extend(endpoints.iter().map(|endpoint| endpoint.group_account));
-    }
+    let reserved = derived_accounts(input, sources);
     let entities: BTreeMap<_, _> = sources
         .stock
         .iter()
@@ -1452,7 +1463,7 @@ fn apply_group_adjustments(
 pub fn consolidate_multi_book(
     input: &MultiBookConsolidationInput,
 ) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_multi_book_inner(input, None, &[], &[])
+    consolidate_multi_book_with_acquisitions(input, &[], &[], None, &[])
 }
 
 /// Include authenticated reporting-currency group adjustments after chart
@@ -1464,7 +1475,7 @@ pub fn consolidate_multi_book_with_adjustments(
     input: &MultiBookConsolidationInput,
     adjustments: &GroupAdjustments,
 ) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_multi_book_inner(input, Some(adjustments), &[], &[])
+    consolidate_multi_book_with_acquisitions(input, &[], &[], Some(adjustments), &[])
 }
 
 /// Include independently retained prior income-pair attribution in stock.
@@ -1474,7 +1485,7 @@ pub fn consolidate_multi_book_with_openings(
     input: &MultiBookConsolidationInput,
     openings: &[OpeningIntercompanyContribution],
 ) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_multi_book_inner(input, None, openings, &[])
+    consolidate_multi_book_with_acquisitions(input, openings, &[], None, &[])
 }
 
 pub fn consolidate_multi_book_with_openings_and_adjustments(
@@ -1482,7 +1493,7 @@ pub fn consolidate_multi_book_with_openings_and_adjustments(
     openings: &[OpeningIntercompanyContribution],
     adjustments: &GroupAdjustments,
 ) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_multi_book_inner(input, Some(adjustments), openings, &[])
+    consolidate_multi_book_with_acquisitions(input, openings, &[], Some(adjustments), &[])
 }
 
 /// Eliminate complete nominal/earned-equity stock portions for income pairs
@@ -1494,7 +1505,7 @@ pub fn consolidate_multi_book_with_stock_attribution(
     openings: &[OpeningIntercompanyContribution],
     attributions: &[IntercompanyStockAttribution],
 ) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_multi_book_inner(input, None, openings, attributions)
+    consolidate_multi_book_with_acquisitions(input, openings, attributions, None, &[])
 }
 
 pub fn consolidate_multi_book_with_stock_attribution_and_adjustments(
@@ -1503,14 +1514,20 @@ pub fn consolidate_multi_book_with_stock_attribution_and_adjustments(
     attributions: &[IntercompanyStockAttribution],
     adjustments: &GroupAdjustments,
 ) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_multi_book_inner(input, Some(adjustments), openings, attributions)
+    consolidate_multi_book_with_acquisitions(input, openings, attributions, Some(adjustments), &[])
 }
 
-fn consolidate_multi_book_inner(
+/// Include reviewed purchase allocations for direct, wholly owned subsidiaries.
+/// The adapter authenticates the acquisition-date basis, account roles and
+/// approvals. The engine proves the bound amounts against the mapped member
+/// balances and emits stock eliminations without changing member income.
+/// An empty allocation set preserves the original computation and digest.
+pub fn consolidate_multi_book_with_acquisitions(
     input: &MultiBookConsolidationInput,
-    adjustments: Option<&GroupAdjustments>,
     openings: &[OpeningIntercompanyContribution],
     attributions: &[IntercompanyStockAttribution],
+    adjustments: Option<&GroupAdjustments>,
+    acquisitions: &[AcquisitionAllocation],
 ) -> Result<MultiBookConsolidationRun, ConcordatError> {
     let mut sources = prepare_sources(input)?;
     if input
@@ -1525,6 +1542,7 @@ fn consolidate_multi_book_inner(
     let (stock_pairs, income_pairs) = paired_contributions(&sources.pairs, input.reporting_unit)?;
     let opening_pairs = paired_openings(input, &sources, openings)?;
     let attributed_pairs = paired_stock_attributions(input, &sources, openings, attributions)?;
+    let acquisitions = acquisition::prepare(input, &sources, acquisitions)?;
     if let Some(adjustments) = adjustments {
         apply_group_adjustments(input, adjustments, &mut sources)?;
     }
@@ -1535,7 +1553,7 @@ fn consolidate_multi_book_inner(
     for owner in &mut ownership {
         owner.subsidiary_equity_account_ids.sort_unstable();
     }
-    let run = consolidate_declared_with_stock_attribution(
+    let run = consolidate_declared_with_acquisitions(
         &ConsolidationInput {
             consolidation_book_id: input.consolidation_book_id,
             branch_id: input.branch_id,
@@ -1558,19 +1576,21 @@ fn consolidate_multi_book_inner(
         &income_pairs,
         &opening_pairs,
         &attributed_pairs,
+        &acquisitions,
+    )?;
+    let original = bind_stock_attributions(
+        bind_openings(
+            match adjustments {
+                Some(adjustments) => input.digest_with_adjustments(adjustments)?,
+                None => input.digest()?,
+            },
+            openings,
+        )?,
+        attributions,
     )?;
     Ok(MultiBookConsolidationRun {
         members: sources.bindings,
-        input_digest: bind_stock_attributions(
-            bind_openings(
-                match adjustments {
-                    Some(adjustments) => input.digest_with_adjustments(adjustments)?,
-                    None => input.digest()?,
-                },
-                openings,
-            )?,
-            attributions,
-        )?,
+        input_digest: acquisition::bind(original, &acquisitions)?,
         run,
     })
 }

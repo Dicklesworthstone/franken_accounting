@@ -1901,7 +1901,7 @@ fn balances_of(totals: Totals) -> Vec<AccountBalance> {
 ///    Statement (activity plus its eliminations) via `evaluate`, and proves consolidated equity
 ///    conservation (`FA-INV-13.core`).
 pub fn consolidate(input: &ConsolidationInput) -> Result<ConsolidationRun, ConcordatError> {
-    consolidate_inner(input, None, &[], &[])
+    consolidate_inner(input, None, &[], &[], &BTreeMap::new())
 }
 
 /// Consolidate immutable declared pair contributions rather than consuming
@@ -1952,6 +1952,24 @@ pub(crate) fn consolidate_declared_with_stock_attribution(
     opening_pairs: &[OpeningIntercompanyPair],
     stock_attributions: &[StockIntercompanyPair],
 ) -> Result<ConsolidationRun, ConcordatError> {
+    consolidate_declared_with_acquisitions(
+        input,
+        stock_pairs,
+        income_pairs,
+        opening_pairs,
+        stock_attributions,
+        &BTreeMap::new(),
+    )
+}
+
+fn consolidate_declared_with_acquisitions(
+    input: &ConsolidationInput,
+    stock_pairs: &[MatchedIntercompanyPair],
+    income_pairs: &[MatchedIntercompanyPair],
+    opening_pairs: &[OpeningIntercompanyPair],
+    stock_attributions: &[StockIntercompanyPair],
+    acquisitions: &multi_book::acquisition::Acquisitions<'_>,
+) -> Result<ConsolidationRun, ConcordatError> {
     if !input.intercompany_pairs.is_empty() {
         return Err(ConcordatError::Input(
             "aggregate pair specifications cannot accompany declared pair contributions".into(),
@@ -1971,7 +1989,7 @@ pub(crate) fn consolidate_declared_with_stock_attribution(
         && opening_pairs.is_empty()
         && stock_attributions.is_empty()
     {
-        return consolidate(input);
+        return consolidate_inner(input, None, &[], &[], acquisitions);
     }
     let by_key: BTreeMap<_, _> = stock_pairs
         .iter()
@@ -2016,6 +2034,7 @@ pub(crate) fn consolidate_declared_with_stock_attribution(
         Some((stock_pairs, income_pairs)),
         opening_pairs,
         stock_attributions,
+        acquisitions,
     )
 }
 
@@ -2481,6 +2500,7 @@ fn consolidate_inner(
     declared: Option<DeclaredPairInputs<'_>>,
     opening_pairs: &[OpeningIntercompanyPair],
     stock_attributions: &[StockIntercompanyPair],
+    acquisitions: &multi_book::acquisition::Acquisitions<'_>,
 ) -> Result<ConsolidationRun, ConcordatError> {
     if input.members.is_empty() || input.members.len() > MAX_ENTITIES {
         return Err(ConcordatError::Input(
@@ -2901,7 +2921,11 @@ fn consolidate_inner(
             .get(&(parent_entity, investment_account_id, unit_id))
             .copied()
             .unwrap_or(0);
-        if investment_balance != *expected {
+        if let Some(allocation) = acquisitions.get(&(parent_entity, investment_account_id)) {
+            // Keep the original capital elimination and the native member
+            // balances intact. Only a proven premium can clear the remainder.
+            eliminations.push(allocation.elimination(unit_id, investment_balance, *expected)?);
+        } else if investment_balance != *expected {
             return Err(ConcordatError::InvestmentEquityMismatch {
                 parent_entity,
                 investment_account_id,
