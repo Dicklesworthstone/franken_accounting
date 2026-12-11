@@ -263,6 +263,147 @@ fn recognition_rejects_an_out_of_term_cutoff_and_a_refund_equal_to_the_first_rel
     Ok(())
 }
 
+impl ReleaseBook {
+    fn progress_args(&self) -> Vec<&str> {
+        let mut args = self.selectors();
+        args.extend(["--progress", "--revenue", "4000"]);
+        args
+    }
+
+    fn progress(&self, at: Option<u64>) -> Json {
+        let head = self.head();
+        let seq = at.map(|seq| seq.to_string());
+        let mut args = self.progress_args();
+        if let Some(seq) = seq.as_deref() {
+            args.extend(["--as-known-at", seq]);
+        }
+        let out = self.ok(&args);
+        assert_eq!(field(&out, "event"), Some("service_recognition_progress"));
+        let report = doc(&out);
+        assert_eq!(
+            int(&report, "known_at"),
+            Some(i128::from(at.unwrap_or(head)))
+        );
+        assert_eq!(text(&report, "revenue"), "4000");
+        assert_eq!(text(&report, "term_digest").len(), 64);
+        assert_eq!(self.head(), head, "reading progress must not publish");
+        report
+    }
+
+    fn check_progress_entry(&self, row: &Json, date: &str, recorded_at: u64) {
+        assert_eq!(text(row, "status"), "posted");
+        assert_eq!(int(row, "recorded_at"), Some(i128::from(recorded_at)));
+        let entry = text(row, "entry");
+        assert_eq!(entry.len(), 32);
+        let shown = doc(&self.ok(&["entry", "show", entry]));
+        assert_eq!(text(&shown, "class"), "Adjusting");
+        assert_eq!(text(&shown, "effective_date"), date);
+        assert_eq!(text(row, "entry_digest"), text(&shown, "entry_digest"));
+        assert_eq!(int(row, "recorded_at"), int(&shown, "recorded_at"));
+    }
+}
+
+fn check_unposted_release(row: &Json, status: &str) {
+    assert_eq!(text(row, "status"), status);
+    for field in ["entry", "entry_digest", "recorded_at"] {
+        assert_eq!(row.get(field), Some(&Json::Null), "{field}: {row:?}");
+    }
+}
+
+#[test]
+fn recognition_progress_replays_each_prefix_and_distinguishes_projected_from_live_remaining()
+-> std::io::Result<()> {
+    let f = ReleaseBook::new("recognition-progress-history", "1.00")?;
+    let before = f.head();
+    let initial = f.progress(None);
+    assert_eq!(text(&initial, "original_funding"), "1.00 USD");
+    assert_eq!(text(&initial, "recognized"), "0.00 USD");
+    assert_eq!(text(&initial, "remaining"), "1.00 USD");
+    let periods = arr(&initial, "periods");
+    assert_eq!(periods.len(), 2);
+    for (row, (code, release, remaining)) in periods.iter().zip([
+        ("FY2024-P02", "0.67 USD", "0.33 USD"),
+        ("FY2024-P03", "0.33 USD", "0.00 USD"),
+    ]) {
+        assert_eq!(text(row, "period"), code);
+        assert_eq!(text(row, "release"), release);
+        assert_eq!(text(row, "remaining"), remaining);
+        check_unposted_release(row, "outstanding");
+    }
+
+    f.release_through("FY2024-P02", "feb-progress", "2024-02-29", "0.67 USD");
+    let feb = f.head();
+    let partial = f.progress(None);
+    assert_eq!(text(&partial, "recognized"), "0.67 USD");
+    assert_eq!(text(&partial, "remaining"), "0.33 USD");
+    let rows = arr(&partial, "periods");
+    assert_eq!(rows.len(), 2);
+    f.check_progress_entry(&rows[0], "2024-02-29", feb);
+    assert_eq!(rows[1], periods[1]);
+
+    // Ceiling has the same February amount. Its term still differs.
+    let mut changed = f.progress_args();
+    changed.extend(["--rounding-law", "Ceiling"]);
+    let (code, out, err) = f.run(&changed);
+    assert_eq!(code, 2, "{out} {err}");
+    assert_eq!(f.head(), feb);
+
+    f.ok(&["period", "open", "FY2024-P03"]);
+    f.release_through("FY2024-P03", "mar-progress", "2024-03-01", "0.33 USD");
+    let mar = f.head();
+    let complete = f.progress(None);
+    assert_eq!(text(&complete, "recognized"), "1.00 USD");
+    assert_eq!(text(&complete, "remaining"), "0.00 USD");
+    for report in [&partial, &complete] {
+        assert_eq!(text(report, "original_funding"), "1.00 USD");
+        assert_eq!(text(report, "term_digest"), text(&initial, "term_digest"));
+    }
+    let final_rows = arr(&complete, "periods");
+    assert_eq!(final_rows.len(), 2);
+    assert_eq!(final_rows[0], rows[0]);
+    f.check_progress_entry(&final_rows[1], "2024-03-01", mar);
+    assert_eq!(f.progress(Some(before)), initial);
+    assert_eq!(f.progress(Some(feb)), partial);
+    assert_eq!(f.progress(Some(mar)), complete);
+    assert_eq!(f.head(), mar);
+    Ok(())
+}
+
+#[test]
+fn recognition_progress_excludes_a_linked_refund_and_marks_rounded_zero_periods()
+-> std::io::Result<()> {
+    let f = ReleaseBook::new("recognition-progress-refund", "0.01")?;
+    let before = f.head();
+    let initial = f.progress(None);
+    let rows = arr(&initial, "periods");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(text(&rows[0], "release"), "0.01 USD");
+    check_unposted_release(&rows[0], "outstanding");
+    assert_eq!(text(&rows[1], "release"), "0.00 USD");
+    check_unposted_release(&rows[1], "zero");
+
+    // A fully settled credit need not have earned any revenue.
+    let refund = write(
+        &f.dir,
+        "progress-refund.json",
+        &format!(
+            r#"{{"effective_date":"2024-02-29","idempotency_key":"progress-refund","legs":[
+                {{"side":"debit","account":"2300","amount":"0.01 USD","dimensions":{{"department":"OPS"}},
+                 "settles":[{{"entry":"{}","ordinal":1,"amount":"0.01 USD"}}]}},
+                {{"side":"credit","account":"1000","amount":"0.01 USD"}}
+            ]}}"#,
+            f.funding,
+        ),
+    );
+    f.ok(&["post", "--intent", &refund, "--evidence", &f.evidence]);
+    let after = f.head();
+    let (code, out, err) = f.run(&f.progress_args());
+    assert_eq!(code, 2, "{out} {err}");
+    assert_eq!(f.progress(Some(before)), initial);
+    assert_eq!(f.head(), after);
+    Ok(())
+}
+
 #[test]
 fn recognition_plans_one_atomic_settlement_batch_and_retries_its_exact_receipt()
 -> std::io::Result<()> {

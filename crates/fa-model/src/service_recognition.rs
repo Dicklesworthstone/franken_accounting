@@ -87,6 +87,18 @@ pub fn releases_due_through<'a>(
         .iter()
         .position(|row| row.period == through)
         .ok_or("the selected period is outside the service term")?;
+    let first = first_unreleased(schedule, posted)?
+        .filter(|index| *index <= last)
+        .ok_or("no unpaid service revenue is due through the selected period")?;
+    Ok(&schedule[first..=last])
+}
+
+/// Reconcile the live posting history to the full calculated schedule.
+/// A completely released term is a valid history and has no next charge.
+pub fn first_unreleased(
+    schedule: &[ServiceRelease],
+    posted: &[(String, i128)],
+) -> Result<Option<usize>, &'static str> {
     if posted.len() > schedule.len() {
         return Err("more applications than scheduled periods");
     }
@@ -116,10 +128,7 @@ pub fn releases_due_through<'a>(
     if !prior.is_empty() {
         return Err("funding has an application outside the nonzero service releases");
     }
-    let first = first
-        .filter(|index| *index <= last)
-        .ok_or("no unpaid service revenue is due through the selected period")?;
-    Ok(&schedule[first..=last])
+    Ok(first)
 }
 
 #[cfg(test)]
@@ -183,6 +192,11 @@ mod tests {
         )
         .unwrap();
         let paid = [("p0".to_string(), 1)];
+        assert_eq!(first_unreleased(&schedule, &paid), Ok(Some(2)));
+        assert_eq!(
+            first_unreleased(&schedule, &[("p0".into(), 1), ("p2".into(), 1)]),
+            Ok(None)
+        );
         assert!(releases_due_through(&schedule, "p1", &paid).is_err());
         assert_eq!(
             releases_due_through(&schedule, "p2", &paid).unwrap(),

@@ -477,6 +477,15 @@ It refuses duplicate releases, missing earlier installments, changed terms
 and unrelated applications such as a refund of exactly USD 0.67. A cutoff
 with no new earnings produces no plan.
 
+To reconcile the deferred balance without preparing a posting, supply the
+same service terms with `--progress --revenue SERVICE`. Add
+`--as-known-at <sequence>` to inspect an earlier close. The summary shows
+actual funding, revenue recognized and the remaining liability at that
+sequence. Each period shows the projected balance after its scheduled
+charge. Posted rows link to the exact entry, digest and recorded sequence.
+Outstanding and rounded-zero rows have no entry. A fully earned contract
+remains available for review after the last release.
+
 ### Timed holds and scheduled reversals
 
 The CLI and MCP accept the kernel's timed accounting inputs. A Pending intent

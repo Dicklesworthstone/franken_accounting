@@ -5,7 +5,7 @@ use fa_model::{
     AccountType, EntryClass, EntryPayload, LegPayload, Settlement, account_vid, domain_digest,
     limits::MAX_IDEMPOTENCY_KEY_BYTES,
     service_recognition::{
-        MAX_SERVICE_PERIODS, ServiceRelease, daily_releases, releases_due_through,
+        MAX_SERVICE_PERIODS, ServiceRelease, daily_releases, first_unreleased, releases_due_through,
     },
 };
 use fa_money::{Amount, RoundingLaw, Side, UnitKind};
@@ -16,7 +16,7 @@ use crate::args::Args;
 use crate::cli::{Ctx, Fail, hex, parse_vid, render_amount, usage};
 use crate::json::{Json, obj, s};
 
-const USAGE: &str = "fa schedule recognize --account <deferred revenue liability> --source <funding entry VID> --leg <ordinal> --start <first service date> --end <last service date, inclusive> [--rounding-law HalfEven] [--as-known-at SEQ | --revenue <code> --key <batch key> --dry-run [--through-period <code>] [--plan-out <new file>]]";
+const USAGE: &str = "fa schedule recognize --account <deferred revenue liability> --source <funding entry VID> --leg <ordinal> --start <first service date> --end <last service date, inclusive> [--rounding-law HalfEven] [[--progress --revenue <code>] [--as-known-at SEQ] | --revenue <code> --key <batch key> --dry-run [--through-period <code>] [--plan-out <new file>]]";
 
 const TERM_TAG: &str = "fa.service_term.v1";
 
@@ -148,13 +148,27 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if args.switches.iter().any(|name| {
         !matches!(
             name.as_str(),
-            "--json" | "--no-color" | "--help" | "--version" | "--dry-run"
+            "--json" | "--no-color" | "--help" | "--version" | "--dry-run" | "--progress"
         )
     }) {
         return Err(usage("unsupported recognition switch", USAGE));
     }
     crate::cli::check_post_planning_options(args)?;
     let through = args.flag("--through-period");
+    let progress = args.switch("--progress");
+    if progress {
+        if args.switch("--dry-run")
+            || args.flag("--key").is_some()
+            || args.flag("--plan-out").is_some()
+            || through.is_some()
+        {
+            return Err(usage(
+                "--progress is a read-only reconciliation of the complete service term",
+                USAGE,
+            ));
+        }
+        args.require("--revenue", "<credit-normal revenue account>")?;
+    }
     if through.is_some() && !args.switch("--dry-run") {
         return Err(usage(
             "--through-period selects the end of a release plan and requires --dry-run",
@@ -183,7 +197,7 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         Some((revenue, key))
     } else {
-        if args.flag("--revenue").is_some() || args.flag("--key").is_some() {
+        if !progress && (args.flag("--revenue").is_some() || args.flag("--key").is_some()) {
             return Err(usage(
                 "--revenue and --key require --dry-run to prepare a release plan",
                 USAGE,
@@ -266,8 +280,9 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let unit = fa_money::UnitId(item.unit_id);
     if item.side != Side::Credit
         || item.original <= 0
-        || item.open <= 0
-        || (through.is_none() && (item.open != item.original || item.applied != 0))
+        || item.open < 0
+        || (!progress && item.open == 0)
+        || (!progress && through.is_none() && (item.open != item.original || item.applied != 0))
         || item.applied_out != 0
         || item.effective_date > start
     {
@@ -366,15 +381,20 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     // A future year may be defined by the calendar but not yet materialized.
     // Every period relied on for this close still needs its actual book row.
     for period in &periods[..required] {
-        let actual = scope.period_at(&period.code, Some(at))??.ok_or_else(|| {
-            usage(
+        let Some(actual) = scope.period_at(&period.code, Some(at))?? else {
+            if progress {
+                // A contract may extend beyond the last materialized year.
+                // Only projected rows are allowed to lack a journal period.
+                continue;
+            }
+            return Err(usage(
                 format!(
                     "period {} has not been materialized at this prefix",
                     period.code
                 ),
                 USAGE,
-            )
-        })?;
+            ));
+        };
         if actual.calendar_id != calendar.id
             || actual.start != period.start
             || actual.end != period.end
@@ -388,7 +408,7 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let releases = daily_releases(amount.into(), start, end, rounding, periods)
         .map_err(|error| usage(error, USAGE))?;
-    if let Some((revenue_code, key)) = plan {
+    if let Some(revenue_code) = args.flag("--revenue") {
         let revenue = account_vid(book.context().book_id, revenue_code);
         if !scope.accounts_at(at)??.iter().any(|row| {
             row.vid == revenue
@@ -417,12 +437,13 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             revenue,
             calendar: &calendar.id,
         };
-        let due = if let Some(cutoff) = through {
+        let mut posted = Vec::new();
+        let mut receipts = std::collections::BTreeMap::new();
+        if through.is_some() || progress {
             let by_period: std::collections::BTreeMap<_, _> = releases
                 .iter()
                 .map(|row| (row.period.as_str(), row))
                 .collect();
-            let mut posted = Vec::new();
             let conflict = || {
                 usage(
                     "funding has a live application that does not match the original service term and revenue posting",
@@ -446,11 +467,88 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     || row.charge.mantissa != application.amount
                     || prior.proposal.evidence != retained.proposal.evidence
                     || !term.matches_release(&book, &prior.proposal, row)
+                    || (progress && scope.period_at(&row.period, Some(at))??.is_none())
                 {
                     return Err(conflict());
                 }
                 posted.push((row.period.clone(), application.amount));
+                receipts.insert(
+                    row.period.as_str(),
+                    (prior.entry_ref(application.entry), recorded),
+                );
             }
+        }
+        if progress {
+            first_unreleased(&releases, &posted).map_err(|error| usage(error, USAGE))?;
+            let recognized = render_amount(Amount::new(unit, item.applied), units)?;
+            let remaining = render_amount(Amount::new(unit, item.open), units)?;
+            let mut human = vec![format!(
+                "Service revenue on {revenue_code} through sequence {}. Recognized {recognized}, remaining on {code} {remaining}.",
+                at.0
+            )];
+            let mut rows = Vec::with_capacity(releases.len());
+            for part in &releases {
+                let receipt = receipts.get(part.period.as_str());
+                let status = if receipt.is_some() {
+                    "posted"
+                } else if part.charge.mantissa == 0 {
+                    "zero"
+                } else {
+                    "outstanding"
+                };
+                let charge = render_amount(part.charge.into(), units)?;
+                let reference = receipt.map(|(entry, _)| format!("{:032x}", entry.vid.0));
+                human.push(format!(
+                    "  {}  {status}  {charge}  {}",
+                    part.period,
+                    reference.as_deref().unwrap_or("")
+                ));
+                rows.push(obj(vec![
+                    ("period", s(&part.period)),
+                    ("service_start", s(part.start.render())),
+                    ("service_end_exclusive", s(part.end.render())),
+                    ("days", Json::Int(i128::from(part.days))),
+                    ("release", s(charge)),
+                    ("remaining", s(render_amount(part.remaining.into(), units)?)),
+                    ("status", s(status)),
+                    ("entry", reference.map_or(Json::Null, s)),
+                    (
+                        "entry_digest",
+                        receipt.map_or(Json::Null, |(entry, _)| s(hex(&entry.entry_digest))),
+                    ),
+                    (
+                        "recorded_at",
+                        receipt.map_or(Json::Null, |(_, seq)| Json::Int(i128::from(seq.0))),
+                    ),
+                ]));
+            }
+            ctx.out.known_at(at);
+            ctx.out.event(
+                "service_recognition_progress",
+                vec![
+                    ("known_at", Json::Int(i128::from(at.0))),
+                    ("account", s(code)),
+                    ("revenue", s(revenue_code)),
+                    ("funding_entry", s(format!("{:032x}", entry.0))),
+                    ("funding_ordinal", Json::Int(i128::from(ordinal))),
+                    ("funding_digest", s(hex(&target.entry_digest))),
+                    ("term_digest", s(hex(&term.digest))),
+                    ("rounding_law", s(rounding.name())),
+                    ("service_start", s(start.render())),
+                    ("service_end", s(last.render())),
+                    ("original_funding", s(render_amount(amount, units)?)),
+                    ("recognized", s(recognized)),
+                    ("remaining", s(remaining)),
+                    ("periods", Json::Arr(rows)),
+                ],
+                &human.join("\n"),
+            );
+            return Ok(());
+        }
+        let Some((_, key)) = plan else {
+            return Err(usage("a release requires --dry-run and a batch key", USAGE));
+        };
+        let due = if let Some(cutoff) = through {
             releases_due_through(&releases, cutoff, &posted).map_err(|error| usage(error, USAGE))?
         } else {
             releases.as_slice()
