@@ -1,4 +1,4 @@
-//! Consolidated integration test hub for `fa-cli` (NB-01): compiles 12
+//! Consolidated integration test hub for `fa-cli` (NB-01): compiles 15
 //! unreferenced integration test modules into one binary, reducing standalone
 //! linked binaries and RCH test jobs while preserving every test and file.
 
@@ -14,6 +14,12 @@ mod document_disclosure;
 mod evidence_disclosure_export;
 #[path = "gl_certificates.rs"]
 mod gl_certificates;
+#[path = "multi_book.rs"]
+mod multi_book;
+#[path = "multi_book_intercompany.rs"]
+mod multi_book_intercompany;
+#[path = "multi_book_translation.rs"]
+mod multi_book_translation;
 #[path = "network.rs"]
 mod network;
 #[path = "panic.rs"]

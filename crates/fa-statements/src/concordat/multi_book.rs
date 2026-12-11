@@ -345,17 +345,25 @@ impl MultiBookConsolidationInput {
     }
 }
 
-impl MultiBookConsolidationRun {
-    pub fn canonical_bytes(&self) -> Result<Vec<u8>, EncodeError> {
-        let mut w = Writer::new();
-        w.fixed(MULTI_BOOK_RUN_FORMAT).fixed(&self.input_digest.0);
-        let mut members: Vec<_> = self.members.iter().collect();
+impl MemberBinding {
+    /// Encode the exact member vector used by the run commitment, including
+    /// historical chart assignments. Paths and input order are immaterial.
+    pub fn write_vector(w: &mut Writer, bindings: &[Self]) {
+        let mut members: Vec<_> = bindings.iter().collect();
         members.sort_by_key(|member| (member.snapshot.book_id, member.entity_id));
         w.list(&members, |w, member| {
             w.fixed(&member.entity_id.0);
             write_snapshot(w, &member.snapshot);
             write_mapping(w, &member.mapping);
         });
+    }
+}
+
+impl MultiBookConsolidationRun {
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, EncodeError> {
+        let mut w = Writer::new();
+        w.fixed(MULTI_BOOK_RUN_FORMAT).fixed(&self.input_digest.0);
+        MemberBinding::write_vector(&mut w, &self.members);
         w.bytes(&self.run.canonical_bytes()?);
         w.finish()
     }

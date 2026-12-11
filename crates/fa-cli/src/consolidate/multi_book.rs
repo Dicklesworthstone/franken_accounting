@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use fa::consolidation::native_multi_book::{
     NativeConsolidationMember, NativeConsolidationSelection, NativeCurrentRateSelection,
-    NativeGroupSelection, NativeIntercompanySelection, NativeMultiBookConsolidation,
-    NativeOwnershipSelection,
+    NativeEliminationJournal, NativeGroupSelection, NativeIntercompanySelection,
+    NativeMultiBookConsolidation, NativeOwnershipSelection,
 };
 use fa::{Book, BookKeys, Entropy};
 use fa_journal::{Refusal, exit};
@@ -26,7 +26,7 @@ use crate::cli::{
 use crate::json::Json;
 use crate::lease::{Lease, LeaseError};
 
-const HELP: &str = "fa consolidate --period FY2026-P03 --input members.json [--as-known-at <group-seq|RFC3339>] [--functional] --book <group-dir> --json; each member names entity, book, period, known_at (positive sequence or RFC3339 instant; omit to inherit an explicit group instant), positive mapping_version and accounts mapping local codes to group codes; optional group ownership [{parent, subsidiary, investment_account}] binds every active OWNS edge to a group investment account without supplying stakes; optional intercompany selects exact reciprocal entry/digest/leg and counterparty book/entry/digest/leg endpoints without supplying amounts; foreign members also name translation {cta_account, closing_rate, average_rate, historical_rates} using retained Rate OIDs; optional history contains prior {period, known_at, members, ownership?} manifests in contiguous chronological order; book paths resolve against the command working directory";
+const HELP: &str = "fa consolidate --period FY2026-P03 --input members.json [--as-known-at <group-seq|RFC3339>] [--functional] [--eliminations preview|retain|D:<oid>] --book <group-dir> --json; each member names entity, book, period, known_at (positive sequence or RFC3339 instant; omit to inherit an explicit group instant), positive mapping_version and accounts mapping local codes to group codes; optional group ownership [{parent, subsidiary, investment_account}] binds every active OWNS edge to a group investment account without supplying stakes; optional intercompany selects exact reciprocal entry/digest/leg and counterparty book/entry/digest/leg endpoints without supplying amounts; foreign members also name translation {cta_account, closing_rate, average_rate, historical_rates} using retained Rate OIDs; optional history contains prior {period, known_at, members, ownership?} manifests in contiguous chronological order; optional supersedes {known_at, members, ownership?, run_digest} replays the original current-period run for a correction; book paths resolve against the command working directory";
 const MAX_MEMBERS: usize = 1024;
 const MAX_HISTORY: usize = 120;
 const MAX_HISTORICAL_RATES: usize = 65_536;
@@ -98,6 +98,64 @@ struct Input {
     members: Vec<MemberSpec>,
     history: Vec<HistoricalPeriod>,
     selection: NativeGroupSelection,
+    supersedes: Option<(HistoricalPeriod, Oid)>,
+}
+
+#[derive(Clone, Copy)]
+enum JournalAction {
+    Preview,
+    Retain,
+    Verify(Oid),
+}
+
+impl JournalAction {
+    fn parse(value: &str) -> Result<Self, Fail> {
+        match value {
+            "preview" => Ok(Self::Preview),
+            "retain" => Ok(Self::Retain),
+            oid => Ok(Self::Verify(Oid(crate::document::hex32(
+                oid,
+                "--eliminations requires preview, retain or a reviewed Workpaper OID",
+            )?))),
+        }
+    }
+}
+
+pub(super) struct JournalView {
+    pub journal: NativeEliminationJournal,
+    pub receipt: Option<fa_journal::DocumentAdded>,
+    pub review: Option<(Oid, fa::consolidation::native_multi_book::EliminationReview)>,
+}
+
+impl JournalView {
+    fn execute(
+        book: &mut Book,
+        capability: &Capability,
+        action: JournalAction,
+        current: &NativeMultiBookConsolidation,
+        previous: Option<&NativeMultiBookConsolidation>,
+    ) -> Result<Self, Fail> {
+        let journal = current.elimination_journal(previous)??;
+        let (receipt, review) = match action {
+            JournalAction::Preview => (None, None),
+            JournalAction::Retain => (
+                Some(book.retain_elimination_journal(capability, &journal)??),
+                None,
+            ),
+            JournalAction::Verify(oid) => (
+                None,
+                Some((
+                    oid,
+                    book.verify_elimination_journal(capability, &journal, oid)??,
+                )),
+            ),
+        };
+        Ok(Self {
+            journal,
+            receipt,
+            review,
+        })
+    }
 }
 
 struct MemberReader<'a> {
@@ -147,6 +205,7 @@ fn options(args: &Args) -> Result<(), Fail> {
     for (flag, values) in &args.flags {
         if ![
             "--input",
+            "--eliminations",
             "--period",
             "--as-known-at",
             "--known-at",
@@ -530,14 +589,51 @@ fn group_selection(value: &Json) -> Result<NativeGroupSelection, Fail> {
     })
 }
 
-fn parse(value: &Json, group_instant: Option<u64>) -> Result<Input, Fail> {
+fn parse(
+    value: &Json,
+    group_instant: Option<u64>,
+    period: &str,
+    journal: bool,
+) -> Result<Input, Fail> {
     fields(
         value,
-        &["members", "history", "ownership"],
+        &["members", "history", "ownership", "supersedes"],
         "multi-book input",
     )?;
     let members = parse_members(value, group_instant)?;
     let selection = group_selection(value)?;
+    let supersedes = if let Some(prior) = value.get("supersedes") {
+        if !journal {
+            return Err(usage(
+                "supersedes requires --eliminations preview, retain or a Workpaper OID",
+                HELP,
+            ));
+        }
+        fields(
+            prior,
+            &["known_at", "members", "ownership", "run_digest"],
+            "superseded group run",
+        )?;
+        let known_at = Cutoff::parse(prior, None)?;
+        let digest = text(prior, "run_digest")?;
+        if digest.len() != 64 {
+            return Err(usage(
+                "supersedes requires the original 64-hex run_digest",
+                HELP,
+            ));
+        }
+        Some((
+            HistoricalPeriod {
+                period: period.to_string(),
+                known_at,
+                members: parse_members(prior, known_at.instant())?,
+                selection: group_selection(prior)?,
+            },
+            Oid(crate::document::hex32(digest, "superseded run_digest")?),
+        ))
+    } else {
+        None
+    };
     let mut history = Vec::new();
     if let Some(prior) = value.get("history") {
         let Json::Arr(prior) = prior else {
@@ -579,6 +675,7 @@ fn parse(value: &Json, group_instant: Option<u64>) -> Result<Input, Fail> {
         members,
         history,
         selection,
+        supersedes,
     })
 }
 
@@ -790,15 +887,41 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     options(args)?;
     let input = args.require("--input", "members.json or -")?;
     let period = args.require("--period", "one group period")?;
+    let action = args
+        .flag("--eliminations")
+        .map(JournalAction::parse)
+        .transpose()?;
+    let retaining = matches!(action, Some(JournalAction::Retain));
     let principal = ctx.principal(args);
-    let capability = ctx.capability(args, &["read"])?;
+    let capability = ctx.capability(
+        args,
+        if retaining {
+            &["read", "post"]
+        } else {
+            &["read"]
+        },
+    )?;
     let (group_directory, _) = ctx.books.locate(args)?;
     let mut book = ctx.books.open_admitted(args, |book| {
-        admit_whole_book_read(book, &capability, &[], "consolidating native member books")
+        admit_whole_book_read(
+            book,
+            &capability,
+            if retaining {
+                &[fa_policy::Op::Post]
+            } else {
+                &[]
+            },
+            "consolidating native member books",
+        )
     })?;
     let (known_at, group_instant) = known_at_flag(args, &book, &ctx.out)?;
     let document = ctx.files.read_text(input)?;
-    let input = parse(&parse_json(input, &document)?, group_instant)?;
+    let input = parse(
+        &parse_json(input, &document)?,
+        group_instant,
+        period,
+        action.is_some(),
+    )?;
     let known_at = known_at.unwrap_or(book.head()?);
     if input.history.iter().any(|prior| prior.period == period) {
         return Err(usage(
@@ -839,6 +962,23 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .map(|prior| directories(&ctx.files, &group_directory, group_id, &prior.members))
         .collect::<Result<Vec<_>, _>>()?;
     let current_directories = directories(&ctx.files, &group_directory, group_id, &input.members)?;
+    let revision = if let Some((prior, digest)) = &input.supersedes {
+        let (frontier, _) = prior.known_at.resolve(&book)?;
+        if frontier > known_at || historical_frontiers.last().is_some_and(|at| *at > frontier) {
+            return Err(usage(
+                "superseded group prefix must fall between history and the current run",
+                HELP,
+            ));
+        }
+        Some((
+            prior,
+            *digest,
+            frontier,
+            directories(&ctx.files, &group_directory, group_id, &prior.members)?,
+        ))
+    } else {
+        None
+    };
     let lease_name = crate::verbs::registry()
         .map_err(|error| Fail::Internal(error.to_string()))?
         .daemon
@@ -881,6 +1021,30 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         reporting_unit,
         previous: previous.as_ref(),
     };
+    // A superseded run is a peer of the requested run. Replay both against
+    // the same preceding period so it cannot become its own FX opening.
+    let superseded = if let Some((prior, expected, frontier, paths)) = revision {
+        let (old, _) = run_period(
+            &mut book,
+            period,
+            frontier,
+            &prior.members,
+            &paths,
+            &reader,
+            &prior.selection,
+        )?;
+        if old.run_digest != expected {
+            return Err(Fail::Verification {
+                message: "superseded run_digest differs from the original native replay".into(),
+                detail: Json::Null,
+                cite: Some("FA-INV-13".into()),
+                fix: Some("supply the original run digest, member pins, mapping versions, ownership selections and translation history".into()),
+            });
+        }
+        Some(old)
+    } else {
+        None
+    };
     let (report, member_times) = run_period(
         &mut book,
         period,
@@ -890,5 +1054,16 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         &reader,
         &input.selection,
     )?;
-    super::render_native_multi_book(&ctx.out, &book, &report, &member_times)
+    let journal = action
+        .map(|action| {
+            JournalView::execute(
+                &mut book,
+                &capability,
+                action,
+                &report,
+                superseded.as_ref().or(previous.as_ref()),
+            )
+        })
+        .transpose()?;
+    super::render_native_multi_book(&ctx.out, &book, &report, &member_times, journal.as_ref())
 }

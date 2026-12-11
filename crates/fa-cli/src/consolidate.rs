@@ -31,6 +31,12 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
     if args.flag("--input").is_some() {
         return multi_book::command(ctx, args);
     }
+    if args.flag("--eliminations").is_some() {
+        return Err(usage(
+            "--eliminations requires native member books",
+            "fa consolidate --period FY2026-P03 --input members.json --eliminations preview --book <group-dir>",
+        ));
+    }
     if args.positional.len() != 1 {
         return Err(usage(
             "fa consolidate takes no positional argument",
@@ -211,17 +217,27 @@ fn render_consolidation_basis(
     certificate: Option<&str>,
     functional_unit: Option<UnitId>,
 ) -> Result<(), Fail> {
-    render_consolidation_view(out, book, group, certificate, functional_unit, None, None)
+    render_consolidation_view(
+        out,
+        book,
+        group,
+        certificate,
+        functional_unit,
+        None,
+        None,
+        None,
+    )
 }
 
 /// Native member sources are loaded under each book's current authority.
 /// This review reports their exact snapshot vector and mappings; it is not
 /// represented as the single-book certificate or as permission to post.
-pub(crate) fn render_native_multi_book(
+fn render_native_multi_book(
     out: &Out,
     book: &Book,
     report: &fa::consolidation::native_multi_book::NativeMultiBookConsolidation,
     member_times: &std::collections::BTreeMap<fa_model::Id128, fa::InstantSelection>,
+    journal: Option<&multi_book::JournalView>,
 ) -> Result<(), Fail> {
     render_consolidation_view(
         out,
@@ -231,9 +247,11 @@ pub(crate) fn render_native_multi_book(
         Some(report.base_unit),
         Some(report),
         Some(member_times),
+        journal,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_consolidation_view(
     out: &Out,
     book: &Book,
@@ -242,6 +260,7 @@ fn render_consolidation_view(
     functional_unit: Option<UnitId>,
     native: Option<&fa::consolidation::native_multi_book::NativeMultiBookConsolidation>,
     member_times: Option<&std::collections::BTreeMap<fa_model::Id128, fa::InstantSelection>>,
+    journal: Option<&multi_book::JournalView>,
 ) -> Result<(), Fail> {
     out.at_prefix(book, group.known_at);
     let units = &book.context().units;
@@ -337,6 +356,67 @@ fn render_consolidation_view(
         "income statement eliminations (from each member's activity in the period):",
         &group.run.income_eliminations,
     )?;
+    let elimination_journal = if let Some(view) = journal {
+        let entries = render("change in cumulative eliminations:", view.journal.entries())?;
+        let digest = hex(&view.journal.digest().0);
+        let previous = view.journal.previous_run_digest().map(|oid| hex(&oid.0));
+        human.push(format!(
+            "  journal {digest} from {}",
+            previous.as_deref().unwrap_or("zero opening")
+        ));
+        let receipt = view.receipt.as_ref();
+        let document = receipt
+            .map(|record| record.oid)
+            .or_else(|| view.review.map(|(oid, _)| oid));
+        if let Some(record) = receipt {
+            human.push(format!(
+                "  Workpaper D:{} retained at sequence {}",
+                hex(&record.oid.0),
+                record.recorded_at.0
+            ));
+        }
+        if let Some((oid, review)) = view.review {
+            human.push(format!(
+                "  verified Workpaper D:{} reviewed by {:032x} at sequence {}",
+                hex(&oid.0),
+                review.reviewer.0,
+                review.reviewed_at.0
+            ));
+        }
+        obj(vec![
+            ("digest", s(digest)),
+            ("previous_run_digest", previous.map_or(Json::Null, s)),
+            ("entries", entries),
+            (
+                "document",
+                document.map_or(Json::Null, |oid| s(hex(&oid.0))),
+            ),
+            (
+                "recorded_at",
+                receipt.map_or(Json::Null, |record| {
+                    Json::Int(i128::from(record.recorded_at.0))
+                }),
+            ),
+            (
+                "already_recorded",
+                receipt.map_or(Json::Null, |record| Json::Bool(record.already_recorded)),
+            ),
+            (
+                "reviewer",
+                view.review.map_or(Json::Null, |(_, review)| {
+                    s(format!("{:032x}", review.reviewer.0))
+                }),
+            ),
+            (
+                "reviewed_at",
+                view.review.map_or(Json::Null, |(_, review)| {
+                    Json::Int(i128::from(review.reviewed_at.0))
+                }),
+            ),
+        ])
+    } else {
+        Json::Null
+    };
 
     let mut equity = Vec::with_capacity(group.run.equity_reconciliations.len());
     for eq in &group.run.equity_reconciliations {
@@ -571,6 +651,7 @@ fn render_consolidation_view(
         ("member_translations", member_translations),
         ("intercompany_pairs", intercompany_pairs),
         ("ownership_bindings", ownership_bindings),
+        ("elimination_journal", elimination_journal),
     ]);
     out.event_with_certificate("consolidation_run", fields, &human.join("\n"), certificate);
     Ok(())

@@ -3,8 +3,11 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
+
 use fa_model::{Id128, Oid};
 use fa_money::rounding::RoundingLaw;
+use fa_statements::concordat::elimination_journal::elimination_journal;
 use fa_statements::concordat::multi_book::{
     AccountMapping, BookMemberInput, BookSnapshot, ChartMapping, GroupAdjustmentMember,
     GroupAdjustments, IntercompanyStockAttribution, MemberIntercompanyContribution,
@@ -14,8 +17,8 @@ use fa_statements::concordat::multi_book::{
     verify_multi_book_run_with_adjustments,
 };
 use fa_statements::concordat::{
-    ConcordatError, ConsolidationInput, EntityMemberInput, IncomeInput, IntercompanyPairKind,
-    MatchedIntercompanyPair, OwnershipSpec, consolidate_declared,
+    ConcordatError, ConsolidationInput, EliminationEntry, EntityMemberInput, IncomeInput,
+    IntercompanyPairKind, MatchedIntercompanyPair, OwnershipSpec, consolidate_declared,
 };
 use fa_statements::{Account, AccountBalance, Statement};
 use fa_time::DateDay;
@@ -423,6 +426,234 @@ fn group_adjustments() -> GroupAdjustments {
             income: vec![balance(5000, 50, 0)],
         }],
     }
+}
+
+/// Independently fold a sequence of journals. Keeping the derivation code in
+/// the key catches accidental cancellation between unrelated eliminations.
+fn elimination_positions<'a>(
+    journals: impl IntoIterator<Item = &'a [EliminationEntry]>,
+) -> BTreeMap<(&'a str, Id128, u128, u32), i128> {
+    let mut balances = BTreeMap::new();
+    for entry in journals.into_iter().flatten() {
+        assert!(entry.is_balanced());
+        for leg in &entry.legs {
+            assert_ne!(leg.debits == 0, leg.credits == 0);
+            let key = (
+                entry.code.as_str(),
+                leg.entity_id,
+                leg.account_id,
+                leg.unit_id,
+            );
+            let slot = balances.entry(key).or_insert(0i128);
+            *slot = slot
+                .checked_add(leg.debits)
+                .unwrap()
+                .checked_sub(leg.credits)
+                .unwrap();
+        }
+    }
+    balances.retain(|_, net| *net != 0);
+    balances
+}
+
+#[test]
+fn elimination_journal_posts_stock_once_and_revises_only_the_change_in_nci() {
+    let mut input = fixture();
+    let first = consolidate_multi_book(&input).unwrap();
+    let opening = elimination_journal(None, &first).unwrap();
+    let positions = elimination_positions([opening.as_slice()]);
+    assert_eq!(opening.len(), 4);
+    assert_eq!(positions.len(), 9);
+    assert_eq!(
+        positions[&("ELIM-IC-DECLARED-fee-U1", id(1), 4300, USD)],
+        20
+    );
+    assert_eq!(
+        positions[&("ELIM-IC-DECLARED-fee-U1", id(2), 5300, USD)],
+        -20
+    );
+    let nci = format!("ELIM-NCI-{}-U1", id(2).to_hex());
+    assert_eq!(positions[&(nci.as_str(), id(2), 5900, USD)], 18);
+    assert_eq!(positions[&(nci.as_str(), id(2), 3200, USD)], -18);
+    assert_eq!(
+        positions,
+        elimination_positions([first.run.eliminations.as_slice()])
+    );
+    assert!(
+        elimination_journal(Some(&first), &first)
+            .unwrap()
+            .is_empty()
+    );
+
+    // An approved expense of 50 changes the minority allocation by 10.
+    input.known_at = 47;
+    let mut adjustments = group_adjustments();
+    adjustments.snapshot.known_at = 47;
+    let revised = consolidate_multi_book_with_adjustments(&input, &adjustments).unwrap();
+    let delta = elimination_journal(Some(&first), &revised).unwrap();
+    assert_eq!(delta.len(), 1);
+    assert_eq!(
+        elimination_positions([delta.as_slice()]),
+        BTreeMap::from([
+            ((nci.as_str(), id(2), 3200, USD), 10),
+            ((nci.as_str(), id(2), 5900, USD), -10),
+        ])
+    );
+    assert_eq!(
+        elimination_positions([opening.as_slice(), delta.as_slice()]),
+        elimination_positions([revised.run.eliminations.as_slice()])
+    );
+    let mut reordered = first.clone();
+    reordered.members.reverse();
+    reordered.run.eliminations.reverse();
+    for entry in &mut reordered.run.eliminations {
+        entry.legs.reverse();
+    }
+    assert_eq!(elimination_journal(None, &reordered).unwrap(), opening);
+    assert_eq!(
+        elimination_journal(Some(&reordered), &revised).unwrap(),
+        delta
+    );
+}
+
+#[test]
+fn elimination_journal_carries_a_remapped_loan_and_reverses_a_disappearing_fee() {
+    let mut input = fixture();
+    let first = consolidate_multi_book(&input).unwrap();
+    input.period = "GROUP-2026-12".into();
+    input.effective_from = DateDay(130);
+    input.effective_through = DateDay(160);
+    for member in &mut input.members {
+        member.snapshot.period = "M12".into();
+        member.snapshot.effective_from = input.effective_from;
+        member.snapshot.effective_through = input.effective_through;
+        member.snapshot.known_at += 2;
+        member.intercompany[1].stock_net = 0;
+    }
+    // Repay 60 of the loan and reverse the prior fee of 20. Remap the
+    // remaining receivable, so the old account must lose its entire credit.
+    input.accounts.push(account(1310, "OtherReceivable", 1));
+    let parent = &mut input.members[0];
+    parent.mapping.version = 2;
+    parent.mapping.entries[1].group_account_id = 1310;
+    parent.stock[0] = balance(1, 730, 20);
+    parent.stock[1] = balance(2, 100, 60);
+    parent.stock[5] = balance(6, 20, 20);
+    parent.income = vec![balance(6, 20, 0)];
+    parent.intercompany[0].stock_net = 40;
+    parent.intercompany[1].income_net = 20;
+    let sub = &mut input.members[1];
+    sub.stock[0] = balance(1, 710, 60);
+    sub.stock[1] = balance(2, 60, 100);
+    sub.stock[5] = balance(6, 20, 20);
+    sub.income = vec![balance(6, 0, 20)];
+    sub.intercompany[0].stock_net = -40;
+    sub.intercompany[1].income_net = -20;
+    let next = consolidate_multi_book(&input).unwrap();
+    let delta = elimination_journal(Some(&first), &next).unwrap();
+    let loan = "ELIM-IC-DECLARED-loan-U1";
+    let fee = "ELIM-IC-DECLARED-fee-U1";
+    let nci = format!("ELIM-NCI-{}-U1", id(2).to_hex());
+    assert_eq!(delta.len(), 3);
+    assert_eq!(
+        elimination_positions([delta.as_slice()]),
+        BTreeMap::from([
+            ((loan, id(1), 1300, USD), 100),
+            ((loan, id(1), 1310, USD), -40),
+            ((loan, id(2), 2300, USD), -60),
+            ((fee, id(1), 4300, USD), -20),
+            ((fee, id(2), 5300, USD), 20),
+            ((nci.as_str(), id(2), 3200, USD), -4),
+            ((nci.as_str(), id(2), 5900, USD), 4),
+        ])
+    );
+    assert_eq!(
+        elimination_positions([first.run.eliminations.as_slice(), delta.as_slice()]),
+        elimination_positions([next.run.eliminations.as_slice()])
+    );
+}
+
+#[test]
+fn elimination_journal_rejects_misaligned_history_and_malformed_stock() {
+    let first = consolidate_multi_book(&fixture()).unwrap();
+    for plant in 0..9 {
+        let mut input = fixture();
+        match plant {
+            0 => input.known_at -= 1,
+            1 => input.consolidation_book_id = id(99),
+            2 => input.branch_id = id(99),
+            3 => input.members[0].snapshot.known_at -= 1,
+            4 => input.members[0].snapshot.branch_id = id(99),
+            5 => input.members[0].snapshot.book_id = id(99),
+            6 => input.members[0].snapshot.period = "OTHER".into(),
+            7 => input.period = "OTHER".into(),
+            _ => {
+                input.period = "LATE".into();
+                input.effective_from = DateDay(131);
+                input.effective_through = DateDay(160);
+                for member in &mut input.members {
+                    member.snapshot.effective_from = input.effective_from;
+                    member.snapshot.effective_through = input.effective_through;
+                }
+            }
+        }
+        let current = consolidate_multi_book(&input).unwrap();
+        assert!(
+            elimination_journal(Some(&first), &current).is_err(),
+            "coordinate {plant}"
+        );
+    }
+    for plant in 0..10 {
+        let mut forged = first.clone();
+        let entries = &mut forged.run.eliminations;
+        match plant {
+            0 => entries.push(entries[0].clone()),
+            1 => entries[0].legs[0].debits += 1,
+            2 => entries[0].legs[0].entity_id = id(99),
+            3 => entries[0].legs[0].account_id = 999,
+            4 => entries[0].legs[0].unit_id = 2,
+            5 => entries[0].legs.clear(),
+            6 => {
+                let duplicate = entries[0].legs.clone();
+                entries[0].legs.extend(duplicate);
+            }
+            7 => forged.run.income_statement.known_at += 1,
+            8 => forged.members[1].entity_id = forged.members[0].entity_id,
+            _ => {
+                entries[0].legs[0].debits += 1;
+                entries[0].legs[0].credits += 1;
+            }
+        }
+        assert!(elimination_journal(None, &forged).is_err(), "stock {plant}");
+        assert!(
+            elimination_journal(Some(&forged), &first).is_err(),
+            "prior {plant}"
+        );
+    }
+}
+
+#[test]
+fn elimination_journal_refuses_a_change_larger_than_one_signed_mantissa() {
+    let first = consolidate_multi_book(&fixture()).unwrap();
+    let mut next = first.clone();
+    let loan = next
+        .run
+        .eliminations
+        .iter_mut()
+        .find(|entry| entry.code == "ELIM-IC-DECLARED-loan-U1")
+        .unwrap();
+    for leg in &mut loan.legs {
+        (leg.debits, leg.credits) = if leg.credits > 0 {
+            (i128::MAX, 0)
+        } else {
+            (0, i128::MAX)
+        };
+    }
+    assert!(loan.is_balanced());
+    assert!(matches!(
+        elimination_journal(Some(&first), &next),
+        Err(ConcordatError::Overflow(_))
+    ));
 }
 
 #[test]
@@ -865,6 +1096,7 @@ fn later_income_reversal_is_eliminated_even_when_the_cumulative_pair_is_zero() {
     )];
     let run = consolidate_multi_book(&input).unwrap();
     assert!(run.run.eliminations.is_empty());
+    assert!(elimination_journal(None, &run).unwrap().is_empty());
     assert!(run.run.matched_pairs.is_empty());
     assert_eq!(run.run.income_eliminations.len(), 1);
     let legs = &run.run.income_eliminations[0].legs;

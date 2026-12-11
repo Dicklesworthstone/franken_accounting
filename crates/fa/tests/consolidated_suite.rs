@@ -1,4 +1,4 @@
-//! Consolidated integration test hub for `fa` (NB-01): compiles 14
+//! Consolidated integration test hub for `fa` (NB-01): compiles 18
 //! unreferenced integration test modules into one binary, reducing standalone
 //! linked binaries and RCH test jobs while preserving every test and file.
 
@@ -24,6 +24,14 @@ mod consolidation_bundle;
 mod import_store;
 #[path = "large_control_storage.rs"]
 mod large_control_storage;
+#[path = "multi_book_translation.rs"]
+mod multi_book_translation;
+#[path = "native_multi_book.rs"]
+mod native_multi_book;
+#[path = "native_multi_book_intercompany.rs"]
+mod native_multi_book_intercompany;
+#[path = "native_multi_book_translation.rs"]
+mod native_multi_book_translation;
 #[path = "native_subledger.rs"]
 mod native_subledger;
 #[path = "outcome_recovery.rs"]

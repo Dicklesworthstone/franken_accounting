@@ -20,16 +20,20 @@
 
 mod adjustments;
 mod intercompany;
+mod journal;
 mod translation;
+mod workpaper;
 
 pub use fa_statements::concordat::IntercompanyPairKind;
 pub use intercompany::{
     NativeConsolidationSelection, NativeIntercompanyClosingAttribution,
     NativeIntercompanyContribution, NativeIntercompanyPair, NativeIntercompanySelection,
 };
+pub use journal::NativeEliminationJournal;
 pub use translation::{
     NativeCurrentRateSelection, NativeMemberTranslation, NativeTranslationCarry,
 };
+pub use workpaper::EliminationReview;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -175,6 +179,9 @@ pub struct NativeMultiBookConsolidation {
     /// Reporting-book top-side source, bound at the same group coordinate.
     /// Absent when the group has no posted adjustments through this period.
     pub group_adjustments: Option<BookSnapshot>,
+    // Public presentation fields are mutable. Never accept them as the basis
+    // for a retained journal unless the native computation still matches.
+    elimination_basis: Oid,
     translation_carries: BTreeMap<Id128, NativeTranslationCarry>,
 }
 
@@ -876,6 +883,13 @@ fn group_at<V: Vfs + Clone>(
         commitments.push(&evidence.0);
     }
     let run_digest = Oid(domain_digest(RUN_DOMAIN, &commitments));
+    let elimination_basis = journal::basis(
+        spec.base_unit,
+        input_digest,
+        run_digest,
+        &run.members,
+        &group_bytes,
+    )?;
     let (translations, translation_carries) = translation::reports_and_carries(
         selected,
         translated.map_or_else(Vec::new, |run| run.translations),
@@ -893,6 +907,7 @@ fn group_at<V: Vfs + Clone>(
         intercompany: intercompany.reports,
         ownership: ownership_bindings,
         group_adjustments: adjustments.map(|adjustments| adjustments.snapshot),
+        elimination_basis,
         translation_carries,
     }))
 }

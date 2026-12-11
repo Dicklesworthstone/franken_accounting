@@ -690,6 +690,81 @@ fn native_current_rate_cli_translates_retained_evidence_and_replays_pinned_sourc
 }
 
 #[test]
+fn elimination_journal_follows_the_replayed_usd_cad_earnings_and_cta_opening() {
+    let f = Fixture::new();
+    let april = f.april();
+    let before = f.heads();
+    let march = f.report("prior.json", &f.march, &[]);
+    let mut input = manifest(&april, std::slice::from_ref(&f.march));
+    let preview = |name: &str, value: &Json| {
+        let path = f.file(name, &value.render());
+        f.ok(
+            &f.group,
+            &[
+                "consolidate",
+                "--period",
+                april.period,
+                "--as-known-at",
+                &april.group_at.to_string(),
+                "--input",
+                &path,
+                "--eliminations",
+                "preview",
+            ],
+        )
+    };
+    let report = preview("movement.json", &input);
+    assert_april(&report);
+    let journal = report.get("elimination_journal").unwrap();
+    assert_eq!(journal.get("previous_run_digest"), march.get("run_digest"));
+    let entries = rows(journal, "entries");
+    assert_eq!(entries.len(), 2);
+    // Capital is unchanged. The 20% outside share moves from March income
+    // to retained earnings, receives its share of April income, and takes
+    // exactly 20% of the 612.00 USD CTA movement in reserves.
+    let legs = entries
+        .iter()
+        .flat_map(|entry| rows(entry, "legs"))
+        .collect::<Vec<_>>();
+    assert_eq!(legs.len(), 5);
+    for (code, side, amount) in [
+        ("3100", "debits", "288.00 USD"),
+        ("3300", "debits", "122.40 USD"),
+        ("3200", "credits", "410.40 USD"),
+        ("5900", "credits", "194.40 USD"),
+        ("3200", "debits", "194.40 USD"),
+    ] {
+        assert!(
+            legs.iter()
+                .any(|leg| text(leg, "code") == code && text(leg, side) == amount)
+        );
+    }
+    // A same-period revision must run April twice from March, never carry
+    // the superseded April result forward as an additional period.
+    let mut prior = manifest(&april, &[]);
+    set(
+        &mut prior,
+        "known_at",
+        Json::Int(i128::from(april.group_at)),
+    );
+    set(
+        &mut prior,
+        "run_digest",
+        report.get("run_digest").unwrap().clone(),
+    );
+    set(&mut input, "supersedes", prior);
+    let repeated = preview("same-period.json", &input);
+    assert_april(&repeated);
+    let revision = repeated.get("elimination_journal").unwrap();
+    assert_eq!(
+        revision.get("previous_run_digest"),
+        report.get("run_digest")
+    );
+    assert!(rows(revision, "entries").is_empty());
+    assert_eq!(f.heads(), before);
+}
+
+#[test]
 fn native_current_rate_cli_replays_history_for_exact_retained_earnings_and_cta() {
     let f = Fixture::new();
     let april = f.april();

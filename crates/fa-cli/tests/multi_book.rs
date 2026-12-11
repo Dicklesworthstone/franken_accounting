@@ -680,6 +680,134 @@ fn native_multi_book_cli_maps_accounts_and_replays_independent_member_prefixes()
 }
 
 #[test]
+fn elimination_workpaper_replays_review_and_records_only_the_revision() {
+    let f = Fixture::new();
+    let run = |name: &str, manifest: &Json, mode: &str| {
+        let path = f.file(name, &manifest.render());
+        f.run(
+            &f.group,
+            &[
+                "consolidate",
+                "--period",
+                "FY2026-P03",
+                "--as-known-at",
+                &f.group_at.to_string(),
+                "--input",
+                &path,
+                "--eliminations",
+                mode,
+            ],
+        )
+    };
+    let original = f.manifest();
+    let (exit, output) = run("preview.json", &original, "preview");
+    assert_eq!(exit, 0, "{output}");
+    let first = data(&output);
+    let preview = first.get("elimination_journal").unwrap();
+    assert_eq!(preview.get("document"), Some(&Json::Null));
+    assert_eq!(preview.get("previous_run_digest"), Some(&Json::Null));
+    // Capital and unclosed earnings. Period NCI must not be included twice.
+    assert_eq!(rows(preview, "entries").len(), 2);
+    assert_eq!(f.head(&f.group), f.group_at);
+
+    let (exit, output) = run("retain.json", &original, "retain");
+    assert_eq!(exit, 0, "{output}");
+    let retained = data(&output);
+    let receipt = retained.get("elimination_journal").unwrap();
+    assert_eq!(receipt.get("digest"), preview.get("digest"));
+    assert_eq!(receipt.get("entries"), preview.get("entries"));
+    assert_eq!(receipt.get("already_recorded"), Some(&Json::Bool(false)));
+    let document = text(receipt, "document");
+    let recorded = f.head(&f.group);
+    assert!(recorded > f.group_at);
+    let (exit, output) = run("retry.json", &original, "retain");
+    assert_eq!(exit, 0, "{output}");
+    let retry = data(&output);
+    let retry = retry.get("elimination_journal").unwrap();
+    assert_eq!(retry.get("document"), receipt.get("document"));
+    assert_eq!(retry.get("already_recorded"), Some(&Json::Bool(true)));
+    assert_eq!(f.head(&f.group), recorded);
+    let (exit, output) = run("before-review.json", &original, document);
+    assert_eq!(exit, 3, "{output}");
+    assert!(!output.contains("\"event\":\"consolidation_run\""));
+    f.ok(
+        &f.group,
+        &["attest", "review", document, "--as", "reviewer"],
+    );
+    let reviewed = f.head(&f.group);
+    let (exit, output) = run("verified.json", &original, &format!("D:{document}"));
+    assert_eq!(exit, 0, "{output}");
+    let verified = data(&output);
+    let verified = verified.get("elimination_journal").unwrap();
+    assert_eq!(text(verified, "reviewer").len(), 32);
+    assert_eq!(
+        verified.get("reviewed_at"),
+        Some(&Json::Int(i128::from(reviewed)))
+    );
+    assert_eq!(verified.get("digest"), receipt.get("digest"));
+
+    let mut remap = original.clone();
+    set(member(&mut remap, 1), "mapping_version", Json::Int(8));
+    let (exit, output) = run("same-amounts.json", &remap, document);
+    assert_eq!(
+        exit, 3,
+        "unchanged amounts cannot transfer a review: {output}"
+    );
+    let mut prior = original.clone();
+    set(&mut prior, "known_at", Json::Int(i128::from(f.group_at)));
+    set(
+        &mut prior,
+        "run_digest",
+        first.get("run_digest").unwrap().clone(),
+    );
+    let mut revision = original.clone();
+    set(&mut revision, "supersedes", prior.clone());
+    let (exit, output) = run("unchanged.json", &revision, "preview");
+    assert_eq!(exit, 0, "{output}");
+    assert!(rows(data(&output).get("elimination_journal").unwrap(), "entries").is_empty());
+    f.post(
+        &f.subsidiary,
+        "LOCAL-S",
+        &f.subsidiary_evidence,
+        "late-income",
+        &[("debit", "S100", "25.00"), ("credit", "S400", "25.00")],
+    );
+    let later = f.head(&f.subsidiary);
+    set(
+        member(&mut revision, 1),
+        "known_at",
+        Json::Int(i128::from(later)),
+    );
+    let (exit, output) = run("correction.json", &revision, "preview");
+    assert_eq!(exit, 0, "{output}");
+    let changed = data(&output);
+    assert_group(&changed, "1185.00 USD", "117.00 USD", "68.00 USD");
+    let delta = changed.get("elimination_journal").unwrap();
+    assert_eq!(delta.get("previous_run_digest"), first.get("run_digest"));
+    let [entry] = rows(delta, "entries") else {
+        panic!("expected just the NCI correction")
+    };
+    assert!(text(entry, "code").starts_with("ELIM-NCI-"));
+    let legs = rows(entry, "legs");
+    assert_eq!(legs.len(), 2);
+    for (code, side) in [("3200", "credits"), ("5900", "debits")] {
+        let leg = legs.iter().find(|leg| text(leg, "code") == code).unwrap();
+        assert_eq!(text(leg, side), "5.00 USD");
+    }
+    set(&mut prior, "run_digest", Json::Str("ab".repeat(32)));
+    set(&mut revision, "supersedes", prior);
+    let (exit, output) = run("wrong-prior.json", &revision, "retain");
+    assert_eq!(exit, 8, "{output}");
+    assert!(output.contains("superseded run_digest"));
+    assert_eq!(f.head(&f.group), reviewed);
+    assert_eq!(f.head(&f.parent), f.parent_at);
+    assert_eq!(f.head(&f.subsidiary), later);
+    let (exit, output) = run("original-after-correction.json", &original, document);
+    assert_eq!(exit, 0, "{output}");
+    assert_eq!(data(&output).get("elimination_journal"), Some(verified));
+}
+
+#[test]
 fn native_multi_book_cli_includes_reviewed_group_adjustments_before_nci_and_pins_replay() {
     let mut f = Fixture::new();
     let manifest = f.manifest();

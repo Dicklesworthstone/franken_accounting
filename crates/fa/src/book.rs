@@ -1781,6 +1781,33 @@ impl Book {
         )))
     }
 
+    /// Retain the exact native elimination journal as a reporting-book
+    /// Workpaper. This records evidence without changing monetary balances.
+    pub fn retain_elimination_journal(
+        &mut self,
+        capability: &fa_policy::Capability,
+        journal: &crate::consolidation::native_multi_book::NativeEliminationJournal,
+    ) -> Outcome<fa_journal::DocumentAdded> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.retain_elimination_journal(
+            &purposes, capability, journal,
+        )))
+    }
+
+    /// Verify a retained Workpaper against the native replay and its
+    /// independent Human review at the current evidence frontier.
+    pub fn verify_elimination_journal(
+        &mut self,
+        capability: &fa_policy::Capability,
+        journal: &crate::consolidation::native_multi_book::NativeEliminationJournal,
+        document: fa_model::Oid,
+    ) -> Outcome<crate::consolidation::native_multi_book::EliminationReview> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.verify_elimination_journal(
+            &purposes, capability, journal, document,
+        )))
+    }
+
     /// Consolidate in the historical book's shared functional currency,
     /// using independently verified retained valuations. Whole-book Read
     /// authority is required before loading complete source history.

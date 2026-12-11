@@ -3278,9 +3278,6 @@ it does not establish GAAP conformity.
 
 ### Native member-book consolidation
 
-Reviewed group-book Adjusting and Reclassification entries now contribute in the reporting currency after member translation and before NCI, provided every entry and reversal carries evidence and independent Human approval. The `group_adjustments` run field binds the reporting-book prefix and source digest; pending entries, unsupported classes, reserved elimination or CTA accounts refuse. Derived eliminations and CTA are still calculated, not posted.
-
-
 `fa consolidate` reads a multi-entity book, or independently pinned native
 member books through a strict JSON manifest:
 
@@ -3333,10 +3330,52 @@ carries. Each historical manifest can select its own `ownership` bindings
 against its pinned group prefix. No manifest accepts asserted rates, opening
 balances or ownership percentages.
 
-This host CLI review leaves the books unchanged. It currently refuses
-`--certify`, adjustment-layer members and group top-side postings; the native
-run commitment is not a portable report certificate or posting authority.
+Group-book Adjusting and Reclassification entries contribute in the reporting
+currency after translation and before NCI. Every such entry and reversal needs
+evidence and independent Human approval. The `group_adjustments` field binds
+the reporting-book prefix and source digest. Pending activity, unsupported
+classes and adjustments to reserved elimination or CTA accounts refuse.
+
+The default host CLI review leaves the books unchanged. Cross-book runs
+currently refuse `--certify` and adjustment-layer members.
 Member paths cannot be opened through daemon or launch-bound requests.
+
+### Cross-book elimination journals
+
+Add `--eliminations preview` to see the balanced changes needed to move
+from the last run in `history` to this period's cumulative eliminations.
+With no preceding run, the opening is zero. An unchanged position generates
+no movement. A disappeared position reverses. The income statement already
+reflects the period's activity, so the journal uses only the stock eliminations.
+
+To correct a run within the same period, add a `supersedes` object to the
+current manifest. Give it the earlier group's numeric `known_at`, original
+`members`, original `ownership` if specified, and the original `run_digest`.
+Both versions use the same preceding history for translation. The engine
+checks the original digest and rejects regressing member prefixes or changed
+member identities. For example, a late USD 25 sale by an 80%-owned subsidiary
+adds USD 5 to the outside interest while leaving the capital elimination alone.
+
+To preserve the journal for independent review, pin the numeric group
+sequence and each member sequence. The following example uses group sequence
+120. Replace it with the original sequence for your group.
+
+```bash
+fa consolidate --period FY2026-P03 --as-known-at 120 --input members.json \
+  --eliminations retain --book ./books/group --json
+fa document attest review <oid> --as reviewer --book ./books/group --json
+fa consolidate --period FY2026-P03 --as-known-at 120 --input members.json \
+  --eliminations D:<oid> --book ./books/group --json
+```
+
+Use the `elimination_journal.document` OID from the first response.
+Retention requires read and post and adds a Workpaper to the group book.
+Retrying identical inputs returns the original receipt. A different Human
+with approve authority reviews that document. Verification regenerates the
+exact journal at the original accounting prefixes and checks its receipt and
+review at the current group head. A new mapping version invalidates the match
+even if balances stay equal. The Workpaper records evidence only. Monetary
+Elimination and CTA posting and portable certification remain separate work.
 
 ### Statement issuance
 
