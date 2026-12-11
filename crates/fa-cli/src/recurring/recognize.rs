@@ -4,16 +4,110 @@ use fa::{PostBatch, PostIntent};
 use fa_model::{
     AccountType, EntryClass, EntryPayload, LegPayload, Settlement, account_vid, domain_digest,
     limits::MAX_IDEMPOTENCY_KEY_BYTES,
-    service_recognition::{MAX_SERVICE_PERIODS, daily_releases},
+    service_recognition::{
+        MAX_SERVICE_PERIODS, ServiceRelease, daily_releases, releases_due_through,
+    },
 };
 use fa_money::{Amount, RoundingLaw, Side, UnitKind};
 use fa_time::{DateDay, PeriodKind};
+use fgdb_types::VId;
 
 use crate::args::Args;
 use crate::cli::{Ctx, Fail, hex, parse_vid, render_amount, usage};
 use crate::json::{Json, obj, s};
 
-const USAGE: &str = "fa schedule recognize --account <deferred revenue liability> --source <funding entry VID> --leg <ordinal> --start <first service date> --end <last service date, inclusive> [--rounding-law HalfEven] [--as-known-at SEQ | --revenue <code> --key <batch key> --dry-run [--plan-out <new file>]]";
+const USAGE: &str = "fa schedule recognize --account <deferred revenue liability> --source <funding entry VID> --leg <ordinal> --start <first service date> --end <last service date, inclusive> [--rounding-law HalfEven] [--as-known-at SEQ | --revenue <code> --key <batch key> --dry-run [--through-period <code>] [--plan-out <new file>]]";
+
+const TERM_TAG: &str = "fa.service_term.v1";
+
+// The identity is independent of the selected close, batch key and operator.
+// The retained entry digest binds the original amount, dimensions and evidence.
+fn term_digest(
+    target: fa_model::EntryRef,
+    ordinal: u16,
+    revenue: VId,
+    rounding: RoundingLaw,
+    calendar: &str,
+    schedule: &[ServiceRelease],
+) -> [u8; 32] {
+    let mut digest = domain_digest(
+        b"fa:service-term:v1",
+        &[
+            &target.vid.0.to_le_bytes(),
+            &target.entry_digest,
+            &ordinal.to_le_bytes(),
+            &revenue.0.to_le_bytes(),
+            rounding.name().as_bytes(),
+            calendar.as_bytes(),
+        ],
+    );
+    for row in schedule {
+        digest = domain_digest(
+            b"fa:service-term:period:v1",
+            &[
+                &digest,
+                row.period.as_bytes(),
+                &row.start.0.to_le_bytes(),
+                &row.end.0.to_le_bytes(),
+                &row.charge.mantissa.to_le_bytes(),
+            ],
+        );
+    }
+    digest
+}
+
+/// An application of the right amount might be a refund. Authenticate its
+/// service terms and both sides of the actual entry before counting progress.
+struct ServiceTerm<'a> {
+    digest: [u8; 32],
+    target: fa_model::EntryRef,
+    ordinal: u16,
+    source: &'a LegPayload,
+    revenue: VId,
+    calendar: &'a str,
+}
+
+impl ServiceTerm<'_> {
+    fn matches_release(
+        &self,
+        book: &fa::Book,
+        posted: &EntryPayload,
+        row: &ServiceRelease,
+    ) -> bool {
+        let [debit, credit] = posted.legs.as_slice() else {
+            return false;
+        };
+        let amount: Amount = row.charge.into();
+        let mut stamps = posted.tags.iter().filter(|tag| tag.key == TERM_TAG);
+        let Some(tag) = stamps.next() else {
+            return false;
+        };
+        stamps.next().is_none()
+            && matches!(tag.value.open(&book.context().seal_key, self.digest.len()),
+                Ok(fa_model::TagValue::Bytes(bytes)) if bytes.as_slice() == self.digest)
+            && posted.class == EntryClass::ADJUSTING
+            && posted.effective_date.add_days(1).ok() == Some(row.end)
+            && posted
+                .effective_period
+                .as_ref()
+                .is_some_and(|period| period.code == row.period && period.calendar == self.calendar)
+            && debit.side == Side::Debit
+            && credit.side == Side::Credit
+            && debit.amount == amount
+            && credit.amount == amount
+            && debit.account_ref == self.source.account_ref
+            && credit.account_ref == self.revenue
+            && debit.dimension_set == self.source.dimension_set
+            && credit.dimension_set == self.source.dimension_set
+            && debit.settles.as_slice()
+                == [Settlement {
+                    target: self.target,
+                    ordinal: self.ordinal,
+                    amount,
+                }]
+            && credit.settles.is_empty()
+    }
+}
 
 pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if args.positional.as_slice() != ["schedule", "recognize"] {
@@ -33,6 +127,7 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 | "--rounding-law"
                 | "--as-known-at"
                 | "--revenue"
+                | "--through-period"
                 | "--key"
                 | "--plan-out"
                 | "--book"
@@ -59,6 +154,13 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         return Err(usage("unsupported recognition switch", USAGE));
     }
     crate::cli::check_post_planning_options(args)?;
+    let through = args.flag("--through-period");
+    if through.is_some() && !args.switch("--dry-run") {
+        return Err(usage(
+            "--through-period selects the end of a release plan and requires --dry-run",
+            USAGE,
+        ));
+    }
     let plan = if args.switch("--dry-run") {
         if args.flag("--as-known-at").is_some() {
             return Err(usage(
@@ -164,13 +266,13 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let unit = fa_money::UnitId(item.unit_id);
     if item.side != Side::Credit
         || item.original <= 0
-        || item.open != item.original
-        || item.applied != 0
+        || item.open <= 0
+        || (through.is_none() && (item.open != item.original || item.applied != 0))
         || item.applied_out != 0
         || item.effective_date > start
     {
         return Err(usage(
-            "funding must be a positive, live, unapplied credit dated on or before service starts",
+            "funding must be a live credit dated on or before service starts with unapplied consideration available",
             USAGE,
         ));
     }
@@ -212,7 +314,9 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             USAGE,
         ));
     }
-    let amount = Amount::new(unit, item.open);
+    // Never amortize a remaining balance over the original dates. Rebuild
+    // every target from the original consideration, including future periods.
+    let amount = Amount::new(unit, item.original);
     let calendar = &spec.calendar;
     let first_year = calendar
         .fiscal_year_of(start)
@@ -241,26 +345,45 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     USAGE,
                 ));
             }
-            let actual = scope.period_at(&period.code, Some(at))??.ok_or_else(|| {
+            periods.push(period);
+        }
+    }
+    periods.sort_by_key(|period| period.start);
+    let required = if let Some(code) = through {
+        periods
+            .iter()
+            .position(|period| period.code == code)
+            .ok_or_else(|| {
                 usage(
-                    format!(
-                        "period {} has not been materialized at this prefix",
-                        period.code
-                    ),
+                    "--through-period must name a normal period in the service term",
                     USAGE,
                 )
-            })?;
-            if actual.calendar_id != calendar.id
-                || actual.start != period.start
-                || actual.end != period.end
-                || actual.kind != PeriodKind::Normal
-            {
-                return Err(usage(
-                    "materialized period differs from the book calendar",
-                    USAGE,
-                ));
-            }
-            periods.push(period);
+            })?
+            + 1
+    } else {
+        periods.len()
+    };
+    // A future year may be defined by the calendar but not yet materialized.
+    // Every period relied on for this close still needs its actual book row.
+    for period in &periods[..required] {
+        let actual = scope.period_at(&period.code, Some(at))??.ok_or_else(|| {
+            usage(
+                format!(
+                    "period {} has not been materialized at this prefix",
+                    period.code
+                ),
+                USAGE,
+            )
+        })?;
+        if actual.calendar_id != calendar.id
+            || actual.start != period.start
+            || actual.end != period.end
+            || actual.kind != PeriodKind::Normal
+        {
+            return Err(usage(
+                "materialized period differs from the book calendar",
+                USAGE,
+            ));
         }
     }
     let releases = daily_releases(amount.into(), start, end, rounding, periods)
@@ -286,8 +409,54 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 Fail::Internal("funding leg disappeared from its retained entry".into())
             })?;
         let target = retained.entry_ref(entry);
-        let mut members = Vec::with_capacity(releases.len());
-        for part in &releases {
+        let term = ServiceTerm {
+            digest: term_digest(target, ordinal, revenue, rounding, &calendar.id, &releases),
+            target,
+            ordinal,
+            source,
+            revenue,
+            calendar: &calendar.id,
+        };
+        let due = if let Some(cutoff) = through {
+            let by_period: std::collections::BTreeMap<_, _> = releases
+                .iter()
+                .map(|row| (row.period.as_str(), row))
+                .collect();
+            let mut posted = Vec::new();
+            let conflict = || {
+                usage(
+                    "funding has a live application that does not match the original service term and revenue posting",
+                    USAGE,
+                )
+            };
+            for application in item.applications.iter().filter(|a| a.live) {
+                if posted.len() >= releases.len() || application.ordinal != 0 {
+                    return Err(conflict());
+                }
+                let (prior, recorded) = scope
+                    .read_entry(application.entry, Some(at))??
+                    .ok_or_else(conflict)?;
+                let row = prior
+                    .proposal
+                    .effective_period
+                    .as_ref()
+                    .and_then(|period| by_period.get(period.code.as_str()))
+                    .ok_or_else(conflict)?;
+                if recorded != application.recorded_at
+                    || row.charge.mantissa != application.amount
+                    || prior.proposal.evidence != retained.proposal.evidence
+                    || !term.matches_release(&book, &prior.proposal, row)
+                {
+                    return Err(conflict());
+                }
+                posted.push((row.period.clone(), application.amount));
+            }
+            releases_due_through(&releases, cutoff, &posted).map_err(|error| usage(error, USAGE))?
+        } else {
+            releases.as_slice()
+        };
+        let mut members = Vec::with_capacity(due.len());
+        for part in due {
             // Rounding can defer a whole period's earnings to the next one.
             // A zero target difference has no monetary effect to publish.
             if part.charge.mantissa == 0 {
@@ -339,6 +508,10 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             proposal
                 .tags
                 .push(book.service_recognition_basis_tag(at, &cap)?);
+            proposal.tags.push(fa_model::Tag {
+                key: TERM_TAG.into(),
+                value: book.seal_tag_bytes(term.digest.to_vec())?,
+            });
             proposal.legs = vec![debit, credit];
             proposal.unit_totals = EntryPayload::fold_unit_totals(&proposal.legs)
                 .map_err(|error| usage(error.to_string(), USAGE))?;

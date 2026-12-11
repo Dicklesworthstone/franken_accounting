@@ -430,8 +430,8 @@ broader business-intent dispatch remains open on `fa-c34`.
 
 ### Recognizing prepaid service revenue
 
-Select a live, wholly unapplied credit on a deferred revenue liability by
-its funding entry and zero-based leg. The inclusive dates define the service
+Start with a live, wholly unapplied credit on a deferred revenue liability.
+Select its funding entry and zero-based leg. The inclusive dates define the service
 term. The forecast allocates by actual service days using cumulative rounding,
 so that all periods together release exactly the original credit.
 
@@ -455,6 +455,27 @@ changes before commit, run `schedule recognize` again. This checks for
 refunds even when a debit has no link to the funding entry. A retry after a
 successful commit still returns the original receipt. Historical forecasts
 remain read-only.
+
+To recognize revenue as each period closes, add `--through-period`. Keep
+the original service dates, revenue account, funding leg and rounding law.
+Choose a new batch key and plan file for each close. For example, a service
+term from February 28 through March 1, 2024 covers three days.
+
+```bash
+fa schedule recognize --account DEFERRED --source "$FUNDING" --leg 1 \
+  --start 2024-02-28 --end 2024-03-01 --revenue SERVICE \
+  --through-period FY2024-P02 --key service-feb --dry-run \
+  --plan-out feb.plan --book ./books/myco --json
+fa commit --plan feb.plan --grant read --book ./books/myco --json
+```
+
+With USD 1.00 of funding, February earns USD 0.67 while March can remain
+unopened. Once March opens, select `FY2024-P03` with a fresh key and file.
+The planner checks February's actual posted entry and offers only the
+remaining USD 0.33. It calculates each target from the original funding.
+It refuses duplicate releases, missing earlier installments, changed terms
+and unrelated applications such as a refund of exactly USD 0.67. A cutoff
+with no new earnings produces no plan.
 
 ### Timed holds and scheduled reversals
 

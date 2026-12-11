@@ -74,6 +74,54 @@ pub fn daily_releases(
     Ok(rows)
 }
 
+/// Select the unpaid part of a full-term calculation through an inclusive
+/// fiscal period. Callers authenticate the live applications against the
+/// original contract and accounts before passing their periods and amounts.
+/// Applications in one atomic commit can arrive in any entry-ID order.
+pub fn releases_due_through<'a>(
+    schedule: &'a [ServiceRelease],
+    through: &str,
+    posted: &[(String, i128)],
+) -> Result<&'a [ServiceRelease], &'static str> {
+    let last = schedule
+        .iter()
+        .position(|row| row.period == through)
+        .ok_or("the selected period is outside the service term")?;
+    if posted.len() > schedule.len() {
+        return Err("more applications than scheduled periods");
+    }
+    let mut prior = std::collections::BTreeMap::new();
+    for (period, amount) in posted {
+        if *amount <= 0 || prior.insert(period.as_str(), *amount).is_some() {
+            return Err("each earned period requires one positive release");
+        }
+    }
+    let mut first = None;
+    for (index, row) in schedule.iter().enumerate() {
+        if row.charge.mantissa == 0 {
+            continue;
+        }
+        match prior.remove(row.period.as_str()) {
+            Some(amount) if amount != row.charge.mantissa => {
+                return Err("posted service revenue differs from the cumulative schedule");
+            }
+            Some(_) if first.is_some() => {
+                return Err("a missing earlier service release must be reconciled first");
+            }
+            Some(_) => {}
+            None if first.is_none() => first = Some(index),
+            None => {}
+        }
+    }
+    if !prior.is_empty() {
+        return Err("funding has an application outside the nonzero service releases");
+    }
+    let first = first
+        .filter(|index| *index <= last)
+        .ok_or("no unpaid service revenue is due through the selected period")?;
+    Ok(&schedule[first..=last])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,6 +140,55 @@ mod tests {
             start,
             end,
         }
+    }
+
+    #[test]
+    fn progressive_releases_use_the_original_basis_and_require_a_contiguous_prefix() {
+        let calendar = (0..4).map(|i| period(&format!("p{i}"), DateDay(i), DateDay(i + 1)));
+        let schedule = daily_releases(
+            Amount::new(UnitId(0), 101),
+            DateDay(0),
+            DateDay(4),
+            RoundingLaw::HalfEven,
+            calendar,
+        )
+        .unwrap();
+        let paid = [("p1".to_string(), 25), ("p0".to_string(), 25)];
+        let next = releases_due_through(&schedule, "p2", &paid).unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].charge.mantissa, 26);
+        assert_eq!(next[0].remaining.mantissa, 25);
+        assert_eq!(
+            releases_due_through(&schedule, "p3", &paid).unwrap(),
+            &schedule[2..]
+        );
+        assert!(releases_due_through(&schedule, "p1", &paid).is_err());
+        assert!(releases_due_through(&schedule, "p3", &paid[..1]).is_err());
+        assert!(
+            releases_due_through(&schedule, "p3", &[paid[1].clone(), paid[1].clone()]).is_err()
+        );
+        assert!(releases_due_through(&schedule, "p3", &[("p0".into(), 24)]).is_err());
+        assert!(releases_due_through(&schedule, "p3", &[("outside".into(), 25)]).is_err());
+        assert!(releases_due_through(&schedule, "outside", &[]).is_err());
+    }
+
+    #[test]
+    fn no_posting_is_required_for_a_period_that_rounds_to_zero() {
+        let schedule = daily_releases(
+            Amount::new(UnitId(0), 2),
+            DateDay(0),
+            DateDay(3),
+            RoundingLaw::HalfEven,
+            (0..3).map(|i| period(&format!("p{i}"), DateDay(i), DateDay(i + 1))),
+        )
+        .unwrap();
+        let paid = [("p0".to_string(), 1)];
+        assert!(releases_due_through(&schedule, "p1", &paid).is_err());
+        assert_eq!(
+            releases_due_through(&schedule, "p2", &paid).unwrap(),
+            &schedule[2..]
+        );
+        assert!(releases_due_through(&schedule, "p2", &[("p1".into(), 1)]).is_err());
     }
 
     #[test]

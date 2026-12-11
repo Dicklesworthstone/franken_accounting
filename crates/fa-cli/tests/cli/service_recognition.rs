@@ -110,6 +110,159 @@ impl ReleaseBook {
     }
 }
 
+impl ReleaseBook {
+    fn through_args<'a>(&'a self, period: &'a str, key: &'a str, path: &'a str) -> Vec<&'a str> {
+        let mut args = self.selectors();
+        args.extend([
+            "--through-period",
+            period,
+            "--revenue",
+            "4000",
+            "--key",
+            key,
+            "--dry-run",
+            "--plan-out",
+            path,
+        ]);
+        args
+    }
+
+    fn refuse_through(&self, args: &[&str], path: &str) {
+        let before = self.head();
+        let (code, out, err) = self.run(args);
+        assert_eq!(code, 2, "{args:?}: {out} {err}");
+        assert!(!Path::new(path).exists(), "refused plan left a file");
+        assert_eq!(self.head(), before);
+    }
+
+    fn release_through(&self, period: &str, key: &str, date: &str, amount: &str) {
+        let path = self.dir.join(format!("{key}.plan")).display().to_string();
+        let before = self.head();
+        let out = self.ok(&self.through_args(period, key, &path));
+        assert_eq!(field(&out, "event"), Some("batch_plan"));
+        let planned = doc(&out);
+        let members = arr(&planned, "members");
+        assert_eq!(members.len(), 1);
+        let entry = &members[0];
+        assert_eq!(text(entry, "period"), period);
+        assert_eq!(text(entry, "effective_date"), date);
+        assert_eq!(text(entry, "class"), "Adjusting");
+        assert_eq!(
+            text(&arr(entry, "evidence")[0], "document_oid"),
+            self.evidence
+        );
+        let legs = arr(entry, "legs");
+        assert_eq!(legs.len(), 2);
+        assert_eq!(text(&legs[0], "account"), "2300");
+        assert_eq!(text(&legs[1], "account"), "4000");
+        for leg in legs {
+            assert_eq!(text(leg, "amount"), amount);
+            assert_eq!(arr(leg, "dimensions").len(), 1);
+        }
+        let links = arr(&legs[0], "settles");
+        assert_eq!(links.len(), 1);
+        assert_eq!(text(&links[0], "entry"), self.funding);
+        assert_eq!(int(&links[0], "ordinal"), Some(1));
+        assert_eq!(text(&links[0], "amount"), amount);
+        assert_eq!(self.head(), before);
+
+        let commit = ["commit", "--plan", &path, "--grant", "read"];
+        let posted = doc(&self.ok(&commit));
+        assert_eq!(posted.get("already_recorded"), Some(&Json::Bool(false)));
+        assert_eq!(text(&posted, "plan_digest"), text(&planned, "plan_digest"));
+        let retry = doc(&self.ok(&commit));
+        assert_eq!(retry.get("already_recorded"), Some(&Json::Bool(true)));
+        for key in [
+            "members",
+            "recorded_at",
+            "certificate_digest",
+            "plan_digest",
+        ] {
+            assert_eq!(retry.get(key), posted.get(key), "{key}");
+        }
+        let activity = doc(&self.ok(&["tb", "--period", period, "--activity"]));
+        for (code, side) in [("2300", "debits"), ("4000", "credits")] {
+            let row = arr(&activity, "rows")
+                .iter()
+                .find(|row| text(row, "code") == code)
+                .unwrap();
+            assert_eq!(text(row, side), amount);
+        }
+        assert_eq!(self.head(), before + 1);
+    }
+}
+
+#[test]
+fn recognition_advances_only_through_the_selected_period_on_the_original_service_term()
+-> std::io::Result<()> {
+    let f = ReleaseBook::new("recognition-progress", "1.00")?;
+    // Leap day completes two of three service days. March is still unopened.
+    f.release_through("FY2024-P02", "feb-release", "2024-02-29", "0.67 USD");
+    let outstanding = doc(&f.ok(&["open-items", "--account", "2300"]));
+    let funding = arr(&outstanding, "items")
+        .iter()
+        .find(|row| text(row, "entry") == f.funding)
+        .unwrap();
+    assert_eq!(text(funding, "applied"), "0.67 USD");
+    assert_eq!(text(funding, "open"), "0.33 USD");
+    let path = f.dir.join("refused.plan").display().to_string();
+    f.refuse_through(&f.through_args("FY2024-P02", "repeat-feb", &path), &path);
+
+    f.ok(&["period", "open", "FY2024-P03"]);
+    let mut changed = f.through_args("FY2024-P03", "changed-term", &path);
+    let end = changed.iter().position(|arg| *arg == "--end").unwrap();
+    changed[end + 1] = "2024-03-02";
+    f.refuse_through(&changed, &path);
+    // Ceiling also yields 0.67 for February. A matching amount cannot
+    // establish that a prior release used the selected rounding law.
+    let mut rounding = f.through_args("FY2024-P03", "changed-rounding", &path);
+    rounding.extend(["--rounding-law", "Ceiling"]);
+    f.refuse_through(&rounding, &path);
+
+    f.release_through("FY2024-P03", "mar-release", "2024-03-01", "0.33 USD");
+    f.refuse_through(&f.through_args("FY2024-P03", "repeat-mar", &path), &path);
+    Ok(())
+}
+
+#[test]
+fn recognition_rejects_an_out_of_term_cutoff_and_a_refund_equal_to_the_first_release()
+-> std::io::Result<()> {
+    let f = ReleaseBook::new("recognition-refund-progress", "1.00")?;
+    f.ok(&["period", "open", "FY2024-P03"]);
+    let path = f.dir.join("refused.plan").display().to_string();
+    let mut no_plan = f.selectors();
+    no_plan.extend(["--through-period", "FY2024-P02"]);
+    f.refuse_through(&no_plan, &path);
+    for (period, key) in [("FY2024-P01", "too-early"), ("FY2024-P04", "too-late")] {
+        f.refuse_through(&f.through_args(period, key, &path), &path);
+    }
+
+    // The funding, date, evidence, dimensions and amount all match the
+    // February target. This linked debit returned cash to the customer.
+    let refund = write(
+        &f.dir,
+        "refund.json",
+        &format!(
+            r#"{{"effective_date":"2024-02-29","idempotency_key":"feb-refund","legs":[
+                {{"side":"debit","account":"2300","amount":"0.67 USD","dimensions":{{"department":"OPS"}},
+                 "settles":[{{"entry":"{}","ordinal":1,"amount":"0.67 USD"}}]}},
+                {{"side":"credit","account":"1000","amount":"0.67 USD"}}
+            ]}}"#,
+            f.funding,
+        ),
+    );
+    f.ok(&["post", "--intent", &refund, "--evidence", &f.evidence]);
+    let open = doc(&f.ok(&["open-items", "--account", "2300"]));
+    let item = arr(&open, "items")
+        .iter()
+        .find(|row| text(row, "entry") == f.funding)
+        .unwrap();
+    assert_eq!(text(item, "applied"), "0.67 USD");
+    assert_eq!(text(item, "open"), "0.33 USD");
+    f.refuse_through(&f.through_args("FY2024-P03", "after-refund", &path), &path);
+    Ok(())
+}
+
 #[test]
 fn recognition_plans_one_atomic_settlement_batch_and_retries_its_exact_receipt()
 -> std::io::Result<()> {
