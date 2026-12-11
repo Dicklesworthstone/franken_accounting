@@ -3498,6 +3498,7 @@ fn host_path_arguments<'a>(
         | ("document", Some("add"))
         | ("chart", Some("open"))
         | ("party" | "instrument" | "entity", Some("add"))
+        | ("entity", Some("acquisition-allocation"))
         | ("certificate", Some("status"))
         | ("finding", Some("replay"))
         // A Canon rule's source (fa-c34).

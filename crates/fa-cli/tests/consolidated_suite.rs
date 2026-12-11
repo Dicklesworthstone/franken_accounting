@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "acquisition_allocation.rs"]
+mod acquisition_allocation;
 #[path = "authority_entry.rs"]
 mod authority_entry;
 #[path = "balancing_review.rs"]

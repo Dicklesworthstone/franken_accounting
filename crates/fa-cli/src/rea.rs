@@ -9,21 +9,27 @@
 
 use std::collections::BTreeMap;
 
+use fa_journal::{AcquisitionAllocationSpec, AcquisitionComponent};
 use fa_model::{
     DepositCapacity, DepositParticipant, DepositProduct, DepositProfileSpec, DepositRole,
-    ExternalId, ExternalIdBinding, InstrumentKind, InstrumentSpec, LegalEntityFullSpec,
+    ExternalId, ExternalIdBinding, Id128, InstrumentKind, InstrumentSpec, LegalEntityFullSpec, Oid,
     OwnershipPct, PartyKind, PartySpec, RelationshipKind, RelationshipSpec, account_vid,
+    legal_entity_vid,
 };
+use fa_money::{Amount, UnitId};
 use fa_time::DateDay;
 use fgdb_types::VId;
 
 use crate::args::Args;
-use crate::cli::{Ctx, Fail, Out, date_flag, parse_json, untrusted_text_json, usage};
+use crate::cli::{
+    Ctx, Fail, Out, date_flag, known_at_read_flag, parse_json, registered_unit_code,
+    reject_future_whole_book_prefix, render_amount, untrusted_text_json, usage,
+};
 use crate::json::{Json, obj, s};
 
 const PARTY_EXAMPLE: &str = "fa party add <party.json|-> | fa party relate <from> <to> --kind owns|controls|related --basis <code> --valid-from YYYY-MM-DD [--valid-to YYYY-MM-DD] [--pct <num>/<den>] | fa party bind <code> --external-id <system>:<id> | fa party ownership <owner> <target> --as-of YYYY-MM-DD | fa party list";
 const INSTRUMENT_EXAMPLE: &str = "fa instrument add <instrument.json|-> | fa instrument profile <profile.json|-> | fa instrument list";
-const ENTITY_EXAMPLE: &str = "fa entity add <entity.json|-> | fa entity list";
+const ENTITY_EXAMPLE: &str = "fa entity add <entity.json|-> | fa entity list | fa entity acquisition-allocation <allocation.json|-> [--key K] | fa entity acquisition-allocations [--as-known-at HEAD|<seq>]";
 
 pub(crate) fn party_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     match args.positional.get(1).map(String::as_str) {
@@ -44,8 +50,10 @@ pub(crate) fn entity_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     match args.positional.get(1).map(String::as_str) {
         Some("add") => entity_add(ctx, args),
         Some("list") => entity_list(ctx, args),
+        Some("acquisition-allocation") => entity_acquisition_allocation(ctx, args),
+        Some("acquisition-allocations") => entity_acquisition_allocations(ctx, args),
         _ => Err(usage(
-            "entity has the subcommands add and list",
+            "entity has the subcommands add, list, acquisition-allocation and acquisition-allocations",
             ENTITY_EXAMPLE,
         )),
     }
@@ -953,6 +961,405 @@ fn entity_list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         vec![
             ("known_at", Json::Int(i128::from(rea.known_at.0))),
             ("entities", Json::Arr(rows)),
+        ],
+        &human.join("\n"),
+    );
+    Ok(())
+}
+
+fn parse_allocation_amount(
+    doc: &Json,
+    field: &str,
+    units: &fa_money::UnitRegistry,
+    expected_unit: Option<UnitId>,
+    example: &str,
+) -> Result<Amount, Fail> {
+    let raw = required(doc, field, example)?;
+    let amount = Amount::parse(raw, units).map_err(|e| {
+        usage(
+            format!("`{field}` (`{raw}`): {e}"),
+            format!("{field}: \"16558.00 USD\""),
+        )
+    })?;
+    if let Some(expected) = expected_unit
+        && amount.unit != expected
+    {
+        let exp_code = registered_unit_code(expected, units)?;
+        let got_code = registered_unit_code(amount.unit, units)?;
+        return Err(usage(
+            format!("`{field}` uses unit `{got_code}`, expected `{exp_code}`"),
+            format!("supply every amount in `{exp_code}`"),
+        ));
+    }
+    Ok(amount)
+}
+
+/// Journal an immutable reviewed acquisition-date consolidation allocation
+/// (`fa entity acquisition-allocation <file|-> [--key K]`; plan §12.3,
+/// bead `fa-consolidation-acquisition-allocation-7jbc`).
+fn entity_acquisition_allocation(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    const FIX: &str = "{\"parent\": \"PARENT\", \"subsidiary\": \"SUB\", \"acquisition_date\": \"2026-01-01\", \"ownership_bps\": 10000, \"consideration\": \"16558.00 USD\", \"historical_equity\": \"8088.00 USD\", \"goodwill_account\": \"1800\", \"goodwill\": \"0.00 USD\", \"components\": [{\"entity\": \"SUB\", \"account\": \"1500\", \"side\": \"debit\", \"amount\": \"8000.00 USD\", \"label\": \"PP&E step-up\"}], \"evidence\": \"D:<64-hex>\"}";
+    if args.positional.len() != 3 {
+        return Err(usage(
+            "entity acquisition-allocation needs one JSON file (or - for stdin)",
+            FIX,
+        ));
+    }
+    let who = ctx.principal(args);
+    let capability = ctx.capability(args, &["schema_change"])?;
+    let mut parsed: Option<(
+        String,
+        String,
+        Option<String>,
+        String,
+        AcquisitionAllocationSpec,
+    )> = None;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        book.admit_rea_change(who, &capability)??;
+        let doc = read_object(
+            &ctx.files,
+            args,
+            &[
+                "parent",
+                "subsidiary",
+                "acquisition_date",
+                "unit",
+                "ownership_bps",
+                "consideration",
+                "historical_equity",
+                "goodwill_account",
+                "goodwill",
+                "components",
+                "evidence",
+            ],
+            FIX,
+        )?;
+        let parent_code = required(&doc, "parent", FIX)?.to_string();
+        let subsidiary_code = required(&doc, "subsidiary", FIX)?.to_string();
+        let acq_date_str = required(&doc, "acquisition_date", FIX)?;
+        let acquisition_date = DateDay::parse(acq_date_str)
+            .map_err(|e| usage(format!("`acquisition_date`: {e}"), FIX))?;
+        let bps_raw = doc
+            .get("ownership_bps")
+            .and_then(|v| match v {
+                Json::Int(n) => Some(*n),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                usage(
+                    "`ownership_bps` is required (an exact integer in 1..=10000)",
+                    FIX,
+                )
+            })?;
+        let ownership_bps = u16::try_from(bps_raw)
+            .ok()
+            .filter(|bps| (1..=10_000).contains(bps))
+            .ok_or_else(|| usage("`ownership_bps` must be in 1..=10000", FIX))?;
+        let units = &book.context().units;
+        let declared_unit = match doc.get("unit") {
+            None | Some(Json::Null) => None,
+            Some(Json::Str(u)) => Some(units.lookup(u).ok_or_else(|| {
+                usage(
+                    format!("unknown unit `{u}`"),
+                    "unit: a registered unit code such as USD",
+                )
+            })?),
+            Some(_) => return Err(usage("`unit` must be a registered unit code string", FIX)),
+        };
+        let consideration =
+            parse_allocation_amount(&doc, "consideration", units, declared_unit, FIX)?;
+        let unit = consideration.unit;
+        let unit_code = registered_unit_code(unit, units)?;
+        let historical_equity =
+            parse_allocation_amount(&doc, "historical_equity", units, Some(unit), FIX)?;
+        let goodwill = match doc.get("goodwill") {
+            None | Some(Json::Null) => Amount { unit, mantissa: 0 },
+            Some(_) => parse_allocation_amount(&doc, "goodwill", units, Some(unit), FIX)?,
+        };
+        let goodwill_account_code = match doc.get("goodwill_account") {
+            None | Some(Json::Null) => None,
+            Some(Json::Str(c)) if !c.trim().is_empty() => Some(c.clone()),
+            Some(_) => {
+                return Err(usage(
+                    "`goodwill_account` must be a non-empty account code or null",
+                    FIX,
+                ));
+            }
+        };
+        let evidence_str = required(&doc, "evidence", FIX)?;
+        let evidence_oid = Oid(crate::document::hex32(evidence_str, "evidence")?);
+        let book_id = book.context().book_id;
+        let parent_entity = Id128(legal_entity_vid(book_id, &parent_code).0.to_be_bytes());
+        let subsidiary_entity = Id128(legal_entity_vid(book_id, &subsidiary_code).0.to_be_bytes());
+        let goodwill_account_id = goodwill_account_code
+            .as_deref()
+            .map(|c| account_vid(book_id, c).0);
+
+        let mut components = Vec::new();
+        match doc.get("components") {
+            None | Some(Json::Null) => {}
+            Some(Json::Arr(rows)) => {
+                for (idx, row) in rows.iter().enumerate() {
+                    let Json::Obj(fields) = row else {
+                        return Err(usage(
+                            format!("components[{idx}] must be a JSON object"),
+                            FIX,
+                        ));
+                    };
+                    const COMP_FIELDS: &[&str] = &["entity", "account", "side", "amount", "label"];
+                    if let Some((f, _)) = fields
+                        .iter()
+                        .find(|(f, _)| !COMP_FIELDS.contains(&f.as_str()))
+                    {
+                        return Err(usage(
+                            format!("components[{idx}]: unknown field `{f}`"),
+                            "component fields: entity, account, side, amount, label",
+                        ));
+                    }
+                    let comp_entity = required(row, "entity", FIX)?;
+                    let comp_account = required(row, "account", FIX)?;
+                    let comp_side = match required(row, "side", FIX)? {
+                        "debit" => 0u8,
+                        "credit" => 1u8,
+                        other => {
+                            return Err(usage(
+                                format!(
+                                    "components[{idx}].side `{other}` must be `debit` or `credit`"
+                                ),
+                                FIX,
+                            ));
+                        }
+                    };
+                    let comp_amount =
+                        parse_allocation_amount(row, "amount", units, Some(unit), FIX)?;
+                    let comp_label = required(row, "label", FIX)?.to_string();
+                    components.push(AcquisitionComponent {
+                        entity_id: Id128(legal_entity_vid(book_id, comp_entity).0.to_be_bytes()),
+                        account_id: account_vid(book_id, comp_account).0,
+                        side: comp_side,
+                        mantissa: comp_amount.mantissa,
+                        label: comp_label,
+                    });
+                }
+            }
+            Some(_) => return Err(usage("`components` must be an array of objects", FIX)),
+        }
+        let spec = AcquisitionAllocationSpec {
+            parent_entity,
+            subsidiary_entity,
+            acquisition_date,
+            unit_id: unit.0,
+            ownership_bps,
+            consideration_mantissa: consideration.mantissa,
+            historical_equity_mantissa: historical_equity.mantissa,
+            goodwill_account_id,
+            goodwill_mantissa: goodwill.mantissa,
+            components,
+            evidence_oid,
+        };
+        parsed = Some((
+            parent_code,
+            subsidiary_code,
+            goodwill_account_code,
+            unit_code,
+            spec,
+        ));
+        Ok(())
+    })?;
+    let (parent_code, subsidiary_code, goodwill_account_code, unit_code, spec) = parsed
+        .ok_or_else(|| Fail::Internal("acquisition allocation missing after admission".into()))?;
+    let key = args.flag("--key").map_or_else(
+        || {
+            format!(
+                "acq-alloc:{parent_code}:{subsidiary_code}:{}:{unit_code}",
+                spec.acquisition_date.render()
+            )
+        },
+        str::to_string,
+    );
+    let recorded =
+        book.record_acquisition_allocation(&spec, who, key.as_bytes(), &capability)??;
+    let units = &book.context().units;
+    let unit = UnitId(recorded.control.spec.unit_id);
+    let consideration_str = render_amount(
+        Amount {
+            unit,
+            mantissa: recorded.control.spec.consideration_mantissa,
+        },
+        units,
+    )?;
+    let historical_str = render_amount(
+        Amount {
+            unit,
+            mantissa: recorded.control.spec.historical_equity_mantissa,
+        },
+        units,
+    )?;
+    let goodwill_str = render_amount(
+        Amount {
+            unit,
+            mantissa: recorded.control.spec.goodwill_mantissa,
+        },
+        units,
+    )?;
+    let evidence_hex = format!(
+        "D:{}",
+        fa_journal::evidence::hex(&recorded.control.spec.evidence_oid.0)
+    );
+    ctx.out.at_book(&book)?;
+    ctx.out.event(
+        "acquisition_allocation_recorded",
+        vec![
+            ("parent", s(&parent_code)),
+            ("subsidiary", s(&subsidiary_code)),
+            ("acquisition_date", s(recorded.control.spec.acquisition_date.render())),
+            ("unit", s(&unit_code)),
+            (
+                "ownership_bps",
+                Json::Int(i128::from(recorded.control.spec.ownership_bps)),
+            ),
+            ("consideration", s(&consideration_str)),
+            ("historical_equity", s(&historical_str)),
+            (
+                "goodwill_account",
+                goodwill_account_code.as_deref().map_or(Json::Null, s),
+            ),
+            ("goodwill", s(&goodwill_str)),
+            (
+                "components",
+                Json::Int(recorded.control.spec.components.len() as i128),
+            ),
+            ("evidence", s(&evidence_hex)),
+            (
+                "control_entry",
+                s(format!("{:032x}", recorded.control.entry.vid.0)),
+            ),
+            (
+                "recorded_at",
+                Json::Int(i128::from(recorded.control.recorded_at.0)),
+            ),
+            ("already_recorded", Json::Bool(recorded.already_recorded)),
+        ],
+        &format!(
+            "acquisition allocation {parent_code} -> {subsidiary_code} ({}) consideration {consideration_str}, historical equity {historical_str}, goodwill {goodwill_str} ({} components, evidence {evidence_hex}, control entry {:032x}, recorded at {}){}",
+            recorded.control.spec.acquisition_date.render(),
+            recorded.control.spec.components.len(),
+            recorded.control.entry.vid.0,
+            recorded.control.recorded_at.0,
+            if recorded.already_recorded {
+                "; already recorded, nothing new was written"
+            } else {
+                ""
+            }
+        ),
+    );
+    Ok(())
+}
+
+/// List admitted acquisition-date consolidation allocations at `known_at` (or HEAD).
+fn entity_acquisition_allocations(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    if args.positional.len() != 2 {
+        return Err(usage(
+            "entity acquisition-allocations takes no positional arguments",
+            "fa entity acquisition-allocations [--as-known-at HEAD|<seq>] --json",
+        ));
+    }
+    let who = ctx.principal(args);
+    let cap = ctx.capability(args, &["read"])?;
+    let book = ctx
+        .books
+        .open_admitted(args, |book| admit_read(book, who, &cap))?;
+    let (known_at, _) = known_at_read_flag(args, &book, &ctx.out, &cap)?;
+    reject_future_whole_book_prefix(&book, known_at)?;
+    let seq = match known_at {
+        Some(s) => s,
+        None => book.head()?,
+    };
+    let controls = book.acquisition_allocations_at(Some(seq), &cap)??;
+    let rea = book.rea_snapshot(Some(seq))?;
+    let entity_codes: BTreeMap<Id128, String> = rea
+        .legal_entities
+        .values()
+        .map(|e| (Id128(e.vid.0.to_be_bytes()), e.code.clone()))
+        .collect();
+    let account_codes: BTreeMap<u128, String> = book
+        .accounts_at(seq, &cap)??
+        .into_iter()
+        .map(|a| (a.vid.0, a.code))
+        .collect();
+    let units = &book.context().units;
+    let mut rows = Vec::with_capacity(controls.len());
+    let mut human = Vec::with_capacity(controls.len());
+    for ctrl in &controls {
+        let sp = &ctrl.spec;
+        let parent = entity_codes
+            .get(&sp.parent_entity)
+            .cloned()
+            .unwrap_or_else(|| sp.parent_entity.to_hex());
+        let subsidiary = entity_codes
+            .get(&sp.subsidiary_entity)
+            .cloned()
+            .unwrap_or_else(|| sp.subsidiary_entity.to_hex());
+        let unit = UnitId(sp.unit_id);
+        let unit_code = registered_unit_code(unit, units)?;
+        let consideration = render_amount(
+            Amount {
+                unit,
+                mantissa: sp.consideration_mantissa,
+            },
+            units,
+        )?;
+        let historical_equity = render_amount(
+            Amount {
+                unit,
+                mantissa: sp.historical_equity_mantissa,
+            },
+            units,
+        )?;
+        let goodwill = render_amount(
+            Amount {
+                unit,
+                mantissa: sp.goodwill_mantissa,
+            },
+            units,
+        )?;
+        let goodwill_account = sp.goodwill_account_id.map(|id| {
+            account_codes
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| format!("{id:032x}"))
+        });
+        let evidence = format!("D:{}", fa_journal::evidence::hex(&sp.evidence_oid.0));
+        human.push(format!(
+            "{parent} -> {subsidiary} {} ({} bps) consideration {consideration} equity {historical_equity} goodwill {goodwill}",
+            sp.acquisition_date.render(),
+            sp.ownership_bps
+        ));
+        rows.push(obj(vec![
+            ("parent", s(&parent)),
+            ("subsidiary", s(&subsidiary)),
+            ("acquisition_date", s(sp.acquisition_date.render())),
+            ("unit", s(&unit_code)),
+            ("ownership_bps", Json::Int(i128::from(sp.ownership_bps))),
+            ("consideration", s(&consideration)),
+            ("historical_equity", s(&historical_equity)),
+            (
+                "goodwill_account",
+                goodwill_account.as_deref().map_or(Json::Null, s),
+            ),
+            ("goodwill", s(&goodwill)),
+            ("components", Json::Int(sp.components.len() as i128)),
+            ("evidence", s(&evidence)),
+            ("control_entry", s(format!("{:032x}", ctrl.entry.vid.0))),
+            ("recorded_at", Json::Int(i128::from(ctrl.recorded_at.0))),
+        ]));
+    }
+    ctx.out.at_book(&book)?;
+    ctx.out.event(
+        "acquisition_allocations",
+        vec![
+            ("known_at", Json::Int(i128::from(seq.0))),
+            ("allocations", Json::Arr(rows)),
         ],
         &human.join("\n"),
     );
