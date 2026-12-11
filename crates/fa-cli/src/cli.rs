@@ -14789,6 +14789,18 @@ pub(crate) fn known_at_flag(
     book: &Book,
     out: &Out,
 ) -> Result<(Option<CommitSeq>, Option<u64>), Fail> {
+    let (sequence, time) = known_at_selection(args, book)?;
+    if let Some(time) = &time {
+        out.time_selection(Some(time));
+    }
+    Ok((sequence, time.map(|time| time.resolution.requested_utc_ns)))
+}
+
+/// Retain the full clock evidence for a report that also serializes its inputs.
+pub(crate) fn known_at_selection(
+    args: &Args,
+    book: &Book,
+) -> Result<(Option<CommitSeq>, Option<fa::InstantSelection>), Fail> {
     let flag = if args.flag("--known-at").is_some() {
         "--known-at"
     } else {
@@ -14819,11 +14831,7 @@ pub(crate) fn known_at_flag(
                 )
             })?;
             let time = book.resolve_known_at_instant(instant.unix_ns())??;
-            out.time_selection(Some(&time));
-            Ok((
-                Some(CommitSeq(time.resolution.resolved_seq)),
-                Some(instant.unix_ns()),
-            ))
+            Ok((Some(CommitSeq(time.resolution.resolved_seq)), Some(time)))
         }
     }
 }

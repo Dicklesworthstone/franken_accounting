@@ -28,7 +28,10 @@ use crate::json::{Json, obj, s};
 const EXAMPLE: &str = "fa consolidate --period FY2026-P03 [--functional] [--branch trunk|draft:<name>|scenario:<name>] [--as-known-at HEAD|<seq>|<RFC3339>] [--certify] [--certificate-out <new-file>] --book <dir> --json";
 
 pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    if args.flag("--input").is_some() {
+    if ["--input", "--review-out", "--review", "--digest"]
+        .iter()
+        .any(|flag| args.flag(flag).is_some())
+    {
         return multi_book::command(ctx, args);
     }
     if args.flag("--eliminations").is_some() {
@@ -217,33 +220,66 @@ fn render_consolidation_basis(
     certificate: Option<&str>,
     functional_unit: Option<UnitId>,
 ) -> Result<(), Fail> {
-    render_consolidation_view(
-        out,
-        book,
-        group,
-        certificate,
-        functional_unit,
-        None,
-        None,
-        None,
-    )
+    let view = consolidation_view(book, group, functional_unit, None, None, None)?;
+    view.emit(out, book, group.known_at, certificate, None);
+    Ok(())
+}
+
+struct ConsolidationView {
+    fields: Vec<(&'static str, Json)>,
+    human: Vec<String>,
+}
+
+impl ConsolidationView {
+    fn emit(
+        mut self,
+        out: &Out,
+        book: &Book,
+        at: fgdb_types::CommitSeq,
+        certificate: Option<&str>,
+        review: Option<(&str, bool)>,
+    ) {
+        out.at_prefix(book, at);
+        if let Some((digest, verified)) = review {
+            let action = if verified {
+                "verified against source books"
+            } else {
+                "exported"
+            };
+            self.human
+                .push(format!("  consolidation review {action} (digest {digest})"));
+        }
+        self.fields.extend([
+            (
+                "review_digest",
+                review.map_or(Json::Null, |(digest, _)| s(digest)),
+            ),
+            (
+                "review_verified",
+                review.map_or(Json::Null, |(_, verified)| Json::Bool(verified)),
+            ),
+        ]);
+        out.event_with_certificate(
+            "consolidation_run",
+            self.fields,
+            &self.human.join("\n"),
+            certificate,
+        );
+    }
 }
 
 /// Native member sources are loaded under each book's current authority.
 /// This review reports their exact snapshot vector and mappings; it is not
 /// represented as the single-book certificate or as permission to post.
-fn render_native_multi_book(
-    out: &Out,
+fn native_view(
     book: &Book,
     report: &fa::consolidation::native_multi_book::NativeMultiBookConsolidation,
     member_times: &std::collections::BTreeMap<fa_model::Id128, fa::InstantSelection>,
     journal: Option<&multi_book::JournalView>,
-) -> Result<(), Fail> {
-    render_consolidation_view(
-        out,
+) -> Result<ConsolidationView, Fail> {
+    consolidation_view(
         book,
         &report.group,
-        None,
         Some(report.base_unit),
         Some(report),
         Some(member_times),
@@ -251,18 +287,14 @@ fn render_native_multi_book(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_consolidation_view(
-    out: &Out,
+fn consolidation_view(
     book: &Book,
     group: &Consolidation,
-    certificate: Option<&str>,
     functional_unit: Option<UnitId>,
     native: Option<&fa::consolidation::native_multi_book::NativeMultiBookConsolidation>,
     member_times: Option<&std::collections::BTreeMap<fa_model::Id128, fa::InstantSelection>>,
     journal: Option<&multi_book::JournalView>,
-) -> Result<(), Fail> {
-    out.at_prefix(book, group.known_at);
+) -> Result<ConsolidationView, Fail> {
     let units = &book.context().units;
     let money =
         |unit: u32, mantissa: i128| render_amount(Amount::new(UnitId(unit), mantissa), units);
@@ -653,8 +685,7 @@ fn render_consolidation_view(
         ("ownership_bindings", ownership_bindings),
         ("elimination_journal", elimination_journal),
     ]);
-    out.event_with_certificate("consolidation_run", fields, &human.join("\n"), certificate);
-    Ok(())
+    Ok(ConsolidationView { fields, human })
 }
 
 fn native_intercompany_presentation(

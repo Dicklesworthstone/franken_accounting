@@ -3340,6 +3340,48 @@ The default host CLI review leaves the books unchanged. Cross-book runs
 currently refuse `--certify` and adjustment-layer members.
 Member paths cannot be opened through daemon or launch-bound requests.
 
+#### Reopen a multi-book consolidation
+
+Export the completed report to a new file and keep the returned
+`review_digest` separately. The review includes all prior periods in
+`history`, the resolved investment assignments, account mappings, selected
+rate documents, reciprocal legs, group adjustments and the financial results.
+It contains sensitive accounting data and omits local book paths.
+
+```bash
+fa consolidate --period FY2026-P03 --input members.json \
+  --review-out march.review --book ./books/group --json
+
+fa consolidate --period FY2026-P03 --input locations.json \
+  --review march.review --digest "$REVIEW_DIGEST" --book ./books/group --json
+```
+
+Set `REVIEW_DIGEST` to the saved digest. In `locations.json`, map each
+distinct member book ID from all reviewed periods to its current directory.
+Use the exact lowercase IDs shown in `member_sources`. For example,
+
+```json
+{
+  "11111111111111111111111111111111": "./books/parent",
+  "22222222222222222222222222222222": "./books/subsidiary"
+}
+```
+
+Replay checks the file digest before opening member directories. It checks
+each book identity and current read authority, rederives the original time
+evidence using only observations available at each saved cutoff, then
+recomputes every period. Only an exact match returns `review_verified: true`.
+An export reports `false` until you perform that separate check. Both review
+fields are null for ordinary reads. Reviews are limited to 16 MiB.
+
+To include elimination changes, add `--eliminations preview` or
+`--eliminations D:<oid>` at export. A same-period correction includes both
+the original and revised runs. Replay derives both against the same prior
+history and rechecks any Workpaper review. Omit `--eliminations` on replay.
+These operations need the original source history and leave the journals
+unchanged. Keep `--eliminations retain` separate from review export and
+replay. A review grants no posting authority.
+
 ### Cross-book elimination journals
 
 Add `--eliminations preview` to see the balanced changes needed to move

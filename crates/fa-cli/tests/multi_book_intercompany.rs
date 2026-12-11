@@ -699,6 +699,36 @@ fn native_intercompany_cli_eliminates_selected_legs_and_replays_independent_pref
         "consolidation is read-only in all three books"
     );
 
+    // The review must preserve the exact selected posting legs. Neither
+    // the other revenue on P400 nor a subsequent sale belongs to the pair.
+    let review = f.ok(
+        &f.group,
+        &[
+            "consolidate",
+            "--period",
+            "FY2026-P03",
+            "--input",
+            "march.json",
+            "--review-out",
+            "pairs.review",
+        ],
+    );
+    assert_eq!(
+        review.get("intercompany_pairs"),
+        report.get("intercompany_pairs")
+    );
+    assert_eq!(review.get("run_digest"), report.get("run_digest"));
+    assert_eq!(review.get("review_verified"), Some(&Json::Bool(false)));
+    let digest = text(&review, "review_digest");
+    let locations = f.file(
+        "pair-locations.json",
+        &Json::Obj(vec![
+            (f.parent.id.clone(), Json::Str("parent".into())),
+            (f.subsidiary.id.clone(), Json::Str("subsidiary".into())),
+        ])
+        .render(),
+    );
+
     f.post(
         &f.subsidiary,
         "later-external-sale",
@@ -706,6 +736,26 @@ fn native_intercompany_cli_eliminates_selected_legs_and_replays_independent_pref
         &[("debit", "S100", "25.00"), ("credit", "S400", "25.00")],
     );
     let later_heads = f.heads();
+    let replayed = f.ok(
+        &f.group,
+        &[
+            "consolidate",
+            "--period",
+            "FY2026-P03",
+            "--input",
+            &locations,
+            "--review",
+            "pairs.review",
+            "--digest",
+            digest,
+        ],
+    );
+    let mut expected = review;
+    set(&mut expected, "review_verified", Json::Bool(true));
+    assert_eq!(
+        replayed, expected,
+        "all pair roots and elimination legs replay"
+    );
     assert_eq!(
         f.report("march-pinned.json", "FY2026-P03", &manifest),
         report

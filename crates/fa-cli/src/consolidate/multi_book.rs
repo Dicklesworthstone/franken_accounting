@@ -21,12 +21,14 @@ use fgdb_types::{CommitSeq, VId};
 
 use crate::args::Args;
 use crate::cli::{
-    Ctx, Fail, Files, admit_whole_book_read, known_at_flag, parse_json, parse_vid, usage,
+    Ctx, Fail, Files, admit_whole_book_read, known_at_selection, parse_json, parse_vid, usage,
 };
 use crate::json::Json;
 use crate::lease::{Lease, LeaseError};
 
-const HELP: &str = "fa consolidate --period FY2026-P03 --input members.json [--as-known-at <group-seq|RFC3339>] [--functional] [--eliminations preview|retain|D:<oid>] --book <group-dir> --json; each member names entity, book, period, known_at (positive sequence or RFC3339 instant; omit to inherit an explicit group instant), positive mapping_version and accounts mapping local codes to group codes; optional group ownership [{parent, subsidiary, investment_account}] binds every active OWNS edge to a group investment account without supplying stakes; optional intercompany selects exact reciprocal entry/digest/leg and counterparty book/entry/digest/leg endpoints without supplying amounts; foreign members also name translation {cta_account, closing_rate, average_rate, historical_rates} using retained Rate OIDs; optional history contains prior {period, known_at, members, ownership?} manifests in contiguous chronological order; optional supersedes {known_at, members, ownership?, run_digest} replays the original current-period run for a correction; book paths resolve against the command working directory";
+mod review;
+
+const HELP: &str = "fa consolidate --period FY2026-P03 --input members.json [--as-known-at <group-seq|RFC3339>] [--functional] [--eliminations preview|retain|D:<oid>] [--review-out <new-file> | --review <file> --digest <review_digest>] --book <group-dir> --json; each member names entity, book, period, known_at (positive sequence or RFC3339 instant; omit to inherit an explicit group instant), positive mapping_version and accounts mapping local codes to group codes; optional group ownership [{parent, subsidiary, investment_account}] binds every active OWNS edge to a group investment account without supplying stakes; optional intercompany selects exact reciprocal entry/digest/leg and counterparty book/entry/digest/leg endpoints without supplying amounts; foreign members also name translation {cta_account, closing_rate, average_rate, historical_rates} using retained Rate OIDs; optional history contains prior {period, known_at, members, ownership?} manifests in contiguous chronological order; optional supersedes {known_at, members, ownership?, run_digest} replays the original current-period run for a correction; book paths resolve against the command working directory";
 const MAX_MEMBERS: usize = 1024;
 const MAX_HISTORY: usize = 120;
 const MAX_HISTORICAL_RATES: usize = 65_536;
@@ -43,6 +45,11 @@ struct TranslationSpec {
 enum Cutoff {
     Sequence(CommitSeq),
     Instant(u64),
+    Observed {
+        requested: u64,
+        frontier: CommitSeq,
+        expected: CommitSeq,
+    },
 }
 
 impl Cutoff {
@@ -59,19 +66,35 @@ impl Cutoff {
 
     fn instant(self) -> Option<u64> {
         match self {
-            Self::Instant(ns) => Some(ns),
+            Self::Instant(ns) | Self::Observed { requested: ns, .. } => Some(ns),
             Self::Sequence(_) => None,
         }
     }
 
-    fn resolve(self, book: &Book) -> Result<(CommitSeq, Option<fa::InstantSelection>), Fail> {
-        match self {
-            Self::Sequence(seq) => Ok((seq, None)),
-            Self::Instant(ns) => {
-                let time = book.resolve_known_at_instant(ns)??;
-                Ok((CommitSeq(time.resolution.resolved_seq), Some(time)))
-            }
+    fn resolve(
+        self,
+        book: &Book,
+        capability: &Capability,
+    ) -> Result<(CommitSeq, Option<fa::InstantSelection>), Fail> {
+        let (requested, frontier, expected) = match self {
+            Self::Sequence(seq) => return Ok((seq, None)),
+            Self::Instant(ns) => (ns, None, None),
+            Self::Observed {
+                requested,
+                frontier,
+                expected,
+            } => (requested, Some(frontier), Some(expected)),
+        };
+        let time = book
+            .read_scope(capability.holder(), capability)??
+            .resolve_known_at_instant_at(requested, frontier)??;
+        let resolved = CommitSeq(time.resolution.resolved_seq);
+        if expected.is_some_and(|pin| pin != resolved) {
+            return Err(review::mismatch(
+                "the retained clock observations resolve to a different sequence",
+            ));
         }
+        Ok((resolved, Some(time)))
     }
 }
 
@@ -162,6 +185,7 @@ struct MemberReader<'a> {
     lease_name: &'a str,
     principal: VId,
     capability: &'a Capability,
+    additional_ops: &'a [fa_policy::Op],
     reporting_unit: UnitId,
     previous: Option<&'a NativeMultiBookConsolidation>,
 }
@@ -205,6 +229,9 @@ fn options(args: &Args) -> Result<(), Fail> {
     for (flag, values) in &args.flags {
         if ![
             "--input",
+            "--review-out",
+            "--review",
+            "--digest",
             "--eliminations",
             "--period",
             "--as-known-at",
@@ -768,7 +795,7 @@ fn source(
     admit_whole_book_read(
         &book,
         reader.capability,
-        &[],
+        reader.additional_ops,
         "reading a native consolidation member",
     )?;
     let actual = book.context().book_id;
@@ -808,7 +835,7 @@ fn source(
         intercompany: spec.intercompany.clone(),
         translation,
     };
-    let (known_at, time) = spec.known_at.resolve(&book)?;
+    let (known_at, time) = spec.known_at.resolve(&book, reader.capability)?;
     if let Some(time) = time {
         member_times.insert(actual, time);
     }
@@ -887,20 +914,29 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     options(args)?;
     let input = args.require("--input", "members.json or -")?;
     let period = args.require("--period", "one group period")?;
-    let action = args
+    let mut action = args
         .flag("--eliminations")
         .map(JournalAction::parse)
         .transpose()?;
     let retaining = matches!(action, Some(JournalAction::Retain));
+    let mode = review::Mode::parse(args)?;
+    if retaining && mode.exporting() {
+        return Err(usage(
+            "export a read-only elimination preview or an already reviewed Workpaper separately from retention",
+            HELP,
+        ));
+    }
     let principal = ctx.principal(args);
-    let capability = ctx.capability(
-        args,
-        if retaining {
-            &["read", "post"]
-        } else {
-            &["read"]
-        },
-    )?;
+    let (capability, additional_ops): (_, &[fa_policy::Op]) = if mode.exporting() {
+        (
+            ctx.capability(args, &["read", "produce"])?,
+            &[fa_policy::Op::Produce],
+        )
+    } else if retaining {
+        (ctx.capability(args, &["read", "post"])?, &[])
+    } else {
+        (ctx.capability(args, &["read"])?, &[])
+    };
     let (group_directory, _) = ctx.books.locate(args)?;
     let mut book = ctx.books.open_admitted(args, |book| {
         admit_whole_book_read(
@@ -909,20 +945,33 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             if retaining {
                 &[fa_policy::Op::Post]
             } else {
-                &[]
+                additional_ops
             },
             "consolidating native member books",
         )
     })?;
-    let (known_at, group_instant) = known_at_flag(args, &book, &ctx.out)?;
-    let document = ctx.files.read_text(input)?;
-    let input = parse(
-        &parse_json(input, &document)?,
-        group_instant,
-        period,
-        action.is_some(),
-    )?;
-    let known_at = known_at.unwrap_or(book.head()?);
+    let group_id = book.context().book_id;
+    let mut review = mode.open(&ctx.files, group_id)?;
+    let (input, known_at, group_time) =
+        if let Some(bytes) = review.as_ref().and_then(review::Review::original) {
+            let (manifest, cutoff, saved_action) =
+                review::restore(bytes, &ctx.files, input, period, group_id)?;
+            action = saved_action;
+            let (known_at, time) = cutoff.resolve(&book, &capability)?;
+            (manifest, known_at, time)
+        } else {
+            let (known_at, time) = known_at_selection(args, &book)?;
+            let instant = time.as_ref().map(|time| time.resolution.requested_utc_ns);
+            let document = ctx.files.read_text(input)?;
+            let manifest = parse(
+                &parse_json(input, &document)?,
+                instant,
+                period,
+                action.is_some(),
+            )?;
+            (manifest, known_at.unwrap_or(book.head()?), time)
+        };
+    ctx.out.time_selection(group_time.as_ref());
     if input.history.iter().any(|prior| prior.period == period) {
         return Err(usage(
             "history must not contain the requested current group period",
@@ -932,11 +981,11 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let historical_frontiers = input
         .history
         .iter()
-        .map(|prior| prior.known_at.resolve(&book).map(|(at, _)| at))
+        .map(|prior| prior.known_at.resolve(&book, &capability))
         .collect::<Result<Vec<_>, _>>()?;
     if historical_frontiers
         .windows(2)
-        .any(|pair| pair[0] > pair[1])
+        .any(|pair| pair[0].0 > pair[1].0)
     {
         return Err(usage(
             "historical group known_at values must not move backwards",
@@ -945,14 +994,13 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     if historical_frontiers
         .last()
-        .is_some_and(|prior| *prior > known_at)
+        .is_some_and(|prior| prior.0 > known_at)
     {
         return Err(usage(
             "historical group known_at cannot exceed the current group known_at",
             HELP,
         ));
     }
-    let group_id = book.context().book_id;
     // Parse the complete history and validate every path before loading any
     // member. Opening carrying amounts are minted only by successful native
     // computations; a manifest can never assert them.
@@ -963,8 +1011,12 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .collect::<Result<Vec<_>, _>>()?;
     let current_directories = directories(&ctx.files, &group_directory, group_id, &input.members)?;
     let revision = if let Some((prior, digest)) = &input.supersedes {
-        let (frontier, _) = prior.known_at.resolve(&book)?;
-        if frontier > known_at || historical_frontiers.last().is_some_and(|at| *at > frontier) {
+        let (frontier, time) = prior.known_at.resolve(&book, &capability)?;
+        if frontier > known_at
+            || historical_frontiers
+                .last()
+                .is_some_and(|at| at.0 > frontier)
+        {
             return Err(usage(
                 "superseded group prefix must fall between history and the current run",
                 HELP,
@@ -974,6 +1026,7 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             prior,
             *digest,
             frontier,
+            time,
             directories(&ctx.files, &group_directory, group_id, &prior.members)?,
         ))
     } else {
@@ -988,7 +1041,7 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     // journals in its BookSpec (the runtime BookContext does not carry it).
     let reporting_unit = book.spec()?.base_unit;
     let mut previous = None;
-    for ((prior, directories), frontier) in input
+    for ((prior, directories), (frontier, time)) in input
         .history
         .iter()
         .zip(&historical_directories)
@@ -998,33 +1051,37 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             lease_name: &lease_name,
             principal,
             capability: &capability,
+            additional_ops,
             reporting_unit,
             previous: previous.as_ref(),
         };
-        previous = Some(
-            run_period(
-                &mut book,
-                &prior.period,
-                frontier,
-                &prior.members,
-                directories,
-                &reader,
-                &prior.selection,
-            )?
-            .0,
-        );
+        let (report, times) = run_period(
+            &mut book,
+            &prior.period,
+            frontier,
+            &prior.members,
+            directories,
+            &reader,
+            &prior.selection,
+        )?;
+        if let Some(review) = &mut review {
+            let view = super::native_view(&book, &report, &times, None)?;
+            review.capture(&report, &prior.members, time.as_ref(), &view)?;
+        }
+        previous = Some(report);
     }
     let reader = MemberReader {
         lease_name: &lease_name,
         principal,
         capability: &capability,
+        additional_ops,
         reporting_unit,
         previous: previous.as_ref(),
     };
     // A superseded run is a peer of the requested run. Replay both against
     // the same preceding period so it cannot become its own FX opening.
-    let superseded = if let Some((prior, expected, frontier, paths)) = revision {
-        let (old, _) = run_period(
+    let superseded = if let Some((prior, expected, frontier, time, paths)) = revision {
+        let (old, times) = run_period(
             &mut book,
             period,
             frontier,
@@ -1040,6 +1097,10 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 cite: Some("FA-INV-13".into()),
                 fix: Some("supply the original run digest, member pins, mapping versions, ownership selections and translation history".into()),
             });
+        }
+        if let Some(review) = &mut review {
+            let view = super::native_view(&book, &old, &times, None)?;
+            review.capture_superseded(&old, &prior.members, time.as_ref(), &view)?;
         }
         Some(old)
     } else {
@@ -1065,5 +1126,21 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             )
         })
         .transpose()?;
-    super::render_native_multi_book(&ctx.out, &book, &report, &member_times, journal.as_ref())
+    let view = super::native_view(&book, &report, &member_times, journal.as_ref())?;
+    let status = if let Some(mut review) = review {
+        review.capture(&report, &input.members, group_time.as_ref(), &view)?;
+        Some(review.finish(&ctx.files)?)
+    } else {
+        None
+    };
+    view.emit(
+        &ctx.out,
+        &book,
+        report.group.known_at,
+        None,
+        status
+            .as_ref()
+            .map(|(digest, verified)| (digest.as_str(), *verified)),
+    );
+    Ok(())
 }

@@ -690,6 +690,108 @@ fn native_current_rate_cli_translates_retained_evidence_and_replays_pinned_sourc
 }
 
 #[test]
+fn native_current_rate_review_replays_the_original_rate_history_after_a_backdated_sale() {
+    let f = Fixture::new();
+    let april = f.april();
+    let before = f.heads();
+    let input = manifest(&april, std::slice::from_ref(&f.march));
+    let path = f.file("review-april.json", &input.render());
+    let report = f.ok(
+        &f.group,
+        &[
+            "consolidate",
+            "--period",
+            april.period,
+            "--input",
+            &path,
+            "--review-out",
+            "april.review",
+        ],
+    );
+    assert_april(&report);
+    assert_eq!(report.get("review_verified"), Some(&Json::Bool(false)));
+    let digest = text(&report, "review_digest");
+    assert_eq!(digest.len(), 64);
+    assert_eq!(f.heads(), before);
+    let saved = std::fs::read_to_string(f.dir.join("april.review")).unwrap();
+    assert!(!saved.contains(f.dir.to_str().unwrap()));
+    for evidence in [
+        f.march.period,
+        april.period,
+        &f.march.closing,
+        &f.march.average,
+        &f.march.historical,
+        &april.closing,
+        &april.average,
+    ] {
+        assert!(
+            saved.contains(evidence),
+            "missing retained selection {evidence}"
+        );
+    }
+
+    // A fresh April run using this later prefix must revisit March. The
+    // reviewed run still uses the original source vector in both periods.
+    f.post(
+        Source::Subsidiary,
+        "2026-03-20",
+        "late-march-review-sale",
+        &[("debit", "S100", "100.00"), ("credit", "S400", "100.00")],
+    );
+    let after = f.heads();
+    assert!(after[2] > before[2]);
+    let mut latest = april.clone();
+    latest.subsidiary_at = after[2];
+    let (exit, output) = f.consolidate(
+        "stale-april-history.json",
+        &latest,
+        &manifest(&latest, std::slice::from_ref(&f.march)),
+    );
+    assert_eq!(exit, 3, "{output}");
+    assert!(
+        output.contains("posted opening history changed"),
+        "{output}"
+    );
+
+    let locations = Json::Obj(
+        rows(&report, "member_sources")
+            .iter()
+            .map(|source| {
+                let path = match text(source, "entity") {
+                    "P" => "./parent",
+                    "S" => "./subsidiary",
+                    other => panic!("unexpected member {other}"),
+                };
+                (text(source, "book_id").into(), Json::Str(path.into()))
+            })
+            .collect(),
+    );
+    let locations = f.file("review-locations.json", &locations.render());
+    let replayed = f.ok(
+        &f.group,
+        &[
+            "consolidate",
+            "--period",
+            april.period,
+            "--input",
+            &locations,
+            "--review",
+            "april.review",
+            "--digest",
+            digest,
+        ],
+    );
+    assert_april(&replayed);
+    let mut expected = report;
+    set(&mut expected, "review_verified", Json::Bool(true));
+    assert_eq!(
+        replayed, expected,
+        "both rate histories and CTA must replay"
+    );
+    assert_eq!(f.heads(), after);
+}
+
+#[test]
 fn elimination_journal_follows_the_replayed_usd_cad_earnings_and_cta_opening() {
     let f = Fixture::new();
     let april = f.april();
