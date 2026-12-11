@@ -79,6 +79,38 @@ name = "cli"
 path = "tests/cli.rs"
 
 [[test]]
+name = "cli_cases_time"
+path = "tests/cli_cases_time.rs"
+
+[[test]]
+name = "cli_envelope_procedures"
+path = "tests/cli_envelope_procedures.rs"
+
+[[test]]
+name = "cli_events_contract"
+path = "tests/cli_events_contract.rs"
+
+[[test]]
+name = "cli_lot_disposal"
+path = "tests/cli_lot_disposal.rs"
+
+[[test]]
+name = "cli_rules_query"
+path = "tests/cli_rules_query.rs"
+
+[[test]]
+name = "cli_scenarios"
+path = "tests/cli_scenarios.rs"
+
+[[test]]
+name = "cli_specialized"
+path = "tests/cli_specialized.rs"
+
+[[test]]
+name = "cli_subledger_ops"
+path = "tests/cli_subledger_ops.rs"
+
+[[test]]
 name = "closing"
 path = "tests/closing.rs"
 

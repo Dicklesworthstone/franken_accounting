@@ -353,7 +353,7 @@ evidence_class = "invariant"
 checker_strength = "differential"
 first_gate = "G2"
 owner = "fa-xjlb"
-checkers = ["fa-registers::tests/registers.rs::memo_off_balance_and_single_sided_statistical_legs_obey_partition_and_footing_law", "fa-registers::tests/registers.rs::as_of_and_activity_semantics_across_all_account_types_and_memo_footing", "fa-statements::lib::tests::memo_off_balance_and_statistical_accounts_are_excluded_from_financial_statements", "fa-cli::tests/cli.rs::off_balance_commitment_and_statistical_headcount_cli_scenario"]
+checkers = ["fa-registers::tests/registers.rs::memo_off_balance_and_single_sided_statistical_legs_obey_partition_and_footing_law", "fa-registers::tests/registers.rs::as_of_and_activity_semantics_across_all_account_types_and_memo_footing", "fa-statements::lib::tests::memo_off_balance_and_statistical_accounts_are_excluded_from_financial_statements", "fa-cli::tests/cli_subledger_ops.rs::off_balance_commitment_and_statistical_headcount_cli_scenario"]
 negatives = ["fa-journal::tests/genesis.rs::memo_off_balance_and_statistical_legs_obey_fa_inv_01_memo"]
 depends = ["FA-INV-01.per-unit"]
 waiver = "forbidden"
@@ -393,8 +393,8 @@ evidence_class = "invariant"
 checker_strength = "negative_fixture"
 first_gate = "G2"
 owner = "fa-bvx"
-checkers = ["fa-journal::tests/genesis.rs::period_state_mirror_refolds_from_journaled_period_control_transitions", "fa-cli::tests/cli.rs::verify_periods_reports_refolded_lifecycle_and_rejects_period_filters"]
-negatives = ["fa-journal::tests/genesis.rs::period_verification_detects_planted_state_and_topology_drift_without_mutation", "fa-cli::tests/cli.rs::verify_periods_exits_eight_on_mirror_drift_or_deleted_birth_history"]
+checkers = ["fa-journal::tests/genesis.rs::period_state_mirror_refolds_from_journaled_period_control_transitions", "fa-cli::tests/cli_subledger_ops.rs::verify_periods_reports_refolded_lifecycle_and_rejects_period_filters"]
+negatives = ["fa-journal::tests/genesis.rs::period_verification_detects_planted_state_and_topology_drift_without_mutation", "fa-cli::tests/cli_subledger_ops.rs::verify_periods_exits_eight_on_mirror_drift_or_deleted_birth_history"]
 waiver = "forbidden"
 
 [[clause]]
@@ -407,7 +407,7 @@ checker_strength = "negative_fixture"
 first_gate = "G2"
 owner = "fa-nnm"
 checkers = ["fa-journal::tests/genesis.rs::journaled_units_are_runtime_truth_and_binary_extensions_do_not_install_units", "fa-registry::lib::tests::original_unit_definitions_are_pinned_and_new_ids_are_additive", "fa-model::lib::unit::tests::unit_payload_matches_independent_golden_bytes_and_every_kind_round_trips"]
-negatives = ["fa-journal::tests/genesis.rs::unit_reconciliation_refuses_every_changed_historical_meaning", "fa-journal::tests/genesis.rs::unit_payload_and_table_commitment_damage_are_refused_without_repair", "fa-cli::tests/cli.rs::directory_reopen_refuses_changed_or_missing_unit_facts_through_facade_and_cli", "fa-model::lib::unit::tests::unit_payload_refuses_truncation_versions_tags_scales_and_trailing_bytes", "fa-registry::lib::tests::unit_registry_refuses_reordered_missing_duplicate_and_unknown_law_rows", "fa-cli::lib::cli::tests::unknown_units_refuse_reports_before_any_success_output"]
+negatives = ["fa-journal::tests/genesis.rs::unit_reconciliation_refuses_every_changed_historical_meaning", "fa-journal::tests/genesis.rs::unit_payload_and_table_commitment_damage_are_refused_without_repair", "fa-cli::tests/cli_envelope_procedures.rs::directory_reopen_refuses_changed_or_missing_unit_facts_through_facade_and_cli", "fa-model::lib::unit::tests::unit_payload_refuses_truncation_versions_tags_scales_and_trailing_bytes", "fa-registry::lib::tests::unit_registry_refuses_reordered_missing_duplicate_and_unknown_law_rows", "fa-cli::lib::cli::tests::unknown_units_refuse_reports_before_any_success_output"]
 waiver = "forbidden"
 
 [[clause]]
@@ -659,7 +659,7 @@ checker_strength = "negative_fixture"
 first_gate = "G2"
 owner = "fa-c34"
 checkers = ["fa-canon::tests/rules.rs::a_stored_ir_decodes_through_the_same_validation_and_proof"]
-negatives = ["fa-cli::tests/cli.rs::a_rule_derived_entry_posts_only_what_its_active_version_reproduces"]
+negatives = ["fa-cli::tests/cli_rules_query.rs::a_rule_derived_entry_posts_only_what_its_active_version_reproduces"]
 depends = ["FA-INV-05.event-closure"]
 waiver = "forbidden"
 
@@ -701,7 +701,7 @@ checker_strength = "differential"
 first_gate = "G1"
 owner = "fa-xwv"
 checkers = ["fa-registers::tests/differential.rs::temporal_stock_and_activity_agree_with_literal_journal_prefixes", "fa::lib::book::tests::explain_balance_resolves_the_account_at_the_requested_sequence"]
-negatives = ["fa-registers::tests/differential.rs::temporal_reports_resolve_period_metadata_at_the_recorded_snapshot", "fa-cli::tests/cli.rs::recorded_time_is_never_user_supplied_across_model_cli_and_mcp"]
+negatives = ["fa-registers::tests/differential.rs::temporal_reports_resolve_period_metadata_at_the_recorded_snapshot", "fa-cli::tests/cli_subledger_ops.rs::recorded_time_is_never_user_supplied_across_model_cli_and_mcp"]
 waiver = "forbidden"
 
 [[clause]]
@@ -741,8 +741,8 @@ evidence_class = "invariant"
 checker_strength = "negative_fixture"
 first_gate = "G2"
 owner = "fa-s7x"
-checkers = ["fa-cli::tests/cli.rs::a_draft_reaches_trunk_only_through_another_principals_promotion"]
-negatives = ["fa-cli::tests/cli.rs::a_scenario_runs_counterfactual_intents_and_diffs_them_without_touching_trunk"]
+checkers = ["fa-cli::tests/cli_rules_query.rs::a_draft_reaches_trunk_only_through_another_principals_promotion"]
+negatives = ["fa-cli::tests/cli_subledger_ops.rs::a_scenario_runs_counterfactual_intents_and_diffs_them_without_touching_trunk"]
 waiver = "forbidden"
 
 [[clause]]
@@ -909,7 +909,7 @@ evidence_class = "invariant"
 checker_strength = "negative_fixture"
 first_gate = "G2"
 owner = "fa-llx"
-checkers = ["fa-journal::tests/policy.rs::a_post_reads_the_current_epoch_so_an_earlier_approval_is_stale", "fa-journal::tests/policy.rs::the_revocation_identity_is_a_fixed_vector", "fa-cli::tests/cli.rs::capability_revocation_journals_policy_control_and_refuses_revoked_tokens_idempotently"]
+checkers = ["fa-journal::tests/policy.rs::a_post_reads_the_current_epoch_so_an_earlier_approval_is_stale", "fa-journal::tests/policy.rs::the_revocation_identity_is_a_fixed_vector", "fa-cli::tests/cli_subledger_ops.rs::capability_revocation_journals_policy_control_and_refuses_revoked_tokens_idempotently"]
 negatives = ["fa-journal::tests/policy.rs::a_transaction_that_witnessed_the_epoch_loses_to_a_concurrent_activation", "fa-journal::tests/policy.rs::an_approval_recorded_before_an_activation_is_stale_after_it", "fa-journal::tests/policy.rs::expired_out_of_scope_and_revoked_capabilities_cannot_transition_post_or_approve"]
 depends = ["FA-INV-10.core"]
 waiver = "forbidden"
@@ -1071,8 +1071,8 @@ evidence_class = "invariant"
 checker_strength = "differential"
 first_gate = "G3"
 owner = "fa-9ae"
-checkers = ["fa-statements::lib::concordat::tests::intercompany_pairs_eliminations_and_consolidated_equity_reconcile_exactly", "fa-statements::lib::concordat::tests::book_to_book_bridge_explains_every_difference_by_rule_version_and_m1_m3_reason"]
-negatives = ["fa-statements::lib::concordat::tests::unmatched_intercompany_pair_and_unexplained_bridge_or_restated_parent_are_refused"]
+checkers = ["fa-concordat::lib::tests::intercompany_pairs_eliminations_and_consolidated_equity_reconcile_exactly", "fa-concordat::lib::tests::book_to_book_bridge_explains_every_difference_by_rule_version_and_m1_m3_reason"]
+negatives = ["fa-concordat::lib::tests::unmatched_intercompany_pair_and_unexplained_bridge_or_restated_parent_are_refused"]
 waiver = "forbidden"
 
 [[clause]]
@@ -1256,7 +1256,7 @@ checker_strength = "differential"
 first_gate = "G2"
 owner = "fa-rqe"
 checkers = ["fa-registers::tests/differential.rs::kernel_and_oracle_agree_on_budget_caps_and_balancing"]
-negatives = ["fa-cli::tests/cli.rs::budget_caps_bound_each_period_and_balancing_moves_what_the_limit_admits"]
+negatives = ["fa-cli::tests/cli_events_contract.rs::budget_caps_bound_each_period_and_balancing_moves_what_the_limit_admits"]
 depends = ["FA-INV-15.limits"]
 waiver = "forbidden"
 
@@ -1293,7 +1293,7 @@ checker_strength = "differential"
 first_gate = "G1"
 owner = "fa-op5"
 checkers = ["fa-journal::tests/genesis.rs::balanced_entry_commits_with_mirrors_and_edges_in_one_transaction", "fa-model::lib::mirrors::tests::leg_amount_mirrors_as_decimal_when_representable_else_bytes", "fa-journal::tests/genesis.rs::projection_verification_covers_posted_pending_resolved_reversed_and_control_entries", "fa-journal::tests/genesis.rs::dimension_edges_are_published_with_legs_and_their_metadata_is_verified", "fa-registers::tests/differential.rs::kernel_and_oracle_agree_on_a_generated_history"]
-negatives = ["fa-registers::tests/registers.rs::missing_entry_period_projection_does_not_hide_journal_contributions", "fa-registers::tests/registers.rs::recovery_refuses_to_rewrite_an_account_forged_as_a_register", "fa-journal::tests/genesis.rs::projection_verifier_detects_every_scalar_mirror_and_preserves_known_at", "fa-journal::tests/genesis.rs::projection_verifier_checks_the_exact_wide_amount_fallback", "fa-journal::tests/genesis.rs::projection_verifier_rejects_missing_extra_and_misdirected_topology", "fa-cli::tests/cli.rs::projection_verification_reports_drift_deterministically_without_writes", "fa-cli::tests/cli.rs::projection_verification_refuses_a_changed_amount_without_writes", "fa-cli::tests/cli.rs::projection_verification_refuses_a_missing_has_leg_without_writes"]
+negatives = ["fa-registers::tests/registers.rs::missing_entry_period_projection_does_not_hide_journal_contributions", "fa-registers::tests/registers.rs::recovery_refuses_to_rewrite_an_account_forged_as_a_register", "fa-journal::tests/genesis.rs::projection_verifier_detects_every_scalar_mirror_and_preserves_known_at", "fa-journal::tests/genesis.rs::projection_verifier_checks_the_exact_wide_amount_fallback", "fa-journal::tests/genesis.rs::projection_verifier_rejects_missing_extra_and_misdirected_topology", "fa-cli::tests/cli_envelope_procedures.rs::projection_verification_reports_drift_deterministically_without_writes", "fa-cli::tests/cli_envelope_procedures.rs::projection_verification_refuses_a_changed_amount_without_writes", "fa-cli::tests/cli_envelope_procedures.rs::projection_verification_refuses_a_missing_has_leg_without_writes"]
 waiver = "forbidden"
 
 [[clause]]

@@ -96,7 +96,7 @@ mitigation_clauses = ["FA-INV-10.sod", "FA-INV-10.approval-binds-proposal", "FA-
 mitigation_refusals = ["FA-REF-008", "FA-REF-012", "FA-REF-016", "FA-REF-111", "FA-REF-205", "FA-REF-206"]
 status = "live"
 residual_risk = "On the token-less owner CLI both principals are names the operator supplies (`--as`), so one operator can satisfy dual control; issued Human tokens bind approvals to issued identities. A principal that registers an Ed25519 signing key (fa principal key add, fa-kae) has every later approval and attestation refused unless that key signed it (FA-REF-205, FA-REF-206), and the key is the client's; but a principal with no registered key still approves and attests unsigned, so dual control between unkeyed principals stays forgeable by one operator until keys are required of approvers (fa-z46b). Two distinct token holders who collude out-of-band with valid, disjoint roles can still satisfy commit-time SoD; forensic detection relies on Lantern JET timing and concentration procedures (fa-lantern)."
-test_refs = ["fa-journal::tests/policy.rs::self_approval_is_refused_and_a_distinct_human_approval_admits", "fa-policy::tests/sod_oracle.rs::engine_and_oracle_agree_on_every_transcript", "fa-policy::lib::approval::tests::recording_requires_the_op_and_binding_is_exact", "fa-cli::tests/cli.rs::principal_key::a_keyed_principal_signs_its_approvals_and_rotates_only_with_endorsement"]
+test_refs = ["fa-journal::tests/policy.rs::self_approval_is_refused_and_a_distinct_human_approval_admits", "fa-policy::tests/sod_oracle.rs::engine_and_oracle_agree_on_every_transcript", "fa-policy::lib::approval::tests::recording_requires_the_op_and_binding_is_exact", "fa-cli::tests/cli_specialized.rs::principal_key::a_keyed_principal_signs_its_approvals_and_rotates_only_with_endorsement"]
 
 [[threat]]
 id = "FA-THR-03"
@@ -260,7 +260,7 @@ artifact = "projection_mirror"
 tamper_action = "Alter a derived Leg vertex scalar mirror or drop a HAS_LEG / POSTS_TO edge in the graph"
 detected_by = "fa_journal::verify_projections"
 refusal_or_grade = "ProjectionDrift (FA-INV-16.core)"
-test_refs = ["fa-journal::tests/genesis.rs::projection_verifier_detects_every_scalar_mirror_and_preserves_known_at", "fa-cli::tests/cli.rs::projection_verification_refuses_a_changed_amount_without_writes"]
+test_refs = ["fa-journal::tests/genesis.rs::projection_verifier_detects_every_scalar_mirror_and_preserves_known_at", "fa-cli::tests/cli_envelope_procedures.rs::projection_verification_refuses_a_changed_amount_without_writes"]
 
 [[tamper_vector]]
 id = "TV-04"
