@@ -56,8 +56,10 @@
 
 mod access_log;
 mod external_feed;
+mod multi_book;
 mod native_subledger;
 mod scenario;
+mod solvency;
 
 use crate::ads::{AdsFiles, AdsReport, ExtractOptions, UnitDefinitions, verify_ads_with_options};
 use crate::blake3::hex;
@@ -175,6 +177,16 @@ commands:
                [--through D --expect-checkpoint HEX64]
                                                 require the whole chart at your effective cutoff
                                                 and signed checkpoint (D is days since 1970-01-01)
+  multi-book   <run> [--expect-run-digest H | --expect H]
+               [--expect-input-digest H] [--expect-plan-digest H]
+               [--allow-rate ENTITY:PURPOSE:COMMIT ...] [--ownership ENTITY:BPS[,BPS...] ...]
+                                                independently recompute translated multi-book Čech
+                                                cocycle / CTA conservation, rate-document OID bindings,
+                                                and exact ownership-plus-NCI partitions offline
+  solvency     <envelope> [--expect H] [--pin-maturity OID:DAY ...]
+               [--pin-credit OID:MANTISSA ...]
+                                                independently replay a min-plus cash-flow liquidity
+                                                envelope offline (legal insolvency is not judged)
 
 ANCHOR — how you trust the checkpoint (exactly one; a proof never supplies its own):
   --key K...             C is a signed TransparencyCheckpoint; its signature by one of
@@ -266,7 +278,7 @@ expectations) and the document and redacted-view commands: fa-verify --help.
 exit codes: 0 verified · 2 usage · 5 file I/O · 8 verification failed
 ";
 
-const COMMANDS: [&str; 14] = [
+const COMMANDS: [&str; 16] = [
     "access-log",
     "state",
     "checkpoint",
@@ -281,10 +293,12 @@ const COMMANDS: [&str; 14] = [
     "scenario",
     "ads",
     "saft",
+    "multi-book",
+    "solvency",
 ];
 
 /// Flags that take a value, and the switches.
-pub const VALUE_FLAGS: [&str; 39] = [
+pub const VALUE_FLAGS: [&str; 46] = [
     "--state",
     "--book",
     "--branch",
@@ -324,6 +338,13 @@ pub const VALUE_FLAGS: [&str; 39] = [
     "--control-account",
     "--through",
     "--known-at",
+    "--expect-run-digest",
+    "--expect-input-digest",
+    "--expect-plan-digest",
+    "--allow-rate",
+    "--ownership",
+    "--pin-maturity",
+    "--pin-credit",
 ];
 const SWITCHES: [&str; 4] = [
     "--json",
@@ -428,6 +449,15 @@ fn admitted(command: &str) -> &'static [&'static str] {
             "--expect",
             "--scenario-request",
         ],
+        "multi-book" => &[
+            "--expect",
+            "--expect-run-digest",
+            "--expect-input-digest",
+            "--expect-plan-digest",
+            "--allow-rate",
+            "--ownership",
+        ],
+        "solvency" => &["--expect", "--pin-maturity", "--pin-credit"],
         _ => &[],
     }
 }
@@ -844,7 +874,14 @@ fn parse(args: &[String]) -> Result<Args, Usage> {
             }
             if !matches!(
                 flag.as_str(),
-                "--key" | "--witness" | "--unit-definition" | "--expect-turnover"
+                "--key"
+                    | "--witness"
+                    | "--unit-definition"
+                    | "--expect-turnover"
+                    | "--allow-rate"
+                    | "--ownership"
+                    | "--pin-maturity"
+                    | "--pin-credit"
             ) && values.iter().any(|(f, _)| *f == flag)
             {
                 return Err(usage(
@@ -1282,6 +1319,8 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
     match cmd {
         "access-log" => access_log::run(args, read),
         "scenario" => scenario::run(args, read),
+        "multi-book" => multi_book::run(args, read),
+        "solvency" => solvency::run(args, read),
         "state" => {
             let bytes = load(read, subject(args, "a state file")?, args.hex)?;
             Ok(vec![match verify_state(&bytes) {

@@ -286,6 +286,16 @@ pub fn verify_translated_multi_book_cocycle(
             let rate_commit = r.fixed::<32>("translated.line.rate_doc_commit")?;
             let rate_purpose = r.u8("translated.line.rate_purpose")?;
 
+            if !(1..=4).contains(&rate_purpose) {
+                return Err(fail(
+                    "multi_book_decode",
+                    format!(
+                        "member_id={} invalid rate_purpose tag {rate_purpose} (expected 1..=4)",
+                        hex16(&entity_id)
+                    ),
+                ));
+            }
+
             if func_unit != functional_unit || rep_unit != reporting_unit {
                 return Err(fail(
                     "multi_book_unit_mismatch",
@@ -734,5 +744,17 @@ mod tests {
             "{}",
             err.message
         );
+
+        // Negative control 5: invalid rate_purpose tag (e.g. 99) cannot bypass
+        // allowed_rate_commits when digest pinning is disabled.
+        let mut bad_purpose_bytes = valid_bytes.clone();
+        let pos = bad_purpose_bytes
+            .windows(33)
+            .position(|w| w[..32] == hist_commit && w[32] == 3)
+            .expect("hist_commit + purpose tag 3 present on wire");
+        bad_purpose_bytes[pos + 32] = 99;
+        let err = verify_translated_multi_book_cocycle(&bad_purpose_bytes, &expect_open_digest)
+            .expect_err("out-of-range rate_purpose tag must be refused");
+        assert_eq!(err.predicate, "multi_book_decode");
     }
 }

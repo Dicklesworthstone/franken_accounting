@@ -22,7 +22,7 @@ use fa_verify::cli::{EXIT_IO, MAX_INPUT_BYTES};
 const PLACEHOLDER: &str = "\u{0}non-UTF-8 argument #";
 
 /// Commands only the library verifies.
-const LIBRARY_COMMANDS: [&str; 11] = [
+const LIBRARY_COMMANDS: [&str; 13] = [
     "access-log",
     "state",
     "checkpoint",
@@ -33,6 +33,8 @@ const LIBRARY_COMMANDS: [&str; 11] = [
     "scenario",
     "ads",
     "saft",
+    "multi-book",
+    "solvency",
     "witness",
 ];
 /// Commands both grammars verify; the raw grammar always names `--proof`.
@@ -197,6 +199,8 @@ mod tests {
     fn library_routes_scenario_and_saft_even_with_proof_flag() {
         assert!(handles(&os(&["scenario", "--proof", "bundle.bin"])));
         assert!(handles(&os(&["saft", "--proof", "extract.bin"])));
+        assert!(handles(&os(&["multi-book", "run.bin", "--json"])));
+        assert!(handles(&os(&["solvency", "envelope.bin", "--json"])));
         assert!(!handles(&os(&["--version"])));
         assert!(!handles(&os(&["-V"])));
         assert!(!handles(&os(&["--version", "--json"])));

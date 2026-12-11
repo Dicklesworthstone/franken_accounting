@@ -174,7 +174,7 @@ fn parse(args: &[OsString]) -> Result<Request, Failure> {
             return Err(Failure::usage(
                 "unknown or missing command; choose inclusion, consistency, prefix, balance, \
                  document, redacted-view, evidence, access-log, state, checkpoint, scope, \
-                 doc-commit, bundle, report, scenario, ads, saft, or witness; run fa-verify --help",
+                 doc-commit, bundle, report, scenario, ads, saft, multi-book, solvency, or witness; run fa-verify --help",
             ));
         }
     };
@@ -1017,6 +1017,8 @@ mod main_cli_tests {
             "scenario",
             "ads",
             "saft",
+            "multi-book",
+            "solvency",
             "witness",
         ] {
             assert!(

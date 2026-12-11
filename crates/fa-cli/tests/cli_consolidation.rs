@@ -616,5 +616,105 @@ fn multi_book_consolidation_and_verify_e2e() {
         Some(&2_000)
     );
 
+    // Part 3: Standalone static `fa-verify multi-book` binary round-trip on the
+    // authentic producer artifact (exit 0), planted tamper controls (exit 8),
+    // and pre-I/O usage refusal (exit 2).
+    let run_bin = dir.join("translated_run.bin");
+    std::fs::write(&run_bin, &bytes).expect("write translated_run.bin");
+    let sub_hex = fa_verify::blake3::hex(&sub_id.0);
+    let run_hex = fa_verify::blake3::hex(&run_digest);
+    let input_hex = fa_verify::blake3::hex(&run.source_input_digest.0);
+    let plan_hex = fa_verify::blake3::hex(&run.translation_plan_digest.0);
+    let close_hex = fa_verify::blake3::hex(&close_doc.doc_commit().unwrap());
+    let avg_hex = fa_verify::blake3::hex(&avg_doc.doc_commit().unwrap());
+    let hist_hex = fa_verify::blake3::hex(&hist_doc.doc_commit().unwrap());
+
+    let cli_ok = Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"))
+        .args([
+            "multi-book",
+            run_bin.to_str().unwrap(),
+            "--expect-run-digest",
+            &run_hex,
+            "--expect-input-digest",
+            &input_hex,
+            "--expect-plan-digest",
+            &plan_hex,
+            "--allow-rate",
+            &format!("{sub_hex}:{}:{close_hex}", FxRatePurpose::PeriodClose.tag()),
+            "--allow-rate",
+            &format!("{sub_hex}:{}:{avg_hex}", FxRatePurpose::PeriodAverage.tag()),
+            "--allow-rate",
+            &format!("{sub_hex}:{}:{hist_hex}", FxRatePurpose::SpotClose.tag()),
+            "--ownership",
+            &format!("{sub_hex}:8000"),
+            "--json",
+        ])
+        .output()
+        .expect("spawn fa-verify multi-book");
+    let cli_stdout = String::from_utf8(cli_ok.stdout).unwrap();
+    let cli_stderr = String::from_utf8(cli_ok.stderr).unwrap();
+    assert_eq!(
+        cli_ok.status.code(),
+        Some(0),
+        "fa-verify multi-book failed: stdout={cli_stdout} stderr={cli_stderr}"
+    );
+    assert!(
+        cli_stdout.contains("\"verdict\":\"verified\"") && cli_stdout.contains(&run_hex),
+        "{cli_stdout}"
+    );
+
+    // Binary negative control 1: wrong historical rate commit -> exit 8.
+    let cli_bad_rate = Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"))
+        .args([
+            "multi-book",
+            run_bin.to_str().unwrap(),
+            "--allow-rate",
+            &format!(
+                "{sub_hex}:{}:{}",
+                FxRatePurpose::SpotClose.tag(),
+                "ff".repeat(32)
+            ),
+            "--json",
+        ])
+        .output()
+        .expect("spawn fa-verify bad rate");
+    assert_eq!(cli_bad_rate.status.code(), Some(8));
+    assert!(
+        String::from_utf8(cli_bad_rate.stdout)
+            .unwrap()
+            .contains("\"predicate\":\"multi_book_rate_oid\"")
+    );
+
+    // Binary negative control 2: 1-bps ownership partition defect -> exit 8.
+    let cli_bad_own = Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"))
+        .args([
+            "multi-book",
+            run_bin.to_str().unwrap(),
+            "--ownership",
+            &format!("{sub_hex}:8000,2001"),
+            "--json",
+        ])
+        .output()
+        .expect("spawn fa-verify bad ownership");
+    assert_eq!(cli_bad_own.status.code(), Some(8));
+    assert!(
+        String::from_utf8(cli_bad_own.stdout)
+            .unwrap()
+            .contains("\"predicate\":\"multi_book_ownership_partition\"")
+    );
+
+    // Binary usage control: malformed --allow-rate refused before file I/O -> exit 2.
+    let cli_bad_usage = Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"))
+        .args([
+            "multi-book",
+            "/nonexistent/should_not_be_opened.bin",
+            "--allow-rate",
+            "malformed",
+            "--json",
+        ])
+        .output()
+        .expect("spawn fa-verify bad usage");
+    assert_eq!(cli_bad_usage.status.code(), Some(2));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

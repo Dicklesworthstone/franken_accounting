@@ -959,4 +959,94 @@ fn cash_flow_liquidity_envelope_producer_to_verify_roundtrip() {
             .predicate,
         "solvency_certificate_digest"
     );
+
+    // Standalone static `fa-verify solvency` binary round-trip: exit 0 on
+    // authentic producer envelope, exit 8 on planted maturity/credit tampers,
+    // exit 2 on malformed arguments before opening any file.
+    let env_bin = std::env::temp_dir().join(format!(
+        "fa-solvency-liquidity-envelope-{}.bin",
+        std::process::id()
+    ));
+    std::fs::write(&env_bin, &bytes).expect("write liquidity_envelope.bin");
+    let cert_hex = fa_verify::blake3::hex(&env.certificate_digest);
+    let ob_hex = fa_verify::blake3::hex(&ob_a.0);
+    let line_hex = fa_verify::blake3::hex(&line_id.0);
+
+    let cli_ok = Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"))
+        .args([
+            "solvency",
+            env_bin.to_str().unwrap(),
+            "--expect",
+            &cert_hex,
+            "--pin-maturity",
+            &format!("{ob_hex}:{}", d5.0),
+            "--pin-credit",
+            &format!("{line_hex}:400"),
+            "--json",
+        ])
+        .output()
+        .expect("spawn fa-verify solvency");
+    let cli_stdout = String::from_utf8(cli_ok.stdout).unwrap();
+    let cli_stderr = String::from_utf8(cli_ok.stderr).unwrap();
+    assert_eq!(
+        cli_ok.status.code(),
+        Some(0),
+        "fa-verify solvency failed: stdout={cli_stdout} stderr={cli_stderr}"
+    );
+    assert!(
+        cli_stdout.contains("\"verdict\":\"verified\"")
+            && cli_stdout.contains("\"peak_deficit_mantissa\":\"200\"")
+            && cli_stdout.contains("\"legal_insolvency\":\"not_judged\""),
+        "{cli_stdout}"
+    );
+
+    // Binary negative control 1: shifted obligation maturity date -> exit 8.
+    let cli_shifted = Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"))
+        .args([
+            "solvency",
+            env_bin.to_str().unwrap(),
+            "--pin-maturity",
+            &format!("{ob_hex}:{}", d10.0),
+            "--json",
+        ])
+        .output()
+        .expect("spawn fa-verify shifted maturity");
+    assert_eq!(cli_shifted.status.code(), Some(8));
+    assert!(
+        String::from_utf8(cli_shifted.stdout)
+            .unwrap()
+            .contains("\"predicate\":\"solvency_maturity_tamper\"")
+    );
+
+    // Binary negative control 2: inflated credit ceiling -> exit 8.
+    let cli_inflated = Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"))
+        .args([
+            "solvency",
+            env_bin.to_str().unwrap(),
+            "--pin-credit",
+            &format!("{line_hex}:900"),
+            "--json",
+        ])
+        .output()
+        .expect("spawn fa-verify inflated credit");
+    assert_eq!(cli_inflated.status.code(), Some(8));
+    assert!(
+        String::from_utf8(cli_inflated.stdout)
+            .unwrap()
+            .contains("\"predicate\":\"solvency_credit_ceiling_tamper\"")
+    );
+
+    // Binary usage control: malformed --pin-maturity refused before file I/O -> exit 2.
+    let cli_usage = Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"))
+        .args([
+            "solvency",
+            "/nonexistent/should_not_be_opened.bin",
+            "--pin-maturity",
+            "bad-pin",
+            "--json",
+        ])
+        .output()
+        .expect("spawn fa-verify solvency usage");
+    assert_eq!(cli_usage.status.code(), Some(2));
+    let _ = std::fs::remove_file(&env_bin);
 }

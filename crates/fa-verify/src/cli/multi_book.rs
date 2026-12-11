@@ -1,0 +1,180 @@
+//! Offline CLI verification of translated multi-book consolidation runs
+//! (`fa-verify multi-book`, bead `fa-r8zg.2`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::{
+    Args, Check, Json, Read, Usage, Verdict, amount, h, identity_hex, load, n, s, subject, usage,
+};
+use crate::multi_book::{
+    MultiBookCocycleExpectation, VerifiedTranslatedMultiBook, verify_translated_multi_book_cocycle,
+};
+
+const SCOPE_MULTI_BOOK: &str = "multi_book_cocycle";
+
+fn parse_allow_rate(raw: &str) -> Result<([u8; 16], u8, [u8; 32]), Usage> {
+    let mut parts = raw.split(':');
+    let (Some(entity_s), Some(purpose_s), Some(commit_s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(usage(
+            format!("`--allow-rate {raw}` must have format ENTITY_HEX32:PURPOSE_U8:COMMIT_HEX64"),
+            "pass e.g. --allow-rate 0202...02:1:3131...31 (purpose tags: 1=spot_close, 2=period_close, 3=period_average, 4=settlement)",
+        ));
+    };
+    let entity = identity_hex::<16>(entity_s, "multi-book --allow-rate entity")?;
+    let purpose = purpose_s.parse::<u8>().map_err(|_| {
+        usage(
+            format!("`--allow-rate` rate purpose `{purpose_s}` is not a u8"),
+            "pass a decimal u8 rate purpose tag (1=spot_close, 2=period_close, 3=period_average, 4=settlement)",
+        )
+    })?;
+    if !(1..=4).contains(&purpose) {
+        return Err(usage(
+            format!("`--allow-rate` rate purpose `{purpose}` must be in 1..=4"),
+            "pass a decimal rate purpose tag (1=spot_close, 2=period_close, 3=period_average, 4=settlement)",
+        ));
+    }
+    let commit = identity_hex::<32>(commit_s, "multi-book --allow-rate commit")?;
+    Ok((entity, purpose, commit))
+}
+
+fn parse_ownership(raw: &str) -> Result<([u8; 16], Vec<u16>), Usage> {
+    let Some((entity_s, shares_s)) = raw.split_once(':') else {
+        return Err(usage(
+            format!("`--ownership {raw}` must have format ENTITY_HEX32:BPS[,BPS...]"),
+            "pass e.g. --ownership 0202...02:8000 or 0202...02:6000,2000",
+        ));
+    };
+    let entity = identity_hex::<16>(entity_s, "multi-book --ownership entity")?;
+    if shares_s.is_empty() {
+        return Err(usage(
+            "`--ownership` requires at least one basis-point share",
+            "pass comma-separated integer basis points in 1..=10000",
+        ));
+    }
+    let mut shares = Vec::new();
+    for token in shares_s.split(',') {
+        let bps = token.parse::<u16>().map_err(|_| {
+            usage(
+                format!("`--ownership` share `{token}` is not a valid u16 basis-point integer"),
+                "pass integer basis points in 1..=10000",
+            )
+        })?;
+        shares.push(bps);
+    }
+    Ok((entity, shares))
+}
+
+pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
+    // Validate every option before opening any input file.
+    let path = subject(args, "a translated multi-book consolidation artifact")?;
+    let expected_run_digest = args
+        .either("--expect-run-digest", "--expect")?
+        .map(|v| identity_hex::<32>(v, "multi-book --expect-run-digest"))
+        .transpose()?;
+    let expected_source_input_digest = args
+        .one("--expect-input-digest")
+        .map(|v| identity_hex::<32>(v, "multi-book --expect-input-digest"))
+        .transpose()?;
+    let expected_translation_plan_digest = args
+        .one("--expect-plan-digest")
+        .map(|v| identity_hex::<32>(v, "multi-book --expect-plan-digest"))
+        .transpose()?;
+
+    let mut allowed_rate_commits: BTreeMap<([u8; 16], u8), BTreeSet<[u8; 32]>> = BTreeMap::new();
+    for raw in args.all("--allow-rate") {
+        let (entity, purpose, commit) = parse_allow_rate(raw)?;
+        allowed_rate_commits
+            .entry((entity, purpose))
+            .or_default()
+            .insert(commit);
+    }
+
+    let mut ownership_bps_by_subsidiary: BTreeMap<[u8; 16], Vec<u16>> = BTreeMap::new();
+    for raw in args.all("--ownership") {
+        let (entity, shares) = parse_ownership(raw)?;
+        ownership_bps_by_subsidiary
+            .entry(entity)
+            .or_default()
+            .extend(shares);
+    }
+
+    let expectation = MultiBookCocycleExpectation {
+        expected_run_digest,
+        expected_source_input_digest,
+        expected_translation_plan_digest,
+        allowed_rate_commits,
+        ownership_bps_by_subsidiary,
+    };
+
+    let bytes = load(read, path, args.hex)?;
+    let check = match verify_translated_multi_book_cocycle(&bytes, &expectation) {
+        Ok(verified) => checked(verified),
+        Err(err) => Check {
+            name: "multi_book",
+            scope: SCOPE_MULTI_BOOK,
+            verdict: Verdict::Fail,
+            detail: vec![("predicate", s(err.predicate))],
+            reason: Some(err.to_string()),
+        },
+    };
+    Ok(vec![check])
+}
+
+fn checked(v: VerifiedTranslatedMultiBook) -> Check {
+    let members = v
+        .members
+        .iter()
+        .map(|m| {
+            Json::Obj(vec![
+                ("entity_id", h(&m.entity_id)),
+                ("period", s(&m.period)),
+                ("functional_unit", n(u64::from(m.functional_unit))),
+                ("reporting_unit", n(u64::from(m.reporting_unit))),
+                ("line_count", n(m.line_count as u64)),
+                ("total_assets_reporting", amount(m.total_assets_reporting)),
+                (
+                    "total_liabilities_reporting",
+                    amount(m.total_liabilities_reporting),
+                ),
+                (
+                    "ending_retained_earnings_reporting",
+                    amount(m.ending_retained_earnings_reporting),
+                ),
+                ("delta_cta_credit", amount(m.delta_cta_credit)),
+                (
+                    "ending_cumulative_cta_credit",
+                    amount(m.ending_cumulative_cta_credit),
+                ),
+            ])
+        })
+        .collect();
+    let ownership_nci = v
+        .ownership_nci_bps
+        .iter()
+        .map(|(entity, nci)| {
+            Json::Obj(vec![
+                ("entity_id", h(entity)),
+                ("nci_bps", n(u64::from(*nci))),
+            ])
+        })
+        .collect();
+    Check::pass(
+        "multi_book",
+        SCOPE_MULTI_BOOK,
+        vec![
+            ("run_digest", h(&v.run_digest)),
+            ("source_input_digest", h(&v.source_input_digest)),
+            ("translation_plan_digest", h(&v.translation_plan_digest)),
+            ("group_bytes_digest", h(&v.group_bytes_digest)),
+            ("member_count", n(v.members.len() as u64)),
+            ("members", Json::List(members)),
+            (
+                "intercompany_carry_count",
+                n(v.intercompany_carries.len() as u64),
+            ),
+            ("ownership_nci", Json::List(ownership_nci)),
+        ],
+    )
+}
