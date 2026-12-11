@@ -1,0 +1,620 @@
+//! End-to-end CLI multi-book consolidation and offline `fa-verify::multi_book`
+//! Čech cocycle + ownership-partition verification (`fa-r8zg.2`).
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fa::consolidation::multi_book::{
+    Account, AccountBalance, AccountMapping, BookMemberInput, BookSnapshot, ChartMapping,
+    CurrentRateMemberTranslation, EquityTranslationLayer, IncomeCloseState,
+    MultiBookConsolidationInput, OwnershipSpec, TranslatedConsolidationOptions, TranslationOpening,
+    audit_translated_cocycle, consolidate_multi_book_translated,
+    verify_translated_multi_book_run_with_options,
+};
+use fa_cli::json::{self, Json};
+use fa_journal::{FxRateDocument, FxRatePurpose, FxRateTerms};
+use fa_model::{Id128, Oid};
+use fa_money::rate::{ArithmeticBudget, BudgetLimits};
+use fa_money::{RoundingLaw, UnitId, UnitRegistry};
+use fa_time::DateDay;
+use fa_verify::multi_book::{
+    MultiBookCocycleExpectation, verify_ownership_partition_bps,
+    verify_translated_multi_book_cocycle,
+};
+
+fn temporary_dir() -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let path = std::env::temp_dir().join(format!(
+            "fa-cli-consolidation-e2e-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        match std::fs::create_dir(&path) {
+            Ok(()) => return path,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => panic!("temp dir: {err}"),
+        }
+    }
+}
+
+fn run_fa(cwd: &Path, book: &Path, args: &[&str]) -> (i32, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_fa"))
+        .current_dir(cwd)
+        .arg("--book")
+        .arg(book)
+        .args(args)
+        .args(["--json", "--via", "direct"])
+        .env_remove("FA_BOOK")
+        .env_remove("FA_TOKEN")
+        .env_remove("FA_KEYS")
+        .output()
+        .expect("spawn fa");
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    (output.status.code().unwrap_or(-1), stdout)
+}
+
+fn ok_data(cwd: &Path, book: &Path, args: &[&str]) -> Json {
+    let (code, stdout) = run_fa(cwd, book, args);
+    assert_eq!(code, 0, "fa {args:?} failed:\n{stdout}");
+    json::parse(stdout.lines().last().expect("robot event"))
+        .expect("valid json")
+        .get("data")
+        .expect("data payload")
+        .clone()
+}
+
+fn write_file(dir: &Path, name: &str, contents: &str) -> String {
+    let path = dir.join(name);
+    std::fs::write(&path, contents).expect("write fixture file");
+    path.to_str().expect("utf8 path").to_string()
+}
+
+fn text<'a>(value: &'a Json, key: &str) -> &'a str {
+    value.get(key).and_then(Json::as_str).expect(key)
+}
+
+fn rows<'a>(value: &'a Json, key: &str) -> &'a [Json] {
+    value.get(key).and_then(Json::as_arr).expect(key)
+}
+
+fn head_seq(cwd: &Path, book: &Path) -> u64 {
+    let (code, stdout) = run_fa(cwd, book, &["book", "info"]);
+    assert_eq!(code, 0, "fa book info failed: {stdout}");
+    let event = json::parse(stdout.lines().last().expect("robot event")).expect("valid json");
+    match event
+        .get("coordinate")
+        .expect("coordinate")
+        .get("known_at")
+        .expect("known_at")
+    {
+        Json::Int(v) => u64::try_from(*v).expect("u64 known_at"),
+        other => panic!("known_at is not an integer: {other:?}"),
+    }
+}
+
+#[test]
+fn multi_book_consolidation_and_verify_e2e() {
+    // Part 1: Real end-to-end CLI consolidation across persisted USD group/parent
+    // and CAD subsidiary books (80% parent / 20% NCI) via `fa consolidate`.
+    let dir = temporary_dir();
+    let group = dir.join("group");
+    let parent = dir.join("parent");
+    let sub = dir.join("subsidiary");
+
+    ok_data(
+        &dir,
+        &group,
+        &[
+            "book",
+            "create",
+            "--name",
+            "Group",
+            "--entity",
+            "P:Parent",
+            "--entity",
+            "S:Subsidiary",
+        ],
+    );
+    ok_data(
+        &dir,
+        &parent,
+        &[
+            "book",
+            "create",
+            "--name",
+            "Parent USD",
+            "--entity",
+            "LP:Local Parent",
+        ],
+    );
+    ok_data(
+        &dir,
+        &sub,
+        &[
+            "book",
+            "create",
+            "--name",
+            "Sub CAD",
+            "--base-unit",
+            "CAD",
+            "--entity",
+            "LS:Local Sub",
+        ],
+    );
+
+    let charts = [
+        (
+            &group,
+            "group-chart.json",
+            r#"{"accounts":[
+{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
+{"code":"1500","name":"Investment","type":"Asset","unit":"USD","roles":["investment_in_subsidiary"]},
+{"code":"3000","name":"Capital","type":"Equity","unit":"USD","roles":["contributed_capital"]},
+{"code":"3100","name":"Retained earnings","type":"Equity","unit":"USD","roles":["retained_earnings"]},
+{"code":"3200","name":"NCI","type":"Equity","unit":"USD","roles":["noncontrolling_interest"]},
+{"code":"3300","name":"CTA","type":"Equity","unit":"USD"},
+{"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"},
+{"code":"5000","name":"Expense","type":"Expense","unit":"USD"},
+{"code":"5900","name":"NCI income","type":"Expense","unit":"USD","roles":["noncontrolling_interest_income"]}]}"#,
+        ),
+        (
+            &parent,
+            "parent-chart.json",
+            r#"{"accounts":[
+{"code":"P100","name":"Parent cash","type":"Asset","unit":"USD"},
+{"code":"P150","name":"Parent investment","type":"Asset","unit":"USD"},
+{"code":"P300","name":"Parent capital","type":"Equity","unit":"USD"},
+{"code":"P400","name":"Parent revenue","type":"Revenue","unit":"USD"}]}"#,
+        ),
+        (
+            &sub,
+            "sub-chart.json",
+            r#"{"accounts":[
+{"code":"S100","name":"Sub cash","type":"Asset","unit":"CAD"},
+{"code":"S300","name":"Sub capital","type":"Equity","unit":"CAD","roles":["contributed_capital"]},
+{"code":"S310","name":"Sub RE","type":"Equity","unit":"CAD","roles":["retained_earnings"]},
+{"code":"S400","name":"Sub revenue","type":"Revenue","unit":"CAD"},
+{"code":"S500","name":"Sub expense","type":"Expense","unit":"CAD"}]}"#,
+        ),
+    ];
+    for (book, filename, body) in charts {
+        let path = write_file(&dir, filename, body);
+        ok_data(&dir, book, &["chart", "import", &path]);
+        ok_data(&dir, book, &["period", "create", "--fiscal-year", "2026"]);
+        ok_data(&dir, book, &["period", "open", "FY2026-P03"]);
+    }
+
+    let add_ev = |book: &Path, name: &str| -> String {
+        let p = write_file(&dir, name, "evidence body");
+        text(
+            &ok_data(
+                &dir,
+                book,
+                &[
+                    "document",
+                    "add",
+                    &p,
+                    "--kind",
+                    "Invoice",
+                    "--grade",
+                    "HumanUpload",
+                ],
+            ),
+            "oid",
+        )
+        .to_string()
+    };
+    let p_ev = add_ev(&parent, "p-ev.txt");
+    let s_ev = add_ev(&sub, "s-ev.txt");
+
+    let post_entry = |book: &Path,
+                      entity: &str,
+                      unit: &str,
+                      ev: &str,
+                      date: &str,
+                      key: &str,
+                      legs: &[(&str, &str, &str)]| {
+        let legs_json = legs
+            .iter()
+            .map(|(side, acct, amt)| {
+                format!(
+                    r#"{{"side":"{side}","account":"{acct}","amount":"{amt} {unit}","entity":"{entity}"}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let path = write_file(
+            &dir,
+            &format!("{key}.json"),
+            &format!(
+                r#"{{"idempotency_key":"{key}","effective_date":"{date}","evidence":["{ev}"],"legs":[{legs_json}]}}"#
+            ),
+        );
+        ok_data(&dir, book, &["post", "--intent", &path]);
+    };
+
+    post_entry(
+        &parent,
+        "LP",
+        "USD",
+        &p_ev,
+        "2026-03-01",
+        "p-cap",
+        &[
+            ("debit", "P100", "10000.00"),
+            ("credit", "P300", "10000.00"),
+        ],
+    );
+    post_entry(
+        &parent,
+        "LP",
+        "USD",
+        &p_ev,
+        "2026-03-01",
+        "p-inv",
+        &[("debit", "P150", "5600.00"), ("credit", "P100", "5600.00")],
+    );
+    post_entry(
+        &sub,
+        "LS",
+        "CAD",
+        &s_ev,
+        "2026-03-01",
+        "s-cap",
+        &[
+            ("debit", "S100", "10000.00"),
+            ("credit", "S300", "10000.00"),
+        ],
+    );
+    post_entry(
+        &sub,
+        "LS",
+        "CAD",
+        &s_ev,
+        "2026-03-15",
+        "s-trade",
+        &[
+            ("debit", "S100", "2000.00"),
+            ("debit", "S500", "1000.00"),
+            ("credit", "S400", "3000.00"),
+        ],
+    );
+
+    let add_rate = |name: &str, purpose: &str, date: &str, num: &str, den: &str| -> String {
+        let path = write_file(
+            &dir,
+            &format!("{name}.json"),
+            &format!(
+                r#"{{"base_unit":"USD","quote_unit":"CAD","rate_num":"{num}","rate_den":"{den}","rounding":"HalfEven","as_of":"{date}","retrieved_at_ns":1777593600000000000,"purpose":"{purpose}","source":"cli-e2e-{name}"}}"#
+            ),
+        );
+        text(
+            &ok_data(&dir, &sub, &["fx", "rate", "add", "--from-json", &path]),
+            "oid",
+        )
+        .to_string()
+    };
+    let hist = add_rate("hist", "spot_close", "2026-03-01", "7", "10");
+    let close = add_rate("close", "period_close", "2026-03-31", "3", "4");
+    let avg = add_rate("avg", "period_average", "2026-03-31", "18", "25");
+
+    ok_data(
+        &dir,
+        &group,
+        &[
+            "party",
+            "relate",
+            "P",
+            "S",
+            "--kind",
+            "owns",
+            "--basis",
+            "equity_voting",
+            "--valid-from",
+            "2026-03-01",
+            "--pct",
+            "8000/10000",
+        ],
+    );
+
+    let g_head = head_seq(&dir, &group);
+    let p_head = head_seq(&dir, &parent);
+    let s_head = head_seq(&dir, &sub);
+
+    let manifest_path = write_file(
+        &dir,
+        "consolidate.json",
+        &format!(
+            r#"{{"members":[
+{{"entity":"P","book":"parent","period":"FY2026-P03","known_at":{p_head},"mapping_version":1,"accounts":{{"P100":"1000","P150":"1500","P300":"3000","P400":"4000"}}}},
+{{"entity":"S","book":"subsidiary","period":"FY2026-P03","known_at":{s_head},"mapping_version":7,"accounts":{{"S100":"1000","S300":"3000","S310":"3100","S400":"4000","S500":"5000"}},"translation":{{"cta_account":"3300","closing_rate":"D:{close}","average_rate":"{avg}","historical_rates":["{hist}"]}}}}
+]}}"#
+        ),
+    );
+
+    let first = ok_data(
+        &dir,
+        &group,
+        &[
+            "consolidate",
+            "--period",
+            "FY2026-P03",
+            "--as-known-at",
+            &g_head.to_string(),
+            "--input",
+            &manifest_path,
+        ],
+    );
+    let replay = ok_data(
+        &dir,
+        &group,
+        &[
+            "consolidate",
+            "--period",
+            "FY2026-P03",
+            "--as-known-at",
+            &g_head.to_string(),
+            "--input",
+            &manifest_path,
+        ],
+    );
+    assert_eq!(first.get("multi_book"), Some(&Json::Bool(true)));
+    assert_eq!(first.get("functional"), Some(&Json::Bool(true)));
+    assert_eq!(text(&first, "valuation_basis"), "retained-current-rate");
+    assert_eq!(text(&first, "run_digest"), text(&replay, "run_digest"));
+    assert_eq!(text(&first, "input_digest"), text(&replay, "input_digest"));
+    assert_eq!(rows(&first, "member_translations").len(), 1);
+    assert_eq!(head_seq(&dir, &group), g_head, "consolidation is read-only");
+
+    // Part 2: Producer-to-pure-std offline verifier parity (fa::consolidation::multi_book ->
+    // fa_verify::multi_book::verify_translated_multi_book_cocycle) on the same USD/CAD group.
+    let units = UnitRegistry::embedded().unwrap();
+    let usd = units.lookup("USD").unwrap().0;
+    let cad = units.lookup("CAD").unwrap().0;
+    let acct = |id: u128, code: &str, kind: u8| Account {
+        id,
+        code: code.into(),
+        name: code.into(),
+        account_type: kind,
+        is_leaf: true,
+    };
+    let bal = |account_id: u128, unit_id: u32, debits: i128, credits: i128| AccountBalance {
+        account_id,
+        unit_id,
+        debits,
+        credits,
+    };
+    let chart = vec![
+        acct(1, "1000", 1),
+        acct(2, "1500", 1),
+        acct(3, "2000", 2),
+        acct(4, "3000", 3),
+        acct(5, "3100", 3),
+        acct(6, "3300", 3),
+        acct(7, "3200", 3),
+        acct(8, "4000", 4),
+        acct(9, "5000", 5),
+        acct(10, "5900", 5),
+    ];
+    let map = ChartMapping {
+        version: 1,
+        entries: chart
+            .iter()
+            .map(|a| AccountMapping {
+                source_account_id: a.id,
+                group_account_id: a.id,
+            })
+            .collect(),
+    };
+    let sub_chart: Vec<Account> = chart.iter().filter(|a| a.id != 6).cloned().collect();
+    let sub_map = ChartMapping {
+        version: 7,
+        entries: sub_chart
+            .iter()
+            .map(|a| AccountMapping {
+                source_account_id: a.id,
+                group_account_id: a.id,
+            })
+            .collect(),
+    };
+    let parent_id = Id128([1; 16]);
+    let sub_id = Id128([2; 16]);
+    let d_open = DateDay::from_ymd(2026, 3, 1).unwrap();
+    let d_end = DateDay::from_ymd(2026, 3, 31).unwrap();
+    let make_rate = |num: u128, den: u128, at: DateDay, purpose: FxRatePurpose, src: &str| {
+        FxRateDocument::new(
+            FxRateTerms {
+                base_unit: UnitId(usd),
+                quote_unit: UnitId(cad),
+                rate_num: num,
+                rate_den: den,
+                rounding: RoundingLaw::HalfEven,
+            },
+            at,
+            1_777_593_600_000_000_000,
+            purpose,
+            src,
+        )
+        .unwrap()
+    };
+    let close_doc = make_rate(3, 4, d_end, FxRatePurpose::PeriodClose, "cli-e2e-close");
+    let avg_doc = make_rate(18, 25, d_end, FxRatePurpose::PeriodAverage, "cli-e2e-avg");
+    let hist_doc = make_rate(7, 10, d_open, FxRatePurpose::SpotClose, "cli-e2e-hist");
+
+    let input = MultiBookConsolidationInput {
+        consolidation_book_id: Id128([99; 16]),
+        branch_id: Id128::TRUNK,
+        known_at: 10,
+        period: "FY2026-P03".into(),
+        effective_from: d_open,
+        effective_through: d_end,
+        reporting_unit: usd,
+        accounts: chart.clone(),
+        members: vec![
+            BookMemberInput {
+                entity_id: parent_id,
+                snapshot: BookSnapshot {
+                    book_id: Id128([11; 16]),
+                    branch_id: Id128::TRUNK,
+                    known_at: 5,
+                    period: "FY2026-P03".into(),
+                    effective_from: d_open,
+                    effective_through: d_end,
+                    source_digest: Oid([11; 32]),
+                },
+                functional_unit: usd,
+                accounts: chart,
+                mapping: map,
+                stock: vec![
+                    bal(1, usd, 440_000, 0),
+                    bal(2, usd, 560_000, 0),
+                    bal(4, usd, 0, 1_000_000),
+                ],
+                income: Vec::new(),
+                intercompany: Vec::new(),
+            },
+            BookMemberInput {
+                entity_id: sub_id,
+                snapshot: BookSnapshot {
+                    book_id: Id128([12; 16]),
+                    branch_id: Id128::TRUNK,
+                    known_at: 6,
+                    period: "FY2026-P03".into(),
+                    effective_from: d_open,
+                    effective_through: d_end,
+                    source_digest: Oid([12; 32]),
+                },
+                functional_unit: cad,
+                accounts: sub_chart,
+                mapping: sub_map,
+                stock: vec![
+                    bal(1, cad, 1_200_000, 0),
+                    bal(4, cad, 0, 1_000_000),
+                    bal(8, cad, 0, 300_000),
+                    bal(9, cad, 100_000, 0),
+                ],
+                income: vec![bal(8, cad, 0, 300_000), bal(9, cad, 100_000, 0)],
+                intercompany: Vec::new(),
+            },
+        ],
+        ownership: vec![OwnershipSpec {
+            parent_entity: parent_id,
+            subsidiary_entity: sub_id,
+            ownership_bps: 8_000,
+            investment_account_id: 2,
+            subsidiary_equity_account_ids: vec![4],
+            nci_equity_account_id: Some(7),
+            nci_income_account_id: Some(10),
+            rounding_law: RoundingLaw::HalfEven,
+        }],
+    };
+    let plan = CurrentRateMemberTranslation {
+        entity_id: sub_id,
+        cta_account_id: 6,
+        retained_earnings_account_id: 5,
+        closing_rate: close_doc.clone(),
+        average_rate: avg_doc.clone(),
+        historical_rates: vec![hist_doc.clone()],
+        equity_layers: vec![EquityTranslationLayer {
+            account_id: 4,
+            historical_date: d_open,
+            net: -1_000_000,
+            dividend: false,
+            activity_date: d_open,
+        }],
+        opening: TranslationOpening {
+            source_digest: Oid([31; 32]),
+            retained_earnings_functional_credit: 0,
+            retained_earnings_reporting_credit: 0,
+            cumulative_cta_credit: 0,
+        },
+        income_close_state: IncomeCloseState::Unclosed,
+        intercompany_opening: Vec::new(),
+    };
+    let cx = asupersync::Cx::detached_cancel_context();
+    let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
+    let opts = TranslatedConsolidationOptions::default();
+    let run = consolidate_multi_book_translated(
+        &mut budget,
+        &input,
+        std::slice::from_ref(&plan),
+        &units,
+        opts,
+    )
+    .expect("translated consolidation must succeed");
+    let audit = verify_translated_multi_book_run_with_options(
+        &mut budget,
+        &input,
+        std::slice::from_ref(&plan),
+        &units,
+        opts,
+        &run,
+    )
+    .expect("producer replay and cocycle audit must verify");
+    assert_eq!(audit.members.len(), 1);
+    assert_eq!(
+        audit.members[0].expected_cta_mantissa,
+        audit.members[0].observed_cta_mantissa
+    );
+    assert_eq!(audit_translated_cocycle(&run).unwrap(), audit);
+
+    // Feed exact producer canonical bytes into pure-std fa-verify::multi_book.
+    let bytes = run.canonical_bytes().unwrap();
+    let run_digest = run.digest().unwrap().0;
+    let expect = MultiBookCocycleExpectation {
+        expected_run_digest: Some(run_digest),
+        expected_source_input_digest: Some(run.source_input_digest.0),
+        expected_translation_plan_digest: Some(run.translation_plan_digest.0),
+        allowed_rate_commits: BTreeMap::from([
+            (
+                (sub_id.0, FxRatePurpose::PeriodClose.tag()),
+                BTreeSet::from([close_doc.doc_commit().unwrap()]),
+            ),
+            (
+                (sub_id.0, FxRatePurpose::PeriodAverage.tag()),
+                BTreeSet::from([avg_doc.doc_commit().unwrap()]),
+            ),
+            (
+                (sub_id.0, FxRatePurpose::SpotClose.tag()),
+                BTreeSet::from([hist_doc.doc_commit().unwrap()]),
+            ),
+        ]),
+        ownership_bps_by_subsidiary: BTreeMap::from([(sub_id.0, vec![8_000])]),
+    };
+    let verified = verify_translated_multi_book_cocycle(&bytes, &expect)
+        .expect("pure-std fa-verify must accept authentic producer bytes");
+    assert_eq!(verified.run_digest, run_digest);
+    assert_eq!(verified.members.len(), 1);
+    assert_eq!(
+        verified.members[0].delta_cta_credit,
+        audit.members[0].observed_cta_mantissa
+    );
+
+    // Planted negative controls on offline verifier:
+    let mut wrong_rate = expect.clone();
+    wrong_rate.allowed_rate_commits.insert(
+        (sub_id.0, FxRatePurpose::SpotClose.tag()),
+        BTreeSet::from([[0xff; 32]]),
+    );
+    assert!(
+        verify_translated_multi_book_cocycle(&bytes, &wrong_rate).is_err(),
+        "substituted historical rate commit must fail offline cocycle verification"
+    );
+    assert!(
+        verify_ownership_partition_bps(&BTreeMap::from([(sub_id.0, vec![8_000, 2_001])])).is_err()
+    );
+    assert_eq!(
+        verify_ownership_partition_bps(&BTreeMap::from([(sub_id.0, vec![8_000])]))
+            .unwrap()
+            .get(&sub_id.0),
+        Some(&2_000)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

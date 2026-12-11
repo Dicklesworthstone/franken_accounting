@@ -699,3 +699,359 @@ mod paid_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[test]
+fn zset_bitemporal_controls_matches_naive_refold() {
+    use fa_model::rea::{
+        OwnershipPct, RelationshipKind, RelationshipSpec, SCHEMA_CHANGE_RECORD_RELATIONSHIP,
+    };
+    use fa_model::{ControlPayload, EntryOrigin, EntryPayload, Erasable, Id128, Oid, SealKey};
+    use fa_money::{Amount, UnitId};
+    use fa_registers::{
+        BitemporalProjectionIndex, ProjectionKey, ProjectionKind, ZSet, accumulate_pure_entry_delta,
+    };
+
+    let book_id = Id128([0x44; 16]);
+    let seal_key = SealKey([0x77; 32]);
+    let jan_01 = DateDay::from_ymd(2026, 1, 1).unwrap();
+    let feb_01 = DateDay::from_ymd(2026, 2, 1).unwrap();
+    let mar_15 = DateDay::from_ymd(2026, 3, 15).unwrap();
+    let apr_01 = DateDay::from_ymd(2026, 4, 1).unwrap();
+    let jun_30 = DateDay::from_ymd(2026, 6, 30).unwrap();
+
+    let make_posting = |day: DateDay, cents: i128, key: &[u8]| -> fa_model::Entry {
+        let legs = vec![
+            LegPayload::simple(Side::Debit, VId(1000), Amount::new(UnitId(0), cents)),
+            LegPayload::simple(Side::Credit, VId(4000), Amount::new(UnitId(0), cents)),
+        ];
+        let unit_totals = EntryPayload::fold_unit_totals(&legs).unwrap();
+        let payload = EntryPayload {
+            schema_minor: 0,
+            book_id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::ORIGINAL,
+            effective_date: day,
+            document_date: None,
+            description: Erasable::seal(&"posting".to_string(), None, &seal_key, [1; 32], [2; 24]),
+            effective_period: None,
+            legs,
+            control: None,
+            unit_totals,
+            base_totals: None,
+            idempotency_key: key.to_vec(),
+            origin: EntryOrigin::Intent {
+                intent_oid: Oid([1; 32]),
+                intent_kind: 1,
+            },
+            principal_ref: VId(7),
+            session_ref: None,
+            evidence: Vec::new(),
+            supersession: Vec::new(),
+            pending: None,
+            external_ids: Vec::new(),
+            extensions: Vec::new(),
+            tags: Vec::new(),
+        };
+        payload.seal(Vec::new(), None).unwrap()
+    };
+
+    let make_rel_control = |spec: &RelationshipSpec, key: &[u8]| -> fa_model::Entry {
+        let bytes = spec.encode().unwrap();
+        let payload = EntryPayload {
+            schema_minor: 0,
+            book_id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::SCHEMA_CONTROL,
+            effective_date: spec.valid_from,
+            document_date: None,
+            description: Erasable::seal(&"rea rel".to_string(), None, &seal_key, [3; 32], [4; 24]),
+            effective_period: None,
+            legs: Vec::new(),
+            control: Some(ControlPayload::SchemaChange {
+                kind: SCHEMA_CHANGE_RECORD_RELATIONSHIP,
+                canonical_bytes: bytes,
+            }),
+            unit_totals: Vec::new(),
+            base_totals: None,
+            idempotency_key: key.to_vec(),
+            origin: EntryOrigin::Intent {
+                intent_oid: Oid([2; 32]),
+                intent_kind: 1,
+            },
+            principal_ref: VId(7),
+            session_ref: None,
+            evidence: Vec::new(),
+            supersession: Vec::new(),
+            pending: None,
+            external_ids: Vec::new(),
+            extensions: Vec::new(),
+            tags: Vec::new(),
+        };
+        payload.seal(Vec::new(), None).unwrap()
+    };
+
+    let rel_controls = RelationshipSpec {
+        from: VId(10),
+        to: VId(20),
+        kind: RelationshipKind::Controls,
+        basis: "majority_voting_control".into(),
+        valid_from: jan_01,
+        valid_to: Some(apr_01),
+    };
+    let rel_owns = RelationshipSpec {
+        from: VId(10),
+        to: VId(20),
+        kind: RelationshipKind::Owns {
+            pct: OwnershipPct::new(80, 100).unwrap(),
+        },
+        basis: "equity_voting".into(),
+        valid_from: feb_01,
+        valid_to: None,
+    };
+    let rel_related = RelationshipSpec {
+        from: VId(20),
+        to: VId(30),
+        kind: RelationshipKind::RelatedTo,
+        basis: "common_control".into(),
+        valid_from: mar_15,
+        valid_to: Some(jun_30),
+    };
+
+    let entries = vec![
+        (
+            CommitSeq(1),
+            make_rel_control(&rel_controls, b"rel-ctrl"),
+            vec![],
+        ),
+        (
+            CommitSeq(2),
+            make_posting(jan_01, 50_000, b"p-jan"),
+            vec![VId(99)],
+        ),
+        (
+            CommitSeq(3),
+            make_rel_control(&rel_owns, b"rel-owns"),
+            vec![],
+        ),
+        (
+            CommitSeq(4),
+            make_rel_control(&rel_related, b"rel-related"),
+            vec![],
+        ),
+        (
+            CommitSeq(5),
+            make_posting(mar_15, 25_000, b"p-mar"),
+            vec![VId(99)],
+        ),
+    ];
+
+    let mut index = BitemporalProjectionIndex::new(book_id);
+    for (seq, entry, approvers) in &entries {
+        let mut delta = ZSet::new();
+        accumulate_pure_entry_delta(entry, approvers, &mut delta).unwrap();
+        index.append_commit_delta(*seq, 1, delta).unwrap();
+    }
+
+    // Check active valid-time relationships at every (known_at, effective_day) coordinate
+    // against an independent naive filter over the relationship specs.
+    let specs = [
+        (CommitSeq(1), &rel_controls, fa_registers::REL_KIND_CONTROLS),
+        (CommitSeq(3), &rel_owns, fa_registers::REL_KIND_OWNS),
+        (
+            CommitSeq(4),
+            &rel_related,
+            fa_registers::REL_KIND_RELATED_TO,
+        ),
+    ];
+    for seq in [
+        CommitSeq(1),
+        CommitSeq(2),
+        CommitSeq(3),
+        CommitSeq(4),
+        CommitSeq(5),
+    ] {
+        for day in [jan_01, feb_01, mar_15, apr_01, jun_30] {
+            let (indexed_rels, work) =
+                query_active_controls(&index, Id128::TRUNK, seq, day).unwrap();
+            assert_eq!(work.entries_decoded, 0);
+            let mut expected: Vec<(VId, VId, u8)> = specs
+                .iter()
+                .filter(|(rec_seq, spec, _)| *rec_seq <= seq && spec.is_active_on(day))
+                .map(|(_, spec, kind)| (spec.from, spec.to, *kind))
+                .collect();
+            expected.sort();
+            let mut got: Vec<(VId, VId, u8)> = indexed_rels
+                .iter()
+                .map(|r| (r.from, r.to, r.rel_kind))
+                .collect();
+            got.sort();
+            assert_eq!(
+                got, expected,
+                "active controls mismatch at known_at={} day={}",
+                seq.0, day
+            );
+        }
+    }
+
+    // Build an equivalent Snapshot at CommitSeq(5) and verify bit-for-bit projection equivalence.
+    let snapshot_entries: Vec<crate::SnapshotEntry> = entries
+        .iter()
+        .enumerate()
+        .map(|(idx, (seq, entry, approvers))| crate::SnapshotEntry {
+            vid: VId(100u128.checked_add(u128::try_from(idx).unwrap()).unwrap()),
+            entry: entry.clone(),
+            recorded_at: *seq,
+            period: "FY2026-P01".into(),
+            approvals: approvers
+                .iter()
+                .enumerate()
+                .map(|(a_idx, p)| {
+                    (
+                        VId(500u128.checked_add(u128::try_from(a_idx).unwrap()).unwrap()),
+                        *p,
+                    )
+                })
+                .collect(),
+        })
+        .collect();
+    let snapshot = Snapshot {
+        coordinate: crate::Coordinate {
+            book_id,
+            known_at: CommitSeq(5),
+            effective_through: Some(jun_30),
+        },
+        entries: snapshot_entries,
+        accounts: BTreeMap::new(),
+        roles: fa_journal::AccountRoles::default(),
+        periods: BTreeMap::new(),
+        transitions: BTreeMap::new(),
+        open_items_as_of: None,
+        rea: fa_journal::rea::ReaSnapshot {
+            known_at: CommitSeq(5),
+            parties: BTreeMap::new(),
+            instruments: BTreeMap::new(),
+            legal_entities: BTreeMap::new(),
+            external_ids: BTreeMap::new(),
+            relationships: Vec::new(),
+            events: BTreeMap::new(),
+            deposit_profiles: Vec::new(),
+        },
+        declared_entities: BTreeMap::new(),
+        attestations: BTreeMap::new(),
+        documents: BTreeMap::new(),
+        supplements: BTreeMap::new(),
+        bank_reconciliations: None,
+        bank_transfers: None,
+        inputs_digest: [0u8; 32],
+    };
+
+    for (from, through) in [
+        (None, None),
+        (Some(jan_01), Some(mar_15)),
+        (Some(feb_01), Some(jun_30)),
+        (Some(jun_30), Some(jan_01)), // inverted window must match as empty Z-set
+    ] {
+        let verified = verify_projection_equivalence(&index, &snapshot, from, through).unwrap();
+        let refold = zset_from_snapshot(&snapshot, from, through).unwrap();
+        assert_eq!(verified.digest, refold.digest);
+        assert_eq!(verified.zset, refold.zset);
+    }
+
+    // Negative control: 1-weight poison in the derived index MUST trigger ProjectionDrift.
+    let mut poisoned = index.clone();
+    let mut fake = ZSet::new();
+    fake.add_weight(
+        ProjectionKey {
+            book_id,
+            branch_id: Id128::TRUNK,
+            effective_date: mar_15,
+            kind: ProjectionKind::AccountPostingIncidence {
+                account: VId(1000),
+                unit_id: 0,
+            },
+        },
+        1,
+    )
+    .unwrap();
+    poisoned.append_commit_delta(CommitSeq(6), 1, fake).unwrap();
+    let mut poisoned_snap = snapshot;
+    poisoned_snap.coordinate.known_at = CommitSeq(6);
+    assert!(
+        verify_projection_equivalence(&poisoned, &poisoned_snap, None, None).is_err(),
+        "1-weight drift in derived index must be rejected against Snapshot refold"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn query_procedure_sublinear_op_witness_scaling() {
+    use fa_model::Id128;
+    use fa_registers::{
+        BitemporalProjectionIndex, FENWICK_CHUNK_SIZE, ProjectionKey, ProjectionKind, ZSet,
+    };
+
+    let book_id = Id128([0x55; 16]);
+    let base_day = DateDay::from_ymd(2026, 1, 1).unwrap();
+    let mut index = BitemporalProjectionIndex::new(book_id);
+    let mut expected_total: i128 = 0;
+
+    let key = ProjectionKey {
+        book_id,
+        branch_id: Id128::TRUNK,
+        effective_date: base_day,
+        kind: ProjectionKind::AccountFlow {
+            account: VId(1000),
+            unit_id: 0,
+            side: 0,
+        },
+    };
+
+    let mut checkpoints = Vec::new();
+    for step in 1..=1_024u64 {
+        let amount = i128::from(step).checked_mul(100).unwrap();
+        let mut delta = ZSet::new();
+        delta.add_weight(key.clone(), amount).unwrap();
+        index
+            .append_commit_delta(CommitSeq(step), 1, delta)
+            .unwrap();
+        expected_total = expected_total.checked_add(amount).unwrap();
+        if matches!(step, 64 | 256 | 1_024) {
+            checkpoints.push((CommitSeq(step), expected_total));
+        }
+    }
+
+    for (seq, expected) in checkpoints {
+        let slice =
+            query_bitemporal_projection(&index, Id128::TRUNK, seq, Some(base_day), Some(base_day))
+                .unwrap();
+        assert_eq!(slice.zset.weight_of(&key), expected);
+        assert_eq!(
+            slice.work.entries_decoded, 0,
+            "indexed query must never decode raw journal entries"
+        );
+        assert!(
+            slice.work.tail_deltas_read < u64::try_from(FENWICK_CHUNK_SIZE).unwrap(),
+            "tail scan {} must stay bounded below chunk size {}",
+            slice.work.tail_deltas_read,
+            FENWICK_CHUNK_SIZE
+        );
+        assert!(
+            slice.work.fenwick_blocks_read <= 8,
+            "Fenwick prefix query at N={} touched {} blocks (expected O(log N) <= 8)",
+            seq.0,
+            slice.work.fenwick_blocks_read
+        );
+    }
+
+    // Historical mid-chunk query (seq=519 = 32*16 + 7) must also stay O(log N) + <16 tail.
+    let mid_seq = CommitSeq(519);
+    let expected_mid: i128 = (1..=519i128)
+        .try_fold(0i128, |acc, s| acc.checked_add(s.checked_mul(100)?))
+        .unwrap();
+    let mid_slice = query_bitemporal_projection(&index, Id128::TRUNK, mid_seq, None, None).unwrap();
+    assert_eq!(mid_slice.zset.weight_of(&key), expected_mid);
+    assert_eq!(mid_slice.work.entries_decoded, 0);
+    assert!(mid_slice.work.fenwick_blocks_read <= 8);
+    assert!(mid_slice.work.tail_deltas_read == 7);
+}

@@ -83,6 +83,10 @@ name = "cli_cases_time"
 path = "tests/cli_cases_time.rs"
 
 [[test]]
+name = "cli_consolidation"
+path = "tests/cli_consolidation.rs"
+
+[[test]]
 name = "cli_envelope_procedures"
 path = "tests/cli_envelope_procedures.rs"
 

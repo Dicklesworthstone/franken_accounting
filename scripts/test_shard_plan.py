@@ -215,8 +215,9 @@ def count_test_attrs_in_file(path: Path, visited: set[Path] | None = None) -> in
 
 def count_test_attrs(src_dir: Path) -> int:
     total = 0
-    for rs in src_dir.rglob("*.rs"):
-        total += count_test_attrs_in_file(rs)
+    seen: set[Path] = set()
+    for rs in sorted(src_dir.rglob("*.rs")):
+        total += count_test_attrs_in_file(rs, seen)
     return max(total, 1)
 
 

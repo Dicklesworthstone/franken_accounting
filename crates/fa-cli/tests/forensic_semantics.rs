@@ -838,3 +838,125 @@ fn obligation_maturity_declared_at_posting_decides_cash_flow_solvency() {
     );
     assert_eq!(data(&ok(&f.book, &["book", "info"])), data(&before));
 }
+
+/// Real producer-to-verifier E2E round-trip for the min-plus cash-flow solvency
+/// liquidity envelope (`fa-r8zg.3`): producer bytes from `fa_lantern::solvency`
+/// verified offline by pure-`std` `fa_verify::solvency`, plus planted tamper controls.
+#[test]
+fn cash_flow_liquidity_envelope_producer_to_verify_roundtrip() {
+    use std::collections::BTreeMap;
+
+    use fa_lantern::solvency::{
+        CovenantFloor, CreditLineFacility, SameDayOrder, ScheduledCashInflow, ScheduledCashOutflow,
+        evaluate_liquidity_envelope,
+    };
+    use fa_model::Oid;
+    use fa_time::DateDay;
+    use fa_verify::solvency::{SolvencyEnvelopeExpectation, verify_cash_flow_liquidity_envelope};
+
+    let d0 = DateDay::from_ymd(2026, 5, 1).unwrap();
+    let d5 = DateDay::from_ymd(2026, 5, 6).unwrap();
+    let d10 = DateDay::from_ymd(2026, 5, 11).unwrap();
+    let d11 = DateDay::from_ymd(2026, 5, 12).unwrap();
+    let d20 = DateDay::from_ymd(2026, 5, 21).unwrap();
+    let d30 = DateDay::from_ymd(2026, 5, 31).unwrap();
+    let ob_a = Oid([0x11; 32]);
+    let inf_a = Oid([0x22; 32]);
+    let line_id = Oid([0x33; 32]);
+    let cov_id = Oid([0x44; 32]);
+
+    // Producer computes an authentic min-plus liquidity envelope with a credit
+    // line expiring on Day 10 and a covenant floor active across [d0, d30].
+    let env = evaluate_liquidity_envelope(
+        "solvency.cash_flow_test",
+        d0,
+        d30,
+        SameDayOrder::ConservativeOutflowsFirst,
+        500,
+        &[ScheduledCashOutflow {
+            obligation_oid: ob_a,
+            due_date: d5,
+            amount_mantissa: 600,
+        }],
+        &[ScheduledCashInflow {
+            inflow_oid: inf_a,
+            due_date: d20,
+            amount_mantissa: 1_000,
+        }],
+        &[CreditLineFacility {
+            facility_oid: line_id,
+            ceiling_mantissa: 400,
+            available_from: d0,
+            expires_on: d10,
+        }],
+        &[CovenantFloor {
+            covenant_oid: cov_id,
+            min_cash_mantissa: 100,
+            effective_from: d0,
+            effective_through: d30,
+        }],
+    )
+    .expect("producer min-plus envelope must evaluate");
+    // Day 5: cash = -100, credit = +400, cov = 100 -> headroom = +200.
+    // Day 11 (after expiry): cash = -100, credit = 0, cov = 100 -> headroom = -200 (breach!).
+    assert_eq!(env.first_breach_date, Some(d11));
+    assert_eq!(env.peak_deficit_mantissa, 200);
+    assert_eq!(env.min_headroom_mantissa, -200);
+
+    let bytes = env.canonical_bytes().unwrap();
+    let expect = SolvencyEnvelopeExpectation {
+        expected_certificate_digest: Some(env.certificate_digest),
+        pinned_obligation_due_dates: BTreeMap::from([(ob_a.0, d5.0)]),
+        pinned_credit_ceilings: BTreeMap::from([(line_id.0, 400)]),
+    };
+    let verified = verify_cash_flow_liquidity_envelope(&bytes, &expect)
+        .expect("pure-std fa-verify must accept authentic producer liquidity envelope bytes");
+    assert_eq!(verified.certificate_digest, env.certificate_digest);
+    assert_eq!(verified.first_breach_date, Some(d11.0));
+    assert_eq!(verified.peak_deficit_mantissa, 200);
+    assert_eq!(verified.min_headroom_mantissa, -200);
+    assert_eq!(verified.points.len(), env.points.len());
+
+    // Planted negative control 1: shifted maturity date caught by pinned expectation.
+    let mut shifted = expect.clone();
+    shifted.pinned_obligation_due_dates.insert(ob_a.0, d10.0);
+    assert_eq!(
+        verify_cash_flow_liquidity_envelope(&bytes, &shifted)
+            .expect_err("maturity date mismatch must fail")
+            .predicate,
+        "solvency_maturity_tamper"
+    );
+
+    // Planted negative control 2: omitted in-horizon pinned obligation caught.
+    let mut omitted = expect.clone();
+    omitted
+        .pinned_obligation_due_dates
+        .insert([0x99; 32], d10.0);
+    assert_eq!(
+        verify_cash_flow_liquidity_envelope(&bytes, &omitted)
+            .expect_err("omitted in-horizon pinned obligation must fail")
+            .predicate,
+        "solvency_maturity_tamper"
+    );
+
+    // Planted negative control 3: inflated credit ceiling caught by pinned expectation.
+    let mut inflated = expect.clone();
+    inflated.pinned_credit_ceilings.insert(line_id.0, 900);
+    assert_eq!(
+        verify_cash_flow_liquidity_envelope(&bytes, &inflated)
+            .expect_err("inflated credit ceiling must fail")
+            .predicate,
+        "solvency_credit_ceiling_tamper"
+    );
+
+    // Planted negative control 4: flip one byte in the certificate digest trailer.
+    let mut tampered = bytes.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    assert_eq!(
+        verify_cash_flow_liquidity_envelope(&tampered, &SolvencyEnvelopeExpectation::default())
+            .expect_err("tampered certificate digest must fail")
+            .predicate,
+        "solvency_certificate_digest"
+    );
+}

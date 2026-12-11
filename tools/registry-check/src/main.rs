@@ -3752,10 +3752,31 @@ per_procedure_confusion = ["jet.round_amounts:90:0:0:1200"]
 
         let open_beads: BTreeSet<String> = ["fa-0hs4.17".to_string()].into_iter().collect();
 
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        impl std::ops::Deref for TempDirGuard {
+            type Target = Path;
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+        let scratch_base = {
+            let td = std::env::temp_dir();
+            if td.to_string_lossy().contains(".rch-tmp") && Path::new("/tmp").is_dir() {
+                PathBuf::from("/tmp")
+            } else {
+                td
+            }
+        };
+
         // Helper to build a uniquely named temp workspace for manifest controls.
-        let make_fixture = |tag: &str, manifest_body: &str| -> PathBuf {
+        let make_fixture = |tag: &str, manifest_body: &str| -> TempDirGuard {
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp = std::env::temp_dir().join(format!(
+            let tmp = scratch_base.join(format!(
                 "fa-regcheck-manifest-{tag}-{}-{n}",
                 std::process::id()
             ));
@@ -3768,7 +3789,7 @@ per_procedure_confusion = ["jet.round_amounts:90:0:0:1200"]
             .expect("write lock");
             fs::write(tmp.join("bench/manifests/sample.toml"), manifest_body)
                 .expect("write manifest");
-            tmp
+            TempDirGuard(tmp)
         };
 
         // Positive control 1: pending_bootstrap with open owner bead and no [baseline] passes.
@@ -3800,7 +3821,7 @@ per_procedure_confusion = ["jet.round_amounts:90:0:0:1200"]
         ] {
             let st = Command::new("git")
                 .arg("-C")
-                .arg(&pos_pinned)
+                .arg(&*pos_pinned)
                 .args(args)
                 .status()
                 .expect("git setup");
@@ -3872,12 +3893,33 @@ per_procedure_confusion = ["jet.round_amounts:90:0:0:1200"]
             .expect("evidence_artifacts.toml");
         let artifacts = EvidenceArtifacts::from_text(&artifacts_text).expect("parse artifacts");
 
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        impl std::ops::Deref for TempDirGuard {
+            type Target = Path;
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+        let scratch_base = {
+            let td = std::env::temp_dir();
+            if td.to_string_lossy().contains(".rch-tmp") && Path::new("/tmp").is_dir() {
+                PathBuf::from("/tmp")
+            } else {
+                td
+            }
+        };
         // Self-contained git fixture with two commits (commit_old -> commit_head, lag = 2)
         // so positive & negative freshness controls run identically on git and tarball workers.
-        let tmp =
-            std::env::temp_dir().join(format!("fa-regcheck-freshness-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).expect("mkdir");
+        let tmp = TempDirGuard(
+            scratch_base.join(format!("fa-regcheck-freshness-{}", std::process::id())),
+        );
+        let _ = fs::remove_dir_all(&*tmp);
+        fs::create_dir_all(&*tmp).expect("mkdir");
         for args in [
             vec!["init", "-q"],
             vec!["config", "user.email", "test@example.com"],
@@ -3887,7 +3929,7 @@ per_procedure_confusion = ["jet.round_amounts:90:0:0:1200"]
             assert!(
                 Command::new("git")
                     .arg("-C")
-                    .arg(&tmp)
+                    .arg(&*tmp)
                     .args(args)
                     .status()
                     .unwrap()
@@ -3899,7 +3941,7 @@ per_procedure_confusion = ["jet.round_amounts:90:0:0:1200"]
             assert!(
                 Command::new("git")
                     .arg("-C")
-                    .arg(&tmp)
+                    .arg(&*tmp)
                     .args(["commit", "--allow-empty", "-q", "-m", msg])
                     .status()
                     .unwrap()
@@ -4026,8 +4068,21 @@ per_procedure_confusion = ["jet.round_amounts:90:0:0:1200"]
         );
 
         // Planted negative control: an unwired tests/*.rs under autotests = false must fail.
-        let tmp =
-            std::env::temp_dir().join(format!("fa-regcheck-orphan-test-{}", std::process::id()));
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        impl std::ops::Deref for TempDirGuard {
+            type Target = Path;
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+        let tmp = TempDirGuard(
+            std::env::temp_dir().join(format!("fa-regcheck-orphan-test-{}", std::process::id())),
+        );
         let crate_dir = tmp.join("crates").join("demo");
         let _ = fs::create_dir_all(crate_dir.join("tests"));
         fs::write(

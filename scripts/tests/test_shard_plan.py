@@ -258,6 +258,15 @@ class TestShardPlanTest(unittest.TestCase):
             "recursive mod/#[path] test discovery must count tests inside split submodules",
         )
 
+        # Nested src/lib.rs -> mod a; -> mod b; must never double-count tests across rglob.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            (src / "a").mkdir(parents=True)
+            (src / "lib.rs").write_text("pub mod a;\n", encoding="utf-8")
+            (src / "a.rs").write_text("pub mod b;\n", encoding="utf-8")
+            (src / "a" / "b.rs").write_text("#[test]\nfn only_once() {}\n", encoding="utf-8")
+            self.assertEqual(tsp.count_test_attrs(src), 1)
+
         # scripts/check.sh must fail closed when only one of FA_TEST_SHARD_PLAN / INDEX is set.
         env = os.environ.copy()
         env["FA_TEST_SHARD_PLAN"] = "/nonexistent/plan.json"

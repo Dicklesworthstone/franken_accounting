@@ -171,6 +171,7 @@ pub fn verify_cash_flow_liquidity_envelope(
 
     let outflow_count = r.count(MAX_ITEMS, 52, "envelope.outflows")?;
     let mut outflows = Vec::with_capacity(outflow_count);
+    let mut seen_obligations = BTreeSet::new();
     for _ in 0..outflow_count {
         let obligation_oid = r.fixed::<32>("envelope.outflow.oid")?;
         let due_date = r.i32("envelope.outflow.due_date")?;
@@ -195,11 +196,23 @@ pub fn verify_cash_flow_liquidity_envelope(
                 ),
             ));
         }
+        seen_obligations.insert(obligation_oid);
         outflows.push(EnvelopeOutflow {
             obligation_oid,
             due_date,
             amount_mantissa,
         });
+    }
+    for (&oid, &pinned_due) in &expectation.pinned_obligation_due_dates {
+        if pinned_due <= horizon_end && !seen_obligations.contains(&oid) {
+            return Err(fail(
+                "solvency_maturity_tamper",
+                format!(
+                    "pinned obligation_oid={} (due_date={pinned_due}) omitted from liquidity envelope",
+                    hex32(&oid)
+                ),
+            ));
+        }
     }
 
     let inflow_count = r.count(MAX_ITEMS, 52, "envelope.inflows")?;
@@ -220,6 +233,7 @@ pub fn verify_cash_flow_liquidity_envelope(
 
     let line_count = r.count(MAX_ITEMS, 56, "envelope.credit_lines")?;
     let mut credit_lines = Vec::with_capacity(line_count);
+    let mut seen_facilities = BTreeSet::new();
     for _ in 0..line_count {
         let facility_oid = r.fixed::<32>("envelope.credit_line.oid")?;
         let ceiling_mantissa = r.i128("envelope.credit_line.ceiling")?;
@@ -243,12 +257,24 @@ pub fn verify_cash_flow_liquidity_envelope(
                 ),
             ));
         }
+        seen_facilities.insert(facility_oid);
         credit_lines.push(EnvelopeCreditLine {
             facility_oid,
             ceiling_mantissa,
             available_from,
             expires_on,
         });
+    }
+    for (&oid, &pinned_ceiling) in &expectation.pinned_credit_ceilings {
+        if !seen_facilities.contains(&oid) {
+            return Err(fail(
+                "solvency_credit_ceiling_tamper",
+                format!(
+                    "pinned facility_oid={} (ceiling={pinned_ceiling}) omitted from liquidity envelope",
+                    hex32(&oid)
+                ),
+            ));
+        }
     }
 
     let cov_count = r.count(MAX_ITEMS, 56, "envelope.covenants")?;

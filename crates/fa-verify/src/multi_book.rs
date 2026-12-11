@@ -174,13 +174,20 @@ pub fn verify_ownership_partition_bps(
     Ok(nci_by_sub)
 }
 
+fn domain_digest_one(domain: &[u8], payload: &[u8]) -> [u8; 32] {
+    let len = u32::try_from(payload.len())
+        .unwrap_or(u32::MAX)
+        .to_le_bytes();
+    hash_parts(domain, &[&len, payload])
+}
+
 /// Independently decode and verify canonical `TranslatedMultiBookRun` wire bytes
 /// offline with pure `std` + BLAKE3 (`fa-r8zg.2`).
 pub fn verify_translated_multi_book_cocycle(
     bytes: &[u8],
     expectation: &MultiBookCocycleExpectation,
 ) -> Result<VerifiedTranslatedMultiBook, MultiBookVerifyError> {
-    let run_digest = hash_parts(TRANSLATED_MULTI_BOOK_FORMAT, &[bytes]);
+    let run_digest = domain_digest_one(TRANSLATED_MULTI_BOOK_FORMAT, bytes);
     if let Some(expected) = expectation.expected_run_digest
         && run_digest != expected
     {
@@ -636,7 +643,7 @@ mod tests {
             560,
             0,
         );
-        let run_digest = hash_parts(TRANSLATED_MULTI_BOOK_FORMAT, &[&valid_bytes]);
+        let run_digest = domain_digest_one(TRANSLATED_MULTI_BOOK_FORMAT, &valid_bytes);
 
         let mut allowed_rates = BTreeMap::new();
         allowed_rates.insert((entity, 1u8), BTreeSet::from([[0x31u8; 32]]));

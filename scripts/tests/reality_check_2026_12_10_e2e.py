@@ -53,14 +53,31 @@ def run_probe(
     cwd: Path | None = None,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
-    proc = subprocess.run(
-        cmd,
-        cwd=str(cwd or ROOT),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd or ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        return {
+            "probe_id": probe_id,
+            "kind": kind,
+            "command": " ".join(cmd),
+            "expected_exit": sorted(expected_exit) if isinstance(expected_exit, set) else expected_exit,
+            "actual_exit": 127,
+            "duration_ms": duration_ms,
+            "passed": False,
+            "unrun": True,
+            "diagnostic_anchor": f"UNRUN: {exc}",
+            "commit": commit,
+            "tree": tree,
+            "stderr_tail": str(exc),
+        }
     duration_ms = int((time.monotonic() - t0) * 1000)
     combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
     allowed = expected_exit if isinstance(expected_exit, set) else {expected_exit}
@@ -75,6 +92,7 @@ def run_probe(
         "actual_exit": proc.returncode,
         "duration_ms": duration_ms,
         "passed": passed,
+        "unrun": False,
         "diagnostic_anchor": diagnostic_anchor,
         "commit": commit,
         "tree": tree,
@@ -193,6 +211,7 @@ def run_matrix(*, emit_stdout: bool = True) -> tuple[int, list[dict[str, Any]], 
                     "actual_exit": meta_proc.returncode,
                     "duration_ms": 0,
                     "passed": False,
+                    "unrun": True,
                     "diagnostic_anchor": "UNRUN",
                     "commit": commit,
                     "tree": tree,
@@ -449,14 +468,15 @@ def run_matrix(*, emit_stdout: bool = True) -> tuple[int, list[dict[str, Any]], 
             )
         )
 
-    failed_probes = sum(1 for e in events if not e["passed"])
+    unrun_probes = max(unrun_count, sum(1 for e in events if e.get("unrun")))
+    failed_probes = sum(1 for e in events if not e["passed"] and not e.get("unrun"))
     passed_probes = sum(1 for e in events if e["passed"])
-    if unrun_count > 0:
-        status = "UNRUN"
-        rc = 2
-    elif failed_probes > 0:
+    if failed_probes > 0:
         status = "FAIL"
         rc = 1
+    elif unrun_probes > 0:
+        status = "UNRUN"
+        rc = 2
     else:
         status = "PASS"
         rc = 0
@@ -468,7 +488,7 @@ def run_matrix(*, emit_stdout: bool = True) -> tuple[int, list[dict[str, Any]], 
         "total_probes": len(events),
         "passed_probes": passed_probes,
         "failed_probes": failed_probes,
-        "unrun_probes": unrun_count,
+        "unrun_probes": unrun_probes,
         "commit": commit,
         "tree": tree,
     }

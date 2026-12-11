@@ -12545,3 +12545,111 @@ fn dimension_campaign(seed: u64) -> BTreeMap<&'static str, usize> {
     assert_registers_agree(&k, &oracle, &periods, &refs, &format!("seed {seed:#018x}"));
     seen
 }
+
+/// `fa-r8zg.8` differential acceptance test: incremental `delta_since` Z-set
+/// projection maintenance must equal a fresh `rebuild_from_db` bit-for-bit at
+/// every historical `known_at` and effective-date window across originals,
+/// reversals, and period transitions, and reject planted corruption.
+#[test]
+fn zset_projection_rebuild_equals_maintained() {
+    let (mut k, _oracle, periods) = setup();
+    let usd = k.book.units.lookup("USD").unwrap();
+    let mut maintained = fa_registers::BitemporalProjectionIndex::new(k.book.book_id);
+    let mut seqs = Vec::new();
+
+    // Advance over initial genesis/chart/period commits.
+    let init_work = maintained.advance_from_db(&k.db, &k.book, None).unwrap();
+    let seq0 = k.db.frontier().unwrap();
+    assert_eq!(maintained.watermark(), seq0);
+    assert_eq!(init_work.full_rebuilds, 0);
+    seqs.push(seq0);
+
+    // Post across multiple dates and commit a reversal to exercise positive & negative weights.
+    let jan_15 = DateDay::from_ymd(2026, 1, 15).unwrap();
+    let feb_10 = DateDay::from_ymd(2026, 2, 10).unwrap();
+    let mar_20 = DateDay::from_ymd(2026, 3, 20).unwrap();
+
+    // Open January, February, and March periods (setup leaves FY2026 periods Future).
+    kernel_transition(&mut k, &periods[0], PeriodTransition::Open, 101).unwrap();
+    kernel_transition(&mut k, &periods[1], PeriodTransition::Open, 102).unwrap();
+    kernel_transition(&mut k, &periods[2], PeriodTransition::Open, 103).unwrap();
+
+    let post_rent = |k: &mut Kernel, day: DateDay, cents: i128, key: &[u8]| -> EntryRef {
+        let intent = maintenance_intent("Original", day, cents, std::str::from_utf8(key).unwrap());
+        let Posted::Committed { entry_ref, .. } = kernel_post(k, &intent, usd, &[]).unwrap() else {
+            panic!("expected fresh commit");
+        };
+        entry_ref
+    };
+
+    let e1 = post_rent(&mut k, jan_15, 12_500, b"zset-diff-1");
+    maintained.advance_from_db(&k.db, &k.book, None).unwrap();
+    seqs.push(k.db.frontier().unwrap());
+
+    let _e2 = post_rent(&mut k, feb_10, 7_800, b"zset-diff-2");
+    maintained.advance_from_db(&k.db, &k.book, None).unwrap();
+    seqs.push(k.db.frontier().unwrap());
+
+    let _e3 = post_rent(&mut k, mar_20, 4_200, b"zset-diff-3");
+    maintained.advance_from_db(&k.db, &k.book, None).unwrap();
+    seqs.push(k.db.frontier().unwrap());
+
+    // Reverse e1 in January to exercise Abelian group cancellation (exact side-swap in original leg order).
+    let mut rev_intent = maintenance_intent("Reversal", jan_15, 12_500, "zset-diff-1-rev");
+    for leg in &mut rev_intent.legs {
+        leg.side = leg.side.flipped();
+    }
+    rev_intent.reverses = Some(0);
+    let Posted::Committed { .. } = kernel_post(&mut k, &rev_intent, usd, &[e1]).unwrap() else {
+        panic!("expected reversal commit");
+    };
+    let tail_work = maintained.advance_from_db(&k.db, &k.book, None).unwrap();
+    let head = k.db.frontier().unwrap();
+    assert_eq!(tail_work.delta_commits_ingested, 1);
+    seqs.push(head);
+
+    // Fresh rebuild from scratch at head must match incrementally maintained index
+    // bit-for-bit across EVERY historical CommitSeq and effective-date window.
+    let rebuilt =
+        fa_registers::BitemporalProjectionIndex::rebuild_from_db(&k.db, &k.book, None).unwrap();
+    assert_eq!(rebuilt.watermark(), maintained.watermark());
+
+    let windows = [
+        (None, None),
+        (Some(jan_15), Some(jan_15)),
+        (Some(jan_15), Some(feb_10)),
+        (Some(feb_10), Some(mar_20)),
+        (Some(mar_20), Some(jan_15)), // inverted window -> empty Z-set
+    ];
+    for seq in &seqs {
+        let rebuilt_at =
+            fa_registers::BitemporalProjectionIndex::rebuild_from_db(&k.db, &k.book, Some(*seq))
+                .unwrap();
+        for (from, through) in windows {
+            let m_slice = maintained
+                .query_at(Id128::TRUNK, *seq, from, through)
+                .unwrap();
+            let r_slice = rebuilt.query_at(Id128::TRUNK, *seq, from, through).unwrap();
+            let rat_slice = rebuilt_at
+                .query_at(Id128::TRUNK, *seq, from, through)
+                .unwrap();
+            assert_eq!(
+                m_slice.digest, r_slice.digest,
+                "maintained vs head-rebuild mismatch at seq={} window=({from:?},{through:?})",
+                seq.0
+            );
+            assert_eq!(m_slice.zset, r_slice.zset);
+            assert_eq!(m_slice.digest, rat_slice.digest);
+            assert_eq!(m_slice.zset, rat_slice.zset);
+        }
+    }
+
+    // Negative control: future CommitSeq is refused without mutating watermark.
+    let future = CommitSeq(head.0 + 42);
+    assert!(
+        maintained
+            .advance_from_db(&k.db, &k.book, Some(future))
+            .is_err()
+    );
+    assert_eq!(maintained.watermark(), head);
+}

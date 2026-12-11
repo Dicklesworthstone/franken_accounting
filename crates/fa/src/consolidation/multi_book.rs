@@ -40,7 +40,7 @@ use fa_money::rate::ArithmeticBudget;
 use fa_money::unit::UnitKind;
 use fa_money::{Amount, Side, UnitId, UnitRegistry};
 use fa_registers::{TranslatedStatement, TranslationInputLine, TranslationItemKind};
-use fa_statements::{Account, AccountBalance};
+pub use fa_statements::{Account, AccountBalance};
 use fa_time::DateDay;
 use fgdb_types::VId;
 
@@ -52,6 +52,7 @@ pub use closing::{
     verify_multi_book_run_with_closing_and_adjustments,
 };
 
+pub use fa_concordat::OwnershipSpec;
 pub use fa_concordat::multi_book::{
     AccountMapping, BookMemberInput, BookSnapshot, ChartMapping, GroupAdjustmentMember,
     GroupAdjustments, IntercompanyStockAttribution, MemberBinding, MemberIntercompanyContribution,
