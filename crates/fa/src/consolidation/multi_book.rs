@@ -48,16 +48,18 @@ mod closing;
 
 pub use closing::{
     IntercompanyClosingAttribution, MemberIncomeClosing, consolidate_multi_book_with_closing,
+    consolidate_multi_book_with_closing_and_acquisitions,
     consolidate_multi_book_with_closing_and_adjustments, verify_multi_book_run_with_closing,
     verify_multi_book_run_with_closing_and_adjustments,
 };
 
 pub use fa_statements::concordat::multi_book::{
-    AccountMapping, BookMemberInput, BookSnapshot, ChartMapping, GroupAdjustmentMember,
-    GroupAdjustments, IntercompanyStockAttribution, MemberBinding, MemberIntercompanyContribution,
-    MultiBookConsolidationInput, MultiBookConsolidationRun, OpeningIntercompanyContribution,
-    consolidate_multi_book, consolidate_multi_book_with_adjustments,
-    consolidate_multi_book_with_openings, consolidate_multi_book_with_openings_and_adjustments,
+    AccountMapping, AcquisitionAllocation, AcquisitionComponent, BookMemberInput, BookSnapshot,
+    ChartMapping, GroupAdjustmentMember, GroupAdjustments, IntercompanyStockAttribution,
+    MemberBinding, MemberIntercompanyContribution, MultiBookConsolidationInput,
+    MultiBookConsolidationRun, OpeningIntercompanyContribution, consolidate_multi_book,
+    consolidate_multi_book_with_adjustments, consolidate_multi_book_with_openings,
+    consolidate_multi_book_with_openings_and_adjustments,
     consolidate_multi_book_with_stock_attribution,
     consolidate_multi_book_with_stock_attribution_and_adjustments, verify_multi_book_run,
     verify_multi_book_run_with_adjustments,

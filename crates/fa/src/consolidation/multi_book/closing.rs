@@ -287,7 +287,7 @@ pub fn consolidate_multi_book_with_closing(
     input: &MultiBookConsolidationInput,
     closings: &[MemberIncomeClosing],
 ) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_at_par(input, closings, None)
+    consolidate_multi_book_with_closing_and_acquisitions(input, closings, None, &[])
 }
 
 pub fn consolidate_multi_book_with_closing_and_adjustments(
@@ -295,17 +295,30 @@ pub fn consolidate_multi_book_with_closing_and_adjustments(
     closings: &[MemberIncomeClosing],
     adjustments: &GroupAdjustments,
 ) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_at_par(input, closings, Some(adjustments))
+    consolidate_multi_book_with_closing_and_acquisitions(input, closings, Some(adjustments), &[])
 }
 
-fn consolidate_at_par(
+/// Apply evidenced acquisition differences to reporting-currency members.
+/// Closing attribution and the group's top-side journal remain part of the run.
+pub fn consolidate_multi_book_with_closing_and_acquisitions(
     input: &MultiBookConsolidationInput,
     closings: &[MemberIncomeClosing],
     adjustments: Option<&GroupAdjustments>,
+    acquisitions: &[super::AcquisitionAllocation],
 ) -> Result<MultiBookConsolidationRun, ConcordatError> {
+    use fa_statements::concordat::multi_book::consolidate_multi_book_with_acquisitions;
     input.validate_sources()?;
     let prepared = prepare(input, closings)?;
     if closings.is_empty() {
+        if !acquisitions.is_empty() {
+            return consolidate_multi_book_with_acquisitions(
+                input,
+                &[],
+                &[],
+                adjustments,
+                acquisitions,
+            );
+        }
         return match adjustments {
             Some(adjustments) => consolidate_multi_book_with_adjustments(input, adjustments),
             None => super::consolidate_multi_book(input),
@@ -327,6 +340,13 @@ fn consolidate_at_par(
         }
     }
     let mut run = match adjustments {
+        _ if !acquisitions.is_empty() => consolidate_multi_book_with_acquisitions(
+            &reporting,
+            &[],
+            &attributions,
+            adjustments,
+            acquisitions,
+        )?,
         Some(adjustments) => consolidate_multi_book_with_stock_attribution_and_adjustments(
             &reporting,
             &[],

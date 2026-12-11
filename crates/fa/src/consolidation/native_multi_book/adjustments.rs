@@ -27,7 +27,7 @@ use super::{encoding, refused, translation};
 use crate::{BookError, Outcome};
 
 const SOURCE_DOMAIN: &[u8] = b"fa:native-group-adjustments:v1";
-const RESERVED_ROLES: &[&str] = &[
+pub(super) const RESERVED_ROLES: &[&str] = &[
     "intercompany",
     "intercompany_activity",
     "investment_in_subsidiary",

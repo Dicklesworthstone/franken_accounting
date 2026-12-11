@@ -18,6 +18,8 @@
 //! reversals of Closing entries, unclassified equity and unsupported adjustment
 //! layers remain explicit refusals.
 
+mod acquisition;
+mod acquisition_binding;
 mod adjustments;
 mod intercompany;
 mod journal;
@@ -25,6 +27,7 @@ mod reporting;
 mod translation;
 mod workpaper;
 
+pub use acquisition::{NativeAcquisition, NativeAcquisitionComponent};
 pub use fa_statements::concordat::IntercompanyPairKind;
 pub use intercompany::{
     NativeConsolidationSelection, NativeIntercompanyClosingAttribution,
@@ -56,8 +59,8 @@ use fgdb_types::{CommitSeq, VId};
 
 use super::multi_book::{
     AccountMapping, BookMemberInput, BookSnapshot, ChartMapping, MemberBinding,
-    MultiBookConsolidationInput, consolidate_multi_book_with_closing,
-    consolidate_multi_book_with_closing_and_adjustments, consolidate_translated_group,
+    MultiBookConsolidationInput, consolidate_multi_book_with_closing_and_acquisitions,
+    consolidate_translated_group,
 };
 use super::{BookKind, CONSOLIDATION_ROUNDING, Consolidation, GroupMember};
 use crate::{AsyncBook, BookError, Outcome};
@@ -77,6 +80,7 @@ pub struct NativeConsolidationSource {
     income: Vec<AccountBalance>,
     units: UnitRegistry,
     posted_history_digest: Oid,
+    activity: BTreeMap<u128, acquisition_binding::Activity>,
     intercompany: intercompany::PreparedIntercompany,
     translation: Option<translation::PreparedTranslation>,
 }
@@ -176,6 +180,8 @@ pub struct NativeMultiBookConsolidation {
     pub translations: Vec<NativeMemberTranslation>,
     pub intercompany: Vec<NativeIntercompanyPair>,
     pub ownership: Vec<NativeOwnershipBinding>,
+    /// Independently reviewed group allocations used in this run, ordered by OID.
+    acquisitions: Vec<NativeAcquisition>,
     /// Reporting-book top-side source, bound at the same group coordinate.
     /// Absent when the group has no posted adjustments through this period.
     pub group_adjustments: Option<BookSnapshot>,
@@ -343,7 +349,9 @@ fn source_at<V: Vfs + Clone>(
         .map(|account| account.id)
         .collect();
     let entries = fa_registers::entries_at(db, book, at)?;
+    let mut activity = BTreeMap::new();
     for (_, entry, _) in &entries {
+        acquisition_binding::observe(&mut activity, entry, end, spec.base_unit);
         if entry.proposal.effective_date <= end
             && entry
                 .proposal
@@ -435,6 +443,7 @@ fn source_at<V: Vfs + Clone>(
             .collect(),
         units: book.units.clone(),
         posted_history_digest: translation::posted_history_digest(&spec, end, &entries)?,
+        activity,
         intercompany,
         translation: None,
     }))
@@ -454,6 +463,7 @@ fn single_role(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn group_at<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &PurposeContexts,
@@ -462,6 +472,7 @@ fn group_at<V: Vfs + Clone>(
     at: CommitSeq,
     selected: &[NativeConsolidationMember],
     selection: &NativeGroupSelection,
+    acquisitions: Vec<NativeAcquisition>,
 ) -> Outcome<NativeMultiBookConsolidation> {
     crate::certificate::context_at(db, book, at)?;
     if let Err(refusal) = crate::certificate::verify_functional_sources(db, cx, book, at)? {
@@ -671,6 +682,7 @@ fn group_at<V: Vfs + Clone>(
     };
     let mut ownership = Vec::new();
     let mut ownership_bindings = Vec::new();
+    let mut controls = BTreeMap::new();
     let mut parents = BTreeMap::new();
     for edge in &rea.relationships {
         let RelationshipKind::Owns { pct } = edge.spec.kind else {
@@ -696,6 +708,7 @@ fn group_at<V: Vfs + Clone>(
         };
         let parent_id = entity_by_code[parent];
         let subsidiary_id = entity_by_code[child];
+        controls.insert((parent_id, subsidiary_id), edge);
         let investment = if selection.ownership.is_some() {
             let Some(account) = selected_ownership.remove(&(parent_id, subsidiary_id)) else {
                 return Ok(Err(refused(format!(
@@ -784,16 +797,33 @@ fn group_at<V: Vfs + Clone>(
         ownership,
     };
     let evaluated = if translation_plans.is_empty() {
-        match &adjustments {
-            Some(adjustments) => consolidate_multi_book_with_closing_and_adjustments(
-                &input,
-                &intercompany.closings,
-                adjustments,
-            ),
-            None => consolidate_multi_book_with_closing(&input, &intercompany.closings),
-        }
+        let allocations = match acquisition_binding::bind(
+            db,
+            book,
+            at,
+            &input,
+            selected,
+            &acquisitions,
+            &roles,
+            &controls,
+            adjustments.as_ref(),
+        )? {
+            Ok(value) => value,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        consolidate_multi_book_with_closing_and_acquisitions(
+            &input,
+            &intercompany.closings,
+            adjustments.as_ref(),
+            &allocations,
+        )
         .map(|run| (run, None, Vec::new()))
     } else {
+        if !acquisitions.is_empty() {
+            return Ok(Err(refused(
+                "acquisitions require all members to use the group reporting currency",
+            )));
+        }
         let current = asupersync::Cx::current().ok_or_else(|| {
             KernelError::Corrupt("native translation arithmetic requires the caller context".into())
         })?;
@@ -899,6 +929,7 @@ fn group_at<V: Vfs + Clone>(
         translations,
         intercompany: intercompany.reports,
         ownership: ownership_bindings,
+        acquisitions,
         group_adjustments: adjustments.map(|adjustments| adjustments.snapshot),
         elimination_basis,
         reporting_stock,
@@ -967,6 +998,33 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         members: &[NativeConsolidationMember],
         selection: &NativeGroupSelection,
     ) -> Outcome<NativeMultiBookConsolidation> {
+        self.consolidate_member_books_with_acquisitions(
+            cx,
+            principal,
+            capability,
+            period,
+            known_at,
+            members,
+            selection,
+            &[],
+        )
+        .await
+    }
+
+    /// Read selected allocation Workpapers and their independent reviews at
+    /// the same historical group prefix used to select the ownership graph.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn consolidate_member_books_with_acquisitions(
+        &mut self,
+        cx: &PurposeContexts,
+        principal: VId,
+        capability: &Capability,
+        period: &str,
+        known_at: Option<CommitSeq>,
+        members: &[NativeConsolidationMember],
+        selection: &NativeGroupSelection,
+        documents: &[Oid],
+    ) -> Outcome<NativeMultiBookConsolidation> {
         let at = match self
             .prepare_functional_report(cx, principal, capability, known_at, false)
             .await?
@@ -974,8 +1032,32 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(at) => at,
             Err(refusal) => return Ok(Err(refusal)),
         };
+        if !documents.is_empty() && (documents.len() >= members.len() || documents.len() > 1024) {
+            return Ok(Err(refused(
+                "too many acquisition Workpapers for the group",
+            )));
+        }
+        let ordered: BTreeSet<_> = documents.iter().copied().collect();
+        if ordered.len() != documents.len() {
+            return Ok(Err(refused("duplicate acquisition Workpaper")));
+        }
+        let mut acquisitions = Vec::with_capacity(documents.len());
+        let mut remaining = 4096_usize;
+        for document in ordered {
+            let allocation = match self.read_acquisition(cx, capability, at, document).await? {
+                Ok(value) => value,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let Some(left) = remaining.checked_sub(allocation.components.len()) else {
+                return Ok(Err(refused(
+                    "too many acquisition components for the group",
+                )));
+            };
+            remaining = left;
+            acquisitions.push(allocation);
+        }
         let result = self.query(cx, |db, book| {
-            group_at(db, cx, book, period, at, members, selection)
+            group_at(db, cx, book, period, at, members, selection, acquisitions)
         })?;
         if let Err(refusal) =
             self.admit_functional_report(cx, principal, capability, Some(at), false)?

@@ -1781,6 +1781,24 @@ impl Book {
         )))
     }
 
+    /// Select reviewed acquisition Workpapers at the reporting-book prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub fn consolidate_member_books_with_acquisitions(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        period: &str,
+        known_at: Option<CommitSeq>,
+        members: &[crate::consolidation::native_multi_book::NativeConsolidationMember],
+        selection: &crate::consolidation::native_multi_book::NativeGroupSelection,
+        documents: &[fa_model::Oid],
+    ) -> Outcome<crate::consolidation::native_multi_book::NativeMultiBookConsolidation> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.consolidate_member_books_with_acquisitions(
+            &purposes, principal, capability, period, known_at, members, selection, documents,
+        )))
+    }
+
     /// Retain the exact native elimination journal as a reporting-book
     /// Workpaper. This records evidence without changing monetary balances.
     pub fn retain_elimination_journal(

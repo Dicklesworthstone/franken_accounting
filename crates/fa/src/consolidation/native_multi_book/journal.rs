@@ -125,6 +125,11 @@ impl NativeMultiBookConsolidation {
         if let Err(refusal) = self.write_elimination_source(&mut w)? {
             return Ok(Err(refusal));
         }
+        if let Some(before) = previous
+            && let Err(refusal) = self.validate_acquisition_history(before)
+        {
+            return Ok(Err(refusal));
+        }
         // Do not mix two valid reports whose translation histories differ.
         // A revision reuses the same opening. A successor must carry this
         // exact prior group run, even if another run has equal closing totals.
