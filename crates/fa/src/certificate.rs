@@ -2731,7 +2731,11 @@ fn statement_chart_additions<V: Vfs + Clone>(
                 continue;
             }
             Some(ControlPayload::SchemaChange {
-                kind: 12 | 14..=22 | fa_journal::dimension::SCHEMA_CHANGE_DIMENSION_CONSTRAINT,
+                kind:
+                    12
+                    | 14..=22
+                    | fa_journal::dimension::SCHEMA_CHANGE_DIMENSION_CONSTRAINT
+                    | fa_journal::acquisition_allocation::SCHEMA_CHANGE_ACQUISITION_ALLOCATION,
                 ..
             }) => {
                 // Closing and FX routes, native subledger designations,
@@ -3300,6 +3304,14 @@ fn consolidation_control_selected(
         fa_journal::account_role::SCHEMA_CHANGE_ACCOUNT_ROLE => {
             let role = fa_journal::account_role::AccountRoleSpec::decode(canonical_bytes)?;
             Ok(crate::consolidation::CONSOLIDATION_ROLES.contains(&role.role.as_str()))
+        }
+        fa_journal::acquisition_allocation::SCHEMA_CHANGE_ACQUISITION_ALLOCATION => {
+            let alloc = fa_journal::acquisition_allocation::AcquisitionAllocationSpec::decode(
+                canonical_bytes,
+            )?;
+            Ok(alloc.acquisition_date <= effective_through
+                && entity_codes.contains_key(&alloc.parent_entity)
+                && entity_codes.contains_key(&alloc.subsidiary_entity))
         }
         _ => Ok(false),
     }

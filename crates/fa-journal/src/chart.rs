@@ -453,6 +453,14 @@ pub fn read_at<V: asupersync::fs::Vfs + Clone>(
                 crate::adjustment_layer::AdjustmentLayerAnchor::decode(canonical_bytes)?;
                 continue;
             }
+            // An acquisition allocation binds purchase-price elimination terms, not accounts.
+            Some(ControlPayload::SchemaChange {
+                kind: crate::acquisition_allocation::SCHEMA_CHANGE_ACQUISITION_ALLOCATION,
+                canonical_bytes,
+            }) => {
+                crate::acquisition_allocation::AcquisitionAllocationSpec::decode(canonical_bytes)?;
+                continue;
+            }
             // A rule version is policy data; it changes no account.
             Some(ControlPayload::SchemaChange {
                 kind: crate::rule::SCHEMA_CHANGE_RULE_VERSION,

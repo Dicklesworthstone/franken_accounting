@@ -878,6 +878,75 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         .await?)
     }
 
+    /// Journal an immutable reviewed acquisition-date purchase price allocation
+    /// for consolidation (plan §12.3, bead `fa-consolidation-acquisition-allocation-7jbc`).
+    pub async fn record_acquisition_allocation(
+        &mut self,
+        cx: &PurposeContexts,
+        spec: &fa_journal::AcquisitionAllocationSpec,
+        principal: VId,
+        idempotency_key: &[u8],
+        capability: &fa_journal::Capability,
+    ) -> Outcome<fa_journal::AcquisitionAllocationRecorded> {
+        let description = self.seal_text(
+            cx,
+            &format!(
+                "acquisition allocation {} -> {} ({})",
+                spec.parent_entity.to_hex(),
+                spec.subsidiary_entity.to_hex(),
+                spec.acquisition_date.render()
+            ),
+        )?;
+        Ok(fa_journal::record_acquisition_allocation(
+            &mut self.db,
+            cx,
+            &self.context,
+            spec,
+            principal,
+            idempotency_key,
+            description,
+            capability,
+        )
+        .await?)
+    }
+
+    /// Read admitted acquisition-date allocation controls at recorded prefix
+    /// `known_at` (or HEAD), enforcing whole-book read authority before
+    /// storage observation (Doctrine #8).
+    pub fn acquisition_allocations_at(
+        &self,
+        cx: &PurposeContexts,
+        known_at: Option<CommitSeq>,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<Vec<fa_journal::AcquisitionAllocationControl>> {
+        cx.query().checkpoint().map_err(BookError::Context)?;
+        let _authority = match fa_journal::policy::admit_reads(
+            &self.db,
+            &self.context,
+            capability.holder(),
+            capability,
+        )? {
+            Ok(admitted) => admitted,
+            Err(r) => return Ok(Err(r)),
+        };
+        if let Err(denial) = fa_policy::reach(
+            capability,
+            &fa_policy::Reach::whole_book(known_at.is_none()),
+            known_at,
+        ) {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        let at = match known_at {
+            Some(seq) => seq,
+            None => self.db.frontier().map_err(fa_journal::KernelError::from)?,
+        };
+        Ok(Ok(fa_journal::acquisition_allocations_at(
+            &self.db,
+            &self.context,
+            at,
+        )?))
+    }
+
     /// Journal an `ExternalId` bound to an existing party, legal entity or
     /// instrument (plan §4.5): the identity another system knows it by.
     #[allow(clippy::too_many_arguments)]

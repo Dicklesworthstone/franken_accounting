@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 pub mod account_role;
+pub mod acquisition_allocation;
 pub mod adjustment_layer;
 pub mod allocation;
 mod application;
@@ -84,6 +85,11 @@ pub mod usage;
 pub use account_role::{
     AccountRoleControl, AccountRoleRecorded, AccountRoleSpec, AccountRoles, account_roles_at,
     record_account_role, role_control,
+};
+pub use acquisition_allocation::{
+    AcquisitionAllocationControl, AcquisitionAllocationRecorded, AcquisitionAllocationSpec,
+    AcquisitionComponent, SCHEMA_CHANGE_ACQUISITION_ALLOCATION, acquisition_allocations_at,
+    active_allocations_by_link, record_acquisition_allocation,
 };
 pub use allocation::{AllocationPosting, AllocationTargetCell};
 pub use attestation::{

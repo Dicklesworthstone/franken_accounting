@@ -1935,6 +1935,34 @@ impl Book {
         )))
     }
 
+    /// Journal an immutable reviewed acquisition-date consolidation allocation
+    /// (plan §12.3, bead `fa-consolidation-acquisition-allocation-7jbc`).
+    pub fn record_acquisition_allocation(
+        &mut self,
+        spec: &fa_journal::AcquisitionAllocationSpec,
+        principal: VId,
+        idempotency_key: &[u8],
+        capability: &fa_journal::Capability,
+    ) -> Outcome<fa_journal::AcquisitionAllocationRecorded> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.record_acquisition_allocation(
+            &purposes, spec, principal, idempotency_key, capability,
+        )))
+    }
+
+    /// Read admitted acquisition-date consolidation allocations at `known_at`
+    /// (or HEAD), enforcing whole-book read authority first (Doctrine #8).
+    pub fn acquisition_allocations_at(
+        &self,
+        known_at: Option<CommitSeq>,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<Vec<fa_journal::AcquisitionAllocationControl>> {
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.acquisition_allocations_at(
+            &purposes, known_at, capability,
+        ))
+    }
+
     /// Journal an `ExternalId` bound to an existing party, legal entity or
     /// instrument (plan §4.5).
     pub fn bind_external_id(
