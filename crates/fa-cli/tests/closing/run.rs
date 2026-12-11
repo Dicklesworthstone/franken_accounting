@@ -463,12 +463,12 @@ fn close_statement_package_includes_approved_company_layouts_through_the_binary(
         assert_eq!(integer(coordinate, "known_at"), integer(event, "known_at"));
         assert_eq!(text(coordinate, "effective"), format!("period:{PERIOD}"));
     }
-    let statements = get(&package, "statements").as_arr().unwrap();
+    let statements = get(package, "statements").as_arr().unwrap();
     assert_eq!(statements.len(), 3);
     assert_eq!(text(&statements[1], "definition"), "company-income");
     assert_eq!(integer(&statements[1], "ordinal"), 3);
     let mut exact = package_args.to_vec();
-    exact.extend(["--digest", text(&package, "digest")]);
+    exact.extend(["--digest", text(package, "digest")]);
     let replayed = close_events(&f, &exact);
     assert_eq!(events, replayed);
     assert!(!text(&statements[1], "output_bytes").is_empty());
