@@ -621,7 +621,7 @@ pub struct LineageEntrySummary {
     pub supersedes: Vec<LineageEdgeSummary>,
 }
 
-/// Net economic position per `(account_ref, unit, dimension_set)` across a lineage chain.
+/// Net native-unit position per `(account_ref, unit, dimension_set)` across a lineage chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetPosition {
     pub account_ref: VId,
@@ -641,6 +641,9 @@ pub struct LineageReport {
     pub known_at: Option<CommitSeq>,
     pub entries: Vec<LineageEntrySummary>,
     pub net_positions: Vec<NetPosition>,
+    /// The root is reversed, no replacement stands, and every posted native
+    /// and recorded valuation position cancels. Zero native positions alone
+    /// do not prove that corrections at different functional values cancel.
     pub fully_reversed: bool,
     pub replaced_by: Option<VId>,
 }
@@ -653,350 +656,423 @@ pub fn explain_lineage(
     queried_vid: VId,
     known_at: Option<CommitSeq>,
 ) -> Result<Option<LineageReport>, PalimpsestError> {
-    let visible: Vec<&(VId, Entry, CommitSeq)> = all_entries
-        .iter()
-        .filter(|(_, _, seq)| known_at.is_none_or(|k| *seq <= k))
-        .collect();
+    LineageIndex::new(all_entries, known_at).explain(queried_vid)
+}
 
-    let by_vid: BTreeMap<VId, (&Entry, CommitSeq)> =
-        visible.iter().map(|(v, e, s)| (*v, (e, *s))).collect();
+/// Borrowed supersession graph for repeated explanations at one recorded prefix.
+/// The caller supplies entries selected for its book, branch and migration
+/// visibility; the index additionally applies `known_at` without copying payloads.
+pub struct LineageIndex<'a> {
+    known_at: Option<CommitSeq>,
+    by_vid: BTreeMap<VId, (&'a Entry, CommitSeq)>,
+    parents: BTreeMap<VId, Vec<VId>>,
+    children: BTreeMap<VId, Vec<VId>>,
+    reversed_by: BTreeMap<VId, Vec<VId>>,
+    replaced_by: BTreeMap<VId, Vec<VId>>,
+}
 
-    if !by_vid.contains_key(&queried_vid) {
-        return Ok(None);
-    }
+impl<'a> LineageIndex<'a> {
+    #[must_use]
+    pub fn new(all_entries: &'a [(VId, Entry, CommitSeq)], known_at: Option<CommitSeq>) -> Self {
+        let by_vid: BTreeMap<VId, (&Entry, CommitSeq)> = all_entries
+            .iter()
+            .filter(|(_, _, seq)| known_at.is_none_or(|k| *seq <= k))
+            .map(|(v, e, s)| (*v, (e, *s)))
+            .collect();
 
-    // Build parent/child adjacency in the SUPERSEDES graph and check DAG acyclicity.
-    // A target revived by a reversal-of-reversal can later be reversed or replaced
-    // again, so `reversed_by` and `replaced_by_map` retain every incoming edge in
-    // chronological `(recorded_at, vid)` order rather than overwriting by `VId`.
-    let mut parents: BTreeMap<VId, Vec<VId>> = BTreeMap::new();
-    let mut children: BTreeMap<VId, Vec<VId>> = BTreeMap::new();
-    let mut reversed_by: BTreeMap<VId, Vec<VId>> = BTreeMap::new();
-    let mut replaced_by_map: BTreeMap<VId, Vec<VId>> = BTreeMap::new();
+        // Build each adjacency once for the selected recorded prefix.
+        // A target revived by a reversal-of-reversal can later be reversed or replaced
+        // again, so `reversed_by` and `replaced_by_map` retain every incoming edge in
+        // chronological `(recorded_at, vid)` order rather than overwriting by `VId`.
+        let mut parents: BTreeMap<VId, Vec<VId>> = BTreeMap::new();
+        let mut children: BTreeMap<VId, Vec<VId>> = BTreeMap::new();
+        let mut reversed_by: BTreeMap<VId, Vec<VId>> = BTreeMap::new();
+        let mut replaced_by_map: BTreeMap<VId, Vec<VId>> = BTreeMap::new();
 
-    for (vid, (entry, _)) in &by_vid {
-        for sup in &entry.proposal.supersession {
-            if by_vid.contains_key(&sup.target.vid) {
-                parents.entry(*vid).or_default().push(sup.target.vid);
-                children.entry(sup.target.vid).or_default().push(*vid);
-                if sup.kind == SupersessionKind::Reverses {
-                    reversed_by.entry(sup.target.vid).or_default().push(*vid);
+        for (vid, (entry, _)) in &by_vid {
+            for sup in &entry.proposal.supersession {
+                if by_vid.contains_key(&sup.target.vid) {
+                    parents.entry(*vid).or_default().push(sup.target.vid);
+                    children.entry(sup.target.vid).or_default().push(*vid);
+                    if sup.kind == SupersessionKind::Reverses {
+                        reversed_by.entry(sup.target.vid).or_default().push(*vid);
+                    }
+                    if sup.kind == SupersessionKind::Replaces {
+                        replaced_by_map
+                            .entry(sup.target.vid)
+                            .or_default()
+                            .push(*vid);
+                    }
                 }
-                if sup.kind == SupersessionKind::Replaces {
-                    replaced_by_map
-                        .entry(sup.target.vid)
-                        .or_default()
-                        .push(*vid);
-                }
             }
         }
-    }
-    let order_key = |v: &VId| (by_vid[v].1, *v);
-    for adj in [
-        &mut parents,
-        &mut children,
-        &mut reversed_by,
-        &mut replaced_by_map,
-    ] {
-        for vids in adj.values_mut() {
-            vids.sort_by_key(order_key);
+        let order_key = |v: &VId| (by_vid[v].1, *v);
+        for adj in [
+            &mut parents,
+            &mut children,
+            &mut reversed_by,
+            &mut replaced_by_map,
+        ] {
+            for vids in adj.values_mut() {
+                vids.sort_by_key(order_key);
+            }
+        }
+
+        Self {
+            known_at,
+            by_vid,
+            parents,
+            children,
+            reversed_by,
+            replaced_by: replaced_by_map,
         }
     }
 
-    // Connected component discovery + cycle check.
-    let mut component: BTreeSet<VId> = BTreeSet::new();
-    let mut stack = vec![queried_vid];
-    while let Some(cur) = stack.pop() {
-        if !component.insert(cur) {
-            continue;
+    /// Explain one complete connected component, preserving every posted leg
+    /// and validating its DAG and replacement pairs independently of other components.
+    pub fn explain(&self, queried_vid: VId) -> Result<Option<LineageReport>, PalimpsestError> {
+        let by_vid = &self.by_vid;
+        if !by_vid.contains_key(&queried_vid) {
+            return Ok(None);
         }
-        if let Some(ps) = parents.get(&cur) {
-            for &p in ps {
-                stack.push(p);
-            }
-        }
-        if let Some(cs) = children.get(&cur) {
-            for &c in cs {
-                stack.push(c);
-            }
-        }
-    }
+        let parents = &self.parents;
+        let children = &self.children;
+        let reversed_by = &self.reversed_by;
+        let replaced_by_map = &self.replaced_by;
+        let known_at = self.known_at;
+        let order_key = |v: &VId| (by_vid[v].1, *v);
 
-    for &node in &component {
-        let mut visiting = BTreeSet::new();
-        let mut dfs = vec![(node, false)];
-        let mut visited = BTreeSet::new();
-        while let Some((u, exiting)) = dfs.pop() {
-            if exiting {
-                visiting.remove(&u);
-                visited.insert(u);
+        // Connected component discovery + cycle check.
+        let mut component: BTreeSet<VId> = BTreeSet::new();
+        let mut stack = vec![queried_vid];
+        while let Some(cur) = stack.pop() {
+            if !component.insert(cur) {
                 continue;
             }
-            if visited.contains(&u) {
-                continue;
-            }
-            if !visiting.insert(u) {
-                return Err(PalimpsestError::LineageCycle { vid: u });
-            }
-            dfs.push((u, true));
-            if let Some(ps) = parents.get(&u) {
+            if let Some(ps) = parents.get(&cur) {
                 for &p in ps {
-                    if visiting.contains(&p) {
-                        return Err(PalimpsestError::LineageCycle { vid: p });
-                    }
-                    if !visited.contains(&p) {
-                        dfs.push((p, false));
-                    }
+                    stack.push(p);
+                }
+            }
+            if let Some(cs) = children.get(&cur) {
+                for &c in cs {
+                    stack.push(c);
                 }
             }
         }
-    }
 
-    // Find the root (earliest ancestor in component with no parents in component).
-    let mut root_vid = queried_vid;
-    let mut walk_seen = BTreeSet::new();
-    while let Some(ps) = parents.get(&root_vid) {
-        let Some(&first_parent) = ps.first() else {
-            break;
-        };
-        if !walk_seen.insert(root_vid) {
-            return Err(PalimpsestError::LineageCycle { vid: root_vid });
-        }
-        root_vid = first_parent;
-    }
-
-    // Matches the kernel's `entry_stands` law as of `as_of` (or at the full
-    // visible horizon when `as_of` is `None`): an entry stands iff no live
-    // Reversal committed at or before `as_of` targets it (a reversed reversal
-    // revives its target, which may then be reversed again by a later Reversal).
-    fn compute_node_live(
-        vid: VId,
-        as_of: Option<CommitSeq>,
-        by_vid: &BTreeMap<VId, (&Entry, CommitSeq)>,
-        reversed_by: &BTreeMap<VId, Vec<VId>>,
-        memo: &mut BTreeMap<VId, bool>,
-        visiting: &mut BTreeSet<VId>,
-    ) -> Result<bool, PalimpsestError> {
-        if let Some(&cached) = memo.get(&vid) {
-            return Ok(cached);
-        }
-        if !visiting.insert(vid) {
-            return Err(PalimpsestError::LineageCycle { vid });
-        }
-        let mut live = true;
-        if let Some(reversals) = reversed_by.get(&vid) {
-            for &rev in reversals {
-                if as_of.is_some_and(|cutoff| by_vid[&rev].1 > cutoff) {
+        let mut visited = BTreeSet::new();
+        for &node in &component {
+            if visited.contains(&node) {
+                continue;
+            }
+            let mut visiting = BTreeSet::new();
+            let mut dfs = vec![(node, false)];
+            while let Some((u, exiting)) = dfs.pop() {
+                if exiting {
+                    visiting.remove(&u);
+                    visited.insert(u);
                     continue;
                 }
-                if compute_node_live(rev, as_of, by_vid, reversed_by, memo, visiting)? {
-                    live = false;
-                    break;
+                if visited.contains(&u) {
+                    continue;
                 }
-            }
-        }
-        visiting.remove(&vid);
-        memo.insert(vid, live);
-        Ok(live)
-    }
-
-    // Sort component entries by (recorded_at, vid).
-    let mut ordered_vids: Vec<VId> = component.iter().copied().collect();
-    ordered_vids.sort_by_key(|v| (by_vid[v].1, *v));
-
-    // Verify FA-INV-08.replacement-paired for every Replacement in the component:
-    // each Replacement targeting T at `rep_seq` must pair 1-to-1 with a distinct
-    // Reversal targeting T committed at `rev_seq <= rep_seq` that was still live
-    // at `rep_seq` (not already neutralized by a reversal-of-reversal, and not
-    // already consumed by an earlier Replacement).
-    let mut paired_reversals: BTreeSet<VId> = BTreeSet::new();
-    for &vid in &ordered_vids {
-        let (entry, rep_seq) = by_vid[&vid];
-        if entry.proposal.class == EntryClass::REPLACEMENT {
-            let [sup] = entry.proposal.supersession.as_slice() else {
-                return Err(PalimpsestError::UnpairedReplacement {
-                    replacement_vid: vid,
-                    target_vid: root_vid,
-                });
-            };
-            if sup.kind != SupersessionKind::Replaces {
-                return Err(PalimpsestError::UnpairedReplacement {
-                    replacement_vid: vid,
-                    target_vid: sup.target.vid,
-                });
-            }
-            let mut at_rep_memo = BTreeMap::new();
-            let mut at_rep_visiting = BTreeSet::new();
-            let mut chosen: Option<VId> = None;
-            if let Some(revs) = reversed_by.get(&sup.target.vid) {
-                for &rev_vid in revs.iter().rev() {
-                    let rev_seq = by_vid[&rev_vid].1;
-                    if rev_seq > rep_seq || paired_reversals.contains(&rev_vid) {
-                        continue;
-                    }
-                    if compute_node_live(
-                        rev_vid,
-                        Some(rep_seq),
-                        &by_vid,
-                        &reversed_by,
-                        &mut at_rep_memo,
-                        &mut at_rep_visiting,
-                    )? {
-                        chosen = Some(rev_vid);
-                        break;
+                if !visiting.insert(u) {
+                    return Err(PalimpsestError::LineageCycle { vid: u });
+                }
+                dfs.push((u, true));
+                if let Some(ps) = parents.get(&u) {
+                    for &p in ps {
+                        if visiting.contains(&p) {
+                            return Err(PalimpsestError::LineageCycle { vid: p });
+                        }
+                        if !visited.contains(&p) {
+                            dfs.push((p, false));
+                        }
                     }
                 }
             }
-            let Some(paired_rev) = chosen else {
-                return Err(PalimpsestError::UnpairedReplacement {
-                    replacement_vid: vid,
-                    target_vid: sup.target.vid,
-                });
-            };
-            paired_reversals.insert(paired_rev);
         }
-    }
 
-    let mut live_memo: BTreeMap<VId, bool> = BTreeMap::new();
-    let mut live_visiting: BTreeSet<VId> = BTreeSet::new();
+        // Find the root (earliest ancestor in component with no parents in component).
+        let mut root_vid = queried_vid;
+        let mut walk_seen = BTreeSet::new();
+        while let Some(ps) = parents.get(&root_vid) {
+            let Some(&first_parent) = ps.first() else {
+                break;
+            };
+            if !walk_seen.insert(root_vid) {
+                return Err(PalimpsestError::LineageCycle { vid: root_vid });
+            }
+            root_vid = first_parent;
+        }
 
-    let mut summaries = Vec::with_capacity(ordered_vids.len());
-    let mut net_map: BTreeMap<(VId, UnitId, DimSet), (i128, i128)> = BTreeMap::new();
+        // Matches the kernel's `entry_stands` law as of `as_of` (or at the full
+        // visible horizon when `as_of` is `None`): an entry stands iff no live
+        // Reversal committed at or before `as_of` targets it (a reversed reversal
+        // revives its target, which may then be reversed again by a later Reversal).
+        fn compute_node_live(
+            vid: VId,
+            as_of: Option<CommitSeq>,
+            by_vid: &BTreeMap<VId, (&Entry, CommitSeq)>,
+            reversed_by: &BTreeMap<VId, Vec<VId>>,
+            memo: &mut BTreeMap<VId, bool>,
+            visiting: &mut BTreeSet<VId>,
+        ) -> Result<bool, PalimpsestError> {
+            if let Some(&cached) = memo.get(&vid) {
+                return Ok(cached);
+            }
+            if !visiting.insert(vid) {
+                return Err(PalimpsestError::LineageCycle { vid });
+            }
+            // Keep deep reversal chains on the heap. A suspended frame resumes
+            // at the same child after that child's liveness has been memoized.
+            let mut frames = vec![(vid, 0_usize)];
+            while let Some((current, next_reversal)) = frames.pop() {
+                let Some(&reversal) = reversed_by
+                    .get(&current)
+                    .and_then(|reversals| reversals.get(next_reversal))
+                else {
+                    visiting.remove(&current);
+                    memo.insert(current, true);
+                    continue;
+                };
+                if as_of.is_some_and(|cutoff| by_vid[&reversal].1 > cutoff) {
+                    frames.push((current, next_reversal + 1));
+                    continue;
+                }
+                match memo.get(&reversal) {
+                    Some(true) => {
+                        visiting.remove(&current);
+                        memo.insert(current, false);
+                    }
+                    Some(false) => frames.push((current, next_reversal + 1)),
+                    None => {
+                        if !visiting.insert(reversal) {
+                            return Err(PalimpsestError::LineageCycle { vid: reversal });
+                        }
+                        frames.push((current, next_reversal));
+                        frames.push((reversal, 0));
+                    }
+                }
+            }
+            Ok(memo[&vid])
+        }
 
-    for vid in ordered_vids {
-        let (entry, recorded_at) = by_vid[&vid];
-        let live = compute_node_live(
-            vid,
+        // Sort component entries by (recorded_at, vid).
+        let mut ordered_vids: Vec<VId> = component.iter().copied().collect();
+        ordered_vids.sort_by_key(|v| (by_vid[v].1, *v));
+
+        // Verify FA-INV-08.replacement-paired for every Replacement in the component:
+        // each Replacement targeting T at `rep_seq` must pair 1-to-1 with a distinct
+        // Reversal targeting T committed at `rev_seq <= rep_seq` that was still live
+        // at `rep_seq` (not already neutralized by a reversal-of-reversal, and not
+        // already consumed by an earlier Replacement).
+        let mut paired_reversals: BTreeSet<VId> = BTreeSet::new();
+        for &vid in &ordered_vids {
+            let (entry, rep_seq) = by_vid[&vid];
+            if entry.proposal.class == EntryClass::REPLACEMENT {
+                let [sup] = entry.proposal.supersession.as_slice() else {
+                    return Err(PalimpsestError::UnpairedReplacement {
+                        replacement_vid: vid,
+                        target_vid: root_vid,
+                    });
+                };
+                if sup.kind != SupersessionKind::Replaces {
+                    return Err(PalimpsestError::UnpairedReplacement {
+                        replacement_vid: vid,
+                        target_vid: sup.target.vid,
+                    });
+                }
+                let mut at_rep_memo = BTreeMap::new();
+                let mut at_rep_visiting = BTreeSet::new();
+                let mut chosen: Option<VId> = None;
+                if let Some(revs) = reversed_by.get(&sup.target.vid) {
+                    for &rev_vid in revs.iter().rev() {
+                        let rev_seq = by_vid[&rev_vid].1;
+                        if rev_seq > rep_seq || paired_reversals.contains(&rev_vid) {
+                            continue;
+                        }
+                        if compute_node_live(
+                            rev_vid,
+                            Some(rep_seq),
+                            by_vid,
+                            reversed_by,
+                            &mut at_rep_memo,
+                            &mut at_rep_visiting,
+                        )? {
+                            chosen = Some(rev_vid);
+                            break;
+                        }
+                    }
+                }
+                let Some(paired_rev) = chosen else {
+                    return Err(PalimpsestError::UnpairedReplacement {
+                        replacement_vid: vid,
+                        target_vid: sup.target.vid,
+                    });
+                };
+                paired_reversals.insert(paired_rev);
+            }
+        }
+
+        let mut live_memo: BTreeMap<VId, bool> = BTreeMap::new();
+        let mut live_visiting: BTreeSet<VId> = BTreeSet::new();
+
+        let mut summaries = Vec::with_capacity(ordered_vids.len());
+        let mut net_map: BTreeMap<(VId, UnitId, DimSet), (i128, i128)> = BTreeMap::new();
+        let mut valuation_map: BTreeMap<(VId, UnitId, DimSet), (i128, i128)> = BTreeMap::new();
+
+        for vid in ordered_vids {
+            let (entry, recorded_at) = by_vid[&vid];
+            let live = compute_node_live(
+                vid,
+                None,
+                by_vid,
+                reversed_by,
+                &mut live_memo,
+                &mut live_visiting,
+            )?;
+            let supersedes = entry
+                .proposal
+                .supersession
+                .iter()
+                .map(|s| LineageEdgeSummary {
+                    kind: s.kind,
+                    netting_law: netting_law_for(s.kind),
+                    target_vid: s.target.vid,
+                    reason_code: s.reason_code,
+                })
+                .collect();
+            let reverses_reversal = entry.proposal.supersession.iter().any(|s| {
+                s.kind == SupersessionKind::Reverses
+                    && by_vid
+                        .get(&s.target.vid)
+                        .is_some_and(|(target, _)| target.proposal.class == EntryClass::REVERSAL)
+            });
+
+            summaries.push(LineageEntrySummary {
+                vid,
+                entry_digest: entry.entry_digest,
+                class: entry.proposal.class,
+                effective_date: entry.proposal.effective_date,
+                effective_period: entry
+                    .proposal
+                    .effective_period
+                    .as_ref()
+                    .map(|p| p.code.clone()),
+                recorded_at,
+                live,
+                reverses_reversal,
+                supersedes,
+            });
+
+            // Pending holds reserve rather than post; every other monetary entry in
+            // the lineage contributes its posted legs (so Original + Reversal cancels
+            // to 0 debits-credits net, Replacement supplies the new legs, Reclassification
+            // moves the reclassified slice, and Revision/Restatement adds the delta).
+            if entry.proposal.class != EntryClass::PENDING {
+                for leg in &entry.proposal.legs {
+                    // Native positions remain the public output. Also retain
+                    // each recorded functional valuation (or its native amount
+                    // when untranslated), so FX corrections cannot look fully
+                    // reversed merely because their native quantities cancel.
+                    for (positions, amount) in [
+                        (&mut net_map, leg.amount),
+                        (&mut valuation_map, leg.base_amount.unwrap_or(leg.amount)),
+                    ] {
+                        let key = (leg.account_ref, amount.unit, leg.dimension_set.clone());
+                        let slot = positions.entry(key).or_insert((0, 0));
+                        match leg.side {
+                            Side::Debit => {
+                                slot.0 = slot
+                                    .0
+                                    .checked_add(amount.mantissa)
+                                    .ok_or(PalimpsestError::Overflow)?;
+                            }
+                            Side::Credit => {
+                                slot.1 = slot
+                                    .1
+                                    .checked_add(amount.mantissa)
+                                    .ok_or(PalimpsestError::Overflow)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut net_positions = Vec::with_capacity(net_map.len());
+        for ((account_ref, unit, dimension_set), (debits, credits)) in net_map {
+            let net_debit = debits
+                .checked_sub(credits)
+                .ok_or(PalimpsestError::Overflow)?;
+            net_positions.push(NetPosition {
+                account_ref,
+                unit,
+                dimension_set,
+                debits,
+                credits,
+                net_debit,
+            });
+        }
+
+        let root_live = compute_node_live(
+            root_vid,
             None,
-            &by_vid,
-            &reversed_by,
+            by_vid,
+            reversed_by,
             &mut live_memo,
             &mut live_visiting,
         )?;
-        let supersedes = entry
-            .proposal
-            .supersession
-            .iter()
-            .map(|s| LineageEdgeSummary {
-                kind: s.kind,
-                netting_law: netting_law_for(s.kind),
-                target_vid: s.target.vid,
-                reason_code: s.reason_code,
-            })
-            .collect();
-        let reverses_reversal = entry.proposal.supersession.iter().any(|s| {
-            s.kind == SupersessionKind::Reverses
-                && by_vid
-                    .get(&s.target.vid)
-                    .is_some_and(|(target, _)| target.proposal.class == EntryClass::REVERSAL)
-        });
-
-        summaries.push(LineageEntrySummary {
-            vid,
-            entry_digest: entry.entry_digest,
-            class: entry.proposal.class,
-            effective_date: entry.proposal.effective_date,
-            effective_period: entry
-                .proposal
-                .effective_period
-                .as_ref()
-                .map(|p| p.code.clone()),
-            recorded_at,
-            live,
-            reverses_reversal,
-            supersedes,
-        });
-
-        // Pending holds reserve rather than post; every other monetary entry in
-        // the lineage contributes its posted legs (so Original + Reversal cancels
-        // to 0 debits-credits net, Replacement supplies the new legs, Reclassification
-        // moves the reclassified slice, and Revision/Restatement adds the delta).
-        if entry.proposal.class != EntryClass::PENDING {
-            for leg in &entry.proposal.legs {
-                let key = (leg.account_ref, leg.amount.unit, leg.dimension_set.clone());
-                let slot = net_map.entry(key).or_insert((0, 0));
-                match leg.side {
-                    Side::Debit => {
-                        slot.0 = slot
-                            .0
-                            .checked_add(leg.amount.mantissa)
-                            .ok_or(PalimpsestError::Overflow)?;
-                    }
-                    Side::Credit => {
-                        slot.1 = slot
-                            .1
-                            .checked_add(leg.amount.mantissa)
-                            .ok_or(PalimpsestError::Overflow)?;
-                    }
-                }
+        // Walk every replacement reachable from `root_vid` (including chains where
+        // a Replacement was reversed and replaced again, or where the root was
+        // revived and replaced a second time) and report the latest live one.
+        let mut live_replacements: Vec<VId> = Vec::new();
+        let mut rep_stack: Vec<VId> = Vec::new();
+        let mut chain_seen: BTreeSet<VId> = BTreeSet::new();
+        chain_seen.insert(root_vid);
+        if let Some(reps) = replaced_by_map.get(&root_vid) {
+            rep_stack.extend(reps.iter().copied());
+        }
+        while let Some(rep_vid) = rep_stack.pop() {
+            if !chain_seen.insert(rep_vid) {
+                continue;
+            }
+            if compute_node_live(
+                rep_vid,
+                None,
+                by_vid,
+                reversed_by,
+                &mut live_memo,
+                &mut live_visiting,
+            )? {
+                live_replacements.push(rep_vid);
+            }
+            if let Some(next_reps) = replaced_by_map.get(&rep_vid) {
+                rep_stack.extend(next_reps.iter().copied());
             }
         }
-    }
+        live_replacements.sort_by_key(order_key);
+        let replaced_by = live_replacements.last().copied();
+        let fully_reversed = !root_live
+            && replaced_by.is_none()
+            && !net_positions.is_empty()
+            && net_positions.iter().all(|position| position.net_debit == 0)
+            && valuation_map
+                .values()
+                .all(|(debits, credits)| debits == credits);
 
-    let mut net_positions = Vec::with_capacity(net_map.len());
-    for ((account_ref, unit, dimension_set), (debits, credits)) in net_map {
-        let net_debit = debits
-            .checked_sub(credits)
-            .ok_or(PalimpsestError::Overflow)?;
-        net_positions.push(NetPosition {
-            account_ref,
-            unit,
-            dimension_set,
-            debits,
-            credits,
-            net_debit,
-        });
+        Ok(Some(LineageReport {
+            queried_vid,
+            root_vid,
+            known_at,
+            entries: summaries,
+            net_positions,
+            fully_reversed,
+            replaced_by,
+        }))
     }
-
-    let root_live = compute_node_live(
-        root_vid,
-        None,
-        &by_vid,
-        &reversed_by,
-        &mut live_memo,
-        &mut live_visiting,
-    )?;
-    // Walk every replacement reachable from `root_vid` (including chains where
-    // a Replacement was reversed and replaced again, or where the root was
-    // revived and replaced a second time) and report the latest live one.
-    let mut live_replacements: Vec<VId> = Vec::new();
-    let mut rep_stack: Vec<VId> = Vec::new();
-    let mut chain_seen: BTreeSet<VId> = BTreeSet::new();
-    chain_seen.insert(root_vid);
-    if let Some(reps) = replaced_by_map.get(&root_vid) {
-        rep_stack.extend(reps.iter().copied());
-    }
-    while let Some(rep_vid) = rep_stack.pop() {
-        if !chain_seen.insert(rep_vid) {
-            continue;
-        }
-        if compute_node_live(
-            rep_vid,
-            None,
-            &by_vid,
-            &reversed_by,
-            &mut live_memo,
-            &mut live_visiting,
-        )? {
-            live_replacements.push(rep_vid);
-        }
-        if let Some(next_reps) = replaced_by_map.get(&rep_vid) {
-            rep_stack.extend(next_reps.iter().copied());
-        }
-    }
-    live_replacements.sort_by_key(order_key);
-    let replaced_by = live_replacements.last().copied();
-    let fully_reversed = !root_live && replaced_by.is_none();
-
-    Ok(Some(LineageReport {
-        queried_vid,
-        root_vid,
-        known_at,
-        entries: summaries,
-        net_positions,
-        fully_reversed,
-        replaced_by,
-    }))
 }
 
 #[cfg(test)]
@@ -1044,6 +1120,505 @@ mod tests {
             external_ids: Vec::new(),
             tags: Vec::new(),
             extensions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn one_lineage_index_keeps_components_and_recorded_prefixes_independent() {
+        let legs = |unit, amount| {
+            vec![
+                LegPayload::simple(Side::Debit, VId(6000), Amount::new(unit, amount)),
+                LegPayload::simple(Side::Credit, VId(1000), Amount::new(unit, amount)),
+            ]
+        };
+        let original = sample_payload(EntryClass::ORIGINAL, legs(UnitId(1), 100), Vec::new())
+            .seal(Vec::new(), None)
+            .unwrap();
+        let revision = sample_payload(
+            EntryClass::REVISION,
+            legs(UnitId(1), 25),
+            vec![Supersession {
+                target: original.entry_ref(VId(90)),
+                kind: SupersessionKind::Revises,
+                reason_code: 2,
+            }],
+        )
+        .seal(Vec::new(), None)
+        .unwrap();
+        let unrelated = sample_payload(EntryClass::ORIGINAL, legs(UnitId(2), 57), Vec::new())
+            .seal(Vec::new(), None)
+            .unwrap();
+        let entries = vec![
+            (VId(10), revision, CommitSeq(3)),
+            (VId(80), unrelated, CommitSeq(2)),
+            (VId(90), original, CommitSeq(1)),
+        ];
+        let index = LineageIndex::new(&entries, None);
+        let original_report = index.explain(VId(90)).unwrap().unwrap();
+        let revision_report = index.explain(VId(10)).unwrap().unwrap();
+        assert_eq!(original_report.root_vid, VId(90));
+        assert_eq!(revision_report.root_vid, VId(90));
+        assert_eq!(original_report.entries, revision_report.entries);
+        assert_eq!(original_report.net_positions, revision_report.net_positions);
+        assert_eq!(original_report.entries.len(), 2);
+        assert_eq!(original_report.net_positions[1].net_debit, 125);
+        assert_eq!(revision_report.queried_vid, VId(10));
+        assert_eq!(
+            explain_lineage(&entries, VId(10), None).unwrap(),
+            Some(revision_report)
+        );
+
+        let unrelated_report = index.explain(VId(80)).unwrap().unwrap();
+        assert_eq!(unrelated_report.root_vid, VId(80));
+        assert_eq!(unrelated_report.entries.len(), 1);
+        assert_eq!(unrelated_report.net_positions[1].unit, UnitId(2));
+        assert_eq!(unrelated_report.net_positions[1].net_debit, 57);
+        assert!(index.explain(VId(999)).unwrap().is_none());
+
+        let historical = LineageIndex::new(&entries, Some(CommitSeq(2)));
+        let as_posted = historical.explain(VId(90)).unwrap().unwrap();
+        assert_eq!(as_posted.known_at, Some(CommitSeq(2)));
+        assert_eq!(as_posted.entries.len(), 1);
+        assert_eq!(as_posted.net_positions[1].net_debit, 100);
+        assert!(historical.explain(VId(10)).unwrap().is_none());
+        assert_eq!(
+            historical.explain(VId(80)).unwrap().unwrap().net_positions,
+            unrelated_report.net_positions
+        );
+        assert_eq!(index.explain(VId(90)).unwrap().unwrap(), original_report);
+    }
+
+    #[test]
+    fn fully_reversed_requires_zero_positions_in_every_dimension_and_unit() {
+        let original = sample_payload(
+            EntryClass::ORIGINAL,
+            vec![
+                LegPayload::simple(Side::Debit, VId(6000), Amount::new(UnitId(1), 100)),
+                LegPayload::simple(Side::Credit, VId(1000), Amount::new(UnitId(1), 100)),
+            ],
+            Vec::new(),
+        )
+        .seal(Vec::new(), None)
+        .unwrap();
+        let dimension_leg = |side, unit, department, amount| {
+            let mut leg = LegPayload::simple(side, VId(6000), Amount::new(unit, amount));
+            leg.dimension_set = vec![(1, VId(department))];
+            leg
+        };
+        let correction = sample_payload(
+            EntryClass::REVISION,
+            vec![
+                dimension_leg(Side::Debit, UnitId(1), 1, 30),
+                dimension_leg(Side::Credit, UnitId(1), 2, 30),
+                dimension_leg(Side::Debit, UnitId(2), 2, 50),
+                dimension_leg(Side::Credit, UnitId(2), 1, 50),
+            ],
+            vec![Supersession {
+                target: original.entry_ref(VId(1)),
+                kind: SupersessionKind::Revises,
+                reason_code: 2,
+            }],
+        )
+        .seal(Vec::new(), None)
+        .unwrap();
+        let reverse = |target: &Entry, vid| {
+            let mut legs = target.proposal.legs.clone();
+            for leg in &mut legs {
+                leg.side = match leg.side {
+                    Side::Debit => Side::Credit,
+                    Side::Credit => Side::Debit,
+                };
+            }
+            sample_payload(
+                EntryClass::REVERSAL,
+                legs,
+                vec![Supersession {
+                    target: target.entry_ref(vid),
+                    kind: SupersessionKind::Reverses,
+                    reason_code: 2,
+                }],
+            )
+            .seal(Vec::new(), None)
+            .unwrap()
+        };
+        let original_reversal = reverse(&original, VId(1));
+        let correction_reversal = reverse(&correction, VId(2));
+        let entries = vec![
+            (VId(1), original, CommitSeq(1)),
+            (VId(2), correction, CommitSeq(2)),
+            (VId(3), original_reversal, CommitSeq(3)),
+            (VId(4), correction_reversal, CommitSeq(4)),
+        ];
+        let remaining = LineageIndex::new(&entries, Some(CommitSeq(3)))
+            .explain(VId(1))
+            .unwrap()
+            .unwrap();
+        assert!(!remaining.entries[0].live);
+        assert!(!remaining.fully_reversed, "the correction still stands");
+        let nonzero: Vec<_> = remaining
+            .net_positions
+            .iter()
+            .filter(|position| position.net_debit != 0)
+            .map(|position| {
+                (
+                    position.unit,
+                    position.dimension_set.clone(),
+                    position.net_debit,
+                )
+            })
+            .collect();
+        assert_eq!(
+            nonzero,
+            vec![
+                (UnitId(1), vec![(1, VId(1))], 30),
+                (UnitId(1), vec![(1, VId(2))], -30),
+                (UnitId(2), vec![(1, VId(1))], -50),
+                (UnitId(2), vec![(1, VId(2))], 50),
+            ]
+        );
+        let neutralized = LineageIndex::new(&entries, None)
+            .explain(VId(2))
+            .unwrap()
+            .unwrap();
+        assert!(neutralized.fully_reversed);
+        assert!(
+            neutralized
+                .net_positions
+                .iter()
+                .all(|position| position.net_debit == 0)
+        );
+    }
+
+    #[test]
+    fn native_cancellation_does_not_hide_surviving_functional_valuations() {
+        let valued_legs = |base, debit, credit| {
+            let mut debit =
+                LegPayload::simple(Side::Debit, VId(debit), Amount::new(UnitId(2), 100));
+            let mut credit =
+                LegPayload::simple(Side::Credit, VId(credit), Amount::new(UnitId(2), 100));
+            debit.base_amount = Some(Amount::new(UnitId(1), base));
+            credit.base_amount = Some(Amount::new(UnitId(1), base));
+            vec![debit, credit]
+        };
+        let original = sample_payload(
+            EntryClass::ORIGINAL,
+            valued_legs(100, 6000, 1000),
+            Vec::new(),
+        )
+        .seal(Vec::new(), None)
+        .unwrap();
+        let original_ref = original.entry_ref(VId(1));
+        let correcting = |base, debit, credit| {
+            sample_payload(
+                EntryClass::REVISION,
+                valued_legs(base, debit, credit),
+                vec![Supersession {
+                    target: original_ref,
+                    kind: SupersessionKind::Revises,
+                    reason_code: 2,
+                }],
+            )
+            .seal(Vec::new(), None)
+            .unwrap()
+        };
+        let first_delta = correcting(110, 6000, 1000);
+        let second_delta = correcting(120, 1000, 6000);
+        let reversal = sample_payload(
+            EntryClass::REVERSAL,
+            valued_legs(100, 1000, 6000),
+            vec![Supersession {
+                target: original_ref,
+                kind: SupersessionKind::Reverses,
+                reason_code: 2,
+            }],
+        )
+        .seal(Vec::new(), None)
+        .unwrap();
+        let entries = vec![
+            (VId(1), original, CommitSeq(1)),
+            (VId(2), first_delta, CommitSeq(2)),
+            (VId(3), second_delta, CommitSeq(3)),
+            (VId(4), reversal, CommitSeq(4)),
+        ];
+        let report = LineageIndex::new(&entries, None)
+            .explain(VId(1))
+            .unwrap()
+            .unwrap();
+        assert!(!report.entries[0].live);
+        assert!(
+            report
+                .net_positions
+                .iter()
+                .all(|position| position.net_debit == 0)
+        );
+        assert!(
+            !report.fully_reversed,
+            "ten functional units still stand in each account"
+        );
+
+        let exact_pair = vec![entries[0].clone(), entries[3].clone()];
+        assert!(
+            LineageIndex::new(&exact_pair, None)
+                .explain(VId(1))
+                .unwrap()
+                .unwrap()
+                .fully_reversed
+        );
+    }
+
+    #[test]
+    fn a_neutral_original_is_not_a_fully_reversed_fact() {
+        let original = sample_payload(
+            EntryClass::ORIGINAL,
+            vec![
+                LegPayload::simple(Side::Debit, VId(1000), Amount::new(UnitId(1), 100)),
+                LegPayload::simple(Side::Credit, VId(1000), Amount::new(UnitId(1), 100)),
+            ],
+            Vec::new(),
+        )
+        .seal(Vec::new(), None)
+        .unwrap();
+        let entries = vec![(VId(1), original, CommitSeq(1))];
+        let report = LineageIndex::new(&entries, None)
+            .explain(VId(1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.net_positions.len(), 1);
+        assert_eq!(report.net_positions[0].net_debit, 0);
+        assert!(report.entries[0].live);
+        assert!(!report.fully_reversed);
+    }
+
+    #[test]
+    fn lineage_refuses_overflow_in_recorded_valuation_positions() {
+        let legs = |unit, base| {
+            [(Side::Debit, VId(6000)), (Side::Credit, VId(1000))]
+                .into_iter()
+                .map(|(side, account)| {
+                    let mut leg = LegPayload::simple(side, account, Amount::new(unit, 1));
+                    leg.base_amount = Some(Amount::new(UnitId(1), base));
+                    leg
+                })
+                .collect()
+        };
+        let original = sample_payload(EntryClass::ORIGINAL, legs(UnitId(2), i128::MAX), Vec::new())
+            .seal(Vec::new(), None)
+            .unwrap();
+        let revision = sample_payload(
+            EntryClass::REVISION,
+            legs(UnitId(3), 1),
+            vec![Supersession {
+                target: original.entry_ref(VId(1)),
+                kind: SupersessionKind::Revises,
+                reason_code: 2,
+            }],
+        )
+        .seal(Vec::new(), None)
+        .unwrap();
+        let entries = vec![
+            (VId(1), original, CommitSeq(1)),
+            (VId(2), revision, CommitSeq(2)),
+        ];
+        assert!(
+            LineageIndex::new(&entries, Some(CommitSeq(1)))
+                .explain(VId(1))
+                .unwrap()
+                .is_some()
+        );
+        assert!(matches!(
+            LineageIndex::new(&entries, None).explain(VId(1)),
+            Err(PalimpsestError::Overflow)
+        ));
+    }
+
+    #[test]
+    fn lineage_index_keeps_pending_reservations_out_of_posted_net_positions() {
+        let legs = |amount| {
+            vec![
+                LegPayload::simple(Side::Debit, VId(6000), Amount::new(UnitId(1), amount)),
+                LegPayload::simple(Side::Credit, VId(1000), Amount::new(UnitId(1), amount)),
+            ]
+        };
+        let mut pending_payload = sample_payload(EntryClass::PENDING, legs(100), Vec::new());
+        pending_payload.pending = Some(Pending {
+            timeout_ns: None,
+            resolution_of: None,
+            disposition: None,
+        });
+        let pending = pending_payload.seal(Vec::new(), None).unwrap();
+        let target = pending.entry_ref(VId(1));
+        let mut resolution_payload = sample_payload(
+            EntryClass::RESOLUTION,
+            legs(60),
+            vec![Supersession {
+                target,
+                kind: SupersessionKind::Resolves,
+                reason_code: 2,
+            }],
+        );
+        resolution_payload.pending = Some(Pending {
+            timeout_ns: None,
+            resolution_of: Some(target),
+            disposition: Some(Disposition::Posts {
+                source_ordinals: vec![0, 1],
+            }),
+        });
+        let resolution = resolution_payload.seal(Vec::new(), None).unwrap();
+        let entries = vec![
+            (VId(1), pending, CommitSeq(1)),
+            (VId(2), resolution, CommitSeq(2)),
+        ];
+        let reserved = LineageIndex::new(&entries, Some(CommitSeq(1)))
+            .explain(VId(1))
+            .unwrap()
+            .unwrap();
+        assert!(reserved.net_positions.is_empty());
+        assert!(!reserved.fully_reversed);
+        let posted = LineageIndex::new(&entries, None)
+            .explain(VId(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(posted.entries.len(), 2);
+        assert_eq!(posted.root_vid, VId(1));
+        assert_eq!(posted.net_positions.len(), 2);
+        assert_eq!(posted.net_positions[0].credits, 60);
+        assert_eq!(posted.net_positions[0].net_debit, -60);
+        assert_eq!(posted.net_positions[1].debits, 60);
+        assert_eq!(posted.net_positions[1].net_debit, 60);
+        assert!(!posted.fully_reversed);
+    }
+
+    #[test]
+    fn indexed_lineage_checks_shared_ancestors_and_refuses_a_component_cycle() {
+        let entry = |amount, supersession: Vec<Supersession>| {
+            sample_payload(
+                if supersession.is_empty() {
+                    EntryClass::ORIGINAL
+                } else {
+                    EntryClass::REVISION
+                },
+                vec![
+                    LegPayload::simple(Side::Debit, VId(6000), Amount::new(UnitId(1), amount)),
+                    LegPayload::simple(Side::Credit, VId(1000), Amount::new(UnitId(1), amount)),
+                ],
+                supersession,
+            )
+            .seal(Vec::new(), None)
+            .unwrap()
+        };
+        let edge = |target| Supersession {
+            target,
+            kind: SupersessionKind::Revises,
+            reason_code: 2,
+        };
+        let root = entry(10, Vec::new());
+        let left = entry(1, vec![edge(root.entry_ref(VId(80)))]);
+        let right = entry(2, vec![edge(root.entry_ref(VId(80)))]);
+        let join = entry(
+            3,
+            vec![
+                edge(left.entry_ref(VId(10))),
+                edge(right.entry_ref(VId(20))),
+            ],
+        );
+        let join_ref = join.entry_ref(VId(5));
+        let mut entries = vec![
+            (VId(5), join, CommitSeq(4)),
+            (VId(20), right, CommitSeq(3)),
+            (VId(80), root, CommitSeq(1)),
+            (VId(10), left, CommitSeq(2)),
+            (VId(99), entry(7, Vec::new()), CommitSeq(5)),
+        ];
+        let report = LineageIndex::new(&entries, None)
+            .explain(VId(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.root_vid, VId(80));
+        assert_eq!(report.entries.len(), 4);
+        assert_eq!(
+            report.net_positions[1].net_debit, 16,
+            "count the shared ancestor once"
+        );
+
+        // Plant an invalid back edge after sealing to exercise the graph's
+        // corruption refusal independently of the payload admission checker.
+        entries[2].1.proposal.supersession.push(edge(join_ref));
+        let corrupted = LineageIndex::new(&entries, None);
+        assert!(matches!(
+            corrupted.explain(VId(5)),
+            Err(PalimpsestError::LineageCycle { .. })
+        ));
+        let unrelated = corrupted.explain(VId(99)).unwrap().unwrap();
+        assert_eq!(unrelated.entries.len(), 1);
+        assert_eq!(unrelated.net_positions[1].net_debit, 7);
+    }
+
+    #[test]
+    fn long_reversal_lineage_uses_a_work_stack_and_preserves_historical_parity() {
+        const REVERSALS: u32 = 16_384;
+        let original = sample_payload(
+            EntryClass::ORIGINAL,
+            vec![
+                LegPayload::simple(Side::Debit, VId(6000), Amount::new(UnitId(1), 100)),
+                LegPayload::simple(Side::Credit, VId(1000), Amount::new(UnitId(1), 100)),
+            ],
+            Vec::new(),
+        )
+        .seal(Vec::new(), None)
+        .unwrap();
+        let mut entries = vec![(VId(1), original, CommitSeq(1))];
+        for ordinal in 1..=REVERSALS {
+            let (previous_vid, previous, _) = entries.last().unwrap();
+            let mut legs = previous.proposal.legs.clone();
+            for leg in &mut legs {
+                leg.side = match leg.side {
+                    Side::Debit => Side::Credit,
+                    Side::Credit => Side::Debit,
+                };
+            }
+            let reversal = sample_payload(
+                EntryClass::REVERSAL,
+                legs,
+                vec![Supersession {
+                    target: previous.entry_ref(*previous_vid),
+                    kind: SupersessionKind::Reverses,
+                    reason_code: 2,
+                }],
+            )
+            .seal(Vec::new(), None)
+            .unwrap();
+            entries.push((
+                VId(u128::from(ordinal) + 1),
+                reversal,
+                CommitSeq(u64::from(ordinal) + 1),
+            ));
+        }
+        for (known_at, root_live, net) in [
+            (CommitSeq(u64::from(REVERSALS)), false, 0),
+            (CommitSeq(u64::from(REVERSALS) + 1), true, 100),
+        ] {
+            let report = LineageIndex::new(&entries, Some(known_at))
+                .explain(VId(u128::from(known_at.0)))
+                .unwrap()
+                .unwrap();
+            assert_eq!(report.root_vid, VId(1));
+            assert_eq!(report.known_at, Some(known_at));
+            assert_eq!(report.entries.len() as u64, known_at.0);
+            assert_eq!(report.entries[0].live, root_live);
+            assert_eq!(report.fully_reversed, !root_live);
+            assert_eq!(report.replaced_by, None);
+            for summary in &report.entries {
+                assert_eq!(
+                    summary.live,
+                    (known_at.0 - summary.recorded_at.0).is_multiple_of(2),
+                    "entry {:?} at {:?}",
+                    summary.vid,
+                    known_at
+                );
+            }
+            assert_eq!(report.net_positions.len(), 2);
+            assert_eq!(report.net_positions[0].net_debit, -net);
+            assert_eq!(report.net_positions[1].net_debit, net);
         }
     }
 
