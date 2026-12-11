@@ -1287,7 +1287,6 @@ fn income_pair_fixture() -> (
 ) {
     let (units, mut input, plan) = fixture();
     let usd = units.lookup("USD").unwrap().0;
-    let cad = units.lookup("CAD").unwrap().0;
     input.members[0].accounts.push(account(8, "ServiceFee", 4));
     input.members[0].mapping.entries.push(AccountMapping {
         source_account_id: 8,

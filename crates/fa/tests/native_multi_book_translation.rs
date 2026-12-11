@@ -669,6 +669,128 @@ fn native_predecessor_carries_reported_earnings_and_delta_cta_into_next_period()
     );
 }
 
+fn assert_translation_movement(
+    report: &NativeMultiBookConsolidation,
+    previous: Option<&NativeMultiBookConsolidation>,
+    expected: &[(&str, i128, i128)],
+) {
+    let journal = report.reporting_journal(previous).unwrap().unwrap();
+    assert_eq!(
+        journal.previous_run_digest(),
+        previous.map(|run| run.run_digest)
+    );
+    assert_eq!(journal.run_digest(), report.run_digest);
+    let [entry] = journal.entries() else {
+        panic!("expected one translated member");
+    };
+    let entity = report.translations[0].result.entity_id;
+    assert_eq!(entry.code, format!("TRANSLATE-{}", entity.to_hex()));
+    assert_eq!(entry.unit_id, report.base_unit.0);
+    assert!(entry.is_balanced());
+    assert_eq!(entry.legs.len(), expected.len());
+    assert!(
+        entry
+            .legs
+            .windows(2)
+            .all(|w| w[0].account_id < w[1].account_id)
+    );
+    for &(code, debit, credit) in expected {
+        let account = account_vid(report.group.run.consolidation_book_id, code).0;
+        let leg = entry
+            .legs
+            .iter()
+            .find(|leg| leg.account_id == account)
+            .unwrap();
+        assert_eq!(leg.entity_id, entity);
+        assert_eq!((leg.debits, leg.credits), (debit, credit), "{code}");
+    }
+}
+
+#[test]
+fn native_reporting_journal_carries_cta_and_prior_income_without_double_counting() {
+    let mut fixture = Fixture::new();
+    let first = fixture.january();
+    assert_translation_movement(
+        &first,
+        None,
+        &[
+            ("Cash", 900_000, 0),
+            ("Costs", 72_000, 0),
+            ("Capital", 0, 700_000),
+            ("Sales", 0, 216_000),
+            ("CTA", 0, 56_000),
+        ],
+    );
+    let (eliminations, first_journal) = first.movement_journals(None).unwrap().unwrap();
+    assert_eq!(
+        eliminations,
+        first.elimination_journal(None).unwrap().unwrap()
+    );
+    assert_eq!(
+        first_journal,
+        fixture.january().reporting_journal(None).unwrap().unwrap()
+    );
+    let selection = fixture.february(first.translation_carry(fixture.foreign_id()));
+    let second = fixture.run(FEBRUARY, &selection);
+    let heads = fixture.heads();
+
+    // The prior net earnings balance of 144,000 moves to retained earnings.
+    // Only this month's net change in each nominal account is needed.
+    assert_translation_movement(
+        &second,
+        Some(&first),
+        &[
+            ("Cash", 108_000, 0),
+            ("Sales", 138_000, 0),
+            ("Costs", 0, 40_800),
+            ("Retained", 0, 144_000),
+            ("CTA", 0, 61_200),
+        ],
+    );
+    assert!(second.reporting_journal(None).unwrap().is_err());
+    let unchanged = second.reporting_journal(Some(&second)).unwrap().unwrap();
+    assert!(unchanged.entries().is_empty());
+    assert_ne!(first_journal.digest(), unchanged.digest());
+    assert_eq!(heads, fixture.heads());
+}
+
+#[test]
+fn reporting_revision_differences_the_two_endings_and_authenticates_both_rate_sources() {
+    let mut fixture = Fixture::new();
+    let other_rate = fixture
+        .subsidiary
+        .rate(4, 5, day(1, 31), FxRatePurpose::PeriodClose);
+    let first = fixture.january();
+    let revised = fixture.run(
+        JANUARY,
+        &NativeCurrentRateSelection {
+            closing_rate: other_rate,
+            ..fixture.january.clone()
+        },
+    );
+    // Only the closing rate changed. Historical capital and average-rate
+    // income are identical, so the 0.05 movement affects only cash and CTA.
+    assert_translation_movement(
+        &revised,
+        Some(&first),
+        &[("Cash", 60_000, 0), ("CTA", 0, 60_000)],
+    );
+    let mut edited = revised.clone();
+    edited.translations[0]
+        .result
+        .statement
+        .cta_schedule
+        .ending_cumulative_cta_credit = 1;
+    assert!(edited.reporting_journal(Some(&first)).unwrap().is_err());
+    let mut forged = first.clone();
+    forged.translations[0].closing_rate = other_rate;
+    assert!(revised.reporting_journal(Some(&forged)).unwrap().is_err());
+
+    let selection = fixture.february(first.translation_carry(fixture.foreign_id()));
+    let second = fixture.run(FEBRUARY, &selection);
+    assert!(second.reporting_journal(Some(&revised)).unwrap().is_err());
+}
+
 #[test]
 fn native_carry_requires_the_original_group_entity_and_nondecreasing_group_prefix() {
     let mut fixture = Fixture::new();

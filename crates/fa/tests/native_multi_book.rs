@@ -1646,3 +1646,144 @@ fn ownership_choice_binds_the_input_even_when_carrying_amounts_are_equal() {
     assert_ne!(left.run_digest, right.run_digest);
     assert_eq!(fixture.group.book.head().unwrap(), at);
 }
+
+#[test]
+fn statement_approval_binds_the_verified_workpaper_both_journals_and_review_commitment() {
+    use fa::consolidation::native_multi_book::GroupCertificate;
+    use fa_model::Oid;
+    let mut fixture = Fixture::new();
+    let members = fixture.members();
+    let run = fixture.run(&members, None);
+    let journal = run.elimination_journal(None).unwrap().unwrap();
+    let reporting = run.reporting_journal(None).unwrap().unwrap();
+    assert!(reporting.entries().is_empty());
+    let changed_opening = run.reporting_journal(Some(&run)).unwrap().unwrap();
+    let group = &mut fixture.group.book;
+    let uploader = capability(&["read", "post"]);
+    let producer = capability(&["read", "produce"]);
+    let reviewer = Capability::embedded(VId(PRINCIPAL.0 + 1), &["approve"]).unwrap();
+    let controller = Capability::embedded(VId(PRINCIPAL.0 + 2), &["approve"]).unwrap();
+    let document = group
+        .retain_elimination_journal(&uploader, &journal)
+        .unwrap()
+        .unwrap()
+        .oid;
+    let digest = Oid([22; 32]);
+    assert!(
+        group
+            .certify_member_books(&producer, &journal, &reporting, document, digest, None)
+            .unwrap()
+            .is_err()
+    );
+    let review = group
+        .record_review(&reviewer, &document, vec![])
+        .unwrap()
+        .unwrap();
+    for denied in [
+        capability(&["read"]),
+        capability(&["produce"]),
+        producer.clone().for_periods(&[PERIOD]).unwrap(),
+    ] {
+        assert!(
+            group
+                .certify_member_books(&denied, &journal, &reporting, document, digest, None)
+                .unwrap()
+                .is_err()
+        );
+    }
+    assert!(
+        group
+            .certify_member_books(
+                &producer,
+                &journal,
+                &changed_opening,
+                document,
+                digest,
+                None
+            )
+            .unwrap()
+            .is_err()
+    );
+    let plan = group
+        .certify_member_books(&producer, &journal, &reporting, document, digest, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.review.reviewed_at, review.recorded_at);
+    assert!(plan.certificate.is_none());
+    assert_eq!(group.head().unwrap(), review.recorded_at);
+    let own = group
+        .approve(capability(&["approve"]), plan.proposal_digest.0)
+        .unwrap()
+        .unwrap()
+        .approval();
+    assert!(
+        group
+            .certify_member_books(
+                &producer,
+                &journal,
+                &reporting,
+                document,
+                digest,
+                Some(own.approval_vid)
+            )
+            .unwrap()
+            .is_err()
+    );
+    let authorized = group
+        .approve(controller.clone(), plan.proposal_digest.0)
+        .unwrap()
+        .unwrap();
+    let approval = authorized.approval().approval_vid;
+    let certificate = group
+        .certify_member_books(
+            &producer,
+            &journal,
+            &reporting,
+            document,
+            digest,
+            Some(approval),
+        )
+        .unwrap()
+        .unwrap()
+        .certificate
+        .unwrap();
+    assert_eq!(certificate.approver, controller.holder());
+    assert_eq!(certificate.approved_at, authorized.recorded_at());
+    assert_eq!(
+        GroupCertificate::approval_selector(certificate.canonical_bytes()),
+        Some(approval)
+    );
+    assert_eq!(
+        GroupCertificate::approval_selector(journal.canonical_bytes()),
+        None
+    );
+    assert!(
+        group
+            .certify_member_books(
+                &producer,
+                &journal,
+                &reporting,
+                document,
+                Oid([23; 32]),
+                Some(approval)
+            )
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(group.head().unwrap(), authorized.recorded_at());
+    // Unrelated activity after approval cannot restamp the original selection.
+    let later = group.approve(controller, [99; 32]).unwrap().unwrap();
+    let replayed = group
+        .certify_member_books(
+            &producer,
+            &journal,
+            &reporting,
+            document,
+            digest,
+            Some(approval),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(replayed.certificate, Some(certificate));
+    assert_eq!(group.head().unwrap(), later.recorded_at());
+}

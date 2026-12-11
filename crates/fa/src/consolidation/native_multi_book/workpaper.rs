@@ -2,6 +2,9 @@
 //! Accounting stays pinned to the selected group prefix. The upload and the
 //! independent review necessarily occur later, so verify them at current head.
 
+mod certification;
+pub use certification::{GroupCertificate, GroupCertification};
+
 use asupersync::fs::Vfs;
 use fa_journal::attestation::{Subject, review_vid};
 use fa_journal::custody::{custody_chain_at, custody_vid};
@@ -10,6 +13,7 @@ use fa_journal::{
     AttestationClaim, CustodyBody, DocumentAdded, DocumentRead, KernelError, Refusal, UploadRequest,
 };
 use fa_model::{IntakeSource, Oid};
+use fa_policy::sod::Party;
 use fa_policy::{Capability, Op, Profile};
 use fa_registry::evidence_policy::EvidencePolicy;
 use fgdb::Database;
@@ -27,6 +31,13 @@ const MIME: &str = "application/vnd.frankenaccounting.consolidation-eliminations
 pub struct EliminationReview {
     pub reviewer: VId,
     pub reviewed_at: CommitSeq,
+}
+
+struct ReviewedJournal {
+    preparer: Party,
+    uploaded_at: CommitSeq,
+    review: EliminationReview,
+    attestation: Vec<u8>,
 }
 
 fn invalid(detail: &str) -> Refusal {
@@ -50,7 +61,7 @@ fn receipt<V: Vfs + Clone>(
     db: &Database<V>,
     journal: &NativeEliminationJournal,
     oid: Oid,
-) -> Outcome<(VId, CommitSeq)> {
+) -> Outcome<(Party, CommitSeq)> {
     let Some(row) = db
         .vertex(custody_vid(journal.book_id(), &oid, 0))
         .map_err(KernelError::from)?
@@ -113,7 +124,24 @@ fn receipt<V: Vfs + Clone>(
             "the elimination Workpaper differs from its upload receipt",
         )));
     }
-    Ok(Ok((uploader, at)))
+    let policy = EvidencePolicy::embedded()?;
+    let profile = if document.grade == fa_journal::upload::upload_grade(&policy, Profile::Human)? {
+        Profile::Human
+    } else if document.grade == fa_journal::upload::upload_grade(&policy, Profile::Agent)? {
+        // Agent and System share the stricter non-human intake grade.
+        Profile::Agent
+    } else {
+        return Ok(Err(invalid(
+            "the Workpaper does not have a native upload grade",
+        )));
+    };
+    Ok(Ok((
+        Party {
+            principal: uploader,
+            profile,
+        },
+        at,
+    )))
 }
 
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
@@ -188,7 +216,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         capability: &Capability,
         journal: &NativeEliminationJournal,
         document: Oid,
-    ) -> Outcome<(VId, CommitSeq)> {
+    ) -> Outcome<(Party, CommitSeq)> {
         let kind = workpaper_kind()?;
         let expected = doc_commit(kind, journal.canonical_bytes());
         if document_oid(journal.book_id(), &expected) != document {
@@ -231,13 +259,26 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         journal: &NativeEliminationJournal,
         document: Oid,
     ) -> Outcome<EliminationReview> {
+        Ok(self
+            .reviewed_eliminations(cx, capability, journal, document)
+            .await?
+            .map(|evidence| evidence.review))
+    }
+
+    async fn reviewed_eliminations(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        journal: &NativeEliminationJournal,
+        document: Oid,
+    ) -> Outcome<ReviewedJournal> {
         if let Err(refusal) = self
             .prepare_elimination_evidence(cx, capability, journal)
             .await?
         {
             return Ok(Err(refusal));
         }
-        let (uploader, uploaded_at) = match self
+        let (preparer, uploaded_at) = match self
             .elimination_receipt(cx, capability, journal, document)
             .await?
         {
@@ -254,22 +295,24 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             let Some(row) = db.vertex(vid).map_err(KernelError::from)? else {
                 return Ok(Err(invalid("the elimination Workpaper review is missing")));
             };
-            let review = stored.attestation;
+            let review = &stored.attestation;
             if !original(db, &row)?
                 || reviewed_at <= uploaded_at
                 || review.book_id != book.book_id
                 || review.subject != Subject::Document(document)
                 || !matches!(review.claim, AttestationClaim::Reviewed { .. })
                 || stored.binding.profile != Profile::Human
-                || review.principal == uploader
+                || review.principal == preparer.principal
             {
                 return Ok(Err(invalid(
                     "the elimination Workpaper requires an independent Human review of the original upload",
                 )));
             }
-            Ok(Ok(EliminationReview {
-                reviewer: review.principal,
-                reviewed_at,
+            Ok(Ok(ReviewedJournal {
+                preparer,
+                uploaded_at,
+                review: EliminationReview { reviewer: review.principal, reviewed_at },
+                attestation: stored.canonical_bytes()?,
             }))
         })
     }

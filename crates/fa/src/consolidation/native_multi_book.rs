@@ -21,6 +21,7 @@
 mod adjustments;
 mod intercompany;
 mod journal;
+mod reporting;
 mod translation;
 mod workpaper;
 
@@ -30,10 +31,11 @@ pub use intercompany::{
     NativeIntercompanyContribution, NativeIntercompanyPair, NativeIntercompanySelection,
 };
 pub use journal::NativeEliminationJournal;
+pub use reporting::NativeReportingJournal;
 pub use translation::{
     NativeCurrentRateSelection, NativeMemberTranslation, NativeTranslationCarry,
 };
-pub use workpaper::EliminationReview;
+pub use workpaper::{EliminationReview, GroupCertificate, GroupCertification};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -55,9 +57,7 @@ use fgdb_types::{CommitSeq, VId};
 use super::multi_book::{
     AccountMapping, BookMemberInput, BookSnapshot, ChartMapping, MemberBinding,
     MultiBookConsolidationInput, consolidate_multi_book_with_closing,
-    consolidate_multi_book_with_closing_and_adjustments,
-    consolidate_multi_book_with_translation_and_closing,
-    consolidate_multi_book_with_translation_closing_and_adjustments,
+    consolidate_multi_book_with_closing_and_adjustments, consolidate_translated_group,
 };
 use super::{BookKind, CONSOLIDATION_ROUNDING, Consolidation, GroupMember};
 use crate::{AsyncBook, BookError, Outcome};
@@ -182,6 +182,7 @@ pub struct NativeMultiBookConsolidation {
     // Public presentation fields are mutable. Never accept them as the basis
     // for a retained journal unless the native computation still matches.
     elimination_basis: Oid,
+    reporting_stock: reporting::Stock,
     translation_carries: BTreeMap<Id128, NativeTranslationCarry>,
 }
 
@@ -791,7 +792,7 @@ fn group_at<V: Vfs + Clone>(
             ),
             None => consolidate_multi_book_with_closing(&input, &intercompany.closings),
         }
-        .map(|run| (run, None))
+        .map(|run| (run, None, Vec::new()))
     } else {
         let current = asupersync::Cx::current().ok_or_else(|| {
             KernelError::Corrupt("native translation arithmetic requires the caller context".into())
@@ -802,26 +803,17 @@ fn group_at<V: Vfs + Clone>(
             fa_money::rate::BudgetLimits::uniform(10_000_000, 0),
             4096,
         );
-        match &adjustments {
-            Some(adjustments) => consolidate_multi_book_with_translation_closing_and_adjustments(
-                &mut budget,
-                &input,
-                &translation_plans,
-                &book.units,
-                &intercompany.closings,
-                adjustments,
-            ),
-            None => consolidate_multi_book_with_translation_and_closing(
-                &mut budget,
-                &input,
-                &translation_plans,
-                &book.units,
-                &intercompany.closings,
-            ),
-        }
-        .map(|translated| (translated.group.clone(), Some(translated)))
+        consolidate_translated_group(
+            &mut budget,
+            &input,
+            &translation_plans,
+            &book.units,
+            adjustments.as_ref(),
+            &intercompany.closings,
+        )
+        .map(|(translated, prepared)| (translated.group.clone(), Some(translated), prepared))
     };
-    let (run, translated) = match evaluated {
+    let (run, translated, prepared) = match evaluated {
         Ok(run) => run,
         Err(error) => {
             return Ok(Err(super::concordat_refusal(
@@ -897,6 +889,7 @@ fn group_at<V: Vfs + Clone>(
         at,
         run_digest,
     )?;
+    let reporting_stock = reporting::Stock::capture(&translations, prepared)?;
     Ok(Ok(NativeMultiBookConsolidation {
         base_unit: spec.base_unit,
         group,
@@ -908,6 +901,7 @@ fn group_at<V: Vfs + Clone>(
         ownership: ownership_bindings,
         group_adjustments: adjustments.map(|adjustments| adjustments.snapshot),
         elimination_basis,
+        reporting_stock,
         translation_carries,
     }))
 }

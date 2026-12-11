@@ -279,7 +279,7 @@ pub fn consolidate_multi_book_with_translation(
     plans: &[CurrentRateMemberTranslation],
     units: &UnitRegistry,
 ) -> Result<TranslatedMultiBookRun, ConcordatError> {
-    consolidate_translated_group(budget, input, plans, units, None, &[])
+    consolidate_translated_group(budget, input, plans, units, None, &[]).map(|(run, _)| run)
 }
 
 /// Translate the original member folds, then include independently admitted
@@ -293,6 +293,7 @@ pub fn consolidate_multi_book_with_translation_and_adjustments(
     adjustments: &GroupAdjustments,
 ) -> Result<TranslatedMultiBookRun, ConcordatError> {
     consolidate_translated_group(budget, input, plans, units, Some(adjustments), &[])
+        .map(|(run, _)| run)
 }
 
 /// Translate members while retaining authenticated Closing allocations on
@@ -304,7 +305,7 @@ pub fn consolidate_multi_book_with_translation_and_closing(
     units: &UnitRegistry,
     closings: &[MemberIncomeClosing],
 ) -> Result<TranslatedMultiBookRun, ConcordatError> {
-    consolidate_translated_group(budget, input, plans, units, None, closings)
+    consolidate_translated_group(budget, input, plans, units, None, closings).map(|(run, _)| run)
 }
 
 pub fn consolidate_multi_book_with_translation_closing_and_adjustments(
@@ -316,6 +317,7 @@ pub fn consolidate_multi_book_with_translation_closing_and_adjustments(
     adjustments: &GroupAdjustments,
 ) -> Result<TranslatedMultiBookRun, ConcordatError> {
     consolidate_translated_group(budget, input, plans, units, Some(adjustments), closings)
+        .map(|(run, _)| run)
 }
 
 struct IntercompanyPlacement<'a> {
@@ -324,14 +326,17 @@ struct IntercompanyPlacement<'a> {
     stock_attributions: Vec<IntercompanyStockAttribution>,
 }
 
-fn consolidate_translated_group(
+/// Return the actual post-translation, pre-adjustment source population as
+/// well as the report. Native journals use this stock directly, including
+/// its synthetic CTA leaf and the exact retained/nominal Closing placement.
+pub(super) fn consolidate_translated_group(
     budget: &mut ArithmeticBudget<'_, impl Sized>,
     input: &MultiBookConsolidationInput,
     plans: &[CurrentRateMemberTranslation],
     units: &UnitRegistry,
     adjustments: Option<&GroupAdjustments>,
     closings: &[MemberIncomeClosing],
-) -> Result<TranslatedMultiBookRun, ConcordatError> {
+) -> Result<(TranslatedMultiBookRun, Vec<BookMemberInput>), ConcordatError> {
     input.validate_sources()?;
     let mut placement = IntercompanyPlacement {
         closing: closing::prepare(input, closings)?,
@@ -490,12 +495,15 @@ fn consolidate_translated_group(
             &placement.stock_attributions,
         )?,
     };
-    Ok(TranslatedMultiBookRun {
-        source_input_digest,
-        translation_plan_digest,
-        translations,
-        group,
-    })
+    Ok((
+        TranslatedMultiBookRun {
+            source_input_digest,
+            translation_plan_digest,
+            translations,
+            group,
+        },
+        prepared.members,
+    ))
 }
 
 fn translate_member(
@@ -1247,7 +1255,7 @@ fn plan_digest(
     Ok(Oid(domain_digest(TRANSLATION_PLAN_FORMAT, &[&bytes])))
 }
 
-fn write_intercompany_carry(writer: &mut Writer, rows: &[IntercompanyTranslationCarry]) {
+pub(super) fn write_intercompany_carry(writer: &mut Writer, rows: &[IntercompanyTranslationCarry]) {
     let mut ordered: Vec<_> = rows.iter().collect();
     ordered.sort_by(|left, right| left.pair_key.cmp(&right.pair_key));
     writer.list(&ordered, |writer, row| {
@@ -1260,67 +1268,73 @@ fn write_intercompany_carry(writer: &mut Writer, rows: &[IntercompanyTranslation
     });
 }
 
+impl MemberTranslationResult {
+    // Shared encoding for the v1 translated run and the private native
+    // reporting basis. Carries are a separate suffix in the v1 run.
+    pub(super) fn write_statement(&self, w: &mut Writer) {
+        w.fixed(&self.entity_id.0)
+            .i128(self.ending_retained_earnings_functional_credit);
+        let statement = &self.statement;
+        w.str(&statement.period)
+            .i32(statement.period_end.0)
+            .u32(statement.functional_unit.0)
+            .u32(statement.reporting_unit.0)
+            .fixed(&statement.certificate_digest)
+            .list(&statement.lines, |w, line| {
+                let (tag, date) = match line.kind {
+                    TranslationItemKind::Asset => (1, None),
+                    TranslationItemKind::Liability => (2, None),
+                    TranslationItemKind::ContributedEquity { originating_date } => {
+                        (3, Some(originating_date))
+                    }
+                    TranslationItemKind::Revenue => (4, None),
+                    TranslationItemKind::Expense => (5, None),
+                    TranslationItemKind::Dividend { declaration_date } => {
+                        (6, Some(declaration_date))
+                    }
+                };
+                w.u128(line.account.0)
+                    .u8(tag)
+                    .opt(date.as_ref(), |w, date| {
+                        w.i32(date.0);
+                    })
+                    .u8(if line.side == Side::Debit { 0 } else { 1 })
+                    .u32(line.functional_amount.unit.0)
+                    .i128(line.functional_amount.mantissa)
+                    .u32(line.reporting_amount.unit.0)
+                    .i128(line.reporting_amount.mantissa)
+                    .fixed(&line.rate_doc_commit)
+                    .u8(line.rate_purpose.tag());
+            });
+        for amount in [
+            statement.total_assets_reporting,
+            statement.total_liabilities_reporting,
+            statement.total_contributed_equity_reporting,
+            statement.total_revenue_reporting,
+            statement.total_expense_reporting,
+            statement.translated_net_income_reporting,
+            statement.total_dividends_reporting,
+            statement.prior_retained_earnings_reporting,
+            statement.ending_retained_earnings_reporting,
+            statement.cta_schedule.prior_cumulative_cta_credit,
+            statement.cta_schedule.opening_net_assets_retranslation,
+            statement.cta_schedule.period_net_income_spread,
+            statement.cta_schedule.equity_and_dividend_spread,
+            statement.cta_schedule.delta_cta_credit,
+            statement.cta_schedule.ending_cumulative_cta_credit,
+        ] {
+            w.i128(amount);
+        }
+    }
+}
+
 impl TranslatedMultiBookRun {
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, EncodeError> {
         let mut w = Writer::new();
         w.fixed(TRANSLATED_MULTI_BOOK_FORMAT)
             .fixed(&self.source_input_digest.0)
             .fixed(&self.translation_plan_digest.0)
-            .list(&self.translations, |w, result| {
-                w.fixed(&result.entity_id.0)
-                    .i128(result.ending_retained_earnings_functional_credit);
-                let statement = &result.statement;
-                w.str(&statement.period)
-                    .i32(statement.period_end.0)
-                    .u32(statement.functional_unit.0)
-                    .u32(statement.reporting_unit.0)
-                    .fixed(&statement.certificate_digest)
-                    .list(&statement.lines, |w, line| {
-                        let (tag, date) = match line.kind {
-                            TranslationItemKind::Asset => (1, None),
-                            TranslationItemKind::Liability => (2, None),
-                            TranslationItemKind::ContributedEquity { originating_date } => {
-                                (3, Some(originating_date))
-                            }
-                            TranslationItemKind::Revenue => (4, None),
-                            TranslationItemKind::Expense => (5, None),
-                            TranslationItemKind::Dividend { declaration_date } => {
-                                (6, Some(declaration_date))
-                            }
-                        };
-                        w.u128(line.account.0)
-                            .u8(tag)
-                            .opt(date.as_ref(), |w, date| {
-                                w.i32(date.0);
-                            })
-                            .u8(if line.side == Side::Debit { 0 } else { 1 })
-                            .u32(line.functional_amount.unit.0)
-                            .i128(line.functional_amount.mantissa)
-                            .u32(line.reporting_amount.unit.0)
-                            .i128(line.reporting_amount.mantissa)
-                            .fixed(&line.rate_doc_commit)
-                            .u8(line.rate_purpose.tag());
-                    });
-                for amount in [
-                    statement.total_assets_reporting,
-                    statement.total_liabilities_reporting,
-                    statement.total_contributed_equity_reporting,
-                    statement.total_revenue_reporting,
-                    statement.total_expense_reporting,
-                    statement.translated_net_income_reporting,
-                    statement.total_dividends_reporting,
-                    statement.prior_retained_earnings_reporting,
-                    statement.ending_retained_earnings_reporting,
-                    statement.cta_schedule.prior_cumulative_cta_credit,
-                    statement.cta_schedule.opening_net_assets_retranslation,
-                    statement.cta_schedule.period_net_income_spread,
-                    statement.cta_schedule.equity_and_dividend_spread,
-                    statement.cta_schedule.delta_cta_credit,
-                    statement.cta_schedule.ending_cumulative_cta_credit,
-                ] {
-                    w.i128(amount);
-                }
-            });
+            .list(&self.translations, |w, result| result.write_statement(w));
         w.bytes(&self.group.canonical_bytes()?);
         let carries: Vec<_> = self
             .translations

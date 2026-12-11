@@ -1808,6 +1808,23 @@ impl Book {
         )))
     }
 
+    /// Plan or certify a replayed group statement set under an independent
+    /// Human approval. Both native journals must have the same predecessor.
+    pub fn certify_member_books(
+        &mut self,
+        capability: &fa_policy::Capability,
+        journal: &crate::consolidation::native_multi_book::NativeEliminationJournal,
+        reporting: &crate::consolidation::native_multi_book::NativeReportingJournal,
+        document: fa_model::Oid,
+        review_digest: fa_model::Oid,
+        approval: Option<VId>,
+    ) -> Outcome<crate::consolidation::native_multi_book::GroupCertification> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.certify_member_books(
+            &purposes, capability, journal, reporting, document, review_digest, approval,
+        )))
+    }
+
     /// Consolidate in the historical book's shared functional currency,
     /// using independently verified retained valuations. Whole-book Read
     /// authority is required before loading complete source history.
