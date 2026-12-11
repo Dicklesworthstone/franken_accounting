@@ -34,6 +34,15 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
     {
         return multi_book::command(ctx, args);
     }
+    if args.flag("--approval").is_some()
+        || args.flag("--certificate").is_some()
+        || args.switch("--dry-run")
+    {
+        return Err(usage(
+            "group certificate options require a native member review",
+            "fa consolidate --period <code> --input locations.json --review group.review --digest <digest> --certify --dry-run",
+        ));
+    }
     if args.flag("--eliminations").is_some() {
         return Err(usage(
             "--eliminations requires native member books",
@@ -228,6 +237,11 @@ fn render_consolidation_basis(
 struct ConsolidationView {
     fields: Vec<(&'static str, Json)>,
     human: Vec<String>,
+    // Emit supplemental data after the v1 review is captured so its existing
+    // canonical bytes survive. A group certificate binds the review and both
+    // regenerated journal digests independently.
+    reporting_journal: Json,
+    group_certificate: Json,
 }
 
 impl ConsolidationView {
@@ -250,6 +264,8 @@ impl ConsolidationView {
                 .push(format!("  consolidation review {action} (digest {digest})"));
         }
         self.fields.extend([
+            ("reporting_journal", self.reporting_journal),
+            ("group_certificate", self.group_certificate),
             (
                 "review_digest",
                 review.map_or(Json::Null, |(digest, _)| s(digest)),
@@ -388,8 +404,25 @@ fn consolidation_view(
         "income statement eliminations (from each member's activity in the period):",
         &group.run.income_eliminations,
     )?;
+    let mut reporting_journal = Json::Null;
     let elimination_journal = if let Some(view) = journal {
+        let translated = render(
+            "change in translated member balances including CTA:",
+            view.reporting.entries(),
+        )?;
+        let reporting_digest = hex(&view.reporting.digest().0);
+        reporting_journal = obj(vec![
+            ("digest", s(&reporting_digest)),
+            (
+                "previous_run_digest",
+                view.reporting
+                    .previous_run_digest()
+                    .map_or(Json::Null, |oid| s(hex(&oid.0))),
+            ),
+            ("entries", translated),
+        ]);
         let entries = render("change in cumulative eliminations:", view.journal.entries())?;
+        human.push(format!("  translation journal {reporting_digest}"));
         let digest = hex(&view.journal.digest().0);
         let previous = view.journal.previous_run_digest().map(|oid| hex(&oid.0));
         human.push(format!(
@@ -685,7 +718,12 @@ fn consolidation_view(
         ("ownership_bindings", ownership_bindings),
         ("elimination_journal", elimination_journal),
     ]);
-    Ok(ConsolidationView { fields, human })
+    Ok(ConsolidationView {
+        fields,
+        human,
+        reporting_journal,
+        group_certificate: Json::Null,
+    })
 }
 
 fn native_intercompany_presentation(

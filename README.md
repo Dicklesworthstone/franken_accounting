@@ -3404,8 +3404,9 @@ evidence and independent Human approval. The `group_adjustments` field binds
 the reporting-book prefix and source digest. Pending activity, unsupported
 classes and adjustments to reserved elimination or CTA accounts refuse.
 
-The default host CLI review leaves the books unchanged. Cross-book runs
-currently refuse `--certify` and adjustment-layer members.
+The default host CLI review leaves the books unchanged. Cross-book
+certification requires a replayed review with an attested Workpaper.
+Adjustment-layer members remain unsupported.
 Member paths cannot be opened through daemon or launch-bound requests.
 
 #### Reopen a multi-book consolidation
@@ -3473,19 +3474,70 @@ sequence and each member sequence. The following example uses group sequence
 ```bash
 fa consolidate --period FY2026-P03 --as-known-at 120 --input members.json \
   --eliminations retain --book ./books/group --json
-fa document attest review <oid> --as reviewer --book ./books/group --json
+fa attest review "$DOCUMENT" --as reviewer --book ./books/group --json
 fa consolidate --period FY2026-P03 --as-known-at 120 --input members.json \
-  --eliminations D:<oid> --book ./books/group --json
+  --eliminations "D:$DOCUMENT" --book ./books/group --json
 ```
 
-Use the `elimination_journal.document` OID from the first response.
+Set `DOCUMENT` to the `elimination_journal.document` OID from the first response.
 Retention requires read and post and adds a Workpaper to the group book.
 Retrying identical inputs returns the original receipt. A different Human
 with approve authority reviews that document. Verification regenerates the
 exact journal at the original accounting prefixes and checks its receipt and
 review at the current group head. A new mapping version invalidates the match
-even if balances stay equal. The Workpaper records evidence only. Monetary
-Elimination and CTA posting and portable certification remain separate work.
+even if balances stay equal.
+
+The same command returns a separate `reporting_journal`. Each foreign
+member has one balanced movement for the change in its translated balances.
+For example, if its cumulative translation adjustment (CTA) rises from
+USD 560 to USD 1,172, the CTA credit in the new journal is USD 612. If a
+correction changes that ending balance to USD 1,232, the revision credits
+only USD 60. Each movement includes the corresponding changes to the mapped
+accounts. Top-side adjustments and ownership eliminations remain separate.
+
+### Approve and verify a cross-book statement set
+
+Export the original selection with the reviewed Workpaper. Keep the review
+digest separately and create the book location map described above. The
+following commands use `DOCUMENT` and the same group sequence as the
+retention example.
+
+```bash
+fa consolidate --period FY2026-P03 --as-known-at 120 --input members.json \
+  --eliminations "D:$DOCUMENT" --review-out group.review --book ./books/group --json
+
+fa consolidate --period FY2026-P03 --input locations.json --book ./books/group \
+  --review group.review --digest "$REVIEW_DIGEST" --certify --dry-run --json
+```
+
+Set `REVIEW_DIGEST` from the export and `PROPOSAL_DIGEST` from
+`group_certificate.proposal_digest` in the dry run. After checking the
+statements and movements, a Human with approve authority other than the
+Workpaper uploader approves this proposal in the group book. Use the
+returned `approval_vid` as `APPROVAL`.
+
+```bash
+fa approve --proposal "$PROPOSAL_DIGEST" --as controller --book ./books/group --json
+
+fa consolidate --period FY2026-P03 --input locations.json --book ./books/group \
+  --review group.review --digest "$REVIEW_DIGEST" --certify \
+  --approval "$APPROVAL" --certificate-out group.cert --json
+
+fa consolidate --period FY2026-P03 --input locations.json --book ./books/group \
+  --review group.review --digest "$REVIEW_DIGEST" --certificate group.cert --json
+```
+
+Planning, production and verification require whole-book read and produce
+authority on every book. The proposal binds the review, group statements,
+both journals, the original upload, the independent review and the security
+policy epoch. A policy change requires fresh approval. Verification rebuilds
+the certificate from those sources and compares all bytes before setting
+`group_certificate.verified` to true.
+
+Keep the review, its digest, the certificate and access to the original book
+histories. This detached certificate does not create a single-book report
+certificate, record statement issuance or post monetary Elimination or CTA
+entries.
 
 ### Statement issuance
 

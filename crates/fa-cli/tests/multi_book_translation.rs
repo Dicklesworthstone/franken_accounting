@@ -817,6 +817,21 @@ fn elimination_journal_follows_the_replayed_usd_cad_earnings_and_cta_opening() {
     };
     let report = preview("movement.json", &input);
     assert_april(&report);
+    let reporting = report.get("reporting_journal").unwrap();
+    assert_eq!(
+        reporting.get("previous_run_digest"),
+        march.get("run_digest")
+    );
+    let [translation] = rows(reporting, "entries") else {
+        panic!("one CAD member")
+    };
+    let cta: Vec<_> = rows(translation, "legs")
+        .iter()
+        .filter(|leg| text(leg, "code") == "3300")
+        .collect();
+    assert_eq!(cta.len(), 1);
+    assert_eq!(text(cta[0], "credits"), "612.00 USD");
+    assert_eq!(text(cta[0], "debits"), "0.00 USD");
     let journal = report.get("elimination_journal").unwrap();
     assert_eq!(journal.get("previous_run_digest"), march.get("run_digest"));
     let entries = rows(journal, "entries");
@@ -863,6 +878,12 @@ fn elimination_journal_follows_the_replayed_usd_cad_earnings_and_cta_opening() {
         report.get("run_digest")
     );
     assert!(rows(revision, "entries").is_empty());
+    let revised_stock = repeated.get("reporting_journal").unwrap();
+    assert!(rows(revised_stock, "entries").is_empty());
+    assert_eq!(
+        revised_stock.get("previous_run_digest"),
+        report.get("run_digest")
+    );
     assert_eq!(f.heads(), before);
 }
 

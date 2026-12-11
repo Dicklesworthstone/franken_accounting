@@ -1168,6 +1168,208 @@ fn elimination_workpaper_replays_review_and_records_only_the_revision() {
 }
 
 #[test]
+fn group_certificate_requires_the_reviewed_workpaper_and_a_distinct_approval() {
+    let f = Fixture::with_sibling();
+    let mut manifest = f.manifest();
+    let ownership = json::parse(
+        r#"[{"parent":"P","subsidiary":"S","investment_account":"1500"},{"parent":"P","subsidiary":"T","investment_account":"1600"}]"#,
+    ).unwrap();
+    set(&mut manifest, "ownership", ownership);
+    let input = f.file("members.json", &manifest.render());
+    let group_rows = || rows(&f.ok(&f.group, &["tb", "--period", "FY2026-P03"]), "rows").to_vec();
+    let before = group_rows();
+    let pin = f.group_at.to_string();
+    let (exit, output) =
+        f.review_command(&input, &["--as-known-at", &pin, "--eliminations", "retain"]);
+    assert_eq!(exit, 0, "{output}");
+    let retained = data(&output);
+    let document = text(retained.get("elimination_journal").unwrap(), "document");
+    f.ok(
+        &f.group,
+        &["attest", "review", document, "--as", "reviewer"],
+    );
+    let reviewed_at = f.head(&f.group);
+    let (exit, output) = f.review_command(
+        &input,
+        &[
+            "--as-known-at",
+            &pin,
+            "--eliminations",
+            &format!("D:{document}"),
+            "--review-out",
+            "group.review",
+        ],
+    );
+    assert_eq!(exit, 0, "{output}");
+    let review = data(&output);
+    let locations = f.file("locations.json", &f.locations(&review).render());
+    let digest = text(&review, "review_digest");
+    let certify = |extra: &[&str]| {
+        let mut args = vec!["--review", "group.review", "--digest", digest, "--certify"];
+        args.extend_from_slice(extra);
+        f.review_command(&locations, &args)
+    };
+    let (exit, output) = certify(&["--dry-run"]);
+    assert_eq!(exit, 0, "{output}");
+    let plan = data(&output);
+    assert_eq!(plan.get("review_verified"), Some(&Json::Bool(true)));
+    let planned = plan.get("group_certificate").unwrap();
+    let proposal = text(planned, "proposal_digest");
+    assert_eq!(proposal.len(), 64);
+    assert_ne!(proposal, digest);
+    assert_eq!(planned.get("certificate_digest"), Some(&Json::Null));
+    assert_eq!(f.head(&f.group), reviewed_at);
+
+    // A genuine approval over the raw export digest cannot authorize this
+    // statement set. The uploader also cannot approve their own work.
+    let approve = |principal: &str, target: &str| {
+        f.ok(
+            &f.group,
+            &["approve", "--proposal", target, "--as", principal],
+        )
+    };
+    for invalid in [approve("controller", digest), approve("operator", proposal)] {
+        let head = f.head(&f.group);
+        let (exit, output) = certify(&[
+            "--approval",
+            text(&invalid, "approval_vid"),
+            "--certificate-out",
+            "invalid.cert",
+        ]);
+        assert!(matches!(exit, 3 | 7 | 8), "{output}");
+        assert!(!output.contains(r#""event":"consolidation_run""#));
+        assert!(!f.dir.join("invalid.cert").exists());
+        assert_eq!(f.head(&f.group), head);
+    }
+
+    let approved = approve("controller", proposal);
+    let head = f.head(&f.group);
+    let approval = text(&approved, "approval_vid");
+    let (exit, output) = certify(&["--approval", approval, "--certificate-out", "group.cert"]);
+    assert_eq!(exit, 0, "{output}");
+    let result = data(&output);
+    assert_group_size(&result, 3, "1230.00 USD", "167.00 USD", "63.00 USD");
+    assert_eq!(result.get("review_digest"), review.get("review_digest"));
+    assert_eq!(result.get("run_digest"), review.get("run_digest"));
+    let cert = result.get("group_certificate").unwrap();
+    assert_eq!(text(cert, "proposal_digest"), proposal);
+    assert_eq!(text(cert, "certificate_digest").len(), 64);
+    assert_eq!(text(cert, "approval_vid"), approval);
+    assert_eq!(text(cert, "document"), document);
+    assert_eq!(
+        cert.get("reviewed_at"),
+        Some(&Json::Int(i128::from(reviewed_at)))
+    );
+    assert_eq!(cert.get("approved_at"), approved.get("recorded_at"));
+    assert_eq!(
+        cert.get("security_policy_epoch"),
+        approved.get("security_policy_epoch")
+    );
+    for (field, principal) in [
+        ("uploader", "operator"),
+        ("reviewer", "reviewer"),
+        ("approver", "controller"),
+    ] {
+        assert_eq!(
+            text(cert, field),
+            format!("{:032x}", fa_model::principal_vid(principal).0)
+        );
+    }
+    let bytes = std::fs::read(f.dir.join("group.cert")).unwrap();
+    assert!(!bytes.is_empty());
+    assert_eq!(text(cert, "bytes"), fa_journal::evidence::hex(&bytes));
+    let (exit, output) = certify(&["--approval", approval]);
+    assert_eq!(exit, 0, "{output}");
+    assert_eq!(data(&output).get("group_certificate"), Some(cert));
+
+    let verify = |path: &str| {
+        f.review_command(
+            &locations,
+            &[
+                "--review",
+                "group.review",
+                "--digest",
+                digest,
+                "--certificate",
+                path,
+            ],
+        )
+    };
+    let (exit, output) = verify("group.cert");
+    assert_eq!(exit, 0, "{output}");
+    let verified = data(&output);
+    let verified = verified.get("group_certificate").unwrap();
+    assert_eq!(verified.get("verified"), Some(&Json::Bool(true)));
+    assert_eq!(
+        verified.get("certificate_digest"),
+        cert.get("certificate_digest")
+    );
+    assert_eq!(cert.get("verified"), Some(&Json::Bool(false)));
+    let mut tampered = bytes.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    for (file, malformed) in [
+        ("tampered.cert", tampered),
+        ("truncated.cert", bytes[..bytes.len() - 1].to_vec()),
+        ("extended.cert", [bytes.as_slice(), &[0]].concat()),
+    ] {
+        std::fs::write(f.dir.join(file), malformed).unwrap();
+        let (exit, output) = verify(file);
+        assert_ne!(exit, 0, "{output}");
+        assert!(output.contains("group certificate differs"), "{output}");
+        assert!(!output.contains(r#""event":"consolidation_run""#));
+    }
+    let (exit, output) = certify(&["--approval", approval, "--certificate-out", "group.cert"]);
+    assert_eq!(exit, 2, "{output}");
+    assert_eq!(std::fs::read(f.dir.join("group.cert")).unwrap(), bytes);
+
+    // Workpaper, review and approvals advance the reporting book. Producing
+    // the certificate must leave every ledger and the selected prefixes alone.
+    assert_eq!(f.head(&f.group), head);
+    assert_eq!(group_rows(), before);
+    assert_eq!(f.head(&f.parent), f.parent_at);
+    assert_eq!(f.head(&f.subsidiary), f.subsidiary_at);
+    assert_eq!(f.head(&f.sibling), f.sibling_at);
+}
+
+#[test]
+fn group_certificate_cannot_be_planned_from_an_unattested_review() {
+    let f = Fixture::new();
+    let manifest = f.manifest();
+    let input = f.file("members.json", &manifest.render());
+    let plain = f.export_review(&manifest, "plain.review");
+    let locations = f.file("locations.json", &f.locations(&plain).render());
+    let (exit, output) = f.review_command(
+        &input,
+        &[
+            "--eliminations",
+            "preview",
+            "--review-out",
+            "preview.review",
+        ],
+    );
+    assert_eq!(exit, 0, "{output}");
+    let preview = data(&output);
+    for (path, review) in [("plain.review", plain), ("preview.review", preview)] {
+        let (exit, output) = f.review_command(
+            &locations,
+            &[
+                "--review",
+                path,
+                "--digest",
+                text(&review, "review_digest"),
+                "--certify",
+                "--dry-run",
+            ],
+        );
+        assert!(matches!(exit, 2 | 3 | 8), "{output}");
+        assert!(!output.contains(r#""event":"consolidation_run""#));
+    }
+    assert_eq!(f.head(&f.group), f.group_at);
+    assert_eq!(f.head(&f.parent), f.parent_at);
+    assert_eq!(f.head(&f.subsidiary), f.subsidiary_at);
+}
+
+#[test]
 fn native_multi_book_cli_includes_reviewed_group_adjustments_before_nci_and_pins_replay() {
     let mut f = Fixture::new();
     let manifest = f.manifest();

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use fa::consolidation::native_multi_book::{
     NativeConsolidationMember, NativeConsolidationSelection, NativeCurrentRateSelection,
     NativeEliminationJournal, NativeGroupSelection, NativeIntercompanySelection,
-    NativeMultiBookConsolidation, NativeOwnershipSelection,
+    NativeMultiBookConsolidation, NativeOwnershipSelection, NativeReportingJournal,
 };
 use fa::{Book, BookKeys, Entropy};
 use fa_journal::{Refusal, exit};
@@ -26,9 +26,10 @@ use crate::cli::{
 use crate::json::Json;
 use crate::lease::{Lease, LeaseError};
 
+mod certification;
 mod review;
 
-const HELP: &str = "fa consolidate --period FY2026-P03 --input members.json [--as-known-at <group-seq|RFC3339>] [--functional] [--eliminations preview|retain|D:<oid>] [--review-out <new-file> | --review <file> --digest <review_digest>] --book <group-dir> --json; each member names entity, book, period, known_at (positive sequence or RFC3339 instant; omit to inherit an explicit group instant), positive mapping_version and accounts mapping local codes to group codes; optional group ownership [{parent, subsidiary, investment_account}] binds every active OWNS edge to a group investment account without supplying stakes; optional intercompany selects exact reciprocal entry/digest/leg and counterparty book/entry/digest/leg endpoints without supplying amounts; foreign members also name translation {cta_account, closing_rate, average_rate, historical_rates} using retained Rate OIDs; optional history contains prior {period, known_at, members, ownership?} manifests in contiguous chronological order; optional supersedes {known_at, members, ownership?, run_digest} replays the original current-period run for a correction; book paths resolve against the command working directory";
+const HELP: &str = "fa consolidate --period FY2026-P03 --input members.json [--as-known-at <group-seq|RFC3339>] [--functional] [--eliminations preview|retain|D:<oid>] [--review-out <new-file> | --review <file> --digest <review_digest>] [--certify --dry-run | --certify --approval <vid> [--certificate-out <file>] | --certificate <file>] --book <group-dir> --json; each member names entity, book, period, known_at (positive sequence or RFC3339 instant; omit to inherit an explicit group instant), positive mapping_version and accounts mapping local codes to group codes; optional group ownership [{parent, subsidiary, investment_account}] binds every active OWNS edge to a group investment account without supplying stakes; optional intercompany selects exact reciprocal entry/digest/leg and counterparty book/entry/digest/leg endpoints without supplying amounts; foreign members also name translation {cta_account, closing_rate, average_rate, historical_rates} using retained Rate OIDs; optional history contains prior {period, known_at, members, ownership?} manifests in contiguous chronological order; optional supersedes {known_at, members, ownership?, run_digest} replays the original current-period run for a correction; book paths resolve against the command working directory";
 const MAX_MEMBERS: usize = 1024;
 const MAX_HISTORY: usize = 120;
 const MAX_HISTORICAL_RATES: usize = 65_536;
@@ -146,6 +147,7 @@ impl JournalAction {
 
 pub(super) struct JournalView {
     pub journal: NativeEliminationJournal,
+    pub reporting: NativeReportingJournal,
     pub receipt: Option<fa_journal::DocumentAdded>,
     pub review: Option<(Oid, fa::consolidation::native_multi_book::EliminationReview)>,
 }
@@ -158,7 +160,7 @@ impl JournalView {
         current: &NativeMultiBookConsolidation,
         previous: Option<&NativeMultiBookConsolidation>,
     ) -> Result<Self, Fail> {
-        let journal = current.elimination_journal(previous)??;
+        let (journal, reporting) = current.movement_journals(previous)??;
         let (receipt, review) = match action {
             JournalAction::Preview => (None, None),
             JournalAction::Retain => (
@@ -175,6 +177,7 @@ impl JournalView {
         };
         Ok(Self {
             journal,
+            reporting,
             receipt,
             review,
         })
@@ -211,12 +214,6 @@ fn options(args: &Args) -> Result<(), Fail> {
             HELP,
         ));
     }
-    if args.switch("--certify") || args.flag("--certificate-out").is_some() {
-        return Err(usage(
-            "native multi-book results are reproducible reads; portable certification is not available",
-            HELP,
-        ));
-    }
     if args
         .flag("--branch")
         .is_some_and(|branch| branch != "trunk")
@@ -233,6 +230,9 @@ fn options(args: &Args) -> Result<(), Fail> {
             "--review",
             "--digest",
             "--eliminations",
+            "--certificate",
+            "--certificate-out",
+            "--approval",
             "--period",
             "--as-known-at",
             "--known-at",
@@ -256,7 +256,15 @@ fn options(args: &Args) -> Result<(), Fail> {
         }
     }
     for switch in &args.switches {
-        if !["--json", "--functional", "--no-color"].contains(&switch.as_str()) {
+        if ![
+            "--json",
+            "--functional",
+            "--no-color",
+            "--certify",
+            "--dry-run",
+        ]
+        .contains(&switch.as_str())
+        {
             return Err(usage(
                 format!("{switch} is not used by native multi-book consolidation"),
                 HELP,
@@ -920,6 +928,7 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .transpose()?;
     let retaining = matches!(action, Some(JournalAction::Retain));
     let mode = review::Mode::parse(args)?;
+    let certification = certification::Request::parse(args)?;
     if retaining && mode.exporting() {
         return Err(usage(
             "export a read-only elimination preview or an already reviewed Workpaper separately from retention",
@@ -927,16 +936,17 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ));
     }
     let principal = ctx.principal(args);
-    let (capability, additional_ops): (_, &[fa_policy::Op]) = if mode.exporting() {
-        (
-            ctx.capability(args, &["read", "produce"])?,
-            &[fa_policy::Op::Produce],
-        )
-    } else if retaining {
-        (ctx.capability(args, &["read", "post"])?, &[])
-    } else {
-        (ctx.capability(args, &["read"])?, &[])
-    };
+    let (capability, additional_ops): (_, &[fa_policy::Op]) =
+        if mode.exporting() || certification.is_some() {
+            (
+                ctx.capability(args, &["read", "produce"])?,
+                &[fa_policy::Op::Produce],
+            )
+        } else if retaining {
+            (ctx.capability(args, &["read", "post"])?, &[])
+        } else {
+            (ctx.capability(args, &["read"])?, &[])
+        };
     let (group_directory, _) = ctx.books.locate(args)?;
     let mut book = ctx.books.open_admitted(args, |book| {
         admit_whole_book_read(
@@ -1126,13 +1136,34 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             )
         })
         .transpose()?;
-    let view = super::native_view(&book, &report, &member_times, journal.as_ref())?;
+    let mut view = super::native_view(&book, &report, &member_times, journal.as_ref())?;
     let status = if let Some(mut review) = review {
         review.capture(&report, &input.members, group_time.as_ref(), &view)?;
         Some(review.finish(&ctx.files)?)
     } else {
         None
     };
+    if let Some(request) = certification {
+        let Some((digest, true)) = status.as_ref() else {
+            return Err(review::mismatch(
+                "group certification requires a verified native review",
+            ));
+        };
+        let Some(journal) = journal.as_ref().filter(|j| j.review.is_some()) else {
+            return Err(review::mismatch(
+                "group certification requires an independently reviewed elimination Workpaper",
+            ));
+        };
+        let review_digest = Oid(crate::cli::parse_digest(digest, "verified review digest")?);
+        request.execute(
+            &mut book,
+            &capability,
+            journal,
+            review_digest,
+            &ctx.files,
+            &mut view,
+        )?;
+    }
     view.emit(
         &ctx.out,
         &book,
