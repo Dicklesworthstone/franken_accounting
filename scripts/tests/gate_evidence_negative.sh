@@ -311,4 +311,10 @@ else
   gate_fail "gate-evidence-negative — release graph controls failed"
 fi
 
+if TMPDIR="$WORK" python3 -B "$ROOT/scripts/tests/test_composed_candidate.py"; then
+  gate_pass "gate-evidence-negative — composed candidate integration controls"
+else
+  gate_fail "gate-evidence-negative — composed candidate integration controls failed"
+fi
+
 gate_verdict
