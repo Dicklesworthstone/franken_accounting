@@ -78,6 +78,31 @@ def git(*args):
     ).stdout
 
 
+def opt_str(mapping, key):
+    val = mapping.get(key)
+    return val.strip() if isinstance(val, str) else ""
+
+
+def opt_list(mapping, key):
+    val = mapping.get(key)
+    return list(val) if isinstance(val, list) else []
+
+
+def load_commit_paths(commit):
+    """Load all file and ancestor-directory paths from an immutable commit tree in one Git call."""
+    listing = git("ls-tree", "-r", "--name-only", commit)
+    files = set()
+    dirs = set()
+    for line in listing.splitlines():
+        if not line:
+            continue
+        files.add(line)
+        parts = line.split("/")
+        for idx in range(1, len(parts)):
+            dirs.add("/".join(parts[:idx]))
+    return files, dirs
+
+
 def read_snapshot(commit, path):
     blob = git("rev-parse", "--verify", f"{commit}:{path}").strip()
     return blob, git("cat-file", "blob", blob)
@@ -197,6 +222,8 @@ def parse_invariants(text):
         raise ValueError(f"{INVARIANTS} has no [[invariant]] rows")
     invariants = {}
     for row in raw_invariants:
+        if not isinstance(row, dict):
+            raise ValueError(f"{INVARIANTS}: invariant row must be a table")
         inv_id = row.get("id")
         if not isinstance(inv_id, str) or not inv_id:
             raise ValueError(f"{INVARIANTS}: invariant row missing valid id")
@@ -212,6 +239,8 @@ def parse_invariants(text):
     clauses = {}
     clauses_by_invariant = {inv_id: [] for inv_id in invariants}
     for row in raw_clauses:
+        if not isinstance(row, dict):
+            raise ValueError(f"{INVARIANTS}: clause row must be a table")
         inv_id = row.get("invariant")
         sub_id = row.get("id")
         if not isinstance(inv_id, str) or not inv_id or not isinstance(sub_id, str) or not sub_id:
@@ -288,17 +317,27 @@ def parse_invariants(text):
                                    detail=f"mandatory clause {req_full} was silently removed from {INVARIANTS}"))
 
     for full_id, row in clauses.items():
-        for dep in row.get("depends", []):
-            if dep not in clauses:
+        raw_deps = row.get("depends", [])
+        if not isinstance(raw_deps, list):
+            errors.append(dict(code="missing_or_stale_reference", clause=full_id,
+                               detail=f"clause {full_id} depends must be a list of clause IDs"))
+            continue
+        for dep in raw_deps:
+            if not isinstance(dep, str) or dep not in clauses:
                 errors.append(dict(code="missing_or_stale_reference", clause=full_id,
-                                   detail=f"clause {full_id} depends on unknown clause {dep}"))
+                                   detail=f"clause {full_id} depends on unknown clause {dep!r}"))
 
-    gate_g1 = doc.get("gate_g1", {}).get("clauses")
+    gate_g1_tbl = doc.get("gate_g1")
+    gate_g1 = gate_g1_tbl.get("clauses") if isinstance(gate_g1_tbl, dict) else None
     if not isinstance(gate_g1, list) or not gate_g1:
         errors.append(dict(code="invalid_g1_clauses", detail=f"{INVARIANTS} missing [gate_g1].clauses"))
     else:
         seen_g1 = set()
         for cid in gate_g1:
+            if not isinstance(cid, str):
+                errors.append(dict(code="invalid_g1_clauses",
+                                   detail=f"[gate_g1] contains non-string clause {cid!r}"))
+                continue
             if cid in seen_g1:
                 errors.append(dict(code="invalid_g1_clauses", clause=cid,
                                    detail=f"[gate_g1] lists {cid} twice"))
@@ -323,9 +362,9 @@ def parse_invariants(text):
                                    detail=f"shipped capability {cap} must name at least one clause"))
                 continue
             for cid in cap_clauses:
-                if cid not in clauses:
+                if not isinstance(cid, str) or cid not in clauses:
                     errors.append(dict(code="missing_or_stale_reference", capability=cap, clause=cid,
-                                       detail=f"shipped capability {cap} references unknown clause {cid}"))
+                                       detail=f"shipped capability {cap} references unknown clause {cid!r}"))
 
     return invariants, clauses, shipped, errors
 
@@ -340,6 +379,8 @@ def check_capability_map(verbs_text, clauses, shipped, status):
     verb_norm = set()
     errors = []
     for v in raw_verbs:
+        if not isinstance(v, dict):
+            raise ValueError(f"{VERBS}: verb row must be a table")
         name = v.get("name")
         if not isinstance(name, str) or not name:
             raise ValueError(f"{VERBS}: verb row missing valid name")
@@ -379,9 +420,11 @@ def check_capability_map(verbs_text, clauses, shipped, status):
         if not isinstance(cap_clauses, list):
             continue
         for cid in cap_clauses:
+            if not isinstance(cid, str):
+                continue
             clause = clauses.get(cid)
             if clause is not None and clause.get("status") != "live":
-                activators = list(clause.get("activating", []))
+                activators = [a for a in opt_list(clause, "activating") if isinstance(a, str)]
                 act_statuses = {act: status.get(act) for act in activators}
                 violation = dict(
                     code="shipped_capability_depends_on_dormant_clause",
@@ -408,6 +451,8 @@ def parse_stack_lock(text):
         raise ValueError(f"{STACK_LOCK} has no [[foundation]] rows")
     foundations = {}
     for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError(f"{STACK_LOCK}: foundation row must be a table")
         name = row.get("name")
         rev = row.get("rev")
         if not isinstance(name, str) or not name or not isinstance(rev, str) or not rev:
@@ -423,6 +468,8 @@ def parse_evidence_artifacts(text):
         raise ValueError(f"{EVIDENCE_ARTIFACTS}: artifact must be a list")
     artifacts = {}
     for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError(f"{EVIDENCE_ARTIFACTS}: artifact row must be a table")
         art_id = row.get("id")
         if not isinstance(art_id, str) or not art_id:
             raise ValueError(f"{EVIDENCE_ARTIFACTS}: artifact row missing valid id")
@@ -436,7 +483,7 @@ def reconcile_repin_bead(bead_obj, current_rev):
     text = f"{bead_obj.get('title', '')}\n{bead_obj.get('description', '')}"
     cited = []
     for match in PIN_REF_RE.findall(text):
-        if match not in cited and not match.isdigit():
+        if match not in cited and not match.isdigit() and (not match.isalpha() or len(match) == 40):
             cited.append(match)
     if not cited:
         return dict(bead=bead_obj["id"], status="no_pin_cited", current_pin=current_rev,
@@ -470,6 +517,8 @@ def evaluate_foundations(foundations_text, stack_lock_text, evidence_artifacts_t
     rows = {}
     errors = []
     for cap in raw_caps:
+        if not isinstance(cap, dict):
+            raise ValueError(f"{FOUNDATIONS}: capability row must be a table")
         row_id = cap.get("row")
         if not isinstance(row_id, str) or not row_id:
             raise ValueError(f"{FOUNDATIONS}: capability row missing valid row id")
@@ -489,7 +538,7 @@ def evaluate_foundations(foundations_text, stack_lock_text, evidence_artifacts_t
                                detail=f"{row_id}: unknown fa_status {fa_status!r}"))
 
         foundation_name = cap.get("foundation")
-        if foundation_name not in lock_foundations:
+        if not isinstance(foundation_name, str) or foundation_name not in lock_foundations:
             errors.append(dict(code="missing_or_stale_reference", row=row_id,
                                detail=f"{row_id}: foundation {foundation_name!r} absent from {STACK_LOCK}"))
 
@@ -498,8 +547,8 @@ def evaluate_foundations(foundations_text, stack_lock_text, evidence_artifacts_t
                                detail=f"{row_id}: fa_status='live' is forbidden while upstream={upstream!r}"))
 
         if fa_status == "interim":
-            posture = (cap.get("posture") or "").strip()
-            switch_over = (cap.get("switch_over") or "").strip()
+            posture = opt_str(cap, "posture")
+            switch_over = opt_str(cap, "switch_over")
             if not posture or posture == "—":
                 errors.append(dict(code="missing_interim_posture", row=row_id,
                                    detail=f"{row_id}: interim row must declare a non-empty posture"))
@@ -518,14 +567,19 @@ def evaluate_foundations(foundations_text, stack_lock_text, evidence_artifacts_t
                     errors.append(dict(code="missing_or_stale_reference", row=row_id, owner=tracking,
                                        detail=f"{row_id}: tracking bead {tracking} absent from {BEADS}"))
 
-        for test_name in cap.get("conformance_tests", []):
-            if not isinstance(test_name, str) or not test_name:
-                errors.append(dict(code="missing_conformance_test", row=row_id,
-                                   detail=f"{row_id}: invalid conformance test name {test_name!r}"))
-                continue
-            if not re.search(rf"\bfn\s+{re.escape(test_name)}\s*\(", conformance_text):
-                errors.append(dict(code="missing_conformance_test", row=row_id, test=test_name,
-                                   detail=f"{row_id}: conformance test {test_name!r} not found in {CONFORMANCE}"))
+        raw_ct = cap.get("conformance_tests", [])
+        if not isinstance(raw_ct, list):
+            errors.append(dict(code="missing_conformance_test", row=row_id,
+                               detail=f"{row_id}: conformance_tests must be a list"))
+        else:
+            for test_name in raw_ct:
+                if not isinstance(test_name, str) or not test_name:
+                    errors.append(dict(code="missing_conformance_test", row=row_id,
+                                       detail=f"{row_id}: invalid conformance test name {test_name!r}"))
+                    continue
+                if not re.search(rf"\bfn\s+{re.escape(test_name)}\s*\(", conformance_text):
+                    errors.append(dict(code="missing_conformance_test", row=row_id, test=test_name,
+                                       detail=f"{row_id}: conformance test {test_name!r} not found in {CONFORMANCE}"))
 
     conditional_escrow = evaluate_conditional_escrow(
         rows, lock_foundations, artifacts, conformance_text, clauses, status, issues, release_parents, errors
@@ -552,15 +606,16 @@ def evaluate_conditional_escrow(rows, lock_foundations, artifacts, conformance_t
     upstream = r_esc.get("upstream")
     fa_status = r_esc.get("fa_status")
     clause_status = escrow_clause.get("status")
-    posture = (r_esc.get("posture") or "").strip()
-    switch_over = (r_esc.get("switch_over") or "").strip()
+    posture = opt_str(r_esc, "posture")
+    switch_over = opt_str(r_esc, "switch_over")
     tracking = r_esc.get("tracking")
-    conformance_tests = list(r_esc.get("conformance_tests", []))
+    conformance_tests = [t for t in opt_list(r_esc, "conformance_tests") if isinstance(t, str) and t]
     fgdb_rev = lock_foundations.get("frankengraphdb", {}).get("rev", "")
 
     repin_reconciliations = []
-    for act in escrow_clause.get("activating", []):
-        repin_reconciliations.append(reconcile_repin_bead(issues.get(act), fgdb_rev))
+    for act in opt_list(escrow_clause, "activating"):
+        if isinstance(act, str):
+            repin_reconciliations.append(reconcile_repin_bead(issues.get(act), fgdb_rev))
 
     summary = dict(
         row="R-ESC",
@@ -571,7 +626,7 @@ def evaluate_conditional_escrow(rows, lock_foundations, artifacts, conformance_t
         posture=posture,
         switch_over=switch_over,
         interim_tracking=tracking,
-        interim_tracking_status=status.get(tracking) if tracking else None,
+        interim_tracking_status=status.get(tracking) if isinstance(tracking, str) else None,
         conformance_tests=conformance_tests,
         present_mechanism_clause="FA-INV-15.limits",
         present_mechanism_status=limits_clause.get("status") if limits_clause else None,
@@ -591,8 +646,8 @@ def evaluate_conditional_escrow(rows, lock_foundations, artifacts, conformance_t
                 "must both be 'live' for an upstream escrow switch"
             )
         owner = escrow_clause.get("owner")
-        owner_path = reconstruct_path(release_parents, owner) if owner else []
-        if not owner or owner not in status:
+        owner_path = reconstruct_path(release_parents, owner) if isinstance(owner, str) else []
+        if not isinstance(owner, str) or owner not in status:
             live_errors.append("live FA-INV-15.escrow requires a valid Beads owner")
         elif not owner_path:
             live_errors.append(f"live FA-INV-15.escrow owner {owner} is not reachable via blocks from {RELEASE}")
@@ -605,7 +660,7 @@ def evaluate_conditional_escrow(rows, lock_foundations, artifacts, conformance_t
         ):
             live_errors.append("live R-ESC requires live conformance tests in crates/fa-conformance/tests/substrate.rs")
         artifact_id = escrow_clause.get("artifact")
-        art = artifacts.get(artifact_id) if artifact_id else None
+        art = artifacts.get(artifact_id) if isinstance(artifact_id, str) else None
         if not art or art.get("kind") not in VALID_LIVE_ESCROW_ARTIFACT_KINDS:
             live_errors.append(
                 "live R-ESC switch requires registered abort-rate evidence artifact "
@@ -646,7 +701,7 @@ def evaluate_conditional_escrow(rows, lock_foundations, artifacts, conformance_t
         lower_switch = switch_over.lower()
         if "abort" not in lower_switch or ("decision" not in lower_switch and "gate" not in lower_switch):
             interim_errors.append("interim R-ESC switch_over must specify the registered decision and abort-rate gate")
-        if not tracking or tracking not in status:
+        if not isinstance(tracking, str) or tracking not in status:
             interim_errors.append("interim R-ESC requires a valid tracking bead (e.g. fa-s30)")
         if not conformance_tests:
             interim_errors.append("interim R-ESC requires current LimitCell CAS conformance_tests evidence")
@@ -657,9 +712,9 @@ def evaluate_conditional_escrow(rows, lock_foundations, artifacts, conformance_t
             ]
             if missing_ct:
                 interim_errors.append(f"missing R-ESC conformance test(s) in {CONFORMANCE}: {', '.join(missing_ct)}")
-        for act in escrow_clause.get("activating", []):
-            if act not in status:
-                interim_errors.append(f"FA-INV-15.escrow activating bead {act} absent from {BEADS}")
+        for act in opt_list(escrow_clause, "activating"):
+            if not isinstance(act, str) or act not in status:
+                interim_errors.append(f"FA-INV-15.escrow activating bead {act!r} absent from {BEADS}")
 
         if interim_errors:
             summary["applicable_posture"] = "invalid_interim_escrow"
@@ -707,7 +762,7 @@ def check_owner_role_bindings(clauses, foundations, scoreboard_owners, blocks, s
         if clause is None:
             return
         if clause.get("status") == "dormant":
-            acts = clause.get("activating", [])
+            acts = opt_list(clause, "activating")
             if expected_owner not in acts:
                 errors.append(dict(
                     code="activating_owner_mismatch",
@@ -719,19 +774,15 @@ def check_owner_role_bindings(clauses, foundations, scoreboard_owners, blocks, s
                         f"required by {source_desc}"
                     ),
                 ))
-        elif clause.get("status") == "live":
-            if clause.get("owner") != expected_owner and expected_owner not in (clause.get("owner"),):
-                # A live clause can legitimately be owned by its activating bead.
-                pass
 
     r_erase = foundations.get("R-ERASE")
     r_key = foundations.get("R-KEY")
     erasure_owners = set()
-    if r_erase and r_erase.get("tracking"):
+    if r_erase and isinstance(r_erase.get("tracking"), str):
         erasure_owners.add(r_erase["tracking"])
         check_contains("FA-INV-14.erasure", r_erase["tracking"], "foundation_dependencies.toml[R-ERASE].tracking")
         check_contains("FA-INV-11.report-replay", r_erase["tracking"], "foundation_dependencies.toml[R-ERASE].tracking")
-    if r_key and r_key.get("tracking"):
+    if r_key and isinstance(r_key.get("tracking"), str):
         erasure_owners.add(r_key["tracking"])
         check_contains("FA-INV-14.erasure", r_key["tracking"], "foundation_dependencies.toml[R-KEY].tracking")
 
@@ -745,18 +796,20 @@ def check_owner_role_bindings(clauses, foundations, scoreboard_owners, blocks, s
     report_replay = clauses.get("FA-INV-11.report-replay")
     if report_replay and report_replay.get("status") == "dormant":
         if by_ref and by_ref.get("status") == "dormant":
-            for act in by_ref.get("activating", []):
-                check_contains("FA-INV-11.report-replay", act, "FA-INV-05.by-reference-downgrade")
+            for act in opt_list(by_ref, "activating"):
+                if isinstance(act, str):
+                    check_contains("FA-INV-11.report-replay", act, "FA-INV-05.by-reference-downgrade")
         if erasure_clause and erasure_clause.get("status") == "dormant":
-            for act in erasure_clause.get("activating", []):
-                check_contains("FA-INV-11.report-replay", act, "FA-INV-14.erasure")
+            for act in opt_list(erasure_clause, "activating"):
+                if isinstance(act, str):
+                    check_contains("FA-INV-11.report-replay", act, "FA-INV-14.erasure")
 
     # FA-INV-10.access-log activator must depend on G2-07 (fa-0x0) when G2-07 is declared.
     g2_07 = scoreboard_owners.get("G2-07")
     access_log = clauses.get("FA-INV-10.access-log")
     if g2_07 and access_log and access_log.get("status") == "dormant" and g2_07 in status:
-        for act in access_log.get("activating", []):
-            if act in blocks and g2_07 not in prerequisites(blocks, act):
+        for act in opt_list(access_log, "activating"):
+            if isinstance(act, str) and act in blocks and g2_07 not in prerequisites(blocks, act):
                 errors.append(dict(
                     code="activating_owner_mismatch",
                     clause="FA-INV-10.access-log",
@@ -771,14 +824,16 @@ def check_owner_role_bindings(clauses, foundations, scoreboard_owners, blocks, s
     # Whole-entry visibility activator must depend on R-WARDEN.tracking (fa-llx)
     # when declared, without aliasing G2-07 access-log, G1-04, or R-ERASE.
     r_warden = foundations.get("R-WARDEN")
-    warden_tracking = r_warden.get("tracking") if r_warden else None
+    warden_tracking = r_warden.get("tracking") if r_warden and isinstance(r_warden.get("tracking"), str) else None
 
     # Disjoint single-purpose dormant clauses must not share activating owners.
     seen_disjoint = {}
     for cid in DISJOINT_SINGLE_ACTIVATOR_CLAUSES:
         clause = clauses.get(cid)
         if clause and clause.get("status") == "dormant":
-            for act in clause.get("activating", []):
+            for act in opt_list(clause, "activating"):
+                if not isinstance(act, str):
+                    continue
                 if act in seen_disjoint:
                     errors.append(dict(
                         code="activating_owner_mismatch",
@@ -795,7 +850,9 @@ def check_owner_role_bindings(clauses, foundations, scoreboard_owners, blocks, s
 
     whole_entry = clauses.get("FA-INV-10.whole-entry")
     if whole_entry and whole_entry.get("status") == "dormant":
-        for act in whole_entry.get("activating", []):
+        for act in opt_list(whole_entry, "activating"):
+            if not isinstance(act, str):
+                continue
             if act in erasure_owners:
                 errors.append(dict(
                     code="activating_owner_mismatch",
@@ -858,8 +915,8 @@ def evaluate_invariants(clauses, foundations, scoreboard_owners, conditional_esc
         if clause_status == "live":
             live_count += 1
             owner = row.get("owner")
-            owner_st = status.get(owner) if owner else None
-            if owner and owner not in status:
+            owner_st = status.get(owner) if isinstance(owner, str) else None
+            if isinstance(owner, str) and owner not in status:
                 dangling_owners.append(dict(
                     code="missing_or_stale_reference",
                     clause=full_id,
@@ -878,9 +935,20 @@ def evaluate_invariants(clauses, foundations, scoreboard_owners, conditional_esc
             ))
             continue
 
+        if clause_status != "dormant":
+            clause_checks.append(dict(
+                clause=full_id,
+                invariant=inv_id,
+                first_gate=first_gate,
+                status=clause_status,
+                applicable_posture="invalid",
+                result="invalid_status",
+            ))
+            continue
+
         # Dormant clause.
         dormant_clause_ids.append(full_id)
-        activators = list(row.get("activating", []))
+        activators = [a for a in opt_list(row, "activating") if isinstance(a, str)]
 
         if full_id == "FA-INV-15.escrow" and conditional_escrow.get("result") == "verified_interim":
             conditional_interim_clauses.append(full_id)
@@ -908,7 +976,7 @@ def evaluate_invariants(clauses, foundations, scoreboard_owners, conditional_esc
             continue
 
         act_entries = []
-        clause_reachable = True
+        clause_reachable = bool(activators)
         for act in activators:
             path = reconstruct_path(release_parents, act)
             if path:
@@ -1010,24 +1078,22 @@ def evaluate_vision_claims(
         )
         return summary, errors
 
+    tree_files, tree_dirs = load_commit_paths(commit)
+
     def path_exists(rel_path):
         if not isinstance(rel_path, str) or not rel_path or rel_path.startswith("/") or ".." in rel_path.split("/"):
             return False
-        proc = subprocess.run(
-            ["git", "--no-replace-objects", "rev-parse", "--verify", f"{commit}:{rel_path}"],
-            check=False,
-            capture_output=True,
-            encoding="utf-8",
-            timeout=30,
-        )
-        return proc.returncode == 0
+        norm = rel_path.rstrip("/")
+        if not norm:
+            return False
+        return norm in tree_files or norm in tree_dirs
 
-    def parse_owner_list(row, field, goal_id):
+    def parse_owner_list(row, field, goal_id, goal_errors, check_exists=True):
         val = row.get(field, [])
         if val is None:
             return []
         if not isinstance(val, list):
-            errors.append(dict(
+            goal_errors.append(dict(
                 code="unscoped_vision_claim",
                 goal=goal_id,
                 field=field,
@@ -1039,10 +1105,10 @@ def evaluate_vision_claims(
             try:
                 bid = bead_id(item)
             except ValueError as exc:
-                errors.append(dict(code="missing_or_stale_reference", goal=goal_id, field=field, detail=str(exc)))
+                goal_errors.append(dict(code="missing_or_stale_reference", goal=goal_id, field=field, detail=str(exc)))
                 continue
-            if bid not in status:
-                errors.append(dict(
+            if check_exists and bid not in status:
+                goal_errors.append(dict(
                     code="missing_or_stale_reference",
                     goal=goal_id,
                     field=field,
@@ -1069,11 +1135,15 @@ def evaluate_vision_claims(
 
     for row in raw_claims:
         if not isinstance(row, dict):
-            errors.append(dict(code="unscoped_vision_claim", detail="vision_claim row must be a table"))
+            err = dict(code="unscoped_vision_claim", detail="vision_claim row must be a table")
+            errors.append(err)
+            failed_claims.append(err)
             continue
         goal_id = row.get("id")
         if not isinstance(goal_id, str) or not goal_id:
-            errors.append(dict(code="unscoped_vision_claim", detail="vision_claim row missing valid id"))
+            err = dict(code="unscoped_vision_claim", detail="vision_claim row missing valid id")
+            errors.append(err)
+            failed_claims.append(err)
             continue
         if goal_id in seen_goals:
             err = dict(code="duplicate_vision_goal", goal=goal_id,
@@ -1082,14 +1152,9 @@ def evaluate_vision_claims(
             failed_claims.append(err)
             continue
         seen_goals[goal_id] = row
-        if goal_id not in EXPECTED_VISION_GOALS:
-            err = dict(code="unknown_vision_goal", goal=goal_id,
-                       detail=f"unknown vision_claim id {goal_id} (expected V01..V40)")
-            errors.append(err)
-            failed_claims.append(err)
 
-        plan_ref = (row.get("plan_ref") or "").strip() if isinstance(row.get("plan_ref"), str) else ""
-        name = (row.get("name") or "").strip() if isinstance(row.get("name"), str) else ""
+        plan_ref = opt_str(row, "plan_ref")
+        name = opt_str(row, "name")
         severity = row.get("severity")
         scope = row.get("scope")
         ev_class = row.get("evidence_class")
@@ -1097,6 +1162,9 @@ def evaluate_vision_claims(
         implementation = row.get("implementation")
 
         goal_errors = []
+        if goal_id not in EXPECTED_VISION_GOALS:
+            goal_errors.append(dict(code="unknown_vision_goal", goal=goal_id,
+                                    detail=f"unknown vision_claim id {goal_id} (expected V01..V40)"))
         if not plan_ref or not name:
             goal_errors.append(dict(code="unscoped_vision_claim", goal=goal_id,
                                     detail=f"{goal_id}: plan_ref and name must be non-empty"))
@@ -1116,7 +1184,7 @@ def evaluate_vision_claims(
             criteria = []
         else:
             for cid in criteria:
-                if cid not in all_criteria:
+                if not isinstance(cid, str) or cid not in all_criteria:
                     goal_errors.append(dict(
                         code="missing_or_stale_reference",
                         goal=goal_id,
@@ -1138,11 +1206,11 @@ def evaluate_vision_claims(
                         detail=f"{goal_id}: implementation path {impl_path!r} absent from commit {commit}",
                     ))
 
-        req_owners = parse_owner_list(row, "required_owners", goal_id)
-        scoped_owners = parse_owner_list(row, "scoped_owners", goal_id)
-        cond_owners = parse_owner_list(row, "conditional_owners", goal_id)
-        def_owners = parse_owner_list(row, "deferred_owners", goal_id)
-        rec_owners = parse_owner_list(row, "reconciled_owners", goal_id)
+        req_owners = parse_owner_list(row, "required_owners", goal_id, goal_errors, check_exists=False)
+        scoped_owners = parse_owner_list(row, "scoped_owners", goal_id, goal_errors)
+        cond_owners = parse_owner_list(row, "conditional_owners", goal_id, goal_errors)
+        def_owners = parse_owner_list(row, "deferred_owners", goal_id, goal_errors)
+        rec_owners = parse_owner_list(row, "reconciled_owners", goal_id, goal_errors)
 
         all_listed = req_owners + scoped_owners + cond_owners + def_owners + rec_owners
         if len(set(all_listed)) != len(all_listed):
@@ -1152,9 +1220,10 @@ def evaluate_vision_claims(
                 detail=f"{goal_id}: duplicate Bead owner across owner lists",
             ))
 
-        exclusion_scope = (row.get("exclusion_scope") or "").strip() if isinstance(row.get("exclusion_scope"), str) else ""
-        switch_condition = (row.get("switch_condition") or "").strip() if isinstance(row.get("switch_condition"), str) else ""
-        present_alternative = (row.get("present_alternative") or "").strip() if isinstance(row.get("present_alternative"), str) else ""
+        exclusion_scope = opt_str(row, "exclusion_scope")
+        switch_condition = opt_str(row, "switch_condition")
+        present_alternative = opt_str(row, "present_alternative")
+        reconciliation_note = opt_str(row, "reconciliation_note")
         deferred_owner = row.get("deferred_owner")
 
         if scope == "release_mandatory":
@@ -1205,12 +1274,22 @@ def evaluate_vision_claims(
                     goal=goal_id,
                     detail=f"{goal_id}: deferred_owners requires non-empty exclusion_scope",
                 ))
-            if not isinstance(deferred_owner, str) or deferred_owner not in status:
+            try:
+                def_owner_id = bead_id(deferred_owner)
+            except ValueError:
+                def_owner_id = None
+            if not def_owner_id or def_owner_id not in status:
                 goal_errors.append(dict(
                     code="unscoped_vision_claim",
                     goal=goal_id,
                     detail=f"{goal_id}: deferred_owners requires a valid deferred_owner present in {BEADS}",
                 ))
+        if rec_owners and not reconciliation_note:
+            goal_errors.append(dict(
+                code="unscoped_vision_claim",
+                goal=goal_id,
+                detail=f"{goal_id}: reconciled_owners requires non-empty reconciliation_note",
+            ))
 
         # Evaluate blocking reachability for every required owner.
         req_entries = []
@@ -1308,6 +1387,7 @@ def evaluate_vision_claims(
             scoped_owners=[dict(owner=o, owner_status=status.get(o), reachable=(o in release_parents)) for o in scoped_owners],
             conditional_owners=[dict(owner=o, owner_status=status.get(o), reachable=(o in release_parents)) for o in cond_owners],
             deferred_owners=[dict(owner=o, owner_status=status.get(o), reachable=(o in release_parents)) for o in def_owners],
+            reconciled_owners=[dict(owner=o, owner_status=status.get(o), reachable=(o in release_parents)) for o in rec_owners],
         )
         if exclusion_scope:
             goal_record["exclusion_scope"] = exclusion_scope
@@ -1317,6 +1397,8 @@ def evaluate_vision_claims(
             goal_record["present_alternative"] = present_alternative
         if deferred_owner:
             goal_record["deferred_owner"] = deferred_owner
+        if reconciliation_note:
+            goal_record["reconciliation_note"] = reconciliation_note
         per_goal.append(goal_record)
 
     missing_goals = [g for g in EXPECTED_VISION_GOALS if g not in seen_goals]
@@ -1332,36 +1414,62 @@ def evaluate_vision_claims(
     downstream_records = []
     if raw_downstream is not None:
         if not isinstance(raw_downstream, list):
-            errors.append(dict(code="unscoped_vision_claim",
-                               detail=f"{SCOREBOARD}: downstream_exclusion must be an array"))
+            err = dict(code="unscoped_vision_claim",
+                       detail=f"{SCOREBOARD}: downstream_exclusion must be an array")
+            errors.append(err)
+            failed_claims.append(err)
         else:
             seen_down = set()
             for item in raw_downstream:
-                did = item.get("id") if isinstance(item, dict) else None
-                owner = item.get("owner") if isinstance(item, dict) else None
-                excl = (item.get("exclusion_scope") or "").strip() if isinstance(item, dict) and isinstance(item.get("exclusion_scope"), str) else ""
+                if not isinstance(item, dict):
+                    err = dict(code="unscoped_vision_claim",
+                               detail=f"{SCOREBOARD}: downstream_exclusion entry must be a table")
+                    errors.append(err)
+                    failed_claims.append(err)
+                    continue
+                did = item.get("id")
+                owner = item.get("owner")
+                dname = opt_str(item, "name")
+                excl = opt_str(item, "exclusion_scope")
+                raw_groups = item.get("groups", [])
                 if not isinstance(did, str) or not did or did in seen_down:
-                    errors.append(dict(code="unscoped_vision_claim",
-                                       detail=f"invalid or duplicate downstream_exclusion id {did!r}"))
+                    err = dict(code="unscoped_vision_claim",
+                               detail=f"invalid or duplicate downstream_exclusion id {did!r}")
+                    errors.append(err)
+                    failed_claims.append(err)
                     continue
                 seen_down.add(did)
                 try:
                     bead_id(owner)
                 except ValueError as exc:
-                    errors.append(dict(code="missing_or_stale_reference", downstream=did, detail=str(exc)))
+                    err = dict(code="missing_or_stale_reference", downstream=did, detail=str(exc))
+                    errors.append(err)
+                    failed_claims.append(err)
                     continue
                 if owner not in status:
-                    errors.append(dict(code="missing_or_stale_reference", downstream=did, owner=owner,
-                                       detail=f"downstream_exclusion {did} owner {owner} absent from {BEADS}"))
+                    err = dict(code="missing_or_stale_reference", downstream=did, owner=owner,
+                               detail=f"downstream_exclusion {did} owner {owner} absent from {BEADS}")
+                    errors.append(err)
+                    failed_claims.append(err)
                 if not excl:
-                    errors.append(dict(code="unscoped_vision_claim", downstream=did,
-                                       detail=f"downstream_exclusion {did} requires non-empty exclusion_scope"))
+                    err = dict(code="unscoped_vision_claim", downstream=did,
+                               detail=f"downstream_exclusion {did} requires non-empty exclusion_scope")
+                    errors.append(err)
+                    failed_claims.append(err)
+                if not isinstance(raw_groups, list) or any(not isinstance(g, str) or not g for g in raw_groups):
+                    err = dict(code="unscoped_vision_claim", downstream=did,
+                               detail=f"downstream_exclusion {did} groups must be a list of non-empty strings")
+                    errors.append(err)
+                    failed_claims.append(err)
+                    groups = []
+                else:
+                    groups = list(raw_groups)
                 downstream_records.append(dict(
                     id=did,
-                    name=item.get("name", ""),
+                    name=dname,
                     owner=owner,
                     owner_status=status.get(owner),
-                    groups=list(item.get("groups", [])),
+                    groups=groups,
                     exclusion_scope=excl,
                     reachable_from_release=(owner in release_parents),
                     posture="downstream_excluded",
@@ -1374,7 +1482,7 @@ def evaluate_vision_claims(
     summary = dict(
         status="PASS" if not errors else "FAIL",
         expected_goals_total=len(EXPECTED_VISION_GOALS),
-        present_goals=len(seen_goals),
+        present_goals=len(EXPECTED_VISION_GOALS) - len(missing_goals),
         missing_goals=missing_goals,
         covered_release_claims=len(covered_ids),
         covered_release_claim_ids=sorted(covered_ids),
@@ -1411,7 +1519,16 @@ def coverage(scoreboard, graph, invariants_text, verbs_text, foundations_text,
     try:
         TopologicalSorter(blocks).prepare()
     except CycleError as exc:
-        receipt.update(result="FAIL", reason="blocking_cycle", cycle=list(reversed(exc.args[1])))
+        receipt.update(
+            result="FAIL",
+            reason="blocking_cycle",
+            cycle=list(reversed(exc.args[1])),
+            observed_verdicts=dict(
+                status="unobserved",
+                note="work-graph and contract audit never executes tests or substitutes for observed Tier-1/conformance verdicts",
+            ),
+            release_qualification=dict(status="unqualified", blocking_reasons=["blocking_cycle"]),
+        )
         return 1
 
     release = prerequisites(blocks, RELEASE)
@@ -1500,6 +1617,7 @@ def coverage(scoreboard, graph, invariants_text, verbs_text, foundations_text,
             vision_covered_release_claims=vision_claims["covered_release_claims"],
             vision_scoped_limited_claims=vision_claims["scoped_limited_claims"],
             vision_conditional_unqualified_claims=vision_claims["conditional_unqualified_claims"],
+            vision_deferred_excluded_claims=vision_claims["deferred_excluded_claims"],
         ),
         activation=dict(
             status="complete" if activation_complete else "incomplete",
@@ -1609,16 +1727,7 @@ def main():
         receipt["inputs"] = inputs
         receipt["manifest_digest"] = hashlib.sha256(manifest_payload).hexdigest()
 
-        if args.expect_tree is not None and tree != args.expect_tree:
-            receipt.update(
-                result="FAIL",
-                reason="stale_or_mismatched_tree",
-                expected_tree=args.expect_tree,
-                observed_tree=tree,
-            )
-            print(json.dumps(receipt, sort_keys=True))
-            return 1
-
+        tree_mismatch = args.expect_tree is not None and tree != args.expect_tree
         blob_mismatches = []
         for path, exp_sha in sorted(expected_blobs.items()):
             if path in inputs:
@@ -1630,11 +1739,23 @@ def main():
                     actual_sha = None
             if actual_sha != exp_sha:
                 blob_mismatches.append(dict(path=path, expected=exp_sha, actual=actual_sha))
-        if blob_mismatches:
+
+        if tree_mismatch or blob_mismatches:
+            reasons = []
+            if tree_mismatch:
+                reasons.append("stale_or_mismatched_tree")
+                receipt.update(expected_tree=args.expect_tree, observed_tree=tree)
+            if blob_mismatches:
+                reasons.append("stale_or_mismatched_blob")
+                receipt["blob_mismatches"] = blob_mismatches
             receipt.update(
                 result="FAIL",
-                reason="stale_or_mismatched_blob",
-                blob_mismatches=blob_mismatches,
+                reason=reasons[0],
+                observed_verdicts=dict(
+                    status="unobserved",
+                    note="work-graph and contract audit never executes tests or substitutes for observed Tier-1/conformance verdicts",
+                ),
+                release_qualification=dict(status="unqualified", blocking_reasons=reasons),
             )
             print(json.dumps(receipt, sort_keys=True))
             return 1

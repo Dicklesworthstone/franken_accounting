@@ -1,8 +1,9 @@
 """Pin the release graph audit's failure, invariant-activation, conditional-foundation,
-and single-tree provenance boundaries (beads fa-nfq2.2, fa-kal6)."""
+single-tree provenance, and V01-V40 release-claim boundaries (beads fa-nfq2.2, fa-kal6, fa-ynu3)."""
 
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,7 @@ LIMIT_CELL_TEST = "concurrent_posts_on_a_limited_account_conflict_through_the_li
 class ReleaseWorkGraphTests(unittest.TestCase):
     def setUp(self):
         self.repo = Path(tempfile.mkdtemp(prefix="fa-release-graph-"))
+        self.addCleanup(shutil.rmtree, self.repo, ignore_errors=True)
         self.git("init", "-q")
         self.git("config", "user.name", "Release graph fixture")
         self.git("config", "user.email", "release-graph@example.invalid")
@@ -930,8 +932,19 @@ waiver = "forbidden"
         self.assertEqual(stale_blob["blob_mismatches"][0]["expected"], fnd_blob_a)
         self.assertNotEqual(stale_blob["blob_mismatches"][0]["actual"], fnd_blob_a)
 
-        stale_tree = self.audit(commit_b, 1, extra_args=("--expect-tree", tree_a))
+        stale_tree = self.audit(
+            commit_b,
+            1,
+            extra_args=(
+                "--expect-tree",
+                tree_a,
+                "--expect-blob",
+                f"registries/foundation_dependencies.toml={fnd_blob_a}",
+            ),
+        )
         self.assertEqual(stale_tree["reason"], "stale_or_mismatched_tree")
+        self.assertEqual(stale_tree["release_qualification"]["status"], "unqualified")
+        self.assertEqual(len(stale_tree["blob_mismatches"]), 1)
 
         # Malformed --expect-blob -> UNRUN (exit 2).
         bad_arg = self.audit(commit_b, 2, extra_args=("--expect-blob", "not-a-valid-spec"))
@@ -1091,15 +1104,59 @@ waiver = "forbidden"
         bad_impl = self.audit("HEAD", 1)
         self.assertEqual(bad_impl["reason"], "missing_implementation_path")
 
+        # 7b. Dangling owner in scoped_owners MUST mark goal claim_status="failed" and populate failed_claims.
+        self.write_scoreboard(goal_overrides={
+            "V02": {
+                "scope": "release_scoped",
+                "required_owners": ["fa-2ihd"],
+                "scoped_owners": ["fa-ghost99"],
+                "exclusion_scope": "Scoped exclusion with dangling owner",
+            }
+        })
+        self.commit("Dangling scoped_owners bead on V02")
+        bad_scoped = self.audit("HEAD", 1)
+        self.assertEqual(bad_scoped["reason"], "missing_or_stale_reference")
+        v02_bad = {g["goal"]: g for g in bad_scoped["vision_claims"]["per_goal"]}["V02"]
+        self.assertEqual(v02_bad["claim_status"], "failed")
+        self.assertTrue(any(f.get("goal") == "V02" and f.get("owner") == "fa-ghost99"
+                            for f in bad_scoped["vision_claims"]["failed_claims"]))
+
+        # 7c. Missing required_owner emits ONE clean unreachable_vision_claim_owner (result=missing_owner).
+        self.write_scoreboard(goal_overrides={"V01": {"required_owners": ["fa-ghostreq"]}})
+        self.commit("Dangling required_owners bead on V01")
+        bad_req = self.audit("HEAD", 1)
+        self.assertEqual(bad_req["reason"], "unreachable_vision_claim_owner")
+        v01_fails = [f for f in bad_req["vision_claims"]["failed_claims"] if f.get("goal") == "V01"]
+        self.assertEqual(len(v01_fails), 1)
+        self.assertEqual(v01_fails[0]["result"], "missing_owner")
+
+        # 7d. reconciled_owners requires reconciliation_note; valid directory impl path passes.
+        self.write_scoreboard(goal_overrides={
+            "V01": {"reconciled_owners": ["fa-0hs4.6"]},
+        })
+        self.commit("reconciled_owners without reconciliation_note on V01")
+        no_rec_note = self.audit("HEAD", 1)
+        self.assertEqual(no_rec_note["reason"], "unscoped_vision_claim")
+
         # 8. Positive limited-scope control: explicit scoped V03/V39 + conditional V38 +
-        #    downstream exclusion DOWNSTREAM-WASTE (fa-r8zg.12) PASS without inflating to covered.
-        self.write_scoreboard()
+        #    reconciled_owners with note + directory impl path + downstream exclusion
+        #    DOWNSTREAM-WASTE (fa-r8zg.12) PASS without inflating to covered.
+        self.write_scoreboard(goal_overrides={
+            "V01": {
+                "implementation": ["crates/fa-conformance/tests"],
+                "reconciled_owners": ["fa-0hs4.6"],
+                "reconciliation_note": "Superseded historical scale task tracked under V38 conditional scope.",
+            }
+        })
         commit_lim = self.commit("Explicit limited-scope V01-V40 claims with downstream exclusion")
         lim_ok = self.audit("HEAD", 0)
         by_goal = {g["goal"]: g for g in lim_ok["vision_claims"]["per_goal"]}
+        self.assertEqual(by_goal["V01"]["claim_status"], "covered_release_claim")
+        self.assertEqual(by_goal["V01"]["reconciled_owners"][0]["owner"], "fa-0hs4.6")
         self.assertEqual(by_goal["V03"]["claim_status"], "scoped_limited_claim")
         self.assertEqual(by_goal["V38"]["claim_status"], "conditional_unqualified")
         self.assertEqual(by_goal["V39"]["claim_status"], "scoped_limited_claim")
+        self.assertEqual(lim_ok["graph_coverage"]["vision_deferred_excluded_claims"], 0)
         self.assertEqual(lim_ok["vision_claims"]["downstream_exclusions"][0]["id"], "DOWNSTREAM-WASTE")
         self.assertEqual(lim_ok["vision_claims"]["downstream_exclusions"][0]["owner"], "fa-r8zg.12")
         self.assertFalse(lim_ok["vision_claims"]["downstream_exclusions"][0]["reachable_from_release"])
