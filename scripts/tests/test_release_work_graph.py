@@ -1,4 +1,5 @@
-"""Pin the release graph audit's failure and provenance boundaries."""
+"""Pin the release graph audit's failure, invariant-activation, conditional-foundation,
+and single-tree provenance boundaries (beads fa-nfq2.2, fa-kal6)."""
 
 import json
 from pathlib import Path
@@ -8,8 +9,17 @@ import tempfile
 import unittest
 
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(__file__).resolve().parents[1] / "release_work_graph.py"
-OWNERS = {"G1-05": "fa-2ihd", "G3-03": "fa-651f", "GOV-02": "fa-ygj2", "GOV-03": "fa-0hs4.3"}
+OWNERS = {
+    "G1-04": "fa-nl7",
+    "G1-05": "fa-2ihd",
+    "G2-07": "fa-0x0",
+    "G3-03": "fa-651f",
+    "GOV-02": "fa-ygj2",
+    "GOV-03": "fa-0hs4.3",
+}
+LIMIT_CELL_TEST = "concurrent_posts_on_a_limited_account_conflict_through_the_limit_cell_cas_in_both_orders"
 
 
 class ReleaseWorkGraphTests(unittest.TestCase):
@@ -21,49 +31,439 @@ class ReleaseWorkGraphTests(unittest.TestCase):
         self.git("config", "commit.gpgsign", "false")
         self.git("config", "core.hooksPath", "/dev/null")
         self.graph = self.repo / ".beads/issues.jsonl"
-        self.graph.parent.mkdir()
+        self.graph.parent.mkdir(parents=True, exist_ok=True)
+        (self.repo / "registries").mkdir(parents=True, exist_ok=True)
+        (self.repo / "crates/fa-conformance/tests").mkdir(parents=True, exist_ok=True)
+        self.write_scoreboard()
+        self.write_verbs()
+        self.write_stack_lock()
+        self.write_evidence_artifacts()
+        self.write_conformance()
+        self.write_foundations()
+        self.write_invariants()
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(
+            ["git", *args],
+            cwd=cwd or self.repo,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout.strip()
+
+    def write_scoreboard(self):
         scoreboard = self.repo / "registries/scoreboard.toml"
-        scoreboard.parent.mkdir()
-        scoreboard.write_text("\n".join(
-            f'[[{"governance_row" if criterion.startswith("GOV-") else "gate_criterion"}]]\n'
-            f'id = "{criterion}"\nexpected = "absent"\nbead = "{owner}"\n'
-            for criterion, owner in OWNERS.items()
-        ), encoding="utf-8")
+        scoreboard.write_text(
+            "\n".join(
+                f'[[{"governance_row" if criterion.startswith("GOV-") else "gate_criterion"}]]\n'
+                f'id = "{criterion}"\nexpected = "absent"\nbead = "{owner}"\n'
+                for criterion, owner in OWNERS.items()
+            ),
+            encoding="utf-8",
+        )
 
-    def git(self, *args):
-        return subprocess.run(["git", *args], cwd=self.repo, check=True,
-                              capture_output=True, text=True, timeout=30).stdout.strip()
+    def write_verbs(self, verbs=("post", "query", "verify")):
+        lines = ["schema_version = 1\n"]
+        for name in verbs:
+            lines.append(f'[[verb]]\nname = "{name}"\n')
+        (self.repo / "registries/verbs.toml").write_text("\n".join(lines), encoding="utf-8")
 
-    def write_graph(self, relation="blocks", cycle=False):
+    def write_stack_lock(self, fgdb_rev="1f854205dae212914a8a41ef53053b8b4d8e201a"):
+        (self.repo / "franken-stack.lock").write_text(
+            f'schema_version = 1\n\n[[foundation]]\nname = "frankengraphdb"\nrev = "{fgdb_rev}"\n',
+            encoding="utf-8",
+        )
+
+    def write_evidence_artifacts(self, extra_artifacts=""):
+        (self.repo / "registries/evidence_artifacts.toml").write_text(
+            "schema_version = 1\n" + extra_artifacts,
+            encoding="utf-8",
+        )
+
+    def write_conformance(self, test_names=(LIMIT_CELL_TEST,)):
+        body = "\n".join(f"#[test]\nfn {name}() {{}}\n" for name in test_names)
+        (self.repo / "crates/fa-conformance/tests/substrate.rs").write_text(
+            body, encoding="utf-8"
+        )
+
+    def write_foundations(
+        self,
+        esc_upstream="planned",
+        esc_fa_status="interim",
+        esc_posture="per-limited-account `LimitCell` reservation cells updated by CAS (§5.5, §0.4 decision 7)",
+        esc_switch_over="registered decision row; abort-rate gate reported in both",
+        esc_tracking="fa-s30",
+        esc_tests=(LIMIT_CELL_TEST,),
+    ):
+        tests_toml = json.dumps(list(esc_tests))
+        content = f"""schema_version = 1
+
+[[capability]]
+row = "R-WARDEN"
+capability = "Macaroon caveats"
+status = "Partial"
+posture = "Steward pre-observation refusal"
+switch_over = "adopt compiled caveats"
+foundation = "frankengraphdb"
+upstream = "partial"
+fa_status = "interim"
+tracking = "fa-llx"
+
+[[capability]]
+row = "R-ERASE"
+capability = "ErasureCutSpec and typed tombstones"
+status = "Planned"
+posture = "ErasureCut refused FA-REF-088"
+switch_over = "enable the intent; FA-INV-14 erasure clauses go live"
+foundation = "frankengraphdb"
+upstream = "planned"
+fa_status = "interim"
+tracking = "fa-v74"
+
+[[capability]]
+row = "R-KEY"
+capability = "Per-party subject key lifecycle"
+status = "Planned"
+posture = "three-line book keys"
+switch_over = "adopt subject key lifecycle"
+foundation = "frankengraphdb"
+upstream = "planned"
+fa_status = "interim"
+tracking = "fa-v74"
+
+[[capability]]
+row = "R-ESC"
+capability = "Escrow domains (balance limits without hot locks)"
+status = "Planned"
+posture = "{esc_posture}"
+switch_over = "{esc_switch_over}"
+foundation = "frankengraphdb"
+upstream = "{esc_upstream}"
+fa_status = "{esc_fa_status}"
+tracking = "{esc_tracking}"
+conformance_tests = {tests_toml}
+"""
+        (self.repo / "registries/foundation_dependencies.toml").write_text(
+            content, encoding="utf-8"
+        )
+
+    def write_invariants(
+        self,
+        whole_entry_act=("fa-5c1",),
+        access_log_act=("fa-7dw",),
+        erasure_act=("fa-v74",),
+        by_ref_act=("fa-oimc",),
+        report_replay_act=("fa-oimc", "fa-v74"),
+        intent_outcome_act=("fa-nl7",),
+        escrow_status="dormant",
+        escrow_owner="fa-0mft",
+        escrow_checkers=(),
+        escrow_negatives=(),
+        escrow_artifact=None,
+        escrow_activating=("fa-0mft",),
+        include_whole_entry=True,
+        duplicate_whole_entry=False,
+        shipped_query_clauses=("FA-INV-10.core",),
+        waiver_value="forbidden",
+    ):
+        escrow_lines = [
+            '[[clause]]',
+            'invariant = "FA-INV-15"',
+            'id = "escrow"',
+            f'status = "{escrow_status}"',
+            'first_gate = "G3"',
+            f'waiver = "{waiver_value}"',
+        ]
+        if escrow_status == "live":
+            if escrow_owner:
+                escrow_lines.append(f'owner = "{escrow_owner}"')
+            if escrow_checkers:
+                escrow_lines.append(f"checkers = {json.dumps(list(escrow_checkers))}")
+            if escrow_negatives:
+                escrow_lines.append(f"negatives = {json.dumps(list(escrow_negatives))}")
+            if escrow_artifact:
+                escrow_lines.append(f'artifact = "{escrow_artifact}"')
+        else:
+            escrow_lines.append(f"activating = {json.dumps(list(escrow_activating))}")
+        escrow_block = "\n".join(escrow_lines)
+
+        whole_entry_block = ""
+        if include_whole_entry:
+            single = (
+                '[[clause]]\n'
+                'invariant = "FA-INV-10"\n'
+                'id = "whole-entry"\n'
+                'status = "dormant"\n'
+                'first_gate = "G3"\n'
+                f"activating = {json.dumps(list(whole_entry_act))}\n"
+                'waiver = "forbidden"\n'
+            )
+            whole_entry_block = single + (("\n" + single) if duplicate_whole_entry else "")
+
+        content = f"""schema_version = 1
+
+[gate_g1]
+clauses = ["FA-INV-05.evidence-minimum", "FA-INV-09.core", "FA-INV-10.core", "FA-INV-11.core", "FA-INV-14.leaf-envelope", "FA-INV-14.consistency", "FA-INV-15.core"]
+
+[shipped_capabilities]
+post = ["FA-INV-05.evidence-minimum", "FA-INV-09.core", "FA-INV-10.core", "FA-INV-15.core"]
+query = {json.dumps(list(shipped_query_clauses))}
+verify = ["FA-INV-11.core", "FA-INV-14.leaf-envelope", "FA-INV-14.consistency"]
+
+[[invariant]]
+id = "FA-INV-05"
+[[invariant]]
+id = "FA-INV-09"
+[[invariant]]
+id = "FA-INV-10"
+[[invariant]]
+id = "FA-INV-11"
+[[invariant]]
+id = "FA-INV-14"
+[[invariant]]
+id = "FA-INV-15"
+
+[[clause]]
+invariant = "FA-INV-05"
+id = "evidence-minimum"
+status = "live"
+first_gate = "G1"
+owner = "fa-lp6"
+checkers = ["c1"]
+negatives = ["n1"]
+waiver = "forbidden"
+
+[[clause]]
+invariant = "FA-INV-05"
+id = "by-reference-downgrade"
+status = "dormant"
+first_gate = "G3"
+activating = {json.dumps(list(by_ref_act))}
+waiver = "forbidden"
+
+[[clause]]
+invariant = "FA-INV-09"
+id = "core"
+status = "live"
+first_gate = "G1"
+owner = "fa-op5"
+checkers = ["c2"]
+negatives = ["n2"]
+waiver = "forbidden"
+
+[[clause]]
+invariant = "FA-INV-09"
+id = "intent-outcome"
+status = "dormant"
+first_gate = "G2"
+activating = {json.dumps(list(intent_outcome_act))}
+waiver = "forbidden"
+
+[[clause]]
+invariant = "FA-INV-10"
+id = "core"
+status = "live"
+first_gate = "G1"
+owner = "fa-llx"
+checkers = ["c3"]
+negatives = ["n3"]
+waiver = "forbidden"
+
+{whole_entry_block}
+
+[[clause]]
+invariant = "FA-INV-10"
+id = "access-log"
+status = "dormant"
+first_gate = "G3"
+activating = {json.dumps(list(access_log_act))}
+waiver = "forbidden"
+
+[[clause]]
+invariant = "FA-INV-11"
+id = "core"
+status = "live"
+first_gate = "G1"
+owner = "fa-we7"
+checkers = ["c4"]
+negatives = ["n4"]
+waiver = "forbidden"
+
+[[clause]]
+invariant = "FA-INV-11"
+id = "report-replay"
+status = "dormant"
+first_gate = "G3"
+activating = {json.dumps(list(report_replay_act))}
+waiver = "forbidden"
+
+[[clause]]
+invariant = "FA-INV-14"
+id = "leaf-envelope"
+status = "live"
+first_gate = "G1"
+owner = "fa-l3c"
+checkers = ["c5"]
+negatives = ["n5"]
+waiver = "forbidden"
+
+[[clause]]
+invariant = "FA-INV-14"
+id = "consistency"
+status = "live"
+first_gate = "G1"
+owner = "fa-l3c"
+checkers = ["c6"]
+negatives = ["n6"]
+waiver = "forbidden"
+
+[[clause]]
+invariant = "FA-INV-14"
+id = "erasure"
+status = "dormant"
+first_gate = "G3"
+activating = {json.dumps(list(erasure_act))}
+waiver = "forbidden"
+
+[[clause]]
+invariant = "FA-INV-15"
+id = "core"
+status = "live"
+first_gate = "G1"
+owner = "fa-rqe"
+checkers = ["c7"]
+negatives = ["n7"]
+waiver = "forbidden"
+
+[[clause]]
+invariant = "FA-INV-15"
+id = "limits"
+status = "live"
+first_gate = "G2"
+owner = "fa-rqe"
+checkers = ["c8"]
+negatives = ["n8"]
+waiver = "forbidden"
+
+{escrow_block}
+"""
+        (self.repo / "registries/invariants.toml").write_text(content, encoding="utf-8")
+
+    def write_graph(
+        self,
+        relation="blocks",
+        cycle=False,
+        scoped_edge="blocks",
+        erasure_edge="blocks",
+        alt_scoped_edge=None,
+        escrow_edge=None,
+        closed_ids=("fa-2ihd", "fa-s30"),
+        repin_title="Re-pin FrankenGraphDB (351 commits behind b323bd17)",
+    ):
         edges = {
             "fa-nfq2": [("blocks", "fa-wwip"), ("blocks", "fa-0hs4.3"), ("blocks", "fa-ygj2")],
-            "fa-wwip": [("blocks", "fa-bridge"), ("blocks", "fa-0hs4.2")],
+            "fa-wwip": [
+                ("blocks", "fa-bridge"),
+                ("blocks", "fa-0hs4.2"),
+                ("blocks", "fa-nl7"),
+                ("blocks", "fa-7dw"),
+                ("blocks", "fa-oimc"),
+                ("blocks", "fa-y6eu"),
+            ],
             "fa-bridge": [("blocks", "fa-ubl0.3")],
+            "fa-y6eu": [("blocks", "fa-91gh")],
+            "fa-91gh": [("blocks", "fa-newk")],
+            "fa-7dw": [("blocks", "fa-0x0")],
+            "fa-5c1": [("blocks", "fa-llx")],
+            "fa-s30": [("blocks", "fa-llx")],
+            "fa-newk": [],
         }
         if relation is not None:
             edges["fa-bridge"].extend((relation, target) for target in ("fa-2ihd", "fa-651f"))
+        if scoped_edge is not None:
+            edges["fa-91gh"].append((scoped_edge, "fa-5c1"))
+        if erasure_edge is not None:
+            edges["fa-newk"].append((erasure_edge, "fa-v74"))
+        if alt_scoped_edge is not None:
+            edges["fa-nfq2"].append(("blocks", "fa-alt-reader"))
+            edges["fa-alt-reader"] = [(alt_scoped_edge, "fa-5c1")]
+        if escrow_edge is not None:
+            edges["fa-nfq2"].append((escrow_edge, "fa-0mft"))
         if cycle:
             edges["fa-ubl0.3"] = [("blocks", "fa-nfq2")]
-        ids = set(edges) | set(OWNERS.values()) | {"fa-0hs4.2", "fa-ubl0.3"}
-        rows = [dict(id=issue, status="closed" if issue == "fa-2ihd" else "open",
-                     dependencies=[dict(issue_id=issue, depends_on_id=target, type=kind)
-                                   for kind, target in edges.get(issue, ())])
-                for issue in sorted(ids)]
+
+        ids = (
+            set(edges)
+            | set(OWNERS.values())
+            | {
+                "fa-0hs4.2",
+                "fa-ubl0.3",
+                "fa-lp6",
+                "fa-op5",
+                "fa-llx",
+                "fa-we7",
+                "fa-l3c",
+                "fa-rqe",
+                "fa-5c1",
+                "fa-7dw",
+                "fa-oimc",
+                "fa-v74",
+                "fa-0mft",
+                "fa-s30",
+            }
+        )
+        closed_set = set(closed_ids)
+        rows = []
+        for issue in sorted(ids):
+            row = dict(
+                id=issue,
+                status="closed" if issue in closed_set else "open",
+                dependencies=[
+                    dict(issue_id=issue, depends_on_id=target, type=kind)
+                    for kind, target in edges.get(issue, ())
+                ],
+            )
+            if issue == "fa-0mft":
+                row["title"] = repin_title
+                row["description"] = "Historical pin b323bd17 behind upstream c6b17db3."
+            rows.append(row)
         self.graph.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 
-    def commit(self, message):
-        self.git("add", ".beads/issues.jsonl", "registries/scoreboard.toml")
+    def commit(self, message, add_all=True):
+        if add_all:
+            self.git(
+                "add",
+                ".beads/issues.jsonl",
+                "registries/scoreboard.toml",
+                "registries/invariants.toml",
+                "registries/verbs.toml",
+                "registries/foundation_dependencies.toml",
+                "registries/evidence_artifacts.toml",
+                "franken-stack.lock",
+                "crates/fa-conformance/tests/substrate.rs",
+            )
         self.git("commit", "-qm", message)
         return self.git("rev-parse", "HEAD")
 
-    def audit(self, revision, expected_status):
-        result = subprocess.run([sys.executable, "-B", SCRIPT, revision], cwd=self.repo,
-                                check=False, capture_output=True, text=True, timeout=30)
+    def audit(self, revision, expected_status, extra_args=(), cwd=None):
+        result = subprocess.run(
+            [sys.executable, "-B", SCRIPT, revision, *extra_args],
+            cwd=cwd or self.repo,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
         self.assertEqual(result.returncode, expected_status, result.stdout + result.stderr)
         try:
             return json.loads(result.stdout)
         except json.JSONDecodeError as exc:
             self.fail(f"Invalid graph receipt: {exc}\n{result.stdout}\n{result.stderr}")
+
+    # ------------------------------------------------------------------
+    # Preserved fa-nfq2.2 acceptance tests
+    # ------------------------------------------------------------------
 
     def test_release_work_graph_rejects_missing_mandatory_blocking_path(self):
         self.write_graph(relation=None)
@@ -78,8 +478,17 @@ class ReleaseWorkGraphTests(unittest.TestCase):
         self.assertIn("fa-ubl0.3", receipt["cycle"])
 
     def test_release_work_graph_rejects_informational_edges_and_wrong_snapshot(self):
-        self.git("add", "registries/scoreboard.toml")
-        self.git("commit", "-qm", "Release registry before the graph was tracked")
+        self.git(
+            "add",
+            "registries/scoreboard.toml",
+            "registries/invariants.toml",
+            "registries/verbs.toml",
+            "registries/foundation_dependencies.toml",
+            "registries/evidence_artifacts.toml",
+            "franken-stack.lock",
+            "crates/fa-conformance/tests/substrate.rs",
+        )
+        self.commit("Release registry before the graph was tracked", add_all=False)
         self.assertEqual(self.audit("HEAD", 2)["result"], "UNRUN")
         self.write_graph(relation="parent-child")
         historical = self.commit("Earlier graph reaches two owners only by informational edges")
@@ -114,6 +523,328 @@ class ReleaseWorkGraphTests(unittest.TestCase):
         self.assertEqual(checks["G1-05"]["owner_status"], "closed")
         self.assertEqual(checks["GENESIS-OBSERVED"]["blocking_path"], ["fa-wwip", "fa-bridge", "fa-ubl0.3"])
         self.assertEqual(checks["TIER-1"]["blocking_path"], ["fa-wwip", "fa-0hs4.2"])
+
+    # ------------------------------------------------------------------
+    # fa-kal6 acceptance tests
+    # ------------------------------------------------------------------
+
+    def test_release_rejects_unreachable_required_invariant_activators(self):
+        # 1. Reproduce the old green 25-check graph where fa-5c1 and fa-v74 are unreachable.
+        self.write_graph(scoped_edge=None, erasure_edge=None)
+        self.commit("Old green graph missing fa-5c1 and fa-v74 blocking paths")
+        old_green = self.audit("HEAD", 1)
+        self.assertTrue(old_green["graph_coverage"]["legacy_25_passed"])
+        self.assertEqual(old_green["reason"], "unreachable_invariant_activator")
+        missing_pairs = {(m["clause"], m["owner"]) for m in old_green["missing_invariant_activators"]}
+        self.assertEqual(
+            missing_pairs,
+            {
+                ("FA-INV-10.whole-entry", "fa-5c1"),
+                ("FA-INV-11.report-replay", "fa-v74"),
+                ("FA-INV-14.erasure", "fa-v74"),
+            },
+        )
+
+        # 2. Add the required reader blocking paths: graph passes while qualification stays unqualified.
+        self.write_graph(scoped_edge="blocks", erasure_edge="blocks")
+        self.commit("Add required reader paths to fa-5c1 and fa-v74")
+        repaired = self.audit("HEAD", 0)
+        self.assertEqual(repaired["graph_coverage"]["status"], "PASS")
+        self.assertEqual(repaired["activation"]["status"], "incomplete")
+        self.assertEqual(repaired["observed_verdicts"]["status"], "unobserved")
+        self.assertEqual(repaired["release_qualification"]["status"], "unqualified")
+        inv_map = {c["clause"]: c for c in repaired["invariant_checks"]}
+        replay_acts = {a["owner"]: a["blocking_path"] for a in inv_map["FA-INV-11.report-replay"]["activators"]}
+        self.assertEqual(replay_acts["fa-oimc"], ["fa-nfq2", "fa-wwip", "fa-oimc"])
+        self.assertEqual(replay_acts["fa-v74"], ["fa-nfq2", "fa-wwip", "fa-y6eu", "fa-91gh", "fa-newk", "fa-v74"])
+
+        # 3. Downgrade only fa-91gh -> fa-5c1 to related: old 25 checks pass, new audit fails.
+        self.write_graph(scoped_edge="related", erasure_edge="blocks")
+        self.commit("Downgrade scoped-read edge to related")
+        rel_scoped = self.audit("HEAD", 1)
+        self.assertTrue(rel_scoped["graph_coverage"]["legacy_25_passed"])
+        self.assertEqual(rel_scoped["reason"], "unreachable_invariant_activator")
+        self.assertEqual(
+            [(m["clause"], m["owner"], m["result"]) for m in rel_scoped["missing_invariant_activators"]],
+            [("FA-INV-10.whole-entry", "fa-5c1", "informational_edge_only")],
+        )
+
+        # 4. Downgrade only fa-newk -> fa-v74 to related: multi-activator FA-INV-11.report-replay + FA-INV-14.erasure fail.
+        self.write_graph(scoped_edge="blocks", erasure_edge="related")
+        self.commit("Downgrade erasure edge to related")
+        rel_erase = self.audit("HEAD", 1)
+        self.assertTrue(rel_erase["graph_coverage"]["legacy_25_passed"])
+        self.assertEqual(
+            {(m["clause"], m["owner"], m["result"]) for m in rel_erase["missing_invariant_activators"]},
+            {
+                ("FA-INV-11.report-replay", "fa-v74", "informational_edge_only"),
+                ("FA-INV-14.erasure", "fa-v74", "informational_edge_only"),
+            },
+        )
+
+        # 5. Alternate valid blocking path control: downgrade primary route while alternate route stays blocks -> PASS,
+        #    then downgrade the final alternate route -> FAIL.
+        self.write_graph(scoped_edge="related", erasure_edge="blocks", alt_scoped_edge="blocks")
+        self.commit("Alternate blocking path witnesses fa-5c1 after primary edge downgraded")
+        alt_pass = self.audit("HEAD", 0)
+        alt_whole = {c["clause"]: c for c in alt_pass["invariant_checks"]}["FA-INV-10.whole-entry"]
+        self.assertEqual(alt_whole["activators"][0]["blocking_path"], ["fa-nfq2", "fa-alt-reader", "fa-5c1"])
+        self.write_graph(scoped_edge="related", erasure_edge="blocks", alt_scoped_edge="related")
+        self.commit("Downgrade final alternate blocking path to related")
+        alt_fail = self.audit("HEAD", 1)
+        self.assertEqual(alt_fail["reason"], "unreachable_invariant_activator")
+
+        # 6. Swap two activating owners while preserving count: reject mutation.
+        self.write_graph(scoped_edge="blocks", erasure_edge="blocks")
+        self.write_invariants(whole_entry_act=("fa-v74",), erasure_act=("fa-5c1",))
+        self.commit("Swap fa-5c1 and fa-v74 activating owners while preserving reachable count")
+        swapped = self.audit("HEAD", 1)
+        self.assertEqual(swapped["reason"], "activating_owner_mismatch")
+
+        # 7. Inject a duplicate clause ID: reject mutation.
+        self.write_invariants(duplicate_whole_entry=True)
+        self.commit("Inject duplicate FA-INV-10.whole-entry clause")
+        dup = self.audit("HEAD", 1)
+        self.assertEqual(dup["reason"], "duplicate_clause_id")
+
+        # 8. Silent removal of mandatory clause: reject mutation.
+        self.write_invariants(include_whole_entry=False)
+        self.commit("Silently delete FA-INV-10.whole-entry")
+        removed = self.audit("HEAD", 1)
+        self.assertEqual(removed["reason"], "missing_mandatory_clause")
+
+        # 9. Shipped capability depends on a dormant clause EVEN AFTER its activating bead closes.
+        self.write_invariants(shipped_query_clauses=("FA-INV-10.core", "FA-INV-10.whole-entry"))
+        self.write_graph(closed_ids=("fa-2ihd", "fa-s30", "fa-5c1"))
+        self.commit("Shipped query depends on dormant whole-entry after fa-5c1 closes")
+        shipped_dormant = self.audit("HEAD", 1)
+        self.assertEqual(shipped_dormant["reason"], "shipped_capability_depends_on_dormant_clause")
+        self.assertEqual(shipped_dormant["activation"]["shipped_dormant_violations"][0]["activating_statuses"]["fa-5c1"], "closed")
+
+        # 10. Dangling activator ID must fail.
+        self.write_invariants(whole_entry_act=("fa-ghost",))
+        self.write_graph()
+        self.commit("Dangling activator ID fa-ghost")
+        dangling = self.audit("HEAD", 1)
+        self.assertEqual(dangling["reason"], "unreachable_invariant_activator")
+        self.assertEqual(dangling["missing_invariant_activators"][0]["result"], "missing_owner")
+
+        print(json.dumps({
+            "event": "kal6_split_log",
+            "case": "release_rejects_unreachable_required_invariant_activators",
+            "accepted": [
+                {"case": "repaired_reader_paths", "exit": 0, "tree": repaired["tree"],
+                 "manifest_digest": repaired["manifest_digest"], "paths": replay_acts},
+                {"case": "alternate_blocking_route", "exit": 0, "tree": alt_pass["tree"],
+                 "path": alt_whole["activators"][0]["blocking_path"]},
+            ],
+            "rejected": [
+                {"case": "old_green_missing_paths", "exit": 1, "reason": old_green["reason"], "tree": old_green["tree"]},
+                {"case": "downgrade_fa_5c1_related", "exit": 1, "reason": rel_scoped["reason"], "tree": rel_scoped["tree"]},
+                {"case": "downgrade_fa_v74_related", "exit": 1, "reason": rel_erase["reason"], "tree": rel_erase["tree"]},
+                {"case": "downgrade_final_alt_route", "exit": 1, "reason": alt_fail["reason"], "tree": alt_fail["tree"]},
+                {"case": "swapped_activating_owners", "exit": 1, "reason": swapped["reason"], "tree": swapped["tree"]},
+                {"case": "duplicate_clause_id", "exit": 1, "reason": dup["reason"], "tree": dup["tree"]},
+                {"case": "silent_removal_mandatory_clause", "exit": 1, "reason": removed["reason"], "tree": removed["tree"]},
+                {"case": "shipped_dormant_after_close", "exit": 1, "reason": shipped_dormant["reason"], "tree": shipped_dormant["tree"]},
+                {"case": "dangling_activator_id", "exit": 1, "reason": dangling["reason"], "tree": dangling["tree"]},
+            ],
+        }, sort_keys=True))
+
+        # 11. Live repository historical counterexample at c0f0907e (if present in enclosing checkout).
+        if (REPO_ROOT / ".git").exists():
+            c0 = subprocess.run(
+                ["git", "rev-parse", "--verify", "c0f0907ee3507aa941ca96dfc6e7e3a9022cbd44^{commit}"],
+                cwd=REPO_ROOT,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if c0.returncode == 0:
+                hist = self.audit("c0f0907ee3507aa941ca96dfc6e7e3a9022cbd44", 1, cwd=REPO_ROOT)
+                self.assertTrue(hist["graph_coverage"]["legacy_25_passed"])
+                hist_missing = {(m["clause"], m["owner"]) for m in hist["missing_invariant_activators"]}
+                self.assertIn(("FA-INV-10.whole-entry", "fa-5c1"), hist_missing)
+                self.assertIn(("FA-INV-14.erasure", "fa-v74"), hist_missing)
+                self.assertIn(("FA-INV-11.report-replay", "fa-v74"), hist_missing)
+                self.assertEqual(hist["conditional_escrow"]["result"], "verified_interim")
+
+    def test_release_does_not_inflate_conditional_escrow_status(self):
+        # 1. Legitimate verified interim case: R-ESC planned/interim, LimitCell CAS conformance present,
+        #    fa-s30 tracking closed, fa-0mft NOT forced onto fa-nfq2 blocking path and pin reconciled.
+        self.write_graph(escrow_edge=None)
+        self.commit("Verified interim R-ESC with LimitCell CAS conformance")
+        interim = self.audit("HEAD", 0)
+        esc = interim["conditional_escrow"]
+        self.assertEqual(esc["result"], "verified_interim")
+        self.assertEqual(esc["applicable_posture"], "conditional_interim")
+        self.assertFalse(esc["promotes_to_live"])
+        self.assertEqual(esc["waiver"], "none")
+        self.assertEqual(esc["interim_tracking"], "fa-s30")
+        self.assertEqual(esc["repin_reconciliation"][0]["status"], "superseded_pin_description")
+        self.assertEqual(interim["release_qualification"]["status"], "unqualified")
+
+        # 2. Flip R-ESC to live while upstream is still planned -> reject inflation.
+        self.write_foundations(esc_upstream="planned", esc_fa_status="live")
+        self.commit("Inflate R-ESC fa_status=live while upstream=planned")
+        inflated = self.audit("HEAD", 1)
+        self.assertIn(inflated["reason"], ("inflated_foundation_status", "unverified_escrow_live_switch"))
+        self.assertEqual(inflated["conditional_escrow"]["result"], "rejected_unverified_live_switch")
+
+        # 3. Flip both R-ESC and FA-INV-15.escrow to live with no live owner/checkers/conflict/abort-rate evidence -> reject.
+        self.write_foundations(esc_upstream="live", esc_fa_status="live")
+        self.write_invariants(
+            escrow_status="live",
+            escrow_owner="fa-0mft",
+            escrow_checkers=("fa-conformance::tests/substrate.rs::escrow_live",),
+            escrow_negatives=("fa-conformance::tests/substrate.rs::escrow_conflict",),
+            escrow_artifact=None,
+        )
+        self.commit("Flip R-ESC live without blocking owner or abort-rate evidence")
+        no_ev = self.audit("HEAD", 1)
+        self.assertEqual(no_ev["reason"], "unverified_escrow_live_switch")
+        self.assertFalse(no_ev["conditional_escrow"]["promotes_to_live"])
+
+        # 4. Missing conformance test in crates/fa-conformance/tests/substrate.rs -> reject interim.
+        self.write_foundations(esc_upstream="planned", esc_fa_status="interim")
+        self.write_invariants(escrow_status="dormant")
+        self.write_conformance(test_names=())
+        self.commit("Remove LimitCell CAS conformance test")
+        no_ct = self.audit("HEAD", 1)
+        self.assertEqual(no_ct["reason"], "missing_conformance_test")
+
+        # 5. Unknown applicability value -> reject.
+        self.write_conformance(test_names=(LIMIT_CELL_TEST,))
+        self.write_foundations(esc_upstream="experimental", esc_fa_status="interim")
+        self.commit("Unknown upstream applicability on R-ESC")
+        bad_app = self.audit("HEAD", 1)
+        self.assertEqual(bad_app["reason"], "unknown_applicability")
+
+        # 6. Waiver attempt on FA-INV-15.escrow -> reject.
+        self.write_foundations(esc_upstream="planned", esc_fa_status="interim")
+        self.write_invariants(escrow_status="dormant", waiver_value="allowed")
+        self.commit("Attempt waiver on FA-INV-15.escrow")
+        waived = self.audit("HEAD", 1)
+        self.assertEqual(waived["reason"], "waiver_forbidden")
+
+        # 7. Complete legitimate live escrow switch control: live upstream, reachable owner,
+        #    checkers, conflict negatives, live conformance test, and abort-rate artifact -> PASS.
+        self.write_foundations(esc_upstream="live", esc_fa_status="live")
+        self.write_evidence_artifacts(
+            '\n[[artifact]]\nid = "FA-ART-BENCH-ESC-01"\nkind = "benchmark"\n'
+        )
+        self.write_invariants(
+            escrow_status="live",
+            escrow_owner="fa-0mft",
+            escrow_checkers=("fa-conformance::tests/substrate.rs::escrow_live",),
+            escrow_negatives=("fa-conformance::tests/substrate.rs::escrow_conflict",),
+            escrow_artifact="FA-ART-BENCH-ESC-01",
+            waiver_value="forbidden",
+        )
+        self.write_graph(escrow_edge="blocks")
+        self.commit("Complete verified live escrow switch")
+        live_ok = self.audit("HEAD", 0)
+        self.assertEqual(live_ok["conditional_escrow"]["result"], "verified_live")
+        self.assertTrue(live_ok["conditional_escrow"]["promotes_to_live"])
+
+        print(json.dumps({
+            "event": "kal6_split_log",
+            "case": "release_does_not_inflate_conditional_escrow_status",
+            "accepted": [
+                {"case": "verified_interim_limit_cell_cas", "exit": 0, "tree": interim["tree"],
+                 "witness": esc["result"], "conformance_tests": esc["conformance_tests"]},
+                {"case": "complete_live_escrow_switch", "exit": 0, "tree": live_ok["tree"],
+                 "witness": live_ok["conditional_escrow"]["result"]},
+            ],
+            "rejected": [
+                {"case": "planned_inflated_to_live", "exit": 1, "reason": inflated["reason"], "tree": inflated["tree"]},
+                {"case": "live_missing_evidence", "exit": 1, "reason": no_ev["reason"], "tree": no_ev["tree"]},
+                {"case": "missing_conformance_test", "exit": 1, "reason": no_ct["reason"], "tree": no_ct["tree"]},
+                {"case": "unknown_applicability", "exit": 1, "reason": bad_app["reason"], "tree": bad_app["tree"]},
+                {"case": "waiver_attempt", "exit": 1, "reason": waived["reason"], "tree": waived["tree"]},
+            ],
+        }, sort_keys=True))
+
+    def test_release_binds_all_registries_and_evidence_to_one_tree(self):
+        self.write_graph()
+        commit_a = self.commit("Tree A with coherent registries and conformance")
+        receipt_a = self.audit("HEAD", 0)
+        tree_a = receipt_a["tree"]
+        inv_blob_a = receipt_a["invariants_blob"]
+        fnd_blob_a = receipt_a["foundations_blob"]
+        conf_blob_a = receipt_a["conformance_blob"]
+        self.assertEqual(len(receipt_a["inputs"]), 8)
+        self.assertEqual(len(receipt_a["manifest_digest"]), 64)
+
+        # Positive control: exact single-tree binding passes.
+        bound_ok = self.audit(
+            commit_a,
+            0,
+            extra_args=(
+                "--expect-tree",
+                tree_a,
+                "--expect-blob",
+                f"registries/invariants.toml={inv_blob_a}",
+                "--expect-blob",
+                f"registries/foundation_dependencies.toml={fnd_blob_a}",
+                "--expect-blob",
+                f"crates/fa-conformance/tests/substrate.rs={conf_blob_a}",
+            ),
+        )
+        self.assertEqual(bound_ok["manifest_digest"], receipt_a["manifest_digest"])
+
+        # Dirty working tree mutations cannot alter the immutable commit audit.
+        (self.repo / "registries/invariants.toml").write_text("broken = [\n", encoding="utf-8")
+        immutable_ok = self.audit(commit_a, 0)
+        self.assertEqual(immutable_ok["invariants_blob"], inv_blob_a)
+
+        # Commit B updates foundations posture comment; passing Tree A's stale blob or stale tree MUST fail.
+        self.write_invariants()
+        self.write_foundations(
+            esc_posture="per-limited-account `LimitCell` reservation cells updated by CAS (re-pinned)"
+        )
+        commit_b = self.commit("Tree B updates foundation_dependencies.toml")
+        stale_blob = self.audit(
+            commit_b,
+            1,
+            extra_args=("--expect-blob", f"registries/foundation_dependencies.toml={fnd_blob_a}"),
+        )
+        self.assertEqual(stale_blob["reason"], "stale_or_mismatched_blob")
+        self.assertEqual(stale_blob["blob_mismatches"][0]["path"], "registries/foundation_dependencies.toml")
+        self.assertEqual(stale_blob["blob_mismatches"][0]["expected"], fnd_blob_a)
+        self.assertNotEqual(stale_blob["blob_mismatches"][0]["actual"], fnd_blob_a)
+
+        stale_tree = self.audit(commit_b, 1, extra_args=("--expect-tree", tree_a))
+        self.assertEqual(stale_tree["reason"], "stale_or_mismatched_tree")
+
+        # Malformed --expect-blob -> UNRUN (exit 2).
+        bad_arg = self.audit(commit_b, 2, extra_args=("--expect-blob", "not-a-valid-spec"))
+        self.assertEqual(bad_arg["result"], "UNRUN")
+
+        # Missing required registry file in a commit -> UNRUN (exit 2).
+        self.git("rm", "-q", "registries/foundation_dependencies.toml")
+        self.commit("Commit omitting foundation_dependencies.toml", add_all=False)
+        missing_reg = self.audit("HEAD", 2)
+        self.assertEqual(missing_reg["result"], "UNRUN")
+
+        print(json.dumps({
+            "event": "kal6_split_log",
+            "case": "release_binds_all_registries_and_evidence_to_one_tree",
+            "accepted": [
+                {"case": "single_tree_exact_binding", "exit": 0, "tree": tree_a,
+                 "manifest_digest": bound_ok["manifest_digest"], "inputs": bound_ok["inputs"]},
+                {"case": "dirty_worktree_ignored", "exit": 0, "tree": immutable_ok["tree"],
+                 "invariants_blob": immutable_ok["invariants_blob"]},
+            ],
+            "rejected": [
+                {"case": "stale_blob_from_tree_a", "exit": 1, "reason": stale_blob["reason"],
+                 "mismatches": stale_blob["blob_mismatches"]},
+                {"case": "stale_tree_a_against_b", "exit": 1, "reason": stale_tree["reason"],
+                 "tree": stale_tree["tree"]},
+                {"case": "malformed_expect_blob", "exit": 2, "result": bad_arg["result"]},
+                {"case": "missing_required_registry", "exit": 2, "result": missing_reg["result"]},
+            ],
+        }, sort_keys=True))
 
 
 class GateResult(unittest.TextTestResult):

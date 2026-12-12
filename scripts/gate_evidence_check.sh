@@ -29,6 +29,12 @@
 # =============================================================================
 set -u
 
+# On macOS, Bash 5.1+ uses pipe-backed here-documents that can deadlock before
+# the embedded Python helper starts reading. Keep here-documents file-backed.
+if [[ "$OSTYPE" == darwin* ]] && (( BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1 )); then
+  BASH_COMPAT=5.0
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT_DEFAULT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=lib/gate_verdict.sh
