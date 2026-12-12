@@ -68,11 +68,11 @@ class ComposedCandidateTests(unittest.TestCase):
             '[package]\nname = "fa"\nversion = "0.0.1"\n', encoding="utf-8"
         )
         (self.repo / "crates/fa/src/book.rs").write_text(
-            "pub fn read_document_for(capability: &Capability) -> Document { todo!() }\n",
+            "pub fn read_document_for(capability: &Capability) -> Document { body() }\n",
             encoding="utf-8",
         )
         (self.repo / "crates/fa/src/async_book.rs").write_text(
-            "pub async fn read_document_async(capability: &Capability) -> DocumentRead { todo!() }\n",
+            "pub async fn read_document_async(capability: &Capability) -> DocumentRead { body() }\n",
             encoding="utf-8",
         )
         (self.repo / "crates/fa-cli/Cargo.toml").write_text(
@@ -684,6 +684,23 @@ fields = ["allocation_id:hex", "fair_value_minor:i128"]
         )
         self.assertEqual(r_branch["reason"], "request_binding_mismatch")
 
+        # 9b. Required field set to null or list-typed field passed as bare object -> FAIL.
+        obs_bad_shape = self.work / "obs-bad-shape.jsonl"
+        obs_bad_shape.write_text(
+            json.dumps({
+                "v": 1, "event": "completed_close_statements",
+                "book": "book-alpha",
+                "coordinate": {"branch": "trunk", "period": "2026-01"},
+                "data": {"close_id": None, "statements": {"statement_id": "bb22", "kind": "balance_sheet"}},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        r_bad_shape = self.run_composed(
+            commit_a, meta_ok, 1,
+            extra_args=("--observed-responses", str(obs_bad_shape)),
+        )
+        self.assertEqual(r_bad_shape["reason"], "observed_response_schema_mismatch")
+
         # 10. Negative runs never write git verdict notes.
         notes = self.git("notes", "--ref=fa-verdict", "list")
         self.assertEqual(notes, "")
@@ -779,6 +796,60 @@ fields = ["allocation_id:hex", "fair_value_minor:i128"]
         )
         self.assertEqual(r_forged["result"], "FAIL")
         self.assertEqual(r_forged["reason"], "forged_aggregate_verdict")
+
+        # 3b. Forged aggregate PASS without step verdicts when positive coverage required,
+        #     or with missing candidate binary -> FAIL (forged_aggregate_verdict, exit 1).
+        r_forged_nopos = self.run_composed(
+            commit_a, meta_ok, 1,
+            extra_args=("--claimed-aggregate", "PASS", "--require-positive-coverage"),
+        )
+        self.assertEqual(r_forged_nopos["reason"], "forged_aggregate_verdict")
+
+        r_forged_bin = self.run_composed(
+            commit_a, meta_ok, 1,
+            extra_args=("--binary", str(self.work / "missing-fa"), "--claimed-aggregate", "PASS"),
+        )
+        self.assertEqual(r_forged_bin["reason"], "forged_aggregate_verdict")
+
+        # 3c. Explicit null or omitted transcript_path on PASS -> UNRUN; duplicate step verdict -> FAIL; watchdog<=0 -> UNRUN;
+        #     request binding without observed responses -> UNRUN.
+        steps_null_tx = self.work / "steps-null-tx.jsonl"
+        steps_null_tx.write_text(
+            json.dumps({"step": "case_null_tx", "status": "PASS", "tree_hash": tree_a,
+                        "check_script_blob": check_blob_a, "transcript_path": None}) + "\n",
+            encoding="utf-8",
+        )
+        r_null_tx = self.run_composed(commit_a, meta_ok, 2, extra_args=("--step-verdicts", str(steps_null_tx)))
+        self.assertEqual(r_null_tx["reason"], "missing_transcript")
+
+        steps_omit_tx = self.work / "steps-omit-tx.jsonl"
+        steps_omit_tx.write_text(
+            json.dumps({"step": "case_omit_tx", "status": "PASS", "tree_hash": tree_a,
+                        "check_script_blob": check_blob_a}) + "\n",
+            encoding="utf-8",
+        )
+        r_omit_tx = self.run_composed(commit_a, meta_ok, 2, extra_args=("--step-verdicts", str(steps_omit_tx)))
+        self.assertEqual(r_omit_tx["reason"], "missing_transcript")
+
+        r_bind_no_obs = self.run_composed(
+            commit_a, meta_ok, 2,
+            extra_args=("--expect-request-binding", json.dumps({"book": "book-alpha", "branch": "trunk"})),
+        )
+        self.assertEqual(r_bind_no_obs["reason"], "missing_observed_responses")
+
+        steps_dup = self.work / "steps-dup.jsonl"
+        steps_dup.write_text(
+            json.dumps({"step": "dup_step", "status": "FAIL", "tree_hash": tree_a,
+                        "check_script_blob": check_blob_a}) + "\n" +
+            json.dumps({"step": "dup_step", "status": "PASS", "tree_hash": tree_a,
+                        "check_script_blob": check_blob_a, "transcript_path": str(tx_pass)}) + "\n",
+            encoding="utf-8",
+        )
+        r_dup = self.run_composed(commit_a, meta_ok, 1, extra_args=("--step-verdicts", str(steps_dup)))
+        self.assertIn("dup_step", r_dup["failed_steps"])
+
+        r_bad_wd = self.run_composed(commit_a, meta_ok, 2, extra_args=("--watchdog-secs", "0"))
+        self.assertEqual(r_bad_wd["result"], "UNRUN")
 
         # 4. Missing dependency (absent metadata or absent candidate binary) -> UNRUN (exit 2).
         r_no_meta = self.run_composed(commit_a, self.work / "nonexistent-meta.json", 2)

@@ -100,25 +100,44 @@ def unique_json_object(pairs):
     return obj
 
 
-def parse_field_specs(raw_fields) -> list[dict]:
+def parse_field_specs(raw_fields, owner_label: str, errors: list) -> list[dict]:
     parsed = []
     if not isinstance(raw_fields, list):
+        errors.append(dict(
+            code="robot_schema_field_mismatch",
+            owner=owner_label,
+            detail=f"{owner_label}: fields must be a list of 'name:type' specs",
+        ))
         return parsed
     for item in raw_fields:
         if not isinstance(item, str) or ":" not in item:
-            raise ValueError(f"malformed field specification {item!r}")
+            errors.append(dict(
+                code="robot_schema_field_mismatch",
+                owner=owner_label,
+                detail=f"{owner_label}: malformed field specification {item!r}",
+            ))
+            continue
         name, ftype = item.split(":", 1)
+        if not name or not ftype:
+            errors.append(dict(
+                code="robot_schema_field_mismatch",
+                owner=owner_label,
+                detail=f"{owner_label}: empty name or type in field specification {item!r}",
+            ))
+            continue
         parsed.append({"name": name, "type": ftype})
     return parsed
 
 
+PRIMITIVE_FIELD_TYPES = frozenset({
+    "string", "text", "hex", "int", "uint", "i64", "u64", "i128", "u128", "bool",
+    "date", "seq", "amount", "unit", "oid", "evidence_ref", "json", "object", "any",
+    "path", "timestamp", "uuid", "decimal", "ratio", "percent",
+})
+
+
 def extract_referenced_shapes(field_type: str) -> list[str]:
     """Extract custom shape names referenced by a field type like `foo`, `foo?`, `[foo]`, `[foo]?`."""
-    primitives = {
-        "string", "hex", "int", "uint", "i64", "u64", "i128", "u128", "bool",
-        "date", "seq", "amount", "unit", "oid", "evidence_ref", "json", "any",
-        "path", "timestamp", "uuid", "decimal", "ratio", "percent",
-    }
     cleaned = field_type.strip()
     if cleaned.endswith("?"):
         cleaned = cleaned[:-1]
@@ -126,7 +145,7 @@ def extract_referenced_shapes(field_type: str) -> list[str]:
         cleaned = cleaned[1:-1]
     if cleaned.endswith("?"):
         cleaned = cleaned[:-1]
-    if not cleaned or cleaned in primitives:
+    if not cleaned or cleaned in PRIMITIVE_FIELD_TYPES:
         return []
     return [cleaned]
 
@@ -226,8 +245,14 @@ def evaluate_discovery(
     def index_unique_named(rows, kind):
         out = {}
         dups = []
-        for item in rows:
+        for idx, item in enumerate(rows):
             if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"]:
+                errors.append(dict(
+                    code="robot_schema_drift",
+                    kind=kind,
+                    index=idx,
+                    detail=f"malformed {kind} entry at index {idx}: missing non-empty string name",
+                ))
                 continue
             name = item["name"]
             if name in out:
@@ -249,13 +274,36 @@ def evaluate_discovery(
     s_shapes = index_unique_named(raw_s_shapes, "robot_schema shape")
 
     emitters = {name: [] for name in v_events}
-    for v in raw_v_verbs:
-        if not isinstance(v, dict) or not isinstance(v.get("name"), str):
+    undeclared_verb_events = []
+    for idx, v in enumerate(raw_v_verbs):
+        if not isinstance(v, dict) or not isinstance(v.get("name"), str) or not v["name"]:
+            errors.append(dict(
+                code="robot_schema_drift",
+                kind="verbs.toml verb",
+                index=idx,
+                detail=f"malformed verbs.toml verb entry at index {idx}: missing non-empty string name",
+            ))
             continue
         vname = v["name"]
-        for ename in v.get("events", []):
-            if ename in emitters and vname not in emitters[ename]:
+        vevents = v.get("events", [])
+        if not isinstance(vevents, list):
+            errors.append(dict(
+                code="robot_schema_drift",
+                verb=vname,
+                detail=f"verb {vname!r} events must be a list",
+            ))
+            continue
+        for ename in vevents:
+            if not isinstance(ename, str) or ename not in emitters:
+                undeclared_verb_events.append(dict(verb=vname, event=ename))
+            elif vname not in emitters[ename]:
                 emitters[ename].append(vname)
+    if undeclared_verb_events:
+        errors.append(dict(
+            code="robot_schema_drift",
+            undeclared_verb_events=undeclared_verb_events,
+            detail=f"verbs.toml verbs reference undeclared event(s): {undeclared_verb_events[:8]}",
+        ))
 
     missing_events = sorted(set(v_events) - set(s_events))
     extra_events = sorted(set(s_events) - set(v_events))
@@ -291,13 +339,14 @@ def evaluate_discovery(
     for name in sorted(set(v_events) & set(s_events)):
         ve = v_events[name]
         se = s_events[name]
-        v_fields = parse_field_specs(ve.get("fields", []))
+        v_fields = parse_field_specs(ve.get("fields", []), f"event:{name}", errors)
         s_fields = se.get("fields", [])
         if v_fields != s_fields:
             field_mismatches.append(dict(kind="event", name=name))
         v_emit = sorted(emitters[name])
-        s_emit = sorted(se.get("verbs", [])) if isinstance(se.get("verbs"), list) else []
-        if v_emit != s_emit:
+        raw_s_emit = se.get("verbs", [])
+        s_emit = sorted(x for x in raw_s_emit if isinstance(x, str)) if isinstance(raw_s_emit, list) else []
+        if not isinstance(raw_s_emit, list) or len(s_emit) != len(raw_s_emit) or v_emit != s_emit:
             emitter_mismatches.append(dict(
                 event=name,
                 expected_verbs=v_emit,
@@ -309,7 +358,7 @@ def evaluate_discovery(
             field_mismatches.append(dict(kind="event_book_flag", name=name))
 
     for name in sorted(set(v_shapes) & set(s_shapes)):
-        vs_fields = parse_field_specs(v_shapes[name].get("fields", []))
+        vs_fields = parse_field_specs(v_shapes[name].get("fields", []), f"shape:{name}", errors)
         ss_fields = s_shapes[name].get("fields", [])
         if vs_fields != ss_fields:
             field_mismatches.append(dict(kind="shape", name=name))
@@ -327,25 +376,48 @@ def evaluate_discovery(
             detail=f"{len(field_mismatches)} event/shape field mismatch(es) vs verbs.toml",
         ))
 
-    # Validate nested-shape referential integrity in the discovered schema.
+    # Validate nested-shape referential integrity across both events and nested shapes.
     dangling_shapes = []
-    for ename, se in sorted(s_events.items()):
-        for f in se.get("fields", []):
-            if not isinstance(f, dict) or not isinstance(f.get("type"), str):
+    for owner_kind, table in (("event", s_events), ("shape", s_shapes)):
+        for oname, spec in sorted(table.items()):
+            raw_f = spec.get("fields", [])
+            if not isinstance(raw_f, list):
+                errors.append(dict(
+                    code="robot_schema_drift",
+                    detail=f"robot_schema {owner_kind} {oname!r} fields must be a list",
+                ))
                 continue
-            for ref in extract_referenced_shapes(f["type"]):
-                if ref in v_shapes and ref not in s_shapes:
-                    dangling_shapes.append(dict(event=ename, field=f.get("name"), shape=ref))
+            for f in raw_f:
+                if not isinstance(f, dict) or not isinstance(f.get("name"), str) or not isinstance(f.get("type"), str):
+                    errors.append(dict(
+                        code="robot_schema_drift",
+                        detail=f"robot_schema {owner_kind} {oname!r} contains malformed field {f!r}",
+                    ))
+                    continue
+                for ref in extract_referenced_shapes(f["type"]):
+                    if ref not in s_shapes:
+                        dangling_shapes.append(dict(owner_kind=owner_kind, owner=oname, field=f.get("name"), shape=ref))
     if dangling_shapes:
         errors.append(dict(
             code="missing_nested_shape",
             dangling_shapes=dangling_shapes,
-            detail=f"discovered events reference missing nested shape(s): {dangling_shapes[:8]}",
+            detail=f"discovered schema references missing nested shape(s): {dangling_shapes[:8]}",
         ))
 
     # Validate independent-process observed CLI/MCP responses against discovered schema and request binding.
     response_checks = []
     request_binding_checks = []
+    if expected_request_binding is not None and observed_responses_path is None:
+        return dict(
+            status="UNRUN",
+            reason="missing_observed_responses",
+            schema_sha256=schema_sha,
+            errors=[dict(
+                code="missing_observed_responses",
+                detail="--expect-request-binding requires --observed-responses to verify",
+            )],
+            elapsed_ms=int((time.monotonic() - t0) * 1000),
+        )
     if observed_responses_path is not None:
         if not observed_responses_path.is_file():
             return dict(
@@ -393,27 +465,42 @@ def evaluate_discovery(
                 response_checks.append(dict(line=idx, event=ev_name, result="FAIL"))
                 continue
             missing_req = []
-            for f in s_events[ev_name].get("fields", []):
+            raw_ev_fields = s_events[ev_name].get("fields", [])
+            for f in raw_ev_fields if isinstance(raw_ev_fields, list) else []:
+                if not isinstance(f, dict) or not isinstance(f.get("name"), str) or not isinstance(f.get("type"), str):
+                    continue
                 fname = f["name"]
                 ftype = f["type"]
-                if not ftype.endswith("?") and fname not in ev_data:
+                if not ftype.endswith("?") and (fname not in ev_data or ev_data[fname] is None):
                     missing_req.append(fname)
                 if fname in ev_data and ev_data[fname] is not None:
+                    base_type = ftype.rstrip("?")
+                    is_list_type = base_type.startswith("[") and base_type.endswith("]")
+                    val = ev_data[fname]
+                    if is_list_type and not isinstance(val, list):
+                        missing_req.append(f"{fname}:expected_list")
+                        continue
                     for ref in extract_referenced_shapes(ftype):
                         if ref in s_shapes:
-                            val = ev_data[fname]
-                            items = val if isinstance(val, list) else [val]
+                            if not is_list_type and not isinstance(val, dict):
+                                missing_req.append(f"{fname}.{ref}:expected_object")
+                                continue
+                            items = val if is_list_type else [val]
+                            raw_sf = s_shapes[ref].get("fields", [])
                             shape_req = [
                                 sf["name"]
-                                for sf in s_shapes[ref].get("fields", [])
-                                if not sf["type"].endswith("?")
+                                for sf in (raw_sf if isinstance(raw_sf, list) else [])
+                                if isinstance(sf, dict)
+                                and isinstance(sf.get("name"), str)
+                                and isinstance(sf.get("type"), str)
+                                and not sf["type"].endswith("?")
                             ]
                             for item in items:
                                 if not isinstance(item, dict):
                                     missing_req.append(f"{fname}.{ref}:non_object")
                                 else:
                                     for req_sf in shape_req:
-                                        if req_sf not in item:
+                                        if req_sf not in item or item[req_sf] is None:
                                             missing_req.append(f"{fname}.{req_sf}")
             if missing_req:
                 errors.append(dict(
@@ -475,6 +562,7 @@ def evaluate_discovery(
 
 
 def evaluate_topology(
+    repo: Path,
     topology_script: Path,
     topology_toml_bytes: bytes,
     cargo_metadata_path: Path | None,
@@ -514,8 +602,19 @@ def evaluate_topology(
             elapsed_ms=int((time.monotonic() - t0) * 1000),
             errors=[dict(code="malformed_cargo_metadata", detail=str(exc))],
         )
+    if not isinstance(meta_doc, dict):
+        return dict(
+            status="UNRUN",
+            reason="malformed_cargo_metadata",
+            shell_version=shell_ver,
+            metadata_sha256=meta_sha,
+            metadata_bytes=meta_bytes,
+            elapsed_ms=int((time.monotonic() - t0) * 1000),
+            errors=[dict(code="malformed_cargo_metadata", detail="cargo metadata JSON must be an object")],
+        )
 
-    ws_ids = set(meta_doc.get("workspace_members", [])) if isinstance(meta_doc.get("workspace_members"), list) else set()
+    raw_ws_ids = meta_doc.get("workspace_members", [])
+    ws_ids = {x for x in raw_ws_ids if isinstance(x, str)} if isinstance(raw_ws_ids, list) else set()
     packages = meta_doc.get("packages", []) if isinstance(meta_doc.get("packages"), list) else []
     ws_pkgs = [p for p in packages if isinstance(p, dict) and p.get("id") in ws_ids]
     edge_list = []
@@ -547,6 +646,7 @@ def evaluate_topology(
     try:
         proc = subprocess.run(
             ["bash", str(topology_script), str(topo_path), str(cargo_metadata_path)],
+            cwd=str(repo),
             capture_output=True,
             encoding="utf-8",
             timeout=watchdog_secs,
@@ -614,7 +714,10 @@ def evaluate_topology(
                 observed_last_edge=edge_list[-1] if edge_list else None,
                 detail=f"expected final topology edge {expect_final_edge!r} was omitted from candidate metadata",
             ))
-        elif final_member and not any(final_member in ln for ln in pass_lines + fail_lines):
+        elif final_member and not any(
+            (f" {final_member} (" in ln) or (f"`{final_member}`" in ln)
+            for ln in pass_lines + fail_lines
+        ):
             status = "FAIL"
             reason = "truncated_topology_scan"
             errors.append(dict(
@@ -796,6 +899,7 @@ def evaluate_step_verdicts(
             errors=[dict(code="empty_step_verdicts", detail="step_verdicts file contains zero records")],
         )
 
+    seen_step_names = set()
     for idx, line in enumerate(raw_lines, 1):
         try:
             rec = json.loads(line, object_pairs_hook=unique_json_object)
@@ -819,6 +923,14 @@ def evaluate_step_verdicts(
             failed_steps.append(f"line-{idx}")
             unexpected_failures.append(err)
             continue
+        if step_name in seen_step_names:
+            err = dict(code="duplicate_step_verdict", step=step_name,
+                       detail=f"duplicate step verdict for {step_name!r} in {step_verdicts_path}")
+            errors.append(err)
+            failed_steps.append(step_name)
+            unexpected_failures.append(err)
+            continue
+        seen_step_names.add(step_name)
 
         st = rec.get("status")
         if st not in ("PASS", "FAIL", "UNRUN", "EXPECTED_REFUSAL"):
@@ -861,21 +973,23 @@ def evaluate_step_verdicts(
                 unexpected_failures.append(err)
                 continue
 
-        # Transcript integrity: a claimed PASS whose transcript is missing/empty is UNRUN, never PASS.
-        tpath = rec.get("transcript_path")
-        if tpath is not None:
-            tp = Path(str(tpath))
-            if not tp.is_file() or tp.stat().st_size == 0:
-                if st == "PASS":
-                    err = dict(
-                        code="missing_transcript",
-                        step=step_name,
-                        transcript_path=str(tpath),
-                        detail=f"step {step_name} lacks retained non-empty transcript {tpath}; downgraded to UNRUN",
-                    )
-                    errors.append(err)
-                    unrun_steps.append(step_name)
-                    continue
+        # Transcript integrity: a claimed PASS whose transcript is omitted, missing, null, or empty is UNRUN, never PASS.
+        if st == "PASS":
+            tpath = rec.get("transcript_path")
+            missing_tx = (not isinstance(tpath, str) or not tpath)
+            if not missing_tx:
+                tp = Path(tpath)
+                missing_tx = (not tp.is_file()) or (tp.stat().st_size == 0)
+            if missing_tx:
+                err = dict(
+                    code="missing_transcript",
+                    step=step_name,
+                    transcript_path=tpath,
+                    detail=f"step {step_name} lacks retained non-empty transcript {tpath!r}; downgraded to UNRUN",
+                )
+                errors.append(err)
+                unrun_steps.append(step_name)
+                continue
 
         if st == "PASS":
             passed_steps.append(step_name)
@@ -999,6 +1113,8 @@ def main() -> int:
     )
 
     try:
+        if args.watchdog_secs <= 0:
+            raise ValueError(f"--watchdog-secs must be positive, got {args.watchdog_secs}")
         if args.expect_tree is not None and not HEX40_RE.fullmatch(args.expect_tree):
             raise ValueError(f"--expect-tree must be 40-hex SHA, got {args.expect_tree!r}")
         if args.expect_schema_sha256 is not None and not HEX64_RE.fullmatch(args.expect_schema_sha256):
@@ -1039,23 +1155,27 @@ def main() -> int:
         if args.binary is not None:
             bpath = Path(args.binary)
             if not bpath.is_file():
+                forged_bin = args.claimed_aggregate == "PASS"
                 receipt.update(
                     commit=commit,
                     tree=tree,
-                    result="UNRUN",
-                    exit_code=2,
-                    reason="missing_candidate_binary",
+                    result="FAIL" if forged_bin else "UNRUN",
+                    exit_code=1 if forged_bin else 2,
+                    reason="forged_aggregate_verdict" if forged_bin else "missing_candidate_binary",
                     unrun_steps=["candidate_binary"],
-                    failed_steps=[],
+                    failed_steps=["aggregate"] if forged_bin else [],
                     expected_refusals=[],
-                    unexpected_failures=[],
+                    unexpected_failures=(
+                        [dict(code="forged_aggregate_verdict", detail="claimed aggregate PASS with missing candidate binary")]
+                        if forged_bin else []
+                    ),
                     platform_completion="incomplete",
-                    product_correctness="UNRUN",
+                    product_correctness="FAIL" if forged_bin else "UNRUN",
                     release_qualification=dict(status="unqualified", blocking_reasons=["missing_candidate_binary"]),
                     elapsed_ms=int((time.monotonic() - t0) * 1000),
                 )
                 print(json.dumps(receipt, sort_keys=True))
-                return 2
+                return 1 if forged_bin else 2
             bd, bsz = sha256_file(bpath)
             runner_digests["candidate_binary"] = dict(path=str(bpath), sha256=bd, bytes=bsz)
 
@@ -1082,6 +1202,7 @@ def main() -> int:
                 expected_binding,
             )
             topology = evaluate_topology(
+                repo,
                 topology_script,
                 blobs_raw["registries/workspace_topology.toml"],
                 Path(args.cargo_metadata) if args.cargo_metadata else None,
@@ -1131,9 +1252,12 @@ def main() -> int:
             unrun_steps.extend(step_verdicts["unrun_steps"])
 
         expected_refusals = list(step_verdicts["expected_refusals"])
+        missing_required_positive = (
+            args.require_positive_coverage and not step_verdicts.get("positive_coverage_earned")
+        )
         forged_plane_aggregate = (
             args.claimed_aggregate == "PASS"
-            and (bool(failed_steps) or bool(unrun_steps))
+            and (bool(failed_steps) or bool(unrun_steps) or missing_required_positive)
             and step_verdicts.get("reason") != "forged_aggregate_verdict"
         )
         if forged_plane_aggregate:
@@ -1142,9 +1266,10 @@ def main() -> int:
                 claimed_aggregate=args.claimed_aggregate,
                 failed_steps=list(failed_steps),
                 unrun_steps=list(unrun_steps),
+                positive_coverage_earned=bool(step_verdicts.get("positive_coverage_earned")),
                 detail=(
-                    "claimed aggregate PASS conflicts with non-passing composed planes "
-                    f"(failed={failed_steps}, unrun={unrun_steps})"
+                    "claimed aggregate PASS conflicts with non-passing composed planes or missing positive coverage "
+                    f"(failed={failed_steps}, unrun={unrun_steps}, positive_coverage={step_verdicts.get('positive_coverage_earned')})"
                 ),
             )
             failed_steps.append("aggregate")
