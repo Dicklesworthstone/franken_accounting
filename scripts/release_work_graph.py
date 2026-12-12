@@ -28,6 +28,20 @@ VALID_CLAUSE_STATUS = frozenset({"live", "dormant"})
 VALID_UPSTREAM = frozenset({"live", "partial", "planned", "absent"})
 VALID_FA_STATUS = frozenset({"live", "interim", "unconsumed"})
 VALID_LIVE_ESCROW_ARTIFACT_KINDS = frozenset({"benchmark", "lab-campaign"})
+VALID_VISION_SCOPES = frozenset({"release_mandatory", "release_scoped", "conditional", "deferred"})
+VALID_VISION_SEVERITIES = frozenset({"critical", "major"})
+VALID_EVIDENCE_CLASSES = frozenset({
+    "cli",
+    "registry",
+    "lab-campaign",
+    "differential",
+    "external-oracle",
+    "measurement",
+    "model",
+    "proof",
+    "agent-campaign",
+})
+EXPECTED_VISION_GOALS = tuple(f"V{i:02d}" for i in range(1, 41))
 
 # Mandatory clauses bound by Appendix F / §19 whenever their parent invariant
 # is declared in registries/invariants.toml; silently deleting any of these
@@ -146,7 +160,9 @@ def required_owners(text):
                 raise ValueError(f"{criterion} has unknown expectation {expected!r}")
             if "bead" in row or expected == "absent":
                 owners[criterion] = bead_id(row.get("bead"))
-    return owners, len(seen)
+    vision_claims = registry.get("vision_claim")
+    downstream_exclusions = registry.get("downstream_exclusion", [])
+    return owners, len(seen), seen, vision_claims, downstream_exclusions
 
 
 def prerequisites(blocks, root):
@@ -949,9 +965,446 @@ def evaluate_invariants(clauses, foundations, scoreboard_owners, conditional_esc
     )
 
 
+def evaluate_vision_claims(
+    raw_claims,
+    raw_downstream,
+    all_criteria,
+    status,
+    informational,
+    release_parents,
+    commit,
+):
+    errors = []
+    if not isinstance(raw_claims, list) or not raw_claims:
+        errors.append(dict(
+            code="missing_vision_claims_registry",
+            detail=f"{SCOREBOARD} omits [[vision_claim]] rows covering V01..V40",
+        ))
+        summary = dict(
+            status="FAIL",
+            expected_goals_total=len(EXPECTED_VISION_GOALS),
+            present_goals=0,
+            missing_goals=list(EXPECTED_VISION_GOALS),
+            covered_release_claims=0,
+            covered_release_claim_ids=[],
+            scoped_limited_claims=0,
+            scoped_limited_claim_ids=[],
+            conditional_unqualified_claims=0,
+            conditional_unqualified_claim_ids=[],
+            deferred_excluded_claims=0,
+            deferred_excluded_claim_ids=[],
+            any_owner_reachable_goals=0,
+            all_listed_owners_reachable_goals=0,
+            denominator=dict(
+                total_owner_references=0,
+                distinct_listed_owners=0,
+                reachable_listed_owners=0,
+                open_or_in_progress_listed_owners=0,
+                closed_listed_owners=0,
+                required_owner_references=0,
+                required_owners_reachable=0,
+            ),
+            failed_claims=list(errors),
+            downstream_exclusions=[],
+            per_goal=[],
+        )
+        return summary, errors
+
+    def path_exists(rel_path):
+        if not isinstance(rel_path, str) or not rel_path or rel_path.startswith("/") or ".." in rel_path.split("/"):
+            return False
+        proc = subprocess.run(
+            ["git", "--no-replace-objects", "rev-parse", "--verify", f"{commit}:{rel_path}"],
+            check=False,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        return proc.returncode == 0
+
+    def parse_owner_list(row, field, goal_id):
+        val = row.get(field, [])
+        if val is None:
+            return []
+        if not isinstance(val, list):
+            errors.append(dict(
+                code="unscoped_vision_claim",
+                goal=goal_id,
+                field=field,
+                detail=f"{goal_id}: {field} must be a list of Bead IDs",
+            ))
+            return []
+        out = []
+        for item in val:
+            try:
+                bid = bead_id(item)
+            except ValueError as exc:
+                errors.append(dict(code="missing_or_stale_reference", goal=goal_id, field=field, detail=str(exc)))
+                continue
+            if bid not in status:
+                errors.append(dict(
+                    code="missing_or_stale_reference",
+                    goal=goal_id,
+                    field=field,
+                    owner=bid,
+                    detail=f"{goal_id}: {field} cites unknown Bead {bid} absent from {BEADS}",
+                ))
+            out.append(bid)
+        return out
+
+    seen_goals = {}
+    per_goal = []
+    failed_claims = []
+    covered_ids = []
+    scoped_ids = []
+    conditional_ids = []
+    deferred_ids = []
+    any_owner_reachable = 0
+    all_listed_reachable = 0
+
+    total_owner_refs = 0
+    distinct_owners = set()
+    req_owner_refs = 0
+    req_owners_reachable = 0
+
+    for row in raw_claims:
+        if not isinstance(row, dict):
+            errors.append(dict(code="unscoped_vision_claim", detail="vision_claim row must be a table"))
+            continue
+        goal_id = row.get("id")
+        if not isinstance(goal_id, str) or not goal_id:
+            errors.append(dict(code="unscoped_vision_claim", detail="vision_claim row missing valid id"))
+            continue
+        if goal_id in seen_goals:
+            err = dict(code="duplicate_vision_goal", goal=goal_id,
+                       detail=f"duplicate vision_claim id {goal_id} in {SCOREBOARD}")
+            errors.append(err)
+            failed_claims.append(err)
+            continue
+        seen_goals[goal_id] = row
+        if goal_id not in EXPECTED_VISION_GOALS:
+            err = dict(code="unknown_vision_goal", goal=goal_id,
+                       detail=f"unknown vision_claim id {goal_id} (expected V01..V40)")
+            errors.append(err)
+            failed_claims.append(err)
+
+        plan_ref = (row.get("plan_ref") or "").strip() if isinstance(row.get("plan_ref"), str) else ""
+        name = (row.get("name") or "").strip() if isinstance(row.get("name"), str) else ""
+        severity = row.get("severity")
+        scope = row.get("scope")
+        ev_class = row.get("evidence_class")
+        criteria = row.get("criteria")
+        implementation = row.get("implementation")
+
+        goal_errors = []
+        if not plan_ref or not name:
+            goal_errors.append(dict(code="unscoped_vision_claim", goal=goal_id,
+                                    detail=f"{goal_id}: plan_ref and name must be non-empty"))
+        if severity not in VALID_VISION_SEVERITIES:
+            goal_errors.append(dict(code="unscoped_vision_claim", goal=goal_id,
+                                    detail=f"{goal_id}: invalid severity {severity!r}"))
+        if scope not in VALID_VISION_SCOPES:
+            goal_errors.append(dict(code="unscoped_vision_claim", goal=goal_id,
+                                    detail=f"{goal_id}: invalid or missing scope {scope!r}"))
+        if ev_class not in VALID_EVIDENCE_CLASSES:
+            goal_errors.append(dict(code="unscoped_vision_claim", goal=goal_id,
+                                    detail=f"{goal_id}: invalid evidence_class {ev_class!r}"))
+
+        if not isinstance(criteria, list) or not criteria:
+            goal_errors.append(dict(code="unscoped_vision_claim", goal=goal_id,
+                                    detail=f"{goal_id}: criteria must be a non-empty list"))
+            criteria = []
+        else:
+            for cid in criteria:
+                if cid not in all_criteria:
+                    goal_errors.append(dict(
+                        code="missing_or_stale_reference",
+                        goal=goal_id,
+                        criterion=cid,
+                        detail=f"{goal_id}: criterion {cid!r} not declared in {SCOREBOARD}",
+                    ))
+
+        if not isinstance(implementation, list) or not implementation:
+            goal_errors.append(dict(code="missing_implementation_path", goal=goal_id,
+                                    detail=f"{goal_id}: implementation must list at least one path"))
+            implementation = []
+        else:
+            for impl_path in implementation:
+                if not path_exists(impl_path):
+                    goal_errors.append(dict(
+                        code="missing_implementation_path",
+                        goal=goal_id,
+                        path=impl_path,
+                        detail=f"{goal_id}: implementation path {impl_path!r} absent from commit {commit}",
+                    ))
+
+        req_owners = parse_owner_list(row, "required_owners", goal_id)
+        scoped_owners = parse_owner_list(row, "scoped_owners", goal_id)
+        cond_owners = parse_owner_list(row, "conditional_owners", goal_id)
+        def_owners = parse_owner_list(row, "deferred_owners", goal_id)
+        rec_owners = parse_owner_list(row, "reconciled_owners", goal_id)
+
+        all_listed = req_owners + scoped_owners + cond_owners + def_owners + rec_owners
+        if len(set(all_listed)) != len(all_listed):
+            goal_errors.append(dict(
+                code="unscoped_vision_claim",
+                goal=goal_id,
+                detail=f"{goal_id}: duplicate Bead owner across owner lists",
+            ))
+
+        exclusion_scope = (row.get("exclusion_scope") or "").strip() if isinstance(row.get("exclusion_scope"), str) else ""
+        switch_condition = (row.get("switch_condition") or "").strip() if isinstance(row.get("switch_condition"), str) else ""
+        present_alternative = (row.get("present_alternative") or "").strip() if isinstance(row.get("present_alternative"), str) else ""
+        deferred_owner = row.get("deferred_owner")
+
+        if scope == "release_mandatory":
+            if not req_owners:
+                goal_errors.append(dict(code="unscoped_vision_claim", goal=goal_id,
+                                        detail=f"{goal_id}: release_mandatory requires non-empty required_owners"))
+            if scoped_owners or cond_owners or def_owners:
+                goal_errors.append(dict(
+                    code="unscoped_vision_claim",
+                    goal=goal_id,
+                    detail=f"{goal_id}: release_mandatory cannot hide scoped/conditional/deferred owners",
+                ))
+        elif scope == "release_scoped":
+            if not req_owners:
+                goal_errors.append(dict(code="unscoped_vision_claim", goal=goal_id,
+                                        detail=f"{goal_id}: release_scoped requires non-empty required_owners"))
+            if not (scoped_owners or cond_owners or def_owners):
+                goal_errors.append(dict(
+                    code="unscoped_vision_claim",
+                    goal=goal_id,
+                    detail=f"{goal_id}: release_scoped must name at least one scoped, conditional, or deferred owner",
+                ))
+        elif scope == "conditional":
+            if not cond_owners:
+                goal_errors.append(dict(code="unscoped_vision_claim", goal=goal_id,
+                                        detail=f"{goal_id}: conditional claim requires non-empty conditional_owners"))
+        elif scope == "deferred":
+            if not def_owners:
+                goal_errors.append(dict(code="unscoped_vision_claim", goal=goal_id,
+                                        detail=f"{goal_id}: deferred claim requires non-empty deferred_owners"))
+
+        if scoped_owners and not exclusion_scope:
+            goal_errors.append(dict(
+                code="unscoped_vision_claim",
+                goal=goal_id,
+                detail=f"{goal_id}: scoped_owners requires non-empty exclusion_scope",
+            ))
+        if cond_owners and (not switch_condition or not present_alternative):
+            goal_errors.append(dict(
+                code="unscoped_vision_claim",
+                goal=goal_id,
+                detail=f"{goal_id}: conditional_owners requires both switch_condition and present_alternative",
+            ))
+        if def_owners:
+            if not exclusion_scope:
+                goal_errors.append(dict(
+                    code="unscoped_vision_claim",
+                    goal=goal_id,
+                    detail=f"{goal_id}: deferred_owners requires non-empty exclusion_scope",
+                ))
+            if not isinstance(deferred_owner, str) or deferred_owner not in status:
+                goal_errors.append(dict(
+                    code="unscoped_vision_claim",
+                    goal=goal_id,
+                    detail=f"{goal_id}: deferred_owners requires a valid deferred_owner present in {BEADS}",
+                ))
+
+        # Evaluate blocking reachability for every required owner.
+        req_entries = []
+        req_all_ok = True
+        for owner in req_owners:
+            req_owner_refs += 1
+            path = reconstruct_path(release_parents, owner)
+            if path:
+                req_owners_reachable += 1
+                req_entries.append(dict(
+                    owner=owner,
+                    owner_status=status.get(owner),
+                    result="reachable",
+                    blocking_path=path,
+                ))
+            elif owner not in status:
+                req_all_ok = False
+                entry = dict(owner=owner, owner_status=None, result="missing_owner", blocking_path=[])
+                req_entries.append(entry)
+                goal_errors.append(dict(
+                    code="unreachable_vision_claim_owner",
+                    goal=goal_id,
+                    owner=owner,
+                    owner_status=None,
+                    expected_evidence_class=ev_class,
+                    actual_evidence_class="work_graph_only",
+                    result="missing_owner",
+                    informational_edges=[],
+                    detail=f"{goal_id}: required owner {owner} missing from {BEADS}",
+                ))
+            else:
+                req_all_ok = False
+                info_edges = find_informational_edges(informational, release_parents, owner)
+                state = "informational_edge_only" if info_edges else "missing_path"
+                entry = dict(
+                    owner=owner,
+                    owner_status=status.get(owner),
+                    result=state,
+                    blocking_path=[],
+                    informational_edges=info_edges,
+                )
+                req_entries.append(entry)
+                goal_errors.append(dict(
+                    code="unreachable_vision_claim_owner",
+                    goal=goal_id,
+                    owner=owner,
+                    owner_status=status.get(owner),
+                    expected_evidence_class=ev_class,
+                    actual_evidence_class="work_graph_only",
+                    result=state,
+                    informational_edges=info_edges,
+                    detail=f"{goal_id}: required owner {owner} is not reachable via blocks from {RELEASE} ({state})",
+                ))
+
+        # Full denominator accounting across all listed owners (including open/in_progress).
+        listed_non_rec = req_owners + scoped_owners + cond_owners + def_owners
+        total_owner_refs += len(listed_non_rec)
+        distinct_owners.update(listed_non_rec)
+        listed_reach = [o for o in listed_non_rec if o in release_parents]
+        if listed_reach:
+            any_owner_reachable += 1
+        if listed_non_rec and len(listed_reach) == len(listed_non_rec):
+            all_listed_reachable += 1
+
+        if goal_errors:
+            claim_status = "failed"
+            errors.extend(goal_errors)
+            failed_claims.extend(goal_errors)
+        elif scope == "release_mandatory" and req_all_ok:
+            claim_status = "covered_release_claim"
+            covered_ids.append(goal_id)
+        elif scope == "release_scoped" and req_all_ok:
+            claim_status = "scoped_limited_claim"
+            scoped_ids.append(goal_id)
+        elif scope == "conditional":
+            claim_status = "conditional_unqualified"
+            conditional_ids.append(goal_id)
+        else:
+            claim_status = "deferred_excluded"
+            deferred_ids.append(goal_id)
+
+        goal_record = dict(
+            goal=goal_id,
+            plan_ref=plan_ref,
+            name=name,
+            severity=severity,
+            scope=scope,
+            criteria=criteria,
+            implementation=implementation,
+            expected_evidence_class=ev_class,
+            actual_evidence_class="work_graph_only",
+            claim_status=claim_status,
+            qualification="unqualified",
+            required_owners=req_entries,
+            scoped_owners=[dict(owner=o, owner_status=status.get(o), reachable=(o in release_parents)) for o in scoped_owners],
+            conditional_owners=[dict(owner=o, owner_status=status.get(o), reachable=(o in release_parents)) for o in cond_owners],
+            deferred_owners=[dict(owner=o, owner_status=status.get(o), reachable=(o in release_parents)) for o in def_owners],
+        )
+        if exclusion_scope:
+            goal_record["exclusion_scope"] = exclusion_scope
+        if switch_condition:
+            goal_record["switch_condition"] = switch_condition
+        if present_alternative:
+            goal_record["present_alternative"] = present_alternative
+        if deferred_owner:
+            goal_record["deferred_owner"] = deferred_owner
+        per_goal.append(goal_record)
+
+    missing_goals = [g for g in EXPECTED_VISION_GOALS if g not in seen_goals]
+    if missing_goals:
+        err = dict(
+            code="missing_vision_goal",
+            missing_goals=missing_goals,
+            detail=f"vision goals suppressed/missing from {SCOREBOARD}: {', '.join(missing_goals)}",
+        )
+        errors.append(err)
+        failed_claims.append(err)
+
+    downstream_records = []
+    if raw_downstream is not None:
+        if not isinstance(raw_downstream, list):
+            errors.append(dict(code="unscoped_vision_claim",
+                               detail=f"{SCOREBOARD}: downstream_exclusion must be an array"))
+        else:
+            seen_down = set()
+            for item in raw_downstream:
+                did = item.get("id") if isinstance(item, dict) else None
+                owner = item.get("owner") if isinstance(item, dict) else None
+                excl = (item.get("exclusion_scope") or "").strip() if isinstance(item, dict) and isinstance(item.get("exclusion_scope"), str) else ""
+                if not isinstance(did, str) or not did or did in seen_down:
+                    errors.append(dict(code="unscoped_vision_claim",
+                                       detail=f"invalid or duplicate downstream_exclusion id {did!r}"))
+                    continue
+                seen_down.add(did)
+                try:
+                    bead_id(owner)
+                except ValueError as exc:
+                    errors.append(dict(code="missing_or_stale_reference", downstream=did, detail=str(exc)))
+                    continue
+                if owner not in status:
+                    errors.append(dict(code="missing_or_stale_reference", downstream=did, owner=owner,
+                                       detail=f"downstream_exclusion {did} owner {owner} absent from {BEADS}"))
+                if not excl:
+                    errors.append(dict(code="unscoped_vision_claim", downstream=did,
+                                       detail=f"downstream_exclusion {did} requires non-empty exclusion_scope"))
+                downstream_records.append(dict(
+                    id=did,
+                    name=item.get("name", ""),
+                    owner=owner,
+                    owner_status=status.get(owner),
+                    groups=list(item.get("groups", [])),
+                    exclusion_scope=excl,
+                    reachable_from_release=(owner in release_parents),
+                    posture="downstream_excluded",
+                ))
+
+    reachable_distinct = sum(1 for o in distinct_owners if o in release_parents)
+    open_or_in_prog = sum(1 for o in distinct_owners if status.get(o) in ("open", "in_progress"))
+    closed_cnt = sum(1 for o in distinct_owners if status.get(o) == "closed")
+
+    summary = dict(
+        status="PASS" if not errors else "FAIL",
+        expected_goals_total=len(EXPECTED_VISION_GOALS),
+        present_goals=len(seen_goals),
+        missing_goals=missing_goals,
+        covered_release_claims=len(covered_ids),
+        covered_release_claim_ids=sorted(covered_ids),
+        scoped_limited_claims=len(scoped_ids),
+        scoped_limited_claim_ids=sorted(scoped_ids),
+        conditional_unqualified_claims=len(conditional_ids),
+        conditional_unqualified_claim_ids=sorted(conditional_ids),
+        deferred_excluded_claims=len(deferred_ids),
+        deferred_excluded_claim_ids=sorted(deferred_ids),
+        any_owner_reachable_goals=any_owner_reachable,
+        all_listed_owners_reachable_goals=all_listed_reachable,
+        denominator=dict(
+            total_owner_references=total_owner_refs,
+            distinct_listed_owners=len(distinct_owners),
+            reachable_listed_owners=reachable_distinct,
+            open_or_in_progress_listed_owners=open_or_in_prog,
+            closed_listed_owners=closed_cnt,
+            required_owner_references=req_owner_refs,
+            required_owners_reachable=req_owners_reachable,
+        ),
+        failed_claims=failed_claims,
+        downstream_exclusions=downstream_records,
+        per_goal=per_goal,
+    )
+    return summary, errors
+
+
 def coverage(scoreboard, graph, invariants_text, verbs_text, foundations_text,
-             stack_lock_text, evidence_artifacts_text, conformance_text, receipt):
-    owners, row_count = required_owners(scoreboard)
+             stack_lock_text, evidence_artifacts_text, conformance_text, receipt, commit):
+    owners, row_count, all_criteria, raw_vision_claims, raw_downstream = required_owners(scoreboard)
     status, blocks, informational, issues = read_graph(graph)
     receipt.update(issues=len(status), scoreboard_rows=row_count, rows_with_owner=len(owners))
 
@@ -1000,17 +1453,28 @@ def coverage(scoreboard, graph, invariants_text, verbs_text, foundations_text,
         clauses, foundations, owners, conditional_escrow, status, blocks, informational, release
     )
 
+    vision_claims, vision_errors = evaluate_vision_claims(
+        raw_vision_claims, raw_downstream, all_criteria, status, informational, release, commit
+    )
+
     all_contract_errors = (
         invariant_errors + capability_errors + foundation_errors + dangling_owners + role_errors
     )
 
-    graph_ok = not missing and not missing_activators and not all_contract_errors
+    graph_ok = not missing and not missing_activators and not all_contract_errors and not vision_errors
     activation_complete = len(dormant_clause_ids) == 0 and not shipped_dormant_violations
     qual_reasons = []
     if not graph_ok:
         qual_reasons.append("incomplete_release_graph_or_contract_violation")
     if dormant_clause_ids:
         qual_reasons.append(f"{len(dormant_clause_ids)}_dormant_invariant_clauses_unactivated")
+    unqualified_goals = (
+        vision_claims["scoped_limited_claims"]
+        + vision_claims["conditional_unqualified_claims"]
+        + vision_claims["deferred_excluded_claims"]
+    )
+    if unqualified_goals > 0:
+        qual_reasons.append(f"{unqualified_goals}_vision_goals_scoped_conditional_or_deferred")
     qual_reasons.append("observed_test_and_conformance_verdicts_not_supplied")
 
     receipt.update(
@@ -1022,6 +1486,7 @@ def coverage(scoreboard, graph, invariants_text, verbs_text, foundations_text,
         missing_invariant_activators=missing_activators,
         conditional_escrow=conditional_escrow,
         contract_errors=all_contract_errors,
+        vision_claims=vision_claims,
         graph_coverage=dict(
             status="PASS" if graph_ok else "FAIL",
             scoreboard_checks_total=len(checks),
@@ -1031,6 +1496,10 @@ def coverage(scoreboard, graph, invariants_text, verbs_text, foundations_text,
             invariant_activator_missing=missing_activators,
             contract_error_count=len(all_contract_errors),
             conditional_escrow_result=conditional_escrow.get("result"),
+            vision_claims_status=vision_claims["status"],
+            vision_covered_release_claims=vision_claims["covered_release_claims"],
+            vision_scoped_limited_claims=vision_claims["scoped_limited_claims"],
+            vision_conditional_unqualified_claims=vision_claims["conditional_unqualified_claims"],
         ),
         activation=dict(
             status="complete" if activation_complete else "incomplete",
@@ -1043,6 +1512,15 @@ def coverage(scoreboard, graph, invariants_text, verbs_text, foundations_text,
         observed_verdicts=dict(
             status="unobserved",
             note="work-graph and contract audit never executes tests or substitutes for observed Tier-1/conformance verdicts",
+        ),
+        external_evidence=dict(
+            status="unverified_by_work_graph",
+            evidence_artifacts_blob=receipt.get("evidence_artifacts_blob"),
+            note="external oracles, public cases, and calibration runs are verified separately from work-graph coverage",
+        ),
+        distribution=dict(
+            status="unqualified_local_tree_only",
+            note="distinct-builder reproducibility and binary installation are outside local work-graph verification",
         ),
         release_qualification=dict(
             status="unqualified",
@@ -1058,6 +1536,9 @@ def coverage(scoreboard, graph, invariants_text, verbs_text, foundations_text,
         return 1
     if missing_activators:
         receipt.update(result="FAIL", reason="unreachable_invariant_activator")
+        return 1
+    if vision_errors:
+        receipt.update(result="FAIL", reason=vision_errors[0]["code"])
         return 1
     receipt.update(result="PASS")
     return 0
@@ -1168,6 +1649,7 @@ def main():
             texts[EVIDENCE_ARTIFACTS],
             texts[CONFORMANCE],
             receipt,
+            commit,
         )
     except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError) as exc:
         error = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) else str(exc)

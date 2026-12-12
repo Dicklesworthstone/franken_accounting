@@ -52,16 +52,120 @@ class ReleaseWorkGraphTests(unittest.TestCase):
             timeout=30,
         ).stdout.strip()
 
-    def write_scoreboard(self):
+    def write_scoreboard(
+        self,
+        include_vision_claims=True,
+        suppress_goals=(),
+        duplicate_goal=None,
+        goal_overrides=None,
+        include_downstream=True,
+    ):
         scoreboard = self.repo / "registries/scoreboard.toml"
-        scoreboard.write_text(
+        parts = [
             "\n".join(
                 f'[[{"governance_row" if criterion.startswith("GOV-") else "gate_criterion"}]]\n'
                 f'id = "{criterion}"\nexpected = "absent"\nbead = "{owner}"\n'
                 for criterion, owner in OWNERS.items()
-            ),
-            encoding="utf-8",
-        )
+            )
+        ]
+        if include_vision_claims:
+            overrides = goal_overrides or {}
+            suppressed = set(suppress_goals)
+            for idx in range(1, 41):
+                gid = f"V{idx:02d}"
+                if gid in suppressed:
+                    continue
+                if gid == "V04":
+                    row = dict(
+                        id=gid,
+                        plan_ref="§7",
+                        name="period law",
+                        severity="critical",
+                        scope="release_mandatory",
+                        criteria=["G1-05"],
+                        implementation=["crates/fa-conformance/tests/substrate.rs"],
+                        evidence_class="lab-campaign",
+                        required_owners=["fa-94qd", "fa-0fl"],
+                    )
+                elif gid == "V03":
+                    row = dict(
+                        id=gid,
+                        plan_ref="§§5,17",
+                        name="incremental reads",
+                        severity="major",
+                        scope="release_scoped",
+                        criteria=["G1-05"],
+                        implementation=["crates/fa-conformance/tests/substrate.rs"],
+                        evidence_class="measurement",
+                        required_owners=["fa-2ihd"],
+                        conditional_owners=["fa-0hs4.6"],
+                        switch_condition="100k-entry cold/warm measurements with live incumbent.",
+                        present_alternative="Resident incremental fold reuse without stated-scale claims.",
+                    )
+                elif gid == "V38":
+                    row = dict(
+                        id=gid,
+                        plan_ref="§17",
+                        name="operability",
+                        severity="major",
+                        scope="conditional",
+                        criteria=["G1-05"],
+                        implementation=["crates/fa-conformance/tests/substrate.rs"],
+                        evidence_class="measurement",
+                        required_owners=[],
+                        conditional_owners=["fa-0hs4.6"],
+                        switch_condition="100k-entry cold CLI and warm fad operability measurements.",
+                        present_alternative="Bounded synthetic-book checks with no 100k latency claim.",
+                    )
+                elif gid == "V39":
+                    row = dict(
+                        id=gid,
+                        plan_ref="cases §§6-12",
+                        name="public-record forensic cases",
+                        severity="major",
+                        scope="release_scoped",
+                        criteria=["G3-03"],
+                        implementation=["crates/fa-conformance/tests/substrate.rs"],
+                        evidence_class="differential",
+                        required_owners=["fa-wwip"],
+                        deferred_owners=["fa-yugf"],
+                        deferred_owner="fa-yugf",
+                        exclusion_scope="Public-record case studies W/E/L/M/X/C remain outside core 1.0 release blocking.",
+                    )
+                else:
+                    row = dict(
+                        id=gid,
+                        plan_ref="§5",
+                        name=f"obligation {gid}",
+                        severity="critical",
+                        scope="release_mandatory",
+                        criteria=["G1-05"],
+                        implementation=["crates/fa-conformance/tests/substrate.rs"],
+                        evidence_class="differential",
+                        required_owners=["fa-2ihd"],
+                    )
+                if gid in overrides:
+                    row.update(overrides[gid])
+                def render_row(r):
+                    lines = ["[[vision_claim]]"]
+                    for k, v in r.items():
+                        if v is None:
+                            continue
+                        lines.append(f"{k} = {json.dumps(v)}")
+                    return "\n".join(lines) + "\n"
+                parts.append(render_row(row))
+                if duplicate_goal == gid:
+                    parts.append(render_row(row))
+        if include_downstream:
+            parts.append(
+                '[[downstream_exclusion]]\n'
+                'id = "DOWNSTREAM-WASTE"\n'
+                'name = "FrankenWaste downstream domain extension (WM-01..WM-18)"\n'
+                'owner = "fa-r8zg.12"\n'
+                'groups = ["WM-01/02/03/08/12:physical-dimension-estimate-schedule-valuation"]\n'
+                'exclusion_scope = "Independent downstream FrankenWaste acceptance outside core 1.0 release closure."\n'
+            )
+        scoreboard.write_text("\n".join(parts), encoding="utf-8")
 
     def write_verbs(self, verbs=("post", "query", "verify")):
         lines = ["schema_version = 1\n"]
@@ -358,7 +462,9 @@ waiver = "forbidden"
         erasure_edge="blocks",
         alt_scoped_edge=None,
         escrow_edge=None,
+        v04_second_owner_edge="blocks",
         closed_ids=("fa-2ihd", "fa-s30"),
+        in_progress_ids=("fa-5c1", "fa-v74", "fa-94qd"),
         repin_title="Re-pin FrankenGraphDB (351 commits behind b323bd17)",
     ):
         edges = {
@@ -370,6 +476,7 @@ waiver = "forbidden"
                 ("blocks", "fa-7dw"),
                 ("blocks", "fa-oimc"),
                 ("blocks", "fa-y6eu"),
+                ("blocks", "fa-0fl"),
             ],
             "fa-bridge": [("blocks", "fa-ubl0.3")],
             "fa-y6eu": [("blocks", "fa-91gh")],
@@ -379,6 +486,8 @@ waiver = "forbidden"
             "fa-s30": [("blocks", "fa-llx")],
             "fa-newk": [],
         }
+        if v04_second_owner_edge is not None:
+            edges["fa-bridge"].append((v04_second_owner_edge, "fa-94qd"))
         if relation is not None:
             edges["fa-bridge"].extend((relation, target) for target in ("fa-2ihd", "fa-651f"))
         if scoped_edge is not None:
@@ -398,6 +507,7 @@ waiver = "forbidden"
             | set(OWNERS.values())
             | {
                 "fa-0hs4.2",
+                "fa-0hs4.6",
                 "fa-ubl0.3",
                 "fa-lp6",
                 "fa-op5",
@@ -411,14 +521,20 @@ waiver = "forbidden"
                 "fa-v74",
                 "fa-0mft",
                 "fa-s30",
+                "fa-94qd",
+                "fa-0fl",
+                "fa-yugf",
+                "fa-r8zg.12",
             }
         )
         closed_set = set(closed_ids)
+        in_prog_set = set(in_progress_ids)
         rows = []
         for issue in sorted(ids):
+            st = "closed" if issue in closed_set else "in_progress" if issue in in_prog_set else "open"
             row = dict(
                 id=issue,
-                status="closed" if issue in closed_set else "open",
+                status=st,
                 dependencies=[
                     dict(issue_id=issue, depends_on_id=target, type=kind)
                     for kind, target in edges.get(issue, ())
@@ -843,6 +959,170 @@ waiver = "forbidden"
                  "tree": stale_tree["tree"]},
                 {"case": "malformed_expect_blob", "exit": 2, "result": bad_arg["result"]},
                 {"case": "missing_required_registry", "exit": 2, "result": missing_reg["result"]},
+            ],
+        }, sort_keys=True))
+
+    # ------------------------------------------------------------------
+    # fa-ynu3 acceptance tests (V01-V40 release claims vs sampled paths)
+    # ------------------------------------------------------------------
+
+    def test_vision_claims_require_every_mandatory_acceptance_path(self):
+        # 1. Valid transitive route + explicit scoped/conditional/downstream limits PASS
+        #    while keeping execution, external_evidence, distribution, and qualification separate.
+        self.write_scoreboard()
+        self.write_graph(v04_second_owner_edge="blocks")
+        commit_ok = self.commit("Complete V01-V40 release claim graph with transitive V04 path")
+        ok_receipt = self.audit("HEAD", 0)
+        vc = ok_receipt["vision_claims"]
+        self.assertEqual(vc["status"], "PASS")
+        self.assertEqual(vc["expected_goals_total"], 40)
+        self.assertEqual(vc["present_goals"], 40)
+        self.assertEqual(vc["covered_release_claims"], 37)
+        self.assertEqual(vc["scoped_limited_claims"], 2)  # V03, V39
+        self.assertEqual(vc["conditional_unqualified_claims"], 1)  # V38
+        self.assertEqual(vc["any_owner_reachable_goals"], 39)
+        self.assertEqual(vc["all_listed_owners_reachable_goals"], 37)
+        # Denominator MUST include open and in_progress work.
+        self.assertGreater(vc["denominator"]["open_or_in_progress_listed_owners"], 0)
+        self.assertEqual(ok_receipt["observed_verdicts"]["status"], "unobserved")
+        self.assertEqual(ok_receipt["external_evidence"]["status"], "unverified_by_work_graph")
+        self.assertEqual(ok_receipt["distribution"]["status"], "unqualified_local_tree_only")
+        self.assertEqual(ok_receipt["release_qualification"]["status"], "unqualified")
+        v04 = {g["goal"]: g for g in vc["per_goal"]}["V04"]
+        self.assertEqual(v04["expected_evidence_class"], "lab-campaign")
+        self.assertEqual(v04["actual_evidence_class"], "work_graph_only")
+        v04_paths = {o["owner"]: o["blocking_path"] for o in v04["required_owners"]}
+        self.assertEqual(v04_paths["fa-94qd"], ["fa-nfq2", "fa-wwip", "fa-bridge", "fa-94qd"])
+        self.assertEqual(v04_paths["fa-0fl"], ["fa-nfq2", "fa-wwip", "fa-0fl"])
+
+        # 2. Remove ONE necessary prerequisite (fa-94qd) from two-owner V04 while fa-0fl stays reachable -> FAIL.
+        self.write_graph(v04_second_owner_edge=None)
+        self.commit("Drop second required owner fa-94qd from V04")
+        dropped = self.audit("HEAD", 1)
+        self.assertEqual(dropped["reason"], "unreachable_vision_claim_owner")
+        self.assertEqual(dropped["vision_claims"]["failed_claims"][0]["goal"], "V04")
+        self.assertEqual(dropped["vision_claims"]["failed_claims"][0]["owner"], "fa-94qd")
+        self.assertEqual(dropped["vision_claims"]["failed_claims"][0]["result"], "missing_path")
+
+        # 3. Keep fa-94qd visible ONLY via a related edge -> FAIL (informational_edge_only).
+        self.write_graph(v04_second_owner_edge="related")
+        self.commit("Keep fa-94qd visible only via related edge on V04")
+        rel_only = self.audit("HEAD", 1)
+        self.assertEqual(rel_only["reason"], "unreachable_vision_claim_owner")
+        fail_rec = rel_only["vision_claims"]["failed_claims"][0]
+        self.assertEqual(fail_rec["goal"], "V04")
+        self.assertEqual(fail_rec["owner"], "fa-94qd")
+        self.assertEqual(fail_rec["result"], "informational_edge_only")
+        self.assertEqual(fail_rec["informational_edges"][0]["type"], "related")
+
+        # 4. Replay a valid receipt/blob expectation from a sibling tree against a different commit -> FAIL.
+        self.write_graph(v04_second_owner_edge="blocks")
+        self.write_scoreboard(goal_overrides={"V01": {"name": "atomic journal sibling"}})
+        commit_sib = self.commit("Sibling tree with altered scoreboard")
+        replay_fail = self.audit(
+            commit_sib,
+            1,
+            extra_args=("--expect-blob", f"registries/scoreboard.toml={ok_receipt['scoreboard_blob']}"),
+        )
+        self.assertEqual(replay_fail["reason"], "stale_or_mismatched_blob")
+
+        print(json.dumps({
+            "event": "ynu3_split_log",
+            "case": "vision_claims_require_every_mandatory_acceptance_path",
+            "candidate": commit_ok,
+            "tree": ok_receipt["tree"],
+            "scoreboard_blob": ok_receipt["scoreboard_blob"],
+            "beads_blob": ok_receipt["beads_blob"],
+            "denominator": vc["denominator"],
+            "accepted": [
+                {"goal": "V04", "expected_evidence_class": v04["expected_evidence_class"],
+                 "actual_evidence_class": v04["actual_evidence_class"], "paths": v04_paths, "exit": 0},
+            ],
+            "rejected": [
+                {"goal": "V04", "cause": dropped["reason"], "result": dropped["vision_claims"]["failed_claims"][0]["result"], "exit": 1},
+                {"goal": "V04", "cause": rel_only["reason"], "result": fail_rec["result"], "exit": 1},
+                {"goal": "sibling_tree_replay", "cause": replay_fail["reason"], "exit": 1},
+            ],
+        }, sort_keys=True))
+
+    def test_vision_coverage_rejects_disappearing_or_unscoped_claims(self):
+        self.write_graph(v04_second_owner_edge="blocks")
+
+        # 1. Suppress a whole goal (V38) -> FAIL (missing_vision_goal).
+        self.write_scoreboard(suppress_goals=("V38",))
+        self.commit("Suppress whole goal V38")
+        suppressed = self.audit("HEAD", 1)
+        self.assertEqual(suppressed["reason"], "missing_vision_goal")
+        self.assertEqual(suppressed["vision_claims"]["missing_goals"], ["V38"])
+
+        # 2. Suppress all vision_claim rows -> FAIL (missing_vision_claims_registry).
+        self.write_scoreboard(include_vision_claims=False)
+        self.commit("Suppress all vision_claim rows")
+        no_table = self.audit("HEAD", 1)
+        self.assertEqual(no_table["reason"], "missing_vision_claims_registry")
+
+        # 3. Unscoped claim: release_mandatory hiding a scoped_owners entry -> FAIL.
+        self.write_scoreboard(goal_overrides={"V01": {"scoped_owners": ["fa-0hs4.6"]}})
+        self.commit("Hide unblocked scoped owner inside release_mandatory V01")
+        hidden_scoped = self.audit("HEAD", 1)
+        self.assertEqual(hidden_scoped["reason"], "unscoped_vision_claim")
+
+        # 4. Conditional row (V38) omitting switch_condition -> FAIL.
+        self.write_scoreboard(goal_overrides={"V38": {"switch_condition": ""}})
+        self.commit("Omit switch_condition on conditional V38")
+        no_switch = self.audit("HEAD", 1)
+        self.assertEqual(no_switch["reason"], "unscoped_vision_claim")
+
+        # 5. Deferred/scoped row (V39) omitting exclusion_scope -> FAIL.
+        self.write_scoreboard(goal_overrides={"V39": {"exclusion_scope": ""}})
+        self.commit("Omit exclusion_scope on deferred V39")
+        no_excl = self.audit("HEAD", 1)
+        self.assertEqual(no_excl["reason"], "unscoped_vision_claim")
+
+        # 6. Duplicate goal ID (V04 duplicated) -> FAIL.
+        self.write_scoreboard(duplicate_goal="V04")
+        self.commit("Duplicate goal V04")
+        dup_goal = self.audit("HEAD", 1)
+        self.assertEqual(dup_goal["reason"], "duplicate_vision_goal")
+
+        # 7. Missing implementation path absent from the immutable tree -> FAIL.
+        self.write_scoreboard(goal_overrides={"V01": {"implementation": ["crates/does_not_exist.rs"]}})
+        self.commit("Stale implementation path on V01")
+        bad_impl = self.audit("HEAD", 1)
+        self.assertEqual(bad_impl["reason"], "missing_implementation_path")
+
+        # 8. Positive limited-scope control: explicit scoped V03/V39 + conditional V38 +
+        #    downstream exclusion DOWNSTREAM-WASTE (fa-r8zg.12) PASS without inflating to covered.
+        self.write_scoreboard()
+        commit_lim = self.commit("Explicit limited-scope V01-V40 claims with downstream exclusion")
+        lim_ok = self.audit("HEAD", 0)
+        by_goal = {g["goal"]: g for g in lim_ok["vision_claims"]["per_goal"]}
+        self.assertEqual(by_goal["V03"]["claim_status"], "scoped_limited_claim")
+        self.assertEqual(by_goal["V38"]["claim_status"], "conditional_unqualified")
+        self.assertEqual(by_goal["V39"]["claim_status"], "scoped_limited_claim")
+        self.assertEqual(lim_ok["vision_claims"]["downstream_exclusions"][0]["id"], "DOWNSTREAM-WASTE")
+        self.assertEqual(lim_ok["vision_claims"]["downstream_exclusions"][0]["owner"], "fa-r8zg.12")
+        self.assertFalse(lim_ok["vision_claims"]["downstream_exclusions"][0]["reachable_from_release"])
+
+        print(json.dumps({
+            "event": "ynu3_split_log",
+            "case": "vision_coverage_rejects_disappearing_or_unscoped_claims",
+            "candidate": commit_lim,
+            "tree": lim_ok["tree"],
+            "denominator": lim_ok["vision_claims"]["denominator"],
+            "accepted": [
+                {"goal": "V38", "scope": "conditional", "claim_status": by_goal["V38"]["claim_status"], "exit": 0},
+                {"goal": "V39", "scope": "release_scoped", "claim_status": by_goal["V39"]["claim_status"], "exit": 0},
+                {"downstream": "DOWNSTREAM-WASTE", "owner": "fa-r8zg.12", "exit": 0},
+            ],
+            "rejected": [
+                {"case": "suppress_V38", "cause": suppressed["reason"], "exit": 1},
+                {"case": "suppress_all_vision_claims", "cause": no_table["reason"], "exit": 1},
+                {"case": "hidden_scoped_in_mandatory", "cause": hidden_scoped["reason"], "exit": 1},
+                {"case": "conditional_without_switch", "cause": no_switch["reason"], "exit": 1},
+                {"case": "deferred_without_exclusion", "cause": no_excl["reason"], "exit": 1},
+                {"case": "duplicate_goal_V04", "cause": dup_goal["reason"], "exit": 1},
+                {"case": "missing_impl_path", "cause": bad_impl["reason"], "exit": 1},
             ],
         }, sort_keys=True))
 

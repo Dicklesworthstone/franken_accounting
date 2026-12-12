@@ -1127,3 +1127,495 @@ expected = "absent"
 expected_exit = 2
 expected_event = "error"
 bead = "fa-0hs4.3"
+
+# -----------------------------------------------------------------------------
+# Part 4 — Structured Vision Release Claims (V01–V40) & Downstream Exclusions
+# (bead fa-ynu3; consumed by scripts/release_work_graph.py alongside fa-nfq2.2
+# and fa-kal6). Distinguishes fully covered release claims from scoped/sampled
+# paths, conditional scale claims, deferred case studies, and downstream-only
+# work without parsing prose as gate policy.
+# -----------------------------------------------------------------------------
+
+[[vision_claim]]
+id = "V01"
+plan_ref = "§5"
+name = "atomic journal"
+severity = "critical"
+scope = "release_scoped"
+criteria = ["GEN-03", "GEN-09", "G1-04"]
+implementation = ["crates/fa-journal/src/post.rs", "crates/fa-journal/src/batch.rs"]
+evidence_class = "differential"
+required_owners = ["fa-0hs4.2"]
+scoped_owners = ["fa-7mhm"]
+exclusion_scope = "Full registered limits.toml capacity-envelope boundary matrix (fa-7mhm) is tracked outside the core release closure; core atomic journal posting and batch rollback remain required via fa-0hs4.2."
+
+[[vision_claim]]
+id = "V02"
+plan_ref = "§5"
+name = "derived registers"
+severity = "critical"
+scope = "release_scoped"
+criteria = ["GEN-05", "GEN-06", "GEN-08", "G1-03"]
+implementation = ["crates/fa-registers/src/maintainer.rs"]
+evidence_class = "differential"
+required_owners = ["fa-0fl"]
+scoped_owners = ["fa-0hs4.5"]
+exclusion_scope = "Unmaterialized-period verify-book distinction (fa-0hs4.5) is tracked outside the core release closure; crash-safe register derivation and rebuild remain required via fa-0fl."
+
+[[vision_claim]]
+id = "V03"
+plan_ref = "§§5,17"
+name = "incremental reads"
+severity = "major"
+scope = "release_scoped"
+criteria = ["G1-03", "G4-01"]
+implementation = ["crates/fa-registers/src/report_history.rs"]
+evidence_class = "measurement"
+required_owners = ["fa-715"]
+conditional_owners = ["fa-0hs4.6"]
+switch_condition = "100k-entry real-book operability measurements (fa-0hs4.6) with cold/warm/one-delta counts and live incumbent before asserting stated-scale latency."
+present_alternative = "Resident report_history incremental fold reuse without stated-scale 100k latency claims."
+
+[[vision_claim]]
+id = "V04"
+plan_ref = "§7"
+name = "period law"
+severity = "critical"
+scope = "release_mandatory"
+criteria = ["GEN-02", "GEN-10", "G2-01"]
+implementation = ["crates/fa-journal/src/period.rs", "crates/fa-time/src/calendar.rs"]
+evidence_class = "lab-campaign"
+required_owners = ["fa-94qd", "fa-0fl"]
+
+[[vision_claim]]
+id = "V05"
+plan_ref = "§§7,12"
+name = "known-at reads"
+severity = "critical"
+scope = "release_mandatory"
+criteria = ["G2-02", "G2-07"]
+implementation = ["crates/fa-journal/src/temporal.rs"]
+evidence_class = "differential"
+required_owners = ["fa-5c1", "fa-vdc"]
+
+[[vision_claim]]
+id = "V06"
+plan_ref = "§8"
+name = "restatement"
+severity = "critical"
+scope = "release_scoped"
+criteria = ["G2-03", "G3-03"]
+implementation = ["crates/fa/src/case_statements.rs"]
+evidence_class = "cli"
+required_owners = ["fa-75j4", "fa-651f"]
+scoped_owners = ["fa-0hs4.8"]
+exclusion_scope = "Dedicated prior-period adjustment retained-earnings roll-forward line (fa-0hs4.8) is tracked outside the core release closure; case frontiers, disclosure binding, and dual-control authority remain required via fa-75j4 and fa-651f."
+
+[[vision_claim]]
+id = "V07"
+plan_ref = "§7"
+name = "reviewed close"
+severity = "critical"
+scope = "release_mandatory"
+criteria = ["G3-01", "G3-02"]
+implementation = ["crates/fa/src/close_run.rs"]
+evidence_class = "cli"
+required_owners = ["fa-4o0", "fa-gr10"]
+
+[[vision_claim]]
+id = "V08"
+plan_ref = "§5"
+name = "reservations"
+severity = "critical"
+scope = "release_scoped"
+criteria = ["G2-04"]
+implementation = ["crates/fa-journal/src/limit.rs", "crates/fa-journal/src/sweep.rs"]
+evidence_class = "lab-campaign"
+required_owners = ["fa-0fl"]
+scoped_owners = ["fa-0hs4.10", "fa-0hs4.11"]
+exclusion_scope = "ProportionalPost/scalar reserve completeness (fa-0hs4.10) and paged daemon sweep cursor advancement (fa-0hs4.11) remain outside the core release closure; core two-phase conservation and lab expiry sweeps remain required via fa-0fl."
+
+[[vision_claim]]
+id = "V09"
+plan_ref = "§§7,10"
+name = "schedules"
+severity = "critical"
+scope = "release_scoped"
+criteria = ["G2-09"]
+implementation = ["crates/fa-journal/src/schedule.rs", "crates/fa-model/src/service_recognition.rs"]
+evidence_class = "differential"
+required_owners = ["fa-c34"]
+scoped_owners = ["fa-0bi"]
+exclusion_scope = "Automated RecurringSchedule minting control object (fa-0bi) is tracked outside the core release closure; deterministic Canon rule and recognition schedule evaluation remains required via fa-c34."
+
+[[vision_claim]]
+id = "V10"
+plan_ref = "§5.9"
+name = "outcome recovery"
+severity = "critical"
+scope = "release_mandatory"
+criteria = ["G1-04", "G2-10"]
+implementation = ["crates/fa-journal/src/outcome.rs", "crates/fa/src/outcome_recovery.rs"]
+evidence_class = "lab-campaign"
+required_owners = ["fa-nl7", "fa-we7"]
+
+[[vision_claim]]
+id = "V11"
+plan_ref = "§8.6"
+name = "migration"
+severity = "critical"
+scope = "release_scoped"
+criteria = ["G2-07"]
+implementation = ["crates/fa-journal/src/migration.rs"]
+evidence_class = "differential"
+required_owners = ["fa-nd7g"]
+scoped_owners = ["fa-zddh"]
+exclusion_scope = "Plan-scale bulk chunk manifest protocol (fa-zddh) is tracked outside the core release closure; staged migration run visibility and large-object chunking remain required via fa-nd7g."
+
+[[vision_claim]]
+id = "V12"
+plan_ref = "§6"
+name = "exact units and FX"
+severity = "critical"
+scope = "release_scoped"
+criteria = ["G1-02", "G2-07"]
+implementation = ["crates/fa-money/src/valuation.rs", "crates/fa-journal/src/carrying.rs"]
+evidence_class = "differential"
+required_owners = ["fa-pvt7"]
+scoped_owners = ["fa-thp"]
+exclusion_scope = "Multi-version unit scale evolution (fa-thp) is tracked outside the core release closure; exact fixed-scale FX valuation and partial foreign lot relief remain required via fa-pvt7."
+
+[[vision_claim]]
+id = "V13"
+plan_ref = "§§4,5"
+name = "dimensions"
+severity = "critical"
+scope = "release_mandatory"
+criteria = ["G1-02", "G2-07"]
+implementation = ["crates/fa/src/external_subledger.rs"]
+evidence_class = "differential"
+required_owners = ["fa-ficc", "fa-03s"]
+
+[[vision_claim]]
+id = "V14"
+plan_ref = "§9"
+name = "provenance"
+severity = "critical"
+scope = "release_scoped"
+criteria = ["G2-05", "G2-09"]
+implementation = ["crates/fa-journal/src/evidence.rs", "crates/fa-journal/src/custody.rs"]
+evidence_class = "differential"
+required_owners = ["fa-c34"]
+scoped_owners = ["fa-81lu"]
+exclusion_scope = "AttachEvidence CLI surface and extended ThirdPartySigned/Connector grades (fa-81lu) are tracked outside the core release closure; evidence custody and rule-version provenance binding remain required via fa-c34."
+
+[[vision_claim]]
+id = "V15"
+plan_ref = "§§5,9"
+name = "reconciliation"
+severity = "critical"
+scope = "release_scoped"
+criteria = ["G3-02", "G3-06"]
+implementation = ["crates/fa/src/bank.rs", "crates/fa/src/aging.rs"]
+evidence_class = "cli"
+required_owners = ["fa-nwgf", "fa-4tjk"]
+scoped_owners = ["fa-5woj"]
+exclusion_scope = "External format review follow-ups (fa-5woj) are tracked outside the core release closure; bank reconciliation drift/duplicate detection and CAMT/aging replay remain required via fa-nwgf and fa-4tjk."
+
+[[vision_claim]]
+id = "V16"
+plan_ref = "§13"
+name = "portable reports"
+severity = "critical"
+scope = "release_mandatory"
+criteria = ["G1-07", "G4-05"]
+implementation = ["crates/fa-notary/src/report.rs", "crates/fa-verify/src/report.rs"]
+evidence_class = "cli"
+required_owners = ["fa-oimc", "fa-0m9r"]
+
+[[vision_claim]]
+id = "V17"
+plan_ref = "§13"
+name = "witnessed history"
+severity = "critical"
+scope = "release_scoped"
+criteria = ["G2-06"]
+implementation = ["crates/fa-notary/src/checkpoint.rs", "crates/fa-verify/src/checkpoint.rs"]
+evidence_class = "cli"
+required_owners = ["fa-qtfd"]
+scoped_owners = ["fa-u3zf"]
+exclusion_scope = "Off-write-path fad MMR accumulator maintenance (fa-u3zf) is tracked outside the core release closure; signed witnessed checkpoints and rollback detection (T14/T15) remain required via fa-qtfd."
+
+[[vision_claim]]
+id = "V18"
+plan_ref = "§§8,9"
+name = "privacy"
+severity = "critical"
+scope = "release_mandatory"
+criteria = ["G2-07", "G4-03"]
+implementation = ["crates/fa-journal/src/retention.rs", "crates/fa-journal/src/legal_hold.rs"]
+evidence_class = "differential"
+required_owners = ["fa-v74", "fa-newk"]
+
+[[vision_claim]]
+id = "V19"
+plan_ref = "§14"
+name = "authority"
+severity = "critical"
+scope = "release_mandatory"
+criteria = ["G3-03"]
+implementation = ["crates/fa-policy/src/admit.rs", "crates/fa-policy/src/approval.rs"]
+evidence_class = "differential"
+required_owners = ["fa-651f", "fa-kae"]
+
+[[vision_claim]]
+id = "V20"
+plan_ref = "§§9,14"
+name = "access"
+severity = "critical"
+scope = "release_mandatory"
+criteria = ["G3-03", "G4-03"]
+implementation = ["crates/fa/src/access_log.rs"]
+evidence_class = "cli"
+required_owners = ["fa-7dw", "fa-ohe"]
+
+[[vision_claim]]
+id = "V21"
+plan_ref = "§10"
+name = "Canon"
+severity = "critical"
+scope = "release_mandatory"
+criteria = ["G2-09", "G3-03"]
+implementation = ["crates/fa-canon/src/check.rs", "crates/fa-canon/src/eval.rs"]
+evidence_class = "differential"
+required_owners = ["fa-c34", "fa-651f"]
+
+[[vision_claim]]
+id = "V22"
+plan_ref = "§15"
+name = "drafts"
+severity = "critical"
+scope = "release_mandatory"
+criteria = ["G3-02"]
+implementation = ["crates/fa/src/draft_review.rs", "crates/fa/src/scenario.rs"]
+evidence_class = "cli"
+required_owners = ["fa-0hs4.24", "fa-4tjk", "fa-k07b"]
+
+[[vision_claim]]
+id = "V23"
+plan_ref = "§15"
+name = "three postures"
+severity = "critical"
+scope = "release_mandatory"
+criteria = ["G3-01"]
+implementation = ["crates/fa-cli/src/client.rs"]
+evidence_class = "registry"
+required_owners = ["fa-gr10", "fa-z5u"]
+
+[[vision_claim]]
+id = "V24"
+plan_ref = "§15"
+name = "agent usability"
+severity = "major"
+scope = "release_mandatory"
+criteria = ["G1-06", "G3-02", "G3-08"]
+implementation = ["crates/fa-cli/src/triage.rs", "crates/fa-cli/src/refusal_object.rs"]
+evidence_class = "agent-campaign"
+required_owners = ["fa-wgsj", "fa-y6eu"]
+
+[[vision_claim]]
+id = "V25"
+plan_ref = "§15.5"
+name = "query"
+severity = "critical"
+scope = "release_scoped"
+criteria = ["G3-03", "G4-03"]
+implementation = ["crates/fa/src/query.rs"]
+evidence_class = "differential"
+required_owners = ["fa-5c1"]
+scoped_owners = ["fa-2zf5"]
+exclusion_scope = "Cross-unit GQL aggregate grouping and unit-pin hardening (fa-2zf5) is tracked outside the core release closure; GQL profile compilation and whole-entry pre-observation authority remain required via fa-5c1."
+
+[[vision_claim]]
+id = "V26"
+plan_ref = "§12"
+name = "statements"
+severity = "critical"
+scope = "release_scoped"
+criteria = ["G3-04"]
+implementation = ["crates/fa/src/statements.rs", "crates/fa/src/equity_diff.rs"]
+evidence_class = "cli"
+required_owners = ["fa-y1vr", "fa-oimc"]
+scoped_owners = ["fa-0hs4.8"]
+exclusion_scope = "Prior-period retained-earnings roll-forward presentation line (fa-0hs4.8) is tracked outside the core release closure; statement certification, equity diff, and unified replay remain required via fa-y1vr and fa-oimc."
+
+[[vision_claim]]
+id = "V27"
+plan_ref = "§12"
+name = "groups"
+severity = "critical"
+scope = "release_mandatory"
+criteria = ["G3-04"]
+implementation = ["crates/fa/src/consolidation.rs", "crates/fa/src/fx_translation.rs", "crates/fa-journal/src/acquisition_allocation.rs"]
+evidence_class = "differential"
+required_owners = ["fa-22v5", "fa-76hy", "fa-r8zg.2"]
+
+[[vision_claim]]
+id = "V28"
+plan_ref = "§11"
+name = "findings"
+severity = "major"
+scope = "release_mandatory"
+criteria = ["G3-05"]
+implementation = ["crates/fa-lantern/src/projection.rs", "crates/fa/src/procedure_certificate.rs"]
+evidence_class = "measurement"
+required_owners = ["fa-b6xs", "fa-m35p"]
+
+[[vision_claim]]
+id = "V29"
+plan_ref = "§11"
+name = "sampling"
+severity = "major"
+scope = "release_mandatory"
+criteria = ["G3-05"]
+implementation = ["crates/fa-lantern/src/sample.rs", "crates/fa-lantern/src/conformal.rs"]
+evidence_class = "measurement"
+required_owners = ["fa-4psc", "fa-msaz"]
+
+[[vision_claim]]
+id = "V30"
+plan_ref = "§§11,13"
+name = "audit and litigation"
+severity = "critical"
+scope = "release_mandatory"
+criteria = ["G3-02"]
+implementation = ["crates/fa-journal/src/engagement.rs", "crates/fa/src/production.rs"]
+evidence_class = "cli"
+required_owners = ["fa-zgn", "fa-aqt6", "fa-newk"]
+
+[[vision_claim]]
+id = "V31"
+plan_ref = "§§15,16"
+name = "exchange"
+severity = "major"
+scope = "release_mandatory"
+criteria = ["G2-08", "G3-06", "G4-02"]
+implementation = ["crates/fa/src/part370.rs", "crates/fa/src/interop.rs"]
+evidence_class = "external-oracle"
+required_owners = ["fa-p370", "fa-sa4w", "fa-ipom"]
+
+[[vision_claim]]
+id = "V32"
+plan_ref = "§16"
+name = "reference and lab"
+severity = "critical"
+scope = "release_mandatory"
+criteria = ["G1-01", "G1-05"]
+implementation = ["crates/fa-reference/src/reports.rs", "crates/fa-reference/src/temporal.rs"]
+evidence_class = "lab-campaign"
+required_owners = ["fa-2ihd", "fa-0fl"]
+
+[[vision_claim]]
+id = "V33"
+plan_ref = "§16"
+name = "models and fuzz"
+severity = "critical"
+scope = "release_mandatory"
+criteria = ["G4-03"]
+implementation = ["formal/lean", "formal/tla"]
+evidence_class = "proof"
+required_owners = ["fa-09q8", "fa-dj6j", "fa-apde", "fa-yrhb"]
+
+[[vision_claim]]
+id = "V34"
+plan_ref = "§17"
+name = "performance"
+severity = "major"
+scope = "release_mandatory"
+criteria = ["G4-01"]
+implementation = ["crates/fa-bench/src/lib.rs"]
+evidence_class = "measurement"
+required_owners = ["fa-0hs4.23", "fa-ykbp"]
+
+[[vision_claim]]
+id = "V35"
+plan_ref = "§§18,19"
+name = "governance"
+severity = "critical"
+scope = "release_mandatory"
+criteria = ["G0-11", "G0-12", "GOV-01", "GOV-02", "GOV-03"]
+implementation = ["scripts/check.sh", "scripts/local_proof.sh"]
+evidence_class = "registry"
+required_owners = ["fa-gr10", "fa-bnld", "fa-0hs4.2", "fa-kal6"]
+
+[[vision_claim]]
+id = "V36"
+plan_ref = "§19"
+name = "release"
+severity = "critical"
+scope = "release_mandatory"
+criteria = ["G4-04", "G4-05", "G4-06"]
+implementation = ["scripts/release_work_graph.py"]
+evidence_class = "registry"
+required_owners = ["fa-nfq2", "fa-wwip", "fa-rdid"]
+
+[[vision_claim]]
+id = "V37"
+plan_ref = "§§5,6"
+name = "lots and assets"
+severity = "critical"
+scope = "release_scoped"
+criteria = ["G3-04"]
+implementation = ["crates/fa/src/lots_certificate.rs", "crates/fa/src/asset_cost.rs"]
+evidence_class = "differential"
+required_owners = ["fa-y1vr"]
+scoped_owners = ["fa-0hs4.9"]
+exclusion_scope = "Posting-time Dispose lot-relief enforcement (fa-0hs4.9) is tracked outside the core release closure; lot certificate and asset cost schedules remain required via fa-y1vr."
+
+[[vision_claim]]
+id = "V38"
+plan_ref = "§17"
+name = "operability"
+severity = "major"
+scope = "conditional"
+criteria = ["G4-01"]
+implementation = ["crates/fa-bench/src/surface.rs", "crates/fa-registers/src/report_history.rs"]
+evidence_class = "measurement"
+required_owners = []
+conditional_owners = ["fa-0hs4.6", "fa-q7vt", "fa-vr7q"]
+switch_condition = "100k-entry cold CLI and resident fad operability measurements (fa-0hs4.6, fa-q7vt, fa-vr7q) with raw samples, fsync policy, and live incumbent before asserting stated-scale operability."
+present_alternative = "Bounded synthetic-book verification with no stated-scale 100k-entry throughput or latency claim."
+
+[[vision_claim]]
+id = "V39"
+plan_ref = "cases §§6–12"
+name = "public-record forensic cases"
+severity = "major"
+scope = "release_scoped"
+criteria = ["G3-02"]
+implementation = ["crates/fa-oracles/src/cases/mod.rs"]
+evidence_class = "differential"
+required_owners = ["fa-wwip"]
+deferred_owners = ["fa-yugf"]
+deferred_owner = "fa-yugf"
+exclusion_scope = "Public-record forensic case studies W/E/L/M/X/C (fa-yugf; fa-oracles/src/cases/stub.rs holds citation placeholders only) are excluded from core 1.0 release blocking while composed reader workflows remain required via fa-wwip."
+
+[[vision_claim]]
+id = "V40"
+plan_ref = "§§4,14 and A"
+name = "embedded API and control payloads"
+severity = "critical"
+scope = "release_scoped"
+criteria = ["G0-06", "G2-07"]
+implementation = ["crates/fa/src/async_book.rs", "crates/fa-model/src/entry.rs"]
+evidence_class = "differential"
+required_owners = ["fa-0hs4.18"]
+scoped_owners = ["fa-zc5w"]
+exclusion_scope = "Full embedded Book &Cx/Coordinate/capability surface sweep (fa-zc5w) is tracked outside the core release closure; caller-context cancellation and undated control-payload applicability remain required via fa-0hs4.18."
+
+[[downstream_exclusion]]
+id = "DOWNSTREAM-WASTE"
+name = "FrankenWaste downstream domain extension (WM-01..WM-18)"
+owner = "fa-r8zg.12"
+groups = ["WM-01/02/03/08/12:physical-dimension-estimate-schedule-valuation", "WM-04/07/10/11/13:typed-evidence-instrument-rule", "WM-05/16/17:gross-feed-reconciliation-retry", "WM-06/09/14:member-cutoff-close-delegated-limits", "WM-15/18:measured-scale-pinned-distribution"]
+exclusion_scope = "Independent downstream FrankenWaste worker acceptance outside core 1.0 release closure; forecast does not post a charge, document type does not implement an instrument, 128-task 12 KiB bound and 300-publication cap carry no latency claim."
