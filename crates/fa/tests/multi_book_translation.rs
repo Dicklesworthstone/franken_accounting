@@ -2440,13 +2440,23 @@ fn verify_translated_multi_book_with_closing_and_adjustments_rejects_tamper() {
 #[test]
 fn verify_base_currency_multi_book_with_closing_and_adjustments_rejects_tamper() {
     let (units, mut input, _) = fixture();
-    let usd = units.by_code("USD").unwrap().id.0;
-    let foreign = &mut input.members[1];
-    foreign.functional_unit = usd;
-    for source in foreign.stock.iter_mut().chain(foreign.income.iter_mut()) {
+    let usd = units.lookup("USD").unwrap().0;
+    // Match the parent's USD investment balance to 80% of the USD-denominated subsidiary's 10,000 capital.
+    input.members[0].stock = vec![
+        row(1, usd, 10000, 0),
+        row(2, usd, 8000, 0),
+        row(3, usd, 0, 18000),
+    ];
+    let subsidiary = &mut input.members[1];
+    subsidiary.functional_unit = usd;
+    for source in subsidiary
+        .stock
+        .iter_mut()
+        .chain(subsidiary.income.iter_mut())
+    {
         source.unit_id = usd;
     }
-    let closing = close_fixture_income(&mut input.members[0]);
+    let closing = close_fixture_income(&mut input.members[1]);
     let adjustments = group_expense(&input);
 
     let run = consolidate_multi_book_with_closing(&input, std::slice::from_ref(&closing)).unwrap();
