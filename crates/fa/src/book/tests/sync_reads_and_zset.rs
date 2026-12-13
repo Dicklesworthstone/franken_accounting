@@ -1,0 +1,2152 @@
+use super::certificates_migration::{
+    certificate_migration_fixture, certificate_open_run, certificate_stage_chunk,
+    certificate_transition_run,
+};
+use super::*;
+
+/// `fa-zc5w` acceptance test: sync `Book` reads take `&Cx`, `&Capability`, and
+/// a plan §4.8 `Coordinate`, enforce capability caveats before storage
+/// observation, resolve `SystemSelector::AsOfTime` strictly from journaled
+/// `TimeEvidence`, refuse non-trunk coordinates, and observe cancellation on
+/// long trial balances.
+#[test]
+fn sync_reads_require_capability_and_context() {
+    use crate::{Coordinate, EffectiveSelector};
+
+    let rt = RuntimeBuilder::new().build().unwrap();
+    let live_cx = rt.request_cx_with_budget(Budget::INFINITE);
+
+    let mut book = Book::create_memory(
+        BookKeys::for_development(0x5c),
+        BookSpec {
+            book_id: Id128([0x5c; 16]),
+            name: "API conformance book".into(),
+            base_unit: fa_money::UnitRegistry::with_defaults()
+                .lookup("USD")
+                .unwrap(),
+            calendar: FiscalCalendar::monthly("api-conformance", 1, 1).unwrap(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        },
+        Entropy::deterministic(0x5c),
+    )
+    .unwrap();
+    let usd = book.context().units.lookup("USD").unwrap();
+    let principal = VId(71);
+    let schema = Capability::embedded(
+        principal,
+        &["schema_change", "close", "read", "post", "witness"],
+    )
+    .unwrap();
+    let read_cap = Capability::embedded(principal, &["read"]).unwrap();
+    let no_read_cap = Capability::embedded(principal, &["post"]).unwrap();
+    let jan_10 = DateDay::from_ymd(2026, 1, 10).unwrap();
+    let feb_15 = DateDay::from_ymd(2026, 2, 15).unwrap();
+    let mar_20 = DateDay::from_ymd(2026, 3, 20).unwrap();
+
+    book.install_chart(
+        &[
+            AccountSpec {
+                code: "1000".into(),
+                name: "Cash".into(),
+                account_type: fa_model::AccountType::ASSET.0,
+                normal_balance: 0,
+                is_leaf: true,
+                unit_policy: UnitPolicy::Single(usd),
+                parent_code: None,
+                limit: None,
+            },
+            AccountSpec {
+                code: "4000".into(),
+                name: "Revenue".into(),
+                account_type: fa_model::AccountType::REVENUE.0,
+                normal_balance: 1,
+                is_leaf: true,
+                unit_policy: UnitPolicy::Single(usd),
+                parent_code: None,
+                limit: None,
+            },
+        ],
+        principal,
+        DateDay::from_ymd(2026, 1, 1).unwrap(),
+        b"zc5w-chart",
+        &schema,
+    )
+    .unwrap()
+    .unwrap();
+    book.create_periods(2026, principal, &schema)
+        .unwrap()
+        .unwrap();
+    for p in ["FY2026-P01", "FY2026-P02", "FY2026-P03"] {
+        book.transition_period(
+            p,
+            fa_time::PeriodTransition::Open,
+            principal,
+            1,
+            format!("open-{p}").as_bytes(),
+            &schema,
+        )
+        .unwrap()
+        .unwrap();
+    }
+    let doc = fa_journal::Document {
+        book_id: book.context().book_id,
+        kind: 1,
+        mime: "text/plain".into(),
+        grade: 3,
+        retrieved_by: principal,
+        bytes: b"invoice evidence".to_vec(),
+    };
+    book.add_document(&doc).unwrap().unwrap();
+    let ev = doc.evidence_ref(1);
+
+    let cash = account_vid(book.context().book_id, "1000");
+    let rev = account_vid(book.context().book_id, "4000");
+    let post_entry = |book: &mut Book, day: DateDay, amount: i128, key: &[u8]| -> VId {
+        let legs = vec![
+            LegPayload::simple(Side::Debit, cash, Amount::new(usd, amount)),
+            LegPayload::simple(Side::Credit, rev, Amount::new(usd, amount)),
+        ];
+        let proposal = EntryPayload {
+            schema_minor: fa_model::entry::SCHEMA_MINOR,
+            book_id: book.context().book_id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::ORIGINAL,
+            effective_date: day,
+            document_date: Some(day),
+            description: book.seal_text("zc5w entry").unwrap(),
+            effective_period: None,
+            unit_totals: EntryPayload::fold_unit_totals(&legs).unwrap(),
+            legs,
+            control: None,
+            base_totals: None,
+            idempotency_key: key.to_vec(),
+            origin: EntryOrigin::Intent {
+                intent_oid: Oid([0x5c; 32]),
+                intent_kind: 1,
+            },
+            principal_ref: principal,
+            session_ref: None,
+            evidence: vec![ev],
+            supersession: Vec::new(),
+            pending: None,
+            external_ids: Vec::new(),
+            tags: Vec::new(),
+            extensions: Vec::new(),
+        };
+        book.post(fa_journal::PostRequest {
+            proposal,
+            approvals: Vec::new(),
+            plan_certificate: None,
+            capability: schema.clone(),
+        })
+        .unwrap()
+        .unwrap()
+        .entry_ref()
+        .vid
+    };
+
+    // Post across Jan, Feb, and Mar with retained TimeEvidence ticks bracketing Jan
+    // from Feb+Mar so AsOfTime resolves the [tick0, tick1) bucket strictly before Feb.
+    let tick0_ns: u64 = 1_768_003_200_000_000_000; // 2026-01-10T00:00:00Z
+    rt.block_on(book.record_tick(&live_cx, tick0_ns, true, &schema))
+        .unwrap()
+        .unwrap();
+    let e_jan = post_entry(&mut book, jan_10, 10_000, b"zc5w-jan");
+    let seq_after_jan = book.head().unwrap();
+    let tick1_ns: u64 = 1_768_521_600_000_000_000; // 2026-01-16T00:00:00Z
+    rt.block_on(book.record_tick(&live_cx, tick1_ns, true, &schema))
+        .unwrap()
+        .unwrap();
+    let _e_feb = post_entry(&mut book, feb_15, 25_000, b"zc5w-feb");
+    let _e_mar = post_entry(&mut book, mar_20, 40_000, b"zc5w-mar");
+    // Extra postings to ensure a genuinely multi-entry trial balance fold.
+    for i in 0..20i128 {
+        let key = format!("zc5w-extra-{i}");
+        post_entry(&mut book, mar_20, 100 + i, key.as_bytes());
+    }
+    let tick2_ns = tick1_ns + 86_400_000_000_000 * 60;
+    rt.block_on(book.record_tick(&live_cx, tick2_ns, true, &schema))
+        .unwrap()
+        .unwrap();
+
+    // 1. Positive reads across EffectiveSelector & SystemSelector variants.
+    let tb_period = book
+        .trial_balance_at_coordinate(&live_cx, &read_cap, &Coordinate::period("FY2026-P02"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tb_period
+            .rows
+            .iter()
+            .find(|r| r.code == "1000")
+            .unwrap()
+            .debits,
+        35_000
+    );
+
+    let tb_activity = book
+        .trial_balance_at_coordinate(
+            &live_cx,
+            &read_cap,
+            &Coordinate::trunk_head(EffectiveSelector::Activity(vec!["FY2026-P02".into()])),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(tb_activity.activity);
+    assert_eq!(
+        tb_activity
+            .rows
+            .iter()
+            .find(|r| r.code == "1000")
+            .unwrap()
+            .debits,
+        25_000
+    );
+
+    let tb_range = book
+        .trial_balance_at_coordinate(
+            &live_cx,
+            &read_cap,
+            &Coordinate::trunk_head(EffectiveSelector::Range {
+                start: DateDay::from_ymd(2026, 2, 1).unwrap(),
+                end: DateDay::from_ymd(2026, 3, 1).unwrap(),
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(tb_range.activity);
+    assert_eq!(
+        tb_range
+            .rows
+            .iter()
+            .find(|r| r.code == "1000")
+            .unwrap()
+            .debits,
+        25_000
+    );
+
+    let tb_ytd = book
+        .trial_balance_at_coordinate(
+            &live_cx,
+            &read_cap,
+            &Coordinate::trunk_head(EffectiveSelector::YearToDate(
+                DateDay::from_ymd(2026, 2, 28).unwrap(),
+            )),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tb_ytd
+            .rows
+            .iter()
+            .find(|r| r.code == "1000")
+            .unwrap()
+            .debits,
+        35_000
+    );
+
+    let tb_as_of_seq = book
+        .trial_balance_at_coordinate(
+            &live_cx,
+            &read_cap,
+            &Coordinate::at_seq(
+                seq_after_jan,
+                EffectiveSelector::Period("FY2026-P03".into()),
+            ),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tb_as_of_seq
+            .rows
+            .iter()
+            .find(|r| r.code == "1000")
+            .unwrap()
+            .debits,
+        10_000
+    );
+
+    // AsOfTime resolves strictly from retained TimeEvidence ticks: an instant in
+    // [tick0, tick1) resolves to tick1.recorded_at - 1 (seq_after_jan), and an
+    // instant before the first retained tick refuses with FA-REF-151.
+    let tb_as_of_time = book
+        .trial_balance_at_coordinate(
+            &live_cx,
+            &read_cap,
+            &Coordinate::as_of_time(tick0_ns, EffectiveSelector::Period("FY2026-P03".into())),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(tb_as_of_time.known_at, seq_after_jan);
+    assert_eq!(
+        tb_as_of_time
+            .rows
+            .iter()
+            .find(|r| r.code == "1000")
+            .unwrap()
+            .debits,
+        10_000
+    );
+    let pre_tick_err = book
+        .trial_balance_at_coordinate(
+            &live_cx,
+            &read_cap,
+            &Coordinate::as_of_time(tick0_ns - 1, EffectiveSelector::Period("FY2026-P03".into())),
+        )
+        .unwrap()
+        .expect_err("instant before first retained TimeEvidence tick must refuse");
+    assert_eq!(pre_tick_err.code, fa_journal::temporal::INSTANT_UNAVAILABLE);
+
+    // Default coordinate (trunk@head, All) covers all posted periods.
+    let tb_all = book
+        .trial_balance_at_coordinate(&live_cx, &read_cap, &Coordinate::default())
+        .unwrap()
+        .unwrap();
+    let expected_all: i128 = 10_000 + 25_000 + 40_000 + (0..20i128).map(|i| 100 + i).sum::<i128>();
+    assert_eq!(
+        tb_all
+            .rows
+            .iter()
+            .find(|r| r.code == "1000")
+            .unwrap()
+            .debits,
+        expected_all
+    );
+
+    // Explain balance and entry reads at Coordinate.
+    let explained = book
+        .explain_balance_at_coordinate(&live_cx, &read_cap, cash, &Coordinate::period("FY2026-P01"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(explained.cells[0].debits, 10_000);
+    let (entry, _) = book
+        .read_entry_at_coordinate(&live_cx, &read_cap, e_jan, &Coordinate::default())
+        .unwrap()
+        .unwrap()
+        .expect("entry present");
+    assert_eq!(entry.proposal.effective_date, jan_10);
+
+    // 2. Doctrine 8 refusals BEFORE observation: missing read op, non-trunk branch,
+    //    and out-of-scope effective caveat.
+    let no_read_err = book
+        .trial_balance_at_coordinate(&live_cx, &no_read_cap, &Coordinate::period("FY2026-P01"))
+        .unwrap()
+        .expect_err("capability without read op must be refused");
+    assert_eq!(no_read_err.exit, fa_journal::exit::SAFETY);
+
+    let non_trunk_err = book
+        .trial_balance_at_coordinate(
+            &live_cx,
+            &read_cap,
+            &Coordinate::period("FY2026-P01").on_branch(Id128([9; 16])),
+        )
+        .unwrap()
+        .expect_err("non-trunk coordinate must refuse explicitly");
+    assert_eq!(
+        non_trunk_err.code,
+        fa_journal::refusal::code::CLASS_NOT_IMPLEMENTED
+    );
+
+    let jan_only = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .effective_through(DateDay::from_ymd(2026, 1, 31).unwrap());
+    let oos_err = book
+        .trial_balance_at_coordinate(&live_cx, &jan_only, &Coordinate::period("FY2026-P02"))
+        .unwrap()
+        .expect_err("period beyond effective caveat must refuse before observation");
+    assert_eq!(oos_err.exit, fa_journal::exit::SAFETY);
+
+    // Choosing HEAD differs from selecting the same sequence explicitly.
+    let head = book.head().unwrap();
+    let pinned = read_cap.clone().known_at_most(head);
+    let fixed_jan = Coordinate::at_seq(head, EffectiveSelector::Period("FY2026-P01".into()));
+    let pinned_scope = book
+        .read_scope_in(&live_cx, principal, &pinned)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        book.trial_balance_at_coordinate(&live_cx, &pinned, &fixed_jan)
+            .unwrap()
+            .unwrap()
+            .known_at,
+        head
+    );
+    assert_eq!(
+        book.explain_balance_at_coordinate(&live_cx, &pinned, cash, &fixed_jan)
+            .unwrap()
+            .unwrap()
+            .cells[0]
+            .debits,
+        10_000
+    );
+    assert!(
+        book.read_entry_at_coordinate(
+            &live_cx,
+            &pinned,
+            e_jan,
+            &Coordinate::at_seq(head, EffectiveSelector::All)
+        )
+        .unwrap()
+        .unwrap()
+        .is_some()
+    );
+    let latest_jan = Coordinate::period("FY2026-P01");
+    for outcome in [
+        book.trial_balance_at_coordinate(&live_cx, &pinned, &latest_jan)
+            .unwrap()
+            .map(|_| ()),
+        book.explain_balance_at_coordinate(&live_cx, &pinned, cash, &latest_jan)
+            .unwrap()
+            .map(|_| ()),
+        book.read_entry_at_coordinate(&live_cx, &pinned, e_jan, &Coordinate::default())
+            .unwrap()
+            .map(|_| ()),
+        pinned_scope
+            .trial_balance_at(&["FY2026-P01".into()], None)
+            .unwrap()
+            .map(|_| ()),
+        pinned_scope.admit_as_of(jan_10, None).unwrap().map(|_| ()),
+        pinned_scope
+            .period_at("FY2026-P01", None)
+            .unwrap()
+            .map(|_| ()),
+        pinned_scope.read_entry(e_jan, None).unwrap().map(|_| ()),
+        pinned_scope
+            .trial_balance_at_coordinate(&Coordinate::at_seq(
+                CommitSeq(head.0 + 1),
+                EffectiveSelector::Period("FY2026-P01".into()),
+            ))
+            .unwrap()
+            .map(|_| ()),
+    ] {
+        let refusal =
+            outcome.expect_err("a historical-only reader must select an allowed sequence");
+        assert!(refusal.message.contains("`known_at` caveat"), "{refusal:?}");
+    }
+
+    let january_activity = EffectiveSelector::Activity(vec!["FY2026-P01".into()]);
+    let period_only = read_cap.clone().for_periods(&["FY2026-P01"]).unwrap();
+    let activity = book
+        .trial_balance_at_coordinate(
+            &live_cx,
+            &period_only,
+            &Coordinate::trunk_head(january_activity.clone()),
+        )
+        .unwrap()
+        .unwrap();
+    let historic_activity = book
+        .trial_balance_at_coordinate(
+            &live_cx,
+            &period_only.known_at_most(head),
+            &Coordinate::at_seq(head, january_activity),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(historic_activity, activity);
+
+    // 3. Cancellation on caller `&Cx` is genuinely observed on sync reads!
+    let cancelled_cx = rt.request_cx_with_budget(Budget::INFINITE);
+    cancelled_cx.set_cancel_requested(true);
+    assert!(
+        matches!(
+            book.trial_balance_at_coordinate(
+                &cancelled_cx,
+                &read_cap,
+                &Coordinate::period("FY2026-P03")
+            ),
+            Err(BookError::Context(_))
+        ),
+        "pre-cancelled Cx must abort trial_balance_at_coordinate with BookError::Context"
+    );
+    assert!(
+        matches!(
+            book.explain_balance_at_coordinate(
+                &cancelled_cx,
+                &read_cap,
+                cash,
+                &Coordinate::period("FY2026-P01")
+            ),
+            Err(BookError::Context(_))
+        ),
+        "pre-cancelled Cx must abort explain_balance_at_coordinate with BookError::Context"
+    );
+    assert!(
+        matches!(
+            book.read_entry_at_coordinate(&cancelled_cx, &read_cap, e_jan, &Coordinate::default()),
+            Err(BookError::Context(_))
+        ),
+        "pre-cancelled Cx must abort read_entry_at_coordinate with BookError::Context"
+    );
+
+    // Mid-scope cancellation: open ReadScope while live, then cancel Cx before
+    // running a literal TB fold; the fold must abort with BookError::Context.
+    let mid_cx = rt.request_cx_with_budget(Budget::INFINITE);
+    let scope = book
+        .read_scope_in(&mid_cx, principal, &jan_only)
+        .unwrap()
+        .unwrap();
+    mid_cx.set_cancel_requested(true);
+    assert!(
+        matches!(
+            scope.trial_balance_at_coordinate(&Coordinate::period("FY2026-P01")),
+            Err(BookError::Context(_))
+        ),
+        "cancelling Cx after ReadScope admission must abort the literal trial balance fold"
+    );
+    assert!(
+        matches!(
+            scope.explain_balance_at_coordinate(cash, &Coordinate::period("FY2026-P01")),
+            Err(BookError::Context(_))
+        ),
+        "cancelling Cx after ReadScope admission must abort explain_balance_at_coordinate"
+    );
+
+    // 4. Context-accepting constructors & replay scope honor cancellation BEFORE
+    //    touching storage/filesystem.
+    let spec_copy = book.spec().unwrap();
+    assert!(
+        matches!(
+            Book::create_memory_in(
+                &cancelled_cx,
+                BookKeys::for_development(0x5d),
+                spec_copy.clone(),
+                Entropy::deterministic(0x5d),
+            ),
+            Err(BookError::Context(_))
+        ),
+        "pre-cancelled Cx must abort Book::create_memory_in before genesis"
+    );
+    assert!(
+        matches!(
+            Book::open_dir_in(
+                &cancelled_cx,
+                std::path::Path::new("/nonexistent-zc5w-book"),
+                BookKeys::for_development(0x5d),
+                Entropy::deterministic(0x5d),
+            ),
+            Err(BookError::Context(_))
+        ),
+        "pre-cancelled Cx must abort Book::open_dir_in before filesystem inspection"
+    );
+    let replay = Book::create_memory_in(
+        &live_cx,
+        BookKeys::for_development(0x5d),
+        spec_copy,
+        Entropy::deterministic(0x5d),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            book.read_scope_for_replay_in(&cancelled_cx, &replay, principal, &read_cap),
+            Err(BookError::Context(_))
+        ),
+        "pre-cancelled Cx must abort Book::read_scope_for_replay_in"
+    );
+
+    // 5. EffectiveSelector::All rejects future CommitSeq without scanning.
+    let head = book.head().unwrap();
+    assert!(
+        matches!(
+            book.trial_balance_at_coordinate(
+                &live_cx,
+                &read_cap,
+                &Coordinate::at_seq(CommitSeq(head.0 + 99), EffectiveSelector::All),
+            ),
+            Err(BookError::Registers(
+                fa_registers::RegisterError::InvalidSelection(ref msg)
+            )) if msg.contains("beyond book head")
+        ),
+        "EffectiveSelector::All must reject a future CommitSeq as InvalidSelection"
+    );
+
+    // 6. Migrated whole-book reads enforce read capability before observation.
+    assert_eq!(
+        book.productions(&no_read_cap).unwrap().unwrap_err().exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(book.productions(&read_cap).unwrap().unwrap().is_empty());
+    assert_eq!(
+        book.scenarios(&no_read_cap).unwrap().unwrap_err().exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(book.scenarios(&read_cap).unwrap().unwrap().is_empty());
+    assert_eq!(
+        book.active_retention_policies(&no_read_cap)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.active_retention_policies(&read_cap)
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        book.uncorrected_misstatements(&no_read_cap, "FY2026")
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.uncorrected_misstatements(&read_cap, "FY2026")
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        book.check_checkpoint_cadence(&no_read_cap, 100, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.check_checkpoint_cadence(&read_cap, 100, None)
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        book.uncorrected_by_line("FY2026", "income-statement", "balance-sheet", &no_read_cap)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.uncorrected_by_line("FY2026", "income-statement", "balance-sheet", &read_cap)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        book.latest_tick_with(&live_cx, &no_read_cap)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(matches!(
+        book.latest_tick_with(&cancelled_cx, &read_cap),
+        Err(BookError::Context(_))
+    ));
+    assert!(
+        book.latest_tick_with(&live_cx, &read_cap)
+            .unwrap()
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        book.corroborated_tick_at_with(&live_cx, &no_read_cap, head)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(matches!(
+        book.corroborated_tick_at_with(&cancelled_cx, &read_cap, head),
+        Err(BookError::Context(_))
+    ));
+    assert!(
+        book.corroborated_tick_at_with(&live_cx, &read_cap, head)
+            .unwrap()
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        book.fold_periods(&no_read_cap, &["FY2026-P01"])
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.fold_periods(&jan_only, &["FY2026-P02"])
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.fold_periods(&jan_only, &["FY2026-P01"])
+            .unwrap()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        book.unmatched_bank_lines(&no_read_cap)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(book.unmatched_bank_lines(&read_cap).unwrap().unwrap().0, 0);
+    assert_eq!(
+        book.statement_issuances(&no_read_cap, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.statement_issuances(&read_cap, None)
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        book.legal_hold(&no_read_cap, VId(0x999))
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.legal_hold(&read_cap, VId(0x999))
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        book.legal_holds_on(&no_read_cap, e_jan)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.legal_holds_on(&read_cap, e_jan)
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        book.document_bates_ranges(&no_read_cap, &doc.oid())
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.document_bates_ranges(&read_cap, &doc.oid())
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    let diff_sel = crate::TrialBalanceSelection::Periods(vec!["FY2026-P01".into()]);
+    assert_eq!(
+        book.ledger_diff(&no_read_cap, &diff_sel, seq_after_jan, Some(head))
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.ledger_diff(&read_cap, &diff_sel, seq_after_jan, Some(head))
+            .unwrap()
+            .unwrap()
+            .to,
+        head
+    );
+    assert_eq!(
+        book.verify_sweep_index(&no_read_cap)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.verify_sweep_index(&read_cap)
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
+    assert_eq!(
+        book.read_run(&no_read_cap, VId(0x999))
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.read_run(&read_cap, VId(0x999))
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        book.case(&no_read_cap, 1).unwrap().unwrap_err().exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(book.case(&read_cap, 1).unwrap().unwrap().is_none());
+    assert_eq!(
+        book.cases(&no_read_cap).unwrap().unwrap_err().exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(book.cases(&read_cap).unwrap().unwrap().is_empty());
+    assert_eq!(
+        book.case_manifest(&no_read_cap, 1)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.case_manifest(&read_cap, 1).unwrap().unwrap_err().code,
+        fa_journal::refusal::code::CASE_UNKNOWN
+    );
+    assert_eq!(
+        book.checkpoints(&no_read_cap).unwrap().unwrap_err().exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(book.checkpoints(&read_cap).unwrap().unwrap().is_empty());
+    assert_eq!(
+        book.originally_reported(&no_read_cap, "FY2026-P01")
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.originally_reported(&jan_only, "FY2026-P02")
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.originally_reported(&jan_only, "FY2026-P01")
+            .unwrap()
+            .unwrap_err()
+            .code,
+        fa_journal::refusal::code::NOT_ORIGINALLY_REPORTED
+    );
+    assert_eq!(
+        book.issued_to(&no_read_cap, "FY2026-P01", fa_journal::IssuedTo::Auditor)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.issued_to(&jan_only, "FY2026-P02", fa_journal::IssuedTo::Auditor)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.verify_schedules(&no_read_cap)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.verify_schedules(&read_cap)
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
+    let p01 = vec!["FY2026-P01".to_string()];
+    let p02 = vec!["FY2026-P02".to_string()];
+    assert_eq!(
+        book.trial_balance_served(&no_read_cap, &p01)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.trial_balance_served(&jan_only, &p02)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(book.trial_balance_served(&jan_only, &p01).unwrap().is_ok());
+    assert_eq!(
+        book.period_activity_served(&no_read_cap, &p01)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.period_activity_served(&jan_only, &p02)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.period_activity_served(&jan_only, &p01)
+            .unwrap()
+            .is_ok()
+    );
+    // register_principal_key refuses missing approve op before observing existing keys.
+    let signing_key = fa_notary::SigningKey::from_seed(&[0x5e; 32]);
+    assert_eq!(
+        book.register_principal_key(
+            no_read_cap.clone(),
+            &signing_key,
+            None,
+            jan_10,
+            b"zc5w-key-refused",
+            "unauthorized key registration",
+        )
+        .unwrap()
+        .unwrap_err()
+        .exit,
+        fa_journal::exit::SAFETY
+    );
+
+    // Wave 8 migrated Book reads & pre-observation admission checks:
+    assert_eq!(
+        book.admit_statement_issuance(&no_read_cap)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    let close_cap = Capability::embedded(principal, &["close"]).unwrap();
+    assert!(book.admit_statement_issuance(&close_cap).unwrap().is_ok());
+
+    assert_eq!(
+        book.plan_legal_hold_release(&read_cap, VId(0x999), principal, jan_10, b"rel-denied")
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.events(&no_read_cap, None).unwrap().unwrap_err().exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(book.events(&read_cap, None).unwrap().unwrap().is_empty());
+    assert_eq!(
+        book.migration_source_manifest(&no_read_cap, VId(0x999), None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.migration_source_manifest(&read_cap, VId(0x999), None)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        book.custody_chain(&no_read_cap, &doc.oid())
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.custody_chain(&read_cap, &doc.oid())
+            .unwrap()
+            .unwrap()
+            .len(),
+        1
+    );
+    let feb_10 = DateDay::from_ymd(2026, 2, 10).unwrap();
+    let jan_only_date = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .effective_through(DateDay::from_ymd(2026, 1, 31).unwrap());
+    assert_eq!(
+        book.format_journal(&no_read_cap, jan_10, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.format_journal(&jan_only_date, feb_10, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.format_journal(&jan_only_date, jan_10, None)
+            .unwrap()
+            .is_ok()
+    );
+    let cert_p02 = book
+        .certify_trial_balance(crate::TrialBalanceSelection::Periods(p02.clone()), None)
+        .unwrap()
+        .unwrap()
+        .certificate;
+    assert_eq!(
+        book.replay_trial_balance(&no_read_cap, &cert_p02)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.replay_trial_balance(&jan_only, &cert_p02)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.replay_trial_balance(&read_cap, &cert_p02)
+            .unwrap()
+            .is_ok()
+    );
+    assert_eq!(
+        book.access_log(&no_read_cap, CommitSeq(0))
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(book.access_log(&read_cap, CommitSeq(0)).unwrap().is_ok());
+    assert_eq!(
+        book.verify_fx_conversions(&no_read_cap, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.verify_fx_conversions(&read_cap, None)
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
+    assert_eq!(
+        book.verify_periods(&no_read_cap, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.verify_periods(&read_cap, None)
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
+    assert_eq!(
+        book.period_activity(&no_read_cap, &p01, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.period_activity(&jan_only, &p02, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(book.period_activity(&jan_only, &p01, None).unwrap().is_ok());
+
+    // Wave 9 migrated Book reads & instant-certificate upper-tick frontier enforcement:
+    assert_eq!(
+        book.latest_tick(&no_read_cap).unwrap().unwrap_err().exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.latest_tick(&jan_only).unwrap().unwrap_err().exit,
+        fa_journal::exit::SAFETY
+    );
+    let prev_tick = book
+        .latest_tick(&read_cap)
+        .unwrap()
+        .unwrap()
+        .expect("earlier instant-coordinate test recorded a tick");
+    assert_eq!(
+        Some(prev_tick),
+        book.latest_tick_with(&live_cx, &read_cap).unwrap().unwrap()
+    );
+
+    assert_eq!(
+        book.certificate_status(&no_read_cap, &cert_p02)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.certificate_status(&jan_only, &cert_p02)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.certificate_status(&read_cap, &cert_p02)
+            .unwrap()
+            .is_ok()
+    );
+
+    let tb_before = book.head().unwrap();
+    let pinned_tb_cap = read_cap.clone().known_at_most(CommitSeq(tb_before.0 - 1));
+    assert_eq!(
+        book.trial_balance(&no_read_cap, &p01)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.trial_balance(&jan_only, &p02)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.trial_balance_at(&pinned_tb_cap, &p01, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(
+        book.trial_balance_at(&pinned_tb_cap, &p01, Some(CommitSeq(tb_before.0 - 1)))
+            .unwrap()
+            .is_ok()
+    );
+    assert!(book.trial_balance(&jan_only, &p01).unwrap().is_ok());
+
+    // Instant-certificate replay observes TimeEvidence ticks up to
+    // `time_selection.resolution.frontier` (> `known_at`), so a token pinned
+    // only to `known_at` must be refused before replaying the upper bracket.
+    let base_ns = prev_tick.observed_utc_ns + 1_000;
+    certificate_tick(&mut book, base_ns + 100, true);
+    certificate_tick(&mut book, base_ns + 110, true);
+    let instant_cert = book
+        .certify_trial_balance_at_instant(crate::TrialBalanceSelection::AsOf(jan_10), base_ns + 105)
+        .unwrap()
+        .unwrap()
+        .certificate;
+    let instant_frontier = CommitSeq(
+        instant_cert
+            .time_selection
+            .as_ref()
+            .unwrap()
+            .resolution
+            .frontier,
+    );
+    assert!(
+        instant_cert.known_at < instant_frontier,
+        "instant certificate upper tick must sit beyond report known_at"
+    );
+    let pinned_to_known_at = read_cap.clone().known_at_most(instant_cert.known_at);
+    assert_eq!(
+        book.replay_trial_balance(&pinned_to_known_at, &instant_cert)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY,
+        "replay_trial_balance must not observe upper-bracket TimeEvidence beyond known_at_pin"
+    );
+    let pinned_to_frontier = read_cap.clone().known_at_most(instant_frontier);
+    assert!(
+        book.replay_trial_balance(&pinned_to_frontier, &instant_cert)
+            .unwrap()
+            .is_ok()
+    );
+
+    // Wave 10 migrated Book::balance_as_of & kernel revocation pre-observation checks:
+    assert_eq!(
+        book.balance_as_of(&no_read_cap, jan_10, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    let p01_periods_only = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .for_periods(&["FY2026-P01"])
+        .unwrap();
+    assert_eq!(
+        book.balance_as_of(&p01_periods_only, jan_10, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY,
+        "balance_as_of spans from inception and must refuse periods-scoped capabilities"
+    );
+    assert_eq!(
+        book.balance_as_of(&jan_only_date, feb_10, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY,
+        "balance_as_of must refuse effective dates beyond the effective caveat"
+    );
+    assert_eq!(
+        book.balance_as_of(&pinned_tb_cap, jan_10, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY,
+        "balance_as_of at HEAD must refuse known_at-pinned capabilities"
+    );
+    assert!(
+        book.balance_as_of(&jan_only_date, jan_10, None)
+            .unwrap()
+            .is_ok()
+    );
+    assert!(book.balance_as_of(&read_cap, feb_10, None).unwrap().is_ok());
+
+    // Kernel revocation/expiry pre-observation checks (Wave 10):
+    // A revoked or expired capability must fail with exit::SAFETY BEFORE
+    // record_confirmation probes book.units (UNIT_UNREGISTERED exit 3), BEFORE
+    // record_representation / record_manual_assertion unseal under book.seal_key
+    // or disclose book.book_id, and before register_principal_key / transition_period.
+    let issuer = Capability::embedded(
+        VId(910),
+        &["issue_capability", "produce", "approve", "close", "post"],
+    )
+    .unwrap();
+    let holder = VId(911);
+    let revocable = fa_policy::Capability::new(
+        holder,
+        fa_policy::Profile::Human,
+        &[
+            fa_policy::Op::Produce,
+            fa_policy::Op::Approve,
+            fa_policy::Op::Close,
+            fa_policy::Op::Post,
+        ],
+        issuer.holder(),
+    )
+    .unwrap()
+    .for_books(&[book.context().book_id])
+    .unwrap()
+    .holder_bound(fa_policy::possession_digest(&[0x91; 32]));
+    book.issue_capability(
+        issuer.clone(),
+        revocable.clone(),
+        jan_10,
+        b"wave10-issue-revocable",
+        "Wave 10 revocation pre-observation check",
+    )
+    .unwrap()
+    .unwrap();
+    book.revoke_capability(
+        issuer,
+        revocable.commitment().unwrap(),
+        jan_10,
+        b"wave10-revoke-revocable",
+        "Revoke Wave 10 capability",
+    )
+    .unwrap()
+    .unwrap();
+    let expired_produce = Capability::embedded(holder, &["produce"])
+        .unwrap()
+        .expiring_at(book.head().unwrap());
+    let probe_doc = Oid([0x93; 32]);
+    let signing_key = fa_notary::SigningKey::from_seed(&[0x92; 32]);
+    let bogus_unit = Amount::new(fa_money::UnitId(999_999), 100);
+    let conf_revoked = book
+        .record_confirmation(&revocable, &probe_doc, VId(912), bogus_unit, jan_10)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (conf_revoked.code, conf_revoked.exit),
+        ("FA-REF-023", fa_journal::exit::SAFETY),
+        "revoked capability must fail BEFORE book.units oracle"
+    );
+    let conf_expired = book
+        .record_confirmation(&expired_produce, &probe_doc, VId(912), bogus_unit, jan_10)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (conf_expired.code, conf_expired.exit),
+        ("FA-REF-014", fa_journal::exit::SAFETY),
+        "expired capability must fail BEFORE book.units oracle"
+    );
+    let rep_revoked = book
+        .record_representation(&revocable, &probe_doc, &[], jan_10)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (rep_revoked.code, rep_revoked.exit),
+        ("FA-REF-023", fa_journal::exit::SAFETY),
+        "revoked capability must fail BEFORE checking claims/seal_key"
+    );
+    let wrong_book_proposal = EntryPayload {
+        schema_minor: 0,
+        book_id: Id128([0xde; 16]),
+        branch_id: Id128::TRUNK,
+        class: EntryClass::ORIGINAL,
+        effective_date: jan_10,
+        document_date: None,
+        description: book.seal_text("probe").unwrap(),
+        effective_period: None,
+        unit_totals: Vec::new(),
+        legs: Vec::new(),
+        control: None,
+        base_totals: None,
+        idempotency_key: b"wave10-manual-probe".to_vec(),
+        origin: EntryOrigin::Intent {
+            intent_oid: Oid([0x94; 32]),
+            intent_kind: 1,
+        },
+        principal_ref: holder,
+        session_ref: None,
+        evidence: Vec::new(),
+        supersession: Vec::new(),
+        pending: None,
+        external_ids: Vec::new(),
+        extensions: Vec::new(),
+        tags: Vec::new(),
+    };
+    let manual_revoked = book
+        .record_manual_assertion(&revocable, &wrong_book_proposal, 9_999, "   ")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (manual_revoked.code, manual_revoked.exit),
+        ("FA-REF-023", fa_journal::exit::SAFETY),
+        "revoked capability must fail BEFORE unsealing statement or disclosing book_id"
+    );
+    let key_revoked = book
+        .register_principal_key(
+            revocable.clone(),
+            &signing_key,
+            None,
+            jan_10,
+            b"wave10-revoked-key",
+            "Revoked principal key registration",
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (key_revoked.code, key_revoked.exit),
+        ("FA-REF-023", fa_journal::exit::SAFETY)
+    );
+    let period_revoked = book
+        .transition_period(
+            "FY2026-P01",
+            PeriodTransition::SoftClose,
+            holder,
+            1,
+            b"wave10-revoked-period",
+            &revocable,
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (period_revoked.code, period_revoked.exit),
+        ("FA-REF-023", fa_journal::exit::SAFETY)
+    );
+
+    // Wave 11 migrated Book reads & issue/revoke pre-observation revocation checks:
+    // 1. verify_accumulator requires whole-book Read.
+    for denied in [&no_read_cap, &jan_only, &p01_periods_only, &pinned_tb_cap] {
+        assert_eq!(
+            book.verify_accumulator(denied).unwrap().unwrap_err().exit,
+            fa_journal::exit::SAFETY
+        );
+    }
+    assert!(
+        book.verify_accumulator(&read_cap)
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
+
+    // 2. principal_keys admits whole-book Read or self-registration Approve.
+    let holder_approve = Capability::embedded(holder, &["approve"]).unwrap();
+    let other_approve = Capability::embedded(VId(919), &["approve"]).unwrap();
+    assert_eq!(
+        book.principal_keys(&no_read_cap, holder)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.principal_keys(&other_approve, holder)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.principal_keys(&revocable, holder)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-023"
+    );
+    assert!(book.principal_keys(&read_cap, holder).unwrap().is_ok());
+    assert!(
+        book.principal_keys(&holder_approve, holder)
+            .unwrap()
+            .is_ok()
+    );
+
+    // 3. assertion_holds admits whole-book Read or trunk Reconcile.
+    let reconciler = Capability::embedded(holder, &["reconcile"]).unwrap();
+    assert_eq!(
+        book.assertion_holds(&no_read_cap, VId(999))
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert_eq!(
+        book.assertion_holds(&jan_only, VId(999))
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    assert!(book.assertion_holds(&read_cap, VId(999)).unwrap().is_ok());
+    assert!(book.assertion_holds(&reconciler, VId(999)).unwrap().is_ok());
+
+    // 4. production, engagement, engagements admit whole-book Read or trunk Produce.
+    let producer_only = Capability::embedded(holder, &["produce"]).unwrap();
+    for denied in [&no_read_cap, &jan_only, &p01_periods_only] {
+        assert_eq!(
+            book.production(denied, "M1").unwrap().unwrap_err().exit,
+            fa_journal::exit::SAFETY
+        );
+        assert_eq!(
+            book.engagement(denied, "E1").unwrap().unwrap_err().exit,
+            fa_journal::exit::SAFETY
+        );
+        assert_eq!(
+            book.engagements(denied).unwrap().unwrap_err().exit,
+            fa_journal::exit::SAFETY
+        );
+    }
+    assert_eq!(
+        book.production(&revocable, "M1").unwrap().unwrap_err().code,
+        "FA-REF-023"
+    );
+    assert_eq!(
+        book.engagement(&revocable, "E1").unwrap().unwrap_err().code,
+        "FA-REF-023"
+    );
+    assert_eq!(
+        book.engagements(&revocable).unwrap().unwrap_err().code,
+        "FA-REF-023"
+    );
+    assert!(book.production(&read_cap, "M1").unwrap().is_ok());
+    assert!(book.production(&producer_only, "M1").unwrap().is_ok());
+    assert!(book.engagement(&read_cap, "E1").unwrap().is_ok());
+    assert!(book.engagement(&producer_only, "E1").unwrap().is_ok());
+    assert!(book.engagements(&read_cap).unwrap().is_ok());
+    assert!(book.engagements(&producer_only).unwrap().is_ok());
+
+    // 5. Revoked `issue_capability` token must refuse with FA-REF-023 BEFORE
+    //    empty-idempotency-key or unbound-issued-capability STRUCTURE checks.
+    let root_issuer = Capability::embedded(VId(920), &["issue_capability", "read"]).unwrap();
+    let revocable_issuer = fa_policy::Capability::new(
+        VId(921),
+        fa_policy::Profile::Human,
+        &[fa_policy::Op::IssueCapability, fa_policy::Op::Read],
+        root_issuer.holder(),
+    )
+    .unwrap()
+    .for_books(&[book.context().book_id])
+    .unwrap()
+    .holder_bound(fa_policy::possession_digest(&[0x95; 32]));
+    book.issue_capability(
+        root_issuer.clone(),
+        revocable_issuer.clone(),
+        jan_10,
+        b"wave11-issue-revocable-issuer",
+        "Issue revocable issuer for Wave 11 check",
+    )
+    .unwrap()
+    .unwrap();
+    book.revoke_capability(
+        root_issuer,
+        revocable_issuer.commitment().unwrap(),
+        jan_10,
+        b"wave11-revoke-revocable-issuer",
+        "Revoke issuer for Wave 11 check",
+    )
+    .unwrap()
+    .unwrap();
+    let revoke_err = book
+        .revoke_capability(
+            revocable_issuer.clone(),
+            [0xaa; 32],
+            jan_10,
+            b"",
+            "empty key must not shadow FA-REF-023",
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (revoke_err.code, revoke_err.exit),
+        ("FA-REF-023", fa_journal::exit::SAFETY),
+        "revoked issuer must fail revoke_capability BEFORE empty-key STRUCTURE check"
+    );
+    let unbound_child = fa_policy::Capability::new(
+        VId(922),
+        fa_policy::Profile::Human,
+        &[fa_policy::Op::Read],
+        VId(999),
+    )
+    .unwrap();
+    let issue_err = book
+        .issue_capability(
+            revocable_issuer.clone(),
+            unbound_child,
+            jan_10,
+            b"",
+            "bad child must not shadow FA-REF-023",
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (issue_err.code, issue_err.exit),
+        ("FA-REF-023", fa_journal::exit::SAFETY),
+        "revoked issuer must fail issue_capability BEFORE child STRUCTURE check"
+    );
+
+    // 6. Wave 12 capability ratchet: `Book::evaluate_register_equals` and
+    //    `Book::assertion_holds` enforce Read or whole-book trunk Reconcile
+    //    (refusing missing op, Agent, scoped Reconcile, and revoked tokens).
+    let eval_cell = fa_registers::EntityCellKey {
+        account: cash,
+        unit_id: usd.0,
+        period: "FY2026-P01".into(),
+        entity: None,
+    };
+    let agent_reconcile = fa_policy::Capability::new(
+        VId(923),
+        fa_policy::Profile::Agent,
+        &[fa_policy::Op::Reconcile],
+        principal,
+    )
+    .unwrap();
+    let scoped_reconcile = Capability::embedded(principal, &["reconcile"])
+        .unwrap()
+        .for_periods(&["FY2026-P01"])
+        .unwrap();
+    let reconcile_only = Capability::embedded(principal, &["reconcile"]).unwrap();
+    let reconcile_issuer =
+        Capability::embedded(VId(924), &["issue_capability", "reconcile"]).unwrap();
+    let revocable_reconcile = fa_policy::Capability::new(
+        VId(925),
+        fa_policy::Profile::Human,
+        &[fa_policy::Op::Reconcile],
+        reconcile_issuer.holder(),
+    )
+    .unwrap()
+    .for_books(&[book.context().book_id])
+    .unwrap()
+    .holder_bound(fa_policy::possession_digest(&[0x96; 32]));
+    book.issue_capability(
+        reconcile_issuer.clone(),
+        revocable_reconcile.clone(),
+        jan_10,
+        b"wave12-issue-revocable-reconcile",
+        "Issue revocable reconciler for Wave 12 check",
+    )
+    .unwrap()
+    .unwrap();
+    book.revoke_capability(
+        reconcile_issuer,
+        revocable_reconcile.commitment().unwrap(),
+        jan_10,
+        b"wave12-revoke-revocable-reconcile",
+        "Revoke reconciler for Wave 12 check",
+    )
+    .unwrap()
+    .unwrap();
+    for denied in [
+        &no_read_cap,
+        &p01_periods_only,
+        &agent_reconcile,
+        &scoped_reconcile,
+    ] {
+        assert_eq!(
+            book.evaluate_register_equals(denied, &eval_cell, None)
+                .unwrap()
+                .unwrap_err()
+                .exit,
+            fa_journal::exit::SAFETY,
+            "evaluate_register_equals must refuse unauthorized or scoped capability"
+        );
+        assert_eq!(
+            book.assertion_holds(denied, VId(0xdead))
+                .unwrap()
+                .unwrap_err()
+                .exit,
+            fa_journal::exit::SAFETY,
+            "assertion_holds must refuse unauthorized or scoped capability"
+        );
+    }
+    for revoked_cap in [&revocable_issuer, &revocable_reconcile] {
+        assert_eq!(
+            book.evaluate_register_equals(revoked_cap, &eval_cell, None)
+                .unwrap()
+                .unwrap_err()
+                .code,
+            "FA-REF-023",
+            "evaluate_register_equals must return FA-REF-023 for revoked Read or Reconcile"
+        );
+        assert_eq!(
+            book.assertion_holds(revoked_cap, VId(0xdead))
+                .unwrap()
+                .unwrap_err()
+                .code,
+            "FA-REF-023",
+            "assertion_holds must return FA-REF-023 for revoked Read or Reconcile"
+        );
+    }
+    let eval_by_read = book
+        .evaluate_register_equals(&read_cap, &eval_cell, None)
+        .unwrap()
+        .unwrap();
+    let eval_by_reconcile = book
+        .evaluate_register_equals(&reconcile_only, &eval_cell, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(eval_by_read, eval_by_reconcile);
+    assert_eq!(eval_by_read.amount.mantissa, 10_000);
+
+    // 7. Maintained-register fast path also observes caller Cx cancellation.
+    let maintain = Capability::embedded(principal, &["read", "verify", "maintain"]).unwrap();
+    book.advance_registers(principal, &maintain, "FY2026-P01")
+        .unwrap()
+        .unwrap();
+    let maint_cx = rt.request_cx_with_budget(Budget::INFINITE);
+    let maint_scope = book
+        .read_scope_in(&maint_cx, principal, &read_cap)
+        .unwrap()
+        .unwrap();
+    let (tb_served, served) = maint_scope
+        .trial_balance_served(&["FY2026-P01".into()])
+        .unwrap()
+        .unwrap();
+    assert!(matches!(served, fa_registers::Served::Maintained(_)));
+    assert_eq!(
+        tb_served
+            .rows
+            .iter()
+            .find(|r| r.code == "1000")
+            .unwrap()
+            .debits,
+        10_000
+    );
+    maint_cx.set_cancel_requested(true);
+    assert!(
+        matches!(
+            maint_scope.trial_balance_at_coordinate(&Coordinate::period("FY2026-P01")),
+            Err(BookError::Context(_))
+        ),
+        "cancelling Cx must abort maintained-register trial_balance_at_coordinate"
+    );
+}
+
+#[test]
+fn zset_bitemporal_projection_matches_full_snapshot_refold_and_scales_incrementally() {
+    let book_id = Id128([0x88; 16]);
+    let mut book = Book::create_memory(
+        BookKeys::for_development(0x88),
+        BookSpec {
+            book_id,
+            name: "Z-set projection equivalence book".into(),
+            base_unit: fa_money::UnitRegistry::with_defaults()
+                .lookup("USD")
+                .unwrap(),
+            calendar: FiscalCalendar::monthly("zset-eq", 1, 1).unwrap(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        },
+        Entropy::deterministic(0x88),
+    )
+    .unwrap();
+    let usd = book.context().units.lookup("USD").unwrap();
+    let principal = VId(880);
+    let schema = Capability::embedded(
+        principal,
+        &["schema_change", "close", "read", "post", "witness"],
+    )
+    .unwrap();
+    let post_cap = Capability::embedded(principal, &["post"]).unwrap();
+    let jan_01 = DateDay::from_ymd(2026, 1, 1).unwrap();
+    let jan_15 = DateDay::from_ymd(2026, 1, 15).unwrap();
+    let jan_20 = DateDay::from_ymd(2026, 1, 20).unwrap();
+    let feb_15 = DateDay::from_ymd(2026, 2, 15).unwrap();
+    let feb_20 = DateDay::from_ymd(2026, 2, 20).unwrap();
+
+    book.install_chart(
+        &[
+            AccountSpec {
+                code: "1000".into(),
+                name: "Cash".into(),
+                account_type: fa_model::AccountType::ASSET.0,
+                normal_balance: 0,
+                is_leaf: true,
+                unit_policy: UnitPolicy::Single(usd),
+                parent_code: None,
+                limit: None,
+            },
+            AccountSpec {
+                code: "4000".into(),
+                name: "Revenue".into(),
+                account_type: fa_model::AccountType::REVENUE.0,
+                normal_balance: 1,
+                is_leaf: true,
+                unit_policy: UnitPolicy::Single(usd),
+                parent_code: None,
+                limit: None,
+            },
+        ],
+        principal,
+        jan_01,
+        b"zset-chart",
+        &schema,
+    )
+    .unwrap()
+    .unwrap();
+    book.create_periods(2026, principal, &schema)
+        .unwrap()
+        .unwrap();
+    for p in ["FY2026-P01", "FY2026-P02"] {
+        book.transition_period(
+            p,
+            fa_time::PeriodTransition::Open,
+            principal,
+            1,
+            format!("open-{p}").as_bytes(),
+            &schema,
+        )
+        .unwrap()
+        .unwrap();
+    }
+    let doc = fa_journal::Document {
+        book_id,
+        kind: 1,
+        mime: "text/plain".into(),
+        grade: 3,
+        retrieved_by: principal,
+        bytes: b"zset projection source".to_vec(),
+    };
+    book.add_document(&doc).unwrap().unwrap();
+    let ev = doc.evidence_ref(1);
+
+    // Record two real REA parties and a valid-time CONTROLS edge `[2026-01-15, 2026-02-15)`.
+    let holdco = book
+        .create_party(
+            &fa_model::PartySpec {
+                code: "HOLDCO".into(),
+                kind: fa_model::PartyKind::RelatedEntity,
+                name: book.seal_text("HoldCo LLC").unwrap(),
+                identifiers: Vec::new(),
+                external_ids: Vec::new(),
+            },
+            principal,
+            jan_01,
+            b"zset-party-holdco",
+            &schema,
+        )
+        .unwrap()
+        .unwrap()
+        .target_vid;
+    let opco = book
+        .create_party(
+            &fa_model::PartySpec {
+                code: "OPCO".into(),
+                kind: fa_model::PartyKind::RelatedEntity,
+                name: book.seal_text("OpCo Inc").unwrap(),
+                identifiers: Vec::new(),
+                external_ids: Vec::new(),
+            },
+            principal,
+            jan_01,
+            b"zset-party-opco",
+            &schema,
+        )
+        .unwrap()
+        .unwrap()
+        .target_vid;
+    book.record_relationship(
+        &fa_model::RelationshipSpec {
+            from: holdco,
+            to: opco,
+            kind: fa_model::RelationshipKind::Controls,
+            basis: "majority_voting_control".into(),
+            valid_from: jan_15,
+            valid_to: Some(feb_15),
+        },
+        principal,
+        jan_15,
+        b"zset-controls-edge",
+        &schema,
+    )
+    .unwrap()
+    .unwrap();
+
+    let cash = account_vid(book_id, "1000");
+    let rev = account_vid(book_id, "4000");
+    let post_batch = |book: &mut Book, start: u32, count: u32, day: DateDay| {
+        for i in start..(start + count) {
+            let amount = i128::from(i + 1) * 100;
+            let legs = vec![
+                LegPayload::simple(Side::Debit, cash, Amount::new(usd, amount)),
+                LegPayload::simple(Side::Credit, rev, Amount::new(usd, amount)),
+            ];
+            let proposal = EntryPayload {
+                schema_minor: fa_model::entry::SCHEMA_MINOR,
+                book_id,
+                branch_id: Id128::TRUNK,
+                class: EntryClass::ORIGINAL,
+                effective_date: day,
+                document_date: Some(day),
+                description: book.seal_text(&format!("zset sale {i}")).unwrap(),
+                effective_period: None,
+                unit_totals: EntryPayload::fold_unit_totals(&legs).unwrap(),
+                legs,
+                control: None,
+                base_totals: None,
+                idempotency_key: format!("zset-sale-{i}").into_bytes(),
+                origin: EntryOrigin::Intent {
+                    intent_oid: Oid([0x88; 32]),
+                    intent_kind: 1,
+                },
+                principal_ref: principal,
+                session_ref: None,
+                evidence: vec![ev],
+                supersession: Vec::new(),
+                pending: None,
+                external_ids: Vec::new(),
+                extensions: Vec::new(),
+                tags: Vec::new(),
+            };
+            book.post(PostRequest {
+                proposal,
+                approvals: Vec::new(),
+                plan_certificate: None,
+                capability: post_cap.clone(),
+            })
+            .unwrap()
+            .unwrap();
+        }
+    };
+
+    // Batch 1: 40 entries in January (> 2 Fenwick chunks of size 16).
+    post_batch(&mut book, 0, 40, jan_20);
+    let seq_batch1 = book.head().unwrap();
+
+    let read_cap = Capability::embedded(principal, &["read"]).unwrap();
+    let scoped_read_cap = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .for_periods(&["FY2026-P01"])
+        .unwrap();
+
+    let mut index = fa_registers::BitemporalProjectionIndex::new(book_id);
+    // Doctrine #8: period-scoped capability must be refused before observing whole-book projection.
+    assert_eq!(
+        book.advance_projection_index(&scoped_read_cap, &mut index, None)
+            .unwrap()
+            .unwrap_err()
+            .exit,
+        fa_journal::exit::SAFETY
+    );
+    let work1 = book
+        .advance_projection_index(&read_cap, &mut index, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(index.watermark(), seq_batch1);
+    assert!(work1.delta_commits_ingested >= 40);
+
+    // Exact bit-for-bit equivalence: incremental index == rebuild_from_db == full Snapshot::read refold.
+    let slice1 = book
+        .verify_projection_index(&read_cap, &index, Some(seq_batch1), None, None)
+        .unwrap()
+        .unwrap();
+    assert!(
+        slice1.work.fenwick_blocks_read <= 4,
+        "expected O(log N) Fenwick blocks, saw {}",
+        slice1.work.fenwick_blocks_read
+    );
+    assert!(slice1.work.tail_deltas_read < fa_registers::FENWICK_CHUNK_SIZE as u64);
+
+    // Historical CONTROLS edge semantics preserved: active on Jan 20, inactive on Feb 20.
+    let (controls_jan, _) =
+        Book::query_projection_controls(&index, Id128::TRUNK, seq_batch1, jan_20).unwrap();
+    assert_eq!(controls_jan.len(), 1);
+    assert_eq!(controls_jan[0].from, holdco);
+    assert_eq!(controls_jan[0].to, opco);
+    assert_eq!(controls_jan[0].rel_kind, fa_registers::REL_KIND_CONTROLS);
+
+    let (controls_feb, _) =
+        Book::query_projection_controls(&index, Id128::TRUNK, seq_batch1, feb_20).unwrap();
+    assert!(controls_feb.is_empty());
+
+    // Batch 2: 20 more entries in February; incremental advance ingests ONLY the 20 new commits!
+    post_batch(&mut book, 40, 20, feb_20);
+    let seq_batch2 = book.head().unwrap();
+    let work2 = book
+        .advance_projection_index(&read_cap, &mut index, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        work2.delta_commits_ingested, 20,
+        "incremental delta_since must ingest only the 20 new commits, not full history"
+    );
+    assert_eq!(work2.entries_decoded, 20);
+
+    // Both historical seq_batch1 and current seq_batch2 match independent full Snapshot refolds,
+    // including effective-date range filtering (February only).
+    let slice_hist = book
+        .verify_projection_index(&read_cap, &index, Some(seq_batch1), None, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(slice_hist.digest, slice1.digest);
+    let slice_head = book
+        .verify_projection_index(&read_cap, &index, Some(seq_batch2), None, None)
+        .unwrap()
+        .unwrap();
+    assert_ne!(slice_head.digest, slice1.digest);
+    let slice_feb_only = book
+        .verify_projection_index(
+            &read_cap,
+            &index,
+            Some(seq_batch2),
+            Some(feb_15),
+            Some(feb_20),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        slice_feb_only.zset.weight_of(&fa_registers::ProjectionKey {
+            book_id,
+            branch_id: Id128::TRUNK,
+            effective_date: feb_20,
+            kind: fa_registers::ProjectionKind::AccountPostingIncidence {
+                account: cash,
+                unit_id: usd.0,
+            },
+        }),
+        20
+    );
+
+    // Deterministic rebuild equals incrementally maintained index byte-for-byte (FA-INV-04).
+    let rebuilt = book
+        .rebuild_projection_index(&read_cap, Some(seq_batch2))
+        .unwrap()
+        .unwrap();
+    let rebuilt_slice = rebuilt
+        .query_at(Id128::TRUNK, seq_batch2, None, None)
+        .unwrap();
+    assert_eq!(rebuilt_slice.digest, slice_head.digest);
+
+    // Negative control: mutating the derived index is caught by verify_projection_index.
+    let mut poisoned = fa_registers::BitemporalProjectionIndex::new(book_id);
+    let mut fake_delta = fa_registers::ZSet::new();
+    fake_delta
+        .add_weight(
+            fa_registers::ProjectionKey {
+                book_id,
+                branch_id: Id128::TRUNK,
+                effective_date: jan_20,
+                kind: fa_registers::ProjectionKind::AccountPostingIncidence {
+                    account: cash,
+                    unit_id: usd.0,
+                },
+            },
+            999,
+        )
+        .unwrap();
+    poisoned
+        .append_commit_delta(seq_batch2, 1, fake_delta)
+        .unwrap();
+    assert!(
+        book.verify_projection_index(&read_cap, &poisoned, Some(seq_batch2), None, None)
+            .is_err(),
+        "poisoned derived Z-set projection must fail verification against full refold"
+    );
+}
+
+#[test]
+fn zset_bitemporal_projection_honors_migration_activation_abandonment_and_window_bounds() {
+    use fa_journal::migration::kind;
+
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
+
+    // 1. OpeningOnly: staged chunk is invisible until FINALIZE, stays invisible on ABANDON,
+    // and historical known_at queries before FINALIZE remain invisible after FINALIZE (FA-INV-07).
+    for outcome in [kind::ABANDON, kind::FINALIZE] {
+        let (mut book, usd, evidence, body) = certificate_migration_fixture(false);
+        let cash = account_vid(body.book_id, "1000");
+        let run = certificate_open_run(&mut book, evidence, &body);
+        certificate_stage_chunk(&mut book, evidence, &body, "FY2026-OPEN", body.opening_date);
+        let seq_staged = book.head().unwrap();
+
+        let mut inc_index = fa_registers::BitemporalProjectionIndex::new(body.book_id);
+        book.advance_projection_index(&read_cap, &mut inc_index, None)
+            .unwrap()
+            .unwrap();
+        let staged_slice = book
+            .verify_projection_index(&read_cap, &inc_index, Some(seq_staged), None, None)
+            .unwrap()
+            .unwrap();
+        let cash_key = fa_registers::ProjectionKey {
+            book_id: body.book_id,
+            branch_id: Id128::TRUNK,
+            effective_date: body.opening_date,
+            kind: fa_registers::ProjectionKind::AccountPostingIncidence {
+                account: cash,
+                unit_id: usd.0,
+            },
+        };
+        assert_eq!(
+            staged_slice.zset.weight_of(&cash_key),
+            0,
+            "staged migration chunk must be invisible before finalization"
+        );
+
+        // Also start a rebuilt index at seq_staged so we prove rebuild -> advance continuity.
+        let mut rebuilt_then_advanced = book
+            .rebuild_projection_index(&read_cap, Some(seq_staged))
+            .unwrap()
+            .unwrap();
+
+        // Future CommitSeq must be refused cleanly without mutating watermark.
+        let future_seq = CommitSeq(seq_staged.0 + 999);
+        assert!(
+            book.advance_projection_index(&read_cap, &mut inc_index, Some(future_seq))
+                .is_err(),
+            "future CommitSeq must be refused"
+        );
+        assert_eq!(inc_index.watermark(), seq_staged);
+
+        // Inverted effective-date window must yield an empty Z-set on both paths.
+        let inverted = book
+            .verify_projection_index(
+                &read_cap,
+                &inc_index,
+                Some(seq_staged),
+                Some(DateDay::from_ymd(2026, 2, 1).unwrap()),
+                Some(DateDay::from_ymd(2026, 1, 1).unwrap()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(inverted.zset.support_len(), 0);
+
+        // Transition the migration run (FINALIZE or ABANDON) and advance both indexes.
+        certificate_transition_run(&mut book, run, outcome);
+        let seq_after = book.head().unwrap();
+        book.advance_projection_index(&read_cap, &mut inc_index, None)
+            .unwrap()
+            .unwrap();
+        book.advance_projection_index(&read_cap, &mut rebuilt_then_advanced, None)
+            .unwrap()
+            .unwrap();
+
+        let after_inc = book
+            .verify_projection_index(&read_cap, &inc_index, Some(seq_after), None, None)
+            .unwrap()
+            .unwrap();
+        let after_rebuilt_adv = book
+            .verify_projection_index(
+                &read_cap,
+                &rebuilt_then_advanced,
+                Some(seq_after),
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_inc.digest, after_rebuilt_adv.digest);
+
+        // Fresh full rebuild at seq_after must match byte-for-byte.
+        let fresh_rebuilt = book
+            .rebuild_projection_index(&read_cap, Some(seq_after))
+            .unwrap()
+            .unwrap();
+        let after_fresh = fresh_rebuilt
+            .query_at(Id128::TRUNK, seq_after, None, None)
+            .unwrap();
+        assert_eq!(after_inc.digest, after_fresh.digest);
+
+        let expected_weight = if outcome == kind::FINALIZE { 1 } else { 0 };
+        assert_eq!(after_inc.zset.weight_of(&cash_key), expected_weight);
+
+        // Historical query at seq_staged MUST remain invisible even after FINALIZE.
+        let hist_before_finalize = book
+            .verify_projection_index(&read_cap, &inc_index, Some(seq_staged), None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hist_before_finalize.zset.weight_of(&cash_key), 0);
+    }
+
+    // 2. Non-sole FullDetail (Ruling 3675 F3): pre-opening chunk stays invisible even after
+    // FINALIZE while opening-day chunk becomes visible, matching Snapshot::read bit-for-bit.
+    let (mut book, usd, evidence, body) = certificate_migration_fixture(true);
+    let cash = account_vid(body.book_id, "1000");
+    let pre_opening = DateDay::from_ymd(2025, 12, 15).unwrap();
+    let run = certificate_open_run(&mut book, evidence, &body);
+    certificate_stage_chunk(&mut book, evidence, &body, "FY2026-OPEN", body.opening_date);
+    certificate_stage_chunk(&mut book, evidence, &body, "FY2025-P12", pre_opening);
+    certificate_transition_run(&mut book, run, kind::FINALIZE);
+    let seq_final = book.head().unwrap();
+
+    let mut full_detail_index = fa_registers::BitemporalProjectionIndex::new(body.book_id);
+    book.advance_projection_index(&read_cap, &mut full_detail_index, None)
+        .unwrap()
+        .unwrap();
+    let verified = book
+        .verify_projection_index(&read_cap, &full_detail_index, Some(seq_final), None, None)
+        .unwrap()
+        .unwrap();
+    let pre_key = fa_registers::ProjectionKey {
+        book_id: body.book_id,
+        branch_id: Id128::TRUNK,
+        effective_date: pre_opening,
+        kind: fa_registers::ProjectionKind::AccountPostingIncidence {
+            account: cash,
+            unit_id: usd.0,
+        },
+    };
+    let open_key = fa_registers::ProjectionKey {
+        book_id: body.book_id,
+        branch_id: Id128::TRUNK,
+        effective_date: body.opening_date,
+        kind: fa_registers::ProjectionKind::AccountPostingIncidence {
+            account: cash,
+            unit_id: usd.0,
+        },
+    };
+    assert_eq!(
+        verified.zset.weight_of(&pre_key),
+        0,
+        "pre-opening non-sole FullDetail chunk must remain excluded after FINALIZE"
+    );
+    assert_eq!(
+        verified.zset.weight_of(&open_key),
+        1,
+        "opening-day FullDetail chunk must activate on FINALIZE"
+    );
+    let rebuilt_full = book
+        .rebuild_projection_index(&read_cap, Some(seq_final))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rebuilt_full
+            .query_at(Id128::TRUNK, seq_final, None, None)
+            .unwrap()
+            .digest,
+        verified.digest
+    );
+}
