@@ -339,7 +339,7 @@ description = "Subtract pending inflows instead of adding them in the live upper
 
 [[mutant]]
 id = "MUT-034"
-file = "crates/fa-model/src/entry.rs"
+file = "crates/fa-model/src/entry/control.rs"
 find = "} if *source > 2 || *observed_utc_ns > MAX_TICK_UTC_NS => Err(invalid("
 replace = "} if *source > 2 => Err(invalid("
 law = "FA-INV-07.core"
