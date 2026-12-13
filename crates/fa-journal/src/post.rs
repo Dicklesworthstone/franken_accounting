@@ -763,6 +763,21 @@ impl PreparedPost {
                 match db.vertex(entry_ref.vid)? {
                     Some(row) => {
                         let (recorded, _) = checked_entry(db, &row)?;
+                        if matches!(identity, Identity::Reversal | Identity::Resolution)
+                            && (recorded.proposal.idempotency_key
+                                != request.proposal.idempotency_key
+                                || recorded.proposal.principal_ref
+                                    != request.proposal.principal_ref)
+                        {
+                            if crate::outcome::covered_class(request.proposal.class)
+                                && db
+                                    .vertex(crate::outcome::entry_outcome_vid(&request.proposal))?
+                                    .is_some()
+                            {
+                                return Ok(Err(crate::outcome::key_conflict()));
+                            }
+                            return Ok(Err(identity_conflict(identity, entry_ref.vid)));
+                        }
                         if crate::outcome::covered_class(recorded.proposal.class)
                             && (recorded.approvals != request.approvals
                                 || !crate::outcome::verify_atomic_recorded(db, &row, &recorded)?)
@@ -3163,12 +3178,13 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
         let checked = checked_entry_staged(&txn, db, &row);
         txn.abort();
         let (recorded, _) = checked?;
-        // A distinct request cannot claim a pending target's one resolution,
+        // A distinct request cannot claim a target's one reversal or resolution,
         // including one staged earlier in this same atomic batch. Its outcome
         // claim is not committed yet, so checking only committed provenance
         // would obscure the target conflict as an unrelated key failure.
-        if identity == Identity::Resolution
-            && recorded.proposal.idempotency_key != proposal.idempotency_key
+        if matches!(identity, Identity::Reversal | Identity::Resolution)
+            && (recorded.proposal.idempotency_key != proposal.idempotency_key
+                || recorded.proposal.principal_ref != proposal.principal_ref)
         {
             return Ok(Err(identity_conflict(identity, evid)));
         }
