@@ -331,12 +331,12 @@ reason = "Sage edition enum returned by parse_sage_trial_balance_csv for migrati
 
 [[verification_item]]
 path = "fa_formats::legacy::SageTrialBalanceBatch"
-consumer = "crates/fa-formats/src/legacy.rs"
-reason = "Sage trial-balance tie-out container returned by parse_sage_trial_balance_csv and exercised by crates/fa-formats/src/legacy.rs and crates/fa-cli/tests/legacy_migration.rs (fa-txgy.2)."
+consumer = "crates/fa-formats/src/legacy/tests.rs"
+reason = "Sage trial-balance tie-out container returned by parse_sage_trial_balance_csv and exercised by crates/fa-formats/src/legacy/tests.rs and crates/fa-cli/tests/legacy_migration.rs (fa-txgy.2)."
 
 [[verification_item]]
 path = "fa_formats::legacy::parse_sage_csv"
-consumer = "crates/fa-formats/src/legacy.rs"
+consumer = "crates/fa-formats/src/legacy/tests.rs"
 reason = "Edition-detecting Sage GL convenience wrapper exercised by fa-formats unit tests; fa migrate import dispatches explicitly via LegacyFormat::SageIntacctCsv / Sage50Csv."
 
 [[verification_item]]

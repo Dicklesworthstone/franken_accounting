@@ -1,0 +1,2871 @@
+use super::*;
+use asupersync::Budget;
+use asupersync::runtime::RuntimeBuilder;
+use fa_journal::evidence::{Document, add_document};
+use fa_journal::{
+    AccountSpec, ApprovalRequest, BookSpec, Capability, PostRequest, RunControlRequest, UnitPolicy,
+    create_book, create_periods, install_chart, open_proposal, open_run, plan_run_transition, post,
+    record_approval, transition_period, transition_run,
+};
+use fa_model::{SealKey, SymbolTable};
+use fa_money::UnitRegistry;
+use fa_registers::fold_period_at;
+use fa_time::{FiscalCalendar, PeriodTransition};
+use fgdb::{Database, DatabaseKeys, MemVfs};
+use fgdb_types::context::PurposeContexts;
+use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+const PRINCIPAL: VId = VId(7);
+const APPROVER_A: VId = VId(8);
+const APPROVER_B: VId = VId(9);
+
+fn test_account_map() -> AccountMap {
+    let mut map = AccountMap::new(["1000", "1200", "2000", "3000", "4000", "5000"]);
+    map.insert("1000 · Checking", "1000");
+    map.insert("1200 · Accounts Receivable", "1200");
+    map.insert("2000 · Accounts Payable", "2000");
+    map.insert("3000 · Opening Balance Equity", "3000");
+    map.insert("4000 · Sales Revenue", "4000");
+    map.insert("5000 · Hosting Expense", "5000");
+    map.insert("200", "4000");
+    map.insert("090", "1000");
+    map.insert("429", "5000");
+    map
+}
+
+fn csv_columns(extra: &str) -> LegacyColumnMap {
+    LegacyColumnMap::parse_toml(&format!(
+        "[columns]\nentry_id_column = \"entry\"\neffective_date_column = \"date\"\naccount_column = \"account\"\nsigned_amount_column = \"amount\"\n{extra}"
+    ))
+    .expect("declared columns")
+}
+
+#[test]
+fn legacy_timestamps_preserve_exact_nanoseconds_and_signed_endpoints() {
+    let mut mismatches = Vec::new();
+    for (source, expected) in [
+        ("0", 0),
+        ("1", 1_000_000_000),
+        ("9223372036", 9_223_372_036_000_000_000),
+        ("1767175200", 1_767_175_200_000_000_000),
+        ("1767175200123456789", 1_767_175_200_123_456_789),
+        ("2025-12-31", 1_767_139_200_000_000_000),
+        ("2025-12-31 10:00:00", 1_767_175_200_000_000_000),
+        ("2025-12-31T10:00:00Z", 1_767_175_200_000_000_000),
+        ("2025-12-31T10:00:00.1Z", 1_767_175_200_100_000_000),
+        ("2025-12-31 10:00:00.123456789", 1_767_175_200_123_456_789),
+        ("1970-01-01T00:00:00.000000001Z", 1),
+        ("1969-12-31T23:59:59.5Z", -500_000_000),
+        ("1969-12-31T23:59:59.999999999Z", -1),
+        ("2262-04-11T23:47:16.854775807Z", i64::MAX),
+        ("1677-09-21T00:12:43.145224192Z", i64::MIN),
+    ] {
+        let actual = parse_legacy_timestamp_ns("legacy-test", source);
+        if actual != Ok(Some(expected)) {
+            mismatches.push(format!("{source}: expected {expected}, got {actual:?}"));
+        }
+    }
+    assert_eq!(parse_legacy_timestamp_ns("legacy-test", " \t"), Ok(None));
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn legacy_timestamps_refuse_overflow_instead_of_saturating() {
+    let mut failures = Vec::new();
+    for source in [
+        "9223372037",
+        "999999999999",
+        "2262-04-11T23:47:16.854775808Z",
+        "1677-09-21T00:12:43.145224191Z",
+        "0001-01-01T00:00:00Z",
+        "9999-12-31T23:59:59Z",
+    ] {
+        let result = parse_legacy_timestamp_ns("legacy-test", source);
+        if !matches!(result, Err(FormatError::Overflow { .. })) {
+            failures.push(format!(
+                "{source}: expected overflow refusal, got {result:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn legacy_timestamps_refuse_incomplete_or_ignored_time_text() {
+    let mut accepted = Vec::new();
+    for source in [
+        "2025-12-31T10:00Z",
+        "2025-12-31T10:00:00:01Z",
+        "2025-12-31T10:00:00ZZ",
+        "2025-12-31T+1:00:00Z",
+        "2025-12-31T10:+1:00Z",
+        "2025-12-31T10:00:+1Z",
+        "2025-12-31T10:00:00.Z",
+        "2025-12-31T10:00:00.nopeZ",
+        "2025-12-31T10:00:00.123garbageZ",
+        "2025-12-31T10:00:00.1234567890Z",
+        "2025-12-31T10:00:00.123+02:00",
+        "2025-12-31T24:00:00Z",
+        "2025-12-31T10:60:00Z",
+        "2025-12-31T10:00:60Z",
+    ] {
+        if parse_legacy_timestamp_ns("legacy-test", source).is_ok() {
+            accepted.push(source);
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "ignored or malformed time text: {accepted:?}"
+    );
+}
+
+#[test]
+fn legacy_csv_and_iif_keep_subsecond_provenance_and_refuse_conflicts() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let columns = csv_columns("recorded_at_column = \"recorded\"\n");
+    let first = "2025-12-31T10:00:00.123456789Z";
+    let different = "2025-12-31T10:00:00.123456790Z";
+    let mut failures = Vec::new();
+    for kind in ["csv", "iif"] {
+        let read = |second: &str| {
+            if kind == "csv" {
+                let source = format!(
+                    "entry,date,account,amount,recorded\nA,2025-12-31,1000,12.50,{first}\nA,2025-12-31,3000,-12.50,{second}\n"
+                );
+                parse_generic_csv(&source, &columns, &units, &accounts)
+            } else {
+                let source = format!(
+                    "!TRNS\tTRNSID\tDATE\tACCNT\tAMOUNT\tTIMESTAMP\n!SPL\tSPLID\tDATE\tACCNT\tAMOUNT\tTIMESTAMP\nTRNS\tA\t2025-12-31\t1000\t12.50\t{first}\nSPL\tA-1\t2025-12-31\t3000\t-12.50\t{second}\nENDTRNS\n"
+                );
+                parse_quickbooks_iif(&source, &units, &accounts, "USD")
+            }
+        };
+        let batch = read(first).expect("balanced source with matching exact timestamps");
+        assert_eq!(batch.row_count, 2);
+        assert_eq!(batch.chunks.len(), 1);
+        let chunk = &batch.chunks[0];
+        assert_eq!(chunk.effective_date, DateDay::parse("2025-12-31").unwrap());
+        assert_eq!(chunk.legs.len(), 2);
+        assert_eq!(chunk.legs[0].amount.mantissa, 1250);
+        assert_eq!(chunk.legs[1].amount.mantissa, 1250);
+        if chunk.provenance.source_recorded_at_ns != Some(1_767_175_200_123_456_789) {
+            failures.push(format!(
+                "{kind}: lost fractional source provenance: {:?}",
+                chunk.provenance
+            ));
+        }
+        let conflict = read(different);
+        if !matches!(&conflict, Err(FormatError::Parse { detail, .. }) if detail.contains("conflicting recorded timestamp"))
+        {
+            failures.push(format!(
+                "{kind}: nanosecond conflict was not refused: {conflict:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn legacy_timestamp_presence_is_bound_for_minus_one_nanosecond() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let source = concat!(
+        "entry,date,account,amount,recorded\n",
+        "A,2025-12-31,1000,12.50,1969-12-31T23:59:59.999999999Z\n",
+        "A,2025-12-31,3000,-12.50,1969-12-31T23:59:59.999999999Z\n",
+    );
+    let ignored = parse_generic_csv(source, &csv_columns(""), &units, &accounts).unwrap();
+    let retained = parse_generic_csv(
+        source,
+        &csv_columns("recorded_at_column = \"recorded\"\n"),
+        &units,
+        &accounts,
+    )
+    .unwrap();
+    assert_eq!(ignored.source_bytes_digest, retained.source_bytes_digest);
+    assert_eq!(ignored.trial_balance, retained.trial_balance);
+    assert_eq!(ignored.chunks[0].provenance.source_recorded_at_ns, None);
+    assert_ne!(retained.chunks[0].provenance.source_recorded_at_ns, None);
+    assert_ne!(
+        ignored.attestation_digest, retained.attestation_digest,
+        "timestamp absence and a retained pre-epoch timestamp must bind different projections of the same source bytes"
+    );
+
+    // The escape must bind presence to each entry, not merely announce
+    // that some entry has a timestamp. Keep raw source and money fixed.
+    let source = concat!(
+        "entry,date,account,amount,left,right\n",
+        "A,2025-12-31,1000,12.50,1969-12-31T23:59:59.999999999Z,\n",
+        "A,2025-12-31,3000,-12.50,1969-12-31T23:59:59.999999999Z,\n",
+        "B,2025-12-31,1000,25.00,,1969-12-31T23:59:59.999999999Z\n",
+        "B,2025-12-31,3000,-25.00,,1969-12-31T23:59:59.999999999Z\n",
+    );
+    let read = |column| {
+        parse_generic_csv(
+            source,
+            &csv_columns(&format!("recorded_at_column = \"{column}\"\n")),
+            &units,
+            &accounts,
+        )
+        .unwrap()
+    };
+    let left = read("left");
+    let right = read("right");
+    assert_eq!(left.source_bytes_digest, right.source_bytes_digest);
+    assert_eq!(left.trial_balance, right.trial_balance);
+    assert_eq!(
+        left.chunks
+            .iter()
+            .map(|chunk| chunk.provenance.source_recorded_at_ns.is_some())
+            .collect::<Vec<_>>(),
+        vec![true, false]
+    );
+    assert_eq!(
+        right
+            .chunks
+            .iter()
+            .map(|chunk| chunk.provenance.source_recorded_at_ns.is_some())
+            .collect::<Vec<_>>(),
+        vec![false, true]
+    );
+    assert_ne!(left.attestation_digest, right.attestation_digest);
+}
+
+#[test]
+fn legacy_csv_declared_date_order_disambiguates_periods_and_binds_attestation() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let source = concat!(
+        "entry,date,account,amount,recorded\n",
+        "A,04/05/2024,1000,12.50,2024-05-04T12:34:56Z\n",
+        "A,04/05/2024,3000,-12.50,2024-05-04T12:34:56Z\n",
+    );
+    let read = |order: &str| {
+        parse_generic_csv(
+            source,
+            &csv_columns(&format!(
+                "recorded_at_column = \"recorded\"\n[parsing]\ndate_order = \"{order}\"\n"
+            )),
+            &units,
+            &accounts,
+        )
+        .unwrap()
+    };
+    let uk = read("DMY");
+    let us = read("MDY");
+    let periods = FiscalCalendar::monthly("cal", 1, 1)
+        .unwrap()
+        .periods_for_year(2024)
+        .unwrap();
+    for (batch, day, period) in [
+        (&uk, "2024-05-04", "FY2024-P05"),
+        (&us, "2024-04-05", "FY2024-P04"),
+    ] {
+        let chunk = &batch.chunks[0];
+        assert_eq!(batch.row_count, 2);
+        assert_eq!(chunk.effective_date, DateDay::parse(day).unwrap());
+        assert_eq!(
+            fa_time::resolve_period(&periods, chunk.effective_date, None)
+                .unwrap()
+                .code,
+            period,
+            "an ambiguous source date must reach the declared fiscal month"
+        );
+        assert_eq!(
+            chunk.provenance.source_recorded_at_ns,
+            Some(1_714_826_096_000_000_000),
+            "effective-date order must not reinterpret the ISO provenance timestamp"
+        );
+    }
+    assert_eq!(uk.trial_balance, us.trial_balance);
+    assert_eq!(uk.source_bytes_digest, us.source_bytes_digest);
+    assert_ne!(
+        uk.attestation_digest, us.attestation_digest,
+        "the unchanged source and money must not conceal a changed effective date"
+    );
+    assert_eq!(
+        uk,
+        read("DMY"),
+        "declared parsing replays deterministically"
+    );
+}
+
+#[test]
+fn legacy_csv_declared_date_order_validates_syntax_and_civil_dates_without_guessing() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let read = |order: &str, date: &str| {
+        let source =
+            format!("entry,date,account,amount\nA,{date},1000,1.00\nA,{date},3000,-1.00\n");
+        parse_generic_csv(
+            &source,
+            &csv_columns(&format!("[parsing]\ndate_order = \"{order}\"\n")),
+            &units,
+            &accounts,
+        )
+    };
+    for (order, source, expected) in [
+        ("ISO", "2024-02-29", "2024-02-29"),
+        ("YMD", "2024/02/29", "2024-02-29"),
+        ("YMD", "2024/2/9", "2024-02-09"),
+        ("MDY", "02/29/2024", "2024-02-29"),
+        ("MDY", "2/9/2024", "2024-02-09"),
+        ("DMY", "29/02/2024", "2024-02-29"),
+        ("dmy", "9/2/2024", "2024-02-09"),
+    ] {
+        let batch = read(order, source).unwrap();
+        assert_eq!(
+            batch.chunks[0].effective_date,
+            DateDay::parse(expected).unwrap(),
+            "{order}: {source}"
+        );
+    }
+    for (order, source) in [
+        ("ISO", "2024-2-29"),
+        ("ISO", "2024/02/29"),
+        ("ISO", "2024-+1-01"),
+        ("ISO", "2023-02-29"),
+        ("YMD", "04/05/2024"),
+        ("YMD", "2024-05-04"),
+        ("YMD", "2024/005/04"),
+        ("MDY", "13/05/2024"),
+        ("MDY", "2024/05/04"),
+        ("MDY", "02/29/2023"),
+        ("DMY", "12/31/2024"),
+        ("DMY", "2024/05/04"),
+        ("DMY", "29/02/2023"),
+        ("DMY", "31/04/2024"),
+        ("DMY", "04/05/24"),
+        ("DMY", "04/05/+024"),
+        ("DMY", "04.05.2024"),
+        ("DMY", "04/05/2024T01:00:00Z"),
+        ("DMY", "04//2024"),
+        ("DMY", "04/05/2024/"),
+    ] {
+        let error = read(order, source).unwrap_err();
+        assert!(
+            error.to_string().contains("date_order"),
+            "{order}: {source}: {error}"
+        );
+    }
+}
+
+#[test]
+fn legacy_csv_omitted_date_order_preserves_existing_generic_and_vendor_dates() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let columns = csv_columns("");
+    assert_eq!(columns.date_order, None);
+    for date in ["2024-04-05", "2024/04/05", "04/05/2024", "4/5/2024"] {
+        let generic =
+            format!("entry,date,account,amount\nA,{date},1000,1.00\nA,{date},3000,-1.00\n");
+        let quickbooks = format!(
+            "Transaction ID,Date,Account,Debit,Credit\nA,{date},1000,1.00,\nA,{date},3000,,1.00\n"
+        );
+        let xero = format!(
+            "JournalNumber,JournalDate,AccountCode,Gross\nA,{date},1000,1.00\nA,{date},3000,-1.00\n"
+        );
+        let netsuite = format!(
+            "Internal ID,Date,Account,Debit,Credit\nA,{date},1000,1.00,\nA,{date},3000,,1.00\n"
+        );
+        for batch in [
+            parse_generic_csv(&generic, &columns, &units, &accounts).unwrap(),
+            parse_quickbooks_csv(&quickbooks, &units, &accounts, "USD").unwrap(),
+            parse_xero_csv(&xero, &units, &accounts, "USD").unwrap(),
+            parse_netsuite_csv(&netsuite, &units, &accounts, "USD").unwrap(),
+        ] {
+            assert_eq!(
+                batch.chunks[0].effective_date,
+                DateDay::parse("2024-04-05").unwrap(),
+                "{}: {date}",
+                batch.format.registry_name()
+            );
+        }
+    }
+}
+
+#[test]
+fn legacy_csv_explicit_parsing_refuses_unknown_keys_and_invalid_date_order() {
+    let base = "[columns]\nentry_id_column = \"entry\"\neffective_date_column = \"date\"\naccount_column = \"account\"\nsigned_amount_column = \"amount\"\n";
+    for key in [
+        "date_order",
+        "date_format",
+        "recorded_at_colum",
+        "default_currency",
+        "delimiter",
+    ] {
+        for declaration in [
+            format!("{base}{key} = \"DMY\"\n[parsing]\ndate_order = \"DMY\"\n"),
+            format!("[parsing]\ndate_order = \"DMY\"\n{base}{key} = \"DMY\"\n"),
+        ] {
+            let error = LegacyColumnMap::parse_toml(&declaration).unwrap_err();
+            assert!(
+                error.to_string().contains("unknown [columns] key")
+                    && error.to_string().contains(key),
+                "{key}: {error}"
+            );
+        }
+    }
+    for order in ["", " ", " DMY", "AUTO", "EU", "YDM", "ISO8601"] {
+        let error =
+            LegacyColumnMap::parse_toml(&format!("{base}[parsing]\ndate_order = \"{order}\"\n"))
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("unsupported date_order"),
+            "{order:?}: {error}"
+        );
+    }
+    for separator in ["", "[parsing]\n"] {
+        let duplicate =
+            format!("{base}[parsing]\ndate_order = \"DMY\"\n{separator}date_order = \"MDY\"\n");
+        assert!(
+            LegacyColumnMap::parse_toml(&duplicate)
+                .unwrap_err()
+                .to_string()
+                .contains("repeated [parsing] key")
+        );
+    }
+    for declaration in [
+        "[parsing]\ndate_format = \"DMY\"\n",
+        "[parsing]\ndate_order = \"DMY\"\nstrict = \"true\"\n",
+    ] {
+        assert!(
+            LegacyColumnMap::parse_toml(&format!("{base}{declaration}"))
+                .unwrap_err()
+                .to_string()
+                .contains("unknown [parsing] key")
+        );
+    }
+    // Legacy account identifiers are user data, not [columns] options.
+    let map = LegacyColumnMap::parse_toml(&format!(
+        "{base}[parsing]\ndate_order = \"DMY\"\n[account_map]\ndate_format = \"1000\"\n"
+    ))
+    .unwrap();
+    assert_eq!(map.account_mappings["date_format"], "1000");
+}
+
+#[test]
+fn legacy_csv_old_column_keys_keep_their_recorded_date_interpretation() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let base = "[columns]\nentry_id_column = \"entry\"\neffective_date_column = \"date\"\naccount_column = \"account\"\nsigned_amount_column = \"amount\"\n";
+    let mappings = "[account_map]\nlegacy-debit = \"1000\"\nlegacy-credit = \"3000\"\n[dimension_columns]\ndepartment = \"Department\"\n";
+    let source = concat!(
+        "entry,date,account,amount,Department\n",
+        "A,04/05/2024,legacy-debit,12.50,OPS\n",
+        "A,04/05/2024,legacy-credit,-12.50,OPS\n",
+    );
+    let read = |mapping: &str| {
+        let columns = LegacyColumnMap::parse_toml(mapping).unwrap();
+        parse_generic_csv(source, &columns, &units, &accounts).unwrap()
+    };
+    let legacy = read(&format!("{base}{mappings}"));
+    assert_eq!(
+        legacy.chunks[0].effective_date,
+        DateDay::parse("2024-04-05").unwrap()
+    );
+    for ignored in ["DMY", "not-a-date-order", ""] {
+        for empty_section in ["", "[parsing]\n# no declared parser settings\n"] {
+            let retained_map = format!(
+                "{base}date_order = \"{ignored}\"\ndate_format = \"EU\"\nunknown_legacy_option = \"retained\"\n{mappings}{empty_section}"
+            );
+            let columns = LegacyColumnMap::parse_toml(&retained_map).unwrap();
+            assert_eq!(columns.date_order, None);
+            assert_eq!(
+                read(&retained_map),
+                legacy,
+                "old ignored keys must not change dates, dimensions, amounts or attestation on replay"
+            );
+        }
+    }
+    let explicit = read(&format!(
+        "{base}{mappings}[parsing]\ndate_order = \"DMY\"\n"
+    ));
+    assert_eq!(
+        explicit.chunks[0].effective_date,
+        DateDay::parse("2024-05-04").unwrap()
+    );
+    assert_eq!(explicit.source_bytes_digest, legacy.source_bytes_digest);
+    assert_eq!(explicit.trial_balance, legacy.trial_balance);
+    assert_eq!(
+        explicit.chunks[0].leg_dimensions,
+        legacy.chunks[0].leg_dimensions
+    );
+    assert_ne!(explicit.attestation_digest, legacy.attestation_digest);
+}
+
+#[test]
+fn legacy_csv_dimensions_preserve_source_leg_identity_and_bind_the_projection() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let columns = csv_columns(
+        "memo_column = \"memo\"\n[dimension_columns]\nproduct = \"product\"\ndepartment = \"department\"\n",
+    );
+    let source = concat!(
+        "entry,date,account,amount,memo,department,product\r\n",
+        "A,2025-12-31,1000,12.50,\"first\r\nsecond\",0100001,01\r\n",
+        "B,2025-12-31,1000,2.00,other,8800001,\r\n",
+        "A,2025-12-31,3000,-12.50,capital, ,\r\n",
+        "B,2025-12-31,3000,-2.00,capital,8800001,\r\n",
+    );
+    let batch = parse_generic_csv(source, &columns, &units, &accounts).unwrap();
+    assert_eq!(batch.row_count, 4);
+    assert_eq!(batch.chunks[0].provenance.source_id, "A");
+    assert_eq!(batch.chunks[1].provenance.source_id, "B");
+    assert_eq!(batch.chunks[0].leg_dimensions.len(), 1);
+    assert_eq!(batch.chunks[0].leg_dimensions[&0]["department"], "0100001");
+    assert_eq!(batch.chunks[0].leg_dimensions[&0]["product"], "01");
+    assert_eq!(batch.chunks[1].leg_dimensions[&1]["department"], "8800001");
+    assert_eq!(
+        batch.chunks[0].legs[0].memo.as_deref(),
+        Some("first\r\nsecond")
+    );
+
+    let book = BookContext {
+        book_id: Id128([0x64; 16]),
+        calendar: FiscalCalendar::monthly("cal", 1, 1).unwrap(),
+        units: UnitRegistry::with_defaults(),
+        seal_key: SealKey([0x44; 32]),
+        symbols: SymbolTable::compiled(),
+    };
+    let mut counter = 0_u64;
+    let proposals = batch
+        .to_chunk_proposals_with_sealer(
+            &book,
+            VId(1),
+            DateDay::parse("2026-01-01").unwrap(),
+            Some("FY2026-OPEN"),
+            PRINCIPAL,
+            Oid([0x82; 32]),
+            Vec::new(),
+            |text| {
+                counter += 1;
+                let mut salt = [0x91; 32];
+                salt[..8].copy_from_slice(&counter.to_le_bytes());
+                let mut nonce = [0x92; 24];
+                nonce[..8].copy_from_slice(&counter.to_le_bytes());
+                Ok::<_, FormatError>(Erasable::seal(
+                    &text.to_owned(),
+                    None,
+                    &book.seal_key,
+                    salt,
+                    nonce,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        proposals[0].legs[0].dimension_set,
+        vec![
+            (
+                3,
+                dimension_value_vid(book.book_id, "department", "0100001")
+            ),
+            (5, dimension_value_vid(book.book_id, "product", "01")),
+        ]
+    );
+    assert!(proposals[0].legs[1].dimension_set.is_empty());
+
+    // Interop's raw native IDs are book-local. A programmatic caller
+    // cannot hide them inside a legacy leg and have import discard them
+    // or mistake them for codes in the destination book.
+    let mut foreign_ids = batch.clone();
+    foreign_ids.chunks[0].legs[0].dimensions = vec![(3, 0xab)];
+    let mut sealed = 0;
+    let error = foreign_ids
+        .to_chunk_proposals_with_sealer(
+            &book,
+            VId(1),
+            DateDay::parse("2026-01-01").unwrap(),
+            Some("FY2026-OPEN"),
+            PRINCIPAL,
+            Oid([0x82; 32]),
+            Vec::new(),
+            |_| {
+                sealed += 1;
+                Err::<Erasable<String>, _>(FormatError::Parse {
+                    format: "test",
+                    detail: "sealer must not be reached".into(),
+                })
+            },
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("explicit named dimension code mappings")
+    );
+    assert_eq!(
+        sealed, 0,
+        "no approval proposal or private commitment was generated"
+    );
+
+    let mut no_projection = columns.clone();
+    no_projection.dimension_columns.clear();
+    let plain = parse_generic_csv(source, &no_projection, &units, &accounts).unwrap();
+    assert_eq!(batch.source_bytes_digest, plain.source_bytes_digest);
+    assert_eq!(batch.trial_balance, plain.trial_balance);
+    assert_ne!(batch.attestation_digest, plain.attestation_digest);
+    let mut reassigned = columns;
+    reassigned
+        .dimension_columns
+        .insert("department".into(), "product".into());
+    let changed = parse_generic_csv(source, &reassigned, &units, &accounts).unwrap();
+    assert_ne!(batch.attestation_digest, changed.attestation_digest);
+}
+
+#[test]
+fn legacy_csv_party_and_entity_codes_preserve_exact_native_attribution() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let columns = csv_columns(concat!(
+        "[dimension_columns]\nparty = \"investor\"\n",
+        "legal_entity = \"company\"\ndepartment = \"department\"\n",
+    ));
+    let source = concat!(
+        "entry,date,account,amount,investor,company,department\n",
+        "A,2025-12-31,1000,100.00,Case-001,Entity-A,0100001\n",
+        "A,2025-12-31,3000,-100.00, ,Entity-A,\n",
+        "B,2025-12-31,1000,25.50,case-001,Entity-B,0100001\n",
+        "B,2025-12-31,3000,-25.50,,Entity-B,\n",
+    );
+    let batch = parse_generic_csv(source, &columns, &units, &accounts).unwrap();
+    assert_eq!(batch.row_count, 4);
+    assert_eq!(batch.chunks[0].leg_dimensions[&0]["party"], "Case-001");
+    assert_eq!(batch.chunks[1].leg_dimensions[&0]["party"], "case-001");
+    assert!(!batch.chunks[0].leg_dimensions[&1].contains_key("party"));
+
+    let book = BookContext {
+        book_id: Id128([0x65; 16]),
+        calendar: FiscalCalendar::monthly("cal", 1, 1).unwrap(),
+        units: UnitRegistry::with_defaults(),
+        seal_key: SealKey([0x45; 32]),
+        symbols: SymbolTable::compiled(),
+    };
+    let mut counter = 0_u64;
+    let proposals = batch
+        .to_chunk_proposals_with_sealer(
+            &book,
+            VId(1),
+            DateDay::parse("2026-01-01").unwrap(),
+            Some("FY2026-OPEN"),
+            PRINCIPAL,
+            Oid([0x83; 32]),
+            Vec::new(),
+            |text| {
+                counter += 1;
+                let mut salt = [0x93; 32];
+                salt[..8].copy_from_slice(&counter.to_le_bytes());
+                let mut nonce = [0x94; 24];
+                nonce[..8].copy_from_slice(&counter.to_le_bytes());
+                Ok::<_, FormatError>(Erasable::seal(
+                    &text.to_owned(),
+                    None,
+                    &book.seal_key,
+                    salt,
+                    nonce,
+                ))
+            },
+        )
+        .unwrap();
+    for (index, entity, party) in [(0, "Entity-A", "Case-001"), (1, "Entity-B", "case-001")] {
+        assert_eq!(
+            proposals[index].legs[0].dimension_set,
+            vec![
+                (1, entity_value_vid(book.book_id, entity)),
+                (
+                    3,
+                    dimension_value_vid(book.book_id, "department", "0100001")
+                ),
+                (12, party_value_vid(book.book_id, party)),
+            ]
+        );
+        assert_eq!(
+            proposals[index].legs[1].dimension_set,
+            vec![(1, entity_value_vid(book.book_id, entity))]
+        );
+    }
+    assert_ne!(
+        proposals[0].legs[0].dimension_set[2].1, proposals[1].legs[0].dimension_set[2].1,
+        "native party codes are case-sensitive"
+    );
+    assert_ne!(
+        proposals[0].legs[0].dimension_set[2].1,
+        fa_model::party_vid(book.book_id, "Case-001"),
+        "a leg names the party's DimensionValue, not the Party vertex"
+    );
+    assert_ne!(
+        proposals[0].legs[0].dimension_set[0].1,
+        fa_model::legal_entity_vid(book.book_id, "Entity-A"),
+        "a leg names the entity's DimensionValue, not the LegalEntity vertex"
+    );
+
+    for (kind, replacement) in [("party", "company"), ("legal_entity", "investor")] {
+        let mut changed = columns.clone();
+        changed
+            .dimension_columns
+            .insert(kind.into(), replacement.into());
+        let changed = parse_generic_csv(source, &changed, &units, &accounts).unwrap();
+        assert_eq!(changed.trial_balance, batch.trial_balance);
+        assert_eq!(changed.source_bytes_digest, batch.source_bytes_digest);
+        assert_ne!(changed.attestation_digest, batch.attestation_digest);
+    }
+}
+
+#[test]
+fn legacy_csv_reserved_dimensions_use_native_code_bounds_without_normalization() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    for (kind, bound) in [("party", 64), ("legal_entity", 32)] {
+        let columns = csv_columns(&format!("[dimension_columns]\n{kind} = \"value\"\n"));
+        for code in [" Société A ".to_string(), "é".repeat(bound / 2)] {
+            let source = format!(
+                "entry,date,account,amount,value\nA,2025-12-31,1000,1.00,{code}\nA,2025-12-31,3000,-1.00,\n"
+            );
+            let batch = parse_generic_csv(&source, &columns, &units, &accounts).unwrap();
+            assert_eq!(batch.chunks[0].leg_dimensions[&0][kind], code);
+            assert!(!batch.chunks[0].leg_dimensions.contains_key(&1));
+        }
+        let overlong = "é".repeat(bound / 2 + 1);
+        let source = format!(
+            "entry,date,account,amount,value\nA,2025-12-31,1000,1.00,{overlong}\nA,2025-12-31,3000,-1.00,\n"
+        );
+        let error = parse_generic_csv(&source, &columns, &units, &accounts).unwrap_err();
+        assert!(error.to_string().contains("UTF-8 bytes"), "{error}");
+    }
+}
+
+#[test]
+fn legacy_csv_empty_dimension_projection_preserves_dimension_free_attestations() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let source = "entry,date,account,amount,department,party,entity\nA,2025-12-31,1000,1.00, , , \nA,2025-12-31,3000,-1.00,,,\n";
+    let plain = parse_generic_csv(source, &csv_columns(""), &units, &accounts).unwrap();
+    let mapped = parse_generic_csv(
+        source,
+        &csv_columns(concat!(
+            "[dimension_columns]\ndepartment = \"department\"\n",
+            "party = \"party\"\nlegal_entity = \"entity\"\n",
+        )),
+        &units,
+        &accounts,
+    )
+    .unwrap();
+    assert_eq!(
+        plain, mapped,
+        "absent values do not change historical import bytes or digests"
+    );
+}
+
+#[test]
+fn legacy_csv_dimension_mappings_refuse_ambiguity_missing_columns_and_invalid_codes() {
+    for declaration in [
+        "[dimension_columns]\ndepartment = \"department\"\ndepartment = \"other\"\n",
+        "[dimension_columns]\nunknown_kind = \"department\"\n",
+        "[dimension_columns]\nParty = \"party\"\n",
+        "[dimension_columns]\nparty = \"party\"\nparty = \"other\"\n",
+        "[dimension_columns]\nlegal_entity = \"entity\"\nlegal_entity = \"other\"\n",
+        "[dimension_columns]\ndepartment = \" \"\n",
+        "[dimension_columns]\ndepartment = \" department\"\n",
+    ] {
+        let text = format!(
+            "[columns]\nentry_id_column=\"entry\"\neffective_date_column=\"date\"\naccount_column=\"account\"\nsigned_amount_column=\"amount\"\n{declaration}"
+        );
+        assert!(LegacyColumnMap::parse_toml(&text).is_err(), "{declaration}");
+    }
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let columns = csv_columns("[dimension_columns]\ndepartment = \"department\"\n");
+    let missing = "entry,date,account,amount\nA,2025-12-31,1000,1.00\nA,2025-12-31,3000,-1.00\n";
+    let error = parse_generic_csv(missing, &columns, &units, &accounts).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("missing declared dimension CSV header")
+    );
+    for invalid_code in [" 0100001", "0100001 ", "01 00001", "café", "01\t00001"] {
+        let source = format!(
+            "entry,date,account,amount,department\nA,2025-12-31,1000,1.00,{invalid_code}\nA,2025-12-31,3000,-1.00,\n"
+        );
+        let error = parse_generic_csv(&source, &columns, &units, &accounts).unwrap_err();
+        assert!(
+            error.to_string().contains("line 2: dimension"),
+            "{invalid_code:?}: {error}"
+        );
+    }
+    let mut batch = parse_generic_csv(
+        "entry,date,account,amount,department\nA,2025-12-31,1000,1.00,0100001\nA,2025-12-31,3000,-1.00,\n",
+        &columns, &units, &accounts,
+    ).unwrap();
+    let values = batch.chunks[0].leg_dimensions[&0].clone();
+    batch.chunks[0].leg_dimensions.insert(2, values);
+    assert!(
+        batch.chunks[0].validate_dimensions("csv").is_err(),
+        "no dimension may silently lose its source leg"
+    );
+}
+
+#[test]
+fn legacy_csv_multiline_records_preserve_exact_text_and_interleaved_entries() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let columns = csv_columns("description_column = \"description\"\nmemo_column = \"memo\"\n");
+    let source = concat!(
+        "\u{feff}# retained source export\r\n",
+        "\"entry\",date,account,amount,description,memo\r\n",
+        "J-A,2025-12-31,1000,1234.56,\"  Café, Inc.  \",\"Invoice \"\"A\"\"\r\n",
+        "# this is memo data, not a comment\"\r\n",
+        "J-B,2025-12-30,5000,9.00,Expense,\"first\nsecond\"\r\n",
+        "J-A,2025-12-31,3000,-1000.00,\"  Café, Inc.  \",\"  significant spaces  \"\r\n",
+        "J-A,2025-12-31,4000,-234.56,\"  Café, Inc.  \",\"\"\r\n",
+        "J-B,2025-12-30,1000,-9.00,Expense,last record without newline",
+    );
+    let batch = parse_generic_csv(source, &columns, &units, &accounts).unwrap();
+    assert_eq!(
+        batch.row_count, 5,
+        "logical source rows, not physical lines"
+    );
+    assert_eq!(batch.chunks.len(), 2);
+    assert_eq!(batch.chunks[0].provenance.source_id, "J-A");
+    assert_eq!(batch.chunks[1].provenance.source_id, "J-B");
+    assert_eq!(batch.chunks[0].description, "  Café, Inc.  ");
+    assert_eq!(
+        batch.chunks[0].legs[0].memo.as_deref(),
+        Some("Invoice \"A\"\r\n# this is memo data, not a comment")
+    );
+    assert_eq!(
+        batch.chunks[0].legs[1].memo.as_deref(),
+        Some("  significant spaces  ")
+    );
+    assert_eq!(batch.chunks[0].legs[2].memo, None);
+    assert_eq!(
+        batch.chunks[1].legs[0].memo.as_deref(),
+        Some("first\nsecond")
+    );
+    let balances: Vec<_> = batch
+        .trial_balance
+        .iter()
+        .map(|line| (line.account_code.as_str(), line.mantissa))
+        .collect();
+    assert_eq!(
+        balances,
+        [
+            ("1000", 122_556),
+            ("3000", -100_000),
+            ("4000", -23_456),
+            ("5000", 900)
+        ]
+    );
+    let replay = parse_generic_csv(source, &columns, &units, &accounts).unwrap();
+    assert_eq!(batch, replay);
+    // Only the record separator changes: the source commitment must still
+    // change even though the monetary interpretation is identical.
+    let changed = source.replacen("export\r\n", "export\n", 1);
+    let changed = parse_generic_csv(&changed, &columns, &units, &accounts).unwrap();
+    assert_eq!(batch.chunks, changed.chunks);
+    assert_ne!(batch.source_bytes_digest, changed.source_bytes_digest);
+    assert_ne!(batch.attestation_digest, changed.attestation_digest);
+}
+
+#[test]
+fn legacy_csv_conflicting_header_description_is_refused_with_source_context() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let columns = csv_columns("description_column = \"description\"\nmemo_column = \"memo\"\n");
+    // Preserve the original multiline regression source: it used to pass
+    // while silently dropping Capital, Revenue and Payment as headers.
+    let source = concat!(
+        "\u{feff}# retained source export\r\n",
+        "\"entry\",date,account,amount,description,memo\r\n",
+        "J-A,2025-12-31,1000,1234.56,\"  Café, Inc.  \",\"Invoice \"\"A\"\"\r\n",
+        "# this is memo data, not a comment\"\r\n",
+        "J-B,2025-12-30,5000,9.00,Expense,\"first\nsecond\"\r\n",
+        "J-A,2025-12-31,3000,-1000.00,Capital,\"  significant spaces  \"\r\n",
+        "J-A,2025-12-31,4000,-234.56,Revenue,\"\"\r\n",
+        "J-B,2025-12-30,1000,-9.00,Payment,last record without newline",
+    );
+    let error = parse_generic_csv(source, &columns, &units, &accounts)
+        .expect_err("a separate header description cannot silently lose source text");
+    let message = error.to_string();
+    assert!(message.contains("line 7: conflicting header description"));
+    assert!(message.contains("legacy entry \"J-A\""));
+    assert!(message.contains("memo_column"));
+}
+
+#[test]
+fn legacy_csv_header_descriptions_merge_sparse_interleaved_rows_exactly() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let columns = csv_columns("description_column = \"description\"\nmemo_column = \"memo\"\n");
+    let source = concat!(
+        "entry,date,account,amount,description,memo\n",
+        "J-A,2025-12-31,1000,125.00,\" \t \",\"  cash leg  \"\n",
+        "J-B,2025-12-30,5000,9.00,Expense,expense detail\n",
+        "J-A,2025-12-31,3000,-100.00,\"  Café, Inc.  \",capital detail\n",
+        "J-C,2025-12-29,1000,1.00,,blank header debit\n",
+        "J-B,2025-12-30,1000,-9.00,Expense,payment detail\n",
+        "J-A,2025-12-31,4000,-25.00,,revenue detail\n",
+        "J-C,2025-12-29,1000,-1.00,\"   \",blank header credit\n",
+    );
+    let batch = parse_generic_csv(source, &columns, &units, &accounts).unwrap();
+    assert_eq!(batch.row_count, 7);
+    assert_eq!(batch.chunks.len(), 3);
+    assert_eq!(batch.chunks[0].provenance.source_id, "J-A");
+    assert_eq!(batch.chunks[0].description, "  Café, Inc.  ");
+    assert_eq!(batch.chunks[1].provenance.source_id, "J-B");
+    assert_eq!(batch.chunks[1].description, "Expense");
+    assert_eq!(batch.chunks[2].provenance.source_id, "J-C");
+    assert_eq!(batch.chunks[2].description, "J-C");
+    assert_eq!(
+        batch.chunks[0]
+            .legs
+            .iter()
+            .map(|leg| (leg.side, leg.amount.mantissa, leg.memo.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            (Side::Debit, 12_500, Some("  cash leg  ")),
+            (Side::Credit, 10_000, Some("capital detail")),
+            (Side::Credit, 2_500, Some("revenue detail")),
+        ]
+    );
+    assert_eq!(
+        batch
+            .trial_balance
+            .iter()
+            .map(|line| (line.account_code.as_str(), line.mantissa))
+            .collect::<Vec<_>>(),
+        [
+            ("1000", 11_600),
+            ("3000", -10_000),
+            ("4000", -2_500),
+            ("5000", 900)
+        ]
+    );
+}
+
+#[test]
+fn legacy_csv_header_description_conflicts_preserve_whitespace_and_literal_ids() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let columns = csv_columns("description_column = \"description\"\n");
+    for (first, later) in [("J-A", "Changed"), ("  Header  ", "Header")] {
+        let source = format!(
+            "entry,date,account,amount,description\nJ-A,2025-12-31,1000,1.00,\"{first}\"\nJ-A,2025-12-31,3000,-1.00,\"{later}\"\n"
+        );
+        let error = parse_generic_csv(&source, &columns, &units, &accounts)
+            .expect_err("nonblank headers must agree byte-for-byte, even when one equals the ID");
+        let message = error.to_string();
+        assert!(message.contains("line 3: conflicting header description"));
+        assert!(message.contains("legacy entry \"J-A\""));
+    }
+}
+
+#[test]
+fn legacy_csv_shared_description_memo_column_preserves_each_leg() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let columns = csv_columns("description_column = \"memo\"\nmemo_column = \"memo\"\n");
+    let source = concat!(
+        "entry,date,account,amount,memo\n",
+        "J-A,2025-12-31,1000,125.00,\"   \"\n",
+        "J-A,2025-12-31,3000,-100.00,\"  Capital, Café  \"\n",
+        "J-A,2025-12-31,4000,-25.00,\"Revenue\nline detail\"\n",
+    );
+    let batch = parse_generic_csv(source, &columns, &units, &accounts).unwrap();
+    assert_eq!(batch.row_count, 3);
+    assert_eq!(batch.chunks.len(), 1);
+    assert_eq!(batch.chunks[0].description, "  Capital, Café  ");
+    assert_eq!(
+        batch.chunks[0]
+            .legs
+            .iter()
+            .map(|leg| (leg.side, leg.amount.mantissa, leg.memo.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            (Side::Debit, 12_500, Some("   ")),
+            (Side::Credit, 10_000, Some("  Capital, Café  ")),
+            (Side::Credit, 2_500, Some("Revenue\nline detail")),
+        ]
+    );
+}
+
+#[test]
+fn legacy_csv_refuses_malformed_quotes_and_reports_physical_source_lines() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let columns = csv_columns("memo_column = \"memo\"\n");
+    for (memo, diagnostic) in [
+        ("unquoted\"text", "unexpected quote"),
+        ("\"closed\"suffix", "unexpected text"),
+        ("\"never closed", "unterminated quoted CSV field"),
+    ] {
+        let source = format!(
+            "entry,date,account,amount,memo\nJ1,2025-12-31,1000,10.00,{memo}\nJ1,2025-12-31,3000,-10.00,credit\n"
+        );
+        let error = parse_generic_csv(&source, &columns, &units, &accounts)
+            .expect_err("malformed quoting must not be repaired into a balanced entry");
+        assert!(matches!(error, FormatError::Parse { detail, .. }
+            if detail.contains("line 2") && detail.contains(diagnostic)));
+    }
+    let source = concat!(
+        "entry,date,account,amount,memo\r\n",
+        "J1,2025-12-31,1000,10.00,\"first\r\nsecond\"\r\n",
+        "J1,2026-01-01,3000,-10.00,credit\r\n",
+    );
+    let error = parse_generic_csv(source, &columns, &units, &accounts).unwrap_err();
+    assert!(matches!(error, FormatError::Parse { detail, .. }
+        if detail.contains("line 4") && detail.contains("conflicting effective date")));
+}
+
+#[test]
+fn legacy_csv_refuses_duplicate_empty_and_ragged_columns() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let columns = csv_columns("memo_column = \"memo\"\n");
+    for (source, diagnostic) in [
+        (
+            "entry,date,account,amount,memo, account\nJ1,2025-12-31,1000,10.00,cash,1000\nJ1,2025-12-31,3000,-10.00,equity,3000\n",
+            "duplicate CSV header",
+        ),
+        (
+            "entry,date,account,amount,memo,\nJ1,2025-12-31,1000,10.00,cash,\nJ1,2025-12-31,3000,-10.00,equity,\n",
+            "empty CSV header",
+        ),
+        (
+            "entry,date,account,amount,memo\nJ1,2025-12-31,1000,10.00\nJ1,2025-12-31,3000,-10.00,equity\n",
+            "line 2: CSV record has 4 columns; header declares 5",
+        ),
+        (
+            "entry,date,account,amount,memo\nJ1,2025-12-31,1000,10.00,cash,ignored\nJ1,2025-12-31,3000,-10.00,equity\n",
+            "line 2: CSV record has 6 columns; header declares 5",
+        ),
+    ] {
+        let error = parse_generic_csv(source, &columns, &units, &accounts).unwrap_err();
+        assert!(matches!(error, FormatError::Parse { detail, .. }
+            if detail.contains(diagnostic)));
+    }
+}
+
+#[test]
+fn legacy_csv_requires_every_explicit_mapping_without_erasing_metadata() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let source = "entry,date,account,amount\nJ1,2025-12-31,1000,10.00\nJ1,2025-12-31,3000,-10.00\n";
+    parse_generic_csv(source, &csv_columns(""), &units, &accounts).unwrap();
+    for mapping in [
+        "recorded_at_column",
+        "unit_column",
+        "description_column",
+        "memo_column",
+        "entered_by_column",
+        "approved_by_column",
+    ] {
+        let columns = csv_columns(&format!("{mapping} = \"absent\"\n"));
+        let error = parse_generic_csv(source, &columns, &units, &accounts).unwrap_err();
+        assert!(matches!(error, FormatError::Parse { detail, .. }
+            if detail.contains("line 1") && detail.contains("missing declared CSV header column \"absent\"")));
+    }
+    let minimum = source.replace("-10.00", "-1701411834604692317316873037158841057.28");
+    assert!(
+        parse_generic_csv(&minimum, &csv_columns(""), &units, &accounts).is_err(),
+        "the magnitude of i128::MIN cannot become a positive credit"
+    );
+}
+
+#[test]
+fn vendor_csv_keeps_optional_metadata_and_alternate_xero_amount_layouts() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let quickbooks = "Transaction ID,Date,Account,Debit,Credit\nJ1,2025-12-31,1000,10.00,\nJ1,2025-12-31,3000,,10.00\n";
+    let qb = parse_quickbooks_csv(quickbooks, &units, &accounts, "USD").unwrap();
+    assert_eq!(qb.chunks[0].provenance.source_entered_by, None);
+    let netsuite = quickbooks.replace("Transaction ID", "Internal ID");
+    let ns = parse_netsuite_csv(&netsuite, &units, &accounts, "USD").unwrap();
+    assert_eq!(ns.trial_balance, qb.trial_balance);
+    let xero = "JournalNumber,JournalDate,AccountCode,Gross\nJ1,2025-12-31,1000,10.00\nJ1,2025-12-31,3000,-10.00\n";
+    let xero = parse_xero_csv(xero, &units, &accounts, "USD").unwrap();
+    assert_eq!(xero.trial_balance, qb.trial_balance);
+    let xero_debits = quickbooks
+        .replace("Transaction ID", "JournalNumber")
+        .replace("Date", "JournalDate")
+        .replace("Account", "AccountCode");
+    assert_eq!(
+        parse_xero_csv(&xero_debits, &units, &accounts, "USD")
+            .unwrap()
+            .trial_balance,
+        qb.trial_balance
+    );
+    let partial_pair = "Transaction ID,Date,Account,Debit\nJ1,2025-12-31,1000,10.00\n";
+    let error = parse_quickbooks_csv(partial_pair, &units, &accounts, "USD").unwrap_err();
+    assert!(matches!(error, FormatError::Parse { detail, .. }
+        if detail.contains("CSV amount column pairs must both be present")));
+}
+
+#[test]
+fn quickbooks_iif_parses_and_refuses_unmapped_accounts_with_fix_hint() {
+    let units = UnitCatalog::embedded().expect("units");
+    let map = test_account_map();
+    let iif = "\
+!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tAMOUNT\tDOCNUM\tMEMO\tTIMESTAMP
+!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tAMOUNT\tDOCNUM\tMEMO
+!ENDTRNS
+TRNS\tQB-101\tGENERAL JOURNAL\t2025-12-15\t1000 · Checking\t2500.00\t101\tSeed deposit\t1765756800
+SPL\tQB-101-1\tGENERAL JOURNAL\t2025-12-15\t3000 · Opening Balance Equity\t-2000.00\t101\tCapital
+SPL\tQB-101-2\tGENERAL JOURNAL\t2025-12-15\t4000 · Sales Revenue\t-500.00\t101\tInitial sale
+ENDTRNS
+";
+    let batch = parse_quickbooks_iif(iif, &units, &map, "USD").expect("valid IIF");
+    assert_eq!(batch.row_count, 3);
+    assert_eq!(batch.chunks.len(), 1);
+    assert_eq!(batch.chunks[0].provenance.source_id, "QB-101");
+    assert_eq!(
+        batch.chunks[0].provenance.source_recorded_at_ns,
+        Some(1_765_756_800_000_000_000)
+    );
+    assert_eq!(batch.trial_balance.len(), 3);
+
+    // Planted negative: unmapped account produces exact `[account_map]` fix hint.
+    let bad_iif = iif.replace("4000 · Sales Revenue", "9999 · Mystery Suspense");
+    let err = parse_quickbooks_iif(&bad_iif, &units, &map, "USD")
+        .expect_err("unmapped account must fail");
+    assert!(
+        matches!(
+            &err,
+            FormatError::UnmappedAccount {
+                legacy_account,
+                fix_hint,
+                ..
+            } if legacy_account == "9999 · Mystery Suspense" && fix_hint.contains("[account_map]")
+        ),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn grouped_csv_rows_preserve_optional_provenance_and_refuse_conflicts() {
+    let units = UnitCatalog::embedded().expect("units");
+    let accounts = test_account_map();
+    let columns = LegacyColumnMap::parse_toml(
+        r#"[columns]
+source_system = "legacy-provenance-test"
+default_unit = "USD"
+entry_id_column = "entry"
+effective_date_column = "date"
+recorded_at_column = "recorded"
+account_column = "account"
+signed_amount_column = "amount"
+description_column = "memo"
+memo_column = "memo"
+entered_by_column = "entered"
+approved_by_column = "approved"
+"#,
+    )
+    .expect("columns");
+    let source = "\
+entry,date,recorded,account,amount,memo,entered,approved
+ENTRY-1,2025-12-31,,1000,125.00,Cash,,
+ENTRY-1,2025-12-31,2025-12-31T10:00:00Z,3000,-100.00,Capital,Alice,Carol
+ENTRY-1,2025-12-31,,4000,-25.00,Revenue,,
+";
+    let batch = parse_generic_csv(source, &columns, &units, &accounts).expect("sparse metadata");
+    assert_eq!(batch.chunks.len(), 1);
+    let chunk = &batch.chunks[0];
+    assert_eq!(
+        chunk.effective_date,
+        DateDay::from_ymd(2025, 12, 31).unwrap()
+    );
+    assert_eq!(
+        chunk.provenance.source_recorded_at_ns,
+        Some(1_767_175_200_000_000_000)
+    );
+    assert_eq!(chunk.provenance.source_entered_by.as_deref(), Some("Alice"));
+    assert_eq!(
+        chunk.provenance.source_approved_by.as_deref(),
+        Some("Carol")
+    );
+    assert_eq!(
+        chunk
+            .legs
+            .iter()
+            .map(|leg| leg.memo.as_deref())
+            .collect::<Vec<_>>(),
+        vec![Some("Cash"), Some("Capital"), Some("Revenue")]
+    );
+
+    // Repeated supplied values agree; blank values on either side inherit.
+    let repeated = source.replace("Revenue,,", "Revenue,Alice,Carol");
+    assert_eq!(
+        parse_generic_csv(&repeated, &columns, &units, &accounts)
+            .expect("consistent metadata")
+            .chunks[0]
+            .provenance,
+        chunk.provenance
+    );
+
+    for (changed, field) in [
+        (
+            source.replace("ENTRY-1,2025-12-31,,4000", "ENTRY-1,2026-01-01,,4000"),
+            "effective date",
+        ),
+        (
+            source.replace(
+                "ENTRY-1,2025-12-31,,4000",
+                "ENTRY-1,2025-12-31,2025-12-31T11:00:00Z,4000",
+            ),
+            "recorded timestamp",
+        ),
+        (
+            source.replace("Revenue,,", "Revenue,Bob,"),
+            "entered-by identity",
+        ),
+        (
+            source.replace("Revenue,,", "Revenue,,Dana"),
+            "approved-by identity",
+        ),
+    ] {
+        let error = parse_generic_csv(&changed, &columns, &units, &accounts)
+            .expect_err("one entry cannot silently discard inconsistent row metadata");
+        assert!(matches!(
+            error,
+            FormatError::Parse { detail, .. }
+                if detail.contains("line 4") && detail.contains(field)
+        ));
+    }
+}
+
+fn real_world_csv_columns(extra: &str) -> LegacyColumnMap {
+    LegacyColumnMap::parse_toml(&format!(
+        "[columns]\nentry_id_column = \"entry\"\neffective_date_column = \"date\"\naccount_column = \"account\"\nsigned_amount_column = \"amount\"\nmemo_column = \"memo\"\n{extra}"
+    ))
+    .expect("explicit CSV columns")
+}
+
+#[test]
+fn legacy_csv_preserves_multiline_records_bom_quotes_ids_and_exact_large_amounts() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let columns = real_world_csv_columns(
+        "recorded_at_column = \"recorded\"\nentered_by_column = \"entered\"\napproved_by_column = \"approved\"\n",
+    );
+    let source = concat!(
+        "\u{feff}# source comment, with an unmatched quote: \"\r\n",
+        "entry,date,account,amount,memo,recorded,entered,approved\r\n",
+        "\"000001,part \"\"A\"\"\",2025-12-31,1000,90071992547409.93,\"  café, \"\"proof\"\"\r\n",
+        "# this is retained evidence, not a comment\n",
+        "last line  \",2025-12-31T10:00:00Z,Alice,Carol\r\n",
+        "#OTHER,2025-12-31,1000,0.01,small debit,,,\r\n",
+        "#OTHER,2025-12-31,3000,-0.01,small credit,,,\r\n",
+        "\"000001,part \"\"A\"\"\",2025-12-31,3000,-90071992547409.93,\"credit, account\",,,",
+    );
+    let batch = parse_generic_csv(source, &columns, &units, &accounts).unwrap();
+    assert_eq!(batch.row_count, 4, "physical lines are not source rows");
+    assert_eq!(batch.chunks.len(), 2);
+    let first = &batch.chunks[0];
+    assert_eq!(first.provenance.source_id, "000001,part \"A\"");
+    assert_eq!(first.legs.len(), 2);
+    assert_eq!(first.legs[0].amount.mantissa, 9_007_199_254_740_993);
+    assert_eq!(first.legs[1].amount.mantissa, 9_007_199_254_740_993);
+    assert_eq!(first.legs[0].side, Side::Debit);
+    assert_eq!(first.legs[1].side, Side::Credit);
+    assert_eq!(
+        first.legs[0].memo.as_deref(),
+        Some("  café, \"proof\"\r\n# this is retained evidence, not a comment\nlast line  ")
+    );
+    assert_eq!(first.legs[1].memo.as_deref(), Some("credit, account"));
+    assert_eq!(first.provenance.source_entered_by.as_deref(), Some("Alice"));
+    assert_eq!(
+        first.provenance.source_approved_by.as_deref(),
+        Some("Carol")
+    );
+    assert_eq!(batch.chunks[1].provenance.source_id, "#OTHER");
+    assert_eq!(batch.trial_balance[0].mantissa, 9_007_199_254_740_994);
+
+    // The parser never normalizes the retained source commitment, even
+    // when an LF-only source happens to yield the same monetary legs.
+    let lf_only =
+        parse_generic_csv(&source.replace("\r\n", "\n"), &columns, &units, &accounts).unwrap();
+    assert_ne!(batch.source_bytes_digest, lf_only.source_bytes_digest);
+
+    let changed = source.replace("\"credit, account\",,,", "\"credit, account\",,Mallory,");
+    let error = parse_generic_csv(&changed, &columns, &units, &accounts).unwrap_err();
+    assert!(matches!(error, FormatError::Parse { detail, .. }
+        if detail.contains("line 8") && detail.contains("entered-by identity")));
+}
+
+#[test]
+fn legacy_csv_refuses_malformed_quotes_duplicate_headers_and_ragged_rows() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let columns = real_world_csv_columns("");
+    let header = "entry,date,account,amount,memo\n";
+    for (source, reason) in [
+        (
+            format!("{header}E\"1,2025-12-31,1000,1.00,memo\n"),
+            "unexpected quote",
+        ),
+        (
+            format!("{header}\"E1\"junk,2025-12-31,1000,1.00,memo\n"),
+            "unexpected text",
+        ),
+        (
+            format!("{header}E1,2025-12-31,1000,1.00,\"never closed\n"),
+            "unterminated quoted",
+        ),
+        (
+            "entry,date,account,amount, amount ,memo\n".to_owned(),
+            "duplicate CSV header",
+        ),
+        (
+            format!("{header}E1,2025-12-31,1000,1.00\n"),
+            "record has 4 columns; header declares 5",
+        ),
+        (
+            format!("{header}E1,2025-12-31,1000,1.00,memo,discarded\n"),
+            "record has 6 columns; header declares 5",
+        ),
+    ] {
+        let error = parse_generic_csv(&source, &columns, &units, &accounts)
+            .expect_err("malformed records must never silently become a different ledger");
+        assert!(
+            matches!(error, FormatError::Parse { detail, .. }
+            if detail.contains(reason)),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn legacy_csv_requires_declared_generic_metadata_but_keeps_vendor_optional_columns() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let source = "entry,date,account,amount,memo\nE1,2025-12-31,1000,1.00,cash\nE1,2025-12-31,3000,-1.00,capital\n";
+    for key in [
+        "recorded_at_column",
+        "unit_column",
+        "description_column",
+        "entered_by_column",
+        "approved_by_column",
+    ] {
+        let columns = real_world_csv_columns(&format!("{key} = \"misspelled\"\n"));
+        let error = parse_generic_csv(source, &columns, &units, &accounts).unwrap_err();
+        assert!(matches!(error, FormatError::Parse { detail, .. }
+            if detail.contains("missing declared CSV header column") && detail.contains("misspelled")));
+    }
+    let qb = "Transaction ID,Date,Account,Debit,Credit\n001,2025-12-31,1000,1.00,\n001,2025-12-31,3000,,1.00\n";
+    let batch = parse_quickbooks_csv(qb, &units, &accounts, "USD").unwrap();
+    assert_eq!(batch.chunks[0].provenance.source_id, "001");
+    assert_eq!(batch.chunks[0].provenance.source_entered_by, None);
+    assert_eq!(batch.chunks[0].legs[0].amount.mantissa, 100);
+
+    // A typo cannot change an explicit map by silently taking its last value.
+    for repeated in [
+        "entry_id_column = \"other\"\n",
+        "[account_map]\n\"legacy\" = \"1000\"\n\"legacy\" = \"3000\"\n",
+    ] {
+        assert!(LegacyColumnMap::parse_toml(&format!(
+            "[columns]\nentry_id_column = \"entry\"\neffective_date_column = \"date\"\naccount_column = \"account\"\nsigned_amount_column = \"amount\"\n{repeated}"
+        )).is_err());
+    }
+}
+
+#[test]
+fn legacy_csv_checks_every_supplied_amount_representation() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let columns = real_world_csv_columns(
+        "debit_column = \"debit\"\ncredit_column = \"credit\"\nside_column = \"side\"\namount_column = \"magnitude\"\n",
+    );
+    let source = concat!(
+        "entry,date,account,amount,memo,debit,credit,side,magnitude\n",
+        "E1,2025-12-31,1000,12.34,cash,12.34,,D,12.34\n",
+        "E1,2025-12-31,3000,-12.34,capital,,12.34,C,12.34\n",
+    );
+    let batch = parse_generic_csv(source, &columns, &units, &accounts).unwrap();
+    assert_eq!(batch.chunks[0].legs[0].amount.mantissa, 1_234);
+    for changed in [
+        source.replace(",1000,12.34,", ",1000,12.35,"),
+        source.replace(",3000,-12.34,", ",3000,12.34,"),
+        source.replace(",D,12.34", ",C,12.34"),
+        source.replace(",C,12.34", ",C,12.35"),
+    ] {
+        let error = parse_generic_csv(&changed, &columns, &units, &accounts).unwrap_err();
+        assert!(matches!(error, FormatError::Parse { detail, .. }
+            if detail.contains("conflicting CSV amount representations")));
+    }
+    for token in ["1.234", "1e2", "NaN", "Inf"] {
+        let changed = source.replace(",1000,12.34,", &format!(",1000,{token},"));
+        assert!(
+            parse_generic_csv(&changed, &columns, &units, &accounts).is_err(),
+            "even a secondary amount must be exact: {token}"
+        );
+    }
+
+    // Xero legitimately repeats a signed Gross beside debit/credit; that
+    // representation stays accepted when every supplied value agrees.
+    let xero = "JournalNumber,JournalDate,AccountCode,Debit,Credit,Gross\n0001,2025-12-31,090,12.34,,12.34\n0001,2025-12-31,200,,12.34,-12.34\n";
+    assert_eq!(
+        parse_xero_csv(xero, &units, &accounts, "USD")
+            .unwrap()
+            .row_count,
+        2
+    );
+    assert!(parse_xero_csv(&xero.replace(",-12.34", ",12.34"), &units, &accounts, "USD").is_err());
+}
+
+#[test]
+fn legacy_csv_multiline_records_preserve_text_and_source_identity() {
+    let units = UnitCatalog::embedded().expect("units");
+    let accounts = test_account_map();
+    let columns = LegacyColumnMap::parse_toml(
+        "[columns]\nentry_id_column = \"entry\"\neffective_date_column = \"date\"\naccount_column = \"account\"\nsigned_amount_column = \"amount\"\ndescription_column = \"memo\"\nmemo_column = \"memo\"\n",
+    ).unwrap();
+    let source = "\u{feff}# retained source\r\nentry,date,account,amount,memo\r\n\"# allocation\",2025-12-31,5000,125.50,\"  Café, \"\"North\"\"\r\n# invoice continuation  \"\r\n\"# allocation\",2025-12-31,1000,-125.50,\"settled\nby transfer\"\r\n";
+    let imported = parse_generic_csv(source, &columns, &units, &accounts).unwrap();
+    assert_eq!(
+        imported.row_count, 2,
+        "logical postings, not physical lines"
+    );
+    assert_eq!(imported.chunks.len(), 1);
+    let entry = &imported.chunks[0];
+    assert_eq!(entry.provenance.source_id, "# allocation");
+    assert_eq!(
+        entry.description,
+        "  Café, \"North\"\r\n# invoice continuation  "
+    );
+    assert_eq!(
+        entry.legs[0].memo.as_deref(),
+        Some(entry.description.as_str())
+    );
+    assert_eq!(entry.legs[1].memo.as_deref(), Some("settled\nby transfer"));
+    assert_eq!(entry.legs[0].amount.mantissa, 12_550);
+    assert_eq!(entry.legs[1].side, Side::Credit);
+    assert_eq!(entry.legs[1].amount.mantissa, 12_550);
+    // The retained bytes remain the source identity even when the text
+    // differs only in an embedded line-ending convention.
+    let lf = parse_generic_csv(&source.replace("\r\n", "\n"), &columns, &units, &accounts).unwrap();
+    assert_ne!(imported.source_bytes_digest, lf.source_bytes_digest);
+    assert_eq!(imported.trial_balance, lf.trial_balance);
+    let whitespace = parse_generic_csv(
+        &source.replace("settled\nby transfer", " \t "),
+        &columns,
+        &units,
+        &accounts,
+    )
+    .unwrap();
+    assert_eq!(whitespace.chunks[0].legs[1].memo.as_deref(), Some(" \t "));
+}
+
+#[test]
+fn legacy_csv_refuses_ambiguous_headers_ragged_records_and_malformed_quotes() {
+    let units = UnitCatalog::embedded().expect("units");
+    let accounts = test_account_map();
+    let columns = LegacyColumnMap::parse_toml(
+        "[columns]\nentry_id_column = \"entry\"\neffective_date_column = \"date\"\naccount_column = \"account\"\nsigned_amount_column = \"amount\"\nmemo_column = \"memo\"\n",
+    ).unwrap();
+    let source = "entry,date,account,amount,memo\nA,2025-12-31,1000,10.00,cash\nA,2025-12-31,3000,-10.00,capital\n";
+    parse_generic_csv(source, &columns, &units, &accounts).unwrap();
+    for (bad, expected) in [
+        (
+            source.replace("amount,memo", "amount,amount"),
+            "duplicate CSV header",
+        ),
+        (source.replace("amount,memo", "amount,"), "empty CSV header"),
+        (
+            source.replace("amount,memo", "missing,memo"),
+            "missing declared CSV header column",
+        ),
+        (
+            source.replace("10.00,cash", "10.00,cash,discarded"),
+            "line 2: CSV record has 6 columns; header declares 5",
+        ),
+        (
+            source.replace("10.00,cash", "10.00"),
+            "line 2: CSV record has 4 columns; header declares 5",
+        ),
+        (
+            source.replace("cash", "\"cash\"trailing"),
+            "unexpected text after",
+        ),
+        (source.replace("cash", "ca\"sh"), "unexpected quote"),
+        (
+            source.replace("capital", "\"capital"),
+            "unterminated quoted",
+        ),
+    ] {
+        let error = parse_generic_csv(&bad, &columns, &units, &accounts)
+            .expect_err("malformed source cannot silently lose columns or text");
+        assert!(
+            error.to_string().contains(expected),
+            "expected {expected}: {error}"
+        );
+    }
+    let multiline = source
+        .replace("cash", "\"cash\ncontinued\"")
+        .replace("-10.00,capital", "-10.00,capital,extra");
+    let error = parse_generic_csv(&multiline, &columns, &units, &accounts).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("line 4: CSV record has 6 columns; header declares 5")
+    );
+}
+
+#[test]
+fn legacy_csv_never_trims_distinct_journal_or_principal_identities() {
+    let units = UnitCatalog::embedded().unwrap();
+    let accounts = test_account_map();
+    let columns = LegacyColumnMap::parse_toml(
+        "[columns]\nentry_id_column = \"entry\"\neffective_date_column = \"date\"\naccount_column = \"account\"\nsigned_amount_column = \"amount\"\nentered_by_column = \"entered\"\napproved_by_column = \"approved\"\n",
+    ).unwrap();
+    let source = "entry,date,account,amount,entered,approved\nA,2025-12-31,1000,10.00, Alice , Carol \nA,2025-12-31,3000,-10.00,,\n\" A\",2025-12-31,1000,20.00,Bob,Dana\n\" A\",2025-12-31,3000,-20.00,,\n";
+    let batch = parse_generic_csv(source, &columns, &units, &accounts).unwrap();
+    assert_eq!(batch.chunks.len(), 2, "source IDs cannot silently merge");
+    assert_eq!(batch.chunks[0].provenance.source_id, "A");
+    assert_eq!(batch.chunks[1].provenance.source_id, " A");
+    assert_eq!(batch.chunks[0].legs.len(), 2);
+    assert_eq!(batch.chunks[1].legs.len(), 2);
+    assert_eq!(
+        batch.chunks[0].provenance.source_entered_by.as_deref(),
+        Some(" Alice ")
+    );
+    assert_eq!(
+        batch.chunks[0].provenance.source_approved_by.as_deref(),
+        Some(" Carol ")
+    );
+    let conflicting = source.replace("-10.00,,", "-10.00,Alice,");
+    let error = parse_generic_csv(&conflicting, &columns, &units, &accounts).unwrap_err();
+    assert!(error.to_string().contains("entered-by identity"), "{error}");
+    let blank = source.replace("\" A\"", "\"   \"");
+    let error = parse_generic_csv(&blank, &columns, &units, &accounts).unwrap_err();
+    assert!(error.to_string().contains("empty entry_id"), "{error}");
+}
+
+#[test]
+fn a_side_column_reads_unsigned_amounts_by_their_indicator() {
+    let units = UnitCatalog::embedded().expect("units");
+    let accounts = test_account_map();
+    let toml = |extra: &str| {
+        format!(
+            "[columns]\nsource_system = \"csv-gl\"\nentry_id_column = \"entry_id\"\neffective_date_column = \"effective_date\"\naccount_column = \"account_code\"\nside_column = \"side\"\namount_column = \"amount\"\nunit_column = \"currency\"\n{extra}"
+        )
+    };
+    let columns = LegacyColumnMap::parse_toml(&toml("")).expect("columns");
+    // The shape of FrankenAccounting's own csv-gl: `#` metadata, then a
+    // D/C indicator beside an unsigned amount.
+    let source = "# fa_csv_gl_v1|book=x\nentry_id,effective_date,account_code,side,amount,currency\nE1,2025-12-31,1000,D,125.00,USD\nE1,2025-12-31,3000,c,125.00,USD\n";
+    let batch = parse_generic_csv(source, &columns, &units, &accounts).expect("side and amount");
+    let legs: Vec<(&str, Side, i128)> = batch.chunks[0]
+        .legs
+        .iter()
+        .map(|l| (l.account_code.as_str(), l.side, l.amount.mantissa))
+        .collect();
+    assert_eq!(
+        legs,
+        [
+            ("1000", Side::Debit, 12_500),
+            ("3000", Side::Credit, 12_500)
+        ]
+    );
+    // Declared markers, compared ignoring case.
+    let dr_cr =
+        LegacyColumnMap::parse_toml(&toml("debit_marker = \"Dr\"\ncredit_marker = \"Cr\"\n"))
+            .expect("markers");
+    let read = parse_generic_csv(
+        &source.replace(",D,", ",Dr,").replace(",c,", ",CR,"),
+        &dr_cr,
+        &units,
+        &accounts,
+    )
+    .expect("declared markers");
+    assert_eq!(read.chunks[0].legs[1].side, Side::Credit);
+    // Planted negatives: an unknown indicator, and an amount that is not
+    // positive (the indicator, not the sign, says which way it moves).
+    for (rows, why) in [
+        (source.replace(",c,", ",X,"), "neither the debit marker"),
+        (
+            source
+                .replace("1000,D,125.00", "1000,D,-125.00")
+                .replace("3000,c,125.00", "3000,c,-125.00"),
+            "is positive",
+        ),
+        (source.replace(",D,125.00,", ",D,0.00,"), "is positive"),
+    ] {
+        let err = parse_generic_csv(&rows, &columns, &units, &accounts)
+            .expect_err(why)
+            .to_string();
+        assert!(err.contains(why), "{why}: {err}");
+    }
+    for (config, why) in [
+        (
+            toml("").replace("amount_column = \"amount\"\n", ""),
+            "declared together",
+        ),
+        (
+            toml("debit_marker = \"X\"\ncredit_marker = \"x\"\n"),
+            "are both",
+        ),
+    ] {
+        let err = LegacyColumnMap::parse_toml(&config)
+            .expect_err(why)
+            .to_string();
+        assert!(err.contains(why), "{why}: {err}");
+    }
+}
+
+#[test]
+fn iif_splits_bind_declared_dates_and_preserve_optional_timestamps() {
+    let units = UnitCatalog::embedded().expect("units");
+    let accounts = test_account_map();
+    let source = "\
+!TRNS\tTRNSID\tDATE\tACCNT\tAMOUNT\tMEMO\tTIMESTAMP
+!SPL\tSPLID\tDATE\tACCNT\tAMOUNT\tMEMO\tTIMESTAMP
+TRNS\tENTRY-1\t2025-12-31\t1000\t125.00\tCash\t
+SPL\tSPL-1\t2025-12-31\t3000\t-100.00\tCapital\t2025-12-31T10:00:00Z
+SPL\tSPL-2\t\t4000\t-25.00\tRevenue\t
+ENDTRNS
+";
+    let batch = parse_quickbooks_iif(source, &units, &accounts, "USD").expect("sparse metadata");
+    assert_eq!(batch.chunks.len(), 1);
+    assert_eq!(batch.chunks[0].legs.len(), 3);
+    assert_eq!(
+        batch.chunks[0].provenance.source_recorded_at_ns,
+        Some(1_767_175_200_000_000_000)
+    );
+
+    for (changed, field) in [
+        (
+            source.replace("SPL-2\t\t4000", "SPL-2\t2026-01-01\t4000"),
+            "effective date",
+        ),
+        (
+            source.replace("Revenue\t\n", "Revenue\t2025-12-31T11:00:00Z\n"),
+            "recorded timestamp",
+        ),
+    ] {
+        let error = parse_quickbooks_iif(&changed, &units, &accounts, "USD")
+            .expect_err("conflicting split metadata");
+        assert!(matches!(
+            error,
+            FormatError::Parse { detail, .. }
+                if detail.contains("line 5") && detail.contains(field)
+        ));
+    }
+
+    // A declared SPL header without metadata must not borrow TRNS offsets
+    // that happen to point at a different SPL account, amount or memo.
+    let distinct_headers = "\
+!TRNS\tTRNSID\tDATE\tACCNT\tAMOUNT\tMEMO\tTIMESTAMP
+!SPL\tSPLID\tACCNT\tAMOUNT\tMEMO
+TRNS\tENTRY-2\t2025-12-31\t1000\t125.00\tCash\t2025-12-31T10:00:00Z
+SPL\tSPL-3\t3000\t-125.00\tCapital
+ENDTRNS
+";
+    let compact = parse_quickbooks_iif(distinct_headers, &units, &accounts, "USD")
+        .expect("SPL columns have their own declared shape");
+    assert_eq!(compact.chunks[0].legs.len(), 2);
+    assert_eq!(
+        compact.chunks[0].provenance.source_recorded_at_ns,
+        batch.chunks[0].provenance.source_recorded_at_ns
+    );
+}
+
+#[test]
+fn beancount_ledger_maps_full_account_names_and_the_elided_remainder() {
+    let units = UnitCatalog::embedded().expect("units");
+    let mut map = AccountMap::new(["1000", "3000", "4000", "5000"]);
+    map.insert("Assets:Bank:Checking", "1000");
+    map.insert("Equity:Opening-Balances", "3000");
+    map.insert("Income:Sales", "4000");
+    map.insert("Expenses:Auto:Fuel", "5000");
+    let ledger = "\
+option \"operating_currency\" \"USD\"
+* Accounts
+2025-01-01 open Assets:Bank:Checking USD
+  name: \"Operating account\"
+2025-01-01 open Equity:Opening-Balances
+2025-01-01 commodity USD
+pushtag #migration
+2025-12-01 * \"Opening\" \"Capital; contributed\" #seed ^capital-1
+  source: \"minutes\"
+  Assets:Bank:Checking      1,000.00 USD ; deposit slip
+    slip: \"A-17\"
+  Equity:Opening-Balances
+poptag #migration
+2025-12-15 txn \"Fuel and a sale\"
+  ! Expenses:Auto:Fuel         40.25 USD
+  Assets:Bank:Checking        -40.25 USD
+  Income:Sales                 0.00 USD
+2025-12-20 balance Assets:Bank:Checking 959.75 USD
+2025-12-28 price USD 1.00 USD
+";
+    let batch = parse_beancount_ledger(ledger, &units, &map).expect("valid ledger");
+    assert_eq!(batch.source_system, "beancount");
+    assert_eq!(batch.row_count, 5);
+    assert_eq!(batch.chunks.len(), 2);
+    let opening = &batch.chunks[0];
+    assert_eq!(opening.provenance.source_id, "L8");
+    assert_eq!(opening.description, "Opening: Capital; contributed");
+    let legs: Vec<(&str, Side, i128)> = opening
+        .legs
+        .iter()
+        .map(|l| (l.account_code.as_str(), l.side, l.amount.mantissa))
+        .collect();
+    assert_eq!(
+        legs,
+        [
+            ("1000", Side::Debit, 100_000),
+            ("3000", Side::Credit, 100_000)
+        ]
+    );
+    // The zero posting moved nothing and is dropped; the flag is not an
+    // account.
+    let fuel = &batch.chunks[1];
+    assert_eq!(fuel.provenance.source_id, "L14");
+    assert_eq!(fuel.description, "Fuel and a sale");
+    assert_eq!(fuel.legs.len(), 2);
+    assert_eq!(fuel.legs[0].account_code, "5000");
+    let cash = batch
+        .trial_balance
+        .iter()
+        .find(|l| l.account_code == "1000")
+        .expect("cash line");
+    assert_eq!(cash.mantissa, 95_975);
+    // A line led by whitespace other than a space or a tab is read
+    // from its first word.
+    let led = format!("\u{a0}2025-01-02 open Income:Sales\n{ledger}");
+    let read = parse_beancount_ledger(&led, &units, &map).expect("led line");
+    assert_eq!(read.chunks.len(), 2);
+
+    // Planted negatives: each names its line and what to do instead.
+    for (planted, expected) in [
+        (
+            ledger.replace("1,000.00 USD", "10 AAPL {100.00 USD}"),
+            "at cost or price",
+        ),
+        (
+            ledger.replace("-40.25 USD", "-40.25 USD @ 1.00 USD"),
+            "at cost or price",
+        ),
+        (
+            ledger.replace(
+                "2025-12-28 price",
+                "2025-12-28 pad Assets:Bank:Checking Equity:Opening-Balances\n2025-12-29 price",
+            ),
+            "pad asks Beancount",
+        ),
+        (
+            format!("include \"other.beancount\"\n{ledger}"),
+            "include names another file",
+        ),
+        (
+            format!("plugin \"beancount.plugins.auto\"\n{ledger}"),
+            "a plugin may rewrite",
+        ),
+        (
+            ledger.replace(
+                "  Assets:Bank:Checking        -40.25 USD\n  Income:Sales                 0.00 USD",
+                "  Assets:Bank:Checking\n  Income:Sales",
+            ),
+            "a second posting without an amount",
+        ),
+        (
+            ledger.replace("40.25 USD\n  Assets", "(40 + 0.25) USD\n  Assets"),
+            "not `account amount unit`",
+        ),
+        (
+            ledger.replace("-40.25 USD", "-40*1 USD"),
+            "arithmetic amount",
+        ),
+        (
+            ledger.replace("-40.25 USD", "40-1 USD"),
+            "arithmetic amount",
+        ),
+        (
+            ledger.replace("1,000.00 USD", "10,50 USD"),
+            "invalid digit groups or decimal mark",
+        ),
+        (
+            ledger.replace("1,000.00 USD", "1,5 USD"),
+            "invalid digit groups or decimal mark",
+        ),
+        (
+            ledger.replace("1,000.00 USD", "1.00,50 USD"),
+            "invalid digit groups or decimal mark",
+        ),
+        (
+            ledger.replace("2025-12-20 balance", "2025-12-20 frobnicate"),
+            "unsupported directive",
+        ),
+        (
+            ledger.replace("\"Fuel and a sale\"", "\"Fuel and a sale"),
+            "unterminated string",
+        ),
+        (ledger.replace("-40.25 USD", "-40.20 USD"), "unbalanced"),
+    ] {
+        let err = parse_beancount_ledger(&planted, &units, &map)
+            .expect_err(expected)
+            .to_string();
+        assert!(
+            err.to_lowercase().contains(&expected.to_lowercase()),
+            "{expected}: {err}"
+        );
+    }
+    let unmapped = ledger.replace("Expenses:Auto:Fuel", "Expenses:Auto:Tolls");
+    assert!(matches!(
+        parse_beancount_ledger(&unmapped, &units, &map),
+        Err(FormatError::UnmappedAccount { legacy_account, .. }) if legacy_account == "Expenses:Auto:Tolls"
+    ));
+    let unknown = ledger.replace("40.25 USD\n  Assets", "40.25 ZZZ\n  Assets");
+    assert!(matches!(
+        parse_beancount_ledger(&unknown, &units, &map),
+        Err(FormatError::UnknownUnit { unit, .. }) if unit == "ZZZ"
+    ));
+}
+
+#[test]
+fn hledger_journal_maps_account_names_amount_styles_and_the_elided_remainder() {
+    let units = UnitCatalog::embedded().expect("units");
+    let mut map = AccountMap::new(["1000", "3000", "4000", "5000"]);
+    map.insert("assets:bank:checking", "1000");
+    map.insert("equity:opening balances", "3000");
+    map.insert("income:sales", "4000");
+    map.insert("expenses:auto:fuel", "5000");
+    let journal = "\
+; A journal as hledger print writes it.
+account assets:bank:checking
+commodity USD 1,000.00
+P 2025-12-01 EUR 1.10 USD
+
+2025-12-01 * (A-17) Opening | capital contributed  ; deposit slip
+    assets:bank:checking      USD 1,000.00  ; slip: A-17
+    equity:opening balances
+
+2025/12/15=2025/12/16 ! Fuel and a sale
+    ! expenses:auto:fuel          40.25 USD
+    assets:bank:checking        -40.25 USD = USD 959.75
+    income:sales                 0.00 USD
+
+comment
+2025-12-20 not a transaction
+end comment
+
+~ monthly from 2026-01
+    expenses:auto:fuel   USD 50.00
+    assets:bank:checking
+";
+    let batch = parse_hledger_journal(journal, &units, &map).expect("valid journal");
+    assert_eq!(batch.source_system, "hledger");
+    assert_eq!(batch.row_count, 5, "the forecast's postings are not rows");
+    assert_eq!(batch.chunks.len(), 2);
+    let opening = &batch.chunks[0];
+    assert_eq!(opening.provenance.source_id, "L6");
+    assert_eq!(opening.description, "Opening | capital contributed");
+    let legs: Vec<(&str, Side, i128)> = opening
+        .legs
+        .iter()
+        .map(|l| (l.account_code.as_str(), l.side, l.amount.mantissa))
+        .collect();
+    assert_eq!(
+        legs,
+        [
+            ("1000", Side::Debit, 100_000),
+            ("3000", Side::Credit, 100_000)
+        ]
+    );
+    // The secondary date is dropped, the zero posting moves nothing,
+    // the status marks are not accounts and the assertion is stripped.
+    let fuel = &batch.chunks[1];
+    assert_eq!(fuel.provenance.source_id, "L10");
+    assert_eq!(fuel.effective_date, DateDay::parse("2025-12-15").unwrap());
+    assert_eq!(fuel.description, "Fuel and a sale");
+    let legs: Vec<(&str, Side, i128)> = fuel
+        .legs
+        .iter()
+        .map(|l| (l.account_code.as_str(), l.side, l.amount.mantissa))
+        .collect();
+    assert_eq!(
+        legs,
+        [("5000", Side::Debit, 4_025), ("1000", Side::Credit, 4_025)]
+    );
+    let cash = batch
+        .trial_balance
+        .iter()
+        .find(|l| l.account_code == "1000")
+        .expect("cash line");
+    assert_eq!(cash.mantissa, 95_975);
+    // hledger's single-digit month and day.
+    let short =
+        "2025/12/5 Opening\n    assets:bank:checking  USD 10.00\n    equity:opening balances\n";
+    let read = parse_hledger_journal(short, &units, &map).expect("a short date");
+    assert_eq!(
+        read.chunks[0].effective_date,
+        DateDay::parse("2025-12-05").unwrap()
+    );
+    // A comma decimal mark, after its directive.
+    let european = "decimal-mark ,\n2025-12-01 Opening\n    assets:bank:checking  EUR 1.000,50\n    equity:opening balances\n";
+    let read = parse_hledger_journal(european, &units, &map).expect("comma decimals");
+    assert_eq!(read.chunks[0].legs[0].amount.mantissa, 100_050);
+    assert_eq!(read.chunks[0].legs[0].unit_code, "EUR");
+
+    // Planted negatives: each names its line and what to do instead.
+    for (planted, expected) in [
+        (
+            journal.replace("-40.25 USD = USD 959.75", "-40.25 USD @ 1.00 USD"),
+            "cost or price",
+        ),
+        (
+            journal.replace("    income:sales ", "    (income:sales) "),
+            "virtual posting",
+        ),
+        (format!("include other.journal\n{journal}"), "include names another file"),
+        (format!("alias checking = assets:bank:checking\n{journal}"), "rewrites account names"),
+        (format!("apply account business\n{journal}"), "rewrites account names"),
+        (format!("= expenses:auto\n    (budget)  1\n{journal}"), "auto posting rule"),
+        (format!("Y 2025\n{journal}"), "year directive"),
+        (journal.replace("2025/12/15=2025/12/16", "12/15"), "neither a dated transaction"),
+        (format!("decimal-mark ;\n{journal}"), "neither . nor ,"),
+        (format!("decimal-mark x\n{journal}"), "neither . nor ,"),
+        (
+            journal.replace(
+                "    assets:bank:checking        -40.25 USD = USD 959.75\n    income:sales                 0.00 USD",
+                "    assets:bank:checking\n    income:sales",
+            ),
+            "a second posting without an amount",
+        ),
+        (journal.replace("40.25 USD\n", "40.25\n"), "names no commodity"),
+        (journal.replace("-40.25 USD", "-40.20 USD"), "unbalanced"),
+        // A mark that does not read as the journal's decimal mark is
+        // refused, never guessed: `1,5` is 1.5 to a comma journal and 15
+        // to a period one, and `1.000,5` at BTC's scale would read as
+        // 1.0005 instead of 1000.5.
+        (
+            journal.replace("USD 1,000.00  ;", "USD 1,5  ;"),
+            "digit groups and decimal mark",
+        ),
+        (
+            format!(
+                "{journal}\n2025-12-31 Coins\n    assets:bank:checking  BTC 1.000,5\n    equity:opening balances\n"
+            ),
+            "digit groups and decimal mark",
+        ),
+        (
+            "decimal-mark ,\n2025-12-31 Coins\n    assets:bank:checking  1,234.5 BTC\n    equity:opening balances\n"
+                .to_string(),
+            "digit groups and decimal mark",
+        ),
+        // A posting date of its own, on the posting or below it.
+        (
+            journal.replace("; slip: A-17", "; slip: A-17, date:2025-12-20"),
+            "`date:` tag",
+        ),
+        (
+            journal.replace(
+                "    equity:opening balances\n",
+                "    equity:opening balances\n    ; date:2025-12-02\n",
+            ),
+            "`date:` tag",
+        ),
+    ] {
+        let err = parse_hledger_journal(&planted, &units, &map)
+            .expect_err(expected)
+            .to_string();
+        assert!(err.to_lowercase().contains(&expected.to_lowercase()), "{expected}: {err}");
+    }
+    let dollar = journal.replace("USD 1,000.00  ;", "$1,000.00  ;");
+    assert!(matches!(
+        parse_hledger_journal(&dollar, &units, &map),
+        Err(FormatError::UnknownUnit { unit, .. }) if unit == "$"
+    ));
+    let unmapped = journal.replace(
+        "expenses:auto:fuel          40.25",
+        "expenses:auto:tolls          40.25",
+    );
+    assert!(matches!(
+        parse_hledger_journal(&unmapped, &units, &map),
+        Err(FormatError::UnmappedAccount { legacy_account, .. }) if legacy_account == "expenses:auto:tolls"
+    ));
+}
+
+#[test]
+fn all_five_legacy_formats_import_finalize_and_tie_out_in_migration_run() {
+    let units = UnitCatalog::embedded().expect("units");
+    let map = test_account_map();
+
+    let qb_iif = "\
+!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tAMOUNT\tDOCNUM\tMEMO\tTIMESTAMP
+!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tAMOUNT\tDOCNUM\tMEMO
+!ENDTRNS
+TRNS\tIIF-1\tGENERAL JOURNAL\t2025-12-20\t1000 · Checking\t1500.00\t1\tOpening cash\t2025-12-20T10:00:00Z
+SPL\tIIF-1-S\tGENERAL JOURNAL\t2025-12-20\t3000 · Opening Balance Equity\t-1500.00\t1\tOpening equity
+ENDTRNS
+";
+    let qb_csv = "\
+Transaction ID,Date,Transaction Type,Num,Account,Debit,Credit,Currency,Memo/Description,Created At,Created By
+QBC-201,2025-12-21,Journal Entry,201,1000 · Checking,3200.50,,USD,Client retainer,2025-12-21T14:30:00Z,alice@legacy
+QBC-201,2025-12-21,Journal Entry,201,4000 · Sales Revenue,,3200.50,USD,Client retainer,2025-12-21T14:30:00Z,alice@legacy
+";
+    let xero_csv = "\
+JournalNumber,JournalDate,CreatedDateUTC,AccountCode,AccountName,Description,Debit,Credit,Gross,Reference,Currency,CreatedBy
+XERO-301,2025-12-22,2025-12-22T09:15:00Z,090,Business Bank,Cloud invoice,850.00,,850.00,INV-99,USD,bob@xero
+XERO-301,2025-12-22,2025-12-22T09:15:00Z,200,Sales,Cloud invoice,,850.00,-850.00,INV-99,USD,bob@xero
+";
+    let netsuite_csv = "\
+Internal ID,Date,System Date,Type,Document Number,Account,Debit,Credit,Currency,Memo,Created By,Approved By
+NS-401,2025-12-23,2025-12-23T18:00:00Z,Journal,JE-401,5000 · Hosting Expense,425.00,,USD,Server rack,carol@ns,dave@ns
+NS-401,2025-12-23,2025-12-23T18:00:00Z,Journal,JE-401,2000 · Accounts Payable,,425.00,USD,Server rack,carol@ns,dave@ns
+";
+    let generic_col_map_toml = "\
+[columns]
+source_system = \"sap-r3-csv\"
+default_unit = \"USD\"
+entry_id_column = \"BELNR\"
+effective_date_column = \"BUDAT\"
+recorded_at_column = \"CPUDT\"
+account_column = \"HKONT\"
+signed_amount_column = \"DMBTR\"
+description_column = \"SGTXT\"
+entered_by_column = \"USNAM\"
+
+[parsing]
+date_order = \"DMY\"
+
+[account_map]
+\"0000110000\" = \"1200\"
+\"0000800000\" = \"4000\"
+";
+    let generic_csv = "\
+BELNR,BUDAT,CPUDT,HKONT,DMBTR,SGTXT,USNAM
+SAP-501,12/11/2025,2025-11-12T20:00:00Z,0000110000,1900.25,Year-end AR billing,FI_USER
+SAP-501,12/11/2025,2025-11-12T20:00:00Z,0000800000,-1900.25,Year-end AR billing,FI_USER
+";
+    let generic_col_map =
+        LegacyColumnMap::parse_toml(generic_col_map_toml).expect("valid column map");
+    let generic_batch =
+        parse_generic_csv(generic_csv, &generic_col_map, &units, &map).expect("generic_csv");
+    assert_eq!(
+        generic_batch.chunks[0].effective_date,
+        DateDay::parse("2025-11-12").unwrap(),
+        "the declared source date reaches native migration without swapping day and month"
+    );
+
+    let batches = vec![
+        parse_quickbooks_iif(qb_iif, &units, &map, "USD").expect("qb_iif"),
+        parse_quickbooks_csv(qb_csv, &units, &map, "USD").expect("qb_csv"),
+        parse_xero_csv(xero_csv, &units, &map, "USD").expect("xero_csv"),
+        parse_netsuite_csv(netsuite_csv, &units, &map, "USD").expect("netsuite_csv"),
+        generic_batch,
+    ];
+
+    let runtime = RuntimeBuilder::new().build().expect("runtime");
+    let root = runtime.request_cx_with_budget(Budget::INFINITE);
+    let ctx = PurposeContexts::narrow_runtime_root(&root);
+    let vfs = MemVfs::new().expect("memory filesystem");
+    let dir = vfs.database_dir();
+    let keys = DatabaseKeys::new(
+        [0x6a; 32],
+        DatabaseSecurityNamespaceId([0x6b; 32]),
+        [0x6c; 32],
+    );
+    let mut db = runtime
+        .block_on(async { Database::create_with_vfs(&ctx.commit(), vfs.clone(), dir, keys).await })
+        .expect("open");
+
+    let unit_reg = UnitRegistry::with_defaults();
+    let usd = unit_reg.lookup("USD").unwrap();
+    let calendar = FiscalCalendar::monthly("cal", 1, 1).unwrap();
+    let opening_date = DateDay::from_ymd(2026, 1, 1).expect("2026-01-01");
+    let book_id = Id128([0x44; 16]);
+    let spec = BookSpec {
+        book_id,
+        name: "Legacy Cutover Co".into(),
+        base_unit: usd,
+        calendar: calendar.clone(),
+        time_zone_policy: None,
+        entities: Vec::new(),
+        opening_date: None,
+    };
+    let symbols = SymbolTable::compiled();
+    runtime
+        .block_on(async { create_book(&mut db, &ctx, &spec, &unit_reg, &symbols).await })
+        .expect("create_book");
+    let book = BookContext {
+        book_id,
+        calendar: calendar.clone(),
+        units: unit_reg,
+        seal_key: SealKey([0x55; 32]),
+        symbols,
+    };
+
+    let chart: Vec<AccountSpec> = [
+        ("1000", 1u8, 0u8),
+        ("1200", 1, 0),
+        ("2000", 2, 1),
+        ("3000", 3, 1),
+        ("4000", 4, 1),
+        ("5000", 5, 0),
+    ]
+    .into_iter()
+    .map(|(code, account_type, normal_balance)| AccountSpec {
+        code: code.into(),
+        name: code.into(),
+        account_type,
+        normal_balance,
+        is_leaf: true,
+        unit_policy: UnitPolicy::Single(usd),
+        parent_code: None,
+        limit: None,
+    })
+    .collect();
+    let chart_desc = Erasable::seal(&"chart".to_string(), None, &book.seal_key, [5; 32], [6; 24]);
+    runtime
+        .block_on(async {
+            install_chart(
+                &mut db,
+                &ctx,
+                &book,
+                &chart,
+                PRINCIPAL,
+                opening_date,
+                b"chart",
+                chart_desc,
+                &Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap(),
+            )
+            .await
+        })
+        .expect("chart")
+        .expect("admitted");
+    runtime
+        .block_on(async {
+            create_periods(
+                &mut db,
+                &ctx,
+                &book,
+                2026,
+                fgdb_types::VId(1),
+                fa_model::Erasable::seal(
+                    &"periods".to_string(),
+                    None,
+                    &book.seal_key,
+                    [1; 32],
+                    [2; 24],
+                ),
+                &fa_journal::Capability::embedded(fgdb_types::VId(1), &["schema_change"]).unwrap(),
+            )
+            .await
+        })
+        .expect("periods")
+        .expect("admitted");
+
+    // Lock FY2026-OPEN so Migration entries are admissible there.
+    for (i, t) in [
+        PeriodTransition::Open,
+        PeriodTransition::SoftClose,
+        PeriodTransition::Close,
+        PeriodTransition::Lock,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = format!("lock-open-{i}");
+        let desc = Erasable::seal(
+            &"period".to_string(),
+            None,
+            &book.seal_key,
+            [1; 32],
+            [2; 24],
+        );
+        let approvals = if matches!(t, PeriodTransition::Lock) {
+            let digest = fa_journal::transition_proposal(
+                &book,
+                &fa_journal::policy::calendar_period(&book, "FY2026-OPEN")
+                    .expect("calendar period"),
+                fa_time::PeriodState::Closed,
+                fa_time::PeriodState::Locked,
+                PRINCIPAL,
+                1,
+                key.as_bytes(),
+                desc.clone(),
+            )
+            .proposal_digest()
+            .expect("digest");
+            let app = runtime
+                .block_on(async {
+                    record_approval(
+                        &mut db,
+                        &ctx,
+                        &book,
+                        ApprovalRequest {
+                            capability: Capability::embedded(APPROVER_A, &["approve"])
+                                .expect("approve"),
+                            approved_proposal_digest: digest,
+                            role: 0,
+                        },
+                    )
+                    .await
+                })
+                .expect("kernel")
+                .expect("approved");
+            vec![app.approval()]
+        } else {
+            Vec::new()
+        };
+        runtime
+            .block_on(async {
+                transition_period(
+                    &mut db,
+                    &ctx,
+                    &book,
+                    "FY2026-OPEN",
+                    t,
+                    PRINCIPAL,
+                    1,
+                    key.as_bytes(),
+                    desc,
+                    &Capability::embedded(PRINCIPAL, &["close"]).expect("close"),
+                    &approvals,
+                )
+                .await
+            })
+            .expect("kernel")
+            .expect("transitioned");
+    }
+
+    // Deterministic fixture entropy, unique across every field and batch
+    // in this test book. Production supplies Book::seal_text instead.
+    let mut sealing_counter = 0_u64;
+    for batch in &batches {
+        let doc_bytes = format!(
+            "legacy-tb:{}:{}:{}",
+            batch.format.registry_name(),
+            batch.row_count,
+            crate::hex_encode(&batch.attestation_digest)
+        )
+        .into_bytes();
+        let tb_doc = Document {
+            book_id,
+            kind: 18,
+            mime: "text/csv".into(),
+            grade: 3,
+            retrieved_by: PRINCIPAL,
+            bytes: doc_bytes,
+        };
+        runtime
+            .block_on(async { add_document(&mut db, &ctx, &book, &tb_doc).await })
+            .expect("kernel")
+            .expect("admitted");
+        let tb_evidence = tb_doc.evidence_ref(1);
+
+        let run_key = format!("run-{}", batch.format.registry_name());
+        let run_body = batch.to_run_body(
+            book.book_id,
+            &run_key,
+            opening_date,
+            tb_evidence.document_oid,
+        );
+        let open_desc = Erasable::seal(
+            &"open legacy migration".to_string(),
+            None,
+            &book.seal_key,
+            [0x11; 32],
+            [0x22; 24],
+        );
+        let open_prop = open_proposal(
+            &book,
+            PRINCIPAL,
+            &run_body,
+            vec![tb_evidence],
+            format!("open-{run_key}").as_bytes(),
+            open_desc,
+        )
+        .expect("open proposal");
+        let opened = runtime
+            .block_on(async {
+                open_run(
+                    &mut db,
+                    &ctx,
+                    &book,
+                    &run_body,
+                    RunControlRequest {
+                        proposal: open_prop,
+                        capability: Capability::embedded(PRINCIPAL, &["post", "migrate"])
+                            .expect("cap"),
+                        approvals: Vec::new(),
+                    },
+                )
+                .await
+            })
+            .expect("open_run")
+            .expect("run opened");
+
+        let refused = batch.to_chunk_proposals(
+            &book,
+            opened.run,
+            opening_date,
+            Some("FY2026-OPEN"),
+            PRINCIPAL,
+            Oid(batch.source_bytes_digest),
+            vec![tb_evidence],
+        );
+        assert!(
+            refused
+                .expect_err("the entropy-free bridge must fail closed")
+                .to_string()
+                .contains("to_chunk_proposals_with_sealer")
+        );
+        let chunk_proposals = batch
+            .to_chunk_proposals_with_sealer(
+                &book,
+                opened.run,
+                opening_date,
+                Some("FY2026-OPEN"),
+                PRINCIPAL,
+                Oid(batch.source_bytes_digest),
+                vec![tb_evidence],
+                |text| {
+                    sealing_counter = sealing_counter.checked_add(1).expect("fixture fields");
+                    let mut salt = [0x91; 32];
+                    salt[..8].copy_from_slice(&sealing_counter.to_le_bytes());
+                    let mut nonce = [0x92; 24];
+                    nonce[..8].copy_from_slice(&sealing_counter.to_le_bytes());
+                    Ok::<_, FormatError>(Erasable::seal(
+                        &text.to_string(),
+                        None,
+                        &book.seal_key,
+                        salt,
+                        nonce,
+                    ))
+                },
+            )
+            .expect("chunk proposals");
+
+        for (index, (proposal, legacy)) in chunk_proposals.iter().zip(&batch.chunks).enumerate() {
+            assert_eq!(
+                proposal.idempotency_key,
+                format!("legacy-opening:v1:{index}").as_bytes()
+            );
+            assert_eq!(proposal.document_date, Some(legacy.effective_date));
+            for (posted_leg, source_leg) in proposal.legs.iter().zip(&legacy.legs) {
+                assert_eq!(
+                    posted_leg.memo.as_ref().map(|memo| memo
+                        .open(&book.seal_key, fa_model::limits::MAX_MEMO_BYTES)
+                        .unwrap()),
+                    source_leg.memo,
+                    "migration preserves the source leg's memo"
+                );
+            }
+        }
+
+        for prop in chunk_proposals {
+            let chunk_digest = prop.proposal_digest().expect("chunk digest");
+            let mut chunk_approvals = Vec::new();
+            for who in [APPROVER_A, APPROVER_B] {
+                let app = runtime
+                    .block_on(async {
+                        record_approval(
+                            &mut db,
+                            &ctx,
+                            &book,
+                            ApprovalRequest {
+                                capability: Capability::embedded(who, &["approve"])
+                                    .expect("approve"),
+                                approved_proposal_digest: chunk_digest,
+                                role: 0,
+                            },
+                        )
+                        .await
+                    })
+                    .expect("approval")
+                    .expect("recorded");
+                chunk_approvals.push(app.approval());
+            }
+            let posted = runtime
+                .block_on(async {
+                    post(
+                        &mut db,
+                        &ctx,
+                        &book,
+                        PostRequest {
+                            proposal: prop,
+                            approvals: chunk_approvals,
+                            capability: Capability::embedded(PRINCIPAL, &["post", "migrate"])
+                                .expect("cap"),
+                            plan_certificate: None,
+                        },
+                    )
+                    .await
+                })
+                .expect("post chunk")
+                .expect("chunk committed");
+            assert!(matches!(posted, fa_journal::Posted::Committed { .. }));
+        }
+
+        let fin_desc = Erasable::seal(
+            &"finalize legacy migration".to_string(),
+            None,
+            &book.seal_key,
+            [0x33; 32],
+            [0x44; 24],
+        );
+        let finalize_prop = plan_run_transition(
+            &db,
+            &book,
+            opened.run,
+            fa_journal::migration::kind::FINALIZE,
+            PRINCIPAL,
+            format!("fin-{run_key}").as_bytes(),
+            fin_desc,
+        )
+        .expect("plan finalize")
+        .expect("tie-out succeeded");
+
+        let fin_digest = finalize_prop.proposal_digest().expect("digest");
+        let mut approvals = Vec::new();
+        for who in [APPROVER_A, APPROVER_B] {
+            let app = runtime
+                .block_on(async {
+                    record_approval(
+                        &mut db,
+                        &ctx,
+                        &book,
+                        ApprovalRequest {
+                            capability: Capability::embedded(who, &["approve"]).expect("approve"),
+                            approved_proposal_digest: fin_digest,
+                            role: 0,
+                        },
+                    )
+                    .await
+                })
+                .expect("approval")
+                .expect("recorded");
+            approvals.push(app.approval());
+        }
+
+        let finalized = runtime
+            .block_on(async {
+                transition_run(
+                    &mut db,
+                    &ctx,
+                    &book,
+                    RunControlRequest {
+                        proposal: finalize_prop,
+                        capability: Capability::embedded(PRINCIPAL, &["post", "migrate"])
+                            .expect("cap"),
+                        approvals,
+                    },
+                )
+                .await
+            })
+            .expect("transition_run")
+            .expect("finalized");
+        assert_eq!(finalized.to, fa_journal::RunState::Finalized);
+        println!(
+            "legacy format={} rows={} chunks={} tie_out_attestation={}",
+            batch.format.registry_name(),
+            batch.row_count,
+            batch.chunks.len(),
+            crate::hex_encode(&batch.attestation_digest)
+        );
+    }
+
+    // Verify post-finalization fold of FY2026-OPEN equals the sum of all 5 finalized legacy batches!
+    let frontier = db.frontier().expect("frontier");
+    let fold = fold_period_at(&db, &book, "FY2026-OPEN", Some(frontier)).expect("fold FY2026-OPEN");
+    let mut expected_by_acct: BTreeMap<String, i128> = BTreeMap::new();
+    for b in &batches {
+        for l in &b.trial_balance {
+            *expected_by_acct.entry(l.account_code.clone()).or_insert(0) += l.mantissa;
+        }
+    }
+    for (acct, exp) in expected_by_acct {
+        let vid = account_vid(book.book_id, &acct);
+        let obs = fold
+            .cells
+            .iter()
+            .find(|c| c.key.account == vid && c.key.unit_id == usd.0)
+            .and_then(fa_registers::Cell::net)
+            .unwrap_or(0);
+        assert_eq!(obs, exp, "account {acct} post-migration fold mismatch");
+    }
+}
+
+#[test]
+fn sage_documented_layout_reads_exact_amounts() {
+    let units = UnitCatalog::embedded().expect("units");
+    let (usd, _) = units.lookup_code("USD").expect("USD");
+    let mut map = AccountMap::new(["1000", "1300", "2000", "3000"]);
+    map.allow_passthrough_leaf_codes = false;
+    map.insert("1010", "1000");
+    map.insert("1400", "1300");
+    map.insert("2010", "2000");
+    map.insert("3100", "3000");
+
+    // 1. Documented Sage Intacct General Ledger Detail CSV layout
+    // (supports both ISO YYYY-MM-DD and US MM/DD/YYYY with 4-digit years).
+    let intacct_gl = concat!(
+        "Journal Entry,Entry Date,Posted Date,Account Number,Debit Amount,Credit Amount,Currency,Memo,Document ID,Created By,Approved By\n",
+        "GJ-2025-001,2025-12-20,2025-12-20T14:30:00Z,1010,1250.75,,USD,Opening cash deposit,DOC-001,sage-prep,sage-ctrl\n",
+        "GJ-2025-001,2025-12-20,2025-12-20T14:30:00Z,3100,,1250.75,USD,Opening cash deposit,DOC-001,sage-prep,sage-ctrl\n",
+        "GJ-2025-002,12/28/2025,2025-12-28T16:00:00Z,1400,480.25,,USD,Synthetic container lot,DOC-002,sage-prep,sage-ctrl\n",
+        "GJ-2025-002,12/28/2025,2025-12-28T16:00:00Z,2010,,480.25,USD,Synthetic container lot,DOC-002,sage-prep,sage-ctrl\n",
+    );
+    let batch_intacct = parse_sage_csv(intacct_gl, &units, &map, "USD").expect("intacct");
+    assert_eq!(batch_intacct.format, LegacyFormat::SageIntacctCsv);
+    assert_eq!(batch_intacct.source_system, "sage-intacct-csv");
+    assert_eq!(batch_intacct.row_count, 4);
+    assert_eq!(batch_intacct.chunks.len(), 2);
+    assert_eq!(
+        batch_intacct.chunks[0].effective_date,
+        DateDay::parse("2025-12-20").unwrap()
+    );
+    assert_eq!(
+        batch_intacct.chunks[1].effective_date,
+        DateDay::parse("2025-12-28").unwrap()
+    );
+    assert_eq!(
+        batch_intacct.chunks[0]
+            .provenance
+            .source_entered_by
+            .as_deref(),
+        Some("sage-prep")
+    );
+    assert_eq!(
+        batch_intacct.chunks[0]
+            .provenance
+            .source_approved_by
+            .as_deref(),
+        Some("sage-ctrl")
+    );
+    assert_eq!(
+        batch_intacct.trial_balance,
+        vec![
+            TrialBalanceLine {
+                account_code: "1000".into(),
+                unit: usd,
+                mantissa: 125_075,
+            },
+            TrialBalanceLine {
+                account_code: "1300".into(),
+                unit: usd,
+                mantissa: 48_025,
+            },
+            TrialBalanceLine {
+                account_code: "2000".into(),
+                unit: usd,
+                mantissa: -48_025,
+            },
+            TrialBalanceLine {
+                account_code: "3000".into(),
+                unit: usd,
+                mantissa: -125_075,
+            },
+        ]
+    );
+
+    // Matching Sage Intacct Trial Balance CSV ties out line for line.
+    let intacct_tb = concat!(
+        "Account number,Account name,Opening Balance,Debit,Credit,Closing Balance,Currency\n",
+        "1010,Operating Cash,0.00,1250.75,0.00,1250.75,USD\n",
+        "1400,Inventory Lots,0.00,480.25,0.00,480.25,USD\n",
+        "2010,Accounts Payable,0.00,0.00,480.25,-480.25,USD\n",
+        "3100,Opening Equity,0.00,0.00,1250.75,-1250.75,USD\n",
+    );
+    let parsed_intacct_tb: SageTrialBalanceBatch =
+        parse_sage_trial_balance_csv(intacct_tb, &units, &map, "USD").expect("intacct tb");
+    assert_eq!(parsed_intacct_tb.edition, SageEdition::Intacct);
+    assert_eq!(parsed_intacct_tb.lines, batch_intacct.trial_balance);
+
+    // 2. Documented Sage 50 US (Peachtree) General Journal CSV layout
+    // (single signed Amount column, headings enabled, four-digit years).
+    let sage50_gl = concat!(
+        "Reference,Date,G/L Account,Amount,Description,Currency\n",
+        "S50-100,12/22/2025,1010,305.40,Opening cash transfer,USD\n",
+        "S50-100,12/22/2025,3100,-305.40,Opening cash transfer,USD\n",
+        "S50-101,2025-12-29,1400,99.60,Inbound freight accrual,USD\n",
+        "S50-101,2025-12-29,2010,-99.60,Inbound freight accrual,USD\n",
+    );
+    let batch_50 = parse_sage_csv(sage50_gl, &units, &map, "USD").expect("sage50");
+    assert_eq!(batch_50.format, LegacyFormat::Sage50Csv);
+    assert_eq!(batch_50.source_system, "sage-50-csv");
+    assert_eq!(batch_50.chunks.len(), 2);
+
+    let sage50_tb = concat!(
+        "Account ID,Account Description,Debit Amt,Credit Amt,Currency\n",
+        "1010,Operating Cash,305.40,,USD\n",
+        "1400,Inventory Lots,99.60,,USD\n",
+        "2010,Accounts Payable,,99.60,USD\n",
+        "3100,Opening Equity,,305.40,USD\n",
+    );
+    let parsed_50_tb =
+        parse_sage_trial_balance_csv(sage50_tb, &units, &map, "USD").expect("sage50 tb");
+    assert_eq!(parsed_50_tb.edition, SageEdition::Sage50Us);
+    assert_eq!(parsed_50_tb.lines, batch_50.trial_balance);
+
+    // Scientific notation is refused on Sage exports (FA-INV-05).
+    let float_sage = concat!(
+        "Reference,Date,G/L Account,Amount,Description\n",
+        "S50-FLT,2025-12-22,1010,1e2,Float forbidden\n",
+        "S50-FLT,2025-12-22,3100,-100.00,Float forbidden\n",
+    );
+    assert!(matches!(
+        parse_sage_50_csv(float_sage, &units, &map, "USD"),
+        Err(FormatError::FloatForbidden { .. })
+    ));
+}
+
+#[test]
+fn sage_unknown_layout_refuses_with_fix_hint() {
+    let units = UnitCatalog::embedded().expect("units");
+    let mut map = AccountMap::new(["1000", "3000"]);
+    map.insert("1010", "1000");
+    map.insert("3100", "3000");
+
+    // 1. Undocumented Sage 100/300/X3 custom report layout refuses with exact fix hint.
+    let sage_300_custom = concat!(
+        "BATCHNBR,ENTRYNBR,TRANSDATE,ACCTID,TRANSAMT,TRANSDESC\n",
+        "0001,0001,2025-12-20,1010,100.00,Custom Sage 300 export\n",
+        "0001,0001,2025-12-20,3100,-100.00,Custom Sage 300 export\n",
+    );
+    let err = parse_sage_csv(sage_300_custom, &units, &map, "USD")
+        .expect_err("unknown Sage layout must refuse");
+    let msg = err.to_string();
+    assert!(msg.contains("sage-intacct-csv"), "{msg}");
+    assert!(msg.contains("sage-50-csv"), "{msg}");
+    assert!(msg.contains("LegacyColumnMap"), "{msg}");
+    assert!(msg.contains("csv_gl_v1"), "{msg}");
+
+    // 2. Headerless Sage 50 export refuses rather than guessing positional columns.
+    let headerless_sage50 = concat!(
+        "S50-01,12/20/2025,1010,100.00,Cash\n",
+        "S50-01,12/20/2025,3100,-100.00,Equity\n",
+    );
+    let err_headerless = parse_sage_50_csv(headerless_sage50, &units, &map, "USD")
+        .expect_err("headerless Sage 50 must refuse");
+    assert!(err_headerless.to_string().contains("LegacyColumnMap"));
+
+    // 3. Ambiguous two-digit year refuses rather than guessing a century pivot.
+    let two_digit_year = concat!(
+        "Reference,Date,G/L Account,Amount,Description\n",
+        "S50-YY,12/20/25,1010,100.00,Two digit year\n",
+        "S50-YY,12/20/25,3100,-100.00,Two digit year\n",
+    );
+    let err_yy = parse_sage_50_csv(two_digit_year, &units, &map, "USD")
+        .expect_err("two-digit year must refuse");
+    assert!(err_yy.to_string().contains("four-digit years"), "{err_yy}");
+
+    // 4. Unknown Sage Trial Balance CSV layout refuses with exact fix hint.
+    let unknown_tb = "Acct,Desc,Bal\n1010,Cash,100.00\n3100,Equity,-100.00\n";
+    let err_tb = parse_sage_trial_balance_csv(unknown_tb, &units, &map, "USD")
+        .expect_err("unknown Sage TB layout must refuse");
+    let tb_msg = err_tb.to_string();
+    assert!(tb_msg.contains("Sage Intacct Trial Balance"), "{tb_msg}");
+    assert!(
+        tb_msg.contains("Sage 50 US Working Trial Balance"),
+        "{tb_msg}"
+    );
+
+    // 5. Sage Intacct TB row where Opening + Debit - Credit != Closing refuses.
+    let bad_row_tb = concat!(
+        "Account number,Account name,Opening Balance,Debit,Credit,Closing Balance\n",
+        "1010,Cash,0.00,100.00,0.00,100.01\n",
+        "3100,Equity,0.00,0.00,100.01,-100.01\n",
+    );
+    assert!(matches!(
+        parse_sage_trial_balance_csv(bad_row_tb, &units, &map, "USD"),
+        Err(FormatError::Parse { .. })
+    ));
+
+    // 6. Direct parse_sage_intacct_csv missing amount columns emits the fix hint.
+    let missing_amount_cols = concat!(
+        "Journal Entry,Entry Date,Account Number,Memo\n",
+        "GJ-1,2025-12-20,1010,Missing debit and credit\n",
+    );
+    let err_missing_amt = parse_sage_intacct_csv(missing_amount_cols, &units, &map, "USD")
+        .expect_err("missing Debit/Credit columns must refuse");
+    assert!(
+        err_missing_amt.to_string().contains("LegacyColumnMap"),
+        "{err_missing_amt}"
+    );
+
+    // 7. Two-digit year in Sage Intacct Posted Date refuses rather than parsing year 0025.
+    let two_digit_posted = concat!(
+        "Journal Entry,Entry Date,Posted Date,Account Number,Debit Amount,Credit Amount\n",
+        "GJ-1,2025-12-20,12/20/25,1010,100.00,\n",
+        "GJ-1,2025-12-20,12/20/25,3100,,100.00\n",
+    );
+    let err_posted_yy = parse_sage_intacct_csv(two_digit_posted, &units, &map, "USD")
+        .expect_err("two-digit year in Posted Date must refuse");
+    assert!(
+        err_posted_yy.to_string().contains("four-digit years"),
+        "{err_posted_yy}"
+    );
+
+    // 8. Unbalanced Sage Trial Balance CSV refuses with UnbalancedEntry.
+    let unbalanced_tb = concat!(
+        "Account ID,Account Description,Debit Amt,Credit Amt,Currency\n",
+        "1010,Cash,100.00,,USD\n",
+        "3100,Equity,,99.99,USD\n",
+    );
+    assert!(matches!(
+        parse_sage_trial_balance_csv(unbalanced_tb, &units, &map, "USD"),
+        Err(FormatError::UnbalancedEntry { .. })
+    ));
+
+    // 9. Scientific notation in Sage Trial Balance CSV refuses with FloatForbidden.
+    let float_tb = concat!(
+        "Account ID,Account Description,Debit Amt,Credit Amt,Currency\n",
+        "1010,Cash,1e2,,USD\n",
+        "3100,Equity,,100.00,USD\n",
+    );
+    assert!(matches!(
+        parse_sage_trial_balance_csv(float_tb, &units, &map, "USD"),
+        Err(FormatError::FloatForbidden { .. })
+    ));
+}
+
+#[test]
+fn iif_overflow_and_spl_column_isolation_and_hledger_double_signs_refuse_cleanly() {
+    let units = UnitCatalog::embedded().unwrap();
+    let map = test_account_map();
+
+    // 1. i128::MIN in QuickBooks IIF TRNS/SPL AMOUNT is refused cleanly without panicking,
+    //    while -i128::MAX balances and parses cleanly as a positive control.
+    let iif_trns_min = concat!(
+        "!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tAMOUNT\tMEMO\n",
+        "!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tAMOUNT\tMEMO\n",
+        "!ENDTRNS\n",
+        "TRNS\t1\tGENERAL JOURNAL\t2026-01-05\t1000\t-1701411834604692317316873037158841057.28\tbad\n",
+        "SPL\t2\tGENERAL JOURNAL\t2026-01-05\t3000\t100.00\tbad\n",
+        "ENDTRNS\n",
+    );
+    assert!(matches!(
+        parse_quickbooks_iif(iif_trns_min, &units, &map, "USD"),
+        Err(FormatError::ExactDecimal { .. } | FormatError::Overflow { .. })
+    ));
+
+    let iif_spl_min = concat!(
+        "!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tAMOUNT\tMEMO\n",
+        "!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tAMOUNT\tMEMO\n",
+        "!ENDTRNS\n",
+        "TRNS\t1\tGENERAL JOURNAL\t2026-01-05\t1000\t100.00\tok\n",
+        "SPL\t2\tGENERAL JOURNAL\t2026-01-05\t3000\t-1701411834604692317316873037158841057.28\tbad\n",
+        "ENDTRNS\n",
+    );
+    assert!(matches!(
+        parse_quickbooks_iif(iif_spl_min, &units, &map, "USD"),
+        Err(FormatError::ExactDecimal { .. } | FormatError::Overflow { .. })
+    ));
+
+    let iif_max_balanced = concat!(
+        "!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tAMOUNT\tMEMO\n",
+        "!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tAMOUNT\tMEMO\n",
+        "!ENDTRNS\n",
+        "TRNS\t1\tGENERAL JOURNAL\t2026-01-05\t1000\t1701411834604692317316873037158841057.27\tmax\n",
+        "SPL\t2\tGENERAL JOURNAL\t2026-01-05\t3000\t-1701411834604692317316873037158841057.27\tmax\n",
+        "ENDTRNS\n",
+    );
+    let max_batch = parse_quickbooks_iif(iif_max_balanced, &units, &map, "USD").unwrap();
+    assert_eq!(max_batch.chunks[0].legs[0].amount.mantissa, i128::MAX);
+    assert_eq!(max_batch.chunks[0].legs[1].amount.mantissa, i128::MAX);
+
+    // 2. When !SPL declares its own columns without MEMO, SPL must not borrow
+    //    an unrelated field at TRNS's MEMO column offset.
+    let iif_distinct_spl_cols = concat!(
+        "!TRNS\tTRNSID\tDATE\tACCNT\tAMOUNT\tMEMO\n",
+        "!SPL\tSPLID\tDATE\tACCNT\tAMOUNT\tCLASS\n",
+        "!ENDTRNS\n",
+        "TRNS\t1\t2026-01-05\t1000\t100.00\tTRNS memo\n",
+        "SPL\t2\t2026-01-05\t3000\t-100.00\tNOT_A_MEMO_CLASS\n",
+        "ENDTRNS\n",
+    );
+    let parsed = parse_quickbooks_iif(iif_distinct_spl_cols, &units, &map, "USD").unwrap();
+    assert_eq!(parsed.chunks[0].legs[0].memo.as_deref(), Some("TRNS memo"));
+    assert_eq!(parsed.chunks[0].legs[1].memo, None);
+
+    // 3. hledger postings must refuse double-sign forms (-USD+100, +USD-100, +USD+100)
+    //    with FormatError::Parse (never silently accepting or hitting UnknownUnit),
+    //    while accepting the single-sign positive control.
+    let valid_ledger = "2026-01-05 Single sign test\n  1000  -USD 100.00\n  3000\n";
+    let ok_batch = parse_hledger_journal(valid_ledger, &units, &map).unwrap();
+    assert_eq!(ok_batch.chunks[0].legs[0].amount.mantissa, 10_000);
+    assert_eq!(ok_batch.chunks[0].legs[0].side, Side::Credit);
+    for bad_amt in ["-USD+100.00", "+USD-100.00", "+USD+100.00", "-USD-100.00"] {
+        let ledger = format!("2026-01-05 Double sign test\n  1000  {bad_amt}\n  3000\n");
+        assert!(
+            matches!(
+                parse_hledger_journal(&ledger, &units, &map),
+                Err(FormatError::Parse { .. })
+            ),
+            "hledger must refuse double-signed amount {bad_amt:?} with Parse error"
+        );
+    }
+
+    // 4. LegacyColumnMap::parse_toml must reject unterminated escaped quotes
+    //    and unescaped interior quotes, while preserving escaped backslashes.
+    let escaped_bs = unquote_toml_str("test.toml", 1, r#""dir\\""#).unwrap();
+    assert_eq!(escaped_bs, r"dir\");
+    let escaped_q = unquote_toml_str("test.toml", 1, r#""col\"name""#).unwrap();
+    assert_eq!(escaped_q, r#"col"name"#);
+    for bad_lit in [r#""unterminated\""#, r#""a" "b""#, r#""trailing"x"#] {
+        assert!(
+            unquote_toml_str("test.toml", 1, bad_lit).is_err(),
+            "unquote_toml_str admitted malformed literal {bad_lit}"
+        );
+    }
+}
+
+#[test]
+fn iif_malformed_block_framing_and_ambiguous_sage_headers_are_refused() {
+    let units = UnitCatalog::embedded().expect("units");
+    let map = test_account_map();
+
+    let nested_trns = "\
+!TRNS\tTRNSID\tDATE\tACCNT\tAMOUNT
+!SPL\tSPLID\tDATE\tACCNT\tAMOUNT
+!ENDTRNS
+TRNS\tE-1\t2025-12-31\t1000\t10.00
+TRNS\tE-2\t2025-12-31\t3000\t-10.00
+ENDTRNS
+";
+    let nested_err = parse_quickbooks_iif(nested_trns, &units, &map, "USD")
+        .expect_err("nested TRNS before ENDTRNS must be refused");
+    assert!(
+        nested_err
+            .to_string()
+            .contains("nested TRNS before ENDTRNS")
+    );
+
+    let orphan_spl = "\
+!TRNS\tTRNSID\tDATE\tACCNT\tAMOUNT
+!SPL\tSPLID\tDATE\tACCNT\tAMOUNT
+!ENDTRNS
+SPL\tS-1\t2025-12-31\t3000\t-10.00
+";
+    let orphan_err = parse_quickbooks_iif(orphan_spl, &units, &map, "USD")
+        .expect_err("SPL outside TRNS..ENDTRNS must be refused");
+    assert!(
+        orphan_err
+            .to_string()
+            .contains("SPL outside TRNS..ENDTRNS block")
+    );
+
+    let hybrid_sage_gl = "\
+Journal Entry,Entry Date,Account Number,Debit Amount,Credit Amount,Reference,Date,G/L Account,Amount
+JE-1,2025-12-31,1000,10.00,,REF-1,2025-12-31,1000,10.00
+";
+    let hybrid_gl_err = parse_sage_csv(hybrid_sage_gl, &units, &map, "USD")
+        .expect_err("ambiguous hybrid Sage GL header must be refused without guessing");
+    let hybrid_gl_msg = hybrid_gl_err.to_string();
+    assert!(hybrid_gl_msg.contains("unrecognized Sage CSV layout"));
+    assert!(hybrid_gl_msg.contains(SAGE_UNKNOWN_LAYOUT_FIX_HINT));
+
+    let hybrid_sage_tb = "\
+Account number,Opening Balance,Debit,Credit,Closing Balance,Account ID,Debit Amt,Credit Amt
+1000,0.00,10.00,0.00,10.00,1000,10.00,0.00
+";
+    let hybrid_tb_err = parse_sage_trial_balance_csv(hybrid_sage_tb, &units, &map, "USD")
+        .expect_err("ambiguous hybrid Sage trial balance header must be refused");
+    let hybrid_tb_msg = hybrid_tb_err.to_string();
+    assert!(hybrid_tb_msg.contains("unrecognized Sage Trial Balance CSV layout"));
+    assert!(hybrid_tb_msg.contains(SAGE_UNKNOWN_TB_LAYOUT_FIX_HINT));
+}
