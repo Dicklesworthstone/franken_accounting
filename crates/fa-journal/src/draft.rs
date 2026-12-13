@@ -2371,7 +2371,14 @@ async fn append_plan_record<V: asupersync::fs::Vfs + Clone>(
         return Ok(Err(refusal));
     }
     let mut in_case = WriteBatch::new(relation::IN_CASE);
-    in_case.create_vertex(evid, vec![label::ENTRY], entry_mirrors(&entry)?);
+    // A sealed statement can fill the entire extension budget. Its root,
+    // fragments, outcome and membership edge must share the same birth.
+    in_case.create_vertex(
+        evid,
+        vec![label::ENTRY],
+        crate::entry_storage::stored_mirrors(&entry)?,
+    );
+    crate::entry_storage::stage(&ctx.query(), &mut in_case, &entry, evid)?;
     crate::outcome::stage_control(&mut in_case, &entry, evid)?;
     in_case.add_edge(edge_id(relation::IN_CASE, evid, draft), evid, draft, vec![]);
     txn.write(db, in_case)?;

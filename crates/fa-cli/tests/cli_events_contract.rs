@@ -2021,6 +2021,44 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     );
     assert_eq!(run(true, &["instrument", "add", &account]).0, 0);
     assert_eq!(run(true, &["instrument", "list"]).0, 0);
+    let draft_statement = write(
+        &dir,
+        "events-bank-draft.xml",
+        r#"<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.08">
+<BkToCstmrStmt><Stmt><Id>March</Id><ElctrncSeqNb>1</ElctrncSeqNb>
+<Acct><Id><IBAN>GB29NWBK60161331926819</IBAN></Id><Ccy>USD</Ccy></Acct>
+<Bal><Tp><CdOrPrtry><Cd>OPBD</Cd></CdOrPrtry></Tp><Amt Ccy="USD">0.00</Amt><CdtDbtInd>CRDT</CdtDbtInd><Dt><Dt>2026-03-01</Dt></Dt></Bal>
+<Bal><Tp><CdOrPrtry><Cd>CLBD</Cd></CdOrPrtry></Tp><Amt Ccy="USD">1.00</Amt><CdtDbtInd>CRDT</CdtDbtInd><Dt><Dt>2026-03-31</Dt></Dt></Bal>
+<Ntry><Amt Ccy="USD">1.00</Amt><CdtDbtInd>CRDT</CdtDbtInd><Sts><Cd>BOOK</Cd></Sts><BookgDt><Dt>2026-03-05</Dt></BookgDt><ValDt><Dt>2026-03-05</Dt></ValDt><AcctSvcrRef>EVENT-DRAFT</AcctSvcrRef></Ntry>
+</Stmt></BkToCstmrStmt></Document>"#,
+    );
+    let (code, out) = run(true, &["draft", "new", "bank-source"]);
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = run(
+        true,
+        &[
+            "bank",
+            "import",
+            &draft_statement,
+            "--draft",
+            "bank-source",
+            "--instrument",
+            "BA-1",
+            "--bank-format",
+            "camt053",
+        ],
+    );
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(field(&out, "event"), Some("bank_draft_imported"));
+    let intake = doc(&out);
+    assert_eq!(text(&intake, "name"), "bank-source");
+    assert_eq!(text(&intake, "instrument"), "BA-1");
+    assert_eq!(int(&intake, "line_count"), Some(1));
+    let (code, out) = run(
+        true,
+        &["draft", "discard", "bank-source", "--reason", "done"],
+    );
+    assert_eq!(code, 0, "{out}");
     // A book without deposits exports an empty Part 370 package (the
     // contents are tests/cli/part370.rs's).
     assert_eq!(

@@ -2973,6 +2973,204 @@ fn hosted_agent_seals_march_and_reviewer_reopens_the_same_twenty_lines() {
         }
     }
     assert_eq!(balances(), before);
+
+    // Follow the same book across the daemon boundary. The controller may
+    // post the certified draft, but only a separate pinned intake supplies
+    // native documents for the bank reviewer.
+    let run = |args: &[&str]| {
+        let mut argv = args.to_vec();
+        argv.extend(["--book", b, "--json"]);
+        let out = ok(&argv);
+        parse(out.trim()).unwrap().get("data").unwrap().clone()
+    };
+    let manifest = receipt.get("manifest_oid").unwrap().as_str().unwrap();
+    let original = write(&dir, "march.xml", &xml);
+    let imported = run(&[
+        "bank",
+        "import",
+        &original,
+        "--instrument",
+        "OPERATING",
+        "--bank-format",
+        "camt053",
+        "--expect-manifest",
+        manifest,
+        "--as",
+        "statement-importer",
+    ]);
+    assert_eq!(imported.get("line_oids"), receipt.get("line_oids"));
+    let rehearsal = ok(&[
+        "close",
+        "dry-run",
+        "--draft",
+        "march",
+        "--period",
+        "FY2026-P03",
+        "--certify",
+        "--book",
+        b,
+        "--json",
+    ]);
+    let certificate = rehearsal
+        .lines()
+        .map(|line| parse(line).unwrap())
+        .find(|event| event.get("event") == Some(&s("report_certificate")))
+        .unwrap();
+    let certificate = certificate
+        .get("data")
+        .unwrap()
+        .get("oid")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    let tasks = format!(
+        r#"[{{"id":"post","certificate":"C:{certificate}"}},{{"id":"bank","depends_on":["post"],"verify_bank_reconciliation":"D:{manifest}"}},{{"id":"finish","depends_on":["bank"],"transition":"soft-close"}}]"#
+    );
+    let controller = ["--as", "controller", "--grant", "reconcile"];
+    let mut start: Vec<&str> = vec![
+        "close",
+        "start",
+        "--run",
+        "march-cash",
+        "--period",
+        "FY2026-P03",
+        "--tasks",
+        &tasks,
+    ];
+    start.extend(controller);
+    run(&start);
+    assert_eq!(balances(), before);
+    let step = |task: &'static str| {
+        let mut args = vec!["close", "step", "--run", "march-cash", "--task", task];
+        args.extend(controller);
+        args
+    };
+    let commit = |mut args: Vec<&str>| {
+        args.push("--yes");
+        let first = run(&args);
+        let retry = run(&args);
+        assert_eq!(first.get("already_recorded"), Some(&Json::Bool(false)));
+        assert_eq!(retry.get("already_recorded"), Some(&Json::Bool(true)));
+        assert_eq!(first.get("receipt").unwrap(), retry.get("receipt").unwrap());
+        first
+    };
+    commit(step("post"));
+    let posted = balances();
+    assert_ne!(posted, before);
+    let mut premature = step("bank");
+    premature.extend(["--yes", "--book", b, "--json"]);
+    let (code, refusal, _) = fa(&premature);
+    assert_eq!(code, 6, "{refusal}");
+    assert_eq!(field(&refusal, "refusal_id"), Some("FA-REF-034"));
+
+    let native = run(&[
+        "bank",
+        "match",
+        "--import",
+        manifest,
+        "--date-window",
+        "0",
+        "--grant",
+        "privileged",
+    ]);
+    let proposals = native.get("proposals").unwrap().as_arr().unwrap();
+    assert_eq!(proposals.len(), lines.len());
+    let mut decisions = BTreeSet::new();
+    for (line, proposal) in lines.iter().zip(proposals) {
+        assert_eq!(
+            proposal.get("line_document_oid"),
+            line.get("line_document_oid")
+        );
+        assert_eq!(proposal.get("entry_ref"), line.get("entry_ref"));
+        assert_ne!(proposal.get("proposal_digest"), line.get("proposal_digest"));
+        let command = proposal
+            .get("confirmation_command")
+            .and_then(Json::as_str)
+            .and_then(|s| s.strip_prefix("fa "))
+            .unwrap();
+        let mut args: Vec<_> = command
+            .split_ascii_whitespace()
+            .filter(|a| *a != "--json")
+            .collect();
+        args.extend(["--as", "bank-reviewer"]);
+        let confirmed = run(&args);
+        assert!(
+            decisions.insert(
+                confirmed
+                    .get("match_vid")
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            )
+        );
+    }
+    let status = run(&[
+        "bank",
+        "status",
+        "--import",
+        manifest,
+        "--grant",
+        "privileged",
+    ]);
+    assert_eq!(status.get("confirmed_lines"), Some(&Json::Int(20)));
+    let prefix = status.get("known_at").unwrap().render();
+    let close = run(&[
+        "bank",
+        "reconcile",
+        "--import",
+        manifest,
+        "--source-known-at",
+        &prefix,
+        "--as",
+        "statement-reviewer",
+        "--grant",
+        "privileged",
+        "--yes",
+    ]);
+    let verified = commit(step("bank"));
+    assert_eq!(
+        verified.get("receipt").unwrap().get("effect").unwrap(),
+        close
+            .get("reconciliation")
+            .unwrap()
+            .get("attestation_vid")
+            .unwrap()
+    );
+    let plan = dir.join("march.plan");
+    let plan = plan.to_str().unwrap();
+    let mut preview = step("finish");
+    preview.extend([
+        "--key",
+        "close-march",
+        "--reason",
+        "AuditComplete",
+        "--dry-run",
+        "--plan-out",
+        plan,
+    ]);
+    run(&preview);
+    let mut finish = step("finish");
+    finish.extend(["--plan", plan]);
+    let done = commit(finish);
+    assert_eq!(
+        done.get("run").unwrap().get("complete"),
+        Some(&Json::Bool(true))
+    );
+    let state = run(&["explain", "period", "FY2026-P03"]);
+    let transitions = state.get("transitions").unwrap().as_arr().unwrap();
+    assert_eq!(transitions.len(), 2);
+    assert_eq!(transitions[1].get("to"), Some(&s("SoftClosed")));
+    assert_eq!(balances(), posted);
+    ok(&[
+        "verify",
+        "registers",
+        "--fiscal-year",
+        "2026",
+        "--book",
+        b,
+        "--json",
+    ]);
 }
 
 #[test]

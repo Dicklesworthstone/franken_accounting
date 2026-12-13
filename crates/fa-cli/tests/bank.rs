@@ -1609,6 +1609,74 @@ mod bank_draft {
     }
 
     #[test]
+    fn sealed_statement_at_the_extension_limit_survives_checkpoint_and_rejects_another_bank() {
+        let f = close_run::portfolio_fixture();
+        close_run::register_bank(&f, "OPERATING", "1000");
+        close_run::register_bank(&f, "PAYROLL", "1001");
+        let (mut statement, _) = march_camt_with_eighteen_posted_sales(&f);
+        // Trailing XML whitespace is still part of the document identity.
+        let limit = fa_journal::draft::bank::MAX_XML_BYTES;
+        statement.push_str(&" ".repeat(limit - statement.len()));
+        let path = f.file("limit.xml", &statement);
+        let over = f.file("too-large.xml", &format!("{statement} "));
+        ok(&f.book, &["draft", "new", "march", "--as", "preparer"]);
+        let before = head(&f.book);
+        let mut intake = [
+            "bank",
+            "import",
+            &over,
+            "--draft",
+            "march",
+            "--instrument",
+            "OPERATING",
+            "--bank-format",
+            "camt053",
+            "--as",
+            "preparer",
+        ];
+        let (exit, refused) = run(&f.book, &intake);
+        assert_eq!(exit, 2, "{}", refused.render());
+        assert!(refused.render().contains(&limit.to_string()));
+        assert_eq!(head(&f.book), before);
+        intake[2] = &path;
+        let stored = ok(&f.book, &intake);
+        let selector = format!("draft:{}", text(data(&stored), "manifest_oid"));
+        let mut review = [
+            "bank",
+            "match",
+            "--draft",
+            "march",
+            "--instrument",
+            "PAYROLL",
+            "--import",
+            &selector,
+        ];
+        assert_eq!(run_privileged(&f.book, &review).0, 2);
+        review[5] = "OPERATING";
+        let original = ok_privileged(&f.book, &review);
+        assert_eq!(integer(data(&original), "proposed_count"), 18);
+        assert_eq!(integer(data(&original), "unmatched_count"), 2);
+        assert_eq!(head(&f.book), before + 1);
+        ok(&f.book, &["checkpoint", "create", "--grant", "witness"]);
+        let after = head(&f.book);
+        let retry = ok(&f.book, &intake);
+        assert_eq!(
+            data(&retry).get("already_recorded"),
+            Some(&Json::Bool(true))
+        );
+        assert_eq!(
+            data(&retry).get("control_entry"),
+            data(&stored).get("control_entry")
+        );
+        let at = (before + 1).to_string();
+        let mut historical = review.to_vec();
+        historical.extend(["--as-known-at", &at]);
+        let replay = ok_privileged(&f.book, &historical);
+        assert_eq!(data(&replay), data(&original));
+        assert_eq!(head(&f.book), after);
+    }
+
+    #[test]
     fn instrument_and_manifest_are_confined_to_one_draft() {
         let f = Fixture::new();
         close_run::register_bank(&f, "OPERATING", "1000");
