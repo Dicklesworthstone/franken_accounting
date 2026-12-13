@@ -33,6 +33,13 @@
 # =============================================================================
 set -u
 
+if [[ "${OSTYPE:-}" == darwin* ]] && (( ${BASH_VERSINFO[0]:-0} < 4 || (${BASH_VERSINFO[0]:-0} == 5 && ${BASH_VERSINFO[1]:-0} >= 1) )); then
+  export BASH_COMPAT=5.0
+fi
+
+export CARGO_TERM_COLOR=never
+export RCH_ENV_ALLOWLIST="${RCH_ENV_ALLOWLIST:+$RCH_ENV_ALLOWLIST,}CARGO_TERM_COLOR"
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=lib/gate_verdict.sh
 . "$ROOT/scripts/lib/gate_verdict.sh"
@@ -92,6 +99,11 @@ run_test() {
   return "$rc"
 }
 
+strip_ansi_file() {
+  local src="$1" dst="$2" esc=$'\033'
+  sed "s/${esc}\[[0-9;]*m//g" "$src" > "$dst"
+}
+
 # The unmutated verdict of each killed_by test, run once and cached: green,
 # red or unrun (did not execute). Sets BASE_STATE; call it directly, not in a
 # command substitution, so the cache survives.
@@ -99,15 +111,16 @@ declare -A BASELINE
 BASE_STATE=""
 BASE_RUNS=0
 baseline() {
-  local line="$1" args log rc plain
+  local line="$1" args log plain_file rc
   if [ -z "${BASELINE[$line]:-}" ]; then
     IFS=$'\t' read -r -a args <<< "$line"
     BASE_RUNS=$((BASE_RUNS + 1))
     log="$LOG_DIR/baseline-$BASE_RUNS.log"
+    plain_file="$log.plain"
     run_test "$log" "${args[@]}"
     rc=$?
-    plain="$(sed 's/\x1b\[[0-9;]*m//g' "$log")"
-    if [ "$rc" -eq 0 ] && grep -qE '^test result: ok\. [1-9][0-9]* passed' <<< "$plain"; then
+    strip_ansi_file "$log" "$plain_file"
+    if [ "$rc" -eq 0 ] && grep -qE '^test result: ok\. [1-9][0-9]* passed' "$plain_file"; then
       BASELINE[$line]=green
     elif [ "$rc" -ne 0 ] && gate_env_failure_class "$log" > /dev/null; then
       BASELINE[$line]=unrun
@@ -156,18 +169,19 @@ for id in "${IDS[@]}"; do
     n=$((n + 1))
     IFS=$'\t' read -r -a args <<< "$line"
     log="$LOG_DIR/$id-$n.log"
+    plain_file="$log.plain"
     run_test "$log" "${args[@]}"
     rc=$?
-    plain="$(sed 's/\x1b\[[0-9;]*m//g' "$log")"
-    if grep -q '^test result: FAILED' <<< "$plain"; then
+    strip_ansi_file "$log" "$plain_file"
+    if grep -q '^test result: FAILED' "$plain_file"; then
       killed=$((killed + 1))
-    elif grep -qE '^test result: ok\. [1-9][0-9]* passed' <<< "$plain"; then
+    elif grep -qE '^test result: ok\. [1-9][0-9]* passed' "$plain_file"; then
       survived="$survived ${args[*]}"
-    elif grep -qE '^test result: ok\. 0 passed' <<< "$plain"; then
+    elif grep -qE '^test result: ok\. 0 passed' "$plain_file"; then
       survived="$survived ${args[*]} (matched no test)"
     elif [ "$rc" -ne 0 ] && class="$(gate_env_failure_class "$log")"; then
       unrun="$unrun ${args[*]} ($class)"
-    elif grep -q 'could not compile' <<< "$plain"; then
+    elif grep -q 'could not compile' "$plain_file"; then
       stillborn="$log"
     else
       unrun="$unrun ${args[*]} (exit $rc, no test result)"

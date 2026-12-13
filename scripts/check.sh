@@ -54,6 +54,12 @@
 # =============================================================================
 set -u
 
+# macOS Homebrew Bash 5.1-5.3 deadlocks on 16-64 KiB pipe-backed heredocs/here-strings
+# inside check.sh and child gates (e.g. ubs). Export compat 5.0 once for the whole run.
+if [[ "${OSTYPE:-}" == darwin* ]] && (( ${BASH_VERSINFO[0]:-0} < 4 || (${BASH_VERSINFO[0]:-0} == 5 && ${BASH_VERSINFO[1]:-0} >= 1) )); then
+  export BASH_COMPAT=5.0
+fi
+
 # The anchored Cargo completion markers require plain output, including when
 # rch or the caller otherwise requests color. Preserve other forwarded inputs.
 export CARGO_TERM_COLOR=never
@@ -994,8 +1000,10 @@ fi
 run_gate "ubs" "$ROOT/scripts/ubs_scan.sh"
 
 # Lint our scripts with shellcheck (the gate library is adopted verbatim and exempt).
-mapfile -t SHELL_FILES < <(git ls-files --cached --others --exclude-standard -- 'scripts/*.sh' | grep -v 'scripts/lib/gate_verdict.sh')
-SHELL_FILES=(install.sh "${SHELL_FILES[@]}")
+SHELL_FILES=(install.sh)
+while IFS= read -r _sh_file; do
+  [ -n "$_sh_file" ] && SHELL_FILES+=("$_sh_file")
+done < <(git ls-files --cached --others --exclude-standard -- 'scripts/*.sh' | grep -v 'scripts/lib/gate_verdict.sh')
 if [ "${#SHELL_FILES[@]}" -gt 0 ]; then
   run_step "shellcheck" shellcheck -S warning "${SHELL_FILES[@]}"
 fi

@@ -25,6 +25,10 @@
 # =============================================================================
 set -u
 
+if [[ "${OSTYPE:-}" == darwin* ]] && (( ${BASH_VERSINFO[0]:-0} < 4 || (${BASH_VERSINFO[0]:-0} == 5 && ${BASH_VERSINFO[1]:-0} >= 1) )); then
+  export BASH_COMPAT=5.0
+fi
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=lib/gate_verdict.sh
 . "$ROOT/scripts/lib/gate_verdict.sh"
@@ -123,7 +127,10 @@ rc=$?
 classify_run "$list_log" "$rc" list ""
 classified=$?
 [ "$classified" -eq 0 ] || gate_abort_unrun "conformance-mutation — compiled discovery is incomplete (log $list_log)"
-mapfile -t TESTS <"$inventory"
+TESTS=()
+while IFS= read -r _test_name; do
+  [ -n "$_test_name" ] && TESTS+=("$_test_name")
+done <"$inventory"
 
 baseline_log="$LOG_DIR/baseline.log"
 run_suite "$baseline_log" ""

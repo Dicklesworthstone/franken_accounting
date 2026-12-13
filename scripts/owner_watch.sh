@@ -88,7 +88,8 @@ BR_BIN="${FA_BR_BIN:-br}"
 CHECK_JOBS="${CHECK_JOBS:-2}"
 
 de_ansi() {
-  sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g'
+  local esc=$'\033'
+  sed -E "s/${esc}\[[0-9;]*[A-Za-z]//g"
 }
 
 extract_worker() {
