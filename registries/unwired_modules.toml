@@ -345,11 +345,6 @@ consumer = "crates/fa-cli/tests/legacy_migration.rs"
 reason = "Sage trial-balance CSV parser exercised by crates/fa-cli/tests/legacy_migration.rs for account-by-account migration tie-out (fa-txgy.2)."
 
 [[verification_item]]
-path = "fa_policy::bank_matching::pinned_bank_candidate"
-consumer = "crates/fa/src/bank/confirmation.rs"
-reason = "Exact brute-force bank-candidate oracle exercised across crates by crates/fa-registers/src/reconciliation.rs and crates/fa/src/bank/confirmation.rs tests to differentially prove indexed pinned_eligibility (fa-r8zg.3)."
-
-[[verification_item]]
 path = "fa_concordat::multi_book::verify_multi_book_run"
 consumer = "crates/fa-concordat/tests/multi_book.rs"
 reason = "Multi-book consolidation replay verifier exercised by crates/fa-concordat/tests/multi_book.rs (fa-r8zg.2, fa-r8zg.9)."
