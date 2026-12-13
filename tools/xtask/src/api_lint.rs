@@ -3,7 +3,8 @@
 //! Enforces three structural invariants on the embedded facade and client:
 //!
 //! 1. Every `&self` fallible read method on `impl Book` in
-//!    `crates/fa/src/book.rs` must take a `Capability` parameter, except the
+//!    `crates/fa/src/book.rs` and its non-test submodules under
+//!    `crates/fa/src/book/` must take a `Capability` parameter, except the
 //!    frozen legacy list [`LEGACY_UNSCOPED_BOOK_READS`] which can only shrink
 //!    as legacy callers migrate (stale allowlist entries fail the lint too).
 //! 2. Every context/coordinate read method (`*_at_coordinate`, `*_in`) on
@@ -431,71 +432,130 @@ fn scan_methods_in_block(masked: &str, start: usize, end: usize, out: &mut Vec<B
 }
 
 /// Lint `crates/fa/src/book.rs` source directly. Returns every violation.
+#[cfg(test)]
 #[must_use]
 pub fn check_book_source(book_rs: &str, display_path: &str) -> Vec<String> {
-    let methods = extract_impl_book_methods(book_rs);
+    check_book_sources(&[(display_path, book_rs)])
+}
+
+/// Lint `impl Book` methods across `crates/fa/src/book.rs` and its non-test
+/// submodules. Returns every violation.
+#[must_use]
+pub fn check_book_sources(sources: &[(&str, &str)]) -> Vec<String> {
     let helpers: BTreeSet<&str> = NON_READ_BOOK_HELPERS.iter().copied().collect();
     let legacy: BTreeSet<&str> = LEGACY_UNSCOPED_BOOK_READS.iter().copied().collect();
     let mut seen_legacy: BTreeSet<&str> = BTreeSet::new();
     let mut violations = Vec::new();
+    let mut total_methods = 0usize;
 
-    if methods.is_empty() {
+    for &(display_path, book_rs) in sources {
+        let methods = extract_impl_book_methods(book_rs);
+        total_methods += methods.len();
+        for method in &methods {
+            // Every context-scoped `*_in` method (except the `AS REPORTED IN` verb
+            // `reported_in`) must accept `&Cx` or `&PurposeContexts`, and any `&self`
+            // fallible `*_in` read or `*_at_coordinate` read must also accept `Capability`.
+            let is_context_in = method.name.ends_with("_in") && method.name != "reported_in";
+            if is_context_in || method.name.ends_with("_at_coordinate") {
+                if !method.has_context_param() {
+                    violations.push(format!(
+                        "{display_path}:{}: `Book::{}` must accept a `&Cx` or `&PurposeContexts` parameter",
+                        method.line, method.name
+                    ));
+                }
+                if method.is_immutable_receiver()
+                    && method.is_fallible()
+                    && !method.has_capability_param()
+                {
+                    violations.push(format!(
+                        "{display_path}:{}: `Book::{}` must accept a `Capability` parameter",
+                        method.line, method.name
+                    ));
+                }
+                continue;
+            }
+
+            if !method.is_immutable_receiver() || !method.is_fallible() {
+                continue;
+            }
+            if helpers.contains(method.name.as_str()) {
+                continue;
+            }
+            if method.has_capability_param() {
+                continue;
+            }
+            if let Some(&entry) = legacy.get(method.name.as_str()) {
+                seen_legacy.insert(entry);
+                continue;
+            }
+            violations.push(format!(
+                "{display_path}:{}: unscoped `Book::{}` read without a `Capability` parameter (fa-zc5w; take `&Cx` and `&Capability`, or expose through `ReadScope`)",
+                method.line, method.name
+            ));
+        }
+    }
+
+    let primary = sources
+        .first()
+        .map_or("crates/fa/src/book.rs", |(path, _)| *path);
+    if total_methods == 0 {
         violations.push(format!(
-            "{display_path}:1: no `pub fn` methods found in `impl Book`"
+            "{primary}:1: no `pub fn` methods found in `impl Book`"
         ));
         return violations;
     }
 
-    for method in &methods {
-        // Every context-scoped `*_in` method (except the `AS REPORTED IN` verb
-        // `reported_in`) must accept `&Cx` or `&PurposeContexts`, and any `&self`
-        // fallible `*_in` read or `*_at_coordinate` read must also accept `Capability`.
-        let is_context_in = method.name.ends_with("_in") && method.name != "reported_in";
-        if is_context_in || method.name.ends_with("_at_coordinate") {
-            if !method.has_context_param() {
-                violations.push(format!(
-                    "{display_path}:{}: `Book::{}` must accept a `&Cx` or `&PurposeContexts` parameter",
-                    method.line, method.name
-                ));
-            }
-            if method.is_immutable_receiver()
-                && method.is_fallible()
-                && !method.has_capability_param()
-            {
-                violations.push(format!(
-                    "{display_path}:{}: `Book::{}` must accept a `Capability` parameter",
-                    method.line, method.name
-                ));
-            }
-            continue;
-        }
-
-        if !method.is_immutable_receiver() || !method.is_fallible() {
-            continue;
-        }
-        if helpers.contains(method.name.as_str()) {
-            continue;
-        }
-        if method.has_capability_param() {
-            continue;
-        }
-        if let Some(&entry) = legacy.get(method.name.as_str()) {
-            seen_legacy.insert(entry);
-            continue;
-        }
-        violations.push(format!(
-            "{display_path}:{}: unscoped `Book::{}` read without a `Capability` parameter (fa-zc5w; take `&Cx` and `&Capability`, or expose through `ReadScope`)",
-            method.line, method.name
-        ));
-    }
-
     for stale in legacy.difference(&seen_legacy) {
         violations.push(format!(
-            "{display_path}:0: stale LEGACY_UNSCOPED_BOOK_READS entry `{stale}` (remove migrated method from ratchet list)"
+            "{primary}:0: stale LEGACY_UNSCOPED_BOOK_READS entry `{stale}` (remove migrated method from ratchet list)"
         ));
     }
 
     violations
+}
+
+fn collect_book_submodule_sources(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if path.is_dir() {
+            if name == "tests" {
+                continue;
+            }
+            collect_book_submodule_sources(root, &path, out)?;
+        } else if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"))?;
+            out.push((rel, text));
+        }
+    }
+    Ok(())
+}
+
+fn collect_book_sources(root: &Path) -> Result<Vec<(String, String)>, String> {
+    let book_rel = "crates/fa/src/book.rs".to_string();
+    let book_src =
+        fs::read_to_string(root.join(&book_rel)).map_err(|e| format!("{book_rel}: {e}"))?;
+    let mut sources = vec![(book_rel, book_src)];
+    collect_book_submodule_sources(root, &root.join("crates/fa/src/book"), &mut sources)?;
+    Ok(sources)
 }
 
 /// Lint `crates/fa-cli/src/client.rs` so the live socket `Cx` never uses
@@ -517,23 +577,25 @@ pub fn check_client_source(client_rs: &str, display_path: &str) -> Vec<String> {
 
 /// Run the embedded API conformance lint across the workspace.
 pub fn check_workspace(root: &Path) -> Result<(usize, usize), String> {
-    let book_rel = "crates/fa/src/book.rs";
-    let book_src =
-        fs::read_to_string(root.join(book_rel)).map_err(|e| format!("{book_rel}: {e}"))?;
+    let book_sources = collect_book_sources(root)?;
+    let book_refs: Vec<(&str, &str)> = book_sources
+        .iter()
+        .map(|(path, src)| (path.as_str(), src.as_str()))
+        .collect();
     let client_rel = "crates/fa-cli/src/client.rs";
     let client_src =
         fs::read_to_string(root.join(client_rel)).map_err(|e| format!("{client_rel}: {e}"))?;
 
-    let mut violations = check_book_source(&book_src, book_rel);
+    let mut violations = check_book_sources(&book_refs);
     violations.extend(check_client_source(&client_src, client_rel));
 
     if !violations.is_empty() {
         return Err(violations.join("\n"));
     }
 
-    let methods = extract_impl_book_methods(&book_src);
-    let scoped = methods
+    let scoped = book_sources
         .iter()
+        .flat_map(|(_, src)| extract_impl_book_methods(src))
         .filter(|m| m.is_immutable_receiver() && m.is_fallible() && m.has_capability_param())
         .count();
     Ok((scoped, LEGACY_UNSCOPED_BOOK_READS.len()))
@@ -624,6 +686,27 @@ mod tests {
         assert!(
             client_errs.iter().any(|e| e.contains("Budget::INFINITE")),
             "planted Budget::INFINITE in client.rs must fail api_lint: {client_errs:?}"
+        );
+
+        // Planted negative 6: an unscoped `impl Book` read inside a `crates/fa/src/book/*.rs`
+        // submodule MUST fail multi-file api_lint just like one in `book.rs`.
+        let book_sources = collect_book_sources(&root).expect("collect book sources");
+        let mut with_rogue_submod: Vec<(&str, &str)> = book_sources
+            .iter()
+            .map(|(path, src)| (path.as_str(), src.as_str()))
+            .collect();
+        with_rogue_submod.push((
+            "crates/fa/src/book/submod.rs",
+            "impl Book {\n    pub fn rogue_submod_balance(&self, period: &str) -> Outcome<TrialBalance> { unimplemented!() }\n}\n",
+        ));
+        let submod_errs = check_book_sources(&with_rogue_submod);
+        assert!(
+            submod_errs.iter().any(|e| {
+                e.contains("crates/fa/src/book/submod.rs")
+                    && e.contains("rogue_submod_balance")
+                    && e.contains("Capability")
+            }),
+            "planted unscoped Book read in a book submodule must fail api_lint: {submod_errs:?}"
         );
     }
 
