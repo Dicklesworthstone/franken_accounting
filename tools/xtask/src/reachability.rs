@@ -1064,28 +1064,29 @@ fn unit_kind(kw: &str) -> &'static str {
     }
 }
 
-fn can_file_reach_item(
+fn can_file_reach_named(
     fm: &ItemFileMeta,
     f_rel: &str,
     target: &CodeUnit,
+    target_modpath: &[String],
+    t_name: &str,
     reexported_by: &BTreeMap<String, BTreeSet<String>>,
     pub_aliases: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> bool {
-    let Some(t_name) = target.name.as_deref() else {
-        return false;
-    };
-    if fm.ident == target.ident {
-        if f_rel == target.file {
+    let target_ident = target.ident.as_str();
+    let target_file = target.file.as_str();
+    if fm.ident == target_ident {
+        if f_rel == target_file {
             return true;
         }
         let mut names: BTreeSet<&str> = fm
             .imported
-            .get(&target.ident)
+            .get(target_ident)
             .into_iter()
             .flatten()
             .map(String::as_str)
             .collect();
-        for k in [target.ident.as_str(), "crate", "self", "super"] {
+        for k in [target_ident, "crate", "self", "super"] {
             for n in fm.qualified.get(k).into_iter().flatten() {
                 names.insert(n.as_str());
             }
@@ -1093,7 +1094,7 @@ fn can_file_reach_item(
         if names.contains(t_name) {
             return true;
         }
-        if let Some(last_seg) = target.modpath.last() {
+        if let Some(last_seg) = target_modpath.last() {
             if fm
                 .qualified
                 .get(last_seg)
@@ -1105,12 +1106,12 @@ fn can_file_reach_item(
                 return true;
             }
         }
-        if fm.globs.get(&target.ident).is_some_and(|g| !g.is_empty()) {
+        if fm.globs.get(target_ident).is_some_and(|g| !g.is_empty()) {
             return true;
         }
         return false;
     }
-    let Some(via) = reexported_by.get(&target.ident) else {
+    let Some(via) = reexported_by.get(target_ident) else {
         return false;
     };
     for d in via {
@@ -1129,7 +1130,7 @@ fn can_file_reach_item(
                 }
             }
         }
-        if let Some(seg) = target.modpath.last() {
+        if let Some(seg) = target_modpath.last() {
             let seg_named = fm.imported.get(d).is_some_and(|s| s.contains(seg))
                 || fm.qualified.get(d).is_some_and(|s| s.contains(seg));
             if seg_named
@@ -1138,7 +1139,7 @@ fn can_file_reach_item(
             {
                 return true;
             }
-            for mseg in &target.modpath {
+            for mseg in target_modpath {
                 let mseg_named = fm.imported.get(d).is_some_and(|s| s.contains(mseg))
                     || fm.qualified.get(d).is_some_and(|s| s.contains(mseg));
                 if mseg_named && fm.qualified.get(seg).is_some_and(|s| s.contains(t_name)) {
@@ -1151,6 +1152,89 @@ fn can_file_reach_item(
         }
     }
     false
+}
+
+fn can_file_reach_item(
+    fm: &ItemFileMeta,
+    f_rel: &str,
+    target: &CodeUnit,
+    exports: &[(Vec<String>, String)],
+    reexported_by: &BTreeMap<String, BTreeSet<String>>,
+    pub_aliases: &BTreeMap<String, BTreeMap<String, String>>,
+) -> bool {
+    let Some(t_name) = target.name.as_deref() else {
+        return false;
+    };
+    if can_file_reach_named(
+        fm,
+        f_rel,
+        target,
+        &target.modpath,
+        t_name,
+        reexported_by,
+        pub_aliases,
+    ) {
+        return true;
+    }
+    exports.iter().any(|(exp_modpath, exp_name)| {
+        can_file_reach_named(
+            fm,
+            f_rel,
+            target,
+            exp_modpath,
+            exp_name,
+            reexported_by,
+            pub_aliases,
+        )
+    })
+}
+
+/// Same-crate bare `pub use` edge originating from a private module so public
+/// items re-exported out of private implementation submodules remain visible
+/// to item-level reachability at their canonical public module path.
+struct PrivateReexportEdge {
+    export_modpath: Vec<String>,
+    exporter_is_pub: bool,
+    item_name: String,
+    exported_as: Option<String>,
+}
+
+fn resolve_same_crate_use_path(
+    ident: &str,
+    cur_modpath: &[String],
+    path: &[String],
+    idents: &BTreeSet<String>,
+) -> Option<Vec<String>> {
+    let first = path.first()?;
+    let mut out = if first == "crate" || first == ident {
+        path[1..].to_vec()
+    } else if idents.contains(first) {
+        return None;
+    } else if first == "self" {
+        let mut v = cur_modpath.to_vec();
+        v.extend(path[1..].iter().cloned());
+        v
+    } else if first == "super" {
+        let mut ups = 0;
+        while path.get(ups).is_some_and(|s| s == "super") {
+            ups += 1;
+        }
+        if ups > cur_modpath.len() {
+            return None;
+        }
+        let mut v = cur_modpath[..cur_modpath.len() - ups].to_vec();
+        v.extend(path[ups..].iter().cloned());
+        v
+    } else {
+        let mut v = cur_modpath.to_vec();
+        v.extend(path.iter().cloned());
+        v
+    };
+    if out.last().is_some_and(|s| s == "self") {
+        return None;
+    }
+    out.retain(|s| s != "self");
+    (out.len() >= 2).then_some(out)
 }
 
 struct ModSource {
@@ -1213,6 +1297,12 @@ pub fn analyze_items(
         }
     }
 
+    let mod_is_pub: BTreeMap<(String, Vec<String>), bool> = mod_sources
+        .iter()
+        .map(|s| ((s.ident.clone(), s.modpath.clone()), s.pub_mod))
+        .collect();
+    let mut private_reexports: BTreeMap<(String, Vec<String>), Vec<PrivateReexportEdge>> =
+        BTreeMap::new();
     let mut file_meta: BTreeMap<String, ItemFileMeta> = BTreeMap::new();
     let mut reexports: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut pub_aliases: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
@@ -1234,33 +1324,75 @@ pub fn analyze_items(
         };
         let mut i = 0;
         while i < toks.len() {
-            let (ve, has_vis) = if is_ident(&toks[i], "pub") {
+            let (ve, has_vis, bare_pub_use) = if is_ident(&toks[i], "pub") {
                 if toks.get(i + 1).is_some_and(|n| is_punct(n, '(')) {
-                    (group_end(toks, i + 1), true)
+                    (group_end(toks, i + 1), true, false)
                 } else {
-                    (i + 1, true)
+                    (i + 1, true, true)
                 }
             } else {
-                (i, false)
+                (i, false, false)
             };
             if toks.get(ve).is_some_and(|n| is_ident(n, "use")) {
                 let end = (ve + 1..toks.len())
                     .find(|&j| is_punct(&toks[j], ';'))
                     .unwrap_or(toks.len());
                 for (path, alias) in use_leaves_with_alias(&toks[ve + 1..end]) {
+                    if bare_pub_use
+                        && mpath.first().is_none_or(|s| s != "<main>")
+                        && let Some(resolved) =
+                            resolve_same_crate_use_path(ident, mpath, &path, &idents)
+                    {
+                        let (target_modpath, item_name) = resolved.split_at(resolved.len() - 1);
+                        let target_key = (ident.clone(), target_modpath.to_vec());
+                        if mod_is_pub.get(&target_key) == Some(&false) {
+                            private_reexports.entry(target_key).or_default().push(
+                                PrivateReexportEdge {
+                                    export_modpath: mpath.clone(),
+                                    exporter_is_pub: *pubm,
+                                    item_name: item_name[0].clone(),
+                                    exported_as: alias.clone(),
+                                },
+                            );
+                        }
+                    }
                     let Some(first) = path.first() else { continue };
-                    let root_c = if matches!(first.as_str(), "crate" | "self" | "super") {
-                        ident.clone()
-                    } else if idents.contains(first) {
-                        first.clone()
-                    } else {
-                        continue;
-                    };
-                    let rest: Vec<String> = path[1..]
-                        .iter()
-                        .filter(|s| !matches!(s.as_str(), "self" | "super" | "crate"))
-                        .cloned()
-                        .collect();
+                    let (root_c, rest): (String, Vec<String>) =
+                        if matches!(first.as_str(), "crate" | "self" | "super") {
+                            (
+                                ident.clone(),
+                                path[1..]
+                                    .iter()
+                                    .filter(|s| !matches!(s.as_str(), "self" | "super" | "crate"))
+                                    .cloned()
+                                    .collect(),
+                            )
+                        } else if idents.contains(first) {
+                            (
+                                first.clone(),
+                                path[1..]
+                                    .iter()
+                                    .filter(|s| !matches!(s.as_str(), "self" | "super" | "crate"))
+                                    .cloned()
+                                    .collect(),
+                            )
+                        } else {
+                            let mut child_mod = mpath.clone();
+                            child_mod.push(first.clone());
+                            if mod_is_pub.contains_key(&(ident.clone(), child_mod)) {
+                                (
+                                    ident.clone(),
+                                    path.iter()
+                                        .filter(|s| {
+                                            !matches!(s.as_str(), "self" | "super" | "crate")
+                                        })
+                                        .cloned()
+                                        .collect(),
+                                )
+                            } else {
+                                continue;
+                            }
+                        };
                     if rest.last().is_some_and(|s| s == "*") {
                         meta.globs
                             .entry(root_c.clone())
@@ -1448,11 +1580,54 @@ pub fn analyze_items(
         }
     }
 
+    // Resolve public module paths for `pub` items defined inside private
+    // submodules and re-exported via bare `pub use` (e.g., `mod sage; pub use
+    // sage::{SageEdition, ...};`). Chains stop at the first public module so
+    // re-exporting from an already-public module never duplicates items.
+    let mut unit_public_exports: Vec<Vec<(Vec<String>, String)>> = vec![Vec::new(); units.len()];
+    for (idx, u) in units.iter().enumerate() {
+        if u.pub_mod || !u.bare_pub || !matches!(u.kind, "fn" | "struct" | "enum") {
+            continue;
+        }
+        let Some(orig_name) = &u.name else { continue };
+        let mut visited: BTreeSet<(Vec<String>, String)> =
+            BTreeSet::from([(u.modpath.clone(), orig_name.clone())]);
+        let mut pending: std::collections::VecDeque<(Vec<String>, String)> =
+            std::collections::VecDeque::from([(u.modpath.clone(), orig_name.clone())]);
+        let mut exports: BTreeSet<(Vec<String>, String)> = BTreeSet::new();
+        while let Some((cur_mod, cur_name)) = pending.pop_front() {
+            let Some(edges) = private_reexports.get(&(u.ident.clone(), cur_mod)) else {
+                continue;
+            };
+            for edge in edges {
+                if edge.item_name != cur_name && edge.item_name != "*" {
+                    continue;
+                }
+                let next_name = if edge.item_name == "*" {
+                    cur_name.clone()
+                } else {
+                    edge.exported_as.clone().unwrap_or_else(|| cur_name.clone())
+                };
+                if edge.exporter_is_pub {
+                    exports.insert((edge.export_modpath.clone(), next_name));
+                } else if visited.insert((edge.export_modpath.clone(), next_name.clone())) {
+                    pending.push_back((edge.export_modpath.clone(), next_name));
+                }
+            }
+        }
+        unit_public_exports[idx] = exports.into_iter().collect();
+    }
+
     let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut impl_units: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (idx, u) in units.iter().enumerate() {
         if let Some(n) = &u.name {
             by_name.entry(n.clone()).or_default().push(idx);
+            for (_, exp_name) in &unit_public_exports[idx] {
+                if exp_name != n {
+                    by_name.entry(exp_name.clone()).or_default().push(idx);
+                }
+            }
         } else if u.kind == "impl" {
             for h in &u.impl_headers {
                 impl_units.entry(h.clone()).or_default().push(idx);
@@ -1493,6 +1668,7 @@ pub fn analyze_items(
                             fm,
                             &u_cur.file,
                             &units[target],
+                            &unit_public_exports[target],
                             &reexported_by,
                             &pub_aliases,
                         )
@@ -1535,24 +1711,37 @@ pub fn analyze_items(
         if ROOTS.contains(&u.crate_name.as_str()) || !SCANNED_LAYERS.contains(&u.layer.as_str()) {
             continue;
         }
-        if !u.pub_mod || u.modpath.first().is_some_and(|s| s == "<main>") {
-            continue;
-        }
         if !u.bare_pub || !matches!(u.kind, "fn" | "struct" | "enum") {
             continue;
         }
-        let Some(name) = &u.name else { continue };
-        let module_path = std::iter::once(u.ident.as_str())
-            .chain(u.modpath.iter().map(String::as_str))
-            .collect::<Vec<_>>()
-            .join("::");
-        out.push(ItemReach {
-            path: format!("{module_path}::{name}"),
-            module_path,
-            kind: u.kind,
-            file: u.file.clone(),
-            reached: reached[idx],
-        });
+        if u.pub_mod && u.modpath.first().is_none_or(|s| s != "<main>") {
+            let Some(name) = &u.name else { continue };
+            let module_path = std::iter::once(u.ident.as_str())
+                .chain(u.modpath.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join("::");
+            out.push(ItemReach {
+                path: format!("{module_path}::{name}"),
+                module_path,
+                kind: u.kind,
+                file: u.file.clone(),
+                reached: reached[idx],
+            });
+        } else if !u.pub_mod {
+            for (exp_modpath, exp_name) in &unit_public_exports[idx] {
+                let module_path = std::iter::once(u.ident.as_str())
+                    .chain(exp_modpath.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join("::");
+                out.push(ItemReach {
+                    path: format!("{module_path}::{exp_name}"),
+                    module_path,
+                    kind: u.kind,
+                    file: u.file.clone(),
+                    reached: reached[idx],
+                });
+            }
+        }
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
     // Deduplicate identical cfg-branched declarations in the same module if any exist:
@@ -1869,6 +2058,95 @@ fn test_only_caller_does_not_count_as_reachable() {
     )
     .expect("verif registry");
     assert!(check_items(&items, &verif_reg, &read, Some("2026-11-11")).is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn pub_use_from_private_submodule_is_tracked_and_enforced() {
+    let (crates, mut files) = tests::fixture();
+    // Private submodule re-exported through public `fa_lib::fold`:
+    // `reached_hidden` is called by `fa-cli`, `unreached_hidden` is test-only.
+    files
+        .get_mut("crates/fa-lib/src/fold.rs")
+        .expect("fold.rs")
+        .push_str("\nmod inner;\npub use inner::{HiddenKind, reached_hidden, unreached_hidden};\n");
+    files.insert(
+        "crates/fa-lib/src/fold/inner.rs".into(),
+        "pub enum HiddenKind { A }\npub fn reached_hidden() {}\npub fn unreached_hidden() -> HiddenKind { HiddenKind::A }\n".into(),
+    );
+    files
+        .get_mut("crates/fa/src/book.rs")
+        .expect("book.rs")
+        .push_str("\npub fn call_hidden() { use fa_lib::fold; fold::reached_hidden(); }\n");
+    files
+        .get_mut("crates/fa-cli/src/main.rs")
+        .expect("main.rs")
+        .push_str("\nfn use_hidden() { fa::book::call_hidden(); }\n");
+    // Re-exporting from an already-public module must not duplicate items.
+    files
+        .get_mut("crates/fa-lib/src/lib.rs")
+        .expect("lib.rs")
+        .push_str("\npub use fold::fold_all;\n");
+    files.insert(
+        "crates/fa-lib/tests/it.rs".into(),
+        "#[test]\nfn ext() { let _ = fa_lib::fold::unreached_hidden(); let _: fa_lib::fold::HiddenKind = fa_lib::fold::HiddenKind::A; }\n".into(),
+    );
+
+    let read = |p: &str| files.get(p).cloned();
+    let items = analyze_items(&crates, &read);
+
+    assert!(
+        items
+            .iter()
+            .any(|it| it.path == "fa_lib::fold::reached_hidden" && it.reached),
+        "private submodule item reached through re-exporting pub module must be reached: {items:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|it| it.path == "fa_lib::fold::unreached_hidden" && !it.reached),
+        "unreached private submodule re-export must be detected: {items:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|it| it.path == "fa_lib::fold::HiddenKind" && !it.reached),
+        "unreached private submodule enum re-export must be detected: {items:?}"
+    );
+    assert!(
+        !items.iter().any(|it| it.path == "fa_lib::fold_all"),
+        "re-export from an already-public module must not emit duplicate item: {items:?}"
+    );
+
+    // Planted negative: unregistered private-submodule pub re-exports fail the gate.
+    let base_reg = UnwiredModules::from_text(
+        "schema_version = 1\n[[unwired]]\npath = \"fa_lib::commented\"\nowner_bead = \"fa-1\"\nreason = \"r\"\nexpires = \"2026-12-15\"\n[[unwired]]\npath = \"fa_lib::orphan\"\nowner_bead = \"fa-1\"\nreason = \"r\"\nexpires = \"2026-12-15\"\n",
+    )
+    .expect("base registry");
+    let fails = check_items(&items, &base_reg, &read, Some("2026-11-11"));
+    assert_eq!(fails.len(), 2, "{fails:?}");
+    assert!(
+        fails
+            .iter()
+            .any(|f| f.contains("unreached item fa_lib::fold::HiddenKind")),
+        "{fails:?}"
+    );
+    assert!(
+        fails
+            .iter()
+            .any(|f| f.contains("unreached item fa_lib::fold::unreached_hidden")),
+        "{fails:?}"
+    );
+
+    // Registering both as verification_item at their public path passes.
+    let verif_reg = UnwiredModules::from_text(
+        "schema_version = 1\n[[unwired]]\npath = \"fa_lib::commented\"\nowner_bead = \"fa-1\"\nreason = \"r\"\nexpires = \"2026-12-15\"\n[[unwired]]\npath = \"fa_lib::orphan\"\nowner_bead = \"fa-1\"\nreason = \"r\"\nexpires = \"2026-12-15\"\n[[verification_item]]\npath = \"fa_lib::fold::HiddenKind\"\nconsumer = \"crates/fa-lib/tests/it.rs\"\nreason = \"test-only\"\n[[verification_item]]\npath = \"fa_lib::fold::unreached_hidden\"\nconsumer = \"crates/fa-lib/tests/it.rs\"\nreason = \"test-only\"\n",
+    )
+    .expect("verif registry");
+    assert!(
+        check_items(&items, &verif_reg, &read, Some("2026-11-11")).is_empty(),
+        "registered verification items for private-submod re-exports must pass"
+    );
 }
 
 #[cfg(test)]

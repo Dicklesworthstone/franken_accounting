@@ -1423,6 +1423,10 @@ impl ToolSpec {
                         "draft":{"pattern":"\\S"},"instrument":{"pattern":"\\S"}}}
             }]);
             schema["oneOf"] = json!([
+                {"required": ["draft"],
+                 "properties":{"draft":{"pattern":"\\S"},"instrument":{"pattern":"\\S"}},
+                 "not": {"anyOf":[{"required":["import"]},{"required":["text"]},{"required":["bank_format"]},
+                    {"required":["layout"]},{"required":["expect_manifest"]},{"required":["previous_import"]}]}},
                 {"required": ["import"], "not": {"anyOf": [{"required":["text"]}, {"required":["bank_format"]}, {"required":["layout"]},
                     {"required":["expect_manifest"]}, {"required":["previous_import"]}, {"required":["instrument"], "not":{"required":["draft"]}}]}},
                 {"required": ["text", "bank_format", "draft", "instrument"],
@@ -1898,9 +1902,11 @@ impl ToolSpec {
                     fix: "pass the original draft, instrument and draft:<manifest_oid> under full source authority".into(),
                 });
             }
-            let retained = nonempty("import")
+            let sealed = !obj.contains_key("import") && nonempty("draft");
+            let retained = (nonempty("import") || sealed)
                 && !obj.contains_key("text")
                 && !obj.contains_key("bank_format")
+                && !obj.contains_key("layout")
                 && !obj.contains_key("expect_manifest")
                 && !obj.contains_key("previous_import")
                 && (!obj.contains_key("draft") || nonempty("draft"))
@@ -1915,8 +1921,8 @@ impl ToolSpec {
                 || (obj.contains_key("as_known_at") && !nonempty("as_known_at"))
             {
                 return Err(ArgError {
-                    message: "fa_bank_match requires one retained or supplied source".into(),
-                    fix: "pass import (instrument also requires draft), or pass text, bank_format, instrument and draft. Only supplied input accepts previous_import. To repeat a preview add both as_known_at and expect_manifest".into(),
+                    message: "fa_bank_match requires one sealed, retained or supplied source".into(),
+                    fix: "pass draft for a unique sealed statement, import for retained evidence, or text, bank_format, instrument and draft for a preview. Only supplied input accepts previous_import. To repeat a preview add both as_known_at and expect_manifest".into(),
                 });
             }
         }
@@ -3940,6 +3946,21 @@ mod tests {
         }
         let matching = mcp.tool_by_wire("fa_bank_match").expect("bank match");
         let schema = matching.input_schema(&mcp, reg);
+        let lookup = matching
+            .invocation(&mcp, reg, &json!({"draft":"march"}))
+            .unwrap();
+        assert_eq!(lookup.argv, ["bank", "match", "--draft", "march", "--json"]);
+        assert!(lookup.stdin.is_none());
+        assert_eq!(schema["oneOf"][0]["required"], json!(["draft"]));
+        assert!(
+            matching
+                .invocation(
+                    &mcp,
+                    reg,
+                    &json!({"draft":"march","instrument":"OPERATING","as_known_at":"15"})
+                )
+                .is_ok()
+        );
         assert_eq!(
             schema["properties"]["previous_import"]["pattern"],
             json!("^(D:)?[0-9a-fA-F]{64}$")
@@ -3951,6 +3972,12 @@ mod tests {
             json!("^(D:)?[0-9a-fA-F]{64}$")
         );
         for invalid in [
+            json!({"draft":" "}),
+            json!({"draft":"march","instrument":""}),
+            json!({"draft":"march","import":""}),
+            json!({"draft":"march","text":"partial"}),
+            json!({"draft":"march","expect_manifest":"ab".repeat(32)}),
+            json!({"draft":"march","previous_import":"cd".repeat(32)}),
             json!({"import":"  "}),
             json!({"import":"draft:bad","draft":"march","instrument":"OPERATING"}),
             json!({"import":format!("draft:{}", "dd".repeat(32)), "draft":"march"}),

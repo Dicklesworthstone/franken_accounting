@@ -2436,3 +2436,53 @@ fn verify_translated_multi_book_with_closing_and_adjustments_rejects_tamper() {
         .is_err()
     );
 }
+
+#[test]
+fn verify_base_currency_multi_book_with_closing_and_adjustments_rejects_tamper() {
+    let (units, mut input, _) = fixture();
+    let usd = units.by_code("USD").unwrap().id.0;
+    let foreign = &mut input.members[1];
+    foreign.functional_unit = usd;
+    for source in foreign.stock.iter_mut().chain(foreign.income.iter_mut()) {
+        source.unit_id = usd;
+    }
+    let closing = close_fixture_income(&mut input.members[0]);
+    let adjustments = group_expense(&input);
+
+    let run = consolidate_multi_book_with_closing(&input, std::slice::from_ref(&closing)).unwrap();
+    verify_multi_book_run_with_closing(&input, std::slice::from_ref(&closing), &run).unwrap();
+
+    // Negative control: tampering with a claimed base-currency closing run digest must fail replay.
+    let mut tampered = run.clone();
+    tampered.input_digest.0[0] ^= 1;
+    assert!(
+        verify_multi_book_run_with_closing(&input, std::slice::from_ref(&closing), &tampered)
+            .is_err()
+    );
+
+    let adjusted = consolidate_multi_book_with_closing_and_adjustments(
+        &input,
+        std::slice::from_ref(&closing),
+        &adjustments,
+    )
+    .unwrap();
+    verify_multi_book_run_with_closing_and_adjustments(
+        &input,
+        std::slice::from_ref(&closing),
+        &adjustments,
+        &adjusted,
+    )
+    .unwrap();
+
+    let mut tampered_adjusted = adjusted.clone();
+    tampered_adjusted.input_digest.0[0] ^= 1;
+    assert!(
+        verify_multi_book_run_with_closing_and_adjustments(
+            &input,
+            &[closing],
+            &adjustments,
+            &tampered_adjusted,
+        )
+        .is_err()
+    );
+}

@@ -388,3 +388,33 @@ reason = "Closing-and-adjustment translated multi-book replay verifier exercised
 path = "fa::consolidation::multi_book::verify_translated_multi_book_run_with_options"
 consumer = "crates/fa/src/consolidation/multi_book.rs"
 reason = "Unified options translated multi-book cocycle and replay verifier exercised by fa acceptance tests (fa-r8zg.2)."
+
+[[verification_item]]
+path = "fa::consolidation::multi_book::verify_multi_book_run_with_closing"
+consumer = "crates/fa/tests/multi_book_translation.rs"
+reason = "Base-currency closing-attributed multi-book replay verifier exercised by crates/fa/tests/multi_book_translation.rs (positive + tampered-digest negative control; newly surfaced when xtask reachability closed the private-submodule pub use blind spot, fa-r8zg.5)."
+
+[[verification_item]]
+path = "fa::consolidation::multi_book::verify_multi_book_run_with_closing_and_adjustments"
+consumer = "crates/fa/tests/multi_book_translation.rs"
+reason = "Base-currency closing-and-adjustment multi-book replay verifier exercised by crates/fa/tests/multi_book_translation.rs (positive + tampered-digest negative control; newly surfaced when xtask reachability closed the private-submodule pub use blind spot, fa-r8zg.5)."
+
+[[verification_item]]
+path = "fa::scenario::scenario_math_request"
+consumer = "crates/fa/src/scenario/certificate/portable_tests.rs"
+reason = "Default additive-method convenience wrapper around scenario_math_request_for_method exercised by crates/fa/src/scenario/certificate/portable_tests.rs; CLI/MCP call scenario_math_request_for_diff."
+
+[[verification_item]]
+path = "fa_journal::bank::prepare_bank_reconciliation"
+consumer = "crates/fa-journal/tests/bank_matches/reconciliation_guard.rs"
+reason = "No-outstanding convenience wrapper around prepare_bank_reconciliation_with_outstanding exercised by crates/fa-journal/tests/bank_matches/reconciliation_guard.rs."
+
+[[verification_item]]
+path = "fa_journal::carrying::prepare_fx_settlement_with_differences_in_draft"
+consumer = "crates/fa-journal/tests/genesis/carrying/differences.rs"
+reason = "Single-request FX settlement-difference draft planner exercised by crates/fa-journal/tests/genesis/carrying/differences.rs; facade calls prepare_fx_settlement_group_with_differences_in_draft."
+
+[[verification_item]]
+path = "fa_journal::import::document_sources"
+consumer = "crates/fa/src/bank/provenance_tests.rs"
+reason = "Document provenance source-OID extractor exercised by crates/fa/src/bank/provenance_tests.rs."

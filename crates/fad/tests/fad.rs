@@ -2950,6 +2950,20 @@ fn hosted_agent_seals_march_and_reviewer_reopens_the_same_twenty_lines() {
     let event = parse(result.trim()).unwrap();
     let review = event.get("data").unwrap();
     assert_eq!(review.get("continuity"), Some(&s("draft_only")));
+    let by_name = ok(&[
+        "bank",
+        "match",
+        "--draft",
+        "march",
+        "--date-window",
+        "0",
+        "--grant",
+        "privileged",
+        "--book",
+        b,
+        "--json",
+    ]);
+    assert_eq!(parse(by_name.trim()).unwrap().get("data"), Some(review));
     assert_eq!(review.get("closing_difference"), Some(&s("0.00 USD")));
     assert_eq!(
         review.get("unchanged_exact_lines"),

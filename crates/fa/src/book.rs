@@ -5730,6 +5730,20 @@ impl Book {
         )))
     }
 
+    pub(crate) fn unique_draft_bank_source(
+        &self,
+        capability: &fa_journal::Capability,
+        request: &fa_journal::DraftRehearsalRequest,
+        instrument: Option<VId>,
+    ) -> Outcome<(VId, fa_model::Oid)> {
+        let cx = self.purposes();
+        with_store!(&self.store, core => core.query(&cx, |db, book| {
+            Ok(fa_journal::draft::bank::unique_source(
+                db, &cx, book, capability, request, instrument,
+            )?)
+        }))
+    }
+
     pub(crate) fn read_draft_bank_source(
         &self,
         capability: &fa_journal::Capability,

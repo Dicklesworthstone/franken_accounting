@@ -3856,6 +3856,13 @@ fn agent_can_retain_a_draft_statement_but_cannot_disclose_it_over_stdio() {
     assert!(error, "{denied}");
     assert_eq!(structured_error(&denied)["refusal_id"], json!("FA-REF-011"));
     assert!(!denied.contains("PRIVATE-1"));
+    for draft in ["march", "absent"] {
+        let (error, denied, _) = call_tool(&mut agent, "fa_bank_match", json!({"draft":draft}));
+        assert!(error, "{denied}");
+        assert_eq!(structured_error(&denied)["refusal_id"], json!("FA-REF-011"));
+        assert!(!denied.contains("PRIVATE-1"));
+        assert!(!denied.contains(first["manifest_oid"].as_str().unwrap()));
+    }
     assert_eq!(agent.finish(), 0);
     let authorized = cli_data(&[
         "bank",

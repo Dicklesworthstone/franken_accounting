@@ -2949,13 +2949,20 @@ fa bank match - --bank-format camt053 --draft close-03 --instrument OPERATING --
 # for another reviewer, the draft owner can seal an unlinked UTF-8 CAMT.053 file
 # of at most 65,340 bytes. Use the same actor that opened the draft.
 fa bank import stmt-2026-03.camt053.xml --draft close-03 --instrument OPERATING --bank-format camt053 --expect-manifest <manifest_oid> --book acme.fabook --json
-# Copy manifest_oid from bank_draft_imported. The prefix selects only this draft.
+# An authorized reviewer can reopen the only sealed statement by draft name.
+fa bank match --draft close-03 --grant privileged --book acme.fabook --json
+# If several banks are present, narrow the selection with --instrument.
+# For multiple statements on one bank, use manifest_oid from bank_draft_imported.
 fa bank match --draft close-03 --instrument OPERATING --import draft:<manifest_oid> --grant privileged --book acme.fabook --json
 # This review needs no file. Add --as-known-at <known_at> for historical replay.
 # A draft_only statement contributes no posting. Its control joins the review
 # witness when the draft has monetary plans. MCP can supply text and draft to
 # fa_bank_import, but current launch profiles cannot disclose sealed statements.
 # For native confirmation, import the original file separately with the same pin.
+# In the JSON response, date_suggestions lists a cash leg only when it is
+# strictly closest to the booking date among several eligible legs and no
+# other statement line competes for them. Each suggestion has its own replayable
+# decision card. The line stays ambiguous and cannot be confirmed from this review.
 # An authorized importer can pin the interpretation to the preview's manifest_oid.
 fa bank import stmt-2026-03.camt053.xml --bank-format camt053 --instrument OPERATING --expect-manifest <manifest_oid> --book acme.fabook --json
 # In MCP pass expect_manifest to fa_bank_import. Changed bytes, ledger mapping, parser,

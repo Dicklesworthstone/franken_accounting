@@ -211,7 +211,20 @@ pub struct BankMatchReport {
     pub verified_predecessors: usize,
 }
 
-/// An opening comparison has no Plan records. Its identity cannot be used
+/// An advisory choice among several eligible cash legs. It never replaces
+/// the pinned proposal and cannot be used as a confirmation.
+#[derive(Clone, Debug)]
+pub struct BankDraftSuggestion {
+    pub line_ordinal: u32,
+    pub entry_ref: fa_model::EntryRef,
+    pub leg_ordinal: u16,
+    pub candidate_ordinal: u64,
+    pub date_delta_days: u32,
+    pub decision_card: fa_policy::DecisionCard,
+    pub suggestion_digest: [u8; 32],
+}
+
+/// An opening comparison has no monetary Plan records. Its identity cannot be used
 /// as the source of a reviewed promotion, even after a first plan is added.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BankDraftSource {

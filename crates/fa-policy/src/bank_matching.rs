@@ -835,6 +835,68 @@ pub fn match_bank_lines(
     Ok(out)
 }
 
+/// Review an isolated ambiguity using the original, unoccupied cash legs
+/// in card order. The caller rules out competition from other lines. Replay
+/// the pinned proposal before considering the analytic decision. Neither
+/// the ordinal tie-break nor a counterparty bonus justifies a date hint.
+pub fn suggest_closest_bank_leg(
+    line: &BankStatementLine,
+    pinned: &ReconciliationMatch,
+    choices: &[&BookCandidateEntry],
+    enforced_policy_epoch: [u8; 32],
+    max_date_window_days: i32,
+) -> Result<Option<ReconciliationMatch>, ReconciliationError> {
+    if choices.len() < 2 {
+        return Ok(None);
+    }
+    let mut previous = None;
+    for entry in choices {
+        if previous.is_some_and(|ordinal| ordinal >= entry.entry_ordinal)
+            || !pinned_bank_candidate(line, entry, max_date_window_days)?
+        {
+            return Err(ReconciliationError::InvalidField("pinned cash leg"));
+        }
+        previous = Some(entry.entry_ordinal);
+    }
+    let oid = line.oid()?;
+    let reference = normalize_reference(&line.reference);
+    let party = normalize_counterparty(&line.counterparty);
+    let replay = |pinned_fallback_only| {
+        match_line(
+            line,
+            oid,
+            &reference,
+            &party,
+            choices.iter().copied(),
+            &MatcherConfig {
+                policy_epoch: Some(enforced_policy_epoch),
+                enforced_policy_epoch,
+                max_date_window_days,
+                pinned_fallback_only,
+                advisory_learned_scores_bps: BTreeMap::new(),
+            },
+            pinned.principal,
+        )
+    };
+    if replay(true)? != *pinned {
+        return Err(ReconciliationError::InvalidField("pinned bank proposal"));
+    }
+    let distance =
+        |entry: &BookCandidateEntry| line.booking_date.0.abs_diff(entry.effective_date.0);
+    let Some(nearest) = choices.iter().min_by_key(|entry| distance(entry)) else {
+        return Ok(None);
+    };
+    if choices.iter().any(|entry| {
+        entry.entry_ordinal != nearest.entry_ordinal && distance(entry) == distance(nearest)
+    }) {
+        return Ok(None);
+    }
+    let ranked = replay(false)?;
+    Ok((!ranked.decision_card.used_fallback()
+        && ranked.matched_entry_ordinal == Some(nearest.entry_ordinal))
+    .then_some(ranked))
+}
+
 fn match_line<'a>(
     line: &BankStatementLine,
     line_oid: Oid,
@@ -1017,6 +1079,45 @@ mod tests {
             pinned_fallback_only: pinned,
             advisory_learned_scores_bps: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn date_advice_replays_the_original_proposal_and_requires_a_strict_minimum() {
+        let source = line(0, 1200, 10, "invoice");
+        let far = entry(7, 1200, 7, "invoice");
+        let near = entry(23, 1200, 11, "invoice");
+        let propose = |entries: &[BookCandidateEntry]| {
+            match_bank_lines(
+                core::slice::from_ref(&source),
+                entries,
+                &config(true),
+                VId(30),
+            )
+            .unwrap()
+            .pop()
+            .unwrap()
+        };
+        let suggest = |pinned: &ReconciliationMatch, entries: &[&BookCandidateEntry]| {
+            suggest_closest_bank_leg(&source, pinned, entries, [19; 32], 5)
+        };
+        let mut pinned = propose(&[far.clone(), near.clone()]);
+        let choices = [&far, &near];
+        let advice = suggest(&pinned, &choices).unwrap().unwrap();
+        assert_eq!(pinned.matched_entry_ordinal, Some(7));
+        assert_eq!(advice.matched_entry_ordinal, Some(23));
+        assert_eq!(advice.book_entry_refs, vec![near.entry_ref]);
+        assert!(advice.decision_card.verify_replay([19; 32]).is_ok());
+        let other = entry(42, 1200, 9, "invoice");
+        let tie = propose(&[far.clone(), near.clone(), other.clone()]);
+        assert_eq!(suggest(&tie, &[&far, &near, &other]).unwrap(), None);
+        assert!(suggest(&tie, &choices).is_err());
+        assert!(suggest(&pinned, &[&far, &far]).is_err());
+        assert!(suggest(&pinned, &[&far, &entry(23, 1201, 11, "invoice")]).is_err());
+        pinned.decision_card.features[0].value += 1;
+        assert!(matches!(
+            suggest(&pinned, &choices),
+            Err(ReconciliationError::InvalidField("pinned bank proposal"))
+        ));
     }
 
     #[test]

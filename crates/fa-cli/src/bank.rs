@@ -669,6 +669,7 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     enum Input<'a> {
         Retained(Oid),
+        UniqueDraft(&'a str),
         Sealed {
             name: &'a str,
             instrument: &'a str,
@@ -682,8 +683,17 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let expected = expected_manifest(args)?;
     let previous_manifest = previous_manifest(args)?;
-    let input = match (args.positional.as_slice(), args.flag("--bank-format")) {
-        ([_, _], None) if expected.is_none() && previous_manifest.is_none() => {
+    let input = match (
+        args.positional.as_slice(),
+        args.flag("--bank-format"),
+        args.flag("--import"),
+    ) {
+        ([_, _], None, None)
+            if expected.is_none() && previous_manifest.is_none() && draft.is_some() =>
+        {
+            Input::UniqueDraft(required(args, "--draft", MATCH_EXAMPLE)?)
+        }
+        ([_, _], None, _) if expected.is_none() && previous_manifest.is_none() => {
             let source = required(args, "--import", MATCH_EXAMPLE)?;
             if let Some(oid) = source.strip_prefix("draft:") {
                 if oid.len() != 64 {
@@ -701,7 +711,7 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 Input::Retained(Oid(crate::document::hex32(source, "--import")?))
             }
         }
-        ([_, _, path], Some(format)) if path == "-" && args.flag("--import").is_none() => {
+        ([_, _, path], Some(format), None) if path == "-" => {
             let selected = args
                 .flag("--as-known-at")
                 .or_else(|| args.flag("--known-at"));
@@ -720,7 +730,7 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         _ => {
             return Err(usage(
-                "bank match requires either a retained --import or a supplied draft preview. Only the supplied preview accepts --expect-manifest or --previous-import",
+                "bank match requires a sealed draft statement, a retained --import or a supplied draft preview. Only the supplied preview accepts --expect-manifest or --previous-import",
                 PREVIEW_EXAMPLE,
             ));
         }
@@ -754,7 +764,7 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     })?;
     let capability = ctx.capability(args, &["read", "reconcile"])?;
     admit(&capability, false)?;
-    if matches!(input, Input::Sealed { .. }) {
+    if matches!(input, Input::Sealed { .. } | Input::UniqueDraft(_)) {
         fa_journal::draft::bank::admit_disclosure(&capability).map_err(fa::BookError::from)??;
     }
     // Admit current authority and resolve --as-known-at before response
@@ -816,6 +826,16 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let request = statement
                 .ok_or_else(|| Fail::Internal("missing admitted statement input".into()))?;
             rehearsal = book.review_draft_bank_input(&capability, draft, instrument, request)??;
+            (&rehearsal.rehearsed, Some(&rehearsal))
+        }
+        Input::UniqueDraft(name) => {
+            rehearsal = book.review_unique_draft_statement(
+                &capability,
+                name,
+                instrument,
+                known_at,
+                date_window_days,
+            )??;
             (&rehearsal.rehearsed, Some(&rehearsal))
         }
         Input::Sealed {
@@ -1165,9 +1185,38 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ("proposals", Json::Arr(rows)),
         ("outstanding", Json::Arr(outstanding)),
     ];
+    let mut suggestion_count = 0;
     if let Some(review) = review {
         let body = review.source.body();
         let unit = report.manifest.unit;
+        let mut suggestions = Vec::new();
+        for advice in review.date_suggestions()? {
+            let card = advice
+                .decision_card
+                .canonical_bytes()
+                .map_err(|e| Fail::Internal(format!("bank suggestion card: {e}")))?;
+            let digest = advice
+                .decision_card
+                .digest()
+                .map_err(|e| Fail::Internal(format!("bank suggestion digest: {e}")))?;
+            suggestions.push(obj(vec![
+                ("line_ordinal", Json::Int(i128::from(advice.line_ordinal))),
+                ("entry_ref", entry_ref_json(&advice.entry_ref)),
+                ("leg_ordinal", Json::Int(i128::from(advice.leg_ordinal))),
+                (
+                    "candidate_ordinal",
+                    Json::Int(i128::from(advice.candidate_ordinal)),
+                ),
+                (
+                    "date_delta_days",
+                    Json::Int(i128::from(advice.date_delta_days)),
+                ),
+                ("decision_card", s(hex(&card))),
+                ("decision_card_digest", s(hex(&digest))),
+                ("suggestion_digest", s(hex(&advice.suggestion_digest))),
+            ]));
+        }
+        suggestion_count = suggestions.len();
         let ordinals = |lines: &[u32]| {
             Json::Arr(
                 lines
@@ -1223,6 +1272,7 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 "lost_exact_lines",
                 ordinals(&review.comparison.lost_exact_lines),
             ),
+            ("date_suggestions", Json::Arr(suggestions)),
         ]);
     }
     let max_inline = crate::verbs::registry()
@@ -1271,7 +1321,7 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "After authorized promotion run bank match again without --draft.".to_owned()
         };
         ctx.out.event("bank_draft_matches_proposed", fields, &format!(
-            "draft {} at {} for {} with {} planned entries. Closing difference changes from {} to {}. Unique exact proposals include {} unchanged and {} added. {} lost uniqueness. {matched} proposed, {ambiguous_count} ambiguous, {unmatched_count} unmatched, {confirmed_count} previously confirmed, {occupied_count} occupied. Review only. {next}",
+            "draft {} at {} for {} with {} planned entries. Closing difference changes from {} to {}. Unique exact proposals include {} unchanged and {} added. {} lost uniqueness. {matched} proposed, {ambiguous_count} ambiguous, {unmatched_count} unmatched, {confirmed_count} previously confirmed, {occupied_count} occupied. {suggestion_count} date suggestions for ambiguous lines. Review only. {next}",
             review.source.body().name, source_at.0, report.account_code, review.draft_entries.len(),
             render_amount(review.trunk.closing_difference, report.manifest.unit, &book)?,
             render_amount(report.closing_difference, report.manifest.unit, &book)?,

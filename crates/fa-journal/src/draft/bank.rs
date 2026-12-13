@@ -125,17 +125,29 @@ fn retained<V: asupersync::fs::Vfs + Clone>(
     let Some(record) = view.bank_sources.iter().find(|r| r.entry_ref.vid == vid) else {
         return Ok(None);
     };
+    let source = load_source(db, record, at)?;
+    if source.manifest != manifest {
+        return Err(corrupt_source());
+    }
+    Ok(Some((record.clone(), source)))
+}
+
+fn load_source<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    record: &DraftSourceRecord,
+    at: CommitSeq,
+) -> Result<Source, KernelError> {
+    let vid = record.entry_ref.vid;
     let row = db.vertex_at(vid, at)?.ok_or_else(corrupt_source)?;
     let entry = crate::entry_storage::decode_at(db, &row, at)?;
     let [(fa_model::entry::DRAFT_INTENT_EXTENSION, bytes)] = entry.proposal.extensions.as_slice()
     else {
         return Err(corrupt_source());
     };
-    let source = Source::decode(bytes)?;
-    if entry.entry_ref(vid) != record.entry_ref || source.manifest != manifest {
+    if entry.entry_ref(vid) != record.entry_ref {
         return Err(corrupt_source());
     }
-    Ok(Some((record.clone(), source)))
+    Source::decode(bytes)
 }
 
 /// Require full disclosure before resolving even the ledger selector.
@@ -156,17 +168,13 @@ pub fn admit_disclosure(capability: &Capability) -> Outcome<()> {
     Ok(Ok(()))
 }
 
-/// Replay requires full BankStatement disclosure even for the original uploader.
-/// Look up only the selected draft's authenticated membership at this prefix.
-pub fn read<V: asupersync::fs::Vfs + Clone>(
+fn admitted_view<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     ctx: &PurposeContexts,
     book: &BookContext,
     capability: &Capability,
     request: &DraftRehearsalRequest,
-    instrument: VId,
-    manifest: Oid,
-) -> Outcome<(DraftSourceRecord, Vec<u8>)> {
+) -> Outcome<DraftView> {
     if let Err(r) = admit_disclosure(capability)? {
         return Ok(Err(r));
     }
@@ -178,8 +186,59 @@ pub fn read<V: asupersync::fs::Vfs + Clone>(
     if let Err(r) = check_name(&request.name) {
         return Ok(Err(r));
     }
-    let (_, view) = match rehearsal::capture_members(db, ctx, book, request)? {
-        Ok(pair) => pair,
+    Ok(rehearsal::capture_members(db, ctx, book, request)?.map(|(_, view)| view))
+}
+
+/// Recover an unambiguous selector from authenticated controls, without
+/// decrypting any statement. Never choose by recency or consult Docket.
+pub fn unique_source<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    request: &DraftRehearsalRequest,
+    instrument: Option<VId>,
+) -> Outcome<(VId, Oid)> {
+    let view = match admitted_view(db, ctx, book, capability, request)? {
+        Ok(view) => view,
+        Err(r) => return Ok(Err(r)),
+    };
+    let mut selected = None;
+    for record in &view.bank_sources {
+        ctx.query()
+            .checkpoint()
+            .map_err(WriteTxnError::Interrupted)?;
+        let source = load_source(db, record, request.known_at)?;
+        if instrument.is_some_and(|vid| vid != source.instrument) {
+            continue;
+        }
+        if selected.is_some() {
+            return Ok(Err(usage(
+                "more than one sealed statement matches this draft selection",
+                "narrow by --instrument or use --instrument and --import draft:<manifest_oid> from bank_draft_imported",
+            )));
+        }
+        selected = Some((source.instrument, source.manifest));
+    }
+    Ok(selected.ok_or_else(|| usage(
+        "no sealed statement matches this open draft at the selected prefix",
+        "check the draft, instrument and prefix, or seal a statement with bank import --draft and --instrument",
+    )))
+}
+
+/// Replay requires full BankStatement disclosure even for the original uploader.
+/// Look up only the selected draft's authenticated membership at this prefix.
+pub fn read<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    request: &DraftRehearsalRequest,
+    instrument: VId,
+    manifest: Oid,
+) -> Outcome<(DraftSourceRecord, Vec<u8>)> {
+    let view = match admitted_view(db, ctx, book, capability, request)? {
+        Ok(view) => view,
         Err(r) => return Ok(Err(r)),
     };
     let Some((record, source)) = retained(db, &view, manifest, request.known_at)?

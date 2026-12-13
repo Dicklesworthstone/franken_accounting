@@ -5,6 +5,86 @@
 use super::*;
 use fa_journal::draft::bank::{BankInput, MAX_XML_BYTES};
 
+impl BankDraftMatchReview {
+    /// Rank only isolated ambiguities. If two statement lines compete for
+    /// even one eligible leg, the order in which the pinned matcher consumed
+    /// candidates could hide an alternative from the second line.
+    pub fn date_suggestions(&self) -> Result<Vec<BankDraftSuggestion>, BookError> {
+        let report = &self.rehearsed;
+        let window = i32::try_from(report.date_window_days)
+            .map_err(|_| corrupt("invalid draft bank date window"))?;
+        let mut suggestions = Vec::new();
+        for (index, eligible) in self.comparison.eligibility.iter().enumerate() {
+            if eligible.cash_legs < 2 || eligible.competing_lines {
+                continue;
+            }
+            let line = report
+                .lines
+                .get(index)
+                .ok_or_else(|| corrupt("missing bank line"))?;
+            let pinned = report
+                .proposals
+                .get(index)
+                .ok_or_else(|| corrupt("missing bank proposal"))?;
+            // The pinned card already holds the full unoccupied candidate
+            // set for this isolated line. Reuse its original ordinals, so a
+            // claim elsewhere cannot renumber or reintroduce a cash leg.
+            if pinned.decision_card.candidates.len() != eligible.cash_legs {
+                return Err(corrupt("incomplete candidate set for isolated bank line"));
+            }
+            let mut choices = Vec::with_capacity(eligible.cash_legs);
+            for choice in &pinned.decision_card.candidates {
+                let leg = usize::try_from(choice.parameter)
+                    .ok()
+                    .and_then(|i| report.candidates.get(i))
+                    .ok_or_else(|| corrupt("invalid review candidate ordinal"))?;
+                if i128::from(leg.candidate.entry_ordinal) != choice.parameter {
+                    return Err(corrupt("renumbered review candidate"));
+                }
+                choices.push(&leg.candidate);
+            }
+            let Some(ranked) = fa_policy::bank_matching::suggest_closest_bank_leg(
+                line,
+                pinned,
+                &choices,
+                report.decision_epoch,
+                window,
+            )
+            .map_err(|e| corrupt(e.to_string()))?
+            else {
+                continue;
+            };
+            let selected = ranked
+                .matched_entry_ordinal
+                .and_then(|n| usize::try_from(n).ok())
+                .and_then(|i| report.candidates.get(i))
+                .ok_or_else(|| corrupt("missing advisory cash leg"))?;
+            let days = line
+                .booking_date
+                .0
+                .abs_diff(selected.candidate.effective_date.0);
+            let digest = domain_digest(
+                b"fa:draft-bank-date-suggestion:v1",
+                &[
+                    &self.proposal_digest(index)?,
+                    &ranked.oid().map_err(|e| corrupt(e.to_string()))?.0,
+                    &selected.leg_ordinal.to_le_bytes(),
+                ],
+            );
+            suggestions.push(BankDraftSuggestion {
+                line_ordinal: line.line_ordinal,
+                entry_ref: selected.candidate.entry_ref,
+                leg_ordinal: selected.leg_ordinal,
+                candidate_ordinal: selected.candidate.entry_ordinal,
+                date_delta_days: days,
+                decision_card: ranked.decision_card,
+                suggestion_digest: digest,
+            });
+        }
+        Ok(suggestions)
+    }
+}
+
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     async fn draft_destination(
         &mut self,
@@ -123,6 +203,56 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
 }
 
 impl crate::Book {
+    /// A reviewer can start from the draft name alone. Resolve the optional
+    /// instrument and the sealed source at one prefix, then replay exactly
+    /// that selection through the same checks as an explicit receipt.
+    pub fn review_unique_draft_statement(
+        &mut self,
+        capability: &Capability,
+        name: &str,
+        instrument: Option<&str>,
+        known_at: Option<CommitSeq>,
+        date_window_days: u32,
+    ) -> Outcome<BankDraftMatchReview> {
+        if let Err(r) = fa_journal::draft::bank::admit_disclosure(capability)? {
+            return Ok(Err(r));
+        }
+        let (at, inventory) = match self.bank_review_instruments(capability, known_at)? {
+            Ok(snapshot) => snapshot,
+            Err(r) => return Ok(Err(r)),
+        };
+        let filter = match instrument
+            .map(|code| unique_bank(&inventory, code))
+            .transpose()
+        {
+            Ok(bank) => bank.map(|row| row.vid),
+            Err(r) => return Ok(Err(r)),
+        };
+        let draft = fa_journal::DraftRehearsalRequest {
+            name: name.to_owned(),
+            known_at: at,
+        };
+        let (vid, manifest_oid) = match self.unique_draft_bank_source(capability, &draft, filter)? {
+            Ok(selection) => selection,
+            Err(r) => return Ok(Err(r)),
+        };
+        let Some(bank) = inventory.instruments.get(&vid) else {
+            return Ok(Err(instrument_refusal(
+                "the sealed statement's instrument is absent at the selected prefix",
+            )));
+        };
+        self.review_sealed_bank_statement(
+            capability,
+            name,
+            &bank.code,
+            BankMatchRequest {
+                manifest_oid,
+                known_at: Some(at),
+                date_window_days,
+            },
+        )
+    }
+
     /// Authenticate the source record and reproduce every parsed line from
     /// the sealed original. There is no fallback to a book-level Document.
     pub fn review_sealed_bank_statement(
