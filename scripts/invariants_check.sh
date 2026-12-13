@@ -138,7 +138,8 @@ done < <(awk -v target_gate="$TARGET_GATE" -v registry_path="$REGISTRY" '
     }
   }
   phase == "transcript" {
-    gsub(/\033\[[0-9;]*m/, "")
+    gsub(/\r/, "")
+    gsub(/\033\[[0-9;]*[A-Za-z]/, "")
     if ($0 ~ /^test result: FAILED|^error: test failed|^error: [0-9]+ targets? failed/) {
       has_failed = 1
     }
@@ -159,6 +160,7 @@ done < <(awk -v target_gate="$TARGET_GATE" -v registry_path="$REGISTRY" '
     next
   }
   phase == "registry" {
+    gsub(/\r/, "")
     if ($0 ~ /^\[\[clause\]\]/) {
       flush_clause()
       in_clause = 1

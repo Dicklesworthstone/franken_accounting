@@ -69,7 +69,11 @@ import sys
 
 log_path, command_rc, phase, inverse, inventory_path = sys.argv[1:]
 command_rc = int(command_rc)
-text = re.sub(r"\x1b\[[0-9;]*m", "", pathlib.Path(log_path).read_text(errors="replace"))
+text = re.sub(
+    r"\x1b\[[0-9;]*[A-Za-z]",
+    "",
+    pathlib.Path(log_path).read_text(errors="replace").replace("\r", ""),
+)
 
 def refuse(detail, code):
     print(f"conformance transcript: {detail}; log={log_path}")
@@ -102,7 +106,7 @@ summaries = re.findall(
 if command_rc not in (0, 101) or len(summaries) != 1:
     refuse("the native suite did not produce one complete result", 2)
 results = re.findall(
-    r"^test ([\w:]+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)(?:,.*)?$",
+    r"^test ([\w:]+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)(?:(?<=ignored), .*)?$",
     text, re.MULTILINE,
 )
 if collections.Counter(name for name, _ in results) != collections.Counter(names):

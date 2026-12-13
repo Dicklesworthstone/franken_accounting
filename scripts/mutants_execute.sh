@@ -101,7 +101,7 @@ run_test() {
 
 strip_ansi_file() {
   local src="$1" dst="$2" esc=$'\033'
-  sed "s/${esc}\[[0-9;]*m//g" "$src" > "$dst"
+  tr -d '\r' < "$src" | sed -E "s/${esc}\[[0-9;]*[A-Za-z]//g" > "$dst"
 }
 
 # The unmutated verdict of each killed_by test, run once and cached: green,
