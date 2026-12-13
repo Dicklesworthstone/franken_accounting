@@ -27,6 +27,12 @@
 
 set -uo pipefail
 
+# macOS Homebrew Bash 5.3 stalls on large heredocs inside ubs unless compat 5.0 is exported.
+# Also export under stock /bin/bash 3.2, because ubs re-execs itself under Homebrew Bash 5.3.
+if [[ "${OSTYPE:-}" == darwin* ]] && (( ${BASH_VERSINFO[0]:-0} < 4 || (${BASH_VERSINFO[0]:-0} == 5 && ${BASH_VERSINFO[1]:-0} >= 1) )); then
+  export BASH_COMPAT=5.0
+fi
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 # shellcheck source=lib/gate_verdict.sh
 source "$ROOT/scripts/lib/gate_verdict.sh"
@@ -46,7 +52,10 @@ fi
 # Package directories holding workspace Rust: all tracked Rust files, plus
 # untracked Rust files under crates/, tools/, or at the repo root (so
 # untracked standalone subtrees like web/ do not stall the Rust gate).
-mapfile -t TARGETS < <({
+TARGETS=()
+while IFS= read -r target; do
+  [ -n "$target" ] && TARGETS+=("$target")
+done < <({
   git ls-files --cached -- '*.rs'
   git ls-files --others --exclude-standard -- 'crates/*.rs' 'crates/**/*.rs' 'tools/*.rs' 'tools/**/*.rs' ':(glob)*.rs'
 } | awk -F/ '($1 == "crates" || $1 == "tools") && NF > 2 { print $1 "/" $2; next }

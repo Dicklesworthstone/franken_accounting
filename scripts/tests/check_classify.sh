@@ -14,6 +14,11 @@
 
 set -uo pipefail
 
+# macOS Homebrew Bash 5.3 stalls on large heredocs inside $(...) unless compat 5.0 is exported.
+if [[ "${OSTYPE:-}" == darwin* ]] && (( ${BASH_VERSINFO[0]:-0} == 5 && ${BASH_VERSINFO[1]:-0} >= 1 )); then
+  export BASH_COMPAT=5.0
+fi
+
 SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 # shellcheck source=../lib/gate_verdict.sh
 . "$SOURCE_ROOT/scripts/lib/gate_verdict.sh"
@@ -542,6 +547,7 @@ ubs_scan_classifies_each_package_scan() {
   cat > "$bin/ubs" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FAKE_UBS_ARGS"
+printf '%s\n' "${BASH_COMPAT:-}" >> "${FAKE_UBS_COMPAT:-/dev/null}"
 target="${!#}"
 mode=ok
 case "$target" in crates/a) mode="$FAKE_UBS_A" ;; crates/b) mode="$FAKE_UBS_B" ;; esac
@@ -559,7 +565,9 @@ EOF
     "crash ok 2 UNRUN.ubs.crates/a" "empty empty 2 UNRUN.no.file.was.in.scope"; do
     read -r a b want_rc want <<<"$case"
     : > "$base/ubs-args"
-    PATH="$bin:$PATH" FAKE_UBS_A="$a" FAKE_UBS_B="$b" FAKE_UBS_ARGS="$base/ubs-args" \
+    : > "$base/ubs-compat"
+    env -u BASH_COMPAT PATH="$bin:$PATH" FAKE_UBS_A="$a" FAKE_UBS_B="$b" \
+      FAKE_UBS_ARGS="$base/ubs-args" FAKE_UBS_COMPAT="$base/ubs-compat" \
       bash "$repo/scripts/ubs_scan.sh" --root "$repo" > "$base/ubs-$a-$b.out" 2>&1
     rc=$?
     if [ "$rc" -ne "$want_rc" ] || ! grep -Eq "^${want//./ }" "$base/ubs-$a-$b.out"; then
@@ -570,7 +578,29 @@ EOF
       gate_fail "ubs_scan_classifies_each_package_scan — a scan ran without the test-scope flags: $(tr '\n' '|' < "$base/ubs-args")"
       return 1
     fi
+    if [[ "${OSTYPE:-}" == darwin* ]] && (( ${BASH_VERSINFO[0]:-0} == 5 && ${BASH_VERSINFO[1]:-0} >= 1 )); then
+      if ! grep -qxF '5.0' "$base/ubs-compat"; then
+        gate_fail "ubs_scan_classifies_each_package_scan — darwin Bash 5.1+ did not export BASH_COMPAT=5.0 to child ubs: $(tr '\n' '|' < "$base/ubs-compat")"
+        return 1
+      fi
+    fi
   done
+  if [ -x /bin/bash ]; then
+    : > "$base/ubs-args"
+    : > "$base/ubs-compat"
+    env -u BASH_COMPAT PATH="$bin:$PATH" FAKE_UBS_A=ok FAKE_UBS_B=ok \
+      FAKE_UBS_ARGS="$base/ubs-args" FAKE_UBS_COMPAT="$base/ubs-compat" \
+      /bin/bash "$repo/scripts/ubs_scan.sh" --root "$repo" > "$base/ubs-sysbash.out" 2>&1
+    rc=$?
+    if [ "$rc" -ne 0 ] || ! grep -q '^PASS ubs crates/b ' "$base/ubs-sysbash.out"; then
+      gate_fail "ubs_scan_classifies_each_package_scan — /bin/bash failed (exit $rc): $(tr '\n' '|' < "$base/ubs-sysbash.out")"
+      return 1
+    fi
+    if [[ "${OSTYPE:-}" == darwin* ]] && ! grep -qxF '5.0' "$base/ubs-compat"; then
+      gate_fail "ubs_scan_classifies_each_package_scan — darwin /bin/bash did not export BASH_COMPAT=5.0 to child ubs: $(tr '\n' '|' < "$base/ubs-compat")"
+      return 1
+    fi
+  fi
   gate_pass "ubs_scan_classifies_each_package_scan (clean, critical, partial, crashed, nothing in scope)"
 }
 
