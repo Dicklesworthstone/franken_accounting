@@ -246,8 +246,8 @@ reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-notar
 
 [[verification_item]]
 path = "fa_registers::entity::check_register_equals"
-consumer = "crates/fa-registers/tests/differential.rs"
-reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-registers/tests/differential.rs."
+consumer = "crates/fa-registers/tests/differential/entities_authority.rs"
+reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-registers/tests/differential/entities_authority.rs."
 
 [[verification_item]]
 path = "fa_registers::fx::verify_functional_fold"
@@ -281,13 +281,13 @@ reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-regis
 
 [[verification_item]]
 path = "fa_registers::period_activity_served"
-consumer = "crates/fa-registers/tests/differential.rs"
-reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-registers/tests/differential.rs."
+consumer = "crates/fa-registers/tests/differential/incremental.rs"
+reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-registers/tests/differential/incremental.rs."
 
 [[verification_item]]
 path = "fa_registers::period_activity_served_at"
-consumer = "crates/fa-registers/tests/differential.rs"
-reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-registers/tests/differential.rs."
+consumer = "crates/fa-registers/tests/differential/incremental.rs"
+reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-registers/tests/differential/incremental.rs."
 
 [[verification_item]]
 path = "fa_registers::periods_for_balance"
@@ -296,23 +296,23 @@ reason = "Unit-test-only fixture/helper (fn) exercised inside #[cfg(test)] of cr
 
 [[verification_item]]
 path = "fa_registers::trial_balance"
-consumer = "crates/fa-registers/tests/differential.rs"
-reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-registers/tests/differential.rs."
+consumer = "crates/fa-registers/tests/differential/incremental.rs"
+reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-registers/tests/differential/incremental.rs."
 
 [[verification_item]]
 path = "fa_registers::trial_balance_served"
-consumer = "crates/fa-registers/tests/differential.rs"
-reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-registers/tests/differential.rs."
+consumer = "crates/fa-registers/tests/differential/incremental.rs"
+reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-registers/tests/differential/incremental.rs."
 
 [[verification_item]]
 path = "fa_registers::trial_balance_served_at"
-consumer = "crates/fa-registers/tests/differential.rs"
-reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-registers/tests/differential.rs."
+consumer = "crates/fa-registers/tests/differential/incremental.rs"
+reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-registers/tests/differential/incremental.rs."
 
 [[verification_item]]
 path = "fa_registers::verify_period"
-consumer = "crates/fa-registers/tests/differential.rs"
-reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-registers/tests/differential.rs."
+consumer = "crates/fa-registers/tests/differential/harness.rs"
+reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-registers/tests/differential/harness.rs."
 
 [[verification_item]]
 path = "fa_registry::admissibility_plan::PlanAdmissibility"
