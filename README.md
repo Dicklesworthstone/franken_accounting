@@ -2999,6 +2999,13 @@ fa bank match --import <manifest_oid> --draft close-03 --grant privileged --book
 # Book-level evidence still requires a separate authorized import. MCP launch
 # profiles cannot grant themselves access to a governed statement.
 
+# A reviewer with Read and Reconcile can check one book-level statement at
+# a recorded sequence within the token's --known-at-most limit. Use the
+# manifest from the native import. The token still needs whole-book scope.
+# A time-limited token cannot list all bank history or select HEAD.
+fa --token reviewer.token bank history --import <manifest_oid> --as-known-at <seq> --book acme.fabook --json
+fa --token reviewer.token bank reconciliation --import <manifest_oid> --as-known-at <seq> --book acme.fabook --json
+
 # But for the breach: fork a scenario at the current trunk, run the receipts the contract would have produced in it (never on trunk), and diff it against trunk per account (available today; the scenario is a scratch replay of the trunk prefix plus its intents; reads take --branch scenario:<name>). --certify retains the diff as a certificate: trunk certified natively at the fork, the scenario bound to exactly the intents it held, so fa replay reproduces the damages schedule byte for byte later, and fa certificate status names the intents run since.
 fa scenario fork but-for-breach --from 2025-07-01 --evidence <contract_oid> --book acme.fabook --json
 fa scenario run but-for-breach --intent but-for-receipts.json --book acme.fabook --json

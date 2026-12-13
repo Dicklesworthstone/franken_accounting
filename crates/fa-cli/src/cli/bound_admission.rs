@@ -213,11 +213,14 @@ pub(super) fn bound_scope_refusal(
     }
     let mut reach = fa_policy::Reach::whole_book(true);
     if capability.known_at_pin().is_some() {
-        // Both metadata readers recheck current Read + Reconcile authority
-        // and the selected prefix before and after history hydration. Source
-        // replay and writes do not share this admission path.
-        let bank_metadata = matches!(args.positional.as_slice(), [verb, subcommand]
-            if verb == "bank" && matches!(subcommand.as_str(), "history" | "reconciliation"));
+        // Only the review of a specific statement can use this path. Keep
+        // inventory-wide history (even with --account) behind HEAD admission.
+        // The manifest does not narrow whole-book scope. Both readers recheck
+        // current Read + Reconcile and the prefix around history hydration.
+        let statement_metadata = matches!(args.positional.as_slice(), [verb, subcommand]
+            if verb == "bank" && matches!(subcommand.as_str(), "history" | "reconciliation"))
+            && matches!(args.flag_all("--import").as_slice(), [oid]
+                if crate::document::hex32(oid, "--import").is_ok());
         let functional_registers = matches!(args.positional.as_slice(), [verb, subcommand]
             if verb == "verify" && subcommand == "registers")
             && args.switch("--functional");
@@ -227,7 +230,7 @@ pub(super) fn bound_scope_refusal(
             // Only the fiscal execution path guarantees this exact prefix
             // for every member. Keep all other whole-book caveats intact.
             fa_policy::Observes::At(selection.request.known_at)
-        } else if (bank_metadata || functional_registers)
+        } else if (statement_metadata || functional_registers)
             && let [value] = args.flag_all("--as-known-at").as_slice()
             && value.bytes().all(|byte| byte.is_ascii_digit())
             && let Ok(sequence) = value.parse::<u64>()

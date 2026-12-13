@@ -141,6 +141,22 @@ fn pinned_reviewer_sees_the_original_bank_decisions_but_not_a_later_release() {
     }
     assert_eq!(access_events_since(&f.book, before), 2);
     let settled = head(&f.book);
+    for command in ["history", "reconciliation"] {
+        for selectors in [
+            vec![],
+            vec!["--account", "1000"],
+            vec!["--import", "bad"],
+            vec!["--import", &manifest, "--import", &manifest],
+            vec!["--import", &manifest, "--as-known-at", &at],
+        ] {
+            let mut args = vec!["--token", &token, "bank", command, "--as-known-at", &at];
+            args.extend(selectors);
+            let (exit, event) = run(&f.book, &args);
+            assert_eq!(exit, 7, "{event:?}");
+            assert_eq!(event.get("book"), Some(&Json::Null));
+            assert_eq!(event.get("coordinate"), Some(&Json::Null));
+        }
+    }
     for command in ["history", "reconciliation", "match", "status"] {
         for selector in ["HEAD", later.as_str(), "2026-03-31T00:00:00Z", at.as_str()] {
             if selector == at && matches!(command, "history" | "reconciliation") {
