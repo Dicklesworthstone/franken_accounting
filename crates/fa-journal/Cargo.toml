@@ -53,6 +53,10 @@ name = "genesis"
 path = "tests/genesis.rs"
 
 [[test]]
+name = "genesis_batches_and_close"
+path = "tests/genesis_batches_and_close.rs"
+
+[[test]]
 name = "genesis_carrying"
 path = "tests/genesis_carrying.rs"
 
@@ -69,6 +73,10 @@ name = "genesis_disposal_assets"
 path = "tests/genesis_disposal_assets.rs"
 
 [[test]]
+name = "genesis_evidence_holds"
+path = "tests/genesis_evidence_holds.rs"
+
+[[test]]
 name = "genesis_fx_invoices"
 path = "tests/genesis_fx_invoices.rs"
 
@@ -79,6 +87,10 @@ path = "tests/genesis_outcome_keys_a.rs"
 [[test]]
 name = "genesis_outcome_keys_b"
 path = "tests/genesis_outcome_keys_b.rs"
+
+[[test]]
+name = "genesis_portable_plans"
+path = "tests/genesis_portable_plans.rs"
 
 [[test]]
 name = "policy"
